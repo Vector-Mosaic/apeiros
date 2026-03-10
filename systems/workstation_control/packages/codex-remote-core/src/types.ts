@@ -1,4 +1,6 @@
 export type PublicThreadStatus = 'thinking' | 'done' | 'waiting_on_approval' | 'error'
+export const DEFAULT_TRANSCRIPT_WINDOW_LIMIT = 40
+export const MAX_TRANSCRIPT_WINDOW_LIMIT = 200
 
 export interface SessionState {
   authenticated: boolean
@@ -25,9 +27,20 @@ export interface TranscriptItem {
   createdAt: string | null
 }
 
+export interface TranscriptHistoryWindow {
+  hasOlder: boolean
+  nextBeforeItemId: string | null
+}
+
 export interface ThreadDetail {
   thread: ThreadSummary
   items: TranscriptItem[]
+  history: TranscriptHistoryWindow
+}
+
+export interface TranscriptWindowRequest {
+  limit?: number | null
+  beforeItemId?: string | null
 }
 
 export interface ThreadEventSnapshot {
@@ -36,6 +49,27 @@ export interface ThreadEventSnapshot {
   emittedAt: string
   detail: ThreadDetail
 }
+
+export interface ThreadEventTurnStatus {
+  type: 'turn_status'
+  threadId: string
+  emittedAt: string
+  turnId: string | null
+  status: PublicThreadStatus
+  message: string | null
+}
+
+export interface ThreadEventAssistantDelta {
+  type: 'assistant_delta'
+  threadId: string
+  emittedAt: string
+  turnId: string | null
+  itemId: string | null
+  text: string
+  done: boolean
+}
+
+export type ThreadEvent = ThreadEventSnapshot | ThreadEventTurnStatus | ThreadEventAssistantDelta
 
 export interface CreateThreadRequest {
   prompt: string
@@ -65,8 +99,41 @@ export interface ReadyResponse {
   reason: string | null
 }
 
+export interface PendingTranscriptItem {
+  id: string
+  threadId: string
+  turnId: string | null
+  text: string
+  createdAt: string
+  status: 'pending' | 'delayed'
+}
+
+export interface LiveAssistantItem {
+  threadId: string
+  turnId: string | null
+  itemId: string | null
+  text: string
+  createdAt: string
+  done: boolean
+}
+
+export interface TranscriptViewItem extends TranscriptItem {
+  presentation: 'persisted' | 'pending' | 'live'
+}
+
+export interface TranscriptViewState {
+  items: TranscriptViewItem[]
+  status: PublicThreadStatus
+  awaitingPersistence: boolean
+}
+
 export interface CodexRawStatusObject {
   type?: string | null
+}
+
+export interface CodexRawNotification {
+  method?: string | null
+  params?: Record<string, unknown> | null
 }
 
 export interface CodexRawThreadSummary {

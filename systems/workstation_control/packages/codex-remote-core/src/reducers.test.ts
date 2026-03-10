@@ -1,7 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { matchesWorkspaceRoot, reducePublicThreadStatus, toThreadDetail, toThreadSummary } from './index.js'
+import {
+  buildTranscriptViewState,
+  createPendingTranscriptItem,
+  matchesWorkspaceRoot,
+  mergeOlderTranscriptItems,
+  mergeSnapshotTranscriptItems,
+  reduceCodexAssistantDeltaEvent,
+  reduceCodexTurnStatusEvent,
+  reducePublicThreadStatus,
+  toThreadDetail,
+  toThreadSummary,
+  windowTranscriptItems,
+} from './index.js'
 
 test('matches workspace roots across normalized Windows path variants', () => {
   assert.equal(matchesWorkspaceRoot('\\\\?\\C:\\dev\\Automated_Trading_Software', 'C:/dev/Automated_Trading_Software'), true)
@@ -71,4 +83,158 @@ test('maps thread reads into transcript items', () => {
       { id: 'item-2', role: 'assistant', text: 'WC_G1_OK' },
     ],
   )
+  assert.deepEqual(detail.history, {
+    hasOlder: false,
+    nextBeforeItemId: null,
+  })
+})
+
+test('returns a recent-first transcript window with an older-history cursor', () => {
+  const windowed = windowTranscriptItems(
+    Array.from({ length: 5 }, (_, index) => ({
+      id: `item-${index + 1}`,
+      turnId: `turn-${index + 1}`,
+      role: 'assistant' as const,
+      text: `message-${index + 1}`,
+      createdAt: null,
+    })),
+    { limit: 2 },
+  )
+
+  assert.deepEqual(
+    windowed.items.map((item) => item.id),
+    ['item-4', 'item-5'],
+  )
+  assert.deepEqual(windowed.history, {
+    hasOlder: true,
+    nextBeforeItemId: 'item-4',
+  })
+})
+
+test('prepends older transcript pages without duplicating items', () => {
+  const merged = mergeOlderTranscriptItems(
+    [
+      { id: 'item-3', turnId: 'turn-3', role: 'assistant', text: 'three', createdAt: null },
+      { id: 'item-4', turnId: 'turn-4', role: 'assistant', text: 'four', createdAt: null },
+    ],
+    [
+      { id: 'item-1', turnId: 'turn-1', role: 'assistant', text: 'one', createdAt: null },
+      { id: 'item-2', turnId: 'turn-2', role: 'assistant', text: 'two', createdAt: null },
+      { id: 'item-3', turnId: 'turn-3', role: 'assistant', text: 'three', createdAt: null },
+    ],
+  )
+
+  assert.deepEqual(
+    merged.map((item) => item.id),
+    ['item-1', 'item-2', 'item-3', 'item-4'],
+  )
+})
+
+test('replaces the recent transcript tail while preserving older loaded history', () => {
+  const merged = mergeSnapshotTranscriptItems(
+    [
+      { id: 'item-1', turnId: 'turn-1', role: 'assistant', text: 'one', createdAt: null },
+      { id: 'item-2', turnId: 'turn-2', role: 'assistant', text: 'two', createdAt: null },
+      { id: 'item-3', turnId: 'turn-3', role: 'assistant', text: 'stale-three', createdAt: null },
+    ],
+    [
+      { id: 'item-2', turnId: 'turn-2', role: 'assistant', text: 'two', createdAt: null },
+      { id: 'item-3', turnId: 'turn-3', role: 'assistant', text: 'fresh-three', createdAt: null },
+      { id: 'item-4', turnId: 'turn-4', role: 'assistant', text: 'four', createdAt: null },
+    ],
+  )
+
+  assert.deepEqual(
+    merged.map((item) => ({ id: item.id, text: item.text })),
+    [
+      { id: 'item-1', text: 'one' },
+      { id: 'item-2', text: 'two' },
+      { id: 'item-3', text: 'fresh-three' },
+      { id: 'item-4', text: 'four' },
+    ],
+  )
+})
+
+test('builds a transcript view that includes local pending items until persisted state catches up', () => {
+  const view = buildTranscriptViewState(
+    {
+      thread: {
+        id: 'thread-5',
+        title: 'Prompt thread',
+        preview: 'preview',
+        cwd: 'C:\\dev\\Automated_Trading_Software',
+        createdAt: null,
+        updatedAt: null,
+        source: 'vscode',
+        status: 'done',
+      },
+      items: [{ id: 'item-1', turnId: 'turn-1', role: 'assistant', text: 'Existing answer', createdAt: null }],
+      history: { hasOlder: false, nextBeforeItemId: null },
+    },
+    [createPendingTranscriptItem('thread-5', 'Need a follow-up', 'turn-2')],
+  )
+
+  assert.equal(view.status, 'thinking')
+  assert.equal(view.awaitingPersistence, true)
+  assert.deepEqual(
+    view.items.map((item) => ({ role: item.role, text: item.text, presentation: item.presentation })),
+    [
+      { role: 'assistant', text: 'Existing answer', presentation: 'persisted' },
+      { role: 'user', text: 'Need a follow-up', presentation: 'pending' },
+    ],
+  )
+})
+
+test('normalizes turn status notifications into public status events', () => {
+  const event = reduceCodexTurnStatusEvent({
+    method: 'turn/started',
+    params: {
+      threadId: 'thread-6',
+      turnId: 'turn-6',
+    },
+  })
+
+  assert.deepEqual(event, {
+    type: 'turn_status',
+    threadId: 'thread-6',
+    emittedAt: event?.emittedAt,
+    turnId: 'turn-6',
+    status: 'thinking',
+    message: null,
+  })
+})
+
+test('normalizes assistant delta notifications into cumulative live text', () => {
+  const first = reduceCodexAssistantDeltaEvent(
+    {
+      method: 'item/agentMessage/delta',
+      params: {
+        threadId: 'thread-7',
+        turnId: 'turn-7',
+        item: {
+          id: 'item-7',
+          delta: 'Hello',
+        },
+      },
+    },
+    '',
+  )
+  const second = reduceCodexAssistantDeltaEvent(
+    {
+      method: 'item/agentMessage/delta',
+      params: {
+        threadId: 'thread-7',
+        turnId: 'turn-7',
+        item: {
+          id: 'item-7',
+          delta: ', world',
+        },
+      },
+    },
+    first?.text ?? '',
+  )
+
+  assert.equal(first?.text, 'Hello')
+  assert.equal(second?.text, 'Hello, world')
+  assert.equal(second?.done, false)
 })
