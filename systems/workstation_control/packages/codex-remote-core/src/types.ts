@@ -89,6 +89,27 @@ export interface SubmitPromptResponse {
   turnId: string | null
 }
 
+export type DesktopSyncMode = 'auto' | 'focus'
+export type DesktopSyncReason = 'select' | 'prompt' | 'create'
+export type DesktopSyncResult =
+  | 'applied'
+  | 'focus_required'
+  | 'ambiguous_match'
+  | 'unavailable'
+  | 'unsupported'
+  | 'error'
+
+export interface DesktopSyncRequest {
+  threadId: string
+  mode?: DesktopSyncMode
+  reason?: DesktopSyncReason
+}
+
+export interface DesktopSyncResponse {
+  result: DesktopSyncResult
+  message: string | null
+}
+
 export interface HealthResponse {
   ok: boolean
 }
