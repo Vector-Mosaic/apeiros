@@ -111,6 +111,39 @@ test('returns a recent-first transcript window with an older-history cursor', ()
   })
 })
 
+test('keeps complete turns together when a transcript window would otherwise start mid-turn', () => {
+  const items = [
+    { id: 'item-1', turnId: 'turn-1', role: 'user' as const, text: 'prompt 1', createdAt: null },
+    { id: 'item-2', turnId: 'turn-1', role: 'assistant' as const, text: 'answer 1', createdAt: null },
+    { id: 'item-3', turnId: 'turn-2', role: 'user' as const, text: 'prompt 2', createdAt: null },
+    { id: 'item-4', turnId: 'turn-2', role: 'assistant' as const, text: 'answer 2a', createdAt: null },
+    { id: 'item-5', turnId: 'turn-2', role: 'assistant' as const, text: 'answer 2b', createdAt: null },
+    { id: 'item-6', turnId: 'turn-3', role: 'user' as const, text: 'prompt 3', createdAt: null },
+    { id: 'item-7', turnId: 'turn-3', role: 'assistant' as const, text: 'answer 3a', createdAt: null },
+    { id: 'item-8', turnId: 'turn-3', role: 'assistant' as const, text: 'answer 3b', createdAt: null },
+  ]
+
+  const recent = windowTranscriptItems(items, { limit: 2 })
+  assert.deepEqual(
+    recent.items.map((item) => item.id),
+    ['item-6', 'item-7', 'item-8'],
+  )
+  assert.deepEqual(recent.history, {
+    hasOlder: true,
+    nextBeforeItemId: 'item-6',
+  })
+
+  const older = windowTranscriptItems(items, { limit: 2, beforeItemId: 'item-7' })
+  assert.deepEqual(
+    older.items.map((item) => item.id),
+    ['item-3', 'item-4', 'item-5'],
+  )
+  assert.deepEqual(older.history, {
+    hasOlder: true,
+    nextBeforeItemId: 'item-3',
+  })
+})
+
 test('prepends older transcript pages without duplicating items', () => {
   const merged = mergeOlderTranscriptItems(
     [

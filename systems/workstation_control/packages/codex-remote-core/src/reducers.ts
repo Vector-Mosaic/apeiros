@@ -317,6 +317,24 @@ export function clampTranscriptWindowLimit(limit: number | null | undefined): nu
   return Math.min(rounded, MAX_TRANSCRIPT_WINDOW_LIMIT)
 }
 
+function alignToTurnStart(items: TranscriptItem[], index: number): number {
+  if (index <= 0 || index >= items.length) {
+    return Math.max(0, Math.min(index, items.length))
+  }
+
+  const turnId = items[index]?.turnId
+  if (!turnId) {
+    return index
+  }
+
+  let alignedIndex = index
+  while (alignedIndex > 0 && items[alignedIndex - 1]?.turnId === turnId) {
+    alignedIndex -= 1
+  }
+
+  return alignedIndex
+}
+
 export function windowTranscriptItems(
   items: TranscriptItem[],
   options: TranscriptWindowRequest = {},
@@ -328,11 +346,12 @@ export function windowTranscriptItems(
   if (beforeItemId) {
     const beforeIndex = items.findIndex((item) => item.id === beforeItemId)
     if (beforeIndex !== -1) {
-      end = beforeIndex
+      end = alignToTurnStart(items, beforeIndex)
     }
   }
 
-  const start = Math.max(0, end - limit)
+  const rawStart = Math.max(0, end - limit)
+  const start = rawStart < end ? alignToTurnStart(items, rawStart) : rawStart
   const pageItems = items.slice(start, end)
   return {
     items: pageItems,
