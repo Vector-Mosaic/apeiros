@@ -103,6 +103,7 @@ export interface DesktopSyncRequest {
   threadId: string
   mode?: DesktopSyncMode
   reason?: DesktopSyncReason
+  expectedVisibleText?: string | null
 }
 
 export interface DesktopSyncResponse {
