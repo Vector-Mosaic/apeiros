@@ -15,7 +15,7 @@
     "build": "tsc -b --force",
     "typecheck": "tsc -b --force",
     "lint": "eslint .",
-    "test": "pnpm run build && node ../../ops/run_node_tests.mjs",
+    "test": "pnpm run build && node ../../ops/run_node_tests.mjs run",
     "lint:fix": "eslint . --fix"
   },
   "devDependencies": {

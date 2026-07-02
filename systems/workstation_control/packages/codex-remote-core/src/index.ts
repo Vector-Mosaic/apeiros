@@ -1,3 +1,4 @@
+export * from './desktop-helper.js'
 export * from './paths.js'
 export * from './reboot-maintenance.js'
 export * from './redaction.js'
