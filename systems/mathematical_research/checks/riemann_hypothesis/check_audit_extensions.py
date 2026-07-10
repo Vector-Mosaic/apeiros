@@ -1,4 +1,4 @@
-"""Additional exact finite checks created during the 2026-07-10 audit."""
+"""Additional exact finite checks from the RH audit and target refinement."""
 
 from __future__ import annotations
 
@@ -21,6 +21,128 @@ def repeated_zero_defect() -> None:
     assert_zero(
         "repeated-zero B1 multiplicity",
         b1 - zero_u * zero_v - 2 * defect_u * defect_v,
+    )
+
+
+def fourier_interval_features() -> None:
+    z, x = sp.symbols("z x")
+    q = sp.symbols("q0:3")
+    endpoint_a = sp.Integer(4)
+    endpoint_b = sp.Integer(2)
+    polynomial = sum(
+        q[index] * (-1) ** index * x ** (2 * index + 1) / sp.factorial(2 * index + 1)
+        for index in range(3)
+    )
+    defect_coefficients = [
+        (-1) ** order
+        * (endpoint_a ** (2 * order) - endpoint_b ** (2 * order))
+        / sp.factorial(2 * order)
+        for order in range(4)
+    ]
+
+    def contracted_quotient(alpha: sp.Expr) -> sp.Expr:
+        lam = alpha**2
+        quotient_coefficients = [
+            sum(
+                defect_coefficients[source_order] / lam ** (order - source_order + 1)
+                for source_order in range(order + 1)
+            )
+            for order in range(3)
+        ]
+        return sp.expand(sum(q[index] * quotient_coefficients[index] for index in range(3)))
+
+    for label, alpha in (
+        ("plus", sp.pi / 3),
+        ("minus", sp.pi),
+    ):
+        contracted = contracted_quotient(alpha)
+        cosine_form = sp.integrate(
+            sp.cos(alpha * (endpoint_a - x)) * polynomial,
+            (x, 0, endpoint_a),
+        ) - sp.integrate(
+            sp.cos(alpha * (endpoint_b - x)) * polynomial,
+            (x, 0, endpoint_b),
+        )
+        sine_form = sp.integrate(
+            sp.sin(alpha * (endpoint_a - x)) * sp.diff(polynomial, x),
+            (x, 0, endpoint_a),
+        ) - sp.integrate(
+            sp.sin(alpha * (endpoint_b - x)) * sp.diff(polynomial, x),
+            (x, 0, endpoint_b),
+        )
+        assert_zero(
+            f"{label} defect Fourier coefficient",
+            sp.simplify(sp.expand_trig(contracted - cosine_form)),
+        )
+        assert_zero(
+            f"{label} derivative/spectral intertwining",
+            sp.simplify(sp.expand_trig(alpha * contracted - sine_form)),
+        )
+
+    plus_contracted = contracted_quotient(sp.pi / 3)
+    plus_glued = sp.integrate(
+        polynomial * sp.cos(sp.pi * (x + endpoint_b) / 3),
+        (x, -endpoint_b, endpoint_a),
+    )
+    assert_zero(
+        "plus glued-interval orientation",
+        sp.simplify(sp.expand_trig(plus_contracted - plus_glued)),
+    )
+
+    minus_contracted = contracted_quotient(sp.pi)
+    minus_glued = sp.integrate(
+        polynomial * sp.cos(sp.pi * (x - endpoint_b)),
+        (x, endpoint_b, endpoint_a),
+    )
+    assert_zero(
+        "minus glued-interval orientation",
+        sp.simplify(sp.expand_trig(minus_contracted - minus_glued)),
+    )
+
+    zero_contracted = sum(q[index] * defect_coefficients[index + 1] for index in range(3))
+    assert_zero(
+        "defect zero-mode orientation",
+        sp.simplify(zero_contracted + sp.integrate(polynomial, (x, endpoint_b, endpoint_a))),
+    )
+
+    symmetric_plus = sp.integrate(
+        polynomial * sp.cos(sp.pi * (x + 2) / 2),
+        (x, -2, 2),
+    )
+    assert_zero("t=s plus feature vanishes", sp.simplify(sp.expand_trig(symmetric_plus)))
+
+
+def pairwise_half_bessel_counterexamples() -> None:
+    x, z, u, v = sp.symbols("x z u v")
+    defect = sum(
+        (-1) ** order * 2 ** (2 * order) * z**order / sp.factorial(2 * order)
+        for order in range(6)
+    ) - 1
+    shifted_test = x
+    shifted_atom = sp.integrate(shifted_test**2, (x, 0, 2))
+    shifted_defect = defect.coeff(z, 1) ** 2
+    assert_zero("pairwise B1 ratio 3/2", shifted_defect - sp.Rational(3, 2) * shifted_atom)
+
+    unshifted_test = 2 * x - x**3 / 2
+    unshifted_atom = sp.integrate(sp.diff(unshifted_test, x) ** 2, (x, 0, 2))
+    numerator = -sp.diff(defect, z)
+    defect_u, defect_v = defect.subs(z, u), defect.subs(z, v)
+    numerator_u, numerator_v = numerator.subs(z, u), numerator.subs(z, v)
+    kernel = sp.cancel(
+        (u * numerator_u * defect_v - v * numerator_v * defect_u) / (u - v)
+    )
+    coefficient_matrix = sp.Matrix(
+        [
+            [sp.expand(kernel).coeff(u, i).coeff(v, j) for j in range(2)]
+            for i in range(2)
+        ]
+    )
+    vector = sp.Matrix([2, 3])
+    unshifted_defect = sp.expand((vector.T * coefficient_matrix * vector)[0])
+    assert_zero("pairwise B0 defect value", unshifted_defect - 12)
+    assert_zero(
+        "pairwise B0 ratio 15/8",
+        unshifted_defect - sp.Rational(15, 8) * unshifted_atom,
     )
 
 
@@ -108,6 +230,8 @@ def finite_window_perturbation() -> None:
 
 def main() -> None:
     repeated_zero_defect()
+    fourier_interval_features()
+    pairwise_half_bessel_counterexamples()
     small_score_expansion()
     modular_theta_summand()
     higher_degree_odd_transmutation()
