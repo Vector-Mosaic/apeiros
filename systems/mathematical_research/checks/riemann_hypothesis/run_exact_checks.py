@@ -1,0 +1,22 @@
+"""Run every promoted exact finite RH audit check under one interpreter."""
+
+from __future__ import annotations
+
+import platform
+
+import sympy
+
+import check_audit_extensions
+import check_symbolic_identities
+
+
+def main() -> None:
+    print(f"python={platform.python_version()}")
+    print(f"sympy={sympy.__version__}")
+    check_symbolic_identities.main()
+    check_audit_extensions.main()
+    print("\nExact suite complete. No all-order or RH conclusion is licensed.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "systems/mathematical_research/contracts/schemas/research_state.schema.json",
+  "title": "Mathematical Research State",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "project",
+    "status_model",
+    "canonical_objects",
+    "obligations",
+    "dag",
+    "claims",
+    "counterexamples",
+    "sources",
+    "audit_receipts"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "kind": { "const": "mathematical_research_state" },
+    "project": {
+      "type": "object",
+      "required": ["id", "title", "lifecycle_status", "proof_status", "as_of"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "lifecycle_status": { "type": "string" },
+        "proof_status": { "type": "string" },
+        "as_of": { "type": "string", "format": "date" }
+      }
+    },
+    "status_model": {
+      "type": "object",
+      "required": ["audit_verdicts", "claim_types", "dag_roles", "lifecycle_statuses", "rh_chain_statuses", "prohibited_inputs"],
+      "properties": {
+        "audit_verdicts": { "$ref": "#/$defs/stringArray" },
+        "claim_types": { "$ref": "#/$defs/stringArray" },
+        "dag_roles": { "$ref": "#/$defs/stringArray" },
+        "lifecycle_statuses": { "$ref": "#/$defs/stringArray" },
+        "rh_chain_statuses": { "$ref": "#/$defs/stringArray" },
+        "prohibited_inputs": { "$ref": "#/$defs/stringArray" }
+      }
+    },
+    "canonical_objects": { "type": "array", "items": { "$ref": "#/$defs/idRecord" } },
+    "obligations": { "type": "array", "items": { "$ref": "#/$defs/obligation" } },
+    "dag": {
+      "type": "object",
+      "required": ["nodes", "edges", "first_dependency_gap", "immediate_target"],
+      "properties": {
+        "nodes": { "type": "array", "items": { "$ref": "#/$defs/idRecord" } },
+        "edges": { "type": "array", "items": { "$ref": "#/$defs/dagEdge" } },
+        "first_dependency_gap": { "type": "string" },
+        "immediate_target": { "type": "string" }
+      }
+    },
+    "claims": { "type": "array", "items": { "$ref": "#/$defs/claim" } },
+    "counterexamples": { "type": "array", "items": { "$ref": "#/$defs/idRecord" } },
+    "sources": { "type": "array", "items": { "$ref": "#/$defs/source" } },
+    "audit_receipts": { "type": "array", "items": { "$ref": "#/$defs/idRecord" } }
+  },
+  "$defs": {
+    "stringArray": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
+    "idRecord": {
+      "type": "object",
+      "required": ["id"],
+      "properties": { "id": { "type": "string", "minLength": 1 } }
+    },
+    "obligation": {
+      "allOf": [{ "$ref": "#/$defs/idRecord" }],
+      "required": ["id", "proof_status", "lifecycle_status"]
+    },
+    "dagEdge": {
+      "allOf": [{ "$ref": "#/$defs/idRecord" }],
+      "required": ["id", "from", "to", "status"],
+      "properties": {
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "status": { "type": "string" },
+        "claim_ref": { "type": "string" }
+      }
+    },
+    "claim": {
+      "allOf": [{ "$ref": "#/$defs/idRecord" }],
+      "required": [
+        "id",
+        "status",
+        "claim_type",
+        "audit_verdict",
+        "dag_role",
+        "rh_chain_status",
+        "depends_on",
+        "implies",
+        "citation_refs",
+        "evidence_refs",
+        "proof_restrictions"
+      ]
+    },
+    "source": {
+      "allOf": [{ "$ref": "#/$defs/idRecord" }],
+      "required": ["id", "source_type"],
+      "properties": {
+        "sha256": { "type": "string", "pattern": "^[A-Fa-f0-9]{64}$" }
+      }
+    }
+  }
+}
