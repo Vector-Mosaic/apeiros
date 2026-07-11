@@ -228,6 +228,58 @@ def finite_window_perturbation() -> None:
     )
 
 
+def averaged_operator_reduction() -> None:
+    a, b, c = sp.symbols("A B C", nonnegative=True)
+    j0 = (a + b + c) / 8
+    j1 = (b - a - c) / 8
+    assert_zero("averaged kernels sum", j0 + j1 - b / 4)
+    assert_zero("averaged kernels difference", j0 - j1 - (a + c) / 4)
+
+    epsilon = sp.symbols("epsilon", positive=True)
+    markov = sp.Matrix([[epsilon, 1 - epsilon], [1 - epsilon, epsilon]])
+    constant = sp.Matrix([1, 1])
+    alternating = sp.Matrix([1, -1])
+    for row in range(2):
+        assert_zero(f"two-state Markov constant mode {row}", (markov * constant - constant)[row])
+        assert_zero(
+            f"two-state Markov negative mode {row}",
+            (markov * alternating - (2 * epsilon - 1) * alternating)[row],
+        )
+
+    region_matrix = sp.Matrix([[0, 1], [1, 1]])
+    assert_zero("score-region determinant", region_matrix.det() + 1)
+
+    x, y, p, q = sp.symbols("x y p q", positive=True)
+    midpoint = (x + y) / 2
+    difference = (x - y) / 2
+    shifted_p = midpoint + 2 * q
+    assert_zero("B cross-kernel first theta argument", (shifted_p + difference) / 2 - (q + x / 2))
+    assert_zero("B cross-kernel second theta argument", (shifted_p - difference) / 2 - (q + y / 2))
+    assert_zero("B cross-kernel scalar weight", 2 * shifted_p - 2 * (2 * q + midpoint))
+    exponential_a = sp.integrate(p * sp.exp(-p), (p, midpoint, sp.oo))
+    exponential_b = exponential_a
+    exponential_c = (midpoint**2 - difference**2) * sp.exp(-midpoint) / 2
+    exponential_j1 = sp.simplify((exponential_b - exponential_a - exponential_c) / 8)
+    assert_zero(
+        "exponential-law B1 residual kernel",
+        exponential_j1 + x * y * sp.exp(-midpoint) / 16,
+    )
+    exponential_residual = sp.integrate(
+        sp.integrate(x * y * exponential_j1, (y, 0, sp.oo)),
+        (x, 0, sp.oo),
+    )
+    assert_zero("exponential-law B1 witness", exponential_residual + 16)
+
+    derivative_test = 2 - sp.Rational(3, 2) * x**2
+    derivative_atom = sp.integrate(derivative_test**2, (x, 0, 2))
+    assert_zero("two-point-law B0 atom", derivative_atom - sp.Rational(32, 5))
+    derivative_residual = q * derivative_atom - 12 * q * (1 - q)
+    assert_zero(
+        "two-point-law B0 residual",
+        derivative_residual - q * (12 * q - sp.Rational(28, 5)),
+    )
+
+
 def main() -> None:
     repeated_zero_defect()
     fourier_interval_features()
@@ -236,6 +288,7 @@ def main() -> None:
     modular_theta_summand()
     higher_degree_odd_transmutation()
     finite_window_perturbation()
+    averaged_operator_reduction()
     print("\nAll audit extension checks passed.")
     print("These are exact finite checks, not an all-order theorem or RH proof.")
 
