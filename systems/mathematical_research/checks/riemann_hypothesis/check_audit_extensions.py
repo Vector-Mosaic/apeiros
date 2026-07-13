@@ -280,6 +280,160 @@ def averaged_operator_reduction() -> None:
     )
 
 
+def block_kernel_shift_and_modular_obstructions() -> None:
+    a, b, q = sp.symbols("a b q", positive=True)
+    total = a + b
+    difference = a - b
+    shifted_p = total + 2 * q
+    assert_zero("block B first shifted argument", (shifted_p + difference) / 2 - (q + a))
+    assert_zero("block B second shifted argument", (shifted_p - difference) / 2 - (q + b))
+    assert_zero("block A first shifted argument", (shifted_p + total) / 2 - (q + total))
+    assert_zero("block A second shifted argument", (shifted_p - total) / 2 - q)
+
+    shifted_u = total - 2 * q
+    assert_zero("block C first shifted argument", (total + shifted_u) / 2 - (total - q))
+    assert_zero("block C second shifted argument", (total - shifted_u) / 2 - q)
+
+    expected_ab = (total + 1) * sp.exp(-total)
+    shifted_b = 2 * sp.integrate(
+        (2 * q + total) * sp.exp(-(q + a)) * sp.exp(-(q + b)),
+        (q, 0, sp.oo),
+    )
+    shifted_a = 2 * sp.integrate(
+        (2 * q + total) * sp.exp(-(q + total)) * sp.exp(-q),
+        (q, 0, sp.oo),
+    )
+    shifted_c = 2 * sp.integrate(
+        (total - 2 * q) * sp.exp(-(total - q)) * sp.exp(-q),
+        (q, 0, b),
+    )
+    assert_zero("block B exponential surrogate", shifted_b - expected_ab)
+    assert_zero("block A exponential surrogate", shifted_a - expected_ab)
+    assert_zero("block C exponential surrogate", shifted_c - 2 * a * b * sp.exp(-total))
+
+    z1, z2, rho1, rho2 = sp.symbols("z1 z2 rho1 rho2", positive=True)
+    fixed_shift = sp.Matrix(
+        [
+            [2 * z1 * rho1**2, (z1 + z2) * rho1 * rho2],
+            [(z1 + z2) * rho1 * rho2, 2 * z2 * rho2**2],
+        ]
+    )
+    assert_zero(
+        "fixed-shift slice determinant",
+        fixed_shift.det() + rho1**2 * rho2**2 * (z1 - z2) ** 2,
+    )
+
+    c, d, r, x = sp.symbols("c d r x")
+
+    def apply_l(expr: sp.Expr) -> sp.Expr:
+        minus = sp.diff(expr, d, 2) - 2 * sp.diff(expr, d, r) + sp.diff(expr, r, 2) - expr
+        return sp.diff(minus, d, 2) + 2 * sp.diff(minus, d, r) + sp.diff(minus, r, 2) - minus
+
+    even_coefficients = sp.symbols("e0:4")
+    even_polynomial = sum(even_coefficients[k] * x ** (2 * k) for k in range(4))
+    even_test = sp.expand(
+        r
+        * sp.integrate(
+            even_polynomial.subs(x, c + d) * even_polynomial.subs(x, c - d),
+            (c, 0, r),
+        )
+    )
+    even_transformed = 4 * sp.diff(even_polynomial, x, 2) - even_polynomial
+    even_transformed_test = sp.expand(
+        r
+        * sp.integrate(
+            even_transformed.subs(x, c + d) * even_transformed.subs(x, c - d),
+            (c, 0, r),
+        )
+    )
+    even_boundary = 16 * sp.diff(even_polynomial, x).subs(x, d + r) * sp.diff(
+        even_polynomial, x
+    ).subs(x, d - r) + 4 * even_polynomial.subs(x, d + r) * even_polynomial.subs(x, d - r)
+    assert_zero(
+        "even test-side transmutation sign",
+        apply_l(even_test) - (even_transformed_test - even_boundary),
+    )
+
+    def trace_remainder(polynomial: sp.Expr) -> sp.Expr:
+        transformed = 4 * sp.diff(polynomial, x, 2) - polynomial
+
+        def diagonal_trace(item: sp.Expr) -> sp.Expr:
+            return sp.cancel(
+                sp.integrate(item.subs(x, c + r) * item.subs(x, c - r), (c, 0, r))
+            )
+
+        kernel = diagonal_trace(polynomial)
+        transformed_kernel = diagonal_trace(transformed)
+        return sp.expand(
+            sp.diff(kernel, r, 4)
+            - 2 * sp.diff(kernel, r, 2)
+            + kernel
+            - transformed_kernel
+        )
+
+    assert_zero(
+        "odd H trace remainder",
+        trace_remainder(x + x**3) - 8 * r * (4 * r**2 - 23),
+    )
+    assert_zero(
+        "even H trace remainder",
+        trace_remainder(1 + 2 * x**2 + 3 * x**4) - 32 * r * (71 - 12 * r**2),
+    )
+
+
+def score_shape_property_class_obstruction() -> None:
+    y = sp.symbols("y", nonnegative=True)
+    polynomial = 1 + y / 20 + 3 * y**2 / 3200
+    log_concavity_numerator = sp.diff(polynomial, y, 2) * polynomial - sp.diff(
+        polynomial, y
+    ) ** 2
+    assert_zero(
+        "score surrogate strict log-concavity numerator",
+        log_concavity_numerator + (9 * y**2 + 480 * y + 3200) / 5120000,
+    )
+    assert_zero(
+        "score surrogate kappa positivity polynomial",
+        polynomial - sp.diff(polynomial, y) - (sp.Rational(19, 20) + sp.Rational(77, 1600) * y + sp.Rational(3, 3200) * y**2),
+    )
+
+    mass_over_sqrt_pi = sp.Rational(1, 2) + sp.Rational(1, 20) * sp.Rational(
+        1, 4
+    ) + sp.Rational(3, 3200) * sp.Rational(3, 8)
+    assert_zero(
+        "score surrogate probability normalization",
+        sp.Rational(25600, 13129) * mass_over_sqrt_pi - 1,
+    )
+
+    alpha = sp.Rational(676, 13129)
+    beta = sp.Rational(12, 13129)
+    transform_constant = 1 + sp.Rational(1, 20) * sp.Rational(1, 2) + sp.Rational(
+        3, 3200
+    ) * sp.Rational(3, 4)
+    assert_zero(
+        "score surrogate transform alpha",
+        (sp.Rational(1, 20) + 3 * sp.Rational(3, 3200)) / transform_constant - alpha,
+    )
+    assert_zero(
+        "score surrogate transform beta",
+        sp.Rational(3, 3200) / transform_constant - beta,
+    )
+
+    m2 = alpha**3 - 3 * alpha * beta
+    m3 = alpha**4 - 4 * alpha**2 * beta + 2 * beta**2
+    assert_zero(
+        "score surrogate negative B0 diagonal",
+        m2 + sp.Rational(10591568, 2263054145689),
+    )
+    assert_zero(
+        "score surrogate negative B1 diagonal",
+        m3 + sp.Rational(29512810208, 29711637878750881),
+    )
+    assert_zero(
+        "score surrogate common Toeplitz witness",
+        -(1 + alpha) + sp.Rational(13805, 13129),
+    )
+
+
 def main() -> None:
     repeated_zero_defect()
     fourier_interval_features()
@@ -289,6 +443,8 @@ def main() -> None:
     higher_degree_odd_transmutation()
     finite_window_perturbation()
     averaged_operator_reduction()
+    block_kernel_shift_and_modular_obstructions()
+    score_shape_property_class_obstruction()
     print("\nAll audit extension checks passed.")
     print("These are exact finite checks, not an all-order theorem or RH proof.")
 
