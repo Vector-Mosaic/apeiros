@@ -11,6 +11,7 @@ import check_native_campaign_001
 import check_native_campaign_002
 import check_native_campaign_003
 import check_native_campaign_004
+import check_native_campaign_005_lane_a
 import check_symbolic_identities
 
 
@@ -23,6 +24,7 @@ def main() -> None:
     check_native_campaign_002.main()
     check_native_campaign_003.main()
     check_native_campaign_004.main()
+    check_native_campaign_005_lane_a.main()
     print("\nExact suite complete. No all-order or RH conclusion is licensed.")
 
 

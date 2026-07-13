@@ -68,8 +68,8 @@ class CampaignValidatorTests(unittest.TestCase):
             protocol_repo_path=PROTOCOL_REPO_PATH,
         )
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
-        self.assertEqual(result.counts["campaign_lanes"], 4)
-        self.assertEqual(result.counts["campaign_revision"], 1)
+        self.assertEqual(result.counts["campaign_lanes"], 3)
+        self.assertEqual(result.counts["campaign_revision"], 2)
         self.assertEqual(
             result.counts["campaign_transfer_entries"],
             len(self.control["supporting_claim_refs"])
@@ -370,13 +370,16 @@ class CampaignValidatorTests(unittest.TestCase):
         )
 
     def test_portfolio_heading_must_match_control_lane_title(self) -> None:
-        lane_a = next(
-            lane for lane in self.control["lanes"] if lane["lane_id"] == "lane.A"
+        coordinator_lane = next(
+            lane
+            for lane in self.control["lanes"]
+            if lane["lane_id"] == self.control["coordinator_lane_id"]
         )
-        expected_heading = f"### Lane A: {lane_a['title']}"
+        lane_label = coordinator_lane["lane_id"].split(".", 1)[1]
+        expected_heading = f"### Lane {lane_label}: {coordinator_lane['title']}"
         markdown = self.markdown.replace(
             expected_heading,
-            "### Lane A: Contradictory title",
+            f"### Lane {lane_label}: Contradictory title",
             1,
         )
         self.assertTrue(

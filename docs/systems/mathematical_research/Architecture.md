@@ -104,10 +104,11 @@ RH project. The first four native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign 004 was the first complete Campaign Contract v2
 exercise; it closed the uniformly finite-propagation Palm class without
-creating a second ledger or proof authority. `RH-NATIVE-005` revision 1 is the
-single frozen Lane A target-refinement wave around the source-forced
-infinite-propagation log-derivative equation; its prospective Lanes B through D
-remain non-dispatchable until a separately audited revision. The remaining architecture delta
-is mathematical, not software: no proof object
+creating a second ledger or proof authority. `RH-NATIVE-005` Wave 1 has now
+promoted the independently audited causal finite-part source distribution as
+`C-28`. Revision 2 is the single three-lane draft for construction,
+arithmetic-propagation, and transform-duality tests against that exact source;
+it remains non-dispatchable until its committed baseline and freeze are
+validated. The remaining architecture delta is mathematical, not software: no proof object
 discharges the first dependency gap, and the system has not yet been exercised
 by a second theorem project.
