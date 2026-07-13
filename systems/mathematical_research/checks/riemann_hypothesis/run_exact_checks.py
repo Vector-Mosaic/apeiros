@@ -7,6 +7,7 @@ import platform
 import sympy
 
 import check_audit_extensions
+import check_native_campaign_001
 import check_symbolic_identities
 
 
@@ -15,6 +16,7 @@ def main() -> None:
     print(f"sympy={sympy.__version__}")
     check_symbolic_identities.main()
     check_audit_extensions.main()
+    check_native_campaign_001.main()
     print("\nExact suite complete. No all-order or RH conclusion is licensed.")
 
 
