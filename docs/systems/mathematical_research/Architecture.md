@@ -105,8 +105,9 @@ independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign 004 was the first complete Campaign Contract v2
 exercise; it closed the uniformly finite-propagation Palm class without
 creating a second ledger or proof authority. `RH-NATIVE-005` revision 1 is the
-single non-dispatchable successor draft around the source-forced
-infinite-propagation log-derivative equation. The remaining architecture delta
+single frozen Lane A target-refinement wave around the source-forced
+infinite-propagation log-derivative equation; its prospective Lanes B through D
+remain non-dispatchable until a separately audited revision. The remaining architecture delta
 is mathematical, not software: no proof object
 discharges the first dependency gap, and the system has not yet been exercised
 by a second theorem project.
