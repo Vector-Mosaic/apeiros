@@ -105,8 +105,8 @@ independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign Contract v2 now extends the existing packet and
 validator in place with route-relative transfer, prospective-prediction, lane
 input, and closeout coherence; it creates no second ledger or proof authority.
-`RH-NATIVE-004` is migrated under that contract but remains a non-dispatchable
-target-refinement draft around the two-sided finite-propagation Palm class. The
-remaining architecture delta is mathematical, not software: no proof object
+`RH-NATIVE-004` is frozen under that contract for native dispatch around the
+two-sided finite-propagation Palm class. The remaining architecture delta is
+mathematical, not software: no proof object
 discharges the first dependency gap, and the system has not yet been exercised
 by a second theorem project.
