@@ -9,7 +9,7 @@
 | Owning system index | `docs/systems/mathematical_research/INDEX.md` | node_listed_in_index | scope_authority | Routes readers to the canonical system docs and implementation. |
 | Upstream intent | `docs/north_star/Project_Charter_Mathematical_Research.md` | constrained_by | scope_authority | The charter sets purpose, non-goals, and epistemic invariants. |
 | Current implementation | `systems/mathematical_research/system.manifest.json`; `systems/mathematical_research/projects/riemann_hypothesis/research_state.json`; `systems/mathematical_research/packages/research_core/` | evidence_for | current_truth | Tracked manifests, state, and code establish what exists now. |
-| Active campaign | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | depends_on | current_truth | The single active packet freezes the current baseline and native research lanes without owning mathematical verdicts. |
+| Active campaign | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | depends_on | current_truth | The single active packet owns the current draft-or-frozen lane portfolio without owning mathematical verdicts. |
 | Current status / behavior | `docs/systems/mathematical_research/Status.md`; `docs/systems/mathematical_research/Behavior.md` | evidence_for | current_truth | Status and behavior distinguish current implementation from target design. |
 | Contracts / data | `docs/systems/mathematical_research/Contracts.md`; `docs/systems/mathematical_research/Data.md`; `systems/mathematical_research/contracts/schemas/research_state.schema.json` | constrained_by | current_truth | Contracts and schema constrain the state plane. |
 | Verification | `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/verification.manifest.json` | evidence_for | current_truth | Verification targets test structural and epistemic invariants. |
@@ -79,9 +79,10 @@ docs explain system-wide current truth; they do not duplicate every claim.
 ## Current implementation delta
 
 As of 2026-07-13, all six planes have an initial tracked implementation for the
-RH project. The first two native campaigns have been dispatched, independently
-synthesized, and closed into canonical claims, gates, and tracked receipts.
-Their `RH-NATIVE-003` successor is frozen for native dispatch. The remaining
-architecture delta is
-mathematical, not software: no proof object discharges the first dependency
-gap, and the system has not yet been exercised by a second theorem project.
+RH project. The first three native campaigns have been dispatched,
+independently synthesized, and closed into canonical claims, gates, and
+tracked receipts. `RH-NATIVE-004` is a non-dispatchable target-refinement draft
+around the remaining two-sided finite-propagation Palm class. The remaining
+architecture delta is mathematical, not software: no proof object discharges
+the first dependency gap, and the system has not yet been exercised by a
+second theorem project.

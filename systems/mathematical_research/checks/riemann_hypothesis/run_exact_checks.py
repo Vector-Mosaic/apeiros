@@ -9,6 +9,7 @@ import sympy
 import check_audit_extensions
 import check_native_campaign_001
 import check_native_campaign_002
+import check_native_campaign_003
 import check_symbolic_identities
 
 
@@ -19,6 +20,7 @@ def main() -> None:
     check_audit_extensions.main()
     check_native_campaign_001.main()
     check_native_campaign_002.main()
+    check_native_campaign_003.main()
     print("\nExact suite complete. No all-order or RH conclusion is licensed.")
 
 
