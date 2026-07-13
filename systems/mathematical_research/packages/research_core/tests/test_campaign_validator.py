@@ -166,8 +166,12 @@ class CampaignValidatorTests(unittest.TestCase):
         )
 
     def test_portfolio_heading_must_match_control_lane_title(self) -> None:
+        lane_a = next(
+            lane for lane in self.control["lanes"] if lane["lane_id"] == "lane.A"
+        )
+        expected_heading = f"### Lane A: {lane_a['title']}"
         markdown = self.markdown.replace(
-            "### Lane A: Palm-native constructive contraction certificate",
+            expected_heading,
             "### Lane A: Contradictory title",
             1,
         )
