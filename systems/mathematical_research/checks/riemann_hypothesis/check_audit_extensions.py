@@ -434,6 +434,63 @@ def score_shape_property_class_obstruction() -> None:
     )
 
 
+def theta_row_package_obstruction() -> None:
+    t, s = sp.symbols("t s", nonnegative=True)
+    atomic_t = sp.Rational(8, 3) * t**4
+    atomic_s = sp.Rational(8, 3) * s**4
+    zero_mode_defect = 4 * (t**2 - s**2) ** 2
+    symmetrized_pair = sp.expand(
+        sp.Rational(1, 2) * (atomic_t + atomic_s - zero_mode_defect)
+    )
+    assert_zero(
+        "theta row Q=x pair residual",
+        symmetrized_pair
+        - (4 * t**2 * s**2 - sp.Rational(2, 3) * (t**4 + s**4)),
+    )
+
+    alpha = (
+        (sp.Rational(1, 3), sp.Integer(1)),
+        (sp.Rational(2, 3), sp.Integer(2)),
+    )
+    beta = (
+        (sp.Rational(3, 5), sp.Rational(1, 2)),
+        (sp.Rational(2, 5), sp.Integer(3)),
+    )
+    direct = sum(
+        left_weight
+        * right_weight
+        * symmetrized_pair.subs({t: left_value, s: right_value})
+        for left_weight, left_value in alpha
+        for right_weight, right_value in beta
+    )
+    mu2_alpha = sum(weight * value**2 for weight, value in alpha)
+    mu4_alpha = sum(weight * value**4 for weight, value in alpha)
+    mu2_beta = sum(weight * value**2 for weight, value in beta)
+    mu4_beta = sum(weight * value**4 for weight, value in beta)
+    assert_zero(
+        "theta row cross-law moment formula",
+        direct
+        - (
+            4 * mu2_alpha * mu2_beta
+            - sp.Rational(2, 3) * (mu4_alpha + mu4_beta)
+        ),
+    )
+
+    mu2_n, mu4_n, mu2, mu4, package_weight = sp.symbols(
+        "mu2_n mu4_n mu2 mu4 package_weight", positive=True
+    )
+    row_bracket = 4 * mu2_n * mu2 - sp.Rational(2, 3) * (mu4_n + mu4)
+    assert_zero(
+        "theta row large-index limiting bracket",
+        row_bracket.subs({mu2_n: 0, mu4_n: 0}) + sp.Rational(2, 3) * mu4,
+    )
+    assert_zero(
+        "escaping-index package limiting quadratic",
+        (package_weight * row_bracket).subs({mu2_n: 0, mu4_n: 0})
+        + sp.Rational(2, 3) * package_weight * mu4,
+    )
+
+
 def main() -> None:
     repeated_zero_defect()
     fourier_interval_features()
@@ -445,6 +502,7 @@ def main() -> None:
     averaged_operator_reduction()
     block_kernel_shift_and_modular_obstructions()
     score_shape_property_class_obstruction()
+    theta_row_package_obstruction()
     print("\nAll audit extension checks passed.")
     print("These are exact finite checks, not an all-order theorem or RH proof.")
 
