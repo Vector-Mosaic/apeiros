@@ -70,7 +70,11 @@ class CampaignValidatorTests(unittest.TestCase):
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
         self.assertEqual(result.counts["campaign_lanes"], 4)
         self.assertEqual(result.counts["campaign_revision"], 1)
-        self.assertEqual(result.counts["campaign_transfer_entries"], 26)
+        self.assertEqual(
+            result.counts["campaign_transfer_entries"],
+            len(self.control["supporting_claim_refs"])
+            + len(self.control["required_counterexample_refs"]),
+        )
         self.assertEqual(result.counts["campaign_predictions"], 1)
 
     def test_schema_v2_and_discovery_context_shape_are_fixed(self) -> None:
@@ -114,12 +118,13 @@ class CampaignValidatorTests(unittest.TestCase):
 
     def test_unproved_target_cannot_become_a_mandatory_claim_input(self) -> None:
         control = copy.deepcopy(self.control)
-        control["supporting_claim_refs"].remove("claim.C-21")
+        replaced_ref = control["supporting_claim_refs"][0]
+        control["supporting_claim_refs"].remove(replaced_ref)
         control["supporting_claim_refs"].append("claim.T-001")
         entry = next(
             item
             for item in control["discovery_context"]["transfer_audit"]
-            if item["ref"] == "claim.C-21"
+            if item["ref"] == replaced_ref
         )
         entry.update(
             {
@@ -192,7 +197,7 @@ class CampaignValidatorTests(unittest.TestCase):
         invalid = copy.deepcopy(valid)
         invalid["discovery_context"]["no_prediction_reason"] = None
         invalid["lanes"][0]["prediction_role"] = {
-            "prediction_ref": "prediction.RH-NATIVE-004.missing",
+            "prediction_ref": f"prediction.{self.control['campaign_id']}.missing",
             "test_role": "context_only",
             "basis": "invalid assignment",
         }

@@ -100,13 +100,13 @@ docs explain system-wide current truth; they do not duplicate every claim.
 ## Current implementation delta
 
 As of 2026-07-13, all six planes have an initial tracked implementation for the
-RH project. The first three native campaigns have been dispatched,
+RH project. The first four native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
-tracked receipts. Campaign Contract v2 now extends the existing packet and
-validator in place with route-relative transfer, prospective-prediction, lane
-input, and closeout coherence; it creates no second ledger or proof authority.
-`RH-NATIVE-004` is frozen under that contract for native dispatch around the
-two-sided finite-propagation Palm class. The remaining architecture delta is
-mathematical, not software: no proof object
+tracked receipts. Campaign 004 was the first complete Campaign Contract v2
+exercise; it closed the uniformly finite-propagation Palm class without
+creating a second ledger or proof authority. `RH-NATIVE-005` revision 1 is the
+single non-dispatchable successor draft around the source-forced
+infinite-propagation log-derivative equation. The remaining architecture delta
+is mathematical, not software: no proof object
 discharges the first dependency gap, and the system has not yet been exercised
 by a second theorem project.
