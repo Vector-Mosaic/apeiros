@@ -81,6 +81,7 @@ docs explain system-wide current truth; they do not duplicate every claim.
 As of 2026-07-13, all six planes have an initial tracked implementation for the
 RH project. The first native campaign has been dispatched, independently
 synthesized, and closed into canonical claims, gates, and a tracked receipt;
-its successor packet is a draft. The remaining architecture delta is
+its `RH-NATIVE-002` successor packet is frozen for native dispatch. The
+remaining architecture delta is
 mathematical, not software: no proof object discharges the first dependency
 gap, and the system has not yet been exercised by a second theorem project.

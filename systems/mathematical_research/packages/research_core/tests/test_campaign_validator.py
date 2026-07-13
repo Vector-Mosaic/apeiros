@@ -167,7 +167,7 @@ class CampaignValidatorTests(unittest.TestCase):
 
     def test_portfolio_heading_must_match_control_lane_title(self) -> None:
         markdown = self.markdown.replace(
-            "### Lane A: Palm midpoint-to-contrast contraction",
+            "### Lane A: Palm-native constructive contraction certificate",
             "### Lane A: Contradictory title",
             1,
         )
