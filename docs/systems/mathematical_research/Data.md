@@ -8,6 +8,7 @@
 |---|---|---|---|---|
 | Owning system index | `docs/systems/mathematical_research/INDEX.md` | node_listed_in_index | scope_authority | Routes data ownership through the system entrypoint. |
 | Canonical state | `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` | evidence_for | current_truth | This tracked document owns structured RH research state. |
+| Active campaign packet | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | evidence_for | current_truth | This tracked document owns the current campaign instance, not mathematical truth. |
 | Data contract | `systems/mathematical_research/contracts/schemas/research_state.schema.json`; `docs/systems/mathematical_research/Contracts.md` | constrained_by | current_truth | Schema and contract define record families and versioning. |
 | Migration runbook | `docs/systems/mathematical_research/Operations/Migrations.md` | depends_on | current_truth | Migrations govern future state-version changes. |
 | Artifact policy | `docs/instructions/repo_organization/artifacts_policy_v1.md`; `artifacts/README.md` | constrained_by | policy_authority | Repo policy keeps generated and raw research material non-authoritative. |
@@ -25,6 +26,14 @@ The transaction boundary is the whole document. A dependency, verdict,
 citation, or target edit must leave every cross-reference valid in the same
 change.
 
+## Active operational data
+
+The single tracked campaign packet freezes current coordination data: baseline
+hashes, method lanes, budgets, gates, and ignored output paths. It references
+canonical IDs but does not copy or replace their mathematical definitions. The
+packet is overwritten between completed campaigns; Git history and tracked
+receipts retain provenance.
+
 ## Documentation data
 
 Canonical long-form system intent and current truth live under
@@ -33,10 +42,12 @@ point-in-time evidence summary; it does not replace current state.
 
 ## Non-authoritative data
 
-Raw ZIPs, extracted assistant working notes, prompts, full reports, assembly
-logs, virtual environments, caches, and generated check output remain ignored
-under `artifacts/**` or local environment paths. They may be cited by a
-SHA-256 record but cannot be loaded as canonical state.
+Raw ZIPs, extracted assistant working notes, prompts, full reports, campaign
+discovery cards, assembly logs, virtual environments, caches, and generated
+check output remain ignored under `artifacts/**` or local environment paths.
+They may be cited by a SHA-256 record but cannot be loaded as canonical state.
+Campaign closeout must dispose every atomic result before any independently
+audited subset is promoted into a tracked receipt or transactional state edit.
 
 The initial bundle ZIP hash is:
 

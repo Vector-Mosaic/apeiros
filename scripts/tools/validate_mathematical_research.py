@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate tracked mathematical research state and epistemic invariants."""
+"""Validate tracked mathematical research state and active campaign control."""
 
 from __future__ import annotations
 
@@ -11,11 +11,7 @@ from typing import Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = (
-    REPO_ROOT
-    / "systems"
-    / "mathematical_research"
-    / "packages"
-    / "research_core"
+    REPO_ROOT / "systems" / "mathematical_research" / "packages" / "research_core"
 )
 for import_root in (REPO_ROOT, PACKAGE_ROOT):
     if str(import_root) not in sys.path:
@@ -29,18 +25,25 @@ from repo_platform.tooling.tool_handshake import (  # noqa: E402
     tool_result_payload,
     tool_usage_payload,
 )
+from research_core.campaign_validator import validate_campaign_file  # noqa: E402
 from research_core.validator import validate_file  # noqa: E402
 
 
 TOOL_ID = "tool.validator.mathematical_research"
 ENTRYPOINT = "python scripts/tools/validate_mathematical_research.py"
-DEFAULT_STATE = "systems/mathematical_research/projects/riemann_hypothesis/research_state.json"
+DEFAULT_STATE = (
+    "systems/mathematical_research/projects/riemann_hypothesis/research_state.json"
+)
+DEFAULT_CAMPAIGN = (
+    "docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md"
+)
+DEFAULT_PROTOCOL = "docs/systems/mathematical_research/Operations/Research_Protocol.md"
 
 
 def _usage_payload() -> dict[str, object]:
     return tool_usage_payload(
         tool_id=TOOL_ID,
-        purpose="Validate canonical theorem DAG, claim, provenance, and counterexample state.",
+        purpose="Validate canonical theorem state and the single active research campaign packet.",
         entrypoint=ENTRYPOINT,
         safe_first_calls=[
             {"label": "usage", "cmd": ENTRYPOINT},
@@ -49,11 +52,31 @@ def _usage_payload() -> dict[str, object]:
         ],
         verbs=[
             ToolVerb("usage", "none", "Return the compact read-only tool contract."),
-            ToolVerb("validate", "repo read-only", "Validate one tracked research-state document."),
+            ToolVerb(
+                "validate",
+                "repo read-only",
+                "Validate tracked research state, active campaign, or both.",
+            ),
         ],
         selectors=[
-            ToolSelector("--root", False, "Repo root; defaults to the current directory."),
-            ToolSelector("--state", False, f"Repo-relative state path; defaults to {DEFAULT_STATE}."),
+            ToolSelector(
+                "--root", False, "Repo root; defaults to the current directory."
+            ),
+            ToolSelector(
+                "--state",
+                False,
+                f"Repo-relative state path; defaults to {DEFAULT_STATE}.",
+            ),
+            ToolSelector(
+                "--campaign",
+                False,
+                f"Repo-relative packet path; defaults to {DEFAULT_CAMPAIGN}.",
+            ),
+            ToolSelector(
+                "--scope",
+                False,
+                "Validation surface: all, state, or campaign; defaults to all.",
+            ),
         ],
         output_formats=["text", "json"],
         side_effects={
@@ -66,7 +89,10 @@ def _usage_payload() -> dict[str, object]:
         },
         examples=[
             {"label": "Usage JSON", "cmd": f"{ENTRYPOINT} usage --format json"},
-            {"label": "Validate RH state", "cmd": f"{ENTRYPOINT} validate --root ."},
+            {
+                "label": "Validate RH authority",
+                "cmd": f"{ENTRYPOINT} validate --root .",
+            },
             {
                 "label": "Validate JSON",
                 "cmd": f"{ENTRYPOINT} validate --root . --format json",
@@ -76,11 +102,12 @@ def _usage_payload() -> dict[str, object]:
             "docs/systems/mathematical_research/Contracts.md",
             "docs/systems/mathematical_research/Testing.md",
             "docs/systems/mathematical_research/Operations/Research_Protocol.md",
+            "docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md",
         ],
         errors=[
             {
                 "code": "mathematical_research_state_invalid",
-                "meaning": "The tracked state is malformed or violates a dependency/epistemic invariant.",
+                "meaning": "Tracked state or active campaign violates a structural, dependency, or epistemic invariant.",
             }
         ],
     )
@@ -120,35 +147,70 @@ def _extract_verb(argv: list[str]) -> tuple[str, list[str]]:
     return "validate", normalized
 
 
-def _resolve_state(root: Path, raw_path: str) -> Path:
+def _resolve_path(root: Path, raw_path: str) -> Path:
     candidate = Path(raw_path)
     if candidate.is_absolute():
         return candidate.resolve()
     return (root / candidate).resolve()
 
 
-def run_validate(root: Path, state_path: Path, *, output_format: str) -> int:
-    result = validate_file(state_path)
+def _repo_path(root: Path, path: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def run_validate(
+    root: Path,
+    state_path: Path,
+    campaign_path: Path,
+    *,
+    scope: str,
+    output_format: str,
+) -> int:
+    results = []
+    if scope in {"all", "state"}:
+        results.append(validate_file(state_path))
+    if scope in {"all", "campaign"}:
+        protocol_path = _resolve_path(root, DEFAULT_PROTOCOL)
+        results.append(
+            validate_campaign_file(
+                campaign_path,
+                state_path,
+                protocol_path,
+                state_repo_path=_repo_path(root, state_path),
+                protocol_repo_path=_repo_path(root, protocol_path),
+            )
+        )
+    findings = tuple(item for result in results for item in result.findings)
+    errors = tuple(item for item in findings if item.severity == "ERROR")
+    counts: dict[str, int] = {}
+    for result in results:
+        counts.update(result.counts)
     summary = (
-        f"FAILED: {len(result.errors)} mathematical research state error(s)."
-        if result.errors
+        f"FAILED: {len(errors)} mathematical research validation error(s)."
+        if errors
         else (
-            "OK: mathematical research state validated "
-            f"({result.counts.get('claims', 0)} claims, "
-            f"{result.counts.get('counterexamples', 0)} counterexamples, "
-            f"{result.counts.get('dag_edges', 0)} DAG edges)."
+            "OK: mathematical research authority validated "
+            f"(scope={scope}, {counts.get('claims', 0)} claims, "
+            f"{counts.get('counterexamples', 0)} counterexamples, "
+            f"{counts.get('dag_edges', 0)} DAG edges, "
+            f"{counts.get('campaign_lanes', 0)} campaign lanes)."
         )
     )
     payload = tool_result_payload(
         tool_id=TOOL_ID,
         verb="validate",
-        status="error" if result.errors else "ok",
+        status="error" if errors else "ok",
         summary=summary,
         data={
             "repo_root": str(root),
+            "scope": scope,
             "state_path": str(state_path),
-            "counts": dict(result.counts),
-            "findings": [item.to_dict() for item in result.findings],
+            "campaign_path": str(campaign_path),
+            "counts": counts,
+            "findings": [item.to_dict() for item in findings],
         },
         errors=[
             {
@@ -156,11 +218,11 @@ def run_validate(root: Path, state_path: Path, *, output_format: str) -> int:
                 "message": item.message,
                 "path": item.location,
             }
-            for item in result.errors
+            for item in errors
         ],
     )
     emit_payload(payload, output_format=output_format, stream=sys.stdout)
-    return 1 if result.errors else 0
+    return 1 if errors else 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -175,7 +237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     _verb, arg_tokens = _extract_verb(raw_argv)
     parser = argparse.ArgumentParser(
-        description="Validate tracked mathematical research state."
+        description="Validate tracked mathematical research state and active campaign."
     )
     parser.add_argument("--root", default=".", help="Repo root (default: .)")
     parser.add_argument(
@@ -184,13 +246,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Repo-relative or absolute research-state path.",
     )
     parser.add_argument(
+        "--campaign",
+        default=DEFAULT_CAMPAIGN,
+        help="Repo-relative or absolute active-campaign packet path.",
+    )
+    parser.add_argument(
+        "--scope",
+        choices=("all", "state", "campaign"),
+        default="all",
+        help="Validation surface (default: all).",
+    )
+    parser.add_argument(
         "--format", choices=("text", "json"), default="text", help="Output format."
     )
     parser.add_argument("--json", action="store_true", help="Alias for --format json.")
     args = parser.parse_args(arg_tokens)
     root = Path(args.root).resolve()
     output_format = normalize_format(args.format, json_alias=args.json)
-    return run_validate(root, _resolve_state(root, args.state), output_format=output_format)
+    return run_validate(
+        root,
+        _resolve_path(root, args.state),
+        _resolve_path(root, args.campaign),
+        scope=args.scope,
+        output_format=output_format,
+    )
 
 
 if __name__ == "__main__":

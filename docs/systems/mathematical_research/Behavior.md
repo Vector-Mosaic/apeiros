@@ -8,7 +8,8 @@
 |---|---|---|---|---|
 | Owning system index | `docs/systems/mathematical_research/INDEX.md` | node_listed_in_index | scope_authority | Routes current behavior through the canonical system docs. |
 | Machine state | `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` | constrained_by | current_truth | The state document is the input consumed by current validation behavior. |
-| CLI implementation | `scripts/tools/validate_mathematical_research.py`; `systems/mathematical_research/packages/research_core/research_core/validator.py` | evidence_for | current_truth | The wrapper and package implement the observable validator behavior. |
+| Active campaign | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | constrained_by | current_truth | The packet controls the current native discovery wave without owning proof state. |
+| CLI implementation | `scripts/tools/validate_mathematical_research.py`; `systems/mathematical_research/packages/research_core/research_core/validator.py`; `systems/mathematical_research/packages/research_core/research_core/campaign_validator.py` | evidence_for | current_truth | The wrapper and package implement the observable state and campaign validation behavior. |
 | Contracts | `docs/systems/mathematical_research/Contracts.md`; `systems/mathematical_research/contracts/schemas/research_state.schema.json` | constrained_by | current_truth | Contracts define accepted state and result semantics. |
 | Testing | `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/verification.manifest.json` | evidence_for | current_truth | Tests and targets prove the described read-only behavior. |
 
@@ -22,10 +23,11 @@ python scripts/tools/validate_mathematical_research.py usage --format json
 python scripts/tools/validate_mathematical_research.py validate --root .
 ```
 
-No arguments and `usage` return a zero-risk usage contract. `validate` loads one
-tracked research-state JSON document and returns text or a standard JSON result
-envelope. The default is the RH project state; `--state` can select another
-repo-relative or absolute document for review and tests.
+No arguments and `usage` return a zero-risk usage contract. By default,
+`validate` loads the RH research-state JSON document and the one active campaign
+packet, then returns text or a standard JSON result envelope. `--scope
+state|campaign|all`, `--state`, and `--campaign` support targeted review without
+creating another validation entrypoint.
 
 ## Validation behavior
 
@@ -39,9 +41,28 @@ The validator checks:
 - all-order exclusions for finite/numerical evidence
 - candidate-bridge implications and blocked dependency propagation
 - SHA-256 syntax and audit receipt references
+- active-campaign target/gap/obligation reference agreement
+- frozen state/protocol hashes and lifecycle fields
+- artifact-only worker paths, unique lane routing, and serial promotion authority
+- fixed outcome/evidence vocabularies, no-inference search failure, and survivor review gates
 
 Failures are accumulated so one run exposes the full deterministic defect set.
 The tool performs no network access and writes no file.
+
+## Campaign behavior
+
+The coordinator updates the single packet only between waves, validates and
+commits it, then freezes one revision before dispatch. Native workers receive
+one lane ID, record the dispatch commit and packet SHA-256, read canonical
+inputs, and write one discovery card under the lane's ignored artifact path.
+They do not edit state, docs, receipts, commits, or verdicts.
+
+After discovery, the coordinator applies cheap gates serially. A concrete
+survivor is frozen in a new revision for blind rederivation, analytic-legality,
+both-channel, and falsification review. Synthesis may recommend a promotion but
+cannot mutate canonical truth without a separate independent audit.
+Campaign completion creates a tracked closeout receipt and atomically replaces
+the active packet; there is no persistent `complete` packet status.
 
 ## Research-check behavior
 
@@ -54,6 +75,8 @@ conclusions. Neither route mutates canonical state.
 
 - Invalid JSON, missing state, unresolved references, or violated epistemic
   gates return nonzero.
+- Missing campaign control, baseline hash drift, lane path escape, or campaign
+  contract drift returns nonzero before worker dispatch.
 - Missing SymPy/mpmath affects only the optional full diagnostic target; install
   the pinned research requirements in an ignored environment.
 - A failing research calculation must be investigated and audited before any

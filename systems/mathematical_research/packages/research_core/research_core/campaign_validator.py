@@ -1,0 +1,630 @@
+"""Validation for the single active Mathematical Research campaign packet.
+
+The packet is operational coordination state, not mathematical proof state.
+This module deliberately validates only frozen baseline, authority, routing,
+and result-contract invariants.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path, PurePosixPath
+from typing import Any, Mapping
+
+from .campaign_contract import (
+    ALLOWED_STATUSES,
+    CANONICAL_STATUS_PATH,
+    COMMIT_RE,
+    DuplicateKeyError,
+    EXPECTED_CARD_FIELDS,
+    EXPECTED_CHEAP_GATES,
+    EXPECTED_EVIDENCE_GRADES,
+    EXPECTED_OUTCOME_CLASSES,
+    EXPECTED_REVIEW_ROLES,
+    HASH_BOUND_STATUSES,
+    LANE_KEYS,
+    REQUIRED_HEADINGS,
+    SHA256_RE,
+    TOP_LEVEL_KEYS,
+    error as _error,
+    extract_campaign_control,
+    forbidden_key_locations as _forbidden_key_locations,
+    outside_fence_headings as _outside_fence_headings,
+    unique_json_object as _unique_json_object,
+)
+from .validator import Finding, ValidationResult
+
+
+def _string_list(value: Any, location: str, findings: list[Finding]) -> list[str]:
+    if not isinstance(value, list) or not all(
+        isinstance(item, str) and item.strip() for item in value
+    ):
+        _error(findings, location, "must be an array of non-empty strings")
+        return []
+    if len(value) != len(set(value)):
+        _error(findings, location, "must not contain duplicate values")
+    return list(value)
+
+
+def _require_string(
+    record: Mapping[str, Any], key: str, location: str, findings: list[Finding]
+) -> str:
+    value = record.get(key)
+    if not isinstance(value, str) or not value.strip():
+        _error(findings, f"{location}.{key}", "must be a non-empty string")
+        return ""
+    return value
+
+
+def _record_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _validate_relative_artifact_path(
+    raw_path: str, root: str, location: str, findings: list[Finding]
+) -> None:
+    if "\\" in raw_path or re.match(r"^[A-Za-z]:", raw_path):
+        _error(findings, location, "must be a repo-relative POSIX path")
+        return
+    path = PurePosixPath(raw_path)
+    if path.is_absolute() or ".." in path.parts:
+        _error(findings, location, "must not be absolute or escape with '..'")
+        return
+    prefix = root.rstrip("/") + "/"
+    if not raw_path.startswith(prefix):
+        _error(findings, location, f"must be beneath artifact_root {root}")
+
+
+def _state_indexes(
+    state: Mapping[str, Any],
+) -> tuple[set[str], set[str], set[str]]:
+    refs: set[str] = set()
+    counterexamples: set[str] = set()
+    active_counterexamples: set[str] = set()
+    for family in (
+        "canonical_objects",
+        "obligations",
+        "claims",
+        "sources",
+        "audit_receipts",
+    ):
+        for item in _record_list(state.get(family)):
+            if isinstance(item, Mapping) and isinstance(item.get("id"), str):
+                refs.add(item["id"])
+    dag = state.get("dag", {})
+    if isinstance(dag, Mapping):
+        for family in ("nodes", "edges"):
+            for item in _record_list(dag.get(family)):
+                if isinstance(item, Mapping) and isinstance(item.get("id"), str):
+                    refs.add(item["id"])
+    for item in _record_list(state.get("counterexamples")):
+        if isinstance(item, Mapping) and isinstance(item.get("id"), str):
+            refs.add(item["id"])
+            counterexamples.add(item["id"])
+            if item.get("status") == "active":
+                active_counterexamples.add(item["id"])
+    return refs, counterexamples, active_counterexamples
+
+
+def validate_campaign(
+    control: Mapping[str, Any],
+    state: Mapping[str, Any],
+    *,
+    state_sha256: str,
+    protocol_sha256: str,
+    markdown_text: str,
+    expected_state_path: str,
+    expected_protocol_path: str,
+) -> ValidationResult:
+    """Validate one parsed active-campaign control object."""
+
+    findings: list[Finding] = []
+    unknown = set(control) - TOP_LEVEL_KEYS
+    missing = TOP_LEVEL_KEYS - set(control)
+    for key in sorted(unknown):
+        _error(findings, f"campaign.control.{key}", "unknown campaign-control key")
+    for key in sorted(missing):
+        _error(
+            findings,
+            "campaign.control",
+            f"missing required campaign-control key: {key}",
+        )
+    for location in _forbidden_key_locations(control):
+        _error(
+            findings, location, "proof-state authority is forbidden in campaign control"
+        )
+
+    headings = _outside_fence_headings(markdown_text)
+    positions: list[int] = []
+    for heading in REQUIRED_HEADINGS:
+        count = headings.count(heading)
+        if count != 1:
+            _error(
+                findings,
+                "campaign.headings",
+                f"heading must occur exactly once: {heading}",
+            )
+        elif heading in headings:
+            positions.append(headings.index(heading))
+    if len(positions) == len(REQUIRED_HEADINGS) and positions != sorted(positions):
+        _error(findings, "campaign.headings", "required headings are out of order")
+
+    if control.get("campaign_schema_version") != 1:
+        _error(findings, "campaign.control.campaign_schema_version", "must equal 1")
+    if control.get("kind") != "mathematical_research_campaign":
+        _error(
+            findings,
+            "campaign.control.kind",
+            "must equal mathematical_research_campaign",
+        )
+    campaign_id = _require_string(control, "campaign_id", "campaign.control", findings)
+    revision = control.get("campaign_revision")
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        _error(
+            findings, "campaign.control.campaign_revision", "must be a positive integer"
+        )
+    status = control.get("campaign_status")
+    if status not in ALLOWED_STATUSES:
+        _error(
+            findings,
+            "campaign.control.campaign_status",
+            "has an unsupported lifecycle value",
+        )
+    _require_string(control, "campaign_wave", "campaign.control", findings)
+
+    project = state.get("project", {})
+    dag = state.get("dag", {})
+    if not isinstance(project, Mapping):
+        project = {}
+    if not isinstance(dag, Mapping):
+        dag = {}
+    comparisons = {
+        "project_ref": project.get("id"),
+        "first_dependency_gap_ref": dag.get("first_dependency_gap"),
+        "immediate_target_ref": dag.get("immediate_target"),
+    }
+    for field, expected in comparisons.items():
+        if control.get(field) != expected:
+            _error(
+                findings,
+                f"campaign.control.{field}",
+                f"must match canonical state value {expected}",
+            )
+    if control.get("immediate_target_ref") != project.get("active_target"):
+        _error(
+            findings,
+            "campaign.control.immediate_target_ref",
+            "must also match project.active_target",
+        )
+    if control.get("canonical_state_path") != expected_state_path:
+        _error(
+            findings,
+            "campaign.control.canonical_state_path",
+            "does not match the validated state path",
+        )
+    if control.get("protocol_path") != expected_protocol_path:
+        _error(
+            findings,
+            "campaign.control.protocol_path",
+            "does not match the validated protocol path",
+        )
+    if control.get("status_path") != CANONICAL_STATUS_PATH:
+        _error(
+            findings,
+            "campaign.control.status_path",
+            "must reference the canonical current-status document",
+        )
+
+    baseline_hash = control.get("baseline_state_sha256")
+    protocol_hash = control.get("baseline_protocol_sha256")
+    if not isinstance(baseline_hash, str) or not SHA256_RE.fullmatch(baseline_hash):
+        _error(
+            findings,
+            "campaign.control.baseline_state_sha256",
+            "must be a lowercase SHA-256",
+        )
+    elif status in HASH_BOUND_STATUSES and baseline_hash != state_sha256:
+        _error(
+            findings,
+            "campaign.control.baseline_state_sha256",
+            "does not match canonical state bytes",
+        )
+    if not isinstance(protocol_hash, str) or not SHA256_RE.fullmatch(protocol_hash):
+        _error(
+            findings,
+            "campaign.control.baseline_protocol_sha256",
+            "must be a lowercase SHA-256",
+        )
+    elif status in HASH_BOUND_STATUSES and protocol_hash != protocol_sha256:
+        _error(
+            findings,
+            "campaign.control.baseline_protocol_sha256",
+            "does not match research protocol bytes",
+        )
+    commit = control.get("baseline_state_commit")
+    if status != "draft" and (
+        not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit)
+    ):
+        _error(
+            findings,
+            "campaign.control.baseline_state_commit",
+            "must be a 40-character lowercase commit id",
+        )
+    elif (
+        status == "draft"
+        and commit is not None
+        and (not isinstance(commit, str) or not COMMIT_RE.fullmatch(commit))
+    ):
+        _error(
+            findings,
+            "campaign.control.baseline_state_commit",
+            "must be null or a 40-character lowercase commit id",
+        )
+
+    all_refs, counterexample_refs, active_counterexample_refs = _state_indexes(state)
+    obligations = _string_list(
+        control.get("required_obligation_refs"),
+        "campaign.control.required_obligation_refs",
+        findings,
+    )
+    if set(obligations) != {"obligation.B0", "obligation.B1"}:
+        _error(
+            findings,
+            "campaign.control.required_obligation_refs",
+            "must contain exactly obligation.B0 and obligation.B1",
+        )
+    supporting = _string_list(
+        control.get("supporting_claim_refs"),
+        "campaign.control.supporting_claim_refs",
+        findings,
+    )
+    counterexamples = _string_list(
+        control.get("required_counterexample_refs"),
+        "campaign.control.required_counterexample_refs",
+        findings,
+    )
+    for ref in obligations + supporting + counterexamples:
+        if ref not in all_refs:
+            _error(
+                findings,
+                "campaign.control.references",
+                f"unresolved canonical reference: {ref}",
+            )
+    if any(ref not in counterexample_refs for ref in counterexamples):
+        _error(
+            findings,
+            "campaign.control.required_counterexample_refs",
+            "every value must be a canonical counterexample id",
+        )
+    if set(counterexamples) != active_counterexample_refs:
+        _error(
+            findings,
+            "campaign.control.required_counterexample_refs",
+            "must exactly freeze every active canonical counterexample gate",
+        )
+
+    prohibited = _string_list(
+        control.get("prohibited_inputs"), "campaign.control.prohibited_inputs", findings
+    )
+    status_model = state.get("status_model", {})
+    if not isinstance(status_model, Mapping):
+        status_model = {}
+    canonical_prohibited = set(_record_list(status_model.get("prohibited_inputs")))
+    if set(prohibited) != canonical_prohibited:
+        _error(
+            findings,
+            "campaign.control.prohibited_inputs",
+            "must exactly freeze canonical prohibited inputs",
+        )
+    _string_list(
+        control.get("allowed_inputs"), "campaign.control.allowed_inputs", findings
+    )
+
+    if control.get("worker_write_scope") != "artifact_only":
+        _error(
+            findings, "campaign.control.worker_write_scope", "must equal artifact_only"
+        )
+    if (
+        control.get("promotion_authority")
+        != "serial_coordinator_only_after_independent_audit"
+    ):
+        _error(
+            findings,
+            "campaign.control.promotion_authority",
+            "must reserve promotion to audited serial synthesis",
+        )
+    artifact_root = _require_string(
+        control, "artifact_root", "campaign.control", findings
+    )
+    expected_artifact_root = (
+        f"artifacts/mathematical_research/campaigns/{campaign_id}/r{revision:03d}"
+        if campaign_id and isinstance(revision, int) and not isinstance(revision, bool)
+        else ""
+    )
+    if expected_artifact_root and artifact_root != expected_artifact_root:
+        _error(
+            findings,
+            "campaign.control.artifact_root",
+            "must be derived from campaign_id and revision",
+        )
+    _validate_relative_artifact_path(
+        artifact_root + "/probe",
+        artifact_root,
+        "campaign.control.artifact_root",
+        findings,
+    )
+
+    outcomes = set(
+        _string_list(
+            control.get("outcome_classes"), "campaign.control.outcome_classes", findings
+        )
+    )
+    if outcomes != EXPECTED_OUTCOME_CLASSES:
+        _error(
+            findings,
+            "campaign.control.outcome_classes",
+            "must match the fixed campaign outcome vocabulary",
+        )
+    grades = set(
+        _string_list(
+            control.get("evidence_grades"), "campaign.control.evidence_grades", findings
+        )
+    )
+    if grades != EXPECTED_EVIDENCE_GRADES:
+        _error(
+            findings,
+            "campaign.control.evidence_grades",
+            "must match the fixed evidence-grade vocabulary",
+        )
+    semantics = control.get("outcome_semantics")
+    if not isinstance(semantics, Mapping):
+        _error(findings, "campaign.control.outcome_semantics", "must be an object")
+    else:
+        if set(semantics) != {
+            "candidate_survives_initial_gates",
+            "structural_obstruction",
+            "no_result_within_budget",
+        }:
+            _error(
+                findings,
+                "campaign.control.outcome_semantics",
+                "must contain exactly the three protected outcome meanings",
+            )
+        if semantics.get("no_result_within_budget") != "no_mathematical_inference":
+            _error(
+                findings,
+                "campaign.control.outcome_semantics.no_result_within_budget",
+                "must make no mathematical inference",
+            )
+        if (
+            semantics.get("structural_obstruction")
+            != "general_proof_for_predefined_mechanism_class_required"
+        ):
+            _error(
+                findings,
+                "campaign.control.outcome_semantics.structural_obstruction",
+                "must require a quantified no-go proof",
+            )
+        if (
+            semantics.get("candidate_survives_initial_gates")
+            != "review_required_not_proved"
+        ):
+            _error(
+                findings,
+                "campaign.control.outcome_semantics.candidate_survives_initial_gates",
+                "must not be treated as a proof grade",
+            )
+    gates = set(
+        _string_list(
+            control.get("cheap_gate_ids"), "campaign.control.cheap_gate_ids", findings
+        )
+    )
+    if gates != EXPECTED_CHEAP_GATES:
+        _error(
+            findings,
+            "campaign.control.cheap_gate_ids",
+            "must match the permanent cheap-gate set",
+        )
+    if control.get("aggressive_review_trigger") != "candidate_survives_initial_gates":
+        _error(
+            findings,
+            "campaign.control.aggressive_review_trigger",
+            "must freeze a concrete surviving candidate before review",
+        )
+    review_roles = set(
+        _string_list(
+            control.get("required_review_roles"),
+            "campaign.control.required_review_roles",
+            findings,
+        )
+    )
+    if review_roles != EXPECTED_REVIEW_ROLES:
+        _error(
+            findings,
+            "campaign.control.required_review_roles",
+            "must match the four independent review roles",
+        )
+    card_fields = set(
+        _string_list(
+            control.get("discovery_card_fields"),
+            "campaign.control.discovery_card_fields",
+            findings,
+        )
+    )
+    if card_fields != EXPECTED_CARD_FIELDS:
+        _error(
+            findings,
+            "campaign.control.discovery_card_fields",
+            "must match the discovery-card contract",
+        )
+
+    lanes = control.get("lanes")
+    if not isinstance(lanes, list) or len(lanes) < 2:
+        _error(
+            findings, "campaign.control.lanes", "must contain at least two lane objects"
+        )
+        lanes = []
+    lane_ids: list[str] = []
+    methods: list[str] = []
+    outputs: list[str] = []
+    expected_lane_headings: list[str] = []
+    coordinator_count = 0
+    for index, lane in enumerate(lanes):
+        location = f"campaign.control.lanes[{index}]"
+        if not isinstance(lane, Mapping):
+            _error(findings, location, "must be an object")
+            continue
+        for key in sorted(set(lane) - LANE_KEYS):
+            _error(findings, f"{location}.{key}", "unknown lane key")
+        for key in sorted(LANE_KEYS - set(lane)):
+            _error(findings, location, f"missing required lane key: {key}")
+        lane_id = _require_string(lane, "lane_id", location, findings)
+        method = _require_string(lane, "method_class", location, findings)
+        output = _require_string(lane, "output_path", location, findings)
+        lane_ids.append(lane_id)
+        methods.append(method)
+        outputs.append(output)
+        title = lane.get("title")
+        if lane_id and isinstance(title, str) and title.strip():
+            expected_lane_headings.append(
+                f"### Lane {lane_id.rsplit('.', 1)[-1]}: {title}"
+            )
+        for key in (
+            "title",
+            "lane_kind",
+            "worker_role",
+            "research_question",
+            "non_overlap_boundary",
+            "novelty_requirement",
+            "smallest_discriminator",
+            "work_budget",
+        ):
+            _require_string(lane, key, location, findings)
+        for key in ("non_goals", "valuable_failure_outputs", "stop_conditions"):
+            _string_list(lane.get(key), f"{location}.{key}", findings)
+        if lane_id == control.get("coordinator_lane_id"):
+            coordinator_count += 1
+        if output:
+            _validate_relative_artifact_path(
+                output, artifact_root, f"{location}.output_path", findings
+            )
+    for values, label in (
+        (lane_ids, "lane_id"),
+        (methods, "method_class"),
+        (outputs, "output_path"),
+    ):
+        if len(values) != len(set(values)):
+            _error(
+                findings,
+                "campaign.control.lanes",
+                f"lane {label} values must be unique",
+            )
+    if coordinator_count != 1:
+        _error(
+            findings,
+            "campaign.control.coordinator_lane_id",
+            "must identify exactly one lane",
+        )
+    for heading in expected_lane_headings:
+        if headings.count(heading) != 1:
+            _error(
+                findings,
+                "campaign.headings",
+                f"control lane must have exactly one matching portfolio heading: {heading}",
+            )
+    for heading in (
+        "#### Assignment",
+        "#### Non-goals",
+        "#### Valuable failure output",
+        "#### Stop conditions",
+    ):
+        if headings.count(heading) != len(lanes):
+            _error(
+                findings,
+                "campaign.headings",
+                f"portfolio subsection count must equal lane count: {heading}",
+            )
+
+    return ValidationResult(
+        findings=tuple(findings),
+        counts={
+            "campaign_lanes": len(lanes),
+            "campaign_revision": revision if isinstance(revision, int) else 0,
+        },
+    )
+
+
+def validate_campaign_file(
+    packet_path: Path,
+    state_path: Path,
+    protocol_path: Path,
+    *,
+    state_repo_path: str,
+    protocol_repo_path: str,
+) -> ValidationResult:
+    """Load and validate the active Markdown campaign packet."""
+
+    try:
+        markdown_text = packet_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, OSError) as exc:
+        return ValidationResult(
+            (
+                Finding(
+                    "ERROR", str(packet_path), f"unable to load campaign packet: {exc}"
+                ),
+            ),
+            {},
+        )
+    control, extraction_findings = extract_campaign_control(markdown_text)
+    if control is None:
+        return ValidationResult(extraction_findings, {})
+    try:
+        state_bytes = state_path.read_bytes()
+        state = json.loads(
+            state_bytes.decode("utf-8"), object_pairs_hook=_unique_json_object
+        )
+    except (
+        FileNotFoundError,
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        DuplicateKeyError,
+    ) as exc:
+        return ValidationResult(
+            (
+                Finding(
+                    "ERROR", str(state_path), f"unable to load canonical state: {exc}"
+                ),
+            ),
+            {},
+        )
+    if not isinstance(state, Mapping):
+        return ValidationResult(
+            (Finding("ERROR", str(state_path), "canonical state must be an object"),),
+            {},
+        )
+    try:
+        protocol_bytes = protocol_path.read_bytes()
+    except (FileNotFoundError, OSError) as exc:
+        return ValidationResult(
+            (
+                Finding(
+                    "ERROR",
+                    str(protocol_path),
+                    f"unable to load research protocol: {exc}",
+                ),
+            ),
+            {},
+        )
+    result = validate_campaign(
+        control,
+        state,
+        state_sha256=hashlib.sha256(state_bytes).hexdigest(),
+        protocol_sha256=hashlib.sha256(protocol_bytes).hexdigest(),
+        markdown_text=markdown_text,
+        expected_state_path=state_repo_path,
+        expected_protocol_path=protocol_repo_path,
+    )
+    return ValidationResult(extraction_findings + result.findings, result.counts)
