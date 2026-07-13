@@ -114,14 +114,18 @@ Each wave follows this lifecycle:
 1. Validate and commit a frozen revision against byte-exact packet, state, and
    protocol hashes; every discovery card records the dispatch commit and packet
    SHA-256.
-2. Assign non-overlapping method lanes and unique ignored artifact paths.
-3. Let workers derive independently without canonical writes.
-4. Apply cheap authority, circularity, both-channel, all-order,
+2. Freeze one exact branch scope, a manual transfer audit, any honest
+   prospective predictions, and a complete closeout decision table.
+3. Assign non-overlapping method lanes, lane-specific canonical inputs, and
+   unique ignored artifact paths.
+4. Let workers derive independently without canonical writes.
+5. Apply cheap authority, transfer, circularity, both-channel, all-order,
    counterexample, target-strength, and analytic-legality gates.
-5. Freeze any surviving exact candidate in a new review revision.
-6. Review it through blind rederivation, analytic legality, both-channel reach,
+6. Freeze any surviving exact candidate in a new review revision.
+7. Review it through blind rederivation, analytic legality, both-channel reach,
    and dedicated falsification.
-7. Synthesize serially and independently audit before any promotion.
+8. Synthesize serially, dispose the frozen predictions and route decision, and
+   independently audit before any promotion.
 
 Frozen, running, and synthesis revisions are immutable inputs. Baseline drift
 makes affected outputs stale; it is not repaired silently during a wave.
@@ -152,6 +156,72 @@ At closeout, an audited receipt disposes every atomic result as promoted,
 merged, retained-unproved, duplicate, rejected, or no-result. Completion is not
 a persistent packet status: receipt creation, any audited state promotion, and
 replacement of the active packet occur in one transactional change.
+
+## Campaign discovery context
+
+Evidence transfer is a run-specific mathematical judgment, not a new claim
+verdict. Before dispatch, the coordinator must name the exact branch and
+classify each selected supporting claim and every active counterexample once:
+
+- `mandatory_input`: an exact object and hypothesis match supplies mathematics
+  the branch may use; a claim in this role must be active, independently
+  audited, and canonically usable;
+- `mandatory_gate`: an exact counterexample or restriction must be checked by
+  every affected lane; a claim used as a gate must meet the same audited-usable
+  condition;
+- `suggestive_only`: structural resemblance may inspire a test but supplies no
+  proof input;
+- `not_applicable_to_branch`: the result's exact scope does not meet this
+  branch's objects or hypotheses; and
+- `no_inference`: the cited material records search failure or other content
+  with no mathematical consequence.
+
+Every classification states its basis. Structural analogy is not an exact
+transfer. Two coordinate descriptions of the same form do not count as
+independent confirmation unless a separate theorem proves genuinely distinct
+inputs. Suggestive material cannot enter a derivation as established
+mathematics without a revised, independently audited transfer decision.
+
+Honest forgetting means routing irrelevant history out of the default lane
+context. It never deletes evidence, changes canonical lifecycle, weakens an
+active gate, or prevents a worker from following a canonical evidence reference
+needed to audit a mandatory item. The state remains mathematical authority;
+the campaign packet owns only this run's relevance decisions.
+
+Each lane receives explicit required and suggestive canonical references.
+Workers report whether they complied with those roles, how any prospective
+prediction fared, and the exact knowledge delta. Those reports are untrusted
+evidence until serial synthesis and independent audit; they cannot revise the
+transfer table, create a claim, or promote proof status.
+
+## Prospective predictions and route decisions
+
+A campaign may freeze a small number of predictions only before dispatch. Each
+prediction must identify its canonical basis, falsifiable statement, decisive
+discriminator, and the distinct meaning of confirmation, disconfirmation, and
+an inconclusive search. A campaign with no honest prediction must say why;
+inventing a vague or target-equivalent prediction is forbidden.
+
+Prediction outcomes never update proof status automatically. In particular,
+`no_result_within_budget` is always inconclusive and makes no mathematical
+inference. A closeout must follow the predeclared route table:
+
+- `candidate_survives_initial_gates` freezes the candidate for independent
+  review;
+- `structural_obstruction` triggers meta-synthesis before broadening the class;
+- `exact_partial_result` licenses continuation only through an independently
+  audited composition hook; and
+- `counterexample` is scope-classified during serial synthesis before it may
+  affect the route;
+- `invalid_or_circular` is rejected without route inference;
+- `duplicate_or_target_restatement` is merged or rejected without route
+  advancement; and
+- `no_result_within_budget` remains neutral and requires an explicit pause,
+  reframe, or justified continuation decision.
+
+Route decisions govern future campaign selection, not mathematical truth. They
+cannot change the sole target, a claim verdict, the theorem DAG, or dependency
+propagation without the ordinary canonical promotion process.
 
 ## Choosing the next target
 

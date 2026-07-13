@@ -43,7 +43,10 @@ DEFAULT_PROTOCOL = "docs/systems/mathematical_research/Operations/Research_Proto
 def _usage_payload() -> dict[str, object]:
     return tool_usage_payload(
         tool_id=TOOL_ID,
-        purpose="Validate canonical theorem state and the single active research campaign packet.",
+        purpose=(
+            "Validate canonical theorem state and the single active research "
+            "campaign's authority, transfer, prediction, lane, and closeout contract."
+        ),
         entrypoint=ENTRYPOINT,
         safe_first_calls=[
             {"label": "usage", "cmd": ENTRYPOINT},

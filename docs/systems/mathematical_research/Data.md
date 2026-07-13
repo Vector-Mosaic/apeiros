@@ -29,10 +29,13 @@ change.
 ## Active operational data
 
 The single tracked campaign packet freezes current coordination data: baseline
-hashes, method lanes, budgets, gates, and ignored output paths. It references
-canonical IDs but does not copy or replace their mathematical definitions. The
-packet is overwritten between completed campaigns; Git history and tracked
-receipts retain provenance.
+hashes, one campaign-local branch scope, route-relative transfer judgments,
+prospective predictions or an explicit waiver, a closeout table, method lanes,
+budgets, gates, and ignored output paths. It references canonical IDs but does
+not copy or replace their mathematical definitions. The transfer audit is a
+current-campaign view over canonical records, not a historical evidence shelf,
+branch database, or second ledger. The packet is overwritten between completed
+campaigns; Git history and tracked receipts retain provenance.
 
 ## Documentation data
 
@@ -46,6 +49,8 @@ Raw ZIPs, extracted assistant working notes, prompts, full reports, campaign
 discovery cards, assembly logs, virtual environments, caches, and generated
 check output remain ignored under `artifacts/**` or local environment paths.
 They may be cited by a SHA-256 record but cannot be loaded as canonical state.
+Worker-reported transfer compliance, prediction results, and knowledge deltas
+remain non-authoritative card data until independently audited and promoted.
 Campaign closeout must dispose every atomic result before any independently
 audited subset is promoted into a tracked receipt or transactional state edit.
 

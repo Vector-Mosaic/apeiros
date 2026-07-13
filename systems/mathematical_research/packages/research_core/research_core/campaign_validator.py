@@ -34,28 +34,13 @@ from .campaign_contract import (
     outside_fence_headings as _outside_fence_headings,
     unique_json_object as _unique_json_object,
 )
+from .campaign_discovery_validator import (
+    require_string as _require_string,
+    string_list as _string_list,
+    validate_discovery_context as _validate_discovery_context,
+    validate_lane_discovery_context as _validate_lane_discovery_context,
+)
 from .validator import Finding, ValidationResult
-
-
-def _string_list(value: Any, location: str, findings: list[Finding]) -> list[str]:
-    if not isinstance(value, list) or not all(
-        isinstance(item, str) and item.strip() for item in value
-    ):
-        _error(findings, location, "must be an array of non-empty strings")
-        return []
-    if len(value) != len(set(value)):
-        _error(findings, location, "must not contain duplicate values")
-    return list(value)
-
-
-def _require_string(
-    record: Mapping[str, Any], key: str, location: str, findings: list[Finding]
-) -> str:
-    value = record.get(key)
-    if not isinstance(value, str) or not value.strip():
-        _error(findings, f"{location}.{key}", "must be a non-empty string")
-        return ""
-    return value
 
 
 def _record_list(value: Any) -> list[Any]:
@@ -79,8 +64,9 @@ def _validate_relative_artifact_path(
 
 def _state_indexes(
     state: Mapping[str, Any],
-) -> tuple[set[str], set[str], set[str]]:
+) -> tuple[set[str], dict[str, Mapping[str, Any]], set[str], set[str]]:
     refs: set[str] = set()
+    claims: dict[str, Mapping[str, Any]] = {}
     counterexamples: set[str] = set()
     active_counterexamples: set[str] = set()
     for family in (
@@ -93,6 +79,8 @@ def _state_indexes(
         for item in _record_list(state.get(family)):
             if isinstance(item, Mapping) and isinstance(item.get("id"), str):
                 refs.add(item["id"])
+                if family == "claims":
+                    claims[item["id"]] = item
     dag = state.get("dag", {})
     if isinstance(dag, Mapping):
         for family in ("nodes", "edges"):
@@ -105,7 +93,7 @@ def _state_indexes(
             counterexamples.add(item["id"])
             if item.get("status") == "active":
                 active_counterexamples.add(item["id"])
-    return refs, counterexamples, active_counterexamples
+    return refs, claims, counterexamples, active_counterexamples
 
 
 def validate_campaign(
@@ -151,8 +139,8 @@ def validate_campaign(
     if len(positions) == len(REQUIRED_HEADINGS) and positions != sorted(positions):
         _error(findings, "campaign.headings", "required headings are out of order")
 
-    if control.get("campaign_schema_version") != 1:
-        _error(findings, "campaign.control.campaign_schema_version", "must equal 1")
+    if control.get("campaign_schema_version") != 2:
+        _error(findings, "campaign.control.campaign_schema_version", "must equal 2")
     if control.get("kind") != "mathematical_research_campaign":
         _error(
             findings,
@@ -263,7 +251,12 @@ def validate_campaign(
             "must be null or a 40-character lowercase commit id",
         )
 
-    all_refs, counterexample_refs, active_counterexample_refs = _state_indexes(state)
+    (
+        all_refs,
+        claim_records,
+        counterexample_refs,
+        active_counterexample_refs,
+    ) = _state_indexes(state)
     obligations = _string_list(
         control.get("required_obligation_refs"),
         "campaign.control.required_obligation_refs",
@@ -304,6 +297,16 @@ def validate_campaign(
             "campaign.control.required_counterexample_refs",
             "must exactly freeze every active canonical counterexample gate",
         )
+    transfer_roles, prediction_ids = _validate_discovery_context(
+        control.get("discovery_context"),
+        all_refs=all_refs,
+        claim_records=claim_records,
+        active_counterexample_refs=active_counterexample_refs,
+        supporting_refs=supporting,
+        counterexample_refs=counterexamples,
+        campaign_id=campaign_id,
+        findings=findings,
+    )
 
     prohibited = _string_list(
         control.get("prohibited_inputs"), "campaign.control.prohibited_inputs", findings
@@ -471,6 +474,9 @@ def validate_campaign(
     outputs: list[str] = []
     expected_lane_headings: list[str] = []
     coordinator_count = 0
+    consumed_mandatory_refs: set[str] = set()
+    assigned_prediction_refs: set[str] = set()
+    primary_prediction_counts: dict[str, int] = {}
     for index, lane in enumerate(lanes):
         location = f"campaign.control.lanes[{index}]"
         if not isinstance(lane, Mapping):
@@ -504,6 +510,19 @@ def validate_campaign(
             _require_string(lane, key, location, findings)
         for key in ("non_goals", "valuable_failure_outputs", "stop_conditions"):
             _string_list(lane.get(key), f"{location}.{key}", findings)
+        consumed, assigned, primary = _validate_lane_discovery_context(
+            lane,
+            location=location,
+            transfer_roles=transfer_roles,
+            prediction_ids=prediction_ids,
+            findings=findings,
+        )
+        consumed_mandatory_refs.update(consumed)
+        assigned_prediction_refs.update(assigned)
+        for prediction_ref in primary:
+            primary_prediction_counts[prediction_ref] = (
+                primary_prediction_counts.get(prediction_ref, 0) + 1
+            )
         if lane_id == control.get("coordinator_lane_id"):
             coordinator_count += 1
         if output:
@@ -527,6 +546,30 @@ def validate_campaign(
             "campaign.control.coordinator_lane_id",
             "must identify exactly one lane",
         )
+    mandatory_transfer_refs = {
+        ref
+        for ref, role in transfer_roles.items()
+        if role in {"mandatory_input", "mandatory_gate"}
+    }
+    for ref in sorted(mandatory_transfer_refs - consumed_mandatory_refs):
+        _error(
+            findings,
+            "campaign.control.lanes",
+            f"mandatory transfer item is not assigned to any lane: {ref}",
+        )
+    for prediction_ref in sorted(prediction_ids - assigned_prediction_refs):
+        _error(
+            findings,
+            "campaign.control.lanes",
+            f"prospective prediction is not assigned to any lane: {prediction_ref}",
+        )
+    for prediction_ref in sorted(prediction_ids):
+        if primary_prediction_counts.get(prediction_ref, 0) != 1:
+            _error(
+                findings,
+                "campaign.control.lanes",
+                f"prospective prediction must have exactly one primary discriminator lane: {prediction_ref}",
+            )
     for heading in expected_lane_headings:
         if headings.count(heading) != 1:
             _error(
@@ -552,6 +595,8 @@ def validate_campaign(
         counts={
             "campaign_lanes": len(lanes),
             "campaign_revision": revision if isinstance(revision, int) else 0,
+            "campaign_transfer_entries": len(transfer_roles),
+            "campaign_predictions": len(prediction_ids),
         },
     )
 

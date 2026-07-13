@@ -29,12 +29,14 @@ provenance artifacts.
    IDs for definitions, obligations, DAG nodes/edges, claims,
    counterexamples, sources, and audit receipts.
 3. **Campaign coordination plane** - one current packet freezes the canonical
-   baseline, decomposes the sole target into bounded method lanes, assigns
-   isolated artifact outputs, and defines discovery/review/closeout gates.
+   baseline, names the exact branch being tested, classifies how prior evidence
+   applies to that branch, freezes prospective predictions and route decisions,
+   decomposes the sole target into bounded method lanes, assigns isolated
+   artifact outputs, and defines discovery/review/closeout gates.
 4. **Validation plane** - a standard-library package checks shape,
    cross-references, sole-gap/target invariants, prohibited proof inputs, and
-   proof-strength restrictions, plus the campaign's hash, authority, and path
-   boundaries.
+   proof-strength restrictions, plus the campaign's hash, authority, path,
+   evidence-transfer, prediction, lane-input, and closeout boundaries.
 5. **Diagnostic plane** - pinned exact symbolic and high-precision numerical
    checks reproduce bounded calculations. They cannot update claim verdicts.
 6. **Artifact plane** - raw bundles, model drafts, environments, logs, and
@@ -55,6 +57,17 @@ docs explain system-wide current truth; they do not duplicate every claim.
   not wrapped or shared.
 - Native subagents specialize the repo's existing investigation and verification
   archetypes. The campaign packet is not another orchestrator or runner.
+- Evidence transfer is campaign-relative. Canonical claims and counterexamples
+  continue to own their mathematical meaning; the campaign packet records only
+  whether and why they are mandatory, suggestive, inapplicable, or
+  non-inferential for the current branch.
+- The three discovery-context shelves are derived views, not another ledger:
+  baseline and mandatory inputs are loaded, suggestive material is explicitly
+  non-probative, and inapplicable or no-inference material stays searchable but
+  outside default lane context.
+- Branch IDs are stable semantic route identifiers reused across campaigns only
+  when the exact objects and hypotheses match. They remain packet metadata, not
+  canonical theorem identities or a second branch registry.
 - Repo Reader or Protocol Runner may later consume or execute a frozen lane by
   reference, but they do not own statements, verdicts, proof propagation, or a
   translated campaign copy.
@@ -67,6 +80,14 @@ docs explain system-wide current truth; they do not duplicate every claim.
   target; lanes never become competing canonical targets.
 - Frozen/running campaign revisions are immutable inputs. Workers write only to
   unique ignored artifact paths and cannot promote mathematical truth.
+- A campaign transfer judgment requires an exact object/hypothesis basis.
+  Coordinate reformulations are not independent evidence, and structural
+  analogy alone may be used only as a suggestive test source.
+- Prospective campaign predictions must name a decisive discriminator plus
+  confirming, disconfirming, and inconclusive outcomes. They never alter a
+  proof verdict automatically.
+- Honest forgetting is context routing only. No transfer role may delete,
+  deactivate, or conceal an applicable permanent counterexample.
 - Blocking verdicts cannot be marked usable in the RH-facing chain.
 - Both `B0` and `B1` remain active obligations until a general proof is audited.
 - Finite certificates and numerical observations require an explicit
@@ -81,8 +102,11 @@ docs explain system-wide current truth; they do not duplicate every claim.
 As of 2026-07-13, all six planes have an initial tracked implementation for the
 RH project. The first three native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
-tracked receipts. `RH-NATIVE-004` is a non-dispatchable target-refinement draft
-around the remaining two-sided finite-propagation Palm class. The remaining
-architecture delta is mathematical, not software: no proof object discharges
-the first dependency gap, and the system has not yet been exercised by a
-second theorem project.
+tracked receipts. Campaign Contract v2 now extends the existing packet and
+validator in place with route-relative transfer, prospective-prediction, lane
+input, and closeout coherence; it creates no second ledger or proof authority.
+`RH-NATIVE-004` is migrated under that contract but remains a non-dispatchable
+target-refinement draft around the two-sided finite-propagation Palm class. The
+remaining architecture delta is mathematical, not software: no proof object
+discharges the first dependency gap, and the system has not yet been exercised
+by a second theorem project.

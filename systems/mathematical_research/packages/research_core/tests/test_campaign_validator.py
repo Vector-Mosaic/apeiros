@@ -70,6 +70,205 @@ class CampaignValidatorTests(unittest.TestCase):
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
         self.assertEqual(result.counts["campaign_lanes"], 4)
         self.assertEqual(result.counts["campaign_revision"], 1)
+        self.assertEqual(result.counts["campaign_transfer_entries"], 26)
+        self.assertEqual(result.counts["campaign_predictions"], 1)
+
+    def test_schema_v2_and_discovery_context_shape_are_fixed(self) -> None:
+        control = copy.deepcopy(self.control)
+        control["campaign_schema_version"] = 1
+        control["discovery_context"]["branch_id"] = "branch.RH-NATIVE-004.bad"
+        del control["discovery_context"]["branch_scope"]
+        control["discovery_context"]["parallel_ledger"] = []
+        messages = self.errors(control)
+        self.assertTrue(any("must equal 2" in item for item in messages))
+        self.assertTrue(any("stable semantic id" in item for item in messages))
+        self.assertTrue(any("missing required key: branch_scope" in item for item in messages))
+        self.assertTrue(any("unknown key" in item for item in messages))
+
+    def test_transfer_audit_requires_exact_unique_coverage_and_basis(self) -> None:
+        control = copy.deepcopy(self.control)
+        transfer = control["discovery_context"]["transfer_audit"]
+        removed = transfer.pop(0)
+        transfer.append(copy.deepcopy(transfer[0]))
+        transfer[0]["basis"] = ""
+        messages = self.errors(control)
+        self.assertTrue(any(removed["ref"] in item for item in messages))
+        self.assertTrue(any("classified exactly once" in item for item in messages))
+        self.assertTrue(any("non-empty string" in item for item in messages))
+
+    def test_active_counterexample_cannot_be_positive_input_or_no_inference(self) -> None:
+        for role in ("mandatory_input", "no_inference"):
+            control = copy.deepcopy(self.control)
+            entry = next(
+                item
+                for item in control["discovery_context"]["transfer_audit"]
+                if item["ref"] == "counterexample.CE-003"
+            )
+            entry["role"] = role
+            self.assertTrue(
+                any(
+                    "active counterexample" in item
+                    for item in self.errors(control)
+                )
+            )
+
+    def test_unproved_target_cannot_become_a_mandatory_claim_input(self) -> None:
+        control = copy.deepcopy(self.control)
+        control["supporting_claim_refs"].remove("claim.C-21")
+        control["supporting_claim_refs"].append("claim.T-001")
+        entry = next(
+            item
+            for item in control["discovery_context"]["transfer_audit"]
+            if item["ref"] == "claim.C-21"
+        )
+        entry.update(
+            {
+                "ref": "claim.T-001",
+                "role": "mandatory_input",
+                "basis": "attempted target import",
+            }
+        )
+        control["lanes"][0]["required_input_refs"].append("claim.T-001")
+        self.assertTrue(
+            any(
+                "active, audited, usable canonical claim" in item
+                for item in self.errors(control)
+            )
+        )
+
+    def test_prediction_is_scoped_disconfirmable_and_has_neutral_third_case(self) -> None:
+        control = copy.deepcopy(self.control)
+        prediction = control["discovery_context"]["prospective_predictions"][0]
+        prediction["prediction_id"] = "prediction.other"
+        prediction["derived_from_refs"] = ["claim.C-21"]
+        prediction["disconfirming_outcome"] = (
+            " " + prediction["confirming_outcome"] + " "
+        )
+        prediction["inconclusive_outcome"] = "route_false"
+        control["discovery_context"]["no_prediction_reason"] = "also supplied"
+        messages = self.errors(control)
+        self.assertTrue(any("campaign-local semantic id" in item for item in messages))
+        self.assertTrue(any("not an applicable transferred input" in item for item in messages))
+        self.assertTrue(any("must differ" in item for item in messages))
+        self.assertTrue(any("no_mathematical_inference" in item for item in messages))
+        self.assertTrue(any("must be null" in item for item in messages))
+
+    def test_prediction_id_requires_a_nonempty_semantic_suffix(self) -> None:
+        campaign_id = self.control["campaign_id"]
+        for suffix in ("", "bad id"):
+            control = copy.deepcopy(self.control)
+            prediction = control["discovery_context"]["prospective_predictions"][0]
+            prediction["prediction_id"] = f"prediction.{campaign_id}.{suffix}"
+            for lane in control["lanes"]:
+                lane["prediction_role"]["prediction_ref"] = prediction[
+                    "prediction_id"
+                ]
+            self.assertTrue(
+                any("campaign-local semantic id" in item for item in self.errors(control))
+            )
+
+    def test_prediction_confirming_and_disconfirming_outcomes_are_decisive(self) -> None:
+        for field in ("confirming_outcome", "disconfirming_outcome"):
+            control = copy.deepcopy(self.control)
+            prediction = control["discovery_context"]["prospective_predictions"][0]
+            prediction[field] = " no_mathematical_inference "
+            self.assertTrue(
+                any(
+                    "must be mathematically decisive" in item
+                    for item in self.errors(control)
+                )
+            )
+
+    def test_no_prediction_reason_and_lane_roles_form_an_xor(self) -> None:
+        valid = copy.deepcopy(self.control)
+        valid["discovery_context"]["prospective_predictions"] = []
+        valid["discovery_context"]["no_prediction_reason"] = (
+            "No genuinely prospective discriminator was available at draft time."
+        )
+        for lane in valid["lanes"]:
+            lane["prediction_role"] = None
+        self.assertEqual(self.errors(valid), [])
+
+        invalid = copy.deepcopy(valid)
+        invalid["discovery_context"]["no_prediction_reason"] = None
+        invalid["lanes"][0]["prediction_role"] = {
+            "prediction_ref": "prediction.RH-NATIVE-004.missing",
+            "test_role": "context_only",
+            "basis": "invalid assignment",
+        }
+        messages = self.errors(invalid)
+        self.assertTrue(any("must explain why" in item for item in messages))
+        self.assertTrue(any("must be null" in item for item in messages))
+
+    def test_lane_inputs_and_prediction_assignment_follow_transfer_roles(self) -> None:
+        control = copy.deepcopy(self.control)
+        lane = control["lanes"][0]
+        lane["required_input_refs"].append("claim.C-24")
+        lane["suggestive_input_refs"].extend(["claim.C-27", "claim.C-24"])
+        lane["prediction_role"]["prediction_ref"] = "prediction.not_real"
+        lane["prediction_role"]["test_role"] = "vote"
+        messages = self.errors(control)
+        self.assertTrue(any("not a mandatory transfer item" in item for item in messages))
+        self.assertTrue(any("not a suggestive-only transfer item" in item for item in messages))
+        self.assertTrue(any("both required and suggestive" in item for item in messages))
+        self.assertTrue(any("campaign prospective prediction" in item for item in messages))
+        self.assertTrue(any("unsupported prediction test role" in item for item in messages))
+
+    def test_mandatory_transfer_and_prediction_cannot_be_orphaned(self) -> None:
+        control = copy.deepcopy(self.control)
+        for lane in control["lanes"]:
+            lane["required_input_refs"].remove("claim.C-22")
+            lane["prediction_role"] = None
+        messages = self.errors(control)
+        self.assertTrue(any("not assigned to any lane: claim.C-22" in item for item in messages))
+        self.assertTrue(any("not assigned to any lane: prediction." in item for item in messages))
+
+    def test_each_prediction_has_exactly_one_primary_discriminator(self) -> None:
+        control = copy.deepcopy(self.control)
+        for lane in control["lanes"]:
+            lane["prediction_role"]["test_role"] = "context_only"
+        self.assertTrue(
+            any(
+                "exactly one primary discriminator" in item
+                for item in self.errors(control)
+            )
+        )
+
+        control["lanes"][0]["prediction_role"]["test_role"] = (
+            "primary_discriminator"
+        )
+        control["lanes"][1]["prediction_role"]["test_role"] = (
+            "primary_discriminator"
+        )
+        self.assertTrue(
+            any(
+                "exactly one primary discriminator" in item
+                for item in self.errors(control)
+            )
+        )
+
+    def test_closeout_gate_is_complete_and_no_result_stays_neutral(self) -> None:
+        control = copy.deepcopy(self.control)
+        del control["discovery_context"]["closeout_gate"]["exact_partial_result"]
+        control["discovery_context"]["closeout_gate"][
+            "no_result_within_budget"
+        ] = "route_false"
+        self.assertTrue(
+            any(
+                "outcome-to-route decision table" in item
+                for item in self.errors(control)
+            )
+        )
+
+    def test_nested_discovery_verdict_is_forbidden(self) -> None:
+        control = copy.deepcopy(self.control)
+        control["discovery_context"]["verdict"] = "VERIFIED"
+        self.assertTrue(
+            any(
+                "proof-state authority is forbidden" in item
+                for item in self.errors(control)
+            )
+        )
 
     def test_target_gap_and_hash_drift_fail(self) -> None:
         control = copy.deepcopy(self.control)
@@ -142,7 +341,7 @@ class CampaignValidatorTests(unittest.TestCase):
         control = copy.deepcopy(self.control)
         control["claims"] = []
         control["outcome_classes"].remove("no_result_within_budget")
-        control["discovery_card_fields"].remove("b1_effect")
+        control["discovery_card_fields"].remove("knowledge_delta")
         messages = self.errors(control)
         self.assertTrue(
             any("proof-state authority is forbidden" in item for item in messages)

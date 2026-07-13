@@ -43,6 +43,47 @@ EXPECTED_REVIEW_ROLES = {
     "both_channel_dependency",
     "dedicated_falsification",
 }
+EXPECTED_TRANSFER_ROLES = {
+    "mandatory_input",
+    "mandatory_gate",
+    "suggestive_only",
+    "not_applicable_to_branch",
+    "no_inference",
+}
+EXPECTED_CLOSEOUT_GATE = {
+    "candidate_survives_initial_gates": "freeze_and_review",
+    "exact_partial_result": "continue_only_with_audited_composition_hook",
+    "structural_obstruction": "meta_synthesis_before_broadening",
+    "counterexample": "serial_synthesis_classifies_scope_before_route_change",
+    "invalid_or_circular": "reject_without_route_inference",
+    "duplicate_or_target_restatement": "merge_or_reject_without_route_advancement",
+    "no_result_within_budget": "no_mathematical_inference_and_consider_branch_pause",
+}
+DISCOVERY_CONTEXT_KEYS = {
+    "branch_id",
+    "branch_scope",
+    "transfer_audit",
+    "prospective_predictions",
+    "no_prediction_reason",
+    "closeout_gate",
+}
+TRANSFER_ENTRY_KEYS = {"ref", "role", "basis"}
+PREDICTION_KEYS = {
+    "prediction_id",
+    "derived_from_refs",
+    "statement",
+    "discriminator",
+    "confirming_outcome",
+    "disconfirming_outcome",
+    "inconclusive_outcome",
+}
+PREDICTION_ROLE_KEYS = {"prediction_ref", "test_role", "basis"}
+EXPECTED_PREDICTION_ROLES = {
+    "primary_discriminator",
+    "confirming_sidecar",
+    "disconfirming_sidecar",
+    "context_only",
+}
 EXPECTED_CARD_FIELDS = {
     "result_id",
     "campaign_id",
@@ -64,6 +105,9 @@ EXPECTED_CARD_FIELDS = {
     "smallest_next_falsifier",
     "artifacts_and_reproduction",
     "recommended_disposition",
+    "transfer_audit_compliance",
+    "prediction_result",
+    "knowledge_delta",
 }
 REQUIRED_HEADINGS = (
     "# RH Active Research Campaign",
@@ -112,6 +156,7 @@ TOP_LEVEL_KEYS = {
     "aggressive_review_trigger",
     "required_review_roles",
     "discovery_card_fields",
+    "discovery_context",
     "lanes",
 }
 LANE_KEYS = {
@@ -129,6 +174,9 @@ LANE_KEYS = {
     "stop_conditions",
     "work_budget",
     "output_path",
+    "required_input_refs",
+    "suggestive_input_refs",
+    "prediction_role",
 }
 FORBIDDEN_PROOF_KEYS = {
     "claims",
@@ -136,6 +184,9 @@ FORBIDDEN_PROOF_KEYS = {
     "proof_status",
     "audit_verdict",
     "rh_chain_status",
+    "verdict",
+    "claim_status",
+    "canonical_verdict",
 }
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
