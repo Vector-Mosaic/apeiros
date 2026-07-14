@@ -109,12 +109,13 @@ and three independent downstream lanes were dispatched only against that
 audited result. The closeout promoted C-28, C-29, and CE-024 while leaving its
 finite-measure prediction inconclusive and the RH-facing DAG unchanged.
 
-The single active packet is now frozen `RH-NATIVE-006` revision 1. It narrows
-the same branch to one local zero-prime existence proposition and separates a
-convergent logarithmic construction, a cutoff-local boundary-law audit, and
-scaled-boundary dual falsification. Cross-lane completeness composition is
-forbidden unless a later reviewed revision freezes an exact common class. This
-is campaign coordination, not a new
-proof mechanism or truth ledger. The remaining architecture delta is
-mathematical, not software: no proof object discharges the first dependency
-gap, and the system has not yet been exercised by a second theorem project.
+The single active packet is now frozen `RH-NATIVE-006` revision 2. Revision 1
+produced an explicit Gamma-kernel/Volterra local solution candidate, an
+independent maximum-principle/Riesz existence candidate, and a claimed
+cutoff-local boundary law. Revision 2 freezes their exact hashes for blind rederivation,
+analytic-legality, both-channel dependency, and dedicated falsification
+review. Any composition depends on exact audited implications, not agreement.
+This is campaign coordination, not a new proof mechanism or truth ledger. The
+remaining architecture delta is mathematical, not software: no proof object
+discharges the first dependency gap, and the system has not yet been exercised
+by a second theorem project.
