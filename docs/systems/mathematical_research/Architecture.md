@@ -99,8 +99,8 @@ docs explain system-wide current truth; they do not duplicate every claim.
 
 ## Current implementation delta
 
-As of 2026-07-13, all six planes have an initial tracked implementation for the
-RH project. The first six native campaigns have been dispatched,
+As of 2026-07-14, all six planes have an initial tracked implementation for the
+RH project. The first seven native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign 004 was the first complete Campaign Contract v2
 exercise; Campaign 005 then exercised a two-wave dependency sequence in which
@@ -118,12 +118,19 @@ activation and no-certified-implication wording before promotion, exercising
 the campaign's correction loop rather than treating reviewer agreement as
 authority.
 
-The single active packet is now frozen `RH-NATIVE-007` revision 2. It
-adversarially reviews the revision-1 finite-horizon causal-continuation
-candidate through blind rederivation, analytic-legality, dependency, and
-falsification lanes. The canonical immediate target is still T-001, and no
-theorem-DAG edge moved. This is campaign
-coordination, not a new proof mechanism or truth ledger. The remaining
-architecture delta is mathematical, not software: no proof object discharges
-the first dependency gap, and the system has not yet been exercised by a
-second theorem project.
+Campaign 007 then confirmed its L1_loc,+ prediction through blind
+rederivation, analytic-legality review, dependency audit, dedicated
+falsification, and two promotion audits. C-31 owns the unique compatible real
+causal solution through every finite arithmetic horizon and regularizes every
+locally finite causal signed-Radon solution to the same atomless density.
+CE-026 excludes only the ordinary fixed-rate bounded-operator implementation;
+global total variation and the C-28 every-rate weighted class remain open.
+
+The single active packet is now draft `RH-NATIVE-008` revision 1. It targets
+global total variation of the actual C-31 solution through four deliberately
+different methods and records no directional prediction because current
+evidence favors neither outcome. The canonical immediate target is still
+T-001, and no theorem-DAG edge moved. This is campaign coordination, not a new
+proof mechanism or truth ledger. The remaining architecture delta is
+mathematical, not software: no proof object discharges the first dependency
+gap, and the system has not yet been exercised by a second theorem project.

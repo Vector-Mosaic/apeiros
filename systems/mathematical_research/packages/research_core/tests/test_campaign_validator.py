@@ -59,6 +59,38 @@ class CampaignValidatorTests(unittest.TestCase):
         )
         return [item.message for item in result.errors]
 
+    def control_with_prediction(self) -> dict:
+        """Return a valid synthetic prediction variant for mutation tests."""
+
+        control = copy.deepcopy(self.control)
+        prediction_id = (
+            f"prediction.{control['campaign_id']}.synthetic_total_variation"
+        )
+        control["discovery_context"]["prospective_predictions"] = [
+            {
+                "prediction_id": prediction_id,
+                "derived_from_refs": ["claim.C-31"],
+                "statement": "The unique C-31 solution has finite total variation.",
+                "discriminator": (
+                    "Prove finite total variation or prove its exact negation for "
+                    "the unique C-31 solution."
+                ),
+                "confirming_outcome": "finite total variation is proved",
+                "disconfirming_outcome": "infinite total variation is proved",
+                "inconclusive_outcome": "no_mathematical_inference",
+            }
+        ]
+        control["discovery_context"]["no_prediction_reason"] = None
+        for index, lane in enumerate(control["lanes"]):
+            lane["prediction_role"] = {
+                "prediction_ref": prediction_id,
+                "test_role": (
+                    "primary_discriminator" if index == 0 else "context_only"
+                ),
+                "basis": "synthetic validator-test assignment",
+            }
+        return control
+
     def test_canonical_campaign_is_valid(self) -> None:
         result = validate_campaign_file(
             CAMPAIGN_PATH,
@@ -69,13 +101,13 @@ class CampaignValidatorTests(unittest.TestCase):
         )
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
         self.assertEqual(result.counts["campaign_lanes"], 4)
-        self.assertEqual(result.counts["campaign_revision"], 2)
+        self.assertEqual(result.counts["campaign_revision"], 1)
         self.assertEqual(
             result.counts["campaign_transfer_entries"],
             len(self.control["supporting_claim_refs"])
             + len(self.control["required_counterexample_refs"]),
         )
-        self.assertEqual(result.counts["campaign_predictions"], 1)
+        self.assertEqual(result.counts["campaign_predictions"], 0)
 
     def test_schema_v2_and_discovery_context_shape_are_fixed(self) -> None:
         control = copy.deepcopy(self.control)
@@ -142,7 +174,7 @@ class CampaignValidatorTests(unittest.TestCase):
         )
 
     def test_prediction_is_scoped_disconfirmable_and_has_neutral_third_case(self) -> None:
-        control = copy.deepcopy(self.control)
+        control = self.control_with_prediction()
         prediction = control["discovery_context"]["prospective_predictions"][0]
         prediction["prediction_id"] = "prediction.other"
         prediction["derived_from_refs"] = ["claim.C-21"]
@@ -161,7 +193,7 @@ class CampaignValidatorTests(unittest.TestCase):
     def test_prediction_id_requires_a_nonempty_semantic_suffix(self) -> None:
         campaign_id = self.control["campaign_id"]
         for suffix in ("", "bad id"):
-            control = copy.deepcopy(self.control)
+            control = self.control_with_prediction()
             prediction = control["discovery_context"]["prospective_predictions"][0]
             prediction["prediction_id"] = f"prediction.{campaign_id}.{suffix}"
             for lane in control["lanes"]:
@@ -174,7 +206,7 @@ class CampaignValidatorTests(unittest.TestCase):
 
     def test_prediction_confirming_and_disconfirming_outcomes_are_decisive(self) -> None:
         for field in ("confirming_outcome", "disconfirming_outcome"):
-            control = copy.deepcopy(self.control)
+            control = self.control_with_prediction()
             prediction = control["discovery_context"]["prospective_predictions"][0]
             prediction[field] = " no_mathematical_inference "
             self.assertTrue(
@@ -206,7 +238,7 @@ class CampaignValidatorTests(unittest.TestCase):
         self.assertTrue(any("must be null" in item for item in messages))
 
     def test_lane_inputs_and_prediction_assignment_follow_transfer_roles(self) -> None:
-        control = copy.deepcopy(self.control)
+        control = self.control_with_prediction()
         lane = control["lanes"][0]
         lane["required_input_refs"].append("claim.C-24")
         lane["suggestive_input_refs"].extend(["claim.C-27", "claim.C-24"])
@@ -220,7 +252,7 @@ class CampaignValidatorTests(unittest.TestCase):
         self.assertTrue(any("unsupported prediction test role" in item for item in messages))
 
     def test_mandatory_transfer_and_prediction_cannot_be_orphaned(self) -> None:
-        control = copy.deepcopy(self.control)
+        control = self.control_with_prediction()
         for lane in control["lanes"]:
             if "claim.C-22" in lane["required_input_refs"]:
                 lane["required_input_refs"].remove("claim.C-22")
@@ -230,7 +262,7 @@ class CampaignValidatorTests(unittest.TestCase):
         self.assertTrue(any("not assigned to any lane: prediction." in item for item in messages))
 
     def test_each_prediction_has_exactly_one_primary_discriminator(self) -> None:
-        control = copy.deepcopy(self.control)
+        control = self.control_with_prediction()
         for lane in control["lanes"]:
             lane["prediction_role"]["test_role"] = "context_only"
         self.assertTrue(
