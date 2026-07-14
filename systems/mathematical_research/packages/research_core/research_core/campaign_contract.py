@@ -53,19 +53,44 @@ EXPECTED_TRANSFER_ROLES = {
 EXPECTED_CLOSEOUT_GATE = {
     "candidate_survives_initial_gates": "freeze_and_review",
     "exact_partial_result": "continue_only_with_audited_composition_hook",
-    "structural_obstruction": "meta_synthesis_before_broadening",
-    "counterexample": "serial_synthesis_classifies_scope_before_route_change",
-    "invalid_or_circular": "reject_without_route_inference",
-    "duplicate_or_target_restatement": "merge_or_reject_without_route_advancement",
-    "no_result_within_budget": "no_mathematical_inference_and_consider_branch_pause",
+    "structural_obstruction": (
+        "exclude_only_after_quantified_no_go_for_predefined_mechanism_class"
+    ),
+    "counterexample": "exclude_only_exact_refuted_scope_after_serial_audit",
+    "invalid_or_circular": "leave_statement_unproved_without_route_inference",
+    "duplicate_or_target_restatement": "supersede_or_merge_without_route_inference",
+    "no_result_within_budget": (
+        "no_mathematical_inference_pause_only_with_revival_trigger"
+    ),
 }
-DISCOVERY_CONTEXT_KEYS = {
+EXPECTED_ROUTE_DISPOSITION_CONTRACT = {
+    "allowed_decisions": ["continue", "pause", "exclude", "supersede"],
+    "required_fields": [
+        "decision",
+        "scope",
+        "basis",
+        "evidence_refs",
+        "truth_effect",
+        "non_inferences",
+        "revival_trigger",
+    ],
+    "pause_requires_revival_trigger": True,
+    "exclusion_requires": (
+        "exact_counterexample_valid_proof_of_negation_or_quantified_no_go_for_"
+        "predefined_mechanism_class"
+    ),
+    "invalid_or_circular_truth_effect": "none",
+    "duplicate_or_restatement_truth_effect": "none",
+    "no_result_truth_effect": "none",
+}
+RESEARCH_CONTEXT_KEYS = {
     "branch_id",
     "branch_scope",
     "transfer_audit",
     "prospective_predictions",
     "no_prediction_reason",
     "closeout_gate",
+    "route_disposition_contract",
 }
 TRANSFER_ENTRY_KEYS = {"ref", "role", "basis"}
 PREDICTION_KEYS = {
@@ -108,6 +133,9 @@ EXPECTED_CARD_FIELDS = {
     "transfer_audit_compliance",
     "prediction_result",
     "knowledge_delta",
+    "recommended_exact_scope",
+    "recommended_non_inferences",
+    "recommended_revival_trigger",
 }
 REQUIRED_HEADINGS = (
     "# RH Active Research Campaign",
@@ -116,9 +144,10 @@ REQUIRED_HEADINGS = (
     "## Campaign objective",
     "## Frozen mathematical baseline",
     "## Permanent guardrails",
-    "## Discovery portfolio",
+    "## Research posture",
+    "## Research portfolio",
     "## Worker contract",
-    "## Required discovery card",
+    "## Required research card",
     "## Cheap initial gates",
     "## Aggressive review trigger",
     "## Serial synthesis and promotion",
@@ -155,9 +184,30 @@ TOP_LEVEL_KEYS = {
     "cheap_gate_ids",
     "aggressive_review_trigger",
     "required_review_roles",
-    "discovery_card_fields",
-    "discovery_context",
+    "research_card_fields",
+    "research_posture",
+    "construction_program",
+    "research_context",
     "lanes",
+}
+CONSTRUCTION_PROGRAM_KEYS = {
+    "conditional_architecture",
+    "target_ref",
+    "composition_derivation",
+    "noncircularity_basis",
+    "verified_anchor_refs",
+    "entry_audit_refs",
+    "lemma_ladder",
+    "current_milestone_id",
+}
+LEMMA_LADDER_KEYS = {
+    "lemma_id",
+    "statement",
+    "status",
+    "depends_on",
+    "not_target_equivalent_basis",
+    "discriminator",
+    "completion_evidence",
 }
 LANE_KEYS = {
     "lane_id",

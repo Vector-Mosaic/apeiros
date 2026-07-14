@@ -37,8 +37,9 @@ from .campaign_contract import (
 from .campaign_discovery_validator import (
     require_string as _require_string,
     string_list as _string_list,
-    validate_discovery_context as _validate_discovery_context,
-    validate_lane_discovery_context as _validate_lane_discovery_context,
+    validate_construction_program as _validate_construction_program,
+    validate_lane_research_context as _validate_lane_research_context,
+    validate_research_context as _validate_research_context,
 )
 from .validator import Finding, ValidationResult
 
@@ -64,11 +65,20 @@ def _validate_relative_artifact_path(
 
 def _state_indexes(
     state: Mapping[str, Any],
-) -> tuple[set[str], dict[str, Mapping[str, Any]], set[str], set[str]]:
+) -> tuple[
+    set[str],
+    dict[str, Mapping[str, Any]],
+    dict[str, Mapping[str, Any]],
+    set[str],
+    set[str],
+    set[str],
+]:
     refs: set[str] = set()
     claims: dict[str, Mapping[str, Any]] = {}
+    counterexample_records: dict[str, Mapping[str, Any]] = {}
     counterexamples: set[str] = set()
     active_counterexamples: set[str] = set()
+    receipt_refs: set[str] = set()
     for family in (
         "canonical_objects",
         "obligations",
@@ -81,6 +91,8 @@ def _state_indexes(
                 refs.add(item["id"])
                 if family == "claims":
                     claims[item["id"]] = item
+                elif family == "audit_receipts":
+                    receipt_refs.add(item["id"])
     dag = state.get("dag", {})
     if isinstance(dag, Mapping):
         for family in ("nodes", "edges"):
@@ -91,9 +103,17 @@ def _state_indexes(
         if isinstance(item, Mapping) and isinstance(item.get("id"), str):
             refs.add(item["id"])
             counterexamples.add(item["id"])
+            counterexample_records[item["id"]] = item
             if item.get("status") == "active":
                 active_counterexamples.add(item["id"])
-    return refs, claims, counterexamples, active_counterexamples
+    return (
+        refs,
+        claims,
+        counterexample_records,
+        counterexamples,
+        active_counterexamples,
+        receipt_refs,
+    )
 
 
 def validate_campaign(
@@ -139,8 +159,8 @@ def validate_campaign(
     if len(positions) == len(REQUIRED_HEADINGS) and positions != sorted(positions):
         _error(findings, "campaign.headings", "required headings are out of order")
 
-    if control.get("campaign_schema_version") != 2:
-        _error(findings, "campaign.control.campaign_schema_version", "must equal 2")
+    if control.get("campaign_schema_version") != 3:
+        _error(findings, "campaign.control.campaign_schema_version", "must equal 3")
     if control.get("kind") != "mathematical_research_campaign":
         _error(
             findings,
@@ -254,8 +274,10 @@ def validate_campaign(
     (
         all_refs,
         claim_records,
+        counterexample_records,
         counterexample_refs,
         active_counterexample_refs,
+        receipt_refs,
     ) = _state_indexes(state)
     obligations = _string_list(
         control.get("required_obligation_refs"),
@@ -297,8 +319,8 @@ def validate_campaign(
             "campaign.control.required_counterexample_refs",
             "must exactly freeze every active canonical counterexample gate",
         )
-    transfer_roles, prediction_ids = _validate_discovery_context(
-        control.get("discovery_context"),
+    transfer_roles, prediction_ids = _validate_research_context(
+        control.get("research_context"),
         all_refs=all_refs,
         claim_records=claim_records,
         active_counterexample_refs=active_counterexample_refs,
@@ -307,6 +329,34 @@ def validate_campaign(
         campaign_id=campaign_id,
         findings=findings,
     )
+
+    posture = control.get("research_posture")
+    if posture not in {"discovery", "construction"}:
+        _error(
+            findings,
+            "campaign.control.research_posture",
+            "must be discovery or construction",
+        )
+    construction_program = control.get("construction_program")
+    if posture == "discovery":
+        if construction_program is not None:
+            _error(
+                findings,
+                "campaign.control.construction_program",
+                "must be null in discovery posture",
+            )
+    elif posture == "construction":
+        _validate_construction_program(
+            construction_program,
+            all_refs=all_refs,
+            claim_records=claim_records,
+            counterexample_records=counterexample_records,
+            receipt_refs=receipt_refs,
+            selected_supporting_refs=set(supporting),
+            transfer_roles=transfer_roles,
+            expected_target_ref=str(control.get("immediate_target_ref") or ""),
+            findings=findings,
+        )
 
     prohibited = _string_list(
         control.get("prohibited_inputs"), "campaign.control.prohibited_inputs", findings
@@ -451,16 +501,16 @@ def validate_campaign(
         )
     card_fields = set(
         _string_list(
-            control.get("discovery_card_fields"),
-            "campaign.control.discovery_card_fields",
+            control.get("research_card_fields"),
+            "campaign.control.research_card_fields",
             findings,
         )
     )
     if card_fields != EXPECTED_CARD_FIELDS:
         _error(
             findings,
-            "campaign.control.discovery_card_fields",
-            "must match the discovery-card contract",
+            "campaign.control.research_card_fields",
+            "must match the research-card contract",
         )
 
     lanes = control.get("lanes")
@@ -510,7 +560,7 @@ def validate_campaign(
             _require_string(lane, key, location, findings)
         for key in ("non_goals", "valuable_failure_outputs", "stop_conditions"):
             _string_list(lane.get(key), f"{location}.{key}", findings)
-        consumed, assigned, primary = _validate_lane_discovery_context(
+        consumed, assigned, primary = _validate_lane_research_context(
             lane,
             location=location,
             transfer_roles=transfer_roles,

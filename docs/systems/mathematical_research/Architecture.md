@@ -29,10 +29,12 @@ provenance artifacts.
    IDs for definitions, obligations, DAG nodes/edges, claims,
    counterexamples, sources, and audit receipts.
 3. **Campaign coordination plane** - one current packet freezes the canonical
-   baseline, names the exact branch being tested, classifies how prior evidence
-   applies to that branch, freezes prospective predictions and route decisions,
-   decomposes the sole target into bounded method lanes, assigns isolated
-   artifact outputs, and defines discovery/review/closeout gates.
+   baseline, declares discovery or construction posture, names the exact branch
+   being tested, classifies how prior evidence applies to that branch, freezes
+   prospective predictions and route-decision semantics, decomposes the sole
+   target into bounded method lanes, assigns isolated artifact outputs, and
+   defines research/review/closeout gates. Construction uses this same plane
+   and adds an audited finite lemma ladder rather than a parallel program.
 4. **Validation plane** - a standard-library package checks shape,
    cross-references, sole-gap/target invariants, prohibited proof inputs, and
    proof-strength restrictions, plus the campaign's hash, authority, path,
@@ -61,7 +63,7 @@ docs explain system-wide current truth; they do not duplicate every claim.
   continue to own their mathematical meaning; the campaign packet records only
   whether and why they are mandatory, suggestive, inapplicable, or
   non-inferential for the current branch.
-- The three discovery-context shelves are derived views, not another ledger:
+- The three research-context shelves are derived views, not another ledger:
   baseline and mandatory inputs are loaded, suggestive material is explicitly
   non-probative, and inapplicable or no-inference material stays searchable but
   outside default lane context.
@@ -88,6 +90,14 @@ docs explain system-wide current truth; they do not duplicate every claim.
   proof verdict automatically.
 - Honest forgetting is context routing only. No transfer role may delete,
   deactivate, or conceal an applicable permanent counterexample.
+- Mathematical truth, route attention, and campaign productivity are separate
+  dimensions. Invalid derivations and bounded no-results cannot create a false
+  verdict or an exclusion.
+- A paused branch is dormant and mathematically open. It carries a concrete
+  revival trigger; it is never consumed as negative mathematical evidence.
+- An active exclusion identifies an exact statement or predefined mechanism
+  class, a witness or quantified proof, explicit scope, and neighboring methods
+  it does not exclude.
 - Blocking verdicts cannot be marked usable in the RH-facing chain.
 - Both `B0` and `B1` remain active obligations until a general proof is audited.
 - Finite certificates and numerical observations require an explicit
@@ -100,7 +110,7 @@ docs explain system-wide current truth; they do not duplicate every claim.
 ## Current implementation delta
 
 As of 2026-07-14, all six planes have an initial tracked implementation for the
-RH project. The first eight native campaigns have been dispatched,
+RH project. The first nine native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign 004 was the first complete Campaign Contract v2
 exercise; Campaign 005 then exercised a two-wave dependency sequence in which
@@ -142,6 +152,13 @@ complete signed historical forcing remains uncontrolled. Three absolute or
 componentwise implementations were excluded at narrow scope, and an invalid
 commutation of the local resolvent through translated history was rejected
 before promotion. No theorem-DAG edge moved.
+
+Before Campaign 010 freeze, the campaign and canonical-state contracts were
+hardened in place to separate truth from attention, add discovery/construction
+posture, make pause reversible through objective triggers, and require
+proof-carrying scoped exclusions and structured closeout dispositions. This is
+an evolution of the existing planes, not a new runner, ledger, schema authority,
+or orchestration path.
 
 The single active packet is now the unfrozen `RH-NATIVE-010` revision 1 draft.
 It proposes a stronger quantitative regularity theorem on every finite horizon

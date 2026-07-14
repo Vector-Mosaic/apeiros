@@ -27,13 +27,171 @@ REQUIRED_TOP_LEVEL = (
     "sources",
     "audit_receipts",
 )
+TOP_LEVEL_KEYS = set(REQUIRED_TOP_LEVEL)
+PROJECT_KEYS = {
+    "id",
+    "title",
+    "conjecture",
+    "lifecycle_status",
+    "proof_status",
+    "as_of",
+    "owners",
+    "active_target",
+    "source_artifact_ref",
+    "epistemic_rule",
+}
+STATUS_MODEL_KEYS = {
+    "audit_verdicts",
+    "claim_types",
+    "counterexample_record_kinds",
+    "route_effects",
+    "route_decisions",
+    "receipt_kinds",
+    "dag_roles",
+    "lifecycle_statuses",
+    "rh_chain_statuses",
+    "prohibited_inputs",
+}
+DAG_KEYS = {"nodes", "edges", "first_dependency_gap", "immediate_target"}
+CANONICAL_OBJECT_KEYS = {"id", "symbol", "definition", "domain"}
+OBLIGATION_KEYS = {
+    "id",
+    "label",
+    "statement",
+    "proof_status",
+    "lifecycle_status",
+    "requires",
+}
+DAG_NODE_KEYS = {"id", "label", "status"}
+DAG_EDGE_KEYS = {
+    "id",
+    "from",
+    "to",
+    "relation",
+    "status",
+    "claim_ref",
+    "blocks_rh_chain",
+}
+CLAIM_KEYS = {
+    "id",
+    "title",
+    "statement",
+    "hypotheses",
+    "status",
+    "claim_type",
+    "audit_verdict",
+    "dag_role",
+    "rh_chain_status",
+    "depends_on",
+    "implies",
+    "citation_refs",
+    "evidence_refs",
+    "dag_node_refs",
+    "dag_edge_refs",
+    "proof_restrictions",
+    "revival_trigger",
+    "refutation",
+}
+COUNTEREXAMPLE_KEYS = {
+    "id",
+    "title",
+    "record_kind",
+    "exact_scope",
+    "basis",
+    "route_effect",
+    "does_not_exclude",
+    "revival_trigger",
+    "statement",
+    "disposition",
+    "status",
+    "audit_verdict",
+    "route",
+    "proof_restrictions",
+    "evidence_refs",
+}
+SOURCE_KEYS = {
+    "id",
+    "title",
+    "authors",
+    "source_type",
+    "path_class",
+    "locator",
+    "original_path",
+    "url",
+    "sha256",
+}
+AUDIT_RECEIPT_KEYS = {
+    "id",
+    "title",
+    "receipt_kind",
+    "campaign_id",
+    "date",
+    "verdict",
+    "source_refs",
+    "claim_refs",
+    "evidence_refs",
+    "route_dispositions",
+    "tracked_receipt_path",
+    "conclusion",
+}
 REQUIRED_PROHIBITED_INPUTS = {
     "riemann_hypothesis",
     "zeta_zero_expansion",
     "equivalent_target_conclusion",
 }
+AUDIT_VERDICTS = {
+    "verified",
+    "verified_with_conditions",
+    "unproved_gap",
+    "false",
+    "duplicate_downstream_only",
+    "not_audited",
+}
+CLAIM_TYPES = {
+    "known_theorem",
+    "exact_identity",
+    "proved_project_lemma",
+    "candidate_bridge",
+    "finite_certificate",
+    "numerical_observation",
+    "scoped_method_counterexample",
+    "paused_branch",
+}
+DAG_ROLES = {
+    "certified_chain",
+    "first_dependency_gap",
+    "immediate_target",
+    "supporting",
+    "diagnostic",
+    "excluded",
+}
+LIFECYCLE_STATUSES = {"active", "paused", "superseded", "archived"}
+RH_CHAIN_STATUSES = {"usable", "conditional_only", "diagnostic", "excluded"}
 BLOCKING_VERDICTS = {"false", "duplicate_downstream_only", "unproved_gap"}
 NON_ALL_ORDER_TYPES = {"finite_certificate", "numerical_observation"}
+COUNTEREXAMPLE_KINDS = {
+    "exact_counterexample",
+    "mechanism_exclusion",
+    "historical_non_gate",
+}
+RECEIPT_KINDS = {
+    "audit",
+    "target_refinement",
+    "campaign_wave",
+    "campaign_closeout",
+    "process_audit",
+}
+ROUTE_DECISIONS = {"continue", "pause", "exclude", "supersede"}
+ROUTE_EFFECTS = {"exclude_within_scope", "no_inference"}
+ROUTE_DISPOSITION_KEYS = {
+    "decision",
+    "scope",
+    "basis",
+    "evidence_refs",
+    "truth_effect",
+    "non_inferences",
+    "revival_trigger",
+}
 
 
 @dataclass(frozen=True)
@@ -66,6 +224,15 @@ class ValidationResult:
 
 def _error(findings: list[Finding], location: str, message: str) -> None:
     findings.append(Finding("ERROR", location, message))
+
+
+def _exact_keys(
+    value: Mapping[str, Any], allowed: set[str], location: str, findings: list[Finding]
+) -> None:
+    """Reject authority aliases and undeclared structural families."""
+
+    for key in sorted(set(value) - allowed):
+        _error(findings, f"{location}.{key}", "unknown key for Research State v2")
 
 
 def _records(
@@ -124,16 +291,214 @@ def _check_refs(
             _error(findings, location, f"unresolved reference: {ref}")
 
 
+def _nonempty_string(
+    value: Any, location: str, findings: list[Finding]
+) -> str:
+    if not isinstance(value, str) or not value.strip():
+        _error(findings, location, "must be a non-empty string")
+        return ""
+    return value
+
+
+def _validate_refutation(
+    value: Any,
+    *,
+    location: str,
+    evidence_ids: set[str],
+    proof_evidence_ids: set[str],
+    proof_anchor_ids: set[str],
+    self_id: str,
+    findings: list[Finding],
+) -> None:
+    expected = {
+        "kind",
+        "exact_statement",
+        "exact_scope",
+        "evidence_refs",
+        "does_not_exclude",
+    }
+    if not isinstance(value, Mapping):
+        _error(
+            findings,
+            location,
+            "false verdict requires a proof-carrying refutation object",
+        )
+        return
+    for key in sorted(set(value) - expected):
+        _error(findings, f"{location}.{key}", "unknown refutation key")
+    for key in sorted(expected - set(value)):
+        _error(findings, location, f"missing required refutation key: {key}")
+    if value.get("kind") not in {"exact_counterexample", "proof_of_negation"}:
+        _error(
+            findings,
+            f"{location}.kind",
+            "must be exact_counterexample or proof_of_negation",
+        )
+    _nonempty_string(
+        value.get("exact_statement"), f"{location}.exact_statement", findings
+    )
+    _nonempty_string(value.get("exact_scope"), f"{location}.exact_scope", findings)
+    evidence = _string_list(
+        value.get("evidence_refs"), f"{location}.evidence_refs", findings
+    )
+    if not evidence:
+        _error(
+            findings,
+            f"{location}.evidence_refs",
+            "must contain proof or exact-counterexample evidence",
+        )
+    _check_refs(evidence, evidence_ids, f"{location}.evidence_refs", findings)
+    if self_id in evidence:
+        _error(
+            findings,
+            f"{location}.evidence_refs",
+            "a refuted claim cannot cite itself as refutation evidence",
+        )
+    for ref in evidence:
+        if ref in evidence_ids and ref not in proof_evidence_ids:
+            _error(
+                findings,
+                f"{location}.evidence_refs",
+                f"reference is not an eligible proof-evidence record: {ref}",
+            )
+    if evidence and not set(evidence) & proof_anchor_ids:
+        _error(
+            findings,
+            f"{location}.evidence_refs",
+            "refutation requires an independently audited mathematical evidence anchor",
+        )
+    non_inferences = _string_list(
+        value.get("does_not_exclude"),
+        f"{location}.does_not_exclude",
+        findings,
+    )
+    if not non_inferences:
+        _error(
+            findings,
+            f"{location}.does_not_exclude",
+            "must state at least one non-inference boundary",
+        )
+
+
+def _validate_route_disposition(
+    value: Any,
+    *,
+    location: str,
+    allowed_decisions: set[str],
+    evidence_ids: set[str],
+    route_evidence_ids: set[str],
+    exclusion_gate_ids: set[str],
+    receipt_id: str,
+    findings: list[Finding],
+) -> None:
+    if not isinstance(value, Mapping):
+        _error(findings, location, "must be an object")
+        return
+    for key in sorted(set(value) - ROUTE_DISPOSITION_KEYS):
+        _error(findings, f"{location}.{key}", "unknown route-disposition key")
+    for key in sorted(ROUTE_DISPOSITION_KEYS - set(value)):
+        _error(findings, location, f"missing required route-disposition key: {key}")
+    decision = value.get("decision")
+    if decision not in allowed_decisions:
+        _error(
+            findings,
+            f"{location}.decision",
+            f"value is not declared in status_model.route_decisions: {decision}",
+        )
+    _nonempty_string(value.get("scope"), f"{location}.scope", findings)
+    _nonempty_string(value.get("basis"), f"{location}.basis", findings)
+    evidence = _string_list(
+        value.get("evidence_refs"), f"{location}.evidence_refs", findings
+    )
+    if not evidence:
+        _error(
+            findings,
+            f"{location}.evidence_refs",
+            "must cite canonical evidence for the route decision",
+        )
+    _check_refs(evidence, evidence_ids, f"{location}.evidence_refs", findings)
+    if receipt_id in evidence:
+        _error(
+            findings,
+            f"{location}.evidence_refs",
+            "a route disposition cannot cite its containing receipt as evidence",
+        )
+    for ref in evidence:
+        if ref in evidence_ids and ref not in route_evidence_ids:
+            _error(
+                findings,
+                f"{location}.evidence_refs",
+                f"reference is not an eligible route-evidence record: {ref}",
+            )
+    truth_effect = value.get("truth_effect")
+    if truth_effect not in {"none", "scoped_exclusion"}:
+        _error(
+            findings,
+            f"{location}.truth_effect",
+            "must be none or scoped_exclusion",
+        )
+    non_inferences = _string_list(
+        value.get("non_inferences"), f"{location}.non_inferences", findings
+    )
+    if not non_inferences:
+        _error(
+            findings,
+            f"{location}.non_inferences",
+            "must state at least one non-inference boundary",
+        )
+    revival_trigger = value.get("revival_trigger")
+    if revival_trigger is not None and (
+        not isinstance(revival_trigger, str) or not revival_trigger.strip()
+    ):
+        _error(
+            findings,
+            f"{location}.revival_trigger",
+            "must be null or a non-empty string",
+        )
+    if decision == "pause":
+        if truth_effect != "none":
+            _error(
+                findings,
+                f"{location}.truth_effect",
+                "pause is non-refuting and must have truth_effect none",
+            )
+        if not isinstance(revival_trigger, str) or not revival_trigger.strip():
+            _error(
+                findings,
+                f"{location}.revival_trigger",
+                "pause requires a non-empty revival trigger",
+            )
+    elif decision in {"continue", "supersede"} and truth_effect != "none":
+        _error(
+            findings,
+            f"{location}.truth_effect",
+            f"{decision} is non-refuting and must have truth_effect none",
+        )
+    elif decision == "exclude" and truth_effect != "scoped_exclusion":
+        _error(
+            findings,
+            f"{location}.truth_effect",
+            "exclude requires a proof-carrying scoped_exclusion",
+        )
+    if decision == "exclude" and not set(evidence) & exclusion_gate_ids:
+        _error(
+            findings,
+            f"{location}.evidence_refs",
+            "exclude must cite an active scoped gate or a refuted claim",
+        )
+
+
 def validate_state(state: Mapping[str, Any]) -> ValidationResult:
     """Validate one parsed research-state document."""
 
     findings: list[Finding] = []
+    _exact_keys(state, TOP_LEVEL_KEYS, "$", findings)
     for key in REQUIRED_TOP_LEVEL:
         if key not in state:
             _error(findings, "$", f"missing required top-level field: {key}")
 
-    if state.get("schema_version") != 1:
-        _error(findings, "schema_version", "must equal 1")
+    if state.get("schema_version") != 2:
+        _error(findings, "schema_version", "must equal 2")
     if state.get("kind") != "mathematical_research_state":
         _error(findings, "kind", "must equal mathematical_research_state")
 
@@ -141,6 +506,7 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
     if not isinstance(project, Mapping):
         _error(findings, "project", "must be an object")
         project = {}
+    _exact_keys(project, PROJECT_KEYS, "project", findings)
     for key in ("id", "title", "lifecycle_status", "proof_status", "as_of"):
         if not isinstance(project.get(key), str) or not project.get(key):
             _error(findings, f"project.{key}", "must be a non-empty string")
@@ -149,6 +515,7 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
     if not isinstance(status_model, Mapping):
         _error(findings, "status_model", "must be an object")
         status_model = {}
+    _exact_keys(status_model, STATUS_MODEL_KEYS, "status_model", findings)
     enum_fields = {
         "audit_verdict": _string_list(
             status_model.get("audit_verdicts"),
@@ -172,6 +539,34 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
             findings,
         ),
     }
+    declared_counterexample_kinds = set(
+        _string_list(
+            status_model.get("counterexample_record_kinds"),
+            "status_model.counterexample_record_kinds",
+            findings,
+        )
+    )
+    declared_route_effects = set(
+        _string_list(
+            status_model.get("route_effects"),
+            "status_model.route_effects",
+            findings,
+        )
+    )
+    declared_route_decisions = set(
+        _string_list(
+            status_model.get("route_decisions"),
+            "status_model.route_decisions",
+            findings,
+        )
+    )
+    declared_receipt_kinds = set(
+        _string_list(
+            status_model.get("receipt_kinds"),
+            "status_model.receipt_kinds",
+            findings,
+        )
+    )
     prohibited_inputs = set(
         _string_list(
             status_model.get("prohibited_inputs"),
@@ -179,14 +574,33 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
             findings,
         )
     )
-    missing_inputs = REQUIRED_PROHIBITED_INPUTS - prohibited_inputs
-    if missing_inputs:
-        _error(
-            findings,
-            "status_model.prohibited_inputs",
-            "missing required source-side prohibitions: " + ", ".join(sorted(missing_inputs)),
-        )
-
+    declared_vocabularies = (
+        ("audit_verdicts", set(enum_fields["audit_verdict"]), AUDIT_VERDICTS),
+        ("claim_types", set(enum_fields["claim_type"]), CLAIM_TYPES),
+        ("dag_roles", set(enum_fields["dag_role"]), DAG_ROLES),
+        ("lifecycle_statuses", set(enum_fields["status"]), LIFECYCLE_STATUSES),
+        (
+            "rh_chain_statuses",
+            set(enum_fields["rh_chain_status"]),
+            RH_CHAIN_STATUSES,
+        ),
+        (
+            "counterexample_record_kinds",
+            declared_counterexample_kinds,
+            COUNTEREXAMPLE_KINDS,
+        ),
+        ("route_effects", declared_route_effects, ROUTE_EFFECTS),
+        ("route_decisions", declared_route_decisions, ROUTE_DECISIONS),
+        ("receipt_kinds", declared_receipt_kinds, RECEIPT_KINDS),
+        ("prohibited_inputs", prohibited_inputs, REQUIRED_PROHIBITED_INPUTS),
+    )
+    for field, declared, expected in declared_vocabularies:
+        if declared != expected:
+            _error(
+                findings,
+                f"status_model.{field}",
+                "must declare exactly: " + ", ".join(sorted(expected)),
+            )
     objects = _records(state, "canonical_objects", findings)
     obligations = _records(state, "obligations", findings)
     claims = _records(state, "claims", findings)
@@ -198,6 +612,7 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
     if not isinstance(dag, Mapping):
         _error(findings, "dag", "must be an object")
         dag = {}
+    _exact_keys(dag, DAG_KEYS, "dag", findings)
     nodes_value = dag.get("nodes")
     edges_value = dag.get("edges")
     nodes = list(nodes_value) if isinstance(nodes_value, list) else []
@@ -208,6 +623,20 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
         _error(findings, "dag.edges", "must be an array")
     nodes = [item for item in nodes if isinstance(item, Mapping)]
     edges = [item for item in edges if isinstance(item, Mapping)]
+
+    record_key_contracts = (
+        ("canonical_objects", objects, CANONICAL_OBJECT_KEYS),
+        ("obligations", obligations, OBLIGATION_KEYS),
+        ("dag.nodes", nodes, DAG_NODE_KEYS),
+        ("dag.edges", edges, DAG_EDGE_KEYS),
+        ("claims", claims, CLAIM_KEYS),
+        ("counterexamples", counterexamples, COUNTEREXAMPLE_KEYS),
+        ("sources", sources, SOURCE_KEYS),
+        ("audit_receipts", receipts, AUDIT_RECEIPT_KEYS),
+    )
+    for family, records, allowed_keys in record_key_contracts:
+        for index, record in enumerate(records):
+            _exact_keys(record, allowed_keys, f"{family}[{index}]", findings)
 
     families = {
         "canonical_objects": _id_index(objects, "canonical_objects", findings),
@@ -241,6 +670,54 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
     source_ids = set(families["sources"])
     receipt_ids = set(families["audit_receipts"])
     evidence_ids = object_ids | obligation_ids | node_ids | edge_ids | claim_ids | counterexample_ids | source_ids | receipt_ids
+    audited_claim_ids = {
+        str(claim.get("id"))
+        for claim in claims
+        if claim.get("audit_verdict") in {"verified", "verified_with_conditions"}
+    }
+    false_claim_gate_ids = {
+        str(claim.get("id"))
+        for claim in claims
+        if claim.get("audit_verdict") == "false"
+        and isinstance(claim.get("refutation"), Mapping)
+    }
+    audited_counterexample_ids = {
+        str(counterexample.get("id"))
+        for counterexample in counterexamples
+        if counterexample.get("audit_verdict")
+        in {"verified", "verified_with_conditions"}
+    }
+    active_gate_ids = {
+        str(counterexample.get("id"))
+        for counterexample in counterexamples
+        if counterexample.get("status") == "active"
+        and counterexample.get("audit_verdict")
+        in {"verified", "verified_with_conditions"}
+        and counterexample.get("record_kind")
+        in {"exact_counterexample", "mechanism_exclusion"}
+        and counterexample.get("route_effect") == "exclude_within_scope"
+    }
+    mathematical_receipt_ids = {
+        str(receipt.get("id"))
+        for receipt in receipts
+        if receipt.get("receipt_kind")
+        in {"audit", "target_refinement", "campaign_wave", "campaign_closeout"}
+    }
+    active_gate_proof_evidence_ids = (
+        source_ids | mathematical_receipt_ids | audited_claim_ids
+    )
+    active_gate_proof_anchor_ids = mathematical_receipt_ids | audited_claim_ids
+    refutation_proof_evidence_ids = (
+        active_gate_proof_evidence_ids | active_gate_ids
+    )
+    refutation_proof_anchor_ids = active_gate_proof_anchor_ids | active_gate_ids
+    route_evidence_ids = (
+        receipt_ids
+        | audited_claim_ids
+        | false_claim_gate_ids
+        | audited_counterexample_ids
+    )
+    exclusion_gate_ids = active_gate_ids | false_claim_gate_ids
 
     active_target_ref = project.get("active_target")
     if active_target_ref is not None and active_target_ref not in claim_ids:
@@ -352,6 +829,22 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
                 )
         if claim.get("audit_verdict") in BLOCKING_VERDICTS and claim.get("rh_chain_status") == "usable":
             _error(findings, location, "a blocking verdict cannot be RH-chain usable")
+        if claim.get("status") == "paused":
+            _nonempty_string(
+                claim.get("revival_trigger"),
+                f"{location}.revival_trigger",
+                findings,
+            )
+        if claim.get("audit_verdict") == "false":
+            _validate_refutation(
+                claim.get("refutation"),
+                location=f"{location}.refutation",
+                evidence_ids=evidence_ids,
+                proof_evidence_ids=refutation_proof_evidence_ids,
+                proof_anchor_ids=refutation_proof_anchor_ids,
+                self_id=str(claim.get("id") or ""),
+                findings=findings,
+            )
         if claim.get("dag_role") == "immediate_target" and claim.get("status") == "active":
             immediate_claims.append(claim)
 
@@ -387,25 +880,171 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
                 f"{location}.audit_verdict",
                 f"value is not declared in status_model: {verdict}",
             )
-        _check_refs(
-            _string_list(
-                counterexample.get("evidence_refs"),
-                f"{location}.evidence_refs",
+        record_kind = counterexample.get("record_kind")
+        if record_kind not in declared_counterexample_kinds:
+            _error(
                 findings,
-            ),
+                f"{location}.record_kind",
+                "value is not declared in status_model.counterexample_record_kinds: "
+                f"{record_kind}",
+            )
+        _nonempty_string(
+            counterexample.get("exact_scope"), f"{location}.exact_scope", findings
+        )
+        _nonempty_string(counterexample.get("basis"), f"{location}.basis", findings)
+        route_effect = counterexample.get("route_effect")
+        if route_effect not in declared_route_effects:
+            _error(
+                findings,
+                f"{location}.route_effect",
+                "value is not declared in status_model.route_effects: "
+                f"{route_effect}",
+            )
+        does_not_exclude = _string_list(
+            counterexample.get("does_not_exclude"),
+            f"{location}.does_not_exclude",
+            findings,
+        )
+        if not does_not_exclude:
+            _error(
+                findings,
+                f"{location}.does_not_exclude",
+                "must state at least one non-inference boundary",
+            )
+        revival_trigger = counterexample.get("revival_trigger")
+        if "revival_trigger" not in counterexample:
+            _error(
+                findings,
+                f"{location}.revival_trigger",
+                "is required and must be null or a non-empty string",
+            )
+        if revival_trigger is not None and (
+            not isinstance(revival_trigger, str) or not revival_trigger.strip()
+        ):
+            _error(
+                findings,
+                f"{location}.revival_trigger",
+                "must be null or a non-empty string",
+            )
+        evidence = _string_list(
+            counterexample.get("evidence_refs"),
+            f"{location}.evidence_refs",
+            findings,
+        )
+        _check_refs(
+            evidence,
             evidence_ids,
             f"{location}.evidence_refs",
             findings,
         )
+        counterexample_id = str(counterexample.get("id") or "")
+        if counterexample_id in evidence:
+            _error(
+                findings,
+                f"{location}.evidence_refs",
+                "a counterexample cannot cite itself as proof evidence",
+            )
+        if status == "active":
+            if verdict not in {"verified", "verified_with_conditions"}:
+                _error(
+                    findings,
+                    f"{location}.audit_verdict",
+                    "active gates must be verified or verified_with_conditions",
+                )
+            if record_kind not in {"exact_counterexample", "mechanism_exclusion"}:
+                _error(
+                    findings,
+                    f"{location}.record_kind",
+                    "active gates must be exact counterexamples or mechanism exclusions",
+                )
+            if route_effect != "exclude_within_scope":
+                _error(
+                    findings,
+                    f"{location}.route_effect",
+                    "active gates must exclude only within their exact scope",
+                )
+            if not evidence:
+                _error(
+                    findings,
+                    f"{location}.evidence_refs",
+                    "active gates require proof-carrying evidence",
+                )
+            for ref in evidence:
+                if ref in evidence_ids and ref not in active_gate_proof_evidence_ids:
+                    _error(
+                        findings,
+                        f"{location}.evidence_refs",
+                        f"active-gate evidence is not proof-carrying: {ref}",
+                    )
+            if evidence and not set(evidence) & active_gate_proof_anchor_ids:
+                _error(
+                    findings,
+                    f"{location}.evidence_refs",
+                    "active gates require an independently audited mathematical evidence anchor",
+                )
+        elif route_effect != "no_inference":
+            _error(
+                findings,
+                f"{location}.route_effect",
+                "nonactive counterexample records must have no_inference route effect",
+            )
+        if status == "paused" and (
+            not isinstance(revival_trigger, str) or not revival_trigger.strip()
+        ):
+            _error(
+                findings,
+                f"{location}.revival_trigger",
+                "paused records require a non-empty revival trigger",
+            )
 
     for index, receipt in enumerate(receipts):
         location = f"audit_receipts[{index}]"
+        receipt_kind = receipt.get("receipt_kind")
+        if receipt_kind not in declared_receipt_kinds:
+            _error(
+                findings,
+                f"{location}.receipt_kind",
+                "value is not declared in status_model.receipt_kinds: "
+                f"{receipt_kind}",
+            )
         source_refs = _string_list(receipt.get("source_refs"), f"{location}.source_refs", findings)
         claim_refs = _string_list(receipt.get("claim_refs"), f"{location}.claim_refs", findings)
         evidence_refs = _string_list(receipt.get("evidence_refs"), f"{location}.evidence_refs", findings)
         _check_refs(source_refs, source_ids, f"{location}.source_refs", findings)
         _check_refs(claim_refs, claim_ids, f"{location}.claim_refs", findings)
         _check_refs(evidence_refs, evidence_ids, f"{location}.evidence_refs", findings)
+        dispositions = receipt.get("route_dispositions")
+        if receipt_kind == "campaign_closeout":
+            _nonempty_string(
+                receipt.get("campaign_id"), f"{location}.campaign_id", findings
+            )
+            if not isinstance(dispositions, list) or not dispositions:
+                _error(
+                    findings,
+                    f"{location}.route_dispositions",
+                    "campaign closeout requires at least one route disposition",
+                )
+                dispositions = []
+        elif dispositions is None:
+            dispositions = []
+        elif not isinstance(dispositions, list):
+            _error(
+                findings, f"{location}.route_dispositions", "must be an array"
+            )
+            dispositions = []
+        for disposition_index, disposition in enumerate(dispositions):
+            _validate_route_disposition(
+                disposition,
+                location=(
+                    f"{location}.route_dispositions[{disposition_index}]"
+                ),
+                allowed_decisions=declared_route_decisions,
+                evidence_ids=evidence_ids,
+                route_evidence_ids=route_evidence_ids,
+                exclusion_gate_ids=exclusion_gate_ids,
+                receipt_id=str(receipt.get("id") or ""),
+                findings=findings,
+            )
 
     return ValidationResult(
         findings=tuple(findings),

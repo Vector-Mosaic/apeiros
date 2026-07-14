@@ -29,7 +29,12 @@ Each project state is one JSON object with:
 - audit receipts
 
 Stable IDs are globally unique. References use those IDs, not prose labels.
-The current schema version and `schema_version` value are `1`.
+The current schema version and `schema_version` value are `2`.
+Research State v2 fixes every core verdict, claim-type, DAG-role, lifecycle,
+RH-chain, counterexample-kind, route-effect, route-decision, receipt-kind, and
+prohibited-input vocabulary exactly. Adding a value or authority-bearing field
+requires an explicit future schema migration; unknown top-level families and
+record-level authority aliases are rejected.
 
 ## Claim contract
 
@@ -50,6 +55,33 @@ can be verified while remaining conditional-only after an earlier RH-facing
 gap. `duplicate_downstream_only` means a statement rewrites a desired
 conclusion but does not prove it.
 
+Any claim with `audit_verdict: false` must carry a structured refutation naming
+the exact statement and scope, either an exact counterexample or a valid proof
+of negation, evidence references, and explicit non-exclusions. A paused claim
+must carry a nonempty revival trigger. `scoped_method_counterexample` is the
+claim type for a proved method-level obstruction; the former ambiguous
+`counterexample_failed_route` label is not part of schema version 2.
+
+Every counterexample record states its kind, exact scope, proof or witness
+basis, route effect, explicit non-exclusions, and any revival trigger. Only an
+active, independently audited exact counterexample or mechanism exclusion may
+have `exclude_within_scope` route effect. Paused, superseded, archived, and
+historical non-gates have `no_inference` route effect.
+Direct self-reference is not proof evidence. False refutations and active gates
+may cite only canonical proof-evidence records; raw objects, obligations, and
+DAG bookkeeping cannot by themselves certify a refutation. Every active gate
+must anchor directly in a mathematical audit/target/campaign receipt or an
+independently audited claim. Raw/local artifacts and primary sources may
+supplement but cannot self-audit the gate. Process-only receipts and other
+counterexample labels cannot bootstrap gate validity.
+
+Campaign closeout receipts carry structured route dispositions. Each names
+`continue`, `pause`, `exclude`, or `supersede`, its scope, canonical
+`evidence_refs`, basis, truth effect, non-inferences, and any revival trigger.
+Pause requires a trigger and has no truth effect. Exclude must cite an active
+audited scoped gate or a false claim with a valid refutation; no-result,
+invalid derivation, or the containing receipt itself cannot supply that basis.
+
 ## RH canonical objects and target
 
 The canonical RH objects are:
@@ -66,25 +98,29 @@ candidate bridge that supplies only one is not a full target bridge.
 ## Active campaign packet contract
 
 There is exactly one active RH campaign packet, updated in place. Its embedded
-`campaign-control` JSON object has `campaign_schema_version: 2` and owns only:
+`campaign-control` JSON object has `campaign_schema_version: 3` and owns only:
 
 - campaign ID, revision, lifecycle, and wave;
 - byte-exact state/protocol baseline and their canonical paths;
 - references to the sole gap, target, both obligations, supporting claims, and
   permanent counterexample gates;
-- one run-specific discovery context containing an exact branch scope, a
+- one declared `research_posture` (`discovery` or `construction`) and, only for
+  construction, an audited conditional architecture with a finite lemma ladder;
+- one run-specific research context containing an exact branch scope, a
   manual transfer audit, prospective predictions or an explicit no-prediction
-  reason, and a complete closeout decision table;
+  reason, a complete closeout decision table, and exact route-disposition
+  semantics;
 - allowed/prohibited inputs and artifact-only worker scope;
 - unique method lanes, lane-specific required/suggestive canonical inputs,
   budgets, stop conditions, and output paths; and
-- outcome/evidence vocabularies, cheap gates, review trigger, and card fields.
+- outcome/evidence vocabularies, cheap gates, review trigger, and research-card
+  fields.
 
 The active lifecycle is `draft`, `frozen`, `running`, or `synthesis`; every
 status remains bound to the declared hashes. Completion is an atomic transition,
 not a persistent packet state: create the closeout receipt, apply any audited
 state promotion, and replace the packet with the next campaign in one change.
-The mathematical `research_state.json` schema remains version 1. The campaign
+The mathematical `research_state.json` schema is version 2. The campaign
 packet must not contain claim, DAG, proof-status, audit-verdict, canonical
 verdict, or RH-chain authority.
 
@@ -118,7 +154,7 @@ synthesis, invalid or circular work is rejected, and duplicate or
 target-restating work cannot advance the route. No-result is always
 `no_mathematical_inference`.
 
-## Discovery-card contract
+## Research-card contract
 
 Workers write one ignored card at their assigned path. The card binds itself to
 the committed frozen packet using its SHA-256 and dispatch commit. Outcome class
@@ -134,10 +170,35 @@ classification, create a canonical claim, supply a proof verdict, or promote
 mathematical truth without the ordinary serial synthesis and independent-audit
 path.
 
-`no_result_within_budget` has no mathematical content. A
+`no_result_within_budget` and `invalid_or_circular` have no refuting content. A
 `structural_obstruction` requires a general proof over a mechanism class defined
 before testing. `candidate_survives_initial_gates` requires independent review
 and is not a proof grade.
+
+Construction posture is accepted only when the packet identifies an exact
+conditional architecture, canonical target and composition, noncircularity
+basis, active audited usable anchors, audit receipts supporting entry, a finite
+topologically ordered lemma ladder, and exactly one current milestone. Every
+lemma states its discriminator and why it is not target-equivalent. Discovery
+posture must not smuggle in a construction program.
+
+The construction target equals the campaign's canonical immediate target.
+Every anchor is selected in `supporting_claim_refs` and classified
+`mandatory_input` by the transfer audit. A verified ladder item cites at least
+one active audited mathematical result: an eligible claim or scoped
+counterexample. Receipts may supplement that result; raw objects, obligations,
+sources, and DAG records do not establish lemma completion.
+
+The exact `construction_program` fields are `conditional_architecture`,
+`target_ref`, `composition_derivation`, `noncircularity_basis`,
+`verified_anchor_refs`, `entry_audit_refs`, `lemma_ladder`, and
+`current_milestone_id`. Each ladder item has `lemma_id`, `statement`, `status`,
+`depends_on`, `not_target_equivalent_basis`, `discriminator`, and
+`completion_evidence`. Dependencies point only to earlier ladder items, exactly
+one item is `current`, and every `verified` item has eligible canonical
+mathematical completion evidence. The validator checks these structural
+obligations but cannot decide
+whether the architecture or composition is mathematically correct.
 
 ## CLI contract
 

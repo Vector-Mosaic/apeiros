@@ -66,7 +66,7 @@ class CampaignValidatorTests(unittest.TestCase):
         prediction_id = (
             f"prediction.{control['campaign_id']}.synthetic_total_variation"
         )
-        control["discovery_context"]["prospective_predictions"] = [
+        control["research_context"]["prospective_predictions"] = [
             {
                 "prediction_id": prediction_id,
                 "derived_from_refs": ["claim.C-31"],
@@ -80,7 +80,7 @@ class CampaignValidatorTests(unittest.TestCase):
                 "inconclusive_outcome": "no_mathematical_inference",
             }
         ]
-        control["discovery_context"]["no_prediction_reason"] = None
+        control["research_context"]["no_prediction_reason"] = None
         for index, lane in enumerate(control["lanes"]):
             lane["prediction_role"] = {
                 "prediction_ref": prediction_id,
@@ -89,6 +89,69 @@ class CampaignValidatorTests(unittest.TestCase):
                 ),
                 "basis": "synthetic validator-test assignment",
             }
+        return control
+
+    def control_with_construction_program(self) -> dict:
+        """Return a structurally valid finite construction-ladder variant."""
+
+        control = copy.deepcopy(self.control)
+        mandatory_inputs = {
+            item["ref"]
+            for item in control["research_context"]["transfer_audit"]
+            if item["role"] == "mandatory_input"
+        }
+        anchor = next(
+            item
+            for item in self.state["claims"]
+            if item["id"] in control["supporting_claim_refs"]
+            and item["id"] in mandatory_inputs
+            and item.get("status") == "active"
+            and item.get("audit_verdict")
+            in {"verified", "verified_with_conditions"}
+            and item.get("rh_chain_status") == "usable"
+        )
+        receipt = self.state["audit_receipts"][0]
+        control["research_posture"] = "construction"
+        control["construction_program"] = {
+            "conditional_architecture": (
+                "Compose a verified anchor with one current conditional lemma."
+            ),
+            "target_ref": control["immediate_target_ref"],
+            "composition_derivation": (
+                "The current lemma would attach to the verified anchor by the "
+                "campaign's stated conditional architecture."
+            ),
+            "noncircularity_basis": (
+                "Only canonical source-side claims and audited receipts are inputs."
+            ),
+            "verified_anchor_refs": [anchor["id"]],
+            "entry_audit_refs": [receipt["id"]],
+            "lemma_ladder": [
+                {
+                    "lemma_id": "lemma.synthetic.anchor",
+                    "statement": "The selected canonical anchor is available.",
+                    "status": "verified",
+                    "depends_on": [],
+                    "not_target_equivalent_basis": (
+                        "This records only a previously audited proper input."
+                    ),
+                    "discriminator": "Resolve the canonical anchor reference.",
+                    "completion_evidence": [anchor["id"]],
+                },
+                {
+                    "lemma_id": "lemma.synthetic.current",
+                    "statement": "Prove the next proper conditional lemma.",
+                    "status": "current",
+                    "depends_on": ["lemma.synthetic.anchor"],
+                    "not_target_equivalent_basis": (
+                        "The lemma is a proper conditional component, not the target."
+                    ),
+                    "discriminator": "Prove or refute the stated component.",
+                    "completion_evidence": [],
+                },
+            ],
+            "current_milestone_id": "lemma.synthetic.current",
+        }
         return control
 
     def test_canonical_campaign_is_valid(self) -> None:
@@ -109,21 +172,21 @@ class CampaignValidatorTests(unittest.TestCase):
         )
         self.assertEqual(result.counts["campaign_predictions"], 0)
 
-    def test_schema_v2_and_discovery_context_shape_are_fixed(self) -> None:
+    def test_schema_v3_and_research_context_shape_are_fixed(self) -> None:
         control = copy.deepcopy(self.control)
         control["campaign_schema_version"] = 1
-        control["discovery_context"]["branch_id"] = "branch.RH-NATIVE-004.bad"
-        del control["discovery_context"]["branch_scope"]
-        control["discovery_context"]["parallel_ledger"] = []
+        control["research_context"]["branch_id"] = "branch.RH-NATIVE-004.bad"
+        del control["research_context"]["branch_scope"]
+        control["research_context"]["parallel_ledger"] = []
         messages = self.errors(control)
-        self.assertTrue(any("must equal 2" in item for item in messages))
+        self.assertTrue(any("must equal 3" in item for item in messages))
         self.assertTrue(any("stable semantic id" in item for item in messages))
         self.assertTrue(any("missing required key: branch_scope" in item for item in messages))
         self.assertTrue(any("unknown key" in item for item in messages))
 
     def test_transfer_audit_requires_exact_unique_coverage_and_basis(self) -> None:
         control = copy.deepcopy(self.control)
-        transfer = control["discovery_context"]["transfer_audit"]
+        transfer = control["research_context"]["transfer_audit"]
         removed = transfer.pop(0)
         transfer.append(copy.deepcopy(transfer[0]))
         transfer[0]["basis"] = ""
@@ -137,7 +200,7 @@ class CampaignValidatorTests(unittest.TestCase):
             control = copy.deepcopy(self.control)
             entry = next(
                 item
-                for item in control["discovery_context"]["transfer_audit"]
+                for item in control["research_context"]["transfer_audit"]
                 if item["ref"] == "counterexample.CE-003"
             )
             entry["role"] = role
@@ -155,7 +218,7 @@ class CampaignValidatorTests(unittest.TestCase):
         control["supporting_claim_refs"].append("claim.T-001")
         entry = next(
             item
-            for item in control["discovery_context"]["transfer_audit"]
+            for item in control["research_context"]["transfer_audit"]
             if item["ref"] == replaced_ref
         )
         entry.update(
@@ -175,14 +238,14 @@ class CampaignValidatorTests(unittest.TestCase):
 
     def test_prediction_is_scoped_disconfirmable_and_has_neutral_third_case(self) -> None:
         control = self.control_with_prediction()
-        prediction = control["discovery_context"]["prospective_predictions"][0]
+        prediction = control["research_context"]["prospective_predictions"][0]
         prediction["prediction_id"] = "prediction.other"
         prediction["derived_from_refs"] = ["claim.C-21"]
         prediction["disconfirming_outcome"] = (
             " " + prediction["confirming_outcome"] + " "
         )
         prediction["inconclusive_outcome"] = "route_false"
-        control["discovery_context"]["no_prediction_reason"] = "also supplied"
+        control["research_context"]["no_prediction_reason"] = "also supplied"
         messages = self.errors(control)
         self.assertTrue(any("campaign-local semantic id" in item for item in messages))
         self.assertTrue(any("not an applicable transferred input" in item for item in messages))
@@ -194,7 +257,7 @@ class CampaignValidatorTests(unittest.TestCase):
         campaign_id = self.control["campaign_id"]
         for suffix in ("", "bad id"):
             control = self.control_with_prediction()
-            prediction = control["discovery_context"]["prospective_predictions"][0]
+            prediction = control["research_context"]["prospective_predictions"][0]
             prediction["prediction_id"] = f"prediction.{campaign_id}.{suffix}"
             for lane in control["lanes"]:
                 lane["prediction_role"]["prediction_ref"] = prediction[
@@ -207,7 +270,7 @@ class CampaignValidatorTests(unittest.TestCase):
     def test_prediction_confirming_and_disconfirming_outcomes_are_decisive(self) -> None:
         for field in ("confirming_outcome", "disconfirming_outcome"):
             control = self.control_with_prediction()
-            prediction = control["discovery_context"]["prospective_predictions"][0]
+            prediction = control["research_context"]["prospective_predictions"][0]
             prediction[field] = " no_mathematical_inference "
             self.assertTrue(
                 any(
@@ -218,8 +281,8 @@ class CampaignValidatorTests(unittest.TestCase):
 
     def test_no_prediction_reason_and_lane_roles_form_an_xor(self) -> None:
         valid = copy.deepcopy(self.control)
-        valid["discovery_context"]["prospective_predictions"] = []
-        valid["discovery_context"]["no_prediction_reason"] = (
+        valid["research_context"]["prospective_predictions"] = []
+        valid["research_context"]["no_prediction_reason"] = (
             "No genuinely prospective discriminator was available at draft time."
         )
         for lane in valid["lanes"]:
@@ -227,7 +290,7 @@ class CampaignValidatorTests(unittest.TestCase):
         self.assertEqual(self.errors(valid), [])
 
         invalid = copy.deepcopy(valid)
-        invalid["discovery_context"]["no_prediction_reason"] = None
+        invalid["research_context"]["no_prediction_reason"] = None
         invalid["lanes"][0]["prediction_role"] = {
             "prediction_ref": f"prediction.{self.control['campaign_id']}.missing",
             "test_role": "context_only",
@@ -287,8 +350,8 @@ class CampaignValidatorTests(unittest.TestCase):
 
     def test_closeout_gate_is_complete_and_no_result_stays_neutral(self) -> None:
         control = copy.deepcopy(self.control)
-        del control["discovery_context"]["closeout_gate"]["exact_partial_result"]
-        control["discovery_context"]["closeout_gate"][
+        del control["research_context"]["closeout_gate"]["exact_partial_result"]
+        control["research_context"]["closeout_gate"][
             "no_result_within_budget"
         ] = "route_false"
         self.assertTrue(
@@ -298,9 +361,107 @@ class CampaignValidatorTests(unittest.TestCase):
             )
         )
 
-    def test_nested_discovery_verdict_is_forbidden(self) -> None:
+    def test_invalid_derivation_and_no_result_cannot_authorize_exclusion(self) -> None:
+        for outcome in ("invalid_or_circular", "no_result_within_budget"):
+            control = copy.deepcopy(self.control)
+            control["research_context"]["closeout_gate"][outcome] = (
+                "exclude_route_as_false"
+            )
+            self.assertTrue(
+                any(
+                    "outcome-to-route decision table" in item
+                    for item in self.errors(control)
+                )
+            )
+
+    def test_route_disposition_contract_is_fixed_and_nonrefuting(self) -> None:
+        mutations = (
+            ("pause_requires_revival_trigger", False),
+            ("invalid_or_circular_truth_effect", "scoped_exclusion"),
+            ("duplicate_or_restatement_truth_effect", "scoped_exclusion"),
+            ("no_result_truth_effect", "scoped_exclusion"),
+        )
+        for key, value in mutations:
+            control = copy.deepcopy(self.control)
+            control["research_context"]["route_disposition_contract"][key] = value
+            self.assertTrue(
+                any(
+                    "non-refuting route-disposition contract" in item
+                    for item in self.errors(control)
+                )
+            )
+
+    def test_discovery_posture_rejects_a_construction_program(self) -> None:
+        control = self.control_with_construction_program()
+        program = control["construction_program"]
+        control["research_posture"] = "discovery"
+        control["construction_program"] = program
+        self.assertTrue(
+            any("must be null in discovery posture" in item for item in self.errors(control))
+        )
+
+    def test_construction_posture_requires_an_audited_finite_ladder(self) -> None:
+        control = self.control_with_construction_program()
+        self.assertEqual(self.errors(control), [])
+
+        no_ladder = copy.deepcopy(control)
+        no_ladder["construction_program"]["lemma_ladder"] = []
+        self.assertTrue(
+            any("non-empty finite lemma ladder" in item for item in self.errors(no_ladder))
+        )
+
+        no_verified_item = copy.deepcopy(control)
+        no_verified_item["construction_program"]["lemma_ladder"][0]["status"] = (
+            "planned"
+        )
+        self.assertTrue(
+            any(
+                "at least one audited verified ladder item" in item
+                for item in self.errors(no_verified_item)
+            )
+        )
+
+        forward_dependency = copy.deepcopy(control)
+        forward_dependency["construction_program"]["lemma_ladder"][0][
+            "depends_on"
+        ] = ["lemma.synthetic.current"]
+        self.assertTrue(
+            any("earlier ladder items only" in item for item in self.errors(forward_dependency))
+        )
+
+    def test_construction_target_and_anchors_are_campaign_bound(self) -> None:
+        control = self.control_with_construction_program()
+        control["construction_program"]["target_ref"] = "claim.C-01"
+        unselected = next(
+            item
+            for item in self.state["claims"]
+            if item["id"] not in control["supporting_claim_refs"]
+            and item.get("status") == "active"
+            and item.get("audit_verdict")
+            in {"verified", "verified_with_conditions"}
+            and item.get("rh_chain_status") == "usable"
+        )
+        control["construction_program"]["verified_anchor_refs"] = [unselected["id"]]
+        messages = self.errors(control)
+        self.assertTrue(any("must equal the campaign immediate_target_ref" in item for item in messages))
+        self.assertTrue(any("not selected in supporting_claim_refs" in item for item in messages))
+        self.assertTrue(any("must be classified mandatory_input" in item for item in messages))
+
+    def test_verified_ladder_item_requires_audited_mathematical_evidence(self) -> None:
+        control = self.control_with_construction_program()
+        control["construction_program"]["lemma_ladder"][0][
+            "completion_evidence"
+        ] = ["object.h"]
+        self.assertTrue(
+            any(
+                "active audited mathematical result" in item
+                for item in self.errors(control)
+            )
+        )
+
+    def test_nested_research_verdict_is_forbidden(self) -> None:
         control = copy.deepcopy(self.control)
-        control["discovery_context"]["verdict"] = "VERIFIED"
+        control["research_context"]["verdict"] = "VERIFIED"
         self.assertTrue(
             any(
                 "proof-state authority is forbidden" in item
@@ -379,13 +540,29 @@ class CampaignValidatorTests(unittest.TestCase):
         control = copy.deepcopy(self.control)
         control["claims"] = []
         control["outcome_classes"].remove("no_result_within_budget")
-        control["discovery_card_fields"].remove("knowledge_delta")
+        control["research_card_fields"].remove("knowledge_delta")
         messages = self.errors(control)
         self.assertTrue(
             any("proof-state authority is forbidden" in item for item in messages)
         )
         self.assertTrue(any("outcome vocabulary" in item for item in messages))
-        self.assertTrue(any("discovery-card contract" in item for item in messages))
+        self.assertTrue(any("research-card contract" in item for item in messages))
+
+    def test_research_card_recommendations_require_scope_boundaries_and_revival(self) -> None:
+        for field in (
+            "recommended_exact_scope",
+            "recommended_non_inferences",
+            "recommended_revival_trigger",
+        ):
+            control = copy.deepcopy(self.control)
+            control["research_card_fields"].remove(field)
+            self.assertTrue(
+                any(
+                    "research-card contract" in item
+                    for item in self.errors(control)
+                ),
+                field,
+            )
 
     def test_search_failure_and_obstruction_semantics_are_fixed(self) -> None:
         control = copy.deepcopy(self.control)

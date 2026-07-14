@@ -26,22 +26,30 @@ The transaction boundary is the whole document. A dependency, verdict,
 citation, or target edit must leave every cross-reference valid in the same
 change.
 
+Schema version 2 makes exclusions and attention state explicit. Counterexamples
+carry kind, exact scope, evidence basis, route effect, non-exclusions, and a
+revival trigger where paused. False claims carry a structured refutation.
+Campaign closeout receipts store scoped route dispositions separately from
+mathematical verdicts.
+
 ## Active operational data
 
 The single tracked campaign packet freezes current coordination data: baseline
-hashes, one campaign-local branch scope, route-relative transfer judgments,
-prospective predictions or an explicit waiver, a closeout table, method lanes,
-budgets, gates, and ignored output paths. It references canonical IDs but does
-not copy or replace their mathematical definitions. The transfer audit is a
-current-campaign view over canonical records, not a historical evidence shelf,
-branch database, or second ledger. The packet is overwritten between completed
-campaigns; Git history and tracked receipts retain provenance.
+hashes, discovery or construction posture, one campaign-local branch scope,
+route-relative transfer judgments, prospective predictions or an explicit
+waiver, closeout semantics, method lanes, budgets, gates, and ignored output
+paths. Construction adds a finite lemma ladder inside this same packet. It
+references canonical IDs but does not copy or replace their mathematical
+definitions. The transfer audit is a current-campaign view over canonical
+records, not a historical evidence shelf, branch database, or second ledger.
+The packet is overwritten between completed campaigns; Git history and tracked
+receipts retain provenance.
 
 ## Documentation data
 
 Canonical long-form system intent and current truth live under
-`docs/systems/mathematical_research/**`. The tracked audit receipt is a
-point-in-time evidence summary; it does not replace current state.
+`docs/systems/mathematical_research/**`. Tracked audit receipts are
+point-in-time evidence summaries; they do not replace current state.
 
 ## Non-authoritative data
 

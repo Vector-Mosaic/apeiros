@@ -47,10 +47,22 @@ Labels supplied by a model or prior note do not count as an audit.
 - `verified`: derivation and hypotheses are complete for the stated scope
 - `verified_with_conditions`: correct only under explicit recorded conditions
 - `unproved_gap`: the conclusion or required bridge has not been established
-- `false`: a counterexample or derivation failure refutes the statement
+- `false`: an exact counterexample or a valid proof of the negation refutes
+  the exact statement at the recorded scope
 - `duplicate_downstream_only`: the statement restates a desired downstream
   conclusion without proving the missing implication
 - `not_audited`: no independent verdict is available
+
+An invalid derivation refutes only that derivation. Failure to find a proof,
+failure to complete a derivation, exhaustion of a search budget, and worker
+`no_result` are non-refuting and leave the mathematical statement unproved.
+They may affect which work receives attention, but they cannot change a claim
+to `false` or create a counterexample gate.
+
+Mathematical truth, research attention, and campaign productivity are separate
+axes. Claim verdicts and exact exclusions live on the truth axis. `active` and
+`paused` control attention. Campaign outcomes record what a bounded research
+attempt produced. No value on one axis may be silently inferred from another.
 
 ## Dependency propagation gate
 
@@ -74,6 +86,12 @@ Before promoting a route:
    superseding record.
 5. Distinguish a counterexample to a proof method from a counterexample to the
    theorem itself.
+
+An active exclusion record must identify the exact proposition or predefined
+mechanism class, its exact scope, a specific witness or quantified proof, and
+what neighboring methods it does not exclude. A mechanism class must be fixed
+before its no-go proof is used to exclude the class. A broken proof, failed
+search, or collection of unsuccessful examples is not a class-wide exclusion.
 
 ## Literature gate
 
@@ -112,7 +130,7 @@ ledger, runner, schema, or promotion authority.
 Each wave follows this lifecycle:
 
 1. Validate and commit a frozen revision against byte-exact packet, state, and
-   protocol hashes; every discovery card records the dispatch commit and packet
+   protocol hashes; every research card records the dispatch commit and packet
    SHA-256.
 2. Freeze one exact branch scope, a manual transfer audit, any honest
    prospective predictions, and a complete closeout decision table.
@@ -124,7 +142,7 @@ Each wave follows this lifecycle:
 6. Freeze any surviving exact candidate in a new review revision.
 7. Review it through blind rederivation, analytic legality, both-channel reach,
    and dedicated falsification.
-8. Synthesize serially, dispose the frozen predictions and route decision, and
+8. Synthesize serially, dispose the frozen predictions and route decisions, and
    independently audit before any promotion.
 
 Frozen, running, and synthesis revisions are immutable inputs. Baseline drift
@@ -145,6 +163,8 @@ These labels carry hard meanings:
   and a general no-go proof over that class.
 - A counterexample requires an exact witness to an exact statement and must
   distinguish method failure from theorem failure.
+- An invalid or circular derivation invalidates only that derivation unless an
+  independent exact counterexample or valid proof of negation is also supplied.
 - Failure to derive or prove something is `no_result_within_budget`; it makes
   no mathematical inference and cannot enter the counterexample ledger.
 - `B0` and `B1` effects are recorded separately. A one-channel theorem may be
@@ -157,7 +177,38 @@ merged, retained-unproved, duplicate, rejected, or no-result. Completion is not
 a persistent packet status: receipt creation, any audited state promotion, and
 replacement of the active packet occur in one transactional change.
 
-## Campaign discovery context
+## Research posture
+
+Every campaign declares one posture inside the existing campaign contract:
+
+- `discovery` searches for a viable architecture, exact discriminator, useful
+  identity, or properly scoped obstruction; or
+- `construction` advances an independently audited conditional architecture
+  through a finite ladder of genuinely smaller lemmas.
+
+Construction is not a second runner, packet, ledger, or promotion path. It uses
+the same campaign mechanism, workers, gates, cards, serial synthesis, receipts,
+and canonical state. A construction campaign must record the conditional
+architecture, its noncircular composition into the canonical target, verified
+anchors, an audited finite lemma ladder, one current milestone, and why each
+milestone is not merely the target under another name. Its progress unit is
+audited movement through that ladder; an RH-facing DAG edge need not move after
+every campaign.
+
+The construction target is the campaign's canonical immediate target. Every
+verified anchor must be a selected `mandatory_input` in the transfer audit, and
+every verified ladder item cites an active audited mathematical claim or scoped
+counterexample as completion evidence. A receipt may supplement that result;
+raw objects, obligations, sources, and DAG records cannot prove a ladder item.
+
+Enter construction only when those objects and composition are exact and at
+least one verified anchor makes the architecture non-vacuous. Otherwise remain
+in discovery. Construction continues when a milestone is proved, reduced to a
+strictly smaller residual, or legally repaired while preserving the audited
+composition. It pauses when no concrete smaller next lemma or materially
+distinct attack remains. There is no attempt-count rule.
+
+## Campaign research context
 
 Evidence transfer is a run-specific mathematical judgment, not a new claim
 verdict. Before dispatch, the coordinator must name the exact branch and
@@ -208,16 +259,44 @@ inference. A closeout must follow the predeclared route table:
 
 - `candidate_survives_initial_gates` freezes the candidate for independent
   review;
-- `structural_obstruction` triggers meta-synthesis before broadening the class;
+- `structural_obstruction` triggers meta-synthesis and can exclude only the
+  predefined class actually covered by its proof;
 - `exact_partial_result` licenses continuation only through an independently
   audited composition hook; and
 - `counterexample` is scope-classified during serial synthesis before it may
   affect the route;
-- `invalid_or_circular` is rejected without route inference;
+- `invalid_or_circular` is rejected; the underlying statement remains unproved
+  without route or truth inference;
 - `duplicate_or_target_restatement` is merged or rejected without route
   advancement; and
 - `no_result_within_budget` remains neutral and requires an explicit pause,
   reframe, or justified continuation decision.
+
+Every closeout route disposition is exactly one of:
+
+- `continue`: retain the exact branch because an audited next step or
+  materially distinct attack exists;
+- `pause`: make the branch dormant while leaving it mathematically open;
+- `exclude`: close only an exact refuted proposition or a predefined mechanism
+  class covered by an audited no-go proof; or
+- `supersede`: replace the branch with a strictly better architecture without
+  inferring that the old mathematics is false.
+
+Each disposition records its scope, canonical evidence references, prose basis,
+truth effect, and explicit non-inferences. An exclusion cites an active audited
+scoped gate or a false claim with a valid refutation; a failed search cannot be
+used as its evidence. An active gate itself must be anchored in mathematical
+audit evidence or an independently audited claim; primary sources and raw
+artifacts may supplement but cannot self-audit the gate. A process-only receipt
+or a cycle of gate labels is not proof. `pause`
+additionally requires an objective,
+discovery-enabling revival trigger: for example, a fully specified candidate
+identity, operator, representation, or space with domains, composition hook,
+and smallest discriminator, or a newly available enabling theorem. The trigger
+must not require the paused theorem to be proved already. Revival reruns
+transfer and counterexample audits and resumes in discovery unless
+construction-entry conditions are re-established. `exclude` is not a synonym
+for "we stopped trying," and `pause` is not a weaker spelling of `false`.
 
 Route decisions govern future campaign selection, not mathematical truth. They
 cannot change the sole target, a claim verdict, the theorem DAG, or dependency

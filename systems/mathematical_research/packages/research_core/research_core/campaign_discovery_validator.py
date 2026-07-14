@@ -1,4 +1,4 @@
-"""Campaign Contract v2 discovery-context validation helpers.
+"""Campaign Contract v3 research-context validation helpers.
 
 These checks are part of the existing campaign validator. They establish
 structural coherence only and never judge mathematical applicability or mutate
@@ -11,12 +11,15 @@ import re
 from typing import Any, Mapping
 
 from .campaign_contract import (
-    DISCOVERY_CONTEXT_KEYS,
+    CONSTRUCTION_PROGRAM_KEYS,
     EXPECTED_CLOSEOUT_GATE,
     EXPECTED_PREDICTION_ROLES,
+    EXPECTED_ROUTE_DISPOSITION_CONTRACT,
     EXPECTED_TRANSFER_ROLES,
+    LEMMA_LADDER_KEYS,
     PREDICTION_KEYS,
     PREDICTION_ROLE_KEYS,
+    RESEARCH_CONTEXT_KEYS,
     TRANSFER_ENTRY_KEYS,
     error as _error,
 )
@@ -56,7 +59,7 @@ def _exact_keys(
         _error(findings, location, f"missing required key: {key}")
 
 
-def validate_discovery_context(
+def validate_research_context(
     value: Any,
     *,
     all_refs: set[str],
@@ -69,11 +72,11 @@ def validate_discovery_context(
 ) -> tuple[dict[str, str], set[str]]:
     """Validate campaign-owned evidence routing without granting proof authority."""
 
-    location = "campaign.control.discovery_context"
+    location = "campaign.control.research_context"
     if not isinstance(value, Mapping):
         _error(findings, location, "must be an object")
         return {}, set()
-    _exact_keys(value, DISCOVERY_CONTEXT_KEYS, location, findings)
+    _exact_keys(value, RESEARCH_CONTEXT_KEYS, location, findings)
     branch_id = require_string(value, "branch_id", location, findings)
     if branch_id and not re.fullmatch(
         r"branch\.[a-z0-9_]+(?:\.[a-z0-9_]+)*", branch_id
@@ -270,10 +273,20 @@ def validate_discovery_context(
             f"{location}.closeout_gate",
             "must match the complete campaign outcome-to-route decision table",
         )
+    route_contract = value.get("route_disposition_contract")
+    if (
+        not isinstance(route_contract, Mapping)
+        or dict(route_contract) != EXPECTED_ROUTE_DISPOSITION_CONTRACT
+    ):
+        _error(
+            findings,
+            f"{location}.route_disposition_contract",
+            "must match the complete non-refuting route-disposition contract",
+        )
     return transfer_roles, prediction_ids
 
 
-def validate_lane_discovery_context(
+def validate_lane_research_context(
     lane: Mapping[str, Any],
     *,
     location: str,
@@ -369,3 +382,227 @@ def validate_lane_discovery_context(
         assigned_prediction_refs,
         primary_prediction_refs,
     )
+
+
+def validate_construction_program(
+    value: Any,
+    *,
+    all_refs: set[str],
+    claim_records: Mapping[str, Mapping[str, Any]],
+    counterexample_records: Mapping[str, Mapping[str, Any]],
+    receipt_refs: set[str],
+    selected_supporting_refs: set[str],
+    transfer_roles: Mapping[str, str],
+    expected_target_ref: str,
+    findings: list[Finding],
+) -> None:
+    """Validate a finite audited construction ladder without judging its math."""
+
+    location = "campaign.control.construction_program"
+    if not isinstance(value, Mapping):
+        _error(findings, location, "must be an object in construction posture")
+        return
+    _exact_keys(value, CONSTRUCTION_PROGRAM_KEYS, location, findings)
+    for key in (
+        "conditional_architecture",
+        "target_ref",
+        "composition_derivation",
+        "noncircularity_basis",
+        "current_milestone_id",
+    ):
+        require_string(value, key, location, findings)
+
+    target_ref = value.get("target_ref")
+    if isinstance(target_ref, str) and target_ref not in all_refs:
+        _error(
+            findings,
+            f"{location}.target_ref",
+            f"unresolved canonical reference: {target_ref}",
+        )
+    if isinstance(target_ref, str) and target_ref != expected_target_ref:
+        _error(
+            findings,
+            f"{location}.target_ref",
+            "must equal the campaign immediate_target_ref",
+        )
+
+    anchor_refs = string_list(
+        value.get("verified_anchor_refs"),
+        f"{location}.verified_anchor_refs",
+        findings,
+    )
+    if not anchor_refs:
+        _error(
+            findings,
+            f"{location}.verified_anchor_refs",
+            "must contain at least one audited canonical claim",
+        )
+    for ref in anchor_refs:
+        claim = claim_records.get(ref)
+        if claim is None:
+            _error(
+                findings,
+                f"{location}.verified_anchor_refs",
+                f"every anchor must be a canonical claim id: {ref}",
+            )
+            continue
+        eligible = (
+            claim.get("status") == "active"
+            and claim.get("audit_verdict")
+            in {"verified", "verified_with_conditions"}
+            and claim.get("rh_chain_status") == "usable"
+        )
+        if not eligible:
+            _error(
+                findings,
+                f"{location}.verified_anchor_refs",
+                "anchors must be active, audited, usable canonical claims",
+            )
+        if ref not in selected_supporting_refs:
+            _error(
+                findings,
+                f"{location}.verified_anchor_refs",
+                f"anchor is not selected in supporting_claim_refs: {ref}",
+            )
+        if transfer_roles.get(ref) != "mandatory_input":
+            _error(
+                findings,
+                f"{location}.verified_anchor_refs",
+                f"anchor must be classified mandatory_input: {ref}",
+            )
+
+    entry_refs = string_list(
+        value.get("entry_audit_refs"),
+        f"{location}.entry_audit_refs",
+        findings,
+    )
+    if not entry_refs:
+        _error(
+            findings,
+            f"{location}.entry_audit_refs",
+            "must contain at least one canonical audit receipt",
+        )
+    for ref in entry_refs:
+        if ref not in receipt_refs:
+            _error(
+                findings,
+                f"{location}.entry_audit_refs",
+                f"every entry audit must be a canonical audit receipt id: {ref}",
+            )
+
+    ladder = value.get("lemma_ladder")
+    if not isinstance(ladder, list) or not ladder:
+        _error(
+            findings,
+            f"{location}.lemma_ladder",
+            "must be a non-empty finite lemma ladder",
+        )
+        return
+
+    seen_ids: set[str] = set()
+    current_ids: list[str] = []
+    verified_count = 0
+    eligible_completion_refs = {
+        ref
+        for ref, claim in claim_records.items()
+        if claim.get("status") == "active"
+        and claim.get("audit_verdict")
+        in {"verified", "verified_with_conditions"}
+        and claim.get("rh_chain_status") in {"usable", "conditional_only"}
+    } | {
+        ref
+        for ref, counterexample in counterexample_records.items()
+        if counterexample.get("status") == "active"
+        and counterexample.get("audit_verdict")
+        in {"verified", "verified_with_conditions"}
+        and counterexample.get("record_kind")
+        in {"exact_counterexample", "mechanism_exclusion"}
+        and counterexample.get("route_effect") == "exclude_within_scope"
+    }
+    for index, item in enumerate(ladder):
+        item_location = f"{location}.lemma_ladder[{index}]"
+        if not isinstance(item, Mapping):
+            _error(findings, item_location, "must be an object")
+            continue
+        _exact_keys(item, LEMMA_LADDER_KEYS, item_location, findings)
+        lemma_id = require_string(item, "lemma_id", item_location, findings)
+        for key in (
+            "statement",
+            "not_target_equivalent_basis",
+            "discriminator",
+        ):
+            require_string(item, key, item_location, findings)
+        if lemma_id in seen_ids:
+            _error(
+                findings,
+                f"{item_location}.lemma_id",
+                "lemma ids must be unique",
+            )
+        depends_on = string_list(
+            item.get("depends_on"), f"{item_location}.depends_on", findings
+        )
+        for dependency in depends_on:
+            if dependency not in seen_ids:
+                _error(
+                    findings,
+                    f"{item_location}.depends_on",
+                    "dependencies must reference earlier ladder items only: "
+                    f"{dependency}",
+                )
+        status = item.get("status")
+        if status not in {"verified", "current", "planned"}:
+            _error(
+                findings,
+                f"{item_location}.status",
+                "must be verified, current, or planned",
+            )
+        elif status == "verified":
+            verified_count += 1
+        elif status == "current" and lemma_id:
+            current_ids.append(lemma_id)
+        evidence = string_list(
+            item.get("completion_evidence"),
+            f"{item_location}.completion_evidence",
+            findings,
+        )
+        if status == "verified" and not evidence:
+            _error(
+                findings,
+                f"{item_location}.completion_evidence",
+                "verified ladder items require canonical completion evidence",
+            )
+        if status == "verified" and not set(evidence) & eligible_completion_refs:
+            _error(
+                findings,
+                f"{item_location}.completion_evidence",
+                "verified ladder items require an active audited mathematical result",
+            )
+        for ref in evidence:
+            if ref not in all_refs:
+                _error(
+                    findings,
+                    f"{item_location}.completion_evidence",
+                    f"unresolved canonical reference: {ref}",
+                )
+        if lemma_id:
+            seen_ids.add(lemma_id)
+
+    if verified_count == 0:
+        _error(
+            findings,
+            f"{location}.lemma_ladder",
+            "construction posture requires at least one audited verified ladder item",
+        )
+    if len(current_ids) != 1:
+        _error(
+            findings,
+            f"{location}.lemma_ladder",
+            "must contain exactly one current ladder item",
+        )
+    current_milestone = value.get("current_milestone_id")
+    if len(current_ids) == 1 and current_milestone != current_ids[0]:
+        _error(
+            findings,
+            f"{location}.current_milestone_id",
+            "must match the sole current ladder item",
+        )
