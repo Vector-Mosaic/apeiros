@@ -126,7 +126,7 @@ locally finite causal signed-Radon solution to the same atomless density.
 CE-026 excludes only the ordinary fixed-rate bounded-operator implementation;
 global total variation and the C-28 every-rate weighted class remain open.
 
-The single active packet is now draft `RH-NATIVE-008` revision 1. It targets
+The single active packet is now frozen `RH-NATIVE-008` revision 1. It targets
 global total variation of the actual C-31 solution through four deliberately
 different methods and records no directional prediction because current
 evidence favors neither outcome. The canonical immediate target is still
