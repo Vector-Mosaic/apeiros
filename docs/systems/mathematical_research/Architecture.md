@@ -109,9 +109,9 @@ and three independent downstream lanes were dispatched only against that
 audited result. The closeout promoted C-28, C-29, and CE-024 while leaving its
 finite-measure prediction inconclusive and the RH-facing DAG unchanged.
 
-The single active packet is now the non-dispatchable `RH-NATIVE-006` revision
-1 draft. It narrows the same branch to one local zero-prime existence
-proposition and separates construction, intrinsic regularity, and
+The single active packet is now frozen `RH-NATIVE-006` revision 1. It narrows
+the same branch to one local zero-prime existence proposition and separates a
+convergent logarithmic construction, a cutoff-local boundary-law audit, and
 scaled-boundary dual falsification. Cross-lane completeness composition is
 forbidden unless a later reviewed revision freezes an exact common class. This
 is campaign coordination, not a new
