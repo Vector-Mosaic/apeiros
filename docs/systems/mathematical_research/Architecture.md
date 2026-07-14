@@ -160,10 +160,11 @@ proof-carrying scoped exclusions and structured closeout dispositions. This is
 an evolution of the existing planes, not a new runner, ledger, schema authority,
 or orchestration path.
 
-The single active packet is now the unfrozen `RH-NATIVE-010` revision 1 draft.
-It proposes a stronger quantitative regularity theorem on every finite horizon
-away from the exact retained arithmetic interface semigroup. It is a reviewed
-successor design, not a dispatch authorization, proof mechanism, or truth
+The single active packet is now the frozen `RH-NATIVE-010` revision 1 native
+campaign. It targets a stronger quantitative regularity theorem on every finite
+horizon away from the exact retained arithmetic interface semigroup. Its freeze
+authorizes only the packet's bounded native-subagent discovery lanes; it is not
+a proof mechanism or mathematical truth
 ledger. The canonical immediate target is still T-001. The remaining
 architecture delta is mathematical, not software: no proof object discharges
 the first dependency gap, and the system has not yet been exercised by a
