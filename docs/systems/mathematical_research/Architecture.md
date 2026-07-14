@@ -134,12 +134,20 @@ narrow globalization exclusions. This exercised the contract's honest
 inconclusive outcome: exact reusable knowledge was promoted without
 manufacturing a directional TV verdict.
 
-The single active packet is frozen `RH-NATIVE-009` revision 1. It targets the
-precise conditional polynomial prime-deleted-background bound that would
-compose with C-33 to contradict finite TV. Its state, protocol, and baseline
-commit are hash-bound for native-subagent dispatch. The canonical immediate
-target is still T-001, and no theorem-DAG edge moved. This is campaign
-coordination, not a new proof mechanism or truth ledger. The remaining
+Campaign 009 then resolved the current-window part of the prime-deleted
+comparison exactly. Its signed feedback has a prime-uniform inverse, while the
+arithmetic delays have multiplicative geometry, a two-sided deleted-prime gap,
+and polynomial coefficient mass for every fixed per-letter amplification. The
+complete signed historical forcing remains uncontrolled. Three absolute or
+componentwise implementations were excluded at narrow scope, and an invalid
+commutation of the local resolvent through translated history was rejected
+before promotion. No theorem-DAG edge moved.
+
+The single active packet is now the unfrozen `RH-NATIVE-010` revision 1 draft.
+It proposes a stronger quantitative regularity theorem on every finite horizon
+away from the exact retained arithmetic interface semigroup. It is a reviewed
+successor design, not a dispatch authorization, proof mechanism, or truth
+ledger. The canonical immediate target is still T-001. The remaining
 architecture delta is mathematical, not software: no proof object discharges
 the first dependency gap, and the system has not yet been exercised by a
 second theorem project.
