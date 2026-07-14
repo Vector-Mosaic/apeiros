@@ -100,15 +100,21 @@ docs explain system-wide current truth; they do not duplicate every claim.
 ## Current implementation delta
 
 As of 2026-07-13, all six planes have an initial tracked implementation for the
-RH project. The first four native campaigns have been dispatched,
+RH project. The first five native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign 004 was the first complete Campaign Contract v2
-exercise; it closed the uniformly finite-propagation Palm class without
-creating a second ledger or proof authority. `RH-NATIVE-005` Wave 1 has now
-promoted the independently audited causal finite-part source distribution as
-`C-28`. Revision 2 is the single frozen three-lane packet for construction,
-arithmetic-propagation, and transform-duality tests against that exact source,
-bound to its committed promoted baseline after independent review. The
-remaining architecture delta is mathematical, not software: no proof object
-discharges the first dependency gap, and the system has not yet been exercised
-by a second theorem project.
+exercise; Campaign 005 then exercised a two-wave dependency sequence in which
+Lane A first fixed the common causal source, the packet was revised and frozen,
+and three independent downstream lanes were dispatched only against that
+audited result. The closeout promoted C-28, C-29, and CE-024 while leaving its
+finite-measure prediction inconclusive and the RH-facing DAG unchanged.
+
+The single active packet is now the non-dispatchable `RH-NATIVE-006` revision
+1 draft. It narrows the same branch to one local zero-prime existence
+proposition and separates construction, intrinsic regularity, and
+scaled-boundary dual falsification. Cross-lane completeness composition is
+forbidden unless a later reviewed revision freezes an exact common class. This
+is campaign coordination, not a new
+proof mechanism or truth ledger. The remaining architecture delta is
+mathematical, not software: no proof object discharges the first dependency
+gap, and the system has not yet been exercised by a second theorem project.
