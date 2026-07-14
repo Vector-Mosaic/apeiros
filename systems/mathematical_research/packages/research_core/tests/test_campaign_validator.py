@@ -68,8 +68,8 @@ class CampaignValidatorTests(unittest.TestCase):
             protocol_repo_path=PROTOCOL_REPO_PATH,
         )
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
-        self.assertEqual(result.counts["campaign_lanes"], 4)
-        self.assertEqual(result.counts["campaign_revision"], 2)
+        self.assertEqual(result.counts["campaign_lanes"], 3)
+        self.assertEqual(result.counts["campaign_revision"], 1)
         self.assertEqual(
             result.counts["campaign_transfer_entries"],
             len(self.control["supporting_claim_refs"])
@@ -222,7 +222,8 @@ class CampaignValidatorTests(unittest.TestCase):
     def test_mandatory_transfer_and_prediction_cannot_be_orphaned(self) -> None:
         control = copy.deepcopy(self.control)
         for lane in control["lanes"]:
-            lane["required_input_refs"].remove("claim.C-22")
+            if "claim.C-22" in lane["required_input_refs"]:
+                lane["required_input_refs"].remove("claim.C-22")
             lane["prediction_role"] = None
         messages = self.errors(control)
         self.assertTrue(any("not assigned to any lane: claim.C-22" in item for item in messages))

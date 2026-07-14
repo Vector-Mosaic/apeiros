@@ -100,7 +100,7 @@ docs explain system-wide current truth; they do not duplicate every claim.
 ## Current implementation delta
 
 As of 2026-07-13, all six planes have an initial tracked implementation for the
-RH project. The first five native campaigns have been dispatched,
+RH project. The first six native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign 004 was the first complete Campaign Contract v2
 exercise; Campaign 005 then exercised a two-wave dependency sequence in which
@@ -109,13 +109,20 @@ and three independent downstream lanes were dispatched only against that
 audited result. The closeout promoted C-28, C-29, and CE-024 while leaving its
 finite-measure prediction inconclusive and the RH-facing DAG unchanged.
 
-The single active packet is now frozen `RH-NATIVE-006` revision 2. Revision 1
-produced an explicit Gamma-kernel/Volterra local solution candidate, an
-independent maximum-principle/Riesz existence candidate, and a claimed
-cutoff-local boundary law. Revision 2 freezes their exact hashes for blind rederivation,
-analytic-legality, both-channel dependency, and dedicated falsification
-review. Any composition depends on exact audited implications, not agreement.
-This is campaign coordination, not a new proof mechanism or truth ledger. The
-remaining architecture delta is mathematical, not software: no proof object
-discharges the first dependency gap, and the system has not yet been exercised
-by a second theorem project.
+Campaign 006 then confirmed its local prediction after two independent
+existence routes, analytic review, dependency audit, dedicated falsification,
+and two promotion audits. C-30 owns the unique finite `q=1` solution only on
+the half-open zero-prime interval; CE-025 excludes only the forced ordinary
+logarithmic TV series. The independent dependency audit required atom-level
+activation and no-certified-implication wording before promotion, exercising
+the campaign's correction loop rather than treating reviewer agreement as
+authority.
+
+The single active packet is now draft `RH-NATIVE-007` revision 1. It targets
+finite-horizon causal arithmetic continuation within the C-28 pure-future
+subbranch and remains unfrozen and undispatchable. The canonical immediate
+target is still T-001, and no theorem-DAG edge moved. This is campaign
+coordination, not a new proof mechanism or truth ledger. The remaining
+architecture delta is mathematical, not software: no proof object discharges
+the first dependency gap, and the system has not yet been exercised by a
+second theorem project.
