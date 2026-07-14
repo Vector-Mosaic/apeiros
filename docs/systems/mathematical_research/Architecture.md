@@ -118,9 +118,9 @@ activation and no-certified-implication wording before promotion, exercising
 the campaign's correction loop rather than treating reviewer agreement as
 authority.
 
-The single active packet is now draft `RH-NATIVE-007` revision 1. It targets
+The single active packet is now frozen `RH-NATIVE-007` revision 1. It targets
 finite-horizon causal arithmetic continuation within the C-28 pure-future
-subbranch and remains unfrozen and undispatchable. The canonical immediate
+subbranch and is ready for independent native-subagent dispatch. The canonical immediate
 target is still T-001, and no theorem-DAG edge moved. This is campaign
 coordination, not a new proof mechanism or truth ledger. The remaining
 architecture delta is mathematical, not software: no proof object discharges
