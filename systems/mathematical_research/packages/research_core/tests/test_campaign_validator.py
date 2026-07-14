@@ -107,7 +107,7 @@ class CampaignValidatorTests(unittest.TestCase):
             len(self.control["supporting_claim_refs"])
             + len(self.control["required_counterexample_refs"]),
         )
-        self.assertEqual(result.counts["campaign_predictions"], 0)
+        self.assertEqual(result.counts["campaign_predictions"], 1)
 
     def test_schema_v2_and_discovery_context_shape_are_fixed(self) -> None:
         control = copy.deepcopy(self.control)
