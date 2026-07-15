@@ -240,7 +240,7 @@ class CampaignValidatorTests(unittest.TestCase):
         control = self.control_with_prediction()
         prediction = control["research_context"]["prospective_predictions"][0]
         prediction["prediction_id"] = "prediction.other"
-        prediction["derived_from_refs"] = ["claim.C-02"]
+        prediction["derived_from_refs"] = ["claim.C-27"]
         prediction["disconfirming_outcome"] = (
             " " + prediction["confirming_outcome"] + " "
         )
@@ -303,7 +303,7 @@ class CampaignValidatorTests(unittest.TestCase):
     def test_lane_inputs_and_prediction_assignment_follow_transfer_roles(self) -> None:
         control = self.control_with_prediction()
         lane = control["lanes"][0]
-        lane["required_input_refs"].append("claim.C-24")
+        lane["required_input_refs"].append("claim.C-27")
         lane["suggestive_input_refs"].extend(["claim.C-27", "claim.C-24"])
         lane["prediction_role"]["prediction_ref"] = "prediction.not_real"
         lane["prediction_role"]["test_role"] = "vote"

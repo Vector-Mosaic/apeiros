@@ -110,9 +110,11 @@ docs explain system-wide current truth; they do not duplicate every claim.
 ## Current implementation delta
 
 As of 2026-07-15, all six planes have an initial tracked implementation for the
-RH project. The first fifteen native campaigns have been dispatched,
+RH project. The first fifteen native campaigns were frozen and dispatched,
 independently synthesized, and closed into canonical claims, gates, and
-tracked receipts. Campaign 004 was the first complete Campaign Contract v2
+tracked receipts. Campaign 016 instead completed an unfrozen serial
+target-refinement pass; its independent promotion audits were not exploratory
+lane dispatches. Campaign 004 was the first complete Campaign Contract v2
 exercise; Campaign 005 then exercised a two-wave dependency sequence in which
 Lane A first fixed the common causal source, the packet was revised and frozen,
 and three independent downstream lanes were dispatched only against that
@@ -216,14 +218,22 @@ as the active phase-growth route, not declared false. The independent
 dependency audit found no composition from this source-growth theorem to
 either Hankel channel, so no RH-facing edge moved.
 
-The single active packet is now the unfrozen, undispatched `RH-NATIVE-016`
-revision 1 discovery draft. It returns target refinement directly to the
-simultaneous C-22/C-23 two-channel boundary. Before freeze it must name one
-test-independent theta-source identity strictly smaller than T-001, specify
-its objects and domains, compose separately to `P_0>=0` and `P_1>=0`, retain
-the endpoint and Green ledger, and fix one smallest falsifier and prospective
-prediction. Until then no worker may be dispatched. No audited arrow connects
-C-44 to canonical T-001. The packet remains coordination metadata, not a proof
-mechanism or mathematical truth ledger. The remaining architecture delta is
-mathematical, not software: no proof object discharges the first dependency
-gap, and the system has not yet been exercised by a second theorem project.
+Campaign 016 consolidated the complete residual pair into C-45's signed
+full-line parity lift and cross-Hankel normal form. CE-032 excludes only a
+pointwise-finite nonnegative Borel mixture of single contiguous interval
+features for that complete kernel. No qualifying theta-source identity
+survived the serial gate, so no prediction was formed and no packet was frozen
+or dispatched. The local factorization refinement branch is paused with a
+revival trigger, not declared false, and no RH-facing edge moved.
+
+The single active packet is now the unfrozen, undispatched `RH-NATIVE-017`
+revision 1 discovery draft. It first audits the analytic or distributional
+class of the complete z-integrated product-theta lattice amplitude and its
+coupled joint origin. Only a legal full-lattice transform with every axis and
+zero mode retained, and with genuinely nonseparable content beyond iterated
+C-24, could become a candidate. No identity or prospective prediction is yet
+named and no worker is authorized. The packet remains coordination metadata,
+not a proof mechanism or mathematical truth ledger. The remaining architecture
+delta is mathematical, not software: no proof object discharges the first
+dependency gap, and the system has not yet been exercised by a second theorem
+project.

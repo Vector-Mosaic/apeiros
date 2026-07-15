@@ -42,6 +42,11 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   unweighting bookkeeping. It does not verify the complex reverse maximum,
   Hahn--Banach/Riesz object map, all-horizon graph theorem, infinite total
   variation, either Hankel channel, or a theorem-DAG edge.
+- `check_native_campaign_016.py` checks only the signed full-line parity and
+  coordinate factors, the finite signed-segment involution, the
+  exponential-tilt derivative, and the theta-summand tail-sign algebra. It
+  does not prove full-line kernel positivity or the CE-032 random-interval
+  no-go, nor any Hankel sign, T-001, Stieltjes bridge, or RH conclusion.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature and finite
   Hankel diagnostics with mpmath.
 - `requirements.lock.txt` records the exact audited dependency versions.
