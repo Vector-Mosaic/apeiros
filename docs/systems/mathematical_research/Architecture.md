@@ -189,14 +189,25 @@ first exact product collision. The sigma-two energy and negative dual-energy
 subbranches are paused with objective revival triggers, not declared false.
 No RH-facing edge moved.
 
-The single active packet is now the unfrozen, undispatched `RH-NATIVE-013`
-revision 1 discovery draft. It tests one exact maximizing-phase strict-feedback
-mechanism using C-39's weighted base bound and C-40's norming-functional
-equation. A positive result would prove exponential phase growth; the literal
-negation would exclude only that sufficient mechanism. It is not construction
-posture because no source-derived feedback identity has yet survived the
-initial gates and no audited arrow connects the q=1 source subbranch to
-canonical T-001. The packet remains coordination metadata, not a proof
-mechanism or mathematical truth ledger. The remaining architecture delta is
-mathematical, not software: no proof object discharges the first dependency
-gap, and the system has not yet been exercised by a second theorem project.
+Campaign 013 then reduced strict feedback to the attained maximizing-phase
+base-exposure score. C-42 records the exact Haar deficit, norm-directional,
+radial Schur, and collision boundaries and proves that the strictly weaker
+eventual profile `beta(T)>=c exp(-rho T)` already yields exponential phase
+growth with exponent loss `eta_*+rho`. Uniform strict feedback was superseded
+as the active target, not declared false; no new counterexample gate or
+RH-facing edge was created.
+
+The single active packet is now the unfrozen, undispatched `RH-NATIVE-014`
+revision 1 discovery draft. It is one bounded campaign on that eventual
+exposure profile. A positive result would prove exponential phase growth; the
+literal negation would exclude only pointwise eventual exposure, not
+bounded-gap sampling, exponential phase growth by another mechanism, or
+`(EG)`. If the campaign produces only reformulations or failed estimates, the
+base-exposure subtree becomes dormant with a source-identity revival trigger.
+It is not construction posture because no source-derived exposure identity has
+survived the initial gates and no audited arrow connects the q=1 source
+subbranch to canonical T-001. The packet remains coordination metadata, not a
+proof mechanism or mathematical truth ledger. The remaining architecture
+delta is mathematical, not software: no proof object discharges the first
+dependency gap, and the system has not yet been exercised by a second theorem
+project.

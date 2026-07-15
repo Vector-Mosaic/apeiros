@@ -24,6 +24,11 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   collision cross term. It does not verify the arbitrary-horizon maximum
   principle, the base-response exponential theorem, support-edge asymptotics,
   exponential phase growth, or a theorem-DAG edge.
+- `check_native_campaign_013.py` checks only finite Haar phase-deficit,
+  radial/Julia rearrangement, nilpotent-surrogate, first collision, and
+  exposure-profile exponent bookkeeping. It does not prove a positive
+  base-exposure profile, strict feedback, exponential phase growth, or a
+  theorem-DAG edge.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature and finite
   Hankel diagnostics with mpmath.
 - `requirements.lock.txt` records the exact audited dependency versions.
