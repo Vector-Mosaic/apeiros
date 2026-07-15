@@ -12,6 +12,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   the exact aggregate word-multiplicity formula. It does not verify the
   weighted-space proof, exponential growth of `C(T)`, `(IR)`, or a theorem-DAG
   edge.
+- `check_native_campaign_011.py` checks only the two retained consecutive-gap
+  families, the Gamma cumulative integrand algebra, finite product-package
+  recurrences, the first exact package collisions, and a finite causal
+  commutator sign/order. It does not verify the Bielecki continuation theorem,
+  the infinite CE-030 family, exponential `mathcal M(T)`, `(EG)`, or a
+  theorem-DAG edge.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature and finite
   Hankel diagnostics with mpmath.
 - `requirements.lock.txt` records the exact audited dependency versions.

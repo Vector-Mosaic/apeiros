@@ -110,7 +110,7 @@ docs explain system-wide current truth; they do not duplicate every claim.
 ## Current implementation delta
 
 As of 2026-07-14, all six planes have an initial tracked implementation for the
-RH project. The first ten native campaigns have been dispatched,
+RH project. The first eleven native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign 004 was the first complete Campaign Contract v2
 exercise; Campaign 005 then exercised a two-wave dependency sequence in which
@@ -168,12 +168,23 @@ exact signed continuous-resolvent finite-word skeleton, interface geometry,
 and conditional composition hook. CE-029 excludes only two declared scalar
 recurrence implications. No RH-facing theorem-DAG edge moved.
 
-The single active packet is now the unfrozen, undispatched `RH-NATIVE-011`
-revision 1 discovery draft. It continues the exact horizon-growth question
-`C(T)<=C_0 exp(A T)` using signed-first, gap-scaled source propagation. It is
-not construction posture because no audited arrow connects that q=1 finite-TV
-subbranch to canonical T-001. The packet remains coordination metadata, not a
-proof mechanism or mathematical truth ledger. The remaining architecture
-delta is mathematical, not software: no proof object discharges the first
-dependency gap, and the system has not yet been exercised by a second theorem
-project.
+Campaign 011 then tested that gap-scaled carry literally. Every individual
+frozen homogeneous continuation exists and is bounded, but CE-030 proves that
+the universal `1+K Delta` all-history estimate is false. The exact proposition
+is excluded while the broader redesigned-carry search is merely dormant.
+Independently, C-38 promotes all-depth graph legality, exact function-valued
+product packages, and a finite multiplicative-phase reduction. Its all-one
+phase is the canonical deleted solution, so an exponential phase-family bound
+would imply exponential `C(T)` without the failed carry. No such bound and no
+RH-facing edge were proved.
+
+The single active packet is now the unfrozen, undispatched `RH-NATIVE-012`
+revision 1 discovery draft. It tests exponential growth of the exact C-38
+phase family through four separate method classes: continuous base response,
+signed phase-orbit propagation, multiplicative Haar energy, and literal
+falsification. It is not construction posture because no audited arrow connects
+that q=1 source subbranch to canonical T-001. The packet remains coordination
+metadata, not a proof mechanism or mathematical truth ledger. The remaining
+architecture delta is mathematical, not software: no proof object discharges
+the first dependency gap, and the system has not yet been exercised by a
+second theorem project.
