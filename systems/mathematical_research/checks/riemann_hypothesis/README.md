@@ -18,6 +18,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   commutator sign/order. It does not verify the Bielecki continuation theorem,
   the infinite CE-030 family, exponential `mathcal M(T)`, `(EG)`, or a
   theorem-DAG edge.
+- `check_native_campaign_012.py` checks only Gamma cumulative and edge-leading
+  algebra, the sigma-two package recurrence, the strict scalar-mass
+  certificate, finite Haar and phase-admissibility identities, and the first
+  collision cross term. It does not verify the arbitrary-horizon maximum
+  principle, the base-response exponential theorem, support-edge asymptotics,
+  exponential phase growth, or a theorem-DAG edge.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature and finite
   Hankel diagnostics with mpmath.
 - `requirements.lock.txt` records the exact audited dependency versions.

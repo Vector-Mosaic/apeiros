@@ -110,7 +110,7 @@ docs explain system-wide current truth; they do not duplicate every claim.
 ## Current implementation delta
 
 As of 2026-07-14, all six planes have an initial tracked implementation for the
-RH project. The first eleven native campaigns have been dispatched,
+RH project. The first twelve native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign 004 was the first complete Campaign Contract v2
 exercise; Campaign 005 then exercised a two-wave dependency sequence in which
@@ -178,13 +178,25 @@ phase is the canonical deleted solution, so an exponential phase-family bound
 would imply exponential `C(T)` without the failed carry. No such bound and no
 RH-facing edge were proved.
 
-The single active packet is now the unfrozen, undispatched `RH-NATIVE-012`
-revision 1 discovery draft. It tests exponential growth of the exact C-38
-phase family through four separate method classes: continuous base response,
-signed phase-orbit propagation, multiplicative Haar energy, and literal
-falsification. It is not construction posture because no audited arrow connects
-that q=1 source subbranch to canonical T-001. The packet remains coordination
-metadata, not a proof mechanism or mathematical truth ledger. The remaining
-architecture delta is mathematical, not software: no proof object discharges
-the first dependency gap, and the system has not yet been exercised by a
-second theorem project.
+Campaign 012 then proved the positive side of its empty-package discriminator.
+C-39 gives a universal exponential bound for the exact base package after the
+initial source-sign and local-boundedness gaps were corrected and independently
+reaudited. C-40 records the compatible fixed-weight phase equation,
+maximizing-phase calculus, and dual-energy reductions; C-41 records the exact
+sigma-two divisor energy and its conditional full-space boundary. CE-031
+excludes only the constant-one pointwise diagonal collision closure at the
+first exact product collision. The sigma-two energy and negative dual-energy
+subbranches are paused with objective revival triggers, not declared false.
+No RH-facing edge moved.
+
+The single active packet is now the unfrozen, undispatched `RH-NATIVE-013`
+revision 1 discovery draft. It tests one exact maximizing-phase strict-feedback
+mechanism using C-39's weighted base bound and C-40's norming-functional
+equation. A positive result would prove exponential phase growth; the literal
+negation would exclude only that sufficient mechanism. It is not construction
+posture because no source-derived feedback identity has yet survived the
+initial gates and no audited arrow connects the q=1 source subbranch to
+canonical T-001. The packet remains coordination metadata, not a proof
+mechanism or mathematical truth ledger. The remaining architecture delta is
+mathematical, not software: no proof object discharges the first dependency
+gap, and the system has not yet been exercised by a second theorem project.
