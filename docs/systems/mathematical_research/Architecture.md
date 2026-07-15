@@ -236,12 +236,23 @@ source identity; it supplies neither parity sign. The factorwise product-
 Poisson branch is paused with an exact revival trigger, not declared false,
 and no packet was frozen or dispatched.
 
+The bounded post-Campaign-017 certificate refinement then diagonalized C-45's
+cross-Gram form into an exact compact-core difference of two half-line
+energies. A contraction between those half-steps is exactly equivalent to the
+unresolved residual sign, and the individual half-step maps are not bounded on
+the completed weighted space. CE-033 separately excludes the natural
+symmetric reverse-supercharge made from the current C-21 multiplier: `V_0x^2`
+is not in `Dom(M^*)`. Folded total positivity survived only as a dormant clue;
+its exact two-by-two Andreief formula is signed and supplies no theta-derived
+determinant mechanism. No packet was frozen or dispatched.
+
 There is currently no active numbered campaign. The coordination surface
 records an idle target-refinement boundary while serial work seeks one fully
 displayed theta-defined two-channel certificate with domains, exact factor-two
 parity compositions, a source premise stronger than `q_K>=0`, and a smallest
 exact falsifier. A Campaign 018 packet will exist only after such an object is
-specified; open-ended desire for one is not a campaign branch. The remaining
+specified; bare total positivity or open-ended desire for a certificate is not
+a campaign branch. The remaining
 architecture delta is mathematical, not software: no proof object discharges
 the first dependency gap, and the system has not yet been exercised by a
 second theorem project.

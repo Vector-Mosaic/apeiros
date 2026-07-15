@@ -53,6 +53,10 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   does not verify the L1/distributional proof, Poisson legality, a
   nonfactorwise theta transform, either operator sign, T-001, the Stieltjes
   bridge, or RH.
+- `check_post_campaign_017_refinement.py` checks only the C-45 half-step
+  diagonalization factors and the finite C-21 `x^2` reverse-multiplier
+  algebra. It does not verify the completed-space domain proof, total
+  positivity, either operator sign, T-001, the Stieltjes bridge, or RH.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature and finite
   Hankel diagnostics with mpmath.
 - `requirements.lock.txt` records the exact audited dependency versions.
