@@ -11,7 +11,7 @@
 | Semantic validator | `systems/mathematical_research/packages/research_core/research_core/validator.py` | evidence_for | current_truth | Code enforces cross-record and epistemic invariants. |
 | Canonical instance | `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` | constrained_by | current_truth | The RH state is the first contract-conforming instance. |
 | Research protocol | `docs/systems/mathematical_research/Operations/Research_Protocol.md` | constrained_by | policy_authority | Protocol defines the human proof-audit rules behind machine gates. |
-| Active campaign | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | constrained_by | current_truth | The packet is the sole current campaign instance and cannot define claims or verdicts. |
+| Campaign slot | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | constrained_by | current_truth | The stable slot contains either one current campaign or an explicit idle boundary and cannot define claims or verdicts. |
 | Testing | `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/packages/research_core/tests/test_validator.py`; `systems/mathematical_research/packages/research_core/tests/test_campaign_validator.py` | evidence_for | current_truth | Tests exercise valid and adversarial state and campaign mutations. |
 
 ## Canonical state contract
@@ -95,10 +95,15 @@ m_n = (-1)^n [x^n] L(x)
 The Stieltjes target requires both `obligation.B0` and `obligation.B1`. A
 candidate bridge that supplies only one is not a full target bridge.
 
-## Active campaign packet contract
+## Campaign slot contract
 
-There is exactly one active RH campaign packet, updated in place. Its embedded
-`campaign-control` JSON object has `campaign_schema_version: 3` and owns only:
+There is exactly one tracked RH campaign coordination slot, updated in place.
+Campaign Contract v4 is a tagged union. Its embedded `campaign-control` JSON
+object has `campaign_schema_version: 4`,
+`kind: mathematical_research_campaign_slot`, and is either active or idle.
+
+The active variant uses status `draft`, `frozen`, `running`, or `synthesis` and
+owns only:
 
 - campaign ID, revision, lifecycle, and wave;
 - byte-exact state/protocol baseline and their canonical paths;
@@ -116,10 +121,17 @@ There is exactly one active RH campaign packet, updated in place. Its embedded
 - outcome/evidence vocabularies, cheap gates, review trigger, and research-card
   fields.
 
-The active lifecycle is `draft`, `frozen`, `running`, or `synthesis`; every
-status remains bound to the declared hashes. Completion is an atomic transition,
-not a persistent packet state: create the closeout receipt, apply any audited
-state promotion, and replace the packet with the next campaign in one change.
+Every active status remains bound to the declared hashes. The idle variant has
+status `idle` and contains only the common project/path/target references plus a
+nonempty `idle_reason` and `activation_rule`. It must contain no campaign id,
+revision, baseline hashes, branch, transfer audit, prediction, construction
+program, lanes, worker paths, or dispatch authority.
+
+Completion is an atomic transition, not a persistent `complete` packet state:
+create the closeout receipt, apply any audited state promotion, and replace the
+active variant with either the next exact campaign or the idle variant in one
+change. An idle slot is absence of campaign coordination, not a dormant
+mathematical branch or a truth inference.
 The mathematical `research_state.json` schema is version 2. The campaign
 packet must not contain claim, DAG, proof-status, audit-verdict, canonical
 verdict, or RH-chain authority.
@@ -203,10 +215,10 @@ whether the architecture or composition is mathematically correct.
 ## CLI contract
 
 - no args or `usage`: read-only usage handshake, exit zero
-- `validate --root <path>`: validate the default state and active campaign
+- `validate --root <path>`: validate the default state and campaign slot
 - `--scope all|state|campaign`: choose the validation surface; default `all`
 - `--state <path>`: select another state document
-- `--campaign <path>`: select another campaign packet
+- `--campaign <path>`: select another campaign-slot document
 - `--format text|json` and `--json`: stable output formats
 - validation failure: nonzero with all deterministic findings
 

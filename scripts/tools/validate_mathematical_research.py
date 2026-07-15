@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate tracked mathematical research state and active campaign control."""
+"""Validate tracked mathematical research state and campaign-slot control."""
 
 from __future__ import annotations
 
@@ -44,8 +44,9 @@ def _usage_payload() -> dict[str, object]:
     return tool_usage_payload(
         tool_id=TOOL_ID,
         purpose=(
-            "Validate canonical theorem state and the single active research "
-            "campaign's authority, transfer, prediction, lane, and closeout contract."
+            "Validate canonical theorem state and the single research campaign "
+            "slot, including explicit idle state or active campaign authority, "
+            "transfer, prediction, lane, and closeout contracts."
         ),
         entrypoint=ENTRYPOINT,
         safe_first_calls=[
@@ -58,7 +59,7 @@ def _usage_payload() -> dict[str, object]:
             ToolVerb(
                 "validate",
                 "repo read-only",
-                "Validate tracked research state, active campaign, or both.",
+                "Validate tracked research state, campaign slot, or both.",
             ),
         ],
         selectors=[
@@ -73,7 +74,7 @@ def _usage_payload() -> dict[str, object]:
             ToolSelector(
                 "--campaign",
                 False,
-                f"Repo-relative packet path; defaults to {DEFAULT_CAMPAIGN}.",
+                f"Repo-relative campaign-slot path; defaults to {DEFAULT_CAMPAIGN}.",
             ),
             ToolSelector(
                 "--scope",
@@ -110,7 +111,7 @@ def _usage_payload() -> dict[str, object]:
         errors=[
             {
                 "code": "mathematical_research_state_invalid",
-                "meaning": "Tracked state or active campaign violates a structural, dependency, or epistemic invariant.",
+                "meaning": "Tracked state or campaign slot violates a structural, dependency, or epistemic invariant.",
             }
         ],
     )
@@ -191,16 +192,21 @@ def run_validate(
     counts: dict[str, int] = {}
     for result in results:
         counts.update(result.counts)
+    count_parts = [f"scope={scope}"]
+    for key, label in (
+        ("claims", "claims"),
+        ("counterexamples", "counterexamples"),
+        ("dag_edges", "DAG edges"),
+        ("active_campaigns", "active campaigns"),
+        ("campaign_lanes", "campaign lanes"),
+    ):
+        if key in counts:
+            count_parts.append(f"{counts[key]} {label}")
     summary = (
         f"FAILED: {len(errors)} mathematical research validation error(s)."
         if errors
-        else (
-            "OK: mathematical research authority validated "
-            f"(scope={scope}, {counts.get('claims', 0)} claims, "
-            f"{counts.get('counterexamples', 0)} counterexamples, "
-            f"{counts.get('dag_edges', 0)} DAG edges, "
-            f"{counts.get('campaign_lanes', 0)} campaign lanes)."
-        )
+        else "OK: mathematical research authority validated "
+        f"({', '.join(count_parts)})."
     )
     payload = tool_result_payload(
         tool_id=TOOL_ID,
@@ -240,7 +246,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     _verb, arg_tokens = _extract_verb(raw_argv)
     parser = argparse.ArgumentParser(
-        description="Validate tracked mathematical research state and active campaign."
+        description="Validate tracked mathematical research state and campaign slot."
     )
     parser.add_argument("--root", default=".", help="Repo root (default: .)")
     parser.add_argument(
@@ -251,7 +257,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--campaign",
         default=DEFAULT_CAMPAIGN,
-        help="Repo-relative or absolute active-campaign packet path.",
+        help="Repo-relative or absolute campaign-slot path.",
     )
     parser.add_argument(
         "--scope",

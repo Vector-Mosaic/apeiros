@@ -9,7 +9,7 @@
 | Owning system index | `docs/systems/mathematical_research/INDEX.md` | node_listed_in_index | scope_authority | Routes readers to the canonical system docs and implementation. |
 | Upstream intent | `docs/north_star/Project_Charter_Mathematical_Research.md` | constrained_by | scope_authority | The charter sets purpose, non-goals, and epistemic invariants. |
 | Current implementation | `systems/mathematical_research/system.manifest.json`; `systems/mathematical_research/projects/riemann_hypothesis/research_state.json`; `systems/mathematical_research/packages/research_core/` | evidence_for | current_truth | Tracked manifests, state, and code establish what exists now. |
-| Active campaign | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | depends_on | current_truth | The single active packet owns the current draft-or-frozen lane portfolio without owning mathematical verdicts. |
+| Campaign slot | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | depends_on | current_truth | The stable slot owns one current lane portfolio or an explicit idle boundary without owning mathematical verdicts. |
 | Current status / behavior | `docs/systems/mathematical_research/Status.md`; `docs/systems/mathematical_research/Behavior.md` | evidence_for | current_truth | Status and behavior distinguish current implementation from target design. |
 | Contracts / data | `docs/systems/mathematical_research/Contracts.md`; `docs/systems/mathematical_research/Data.md`; `systems/mathematical_research/contracts/schemas/research_state.schema.json` | constrained_by | current_truth | Contracts and schema constrain the state plane. |
 | Verification | `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/verification.manifest.json` | evidence_for | current_truth | Verification targets test structural and epistemic invariants. |
@@ -28,13 +28,15 @@ provenance artifacts.
 2. **Canonical state plane** - one versioned project document contains stable
    IDs for definitions, obligations, DAG nodes/edges, claims,
    counterexamples, sources, and audit receipts.
-3. **Campaign coordination plane** - one current packet freezes the canonical
-   baseline, declares discovery or construction posture, names the exact branch
-   being tested, classifies how prior evidence applies to that branch, freezes
+3. **Campaign coordination plane** - one Campaign Contract v4 slot contains
+   either an active packet or an explicit idle boundary. An active packet
+   freezes the canonical baseline, declares discovery or construction posture,
+   names the exact branch being tested, classifies prior evidence, freezes
    prospective predictions and route-decision semantics, decomposes the sole
    target into bounded method lanes, assigns isolated artifact outputs, and
    defines research/review/closeout gates. Construction uses this same plane
-   and adds an audited finite lemma ladder rather than a parallel program.
+   and adds an audited finite lemma ladder rather than a parallel program. Idle
+   contains no branch, lanes, or dispatch authority.
 4. **Validation plane** - a standard-library package checks shape,
    cross-references, sole-gap/target invariants, prohibited proof inputs, and
    proof-strength restrictions, plus the campaign's hash, authority, path,
@@ -112,9 +114,9 @@ docs explain system-wide current truth; they do not duplicate every claim.
 As of 2026-07-15, all six planes have an initial tracked implementation for the
 RH project. The first fifteen native campaigns were frozen and dispatched,
 independently synthesized, and closed into canonical claims, gates, and
-tracked receipts. Campaign 016 instead completed an unfrozen serial
-target-refinement pass; its independent promotion audits were not exploratory
-lane dispatches. Campaign 004 was the first complete Campaign Contract v2
+tracked receipts. Campaigns 016 and 017 instead completed unfrozen serial
+target-refinement passes; their independent promotion audits were not
+exploratory lane dispatches. Campaign 004 was the first complete Campaign Contract v2
 exercise; Campaign 005 then exercised a two-wave dependency sequence in which
 Lane A first fixed the common causal source, the packet was revised and frozen,
 and three independent downstream lanes were dispatched only against that
@@ -226,14 +228,20 @@ survived the serial gate, so no prediction was formed and no packet was frozen
 or dispatched. The local factorization refinement branch is paused with a
 revival trigger, not declared false, and no RH-facing edge moved.
 
-The single active packet is now the unfrozen, undispatched `RH-NATIVE-017`
-revision 1 discovery draft. It first audits the analytic or distributional
-class of the complete z-integrated product-theta lattice amplitude and its
-coupled joint origin. Only a legal full-lattice transform with every axis and
-zero mode retained, and with genuinely nonseparable content beyond iterated
-C-24, could become a candidate. No identity or prospective prediction is yet
-named and no worker is authorized. The packet remains coordination metadata,
-not a proof mechanism or mathematical truth ledger. The remaining architecture
-delta is mathematical, not software: no proof object discharges the first
-dependency gap, and the system has not yet been exercised by a second theorem
-project.
+Campaign 017 then promoted C-46: the complete product-lattice amplitude, its
+integrable coupled-origin singularity, and a legal finite-source-horizon
+Poisson reconstruction. The transform acts separately on the two lattice
+variables, so it is existing C-24 Jacobi content rather than a new coupled
+source identity; it supplies neither parity sign. The factorwise product-
+Poisson branch is paused with an exact revival trigger, not declared false,
+and no packet was frozen or dispatched.
+
+There is currently no active numbered campaign. The coordination surface
+records an idle target-refinement boundary while serial work seeks one fully
+displayed theta-defined two-channel certificate with domains, exact factor-two
+parity compositions, a source premise stronger than `q_K>=0`, and a smallest
+exact falsifier. A Campaign 018 packet will exist only after such an object is
+specified; open-ended desire for one is not a campaign branch. The remaining
+architecture delta is mathematical, not software: no proof object discharges
+the first dependency gap, and the system has not yet been exercised by a
+second theorem project.

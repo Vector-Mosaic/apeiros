@@ -8,7 +8,7 @@
 |---|---|---|---|---|
 | Owning system index | `docs/systems/mathematical_research/INDEX.md` | node_listed_in_index | scope_authority | Routes data ownership through the system entrypoint. |
 | Canonical state | `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` | evidence_for | current_truth | This tracked document owns structured RH research state. |
-| Active campaign packet | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | evidence_for | current_truth | This tracked document owns the current campaign instance, not mathematical truth. |
+| Campaign slot | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | evidence_for | current_truth | This tracked document owns one current campaign instance or an explicit idle boundary, not mathematical truth. |
 | Data contract | `systems/mathematical_research/contracts/schemas/research_state.schema.json`; `docs/systems/mathematical_research/Contracts.md` | constrained_by | current_truth | Schema and contract define record families and versioning. |
 | Migration runbook | `docs/systems/mathematical_research/Operations/Migrations.md` | depends_on | current_truth | Migrations govern future state-version changes. |
 | Artifact policy | `docs/instructions/repo_organization/artifacts_policy_v1.md`; `artifacts/README.md` | constrained_by | policy_authority | Repo policy keeps generated and raw research material non-authoritative. |
@@ -34,15 +34,18 @@ mathematical verdicts.
 
 ## Active operational data
 
-The single tracked campaign packet freezes current coordination data: baseline
-hashes, discovery or construction posture, one campaign-local branch scope,
-route-relative transfer judgments, prospective predictions or an explicit
-waiver, closeout semantics, method lanes, budgets, gates, and ignored output
-paths. Construction adds a finite lemma ladder inside this same packet. It
+The single tracked Campaign Contract v4 slot is a tagged union. When active it
+freezes current coordination data: baseline hashes, discovery or construction
+posture, one campaign-local branch scope, route-relative transfer judgments,
+prospective predictions or an explicit waiver, closeout semantics, method
+lanes, budgets, gates, and ignored output paths. Construction adds a finite
+lemma ladder inside this same active variant. When idle it stores only the
+project/path/target references, a reason no exact campaign exists, and the rule
+for activating one; active-only fields are forbidden. It
 references canonical IDs but does not copy or replace their mathematical
 definitions. The transfer audit is a current-campaign view over canonical
 records, not a historical evidence shelf, branch database, or second ledger.
-The packet is overwritten between completed campaigns; Git history and tracked
+The slot content is replaced between completed campaigns; Git history and tracked
 receipts retain provenance.
 
 ## Documentation data

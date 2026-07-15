@@ -47,6 +47,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   exponential-tilt derivative, and the theta-summand tail-sign algebra. It
   does not prove full-line kernel positivity or the CE-032 random-interval
   no-go, nor any Hankel sign, T-001, Stieltjes bridge, or RH conclusion.
+- `check_native_campaign_017.py` checks only the Hermite-Gaussian
+  self-Fourier identity, continuous theta scaling, the coupled-origin Gamma
+  coefficients, diagonal overlap, and finite tail-coordinate algebra. It
+  does not verify the L1/distributional proof, Poisson legality, a
+  nonfactorwise theta transform, either operator sign, T-001, the Stieltjes
+  bridge, or RH.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature and finite
   Hankel diagnostics with mpmath.
 - `requirements.lock.txt` records the exact audited dependency versions.

@@ -1,10 +1,10 @@
 # research-core
 
 Standard-library semantic validation for Mathematical Research project-state
-documents and the single active campaign packet. This package checks structure,
-references, proof-strength gates, dependency propagation, frozen baselines, and
-campaign authority/routing; it does not determine whether a mathematical proof
-is true.
+documents and the single campaign slot. The slot records either an explicit
+idle boundary or one active campaign. This package checks structure, references,
+proof-strength gates, dependency propagation, frozen baselines, and campaign
+authority/routing; it does not determine whether a mathematical proof is true.
 
 Canonical contracts and operating rules:
 

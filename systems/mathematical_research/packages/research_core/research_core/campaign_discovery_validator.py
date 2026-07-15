@@ -1,4 +1,4 @@
-"""Campaign Contract v3 research-context validation helpers.
+"""Campaign Contract v4 active-variant research-context validation helpers.
 
 These checks are part of the existing campaign validator. They establish
 structural coherence only and never judge mathematical applicability or mutate

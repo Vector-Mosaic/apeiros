@@ -18,6 +18,15 @@ from research_core.campaign_validator import (  # noqa: E402
     validate_campaign,
     validate_campaign_file,
 )
+from research_core.campaign_contract import (  # noqa: E402
+    EXPECTED_CARD_FIELDS,
+    EXPECTED_CHEAP_GATES,
+    EXPECTED_CLOSEOUT_GATE,
+    EXPECTED_EVIDENCE_GRADES,
+    EXPECTED_OUTCOME_CLASSES,
+    EXPECTED_REVIEW_ROLES,
+    EXPECTED_ROUTE_DISPOSITION_CONTRACT,
+)
 
 
 STATE_REPO_PATH = (
@@ -34,18 +43,254 @@ PROTOCOL_PATH = REPO_ROOT / PROTOCOL_REPO_PATH
 CAMPAIGN_PATH = REPO_ROOT / CAMPAIGN_REPO_PATH
 
 
+def _synthetic_active_control(
+    state: dict, *, state_sha256: str, protocol_sha256: str
+) -> dict:
+    """Build a deterministic active-v4 packet for adversarial contract tests."""
+
+    supporting = [
+        "claim.C-01",
+        "claim.C-22",
+        "claim.C-24",
+        "claim.C-27",
+        "claim.C-31",
+    ]
+    active_counterexamples = sorted(
+        item["id"]
+        for item in state["counterexamples"]
+        if item.get("status") == "active"
+    )
+    transfer_roles = {
+        "claim.C-01": "mandatory_input",
+        "claim.C-22": "mandatory_input",
+        "claim.C-24": "suggestive_only",
+        "claim.C-27": "not_applicable_to_branch",
+        "claim.C-31": "mandatory_input",
+    }
+    transfer_audit = [
+        {
+            "ref": ref,
+            "role": transfer_roles[ref],
+            "basis": f"Synthetic active-v4 transfer basis for {ref}.",
+        }
+        for ref in supporting
+    ]
+    transfer_audit.extend(
+        {
+            "ref": ref,
+            "role": "mandatory_gate",
+            "basis": f"Synthetic active-v4 gate basis for {ref}.",
+        }
+        for ref in active_counterexamples
+    )
+    artifact_root = "artifacts/mathematical_research/campaigns/RH-NATIVE-TEST/r001"
+    mandatory_refs = ["claim.C-01", "claim.C-22", "claim.C-31"] + active_counterexamples
+
+    def lane(
+        lane_id: str,
+        *,
+        title: str,
+        method_class: str,
+        required_refs: list[str],
+        suggestive_refs: list[str],
+    ) -> dict:
+        lane_suffix = lane_id.rsplit(".", 1)[-1]
+        return {
+            "lane_id": lane_id,
+            "lane_kind": "synthetic_contract_test",
+            "title": title,
+            "method_class": method_class,
+            "worker_role": "Exercise one bounded validator lane.",
+            "research_question": "Does the synthetic packet obey the active contract?",
+            "non_overlap_boundary": "Use only this synthetic validator lane.",
+            "novelty_requirement": "Return an exact contract discriminator.",
+            "smallest_discriminator": "Run the semantic validator.",
+            "non_goals": ["Do not promote mathematical truth."],
+            "valuable_failure_outputs": ["One exact validator finding."],
+            "stop_conditions": ["Stop after the bounded contract check."],
+            "work_budget": "One deterministic validator pass.",
+            "output_path": f"{artifact_root}/lane-{lane_suffix.lower()}/card.md",
+            "required_input_refs": required_refs,
+            "suggestive_input_refs": suggestive_refs,
+            "prediction_role": None,
+        }
+
+    return {
+        "campaign_schema_version": 4,
+        "kind": "mathematical_research_campaign_slot",
+        "campaign_id": "RH-NATIVE-TEST",
+        "campaign_revision": 1,
+        "campaign_status": "draft",
+        "campaign_wave": "synthetic_active_contract",
+        "research_posture": "discovery",
+        "construction_program": None,
+        "project_ref": state["project"]["id"],
+        "canonical_state_path": STATE_REPO_PATH,
+        "baseline_state_sha256": state_sha256,
+        "baseline_protocol_sha256": protocol_sha256,
+        "baseline_state_commit": None,
+        "first_dependency_gap_ref": state["dag"]["first_dependency_gap"],
+        "immediate_target_ref": state["dag"]["immediate_target"],
+        "required_obligation_refs": ["obligation.B0", "obligation.B1"],
+        "supporting_claim_refs": supporting,
+        "required_counterexample_refs": active_counterexamples,
+        "protocol_path": PROTOCOL_REPO_PATH,
+        "status_path": "docs/systems/mathematical_research/Status.md",
+        "prohibited_inputs": list(state["status_model"]["prohibited_inputs"]),
+        "allowed_inputs": ["Synthetic audited canonical inputs."],
+        "artifact_root": artifact_root,
+        "worker_write_scope": "artifact_only",
+        "promotion_authority": "serial_coordinator_only_after_independent_audit",
+        "coordinator_lane_id": "lane.A",
+        "outcome_classes": sorted(EXPECTED_OUTCOME_CLASSES),
+        "evidence_grades": sorted(EXPECTED_EVIDENCE_GRADES),
+        "outcome_semantics": {
+            "candidate_survives_initial_gates": "review_required_not_proved",
+            "structural_obstruction": "general_proof_for_predefined_mechanism_class_required",
+            "no_result_within_budget": "no_mathematical_inference",
+        },
+        "cheap_gate_ids": sorted(EXPECTED_CHEAP_GATES),
+        "aggressive_review_trigger": "candidate_survives_initial_gates",
+        "required_review_roles": sorted(EXPECTED_REVIEW_ROLES),
+        "research_card_fields": sorted(EXPECTED_CARD_FIELDS),
+        "research_context": {
+            "branch_id": "branch.synthetic_campaign_validator",
+            "branch_scope": "Synthetic exact active-v4 validator branch.",
+            "transfer_audit": transfer_audit,
+            "prospective_predictions": [],
+            "no_prediction_reason": "The synthetic contract test has no mathematical prediction.",
+            "closeout_gate": dict(EXPECTED_CLOSEOUT_GATE),
+            "route_disposition_contract": copy.deepcopy(
+                EXPECTED_ROUTE_DISPOSITION_CONTRACT
+            ),
+        },
+        "lanes": [
+            lane(
+                "lane.A",
+                title="Synthetic coordinator",
+                method_class="synthetic_coordinator",
+                required_refs=mandatory_refs,
+                suggestive_refs=[],
+            ),
+            lane(
+                "lane.B",
+                title="Synthetic sidecar",
+                method_class="synthetic_sidecar",
+                required_refs=[],
+                suggestive_refs=["claim.C-24"],
+            ),
+        ],
+    }
+
+
+def _synthetic_active_markdown(control: dict) -> str:
+    """Render the heading contract around a synthetic active-v4 control."""
+
+    lines = [
+        "# RH Active Research Campaign",
+        "",
+        "## Authority and relationships",
+        "",
+        "Synthetic validator fixture.",
+        "",
+        "## Campaign control",
+        "",
+        "```campaign-control",
+        json.dumps(control, indent=2),
+        "```",
+        "",
+        "## Campaign objective",
+        "",
+        "Synthetic active-contract validation only.",
+        "",
+        "## Frozen mathematical baseline",
+        "",
+        "Synthetic baseline.",
+        "",
+        "## Permanent guardrails",
+        "",
+        "Synthetic guardrails.",
+        "",
+        "## Research posture",
+        "",
+        "Discovery.",
+        "",
+        "## Research portfolio",
+        "",
+    ]
+    for lane in control["lanes"]:
+        label = lane["lane_id"].rsplit(".", 1)[-1]
+        lines.extend(
+            [
+                f"### Lane {label}: {lane['title']}",
+                "",
+                "#### Assignment",
+                "",
+                "Synthetic assignment.",
+                "",
+                "#### Non-goals",
+                "",
+                "Synthetic non-goal.",
+                "",
+                "#### Valuable failure output",
+                "",
+                "Synthetic finding.",
+                "",
+                "#### Stop conditions",
+                "",
+                "Stop after validation.",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "## Worker contract",
+            "",
+            "Synthetic worker contract.",
+            "",
+            "## Required research card",
+            "",
+            "Synthetic card contract.",
+            "",
+            "## Cheap initial gates",
+            "",
+            "Synthetic gates.",
+            "",
+            "## Aggressive review trigger",
+            "",
+            "Synthetic trigger.",
+            "",
+            "## Serial synthesis and promotion",
+            "",
+            "Synthetic synthesis boundary.",
+            "",
+            "## Completion and revision rules",
+            "",
+            "Synthetic completion boundary.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 class CampaignValidatorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.markdown = CAMPAIGN_PATH.read_text(encoding="utf-8")
-        control, findings = extract_campaign_control(cls.markdown)
-        if control is None:
+        cls.idle_markdown = CAMPAIGN_PATH.read_text(encoding="utf-8")
+        idle_control, findings = extract_campaign_control(cls.idle_markdown)
+        if idle_control is None:
             raise AssertionError([item.to_dict() for item in findings])
-        cls.control = control
+        cls.idle_control = idle_control
         cls.state_bytes = STATE_PATH.read_bytes()
         cls.state = json.loads(cls.state_bytes.decode("utf-8"))
         cls.state_sha256 = hashlib.sha256(cls.state_bytes).hexdigest()
         cls.protocol_sha256 = hashlib.sha256(PROTOCOL_PATH.read_bytes()).hexdigest()
+        cls.control = _synthetic_active_control(
+            cls.state,
+            state_sha256=cls.state_sha256,
+            protocol_sha256=cls.protocol_sha256,
+        )
+        cls.markdown = _synthetic_active_markdown(cls.control)
 
     def errors(self, control: dict, markdown: str | None = None) -> list[str]:
         result = validate_campaign(
@@ -54,6 +299,18 @@ class CampaignValidatorTests(unittest.TestCase):
             state_sha256=self.state_sha256,
             protocol_sha256=self.protocol_sha256,
             markdown_text=markdown or self.markdown,
+            expected_state_path=STATE_REPO_PATH,
+            expected_protocol_path=PROTOCOL_REPO_PATH,
+        )
+        return [item.message for item in result.errors]
+
+    def idle_errors(self, control: dict, markdown: str | None = None) -> list[str]:
+        result = validate_campaign(
+            control,
+            self.state,
+            state_sha256=self.state_sha256,
+            protocol_sha256=self.protocol_sha256,
+            markdown_text=markdown or self.idle_markdown,
             expected_state_path=STATE_REPO_PATH,
             expected_protocol_path=PROTOCOL_REPO_PATH,
         )
@@ -154,7 +411,7 @@ class CampaignValidatorTests(unittest.TestCase):
         }
         return control
 
-    def test_canonical_campaign_is_valid(self) -> None:
+    def test_canonical_campaign_slot_is_valid_and_idle(self) -> None:
         result = validate_campaign_file(
             CAMPAIGN_PATH,
             STATE_PATH,
@@ -163,23 +420,95 @@ class CampaignValidatorTests(unittest.TestCase):
             protocol_repo_path=PROTOCOL_REPO_PATH,
         )
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
-        self.assertEqual(result.counts["campaign_lanes"], 4)
-        self.assertEqual(result.counts["campaign_revision"], 1)
-        self.assertEqual(
-            result.counts["campaign_transfer_entries"],
-            len(self.control["supporting_claim_refs"])
-            + len(self.control["required_counterexample_refs"]),
-        )
+        self.assertEqual(result.counts["active_campaigns"], 0)
+        self.assertEqual(result.counts["campaign_lanes"], 0)
+        self.assertEqual(result.counts["campaign_revision"], 0)
+        self.assertEqual(result.counts["campaign_transfer_entries"], 0)
         self.assertEqual(result.counts["campaign_predictions"], 0)
 
-    def test_schema_v3_and_research_context_shape_are_fixed(self) -> None:
+    def test_synthetic_active_campaign_is_valid(self) -> None:
+        result = validate_campaign(
+            self.control,
+            self.state,
+            state_sha256=self.state_sha256,
+            protocol_sha256=self.protocol_sha256,
+            markdown_text=self.markdown,
+            expected_state_path=STATE_REPO_PATH,
+            expected_protocol_path=PROTOCOL_REPO_PATH,
+        )
+        self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
+        self.assertEqual(result.counts["active_campaigns"], 1)
+        self.assertEqual(result.counts["campaign_lanes"], 2)
+
+    def test_idle_slot_rejects_stale_campaign_payload(self) -> None:
+        control = copy.deepcopy(self.idle_control)
+        control["campaign_id"] = "RH-NATIVE-STALE"
+        control["lanes"] = []
+        control["research_context"] = None
+        messages = self.idle_errors(control)
+        self.assertGreaterEqual(
+            sum(
+                "forbidden while the campaign slot is idle" in item
+                for item in messages
+            ),
+            3,
+        )
+
+    def test_idle_slot_requires_reason_and_activation_rule(self) -> None:
+        control = copy.deepcopy(self.idle_control)
+        control["idle_reason"] = ""
+        control["activation_rule"] = ""
+        messages = self.idle_errors(control)
+        self.assertGreaterEqual(
+            sum("non-empty string" in item for item in messages),
+            2,
+        )
+
+    def test_idle_slot_rejects_stale_active_headings_and_lane_prose(self) -> None:
+        markdown = self.idle_markdown + (
+            "\n## Research portfolio\n\n### Lane A: Stale worker lane\n"
+        )
+        messages = self.idle_errors(self.idle_control, markdown)
+        self.assertTrue(
+            any(
+                "active-campaign heading is forbidden while idle" in item
+                for item in messages
+            )
+        )
+        self.assertTrue(
+            any(
+                "lane heading is forbidden while idle" in item
+                for item in messages
+            )
+        )
+
+    def test_active_slot_rejects_idle_only_headings(self) -> None:
+        markdown = self.markdown + "\n## Idle boundary\n"
+        self.assertTrue(
+            any(
+                "idle-only heading is forbidden while active" in item
+                for item in self.errors(self.control, markdown)
+            )
+        )
+
+    def test_idle_slot_remains_bound_to_live_target_and_gap(self) -> None:
+        control = copy.deepcopy(self.idle_control)
+        control["immediate_target_ref"] = "claim.C-23"
+        control["first_dependency_gap_ref"] = "edge.not_real"
+        messages = self.idle_errors(control)
+        self.assertGreaterEqual(
+            sum("canonical state value" in item for item in messages),
+            2,
+        )
+
+    def test_schema_v4_and_research_context_shape_are_fixed(self) -> None:
         control = copy.deepcopy(self.control)
         control["campaign_schema_version"] = 1
         control["research_context"]["branch_id"] = "branch.RH-NATIVE-004.bad"
         del control["research_context"]["branch_scope"]
         control["research_context"]["parallel_ledger"] = []
         messages = self.errors(control)
-        self.assertTrue(any("must equal 3" in item for item in messages))
+        self.assertTrue(any("must equal 4" in item for item in messages))
         self.assertTrue(any("stable semantic id" in item for item in messages))
         self.assertTrue(any("missing required key: branch_scope" in item for item in messages))
         self.assertTrue(any("unknown key" in item for item in messages))

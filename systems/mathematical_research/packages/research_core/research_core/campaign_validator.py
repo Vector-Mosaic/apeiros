@@ -1,8 +1,9 @@
-"""Validation for the single active Mathematical Research campaign packet.
+"""Validation for the canonical Mathematical Research campaign slot.
 
-The packet is operational coordination state, not mathematical proof state.
-This module deliberately validates only frozen baseline, authority, routing,
-and result-contract invariants.
+The slot records either one active campaign or an explicit idle boundary. It is
+operational coordination state, not mathematical proof state. This module
+deliberately validates only lifecycle, authority, routing, and result-contract
+invariants.
 """
 
 from __future__ import annotations
@@ -14,7 +15,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
 from .campaign_contract import (
+    ACTIVE_REQUIRED_HEADINGS,
+    ACTIVE_TOP_LEVEL_KEYS,
     ALLOWED_STATUSES,
+    CAMPAIGN_KIND,
+    CAMPAIGN_SCHEMA_VERSION,
     CANONICAL_STATUS_PATH,
     COMMIT_RE,
     DuplicateKeyError,
@@ -24,10 +29,10 @@ from .campaign_contract import (
     EXPECTED_OUTCOME_CLASSES,
     EXPECTED_REVIEW_ROLES,
     HASH_BOUND_STATUSES,
+    IDLE_REQUIRED_HEADINGS,
+    IDLE_TOP_LEVEL_KEYS,
     LANE_KEYS,
-    REQUIRED_HEADINGS,
     SHA256_RE,
-    TOP_LEVEL_KEYS,
     error as _error,
     extract_campaign_control,
     forbidden_key_locations as _forbidden_key_locations,
@@ -126,13 +131,24 @@ def validate_campaign(
     expected_state_path: str,
     expected_protocol_path: str,
 ) -> ValidationResult:
-    """Validate one parsed active-campaign control object."""
+    """Validate one parsed campaign-slot control object."""
 
     findings: list[Finding] = []
-    unknown = set(control) - TOP_LEVEL_KEYS
-    missing = TOP_LEVEL_KEYS - set(control)
+    status = control.get("campaign_status")
+    is_idle = status == "idle"
+    expected_keys = IDLE_TOP_LEVEL_KEYS if is_idle else ACTIVE_TOP_LEVEL_KEYS
+    expected_headings = (
+        IDLE_REQUIRED_HEADINGS if is_idle else ACTIVE_REQUIRED_HEADINGS
+    )
+    unknown = set(control) - expected_keys
+    missing = expected_keys - set(control)
     for key in sorted(unknown):
-        _error(findings, f"campaign.control.{key}", "unknown campaign-control key")
+        message = (
+            "campaign-only key is forbidden while the campaign slot is idle"
+            if is_idle and key in ACTIVE_TOP_LEVEL_KEYS
+            else "unknown campaign-control key"
+        )
+        _error(findings, f"campaign.control.{key}", message)
     for key in sorted(missing):
         _error(
             findings,
@@ -146,7 +162,7 @@ def validate_campaign(
 
     headings = _outside_fence_headings(markdown_text)
     positions: list[int] = []
-    for heading in REQUIRED_HEADINGS:
+    for heading in expected_headings:
         count = headings.count(heading)
         if count != 1:
             _error(
@@ -156,31 +172,54 @@ def validate_campaign(
             )
         elif heading in headings:
             positions.append(headings.index(heading))
-    if len(positions) == len(REQUIRED_HEADINGS) and positions != sorted(positions):
+    if len(positions) == len(expected_headings) and positions != sorted(positions):
         _error(findings, "campaign.headings", "required headings are out of order")
+    if is_idle:
+        for heading in sorted(
+            set(ACTIVE_REQUIRED_HEADINGS) - set(IDLE_REQUIRED_HEADINGS)
+        ):
+            if heading in headings:
+                _error(
+                    findings,
+                    "campaign.headings",
+                    f"active-campaign heading is forbidden while idle: {heading}",
+                )
+        for heading in headings:
+            if heading.startswith("### Lane "):
+                _error(
+                    findings,
+                    "campaign.headings",
+                    f"lane heading is forbidden while idle: {heading}",
+                )
+    else:
+        for heading in sorted(
+            set(IDLE_REQUIRED_HEADINGS) - set(ACTIVE_REQUIRED_HEADINGS)
+        ):
+            if heading in headings:
+                _error(
+                    findings,
+                    "campaign.headings",
+                    f"idle-only heading is forbidden while active: {heading}",
+                )
 
-    if control.get("campaign_schema_version") != 3:
-        _error(findings, "campaign.control.campaign_schema_version", "must equal 3")
-    if control.get("kind") != "mathematical_research_campaign":
+    if control.get("campaign_schema_version") != CAMPAIGN_SCHEMA_VERSION:
+        _error(
+            findings,
+            "campaign.control.campaign_schema_version",
+            f"must equal {CAMPAIGN_SCHEMA_VERSION}",
+        )
+    if control.get("kind") != CAMPAIGN_KIND:
         _error(
             findings,
             "campaign.control.kind",
-            "must equal mathematical_research_campaign",
+            f"must equal {CAMPAIGN_KIND}",
         )
-    campaign_id = _require_string(control, "campaign_id", "campaign.control", findings)
-    revision = control.get("campaign_revision")
-    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
-        _error(
-            findings, "campaign.control.campaign_revision", "must be a positive integer"
-        )
-    status = control.get("campaign_status")
     if status not in ALLOWED_STATUSES:
         _error(
             findings,
             "campaign.control.campaign_status",
             "has an unsupported lifecycle value",
         )
-    _require_string(control, "campaign_wave", "campaign.control", findings)
 
     project = state.get("project", {})
     dag = state.get("dag", {})
@@ -224,6 +263,28 @@ def validate_campaign(
             "campaign.control.status_path",
             "must reference the canonical current-status document",
         )
+
+    if is_idle:
+        _require_string(control, "idle_reason", "campaign.control", findings)
+        _require_string(control, "activation_rule", "campaign.control", findings)
+        return ValidationResult(
+            findings=tuple(findings),
+            counts={
+                "active_campaigns": 0,
+                "campaign_lanes": 0,
+                "campaign_revision": 0,
+                "campaign_transfer_entries": 0,
+                "campaign_predictions": 0,
+            },
+        )
+
+    campaign_id = _require_string(control, "campaign_id", "campaign.control", findings)
+    revision = control.get("campaign_revision")
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        _error(
+            findings, "campaign.control.campaign_revision", "must be a positive integer"
+        )
+    _require_string(control, "campaign_wave", "campaign.control", findings)
 
     baseline_hash = control.get("baseline_state_sha256")
     protocol_hash = control.get("baseline_protocol_sha256")
@@ -643,6 +704,7 @@ def validate_campaign(
     return ValidationResult(
         findings=tuple(findings),
         counts={
+            "active_campaigns": 1,
             "campaign_lanes": len(lanes),
             "campaign_revision": revision if isinstance(revision, int) else 0,
             "campaign_transfer_entries": len(transfer_roles),
@@ -659,7 +721,7 @@ def validate_campaign_file(
     state_repo_path: str,
     protocol_repo_path: str,
 ) -> ValidationResult:
-    """Load and validate the active Markdown campaign packet."""
+    """Load and validate the canonical Markdown campaign slot."""
 
     try:
         markdown_text = packet_path.read_text(encoding="utf-8")

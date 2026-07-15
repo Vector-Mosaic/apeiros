@@ -1,4 +1,4 @@
-"""Fixed control vocabulary and parser for the active campaign packet."""
+"""Fixed control vocabulary and parser for the canonical campaign slot."""
 
 from __future__ import annotations
 
@@ -10,8 +10,11 @@ from .validator import Finding
 
 
 CONTROL_FENCE = "```campaign-control"
-ALLOWED_STATUSES = {"draft", "frozen", "running", "synthesis"}
-HASH_BOUND_STATUSES = ALLOWED_STATUSES
+CAMPAIGN_SCHEMA_VERSION = 4
+CAMPAIGN_KIND = "mathematical_research_campaign_slot"
+ACTIVE_STATUSES = {"draft", "frozen", "running", "synthesis"}
+ALLOWED_STATUSES = ACTIVE_STATUSES | {"idle"}
+HASH_BOUND_STATUSES = ACTIVE_STATUSES
 EXPECTED_OUTCOME_CLASSES = {
     "candidate_survives_initial_gates",
     "exact_partial_result",
@@ -137,7 +140,7 @@ EXPECTED_CARD_FIELDS = {
     "recommended_non_inferences",
     "recommended_revival_trigger",
 }
-REQUIRED_HEADINGS = (
+ACTIVE_REQUIRED_HEADINGS = (
     "# RH Active Research Campaign",
     "## Authority and relationships",
     "## Campaign control",
@@ -153,25 +156,37 @@ REQUIRED_HEADINGS = (
     "## Serial synthesis and promotion",
     "## Completion and revision rules",
 )
-TOP_LEVEL_KEYS = {
+IDLE_REQUIRED_HEADINGS = (
+    "# RH Active Research Campaign",
+    "## Authority and relationships",
+    "## Campaign slot control",
+    "## Idle boundary",
+)
+COMMON_TOP_LEVEL_KEYS = {
     "campaign_schema_version",
     "kind",
-    "campaign_id",
-    "campaign_revision",
     "campaign_status",
-    "campaign_wave",
     "project_ref",
     "canonical_state_path",
+    "first_dependency_gap_ref",
+    "immediate_target_ref",
+    "protocol_path",
+    "status_path",
+}
+IDLE_TOP_LEVEL_KEYS = COMMON_TOP_LEVEL_KEYS | {
+    "idle_reason",
+    "activation_rule",
+}
+ACTIVE_TOP_LEVEL_KEYS = COMMON_TOP_LEVEL_KEYS | {
+    "campaign_id",
+    "campaign_revision",
+    "campaign_wave",
     "baseline_state_sha256",
     "baseline_protocol_sha256",
     "baseline_state_commit",
-    "first_dependency_gap_ref",
-    "immediate_target_ref",
     "required_obligation_refs",
     "supporting_claim_refs",
     "required_counterexample_refs",
-    "protocol_path",
-    "status_path",
     "prohibited_inputs",
     "allowed_inputs",
     "artifact_root",

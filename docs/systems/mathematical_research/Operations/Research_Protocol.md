@@ -9,7 +9,7 @@
 | Owning operations index | `docs/systems/mathematical_research/Operations/INDEX.md` | node_listed_in_index | scope_authority | Routes this operating doctrine through system operations. |
 | Upstream charter | `docs/north_star/Project_Charter_Mathematical_Research.md` | constrained_by | policy_authority | The charter defines the enduring epistemic invariants. |
 | Canonical state | `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` | constrained_by | current_truth | State records the protocol's current claim, DAG, and counterexample decisions. |
-| Active campaign | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | constrained_by | current_truth | The single campaign packet freezes a run-specific baseline and method portfolio under this doctrine. |
+| Campaign slot | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | constrained_by | current_truth | The stable slot freezes one run-specific campaign or records an explicit no-campaign boundary under this doctrine. |
 | Semantic enforcement | `systems/mathematical_research/packages/research_core/research_core/validator.py` | evidence_for | current_truth | The validator hard-gates deterministic parts of this protocol. |
 | Current status | `docs/systems/mathematical_research/Status.md` | evidence_for | current_truth | Status names the first gap and sole immediate target. |
 | Audit receipt | `docs/systems/mathematical_research/Operations/Receipts/RH_Audit_2026-07-10.md` | evidence_for | process_evidence | The initial audit demonstrates this protocol's required output shape. |
@@ -21,7 +21,7 @@ For RH work, read:
 1. this protocol
 2. `Status.md`
 3. the canonical `research_state.json`
-4. the active campaign packet when participating in a campaign
+4. the campaign slot when participating in a campaign or deciding whether one exists
 5. the exact claims, literature, or check files needed for the proposed step
 6. the initial audit receipt when provenance or the reboot decision matters
 
@@ -123,9 +123,10 @@ do not conceal the circularity behind a transform or change of notation.
 
 ## Native research campaigns
 
-One active campaign packet may coordinate parallel methods beneath the sole
-canonical immediate target. It is an operational overlay, not a second theorem
-ledger, runner, schema, or promotion authority.
+At most one active campaign may coordinate parallel methods beneath the sole
+canonical immediate target. The stable Campaign Contract v4 slot contains that
+campaign or an explicit idle variant. It is an operational overlay, not a
+second theorem ledger, runner, schema, or promotion authority.
 
 Each wave follows this lifecycle:
 
@@ -175,7 +176,11 @@ inputs, proof boundary, and composition hooks even when its parent route fails.
 At closeout, an audited receipt disposes every atomic result as promoted,
 merged, retained-unproved, duplicate, rejected, or no-result. Completion is not
 a persistent packet status: receipt creation, any audited state promotion, and
-replacement of the active packet occur in one transactional change.
+replacement of the active variant with either one exact successor or the idle
+variant occur in one transactional change. Idle means no campaign branch,
+prediction, lane, or dispatch authority exists; it is not a route pause or
+mathematical inference. Activation requires an exact branch and discriminator,
+not merely a desire to find one.
 
 ## Research posture
 
