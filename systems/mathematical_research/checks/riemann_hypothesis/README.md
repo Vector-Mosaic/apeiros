@@ -36,6 +36,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   bookkeeping. It does not verify a quantitative source-alignment estimate,
   eventual exposure, exponential phase growth, either Hankel channel, or a
   theorem-DAG edge.
+- `check_native_campaign_015.py` checks only source and Gamma-regularization
+  factors, the Euler weight exponent, literal prime versus prime-square
+  deletion, the first ordered collision, and exponential shell/split/
+  unweighting bookkeeping. It does not verify the complex reverse maximum,
+  Hahn--Banach/Riesz object map, all-horizon graph theorem, infinite total
+  variation, either Hankel channel, or a theorem-DAG edge.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature and finite
   Hankel diagnostics with mpmath.
 - `requirements.lock.txt` records the exact audited dependency versions.

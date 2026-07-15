@@ -109,8 +109,8 @@ docs explain system-wide current truth; they do not duplicate every claim.
 
 ## Current implementation delta
 
-As of 2026-07-14, all six planes have an initial tracked implementation for the
-RH project. The first twelve native campaigns have been dispatched,
+As of 2026-07-15, all six planes have an initial tracked implementation for the
+RH project. The first fifteen native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign 004 was the first complete Campaign Contract v2
 exercise; Campaign 005 then exercised a two-wave dependency sequence in which
@@ -207,15 +207,23 @@ counterexample gate or RH-facing edge was created. Radial-only, graph-face-
 only, and literal-negative sidecars are paused with objective revival triggers,
 not declared false.
 
-The single active packet is now the unfrozen, undispatched `RH-NATIVE-015`
-revision 1 discovery draft. It is target refinement around the exact C-43
-equation, not an executable campaign and not construction posture. Before
-freeze it must name one non-target-equivalent quantitative source estimate,
-fix its domains, constants, quantifiers, composition, prediction, and smallest
-falsifier, and pass independent circularity review. Until then no worker may
-be dispatched. If refinement only renames `beta>0`, the branch pauses under
-the C-43 revival trigger. No audited arrow connects the q=1 source subbranch
-to canonical T-001. The packet remains coordination metadata, not a proof
+Campaign 015 then found a source-specific bypass of the unresolved exposure
+profile. C-44 proves one uniform exponential graph bound for every compatible
+complex phase orbit and therefore closes the audited chain through exponential
+`M`, `(EG)`, `(IR)`, `(N)`, and infinite total variation of the exact C-31
+solution. The C-42/C-43 exposure normal forms remain valid but are superseded
+as the active phase-growth route, not declared false. The independent
+dependency audit found no composition from this source-growth theorem to
+either Hankel channel, so no RH-facing edge moved.
+
+The single active packet is now the unfrozen, undispatched `RH-NATIVE-016`
+revision 1 discovery draft. It returns target refinement directly to the
+simultaneous C-22/C-23 two-channel boundary. Before freeze it must name one
+test-independent theta-source identity strictly smaller than T-001, specify
+its objects and domains, compose separately to `P_0>=0` and `P_1>=0`, retain
+the endpoint and Green ledger, and fix one smallest falsifier and prospective
+prediction. Until then no worker may be dispatched. No audited arrow connects
+C-44 to canonical T-001. The packet remains coordination metadata, not a proof
 mechanism or mathematical truth ledger. The remaining architecture delta is
 mathematical, not software: no proof object discharges the first dependency
 gap, and the system has not yet been exercised by a second theorem project.

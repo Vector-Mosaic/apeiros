@@ -170,7 +170,7 @@ class CampaignValidatorTests(unittest.TestCase):
             len(self.control["supporting_claim_refs"])
             + len(self.control["required_counterexample_refs"]),
         )
-        self.assertEqual(result.counts["campaign_predictions"], 1)
+        self.assertEqual(result.counts["campaign_predictions"], 0)
 
     def test_schema_v3_and_research_context_shape_are_fixed(self) -> None:
         control = copy.deepcopy(self.control)
@@ -240,7 +240,7 @@ class CampaignValidatorTests(unittest.TestCase):
         control = self.control_with_prediction()
         prediction = control["research_context"]["prospective_predictions"][0]
         prediction["prediction_id"] = "prediction.other"
-        prediction["derived_from_refs"] = ["claim.C-21"]
+        prediction["derived_from_refs"] = ["claim.C-02"]
         prediction["disconfirming_outcome"] = (
             " " + prediction["confirming_outcome"] + " "
         )
