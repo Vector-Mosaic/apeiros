@@ -110,7 +110,7 @@ docs explain system-wide current truth; they do not duplicate every claim.
 ## Current implementation delta
 
 As of 2026-07-14, all six planes have an initial tracked implementation for the
-RH project. The first nine native campaigns have been dispatched,
+RH project. The first ten native campaigns have been dispatched,
 independently synthesized, and closed into canonical claims, gates, and
 tracked receipts. Campaign 004 was the first complete Campaign Contract v2
 exercise; Campaign 005 then exercised a two-wave dependency sequence in which
@@ -160,12 +160,20 @@ proof-carrying scoped exclusions and structured closeout dispositions. This is
 an evolution of the existing planes, not a new runner, ledger, schema authority,
 or orchestration path.
 
-The single active packet is now the frozen `RH-NATIVE-010` revision 1 native
-campaign. It targets a stronger quantitative regularity theorem on every finite
-horizon away from the exact retained arithmetic interface semigroup. Its freeze
-authorizes only the packet's bounded native-subagent discovery lanes; it is not
-a proof mechanism or mathematical truth
-ledger. The canonical immediate target is still T-001. The remaining
-architecture delta is mathematical, not software: no proof object discharges
-the first dependency gap, and the system has not yet been exercised by a
-second theorem project.
+Campaign 010 then closed the qualitative off-interface question without
+overstating the quantitative result. C-35 proves that the distance-weighted
+essential supremum `C(T)` is finite on every fixed finite horizon uniformly
+over deleted primes, but supplies no exponential growth law. C-36 records the
+exact signed continuous-resolvent finite-word skeleton, interface geometry,
+and conditional composition hook. CE-029 excludes only two declared scalar
+recurrence implications. No RH-facing theorem-DAG edge moved.
+
+The single active packet is now the unfrozen, undispatched `RH-NATIVE-011`
+revision 1 discovery draft. It continues the exact horizon-growth question
+`C(T)<=C_0 exp(A T)` using signed-first, gap-scaled source propagation. It is
+not construction posture because no audited arrow connects that q=1 finite-TV
+subbranch to canonical T-001. The packet remains coordination metadata, not a
+proof mechanism or mathematical truth ledger. The remaining architecture
+delta is mathematical, not software: no proof object discharges the first
+dependency gap, and the system has not yet been exercised by a second theorem
+project.
