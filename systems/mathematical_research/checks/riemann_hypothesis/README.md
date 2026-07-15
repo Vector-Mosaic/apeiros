@@ -29,6 +29,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   exposure-profile exponent bookkeeping. It does not prove a positive
   base-exposure profile, strict feedback, exponential phase growth, or a
   theorem-DAG edge.
+- `check_native_campaign_014.py` checks only finite source first-difference
+  factors, the strict depth-one cutoff, a degree-two scalar limitation,
+  radial Taylor and Julia rearrangements, both collision-commutator
+  orientations, one finite common graph-face selector, and diagonal-threshold
+  bookkeeping. It does not verify a quantitative source-alignment estimate,
+  eventual exposure, exponential phase growth, either Hankel channel, or a
+  theorem-DAG edge.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature and finite
   Hankel diagnostics with mpmath.
 - `requirements.lock.txt` records the exact audited dependency versions.

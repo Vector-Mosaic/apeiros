@@ -197,17 +197,25 @@ growth with exponent loss `eta_*+rho`. Uniform strict feedback was superseded
 as the active target, not declared false; no new counterexample gate or
 RH-facing edge was created.
 
-The single active packet is now the unfrozen, undispatched `RH-NATIVE-014`
-revision 1 discovery draft. It is one bounded campaign on that eventual
-exposure profile. A positive result would prove exponential phase growth; the
-literal negation would exclude only pointwise eventual exposure, not
-bounded-gap sampling, exponential phase growth by another mechanism, or
-`(EG)`. If the campaign produces only reformulations or failed estimates, the
-base-exposure subtree becomes dormant with a source-identity revival trigger.
-It is not construction posture because no source-derived exposure identity has
-survived the initial gates and no audited arrow connects the q=1 source
-subbranch to canonical T-001. The packet remains coordination metadata, not a
-proof mechanism or mathematical truth ledger. The remaining architecture
-delta is mathematical, not software: no proof object discharges the first
-dependency gap, and the system has not yet been exercised by a second theorem
-project.
+Campaign 014 then tested that eventual profile through four independent method
+lanes. Neither the profile nor its literal negation was proved, so the
+prediction is inconclusive. C-43 nevertheless promotes exact finite source-difference,
+Fejer-energy, radial reconstruction, and complex graph-face normal forms. They
+replace an unspecified exposure search with named source objects but prove no
+strict energy gap, exponential phase growth, or Hankel sign. No new
+counterexample gate or RH-facing edge was created. Radial-only, graph-face-
+only, and literal-negative sidecars are paused with objective revival triggers,
+not declared false.
+
+The single active packet is now the unfrozen, undispatched `RH-NATIVE-015`
+revision 1 discovery draft. It is target refinement around the exact C-43
+equation, not an executable campaign and not construction posture. Before
+freeze it must name one non-target-equivalent quantitative source estimate,
+fix its domains, constants, quantifiers, composition, prediction, and smallest
+falsifier, and pass independent circularity review. Until then no worker may
+be dispatched. If refinement only renames `beta>0`, the branch pauses under
+the C-43 revival trigger. No audited arrow connects the q=1 source subbranch
+to canonical T-001. The packet remains coordination metadata, not a proof
+mechanism or mathematical truth ledger. The remaining architecture delta is
+mathematical, not software: no proof object discharges the first dependency
+gap, and the system has not yet been exercised by a second theorem project.
