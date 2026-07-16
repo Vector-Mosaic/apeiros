@@ -85,6 +85,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   reflection-only obstruction. It does not prove Poisson summation,
   convergence or operator-domain passage, either operator sign, T-001, the
   Stieltjes bridge, or RH.
+- `check_component_lift_refinement.py` checks only the Freedman-coordinate
+  component scaling, derivative and Mellin/Fourier factors, symmetric-horizon
+  boundary correction, pair multiplicities and origin gates, and the first
+  anisotropic representation-number collisions used in C-56/CE-045/CE-046.
+  Its analytic convergence and divergence statements remain written proofs in
+  the component-lift receipt.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, and the CE-036 five-by-five PF5 interval reproduction
   with an explicit super-exponential theta-tail perturbation bound.

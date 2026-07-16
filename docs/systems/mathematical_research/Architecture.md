@@ -342,17 +342,33 @@ positive even Schwartz inverse source. This excludes only an aggregate
 reflection-only completion on a class containing that witness, not the actual
 odd-square theta arithmetic.
 
+The following component-lift pass promoted C-56, CE-045, and CE-046 and
+widened CE-017/CE-018. C-56 proves that the complete physical C-50 kernels
+have an order-independent, absolutely `L1`-convergent odd-square component
+polarization on the compact primitive core. It also gives a common symmetric-
+horizon regularization of the complete C-55 operators with two mandatory
+boundary cells. CE-045 separates this legal construction from the raw
+unregularized componentwise Fourier--Hankel series, which diverges. CE-046
+proves that one universal pair profile keyed only by the sum or only by the
+absolute difference of squares loses the complementary separation dependence;
+complete representation-class sums retaining their internal profiles remain
+open. Widened CE-017/CE-018 show
+that diagonal and escaping odd-tower packages are still eventually negative
+on the `Q=x` gate. Thus the new lift is an exact accounting surface, not a
+packagewise Gram theorem.
+
 There is currently no active numbered campaign. The coordination surface
-records an idle target-refinement boundary while serial work audits whether
-the C-55 finite-core form has a canonical convergent lift to odd-square
-component pairs before aggregate Fourier cancellation. Revival requires one
-explicit component-sensitive or genuinely nonfactorwise theta identity that
-controls the complete C-55 residue in both parity folds and transfers the
-positive-at-origin dyadic contribution across the negative-origin Hermitian
-G-package contribution. It must be stronger than factorwise C-46 Poisson,
-retain the odd and first-cell boundary corrections, remain noncoercive,
-respect C-53's target-equivalence and nonclosed-range gates, and pass CE-040
-through CE-044. An unspecified transfer operator is target-equivalent. The alternative
+records an idle target-refinement boundary while serial work searches for one
+theta-derived anisotropic identity or signed allocation on C-56's complete
+physical pair family. Revival requires a candidate retaining complete within-
+class complementary-invariant distributions, `(S,Delta)`, or equally
+informative nonfactorwise data, controlling both parity sums, and
+transferring the positive-at-origin dyadic contribution across the negative-
+origin Hermitian G-package contribution. It must be stronger than factorwise
+C-46 Poisson, retain every odd and common-horizon boundary correction, remain
+noncoercive, respect C-53's target-equivalence and nonclosed-range gates, and
+pass CE-017, CE-018, and CE-040 through CE-046. An unspecified transfer
+operator is target-equivalent. The alternative
 theta-source control of C-47's cross-Hardy block or a source-forced
 coupling/renormalization of C-48 horizons and C-46 Jacobi cosets remains open.
 C-49/C-50 retain the external Weyl/Volterra coordinates for the same search.
