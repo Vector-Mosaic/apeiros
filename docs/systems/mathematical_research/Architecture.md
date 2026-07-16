@@ -246,13 +246,36 @@ is not in `Dom(M^*)`. Folded total positivity survived only as a dormant clue;
 its exact two-by-two Andreief formula is signed and supplies no theta-derived
 determinant mechanism. No packet was frozen or dispatched.
 
+The next uncampaigned spectral and transport refinement promoted two further
+coordinate systems without mistaking either for the missing sign. C-47 is the
+exact continuous Fourier Bezoutian for the full C-45 form; its even and odd
+spectral folds are precisely `4B0` and `alpha beta B1`. Its de Branges,
+Hermite--Biehler, and inner-scattering positivity conditions are equivalent to
+T-001/RH, so they are discriminators rather than source premises. C-48 is an
+exact midpoint transport and pointwise-positive theta-score lens formula, but
+CE-035 proves that its raw finite horizons are not parity-positive increments.
+CE-034 separately excludes positive treatment of the natural integer and
+half-integer Jacobi parity cosets, and CE-036 excludes PF5 only for the raw
+translation kernel. CE-037 excludes only the generic lift from pointwise
+multiplier contraction, positive trace-null fibers, Euler orthogonality, and
+one successful stress parameter to compressed or uniform Weyl positivity.
+Cross-coset, cross-horizon, theta-specific range, restricted-scattering, and
+other globally coupled mechanisms remain open.
+
 There is currently no active numbered campaign. The coordination surface
 records an idle target-refinement boundary while serial work seeks one fully
 displayed theta-defined two-channel certificate with domains, exact factor-two
 parity compositions, a source premise stronger than `q_K>=0`, and a smallest
-exact falsifier. A Campaign 018 packet will exist only after such an object is
-specified; bare total positivity or open-ended desire for a certificate is not
-a campaign branch. The remaining
+exact falsifier. The sharpened serial alternatives are an independent
+theta-source control of C-47's cross-Hardy block on both parity output ranges,
+or a source-forced coupling/renormalization of C-48 horizons or C-46 Jacobi
+cosets before positivity is asserted. The audited external Weyl/Volterra branch
+has a narrower preliminary revival gate: repair its convention and
+normalization drift and prove the complete omega-zero two-parity
+Weyl-to-Volterra identity on one named dense core, with independent finite
+analytic-basis discrepancy converging to zero. A Campaign 018 packet will
+exist only after such an object is specified; bare total positivity or open-ended desire
+for a certificate is not a campaign branch. The remaining
 architecture delta is mathematical, not software: no proof object discharges
 the first dependency gap, and the system has not yet been exercised by a
 second theorem project.

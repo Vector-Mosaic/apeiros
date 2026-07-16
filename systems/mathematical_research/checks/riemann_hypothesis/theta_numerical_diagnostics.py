@@ -97,6 +97,53 @@ def run_finite_hankel() -> None:
     print("\nFINITE DIAGNOSTIC ONLY - no all-order conclusion.")
 
 
+def run_pf5_interval_reproduction() -> None:
+    """Reproduce the CE-036 Toeplitz sign with an explicit theta-tail bound."""
+    mp.iv.dps = 80
+    iv = mp.iv
+    u_0 = iv.mpf(1) / 100
+    spacing = iv.mpf(1) / 20
+
+    def phi_interval(t: mp.ctx_iv.ivmpf, nmax: int = 12) -> mp.ctx_iv.ivmpf:
+        return sum(
+            (
+                2 * iv.pi**2 * n**4 * iv.exp(9 * t)
+                - 3 * iv.pi * n**2 * iv.exp(5 * t)
+            )
+            * iv.exp(-iv.pi * n**2 * iv.exp(4 * t))
+            for n in range(1, nmax + 1)
+        )
+
+    entries = [
+        [phi_interval(abs(u_0 + (i - j) * spacing)) for j in range(5)]
+        for i in range(5)
+    ]
+    matrix = iv.matrix(entries)
+    determinant = iv.det(matrix)
+
+    # For every Toeplitz argument t in [0.01,0.21] and n>=13, discard the
+    # negative summand and use exp(4t)>=1 and exp(9t)<=exp(1.89).
+    first_tail = 2 * mp.pi**2 * mp.exp(mp.mpf("1.89")) * 13**4 * mp.exp(
+        -mp.pi * 13**2
+    )
+    ratio = (mp.mpf(14) / 13) ** 4 * mp.exp(-27 * mp.pi)
+    entry_tail_bound = first_tail / (1 - ratio)
+    determinant_tail_bound = 600 * entry_tail_bound * (1 + entry_tail_bound) ** 4
+
+    if not all(entry.a > 0 and entry.b < 1 for row in entries for entry in row):
+        raise AssertionError("PF5 partial theta entries left the certified (0,1) range")
+    if not (determinant.b < iv.mpf("-1e-9")):
+        raise AssertionError(f"PF5 interval did not stay negative: {determinant}")
+    if not (determinant_tail_bound < mp.mpf("1e-100")):
+        raise AssertionError("PF5 theta-tail perturbation bound is too large")
+
+    print("PF5 D_5 interval, n<=12 =", determinant)
+    print("entry tail bound          =", mp.nstr(entry_tail_bound, 8))
+    print("determinant tail bound    =", mp.nstr(determinant_tail_bound, 8))
+    print("INTERVAL REPRODUCTION OF ONE PF5 COUNTEREXAMPLE - no RH conclusion.")
+
+
 if __name__ == "__main__":
     run_theta_normalization()
     run_finite_hankel()
+    run_pf5_interval_reproduction()

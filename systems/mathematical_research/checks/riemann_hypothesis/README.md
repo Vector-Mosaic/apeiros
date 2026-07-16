@@ -57,8 +57,17 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
   positivity, either operator sign, T-001, the Stieltjes bridge, or RH.
-- `run_numerical_diagnostics.py` runs truncated theta quadrature and finite
-  Hankel diagnostics with mpmath.
+- `check_post_campaign_017_spectral_refinement.py` checks only the finite
+  Fourier-Bezoutian folds, de Branges numerator, a diagonal-Turan
+  discriminator, the rational arithmetic after the parity-coset moment
+  enclosures, the midpoint/heat-flow obstruction factors, and the CE-037
+  finite quotient and exact stress-parameter algebra. It does not
+  prove the analytic Fourier transform, the moment enclosures, the PF5
+  interval certificate, either operator sign, T-001, the Stieltjes bridge,
+  or RH.
+- `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
+  Hankel diagnostics, and the CE-036 five-by-five PF5 interval reproduction
+  with an explicit super-exponential theta-tail perturbation bound.
 - `requirements.lock.txt` records the exact audited dependency versions.
 
 Install the pinned packages into an ignored environment, activate it, then run

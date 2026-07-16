@@ -25,6 +25,7 @@ import check_native_campaign_015
 import check_native_campaign_016
 import check_native_campaign_017
 import check_post_campaign_017_refinement
+import check_post_campaign_017_spectral_refinement
 import check_symbolic_identities
 
 
@@ -51,6 +52,7 @@ def main() -> None:
     check_native_campaign_016.main()
     check_native_campaign_017.main()
     check_post_campaign_017_refinement.main()
+    check_post_campaign_017_spectral_refinement.main()
     print("\nExact suite complete. No all-order or RH conclusion is licensed.")
 
 
