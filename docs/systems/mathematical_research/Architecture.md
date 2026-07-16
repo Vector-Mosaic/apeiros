@@ -306,7 +306,7 @@ relations.
 
 The next uncampaigned pass promoted C-53, C-54, and CE-042. C-53 proves that
 the causal C-51 convolution graph, after normalized parity reconstruction, is
-the entire relevant parity sector; Hardy support, the division-free graph,
+the entire relevant parity sector; Hardy support, the division-free graph, and
 an existential contraction are therefore
 target-equivalent coordinates rather than smaller range restrictions. C-54
 finds a genuinely nonstationary dyadic boundary mechanism: the causal
@@ -314,19 +314,30 @@ resolvent has a positive initial-cell defect, the critical theta coefficient
 makes its cross-horizon Hankel term an exact square, and the scaled derivative
 connection has margin `1-sqrt(2)log 2`. The complete connection remains an
 anticommutator with additional Toeplitz and reflected-Hankel terms, so the
-standalone block gives neither parity sign. CE-042 excludes only a fixed-rate
-outward translation of the unchanged complete even form with a nonnegative
-remainder; coupled, signed, operator-valued, source-renormalized, and
-moving-horizon telescopes remain open.
+standalone block gives neither parity sign.
+
+The following composition pass promoted C-55, CE-043, and CE-044 and widened
+CE-042. C-55 expands the complete C-54 substitution into exactly twenty
+ordered monomials and gives the exact scalar Bezoutian Leibniz split. No raw
+positive defect congruence appears. CE-043 excludes only a source-blind
+positive completion from the abstract dyadic algebra; its constant-symbol
+witness is not the actual theta source. CE-044 proves that the two literal
+scalar Leibniz packages are not separately positive for the actual theta
+source: the odd-index package has a negative even-fold origin diagonal, while
+the dyadic package cancels it in the complete diagonal. CE-042 now excludes
+every predetermined strictly positive level-dependent scalar outward schedule
+for the unchanged complete even form. These are cancellation requirements,
+not counterexamples to either complete parity sign.
 
 There is currently no active numbered campaign. The coordination surface
-records an idle target-refinement boundary while serial work expands C-54's
-complete odd-index Toeplitz--Hankel substitution. Revival requires one exact
-identity accounting for every derivative connection, reflected-Hankel,
-commutator, and anticommutator term and placing both C-51 parity operators into
-source-defined positive congruences. It must retain the odd boundary
-cancellation, remain noncoercive, respect C-53's target-equivalence and
-nonclosed-range gates, and pass CE-040 through CE-042. The alternative
+records an idle target-refinement boundary while serial work derives the
+actual odd-index reflection-coupled Jacobi/Poisson transform. Revival requires
+one explicit theta identity that controls the complete C-55 residue in both
+parity folds and transfers the positive-at-origin dyadic contribution across
+the negative-origin Hermitian G-package contribution. It must retain the odd boundary cancellation, remain
+noncoercive, respect C-53's target-equivalence and nonclosed-range gates, and
+pass CE-040 through CE-044. An unspecified transfer operator is
+target-equivalent. The alternative
 theta-source control of C-47's cross-Hardy block or a source-forced
 coupling/renormalization of C-48 horizons and C-46 Jacobi cosets remains open.
 C-49/C-50 retain the external Weyl/Volterra coordinates for the same search.

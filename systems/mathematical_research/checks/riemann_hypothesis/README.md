@@ -72,6 +72,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   coefficient. It does not verify Hardy density, operator-domain closure,
   actual-theta Laplace asymptotics, a complete dyadic composition, either
   operator sign, T-001, the Stieltjes bridge, or RH.
+- `check_c54_composition_refinement.py` checks only the complete twenty-term
+  noncommutative ledger, its base/connection grouping, the source-blind cell
+  obstruction, the scalar Bezoutian Leibniz origin calculation, and the finite
+  product coefficient in the widened CE-042 gate. It does not verify the
+  actual-theta moment certificate, operator domains, continuity-to-core
+  passage, large-ray asymptotic, either operator sign, T-001, the Stieltjes
+  bridge, or RH.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, and the CE-036 five-by-five PF5 interval reproduction
   with an explicit super-exponential theta-tail perturbation bound.
