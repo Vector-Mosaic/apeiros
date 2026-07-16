@@ -357,26 +357,42 @@ that diagonal and escaping odd-tower packages are still eventually negative
 on the `Q=x` gate. Thus the new lift is an exact accounting surface, not a
 packagewise Gram theorem.
 
-There is currently no active numbered campaign. The coordination surface
-records an idle target-refinement boundary while serial work searches for one
-theta-derived anisotropic identity or signed allocation on C-56's complete
-physical pair family. Revival requires a candidate retaining complete within-
-class complementary-invariant distributions, `(S,Delta)`, or equally
-informative nonfactorwise data, controlling both parity sums, and
-transferring the positive-at-origin dyadic contribution across the negative-
-origin Hermitian G-package contribution. It must be stronger than factorwise
-C-46 Poisson, retain every odd and common-horizon boundary correction, remain
-noncoercive, respect C-53's target-equivalence and nonclosed-range gates, and
-pass CE-017, CE-018, and CE-040 through CE-046. An unspecified transfer
-operator is target-equivalent. The alternative
-theta-source control of C-47's cross-Hardy block or a source-forced
-coupling/renormalization of C-48 horizons and C-46 Jacobi cosets remains open.
+The following anisotropic-allocation pass promoted C-57, CE-047, and CE-048
+and widened CE-021. C-57 applies an exact sixth-order hyperbolic differential
+operator to the complete positive-index `(S,Delta)` component profile and
+gives its all-moment and Hecke--Bessel shell expansions with the four lattice
+axes removed. The result composes exactly into both C-51 parity ledgers but
+has a sign-changing wave factor. Widened CE-021 uses exact singleton
+square-sum and absolute-difference classes to exclude requiring every full
+representation class to be PSD separately. CE-047 proves that the first
+positive full-lattice quartic cumulant is supported partly by forbidden axes
+and becomes negative after the C-56 source gate. CE-048 proves that actual
+component profiles occupy both sides of the wave cone, excluding a fixed
+local differential Gram or componentwise spacelike-range repair. These gates
+leave an explicit global theta allocation, signed nonlocal cross-class
+transport, or equivalent aggregate class-coupled identity logically open but
+without a current source-defined formula.
+
+There is currently no active numbered campaign. The complete C-57 arithmetic
+shell audit found no explicit global allocation, signed cross-class correction,
+or equivalent aggregate class-coupled identity, so that subtree is dormant
+rather than false. Its exact revival trigger permits any of those theta-derived
+mechanisms with an exact composition in both parities, C-56 absolute
+convergence, and the common-horizon two-cell boundary ledger; a signed
+transport must additionally prove its zero-sum correction law.
+
+Serial refinement now returns to the aggregate C-50/C-51 object. The next
+orthogonal target is an exact nonlocal Dirichlet-to-Neumann or Green boundary-
+flux map for the complete `(log q,B)` wave factor on the horizon/separation
+wedge, including the odd rank-one trace. CE-048 forbids treating the local
+wave symbol as positive or imposing a componentwise cone restriction; any
+successful theorem must derive a genuinely aggregate theta boundary flux.
 C-49/C-50 retain the external Weyl/Volterra coordinates for the same search.
-The transport would be preparatory only; it would not activate Campaign 018
-without a separate non-target-equivalent theta range, remainder, or Gram
+That transport would be preparatory only; it would not activate Campaign 018
+without a separate non-target-equivalent theta range, remainder, flux, or Gram
 statement. A Campaign 018 packet will exist only after such a prospective
-theorem is specified; bare total positivity or open-ended desire
-for a certificate is not a campaign branch. The remaining
+theorem is specified; bare total positivity or open-ended desire for a
+certificate is not a campaign branch. The remaining
 architecture delta is mathematical, not software: no proof object discharges
 the first dependency gap, and the system has not yet been exercised by a
 second theorem project.

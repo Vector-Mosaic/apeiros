@@ -32,6 +32,7 @@ import check_c51_hardy_dyadic_refinement
 import check_c54_composition_refinement
 import check_odd_jacobi_reflection_refinement
 import check_component_lift_refinement
+import check_anisotropic_allocation_refinement
 import check_symbolic_identities
 import check_weyl_volterra_bridge
 
@@ -67,6 +68,7 @@ def main() -> None:
     check_c54_composition_refinement.main()
     check_odd_jacobi_reflection_refinement.main()
     check_component_lift_refinement.main()
+    check_anisotropic_allocation_refinement.main()
     print("\nExact suite complete. No all-order or RH conclusion is licensed.")
 
 

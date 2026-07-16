@@ -91,6 +91,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   anisotropic representation-number collisions used in C-56/CE-045/CE-046.
   Its analytic convergence and divergence statements remain written proofs in
   the component-lift receipt.
+- `check_anisotropic_allocation_refinement.py` checks only the C-57 component
+  Euler-operator factorization, two-invariant profile, hyperbolic Fourier
+  symbol, first angular split, quartic-axis discriminator, Hecke-shell sample
+  multiplicities, and singleton-class algebra used in widened CE-021,
+  CE-047, and CE-048. Endpoint Laplace estimates, shell convergence, operator
+  domains, either parity sign, T-001, the Stieltjes bridge, and RH remain
+  outside the checker.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, and the CE-036 five-by-five PF5 interval reproduction
   with an explicit super-exponential theta-tail perturbation bound.
