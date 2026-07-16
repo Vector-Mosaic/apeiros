@@ -65,6 +65,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   prove the analytic Fourier transform, the moment enclosures, the PF5
   interval certificate, either operator sign, T-001, the Stieltjes bridge,
   or RH.
+- `check_c51_hardy_dyadic_refinement.py` checks only the finite parity-collapse
+  factors, Gaussian folded-kernel arithmetic, mandatory dyadic derivative
+  connection, rank-two cell spectrum, critical square coefficient,
+  scaled-connection margin, L/N shift weight, and CE-042 asymptotic
+  coefficient. It does not verify Hardy density, operator-domain closure,
+  actual-theta Laplace asymptotics, a complete dyadic composition, either
+  operator sign, T-001, the Stieltjes bridge, or RH.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, and the CE-036 five-by-five PF5 interval reproduction
   with an explicit super-exponential theta-tail perturbation bound.

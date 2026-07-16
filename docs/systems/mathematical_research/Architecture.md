@@ -304,19 +304,32 @@ natural dyadic Jacobi modulation. Neither gate reaches nonstationary range
 identities, moving cutoffs, signed telescoping, or ray-dependent theta
 relations.
 
+The next uncampaigned pass promoted C-53, C-54, and CE-042. C-53 proves that
+the causal C-51 convolution graph, after normalized parity reconstruction, is
+the entire relevant parity sector; Hardy support, the division-free graph,
+an existential contraction are therefore
+target-equivalent coordinates rather than smaller range restrictions. C-54
+finds a genuinely nonstationary dyadic boundary mechanism: the causal
+resolvent has a positive initial-cell defect, the critical theta coefficient
+makes its cross-horizon Hankel term an exact square, and the scaled derivative
+connection has margin `1-sqrt(2)log 2`. The complete connection remains an
+anticommutator with additional Toeplitz and reflected-Hankel terms, so the
+standalone block gives neither parity sign. CE-042 excludes only a fixed-rate
+outward translation of the unchanged complete even form with a nonnegative
+remainder; coupled, signed, operator-valued, source-renormalized, and
+moving-horizon telescopes remain open.
+
 There is currently no active numbered campaign. The coordination surface
-records an idle target-refinement boundary while serial work seeks one fully
-displayed theta-derived nonstationary range identity or ray-dependent signed
-telescoping with domains, the complete C-51 horizon/separation pair, the odd
-boundary cancellation, a noncoercive positive remainder, and a smallest exact
-falsifier. The sharpened serial alternatives are an independent
-theta-source control of C-47's cross-Hardy block on both parity output ranges,
-or a source-forced coupling/renormalization of C-48 horizons or C-46 Jacobi
-cosets before positivity is asserted. C-49/C-50 make the external
-Weyl/Volterra coordinates available for the same search, but revival now
-requires either a theta-defined nonlocal range or Gram statement for both
-corrected parity forms, or an explicit C-49-to-companion form-isometric
-transport with genuine core density.
+records an idle target-refinement boundary while serial work expands C-54's
+complete odd-index Toeplitz--Hankel substitution. Revival requires one exact
+identity accounting for every derivative connection, reflected-Hankel,
+commutator, and anticommutator term and placing both C-51 parity operators into
+source-defined positive congruences. It must retain the odd boundary
+cancellation, remain noncoercive, respect C-53's target-equivalence and
+nonclosed-range gates, and pass CE-040 through CE-042. The alternative
+theta-source control of C-47's cross-Hardy block or a source-forced
+coupling/renormalization of C-48 horizons and C-46 Jacobi cosets remains open.
+C-49/C-50 retain the external Weyl/Volterra coordinates for the same search.
 The transport would be preparatory only; it would not activate Campaign 018
 without a separate non-target-equivalent theta range, remainder, or Gram
 statement. A Campaign 018 packet will exist only after such a prospective
