@@ -291,11 +291,25 @@ even one parity forces vertical Fourier-modulus monotonicity and real zeros of
 `Theta`, hence RH through C-47; it is target-plus rather than an admissible
 intermediate premise.
 
+The following uncampaigned cross-ray pass promoted C-51, C-52, CE-040, and
+CE-041. C-51 rewrites the two C-50 rays as one tail functional evaluated at
+interchanged horizon and separation variables, then derives a boundary-neutral
+Volterra derivative form. The source boundary cancels exactly in both
+parities, while the natural two-state matrices have one positive and one
+negative direction. C-52 decomposes the complete source by dyadic valuation
+using the exact plus-`log 2` shift and polarizes the full C-50 block across all
+scales. CE-040 excludes only nonzero bounded positive full-line stationary
+summands; CE-041 excludes only a fixed homogeneous positive reserve in the
+natural dyadic Jacobi modulation. Neither gate reaches nonstationary range
+identities, moving cutoffs, signed telescoping, or ray-dependent theta
+relations.
+
 There is currently no active numbered campaign. The coordination surface
 records an idle target-refinement boundary while serial work seeks one fully
-displayed theta-defined nonlocal cross-ray certificate with domains, the
-complete C-50 two-sheet block, a noncoercive positive remainder, and a smallest
-exact falsifier. The sharpened serial alternatives are an independent
+displayed theta-derived nonstationary range identity or ray-dependent signed
+telescoping with domains, the complete C-51 horizon/separation pair, the odd
+boundary cancellation, a noncoercive positive remainder, and a smallest exact
+falsifier. The sharpened serial alternatives are an independent
 theta-source control of C-47's cross-Hardy block on both parity output ranges,
 or a source-forced coupling/renormalization of C-48 horizons or C-46 Jacobi
 cosets before positivity is asserted. C-49/C-50 make the external

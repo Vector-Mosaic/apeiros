@@ -27,6 +27,7 @@ import check_native_campaign_017
 import check_post_campaign_017_refinement
 import check_post_campaign_017_spectral_refinement
 import check_c49_certificate_refinement
+import check_c50_cross_ray_refinement
 import check_symbolic_identities
 import check_weyl_volterra_bridge
 
@@ -57,6 +58,7 @@ def main() -> None:
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()
     check_c49_certificate_refinement.main()
+    check_c50_cross_ray_refinement.main()
     print("\nExact suite complete. No all-order or RH conclusion is licensed.")
 
 
