@@ -262,6 +262,18 @@ one successful stress parameter to compressed or uniform Weyl positivity.
 Cross-coset, cross-horizon, theta-specific range, restricted-scattering, and
 other globally coupled mechanisms remain open.
 
+The subsequent uncampaigned bridge audit promoted C-49. After freezing one
+no-`2pi` Fourier/Weyl convention, it derives the complete omega-zero coordinate
+kernel, its exact C-45 dilation and unitary parity folds, and the two primitive
+signed-source forms on `C_c^infinity(0,infinity)`. The identity extends through
+the anchored Sobolev pullback space `V_0={F:F(0)=0,F' in L2}`. Every boundary
+term and reflected mixed-derivative sign is explicit, the same-sign Volterra
+formula carries the previously missing factor `1/8`, and independent finite
+analytic-basis matrices converge to zero discrepancy in both parity sectors.
+C-49 is still a target-equivalent representation: it proves neither sign. It
+also does not identify the companion archive's separately declared quotient
+domain, trace range, or form; that transport remains an analytic gap.
+
 There is currently no active numbered campaign. The coordination surface
 records an idle target-refinement boundary while serial work seeks one fully
 displayed theta-defined two-channel certificate with domains, exact factor-two
@@ -269,12 +281,14 @@ parity compositions, a source premise stronger than `q_K>=0`, and a smallest
 exact falsifier. The sharpened serial alternatives are an independent
 theta-source control of C-47's cross-Hardy block on both parity output ranges,
 or a source-forced coupling/renormalization of C-48 horizons or C-46 Jacobi
-cosets before positivity is asserted. The audited external Weyl/Volterra branch
-has a narrower preliminary revival gate: repair its convention and
-normalization drift and prove the complete omega-zero two-parity
-Weyl-to-Volterra identity on one named dense core, with independent finite
-analytic-basis discrepancy converging to zero. A Campaign 018 packet will
-exist only after such an object is specified; bare total positivity or open-ended desire
+cosets before positivity is asserted. C-49 makes the external Weyl/Volterra
+coordinates available for the same search, but revival now requires either a
+theta-defined range or Gram statement for both corrected parity forms, or an
+explicit C-49-to-companion form-isometric transport with genuine core density.
+The transport would be preparatory only; it would not activate Campaign 018
+without a separate non-target-equivalent theta range, remainder, or Gram
+statement. A Campaign 018 packet will exist only after such a prospective
+theorem is specified; bare total positivity or open-ended desire
 for a certificate is not a campaign branch. The remaining
 architecture delta is mathematical, not software: no proof object discharges
 the first dependency gap, and the system has not yet been exercised by a
