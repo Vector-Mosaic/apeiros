@@ -274,17 +274,35 @@ C-49 is still a target-equivalent representation: it proves neither sign. It
 also does not identify the companion archive's separately declared quotient
 domain, trace range, or form; that transport remains an analytic gap.
 
+The next uncampaigned certificate-boundary pass promoted C-50, CE-038, and
+CE-039.
+C-50 integrates the corrected source derivative exactly into one two-sheet
+tail block whose parity eigenblocks are `4H_even` and `4H_odd`. The even block
+cancels the common source-boundary rank one, while the odd block retains
+`-2 Phi_F tensor Phi_F`. It also proves that both compact parity output ranges
+have normalized imbalance tending to zero, so a valid range theorem cannot
+carry a uniform positive output gap. CE-038 uses the actual theta source to
+exclude every construction that keeps each C-45 output position or C-49 ray
+independent and only rotates or subdivides theta-index/half-step features
+before integrating local squares. CE-039 separately excludes a uniform
+positive output-energy gap on either compact parity range. Cross-ray transport
+and explicit boundary corrections remain open. Universal one-sided exponential-tilt monotonicity in
+even one parity forces vertical Fourier-modulus monotonicity and real zeros of
+`Theta`, hence RH through C-47; it is target-plus rather than an admissible
+intermediate premise.
+
 There is currently no active numbered campaign. The coordination surface
 records an idle target-refinement boundary while serial work seeks one fully
-displayed theta-defined two-channel certificate with domains, exact factor-two
-parity compositions, a source premise stronger than `q_K>=0`, and a smallest
+displayed theta-defined nonlocal cross-ray certificate with domains, the
+complete C-50 two-sheet block, a noncoercive positive remainder, and a smallest
 exact falsifier. The sharpened serial alternatives are an independent
 theta-source control of C-47's cross-Hardy block on both parity output ranges,
 or a source-forced coupling/renormalization of C-48 horizons or C-46 Jacobi
-cosets before positivity is asserted. C-49 makes the external Weyl/Volterra
-coordinates available for the same search, but revival now requires either a
-theta-defined range or Gram statement for both corrected parity forms, or an
-explicit C-49-to-companion form-isometric transport with genuine core density.
+cosets before positivity is asserted. C-49/C-50 make the external
+Weyl/Volterra coordinates available for the same search, but revival now
+requires either a theta-defined nonlocal range or Gram statement for both
+corrected parity forms, or an explicit C-49-to-companion form-isometric
+transport with genuine core density.
 The transport would be preparatory only; it would not activate Campaign 018
 without a separate non-target-equivalent theta range, remainder, or Gram
 statement. A Campaign 018 packet will exist only after such a prospective
