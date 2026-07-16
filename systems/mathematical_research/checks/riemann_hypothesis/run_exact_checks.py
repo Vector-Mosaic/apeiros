@@ -30,6 +30,7 @@ import check_c49_certificate_refinement
 import check_c50_cross_ray_refinement
 import check_c51_hardy_dyadic_refinement
 import check_c54_composition_refinement
+import check_odd_jacobi_reflection_refinement
 import check_symbolic_identities
 import check_weyl_volterra_bridge
 
@@ -63,6 +64,7 @@ def main() -> None:
     check_c50_cross_ray_refinement.main()
     check_c51_hardy_dyadic_refinement.main()
     check_c54_composition_refinement.main()
+    check_odd_jacobi_reflection_refinement.main()
     print("\nExact suite complete. No all-order or RH conclusion is licensed.")
 
 

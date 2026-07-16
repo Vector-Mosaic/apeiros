@@ -320,8 +320,8 @@ The following composition pass promoted C-55, CE-043, and CE-044 and widened
 CE-042. C-55 expands the complete C-54 substitution into exactly twenty
 ordered monomials and gives the exact scalar Bezoutian Leibniz split. No raw
 positive defect congruence appears. CE-043 excludes only a source-blind
-positive completion from the abstract dyadic algebra; its constant-symbol
-witness is not the actual theta source. CE-044 proves that the two literal
+positive completion on an admissible surrogate class containing its displayed
+witnesses; neither witness is the actual theta source. CE-044 proves that the two literal
 scalar Leibniz packages are not separately positive for the actual theta
 source: the odd-index package has a negative even-fold origin diagonal, while
 the dyadic package cancels it in the complete diagonal. CE-042 now excludes
@@ -329,15 +329,30 @@ every predetermined strictly positive level-dependent scalar outward schedule
 for the unchanged complete even form. These are cancellation requirements,
 not counterexamples to either complete parity sign.
 
+The following odd-Jacobi reflection pass widened C-52, CE-015, and CE-043
+without creating duplicate ids. Direct mod-two Poisson summation gives the
+exact alternating-character transform of the odd-index source, including
+annihilation of the dual zero mode. At aggregate-source level it reduces
+identically to C-52's dyadic split plus full-source evenness. Its all-pass
+derivative involution, positive pointwise metric, q-Toeplitz defects, and
+boundary-corrected adjoint identities are therefore generic. The widened
+CE-043 real-even symbol with `0<a<1` satisfies the entire package while both
+parity operators have strict negative first-cell sectors; smoothing gives a
+positive even Schwartz inverse source. This excludes only an aggregate
+reflection-only completion on a class containing that witness, not the actual
+odd-square theta arithmetic.
+
 There is currently no active numbered campaign. The coordination surface
-records an idle target-refinement boundary while serial work derives the
-actual odd-index reflection-coupled Jacobi/Poisson transform. Revival requires
-one explicit theta identity that controls the complete C-55 residue in both
-parity folds and transfers the positive-at-origin dyadic contribution across
-the negative-origin Hermitian G-package contribution. It must retain the odd boundary cancellation, remain
-noncoercive, respect C-53's target-equivalence and nonclosed-range gates, and
-pass CE-040 through CE-044. An unspecified transfer operator is
-target-equivalent. The alternative
+records an idle target-refinement boundary while serial work audits whether
+the C-55 finite-core form has a canonical convergent lift to odd-square
+component pairs before aggregate Fourier cancellation. Revival requires one
+explicit component-sensitive or genuinely nonfactorwise theta identity that
+controls the complete C-55 residue in both parity folds and transfers the
+positive-at-origin dyadic contribution across the negative-origin Hermitian
+G-package contribution. It must be stronger than factorwise C-46 Poisson,
+retain the odd and first-cell boundary corrections, remain noncoercive,
+respect C-53's target-equivalence and nonclosed-range gates, and pass CE-040
+through CE-044. An unspecified transfer operator is target-equivalent. The alternative
 theta-source control of C-47's cross-Hardy block or a source-forced
 coupling/renormalization of C-48 horizons and C-46 Jacobi cosets remains open.
 C-49/C-50 retain the external Weyl/Volterra coordinates for the same search.

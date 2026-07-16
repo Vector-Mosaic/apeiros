@@ -79,6 +79,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   actual-theta moment certificate, operator domains, continuity-to-core
   passage, large-ray asymptotic, either operator sign, T-001, the Stieltjes
   bridge, or RH.
+- `check_odd_jacobi_reflection_refinement.py` checks only the differentiated
+  odd-lattice constants, exact zero-mode cancellation, aggregate reflection,
+  all-pass logarithmic-derivative algebra, derivative involution metric, and the finite-cell
+  reflection-only obstruction. It does not prove Poisson summation,
+  convergence or operator-domain passage, either operator sign, T-001, the
+  Stieltjes bridge, or RH.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, and the CE-036 five-by-five PF5 interval reproduction
   with an explicit super-exponential theta-tail perturbation bound.
