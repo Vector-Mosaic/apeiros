@@ -67,6 +67,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   does not prove the analytic source bounds, physical-to-C-55 orientation
   transport, operator limits, either parity sign, T-001, the Stieltjes bridge,
   or RH.
+- `check_n1k1_sorted_orientation_group.py` checks only the exact retained-tail
+  inverse-filter algebra, Hermitian grouping of all nine C-61 blocks, aggregate
+  orientation-defect bookkeeping, two-face-plus-corner allocation, direct and
+  exchanged `N=1` images, cross-source shear factor, fixed-horizon support
+  gate, and CE-054 base/tail normalization. It does not prove the `X_1` inverse
+  estimate, Hilbert--Schmidt primitive extension, weak cutoff passage,
+  component or horizon limits, either parity sign, T-001, the Stieltjes bridge,
+  or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total

@@ -417,8 +417,8 @@ excludes literal raw cell-mass zero-sum, while CE-052 excludes interpreting the
 lone ordered non-self-adjoint connection factor as the symmetric physical
 C-60 connection.
 
-Post-campaign refinement resolves the pair-level definitions without closing
-the transfer. C-64 gives the canonical literal non-even physical pair, its
+Post-campaign pair refinement resolves the pair-level definitions. C-64 gives
+the canonical literal non-even physical pair, its
 sorted `M,-m` reflected sheet, and the exact local defect between that pair and
 the C-56 aggregate allocation. C-65 gives the canonical Hermitian C-63
 polarization and writes its mismatch with the physical pair as the mixed
@@ -427,16 +427,22 @@ excludes the ordered or isolated adjoint-averaged shear as the entire physical
 connection; CE-053 excludes only the audited termwise adjoint, reflection,
 evenization, and unsorted-Hankel repairs.
 
-The first missing transfer is therefore sharper, not solved: a C-56-compatible
-bilinear physical-to-C-55 intertwiner must transport both the local reflected-
-boundary defect and the nonlocal sorted-orientation defect across a complete
-cell-aware group of non-even partial states. It must carry the distinct direct
-and exchanged `N=1` aggregate images and prove the core and operator/component/
-valuation/horizon limits.
-Other theta-derived operator- or state-dependent transfers, source-
-renormalized nonlocal currents, range identities, arithmetic allocations, or
-moving-horizon theorems remain eligible under the same mathematical gates. The
-campaign slot is idle until one explicit falsifiable successor statement
-exists. The remaining architecture delta is mathematical, not software: no
-proof object discharges the first dependency gap, and the system has not yet
+The N=1, K=1 grouped refinement closes that accounting transfer as C-66. The
+complete inverse-filter lifts of all nine C-61 blocks reconstruct `Phi_N`; the
+Hermitian C-55 group equals C-64's sorted physical primitive weakly for the
+sharp cutoff; the C-62 faces, corner, both sheets, moment shear, and legal
+component/valuation/horizon order all survive. CE-054 proves that orientation
+does not cancel inside the one-step base before its actual shifted tail is
+restored. C-66's complete cancellation is reconstruction plus evenness, not a
+positive remainder or parity sign.
+
+The remaining architecture delta is therefore sign-producing mathematics,
+not another bookkeeping bridge. A successor must derive from the actual theta
+source one non-target-equivalent positive remainder, range restriction, Gram
+identity, or other exact mechanism for the complete shear-corrected base-tail
+operator in both channels. Other theta-derived operator- or state-dependent
+transfers, source-renormalized nonlocal currents, range identities, arithmetic
+allocations, or moving-horizon theorems remain eligible under the same gates.
+The campaign slot is idle until one explicit falsifiable sign candidate exists.
+No proof object discharges the first dependency gap, and the system has not yet
 been exercised by a second theorem project.
