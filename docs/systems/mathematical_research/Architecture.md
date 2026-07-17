@@ -373,6 +373,22 @@ leave an explicit global theta allocation, signed nonlocal cross-class
 transport, or equivalent aggregate class-coupled identity logically open but
 without a current source-defined formula.
 
+The Green-boundary pass then promoted C-58 and scoped CE-049. C-58 applies
+the exact C-57 fourth-order preconditioner before the wave operator, constructs
+the multiplier-`u` Green current, retains both reflected sheets, and proves
+that the complete C-51 parity kernels are mixed derivatives of one explicit
+light-cone companion. The two smooth source traces cancel the odd rank-one
+term exactly; the primitive-core companion trace
+`(partial_R-partial_r)P_sigma(R,R)` also vanishes. Positivity
+of the resulting symmetrized companion is therefore equivalent to the
+unresolved parity sign, not a new positive theorem. CE-049 excludes only the
+canonical bare current, standard homogeneous-wave Dirichlet-to-Neumann map,
+zero-incoming retarded inverse on the unrestricted forcing core,
+standard smooth aggregate `U_B(u,0)` symmetry-axis flux, and wrong-degree
+squared aggregate field. It does
+not exclude a theta-specific corrected current, range restriction, or
+cross-sheet transport.
+
 There is currently no active numbered campaign. The complete C-57 arithmetic
 shell audit found no explicit global allocation, signed cross-class correction,
 or equivalent aggregate class-coupled identity, so that subtree is dormant
@@ -381,18 +397,17 @@ mechanisms with an exact composition in both parities, C-56 absolute
 convergence, and the common-horizon two-cell boundary ledger; a signed
 transport must additionally prove its zero-sum correction law.
 
-Serial refinement now returns to the aggregate C-50/C-51 object. The next
-orthogonal target is an exact nonlocal Dirichlet-to-Neumann or Green boundary-
-flux map for the complete `(log q,B)` wave factor on the horizon/separation
-wedge, including the odd rank-one trace. CE-048 forbids treating the local
-wave symbol as positive or imposing a componentwise cone restriction; any
-successful theorem must derive a genuinely aggregate theta boundary flux.
-C-49/C-50 retain the external Weyl/Volterra coordinates for the same search.
-That transport would be preparatory only; it would not activate Campaign 018
-without a separate non-target-equivalent theta range, remainder, flux, or Gram
-statement. A Campaign 018 packet will exist only after such a prospective
-theorem is specified; bare total positivity or open-ended desire for a
-certificate is not a campaign branch. The remaining
+Serial refinement now targets the one term the complete boundary ledger leaves
+uncontrolled: the cross-horizon curvature `mathcal_M_BB` in the two C-58 parity
+combinations. A qualifying successor must be an independently checkable
+theta-specific transport, spectral, evolution, corrected-current, or boundary-
+range identity; preserve the two-index polarization; compose to both parity
+channels; and retain both C-56 horizon cells through the legal common-horizon
+limit. Generic score monotonicity, the bare modular characteristic trace, or
+positivity of a standard wave boundary map cannot fill this role. A Campaign
+018 packet will exist only after one such prospective theorem survives its
+smallest origin, primitive-core, reflection, collision, and horizon gates;
+open-ended desire for a certificate is not a campaign branch. The remaining
 architecture delta is mathematical, not software: no proof object discharges
 the first dependency gap, and the system has not yet been exercised by a
 second theorem project.

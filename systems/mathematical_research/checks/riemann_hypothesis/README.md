@@ -98,6 +98,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   CE-047, and CE-048. Endpoint Laplace estimates, shell convergence, operator
   domains, either parity sign, T-001, the Stieltjes bridge, and RH remain
   outside the checker.
+- `check_green_boundary_refinement.py` checks only the C-58 theta
+  preconditioner, smooth wave potential, multiplier-u current, score-curvature
+  formula, exact odd-trace cancellation, reflected-sheet orientation, CE-049
+  finite-strip DtN and two-cell retarded-Green discriminators, the generic
+  modular odd-origin gate, and the two C-56 cell signs. Primitive-core
+  integrations by parts, analytic decay, the common-horizon operator limit,
+  either companion-kernel sign, T-001, the Stieltjes bridge, and RH remain
+  written mathematics outside the checker.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, and the CE-036 five-by-five PF5 interval reproduction
   with an explicit super-exponential theta-tail perturbation bound.
