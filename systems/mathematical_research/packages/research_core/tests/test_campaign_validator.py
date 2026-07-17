@@ -273,18 +273,65 @@ def _synthetic_active_markdown(control: dict) -> str:
     return "\n".join(lines)
 
 
+def _synthetic_idle_control(state: dict) -> dict:
+    """Build a deterministic idle-v4 slot independent of canonical lifecycle."""
+
+    return {
+        "campaign_schema_version": 4,
+        "kind": "mathematical_research_campaign_slot",
+        "campaign_status": "idle",
+        "project_ref": state["project"]["id"],
+        "canonical_state_path": STATE_REPO_PATH,
+        "protocol_path": PROTOCOL_REPO_PATH,
+        "status_path": "docs/systems/mathematical_research/Status.md",
+        "first_dependency_gap_ref": state["dag"]["first_dependency_gap"],
+        "immediate_target_ref": state["dag"]["immediate_target"],
+        "idle_reason": "Synthetic idle-v4 validator fixture.",
+        "activation_rule": "Activate only through a valid active-v4 packet.",
+    }
+
+
+def _synthetic_idle_markdown(control: dict) -> str:
+    """Render the heading contract around a synthetic idle-v4 control."""
+
+    return "\n".join(
+        [
+            "# RH Active Research Campaign",
+            "",
+            "## Authority and relationships",
+            "",
+            "Synthetic idle validator fixture.",
+            "",
+            "## Campaign slot control",
+            "",
+            "```campaign-control",
+            json.dumps(control, indent=2),
+            "```",
+            "",
+            "## Idle boundary",
+            "",
+            "Synthetic idle boundary.",
+            "",
+        ]
+    )
+
+
 class CampaignValidatorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.idle_markdown = CAMPAIGN_PATH.read_text(encoding="utf-8")
-        idle_control, findings = extract_campaign_control(cls.idle_markdown)
-        if idle_control is None:
+        cls.canonical_markdown = CAMPAIGN_PATH.read_text(encoding="utf-8")
+        canonical_control, findings = extract_campaign_control(
+            cls.canonical_markdown
+        )
+        if canonical_control is None:
             raise AssertionError([item.to_dict() for item in findings])
-        cls.idle_control = idle_control
+        cls.canonical_control = canonical_control
         cls.state_bytes = STATE_PATH.read_bytes()
         cls.state = json.loads(cls.state_bytes.decode("utf-8"))
         cls.state_sha256 = hashlib.sha256(cls.state_bytes).hexdigest()
         cls.protocol_sha256 = hashlib.sha256(PROTOCOL_PATH.read_bytes()).hexdigest()
+        cls.idle_control = _synthetic_idle_control(cls.state)
+        cls.idle_markdown = _synthetic_idle_markdown(cls.idle_control)
         cls.control = _synthetic_active_control(
             cls.state,
             state_sha256=cls.state_sha256,
@@ -411,7 +458,7 @@ class CampaignValidatorTests(unittest.TestCase):
         }
         return control
 
-    def test_canonical_campaign_slot_is_valid_and_idle(self) -> None:
+    def test_canonical_campaign_slot_is_valid_for_its_current_lifecycle(self) -> None:
         result = validate_campaign_file(
             CAMPAIGN_PATH,
             STATE_PATH,
@@ -420,11 +467,35 @@ class CampaignValidatorTests(unittest.TestCase):
             protocol_repo_path=PROTOCOL_REPO_PATH,
         )
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
-        self.assertEqual(result.counts["active_campaigns"], 0)
-        self.assertEqual(result.counts["campaign_lanes"], 0)
-        self.assertEqual(result.counts["campaign_revision"], 0)
-        self.assertEqual(result.counts["campaign_transfer_entries"], 0)
-        self.assertEqual(result.counts["campaign_predictions"], 0)
+        is_idle = self.canonical_control["campaign_status"] == "idle"
+        expected_active = 0 if is_idle else 1
+        expected_lanes = 0 if is_idle else len(self.canonical_control["lanes"])
+        expected_revision = (
+            0 if is_idle else self.canonical_control["campaign_revision"]
+        )
+        expected_transfer = (
+            0
+            if is_idle
+            else len(
+                self.canonical_control["research_context"]["transfer_audit"]
+            )
+        )
+        expected_predictions = (
+            0
+            if is_idle
+            else len(
+                self.canonical_control["research_context"][
+                    "prospective_predictions"
+                ]
+            )
+        )
+        self.assertEqual(result.counts["active_campaigns"], expected_active)
+        self.assertEqual(result.counts["campaign_lanes"], expected_lanes)
+        self.assertEqual(result.counts["campaign_revision"], expected_revision)
+        self.assertEqual(
+            result.counts["campaign_transfer_entries"], expected_transfer
+        )
+        self.assertEqual(result.counts["campaign_predictions"], expected_predictions)
 
     def test_synthetic_active_campaign_is_valid(self) -> None:
         result = validate_campaign(
