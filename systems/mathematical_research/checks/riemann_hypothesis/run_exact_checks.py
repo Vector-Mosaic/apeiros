@@ -36,6 +36,7 @@ import check_component_lift_refinement
 import check_anisotropic_allocation_refinement
 import check_green_boundary_refinement
 import check_curvature_candidate_refinement
+import check_two_source_intertwiner_refinement
 import check_symbolic_identities
 import check_weyl_volterra_bridge
 
@@ -75,6 +76,7 @@ def main() -> None:
     check_anisotropic_allocation_refinement.main()
     check_green_boundary_refinement.main()
     check_curvature_candidate_refinement.main()
+    check_two_source_intertwiner_refinement.main()
     print("\nExact suite complete. No all-order or RH conclusion is licensed.")
 
 

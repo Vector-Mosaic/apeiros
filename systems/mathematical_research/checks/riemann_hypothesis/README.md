@@ -60,6 +60,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   It does not prove the physical C-60-to-C-55 intertwiner, self-adjointness of
   partial blocks, any operator-limit passage, either parity sign, T-001, the
   Stieltjes bridge, or RH.
+- `check_two_source_intertwiner_refinement.py` checks only the finite
+  two-source ray derivative, literal-physical versus C-56 boundary ledger,
+  two-sheet parity signs, adjoint-complete shear order, formal scalar boundary
+  identities, and the disjoint-sheet and N=1 direct/exchanged ledgers. It
+  does not prove the analytic source bounds, physical-to-C-55 orientation
+  transport, operator limits, either parity sign, T-001, the Stieltjes bridge,
+  or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total

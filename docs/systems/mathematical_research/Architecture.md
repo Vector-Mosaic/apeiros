@@ -417,10 +417,22 @@ excludes literal raw cell-mass zero-sum, while CE-052 excludes interpreting the
 lone ordered non-self-adjoint connection factor as the symmetric physical
 C-60 connection.
 
+Post-campaign refinement resolves the pair-level definitions without closing
+the transfer. C-64 gives the canonical literal non-even physical pair, its
+sorted `M,-m` reflected sheet, and the exact local defect between that pair and
+the C-56 aggregate allocation. C-65 gives the canonical Hermitian C-63
+polarization and writes its mismatch with the physical pair as the mixed
+derivative of one explicit nonlocal ray-orientation defect. Widened CE-052
+excludes the ordered or isolated adjoint-averaged shear as the entire physical
+connection; CE-053 excludes only the audited termwise adjoint, reflection,
+evenization, and unsorted-Hankel repairs.
+
 The first missing transfer is therefore sharper, not solved: a C-56-compatible
-bilinear physical-to-operator intertwiner must build a complete Hermitian
-aggregate from the non-even partial states, carry both exchanged sheets and
-boundary cells, and prove the core and operator/component/valuation limits.
+bilinear physical-to-C-55 intertwiner must transport both the local reflected-
+boundary defect and the nonlocal sorted-orientation defect across a complete
+cell-aware group of non-even partial states. It must carry the distinct direct
+and exchanged `N=1` aggregate images and prove the core and operator/component/
+valuation/horizon limits.
 Other theta-derived operator- or state-dependent transfers, source-
 renormalized nonlocal currents, range identities, arithmetic allocations, or
 moving-horizon theorems remain eligible under the same mathematical gates. The
