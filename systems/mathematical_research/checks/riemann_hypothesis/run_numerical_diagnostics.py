@@ -8,6 +8,7 @@ import mpmath
 import numpy
 
 import check_weyl_volterra_bridge_numerical
+import check_curvature_candidate_numerical
 from theta_numerical_diagnostics import (
     run_finite_hankel,
     run_pf5_interval_reproduction,
@@ -26,6 +27,8 @@ def main() -> None:
     run_pf5_interval_reproduction()
     print()
     check_weyl_volterra_bridge_numerical.main()
+    print()
+    check_curvature_candidate_numerical.main()
     print("\nNumerical suite complete. No all-order or RH conclusion is licensed.")
 
 

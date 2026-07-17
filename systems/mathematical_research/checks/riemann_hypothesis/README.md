@@ -106,9 +106,23 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   integrations by parts, analytic decay, the common-horizon operator limit,
   either companion-kernel sign, T-001, the Stieltjes bridge, and RH remain
   written mathematics outside the checker.
+- `check_curvature_candidate_refinement.py` checks only the corrected C-58
+  origin formula and theta-component polynomial envelope, frozen two-channel
+  ledger, C-59 light transport and reflected chain rule, and
+  Fourier-Bezoutian collapse, C-60 base-stratum and unweighted-connection
+  recurrence, generic exact sign discriminators, and the natural corrected-
+  current family. Analytic convergence, theta tail asymptotics, finite-horizon
+  operator topology, either parity sign, T-001, the Stieltjes bridge, and RH
+  remain written mathematics outside the checker.
+- `check_curvature_candidate_numerical.py` interval-certifies the negative
+  C-58 origin curvature by a first-component plus absolute-tail enclosure and
+  reproduces an actual-theta `C_-` sign transition with two non-interval
+  quadratures plus cutoff refinement. Only the origin enclosure is a proof
+  certificate.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
-  Hankel diagnostics, and the CE-036 five-by-five PF5 interval reproduction
-  with an explicit super-exponential theta-tail perturbation bound.
+  Hankel diagnostics, the CE-036 five-by-five PF5 interval reproduction with
+  an explicit super-exponential theta-tail perturbation bound, and the C-58
+  curvature diagnostic.
 - `requirements.lock.txt` records the exact audited dependency versions.
 
 Install the pinned packages into an ignored environment, activate it, then run

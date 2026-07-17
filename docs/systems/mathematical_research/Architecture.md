@@ -399,15 +399,25 @@ transport must additionally prove its zero-sum correction law.
 
 Serial refinement now targets the one term the complete boundary ledger leaves
 uncontrolled: the cross-horizon curvature `mathcal_M_BB` in the two C-58 parity
-combinations. A qualifying successor must be an independently checkable
-theta-specific transport, spectral, evolution, corrected-current, or boundary-
-range identity; preserve the two-index polarization; compose to both parity
-channels; and retain both C-56 horizon cells through the legal common-horizon
-limit. Generic score monotonicity, the bare modular characteristic trace, or
-positivity of a standard wave boundary map cannot fill this role. A Campaign
-018 packet will exist only after one such prospective theorem survives its
-smallest origin, primitive-core, reflection, collision, and horizon gates;
-open-ended desire for a certificate is not a campaign branch. The remaining
-architecture delta is mathematical, not software: no proof object discharges
-the first dependency gap, and the system has not yet been exercised by a
-second theorem project.
+combinations. The bounded curvature pass promotes C-59 and C-60. C-59 gives
+the complete reflected characteristic transport, but its actual-theta source
+changes sign; its whole-line Fourier transform is exactly the C-47 Bezoutian,
+so an ordinary spectral reformulation is target-equivalent. C-60 gives the
+exact minimum-dyadic-valuation evolution, but its unweighted connection is
+mandatory, sheet exchange and horizon translation do not commute, and CE-050
+excludes raw sign-definite characteristic, base-stratum, two-feature local-
+Gram packages.
+
+The selected next serial branch is finite-horizon and operator-side: an
+explicit cell-coupled theta transfer induced by
+`g_N=(I-2^(-1/2)T_(log 2))Phi_N` on the complete C-55 ledger. It must retain
+both C-56 boundary cells, the C-60 connection, and the noncommuting sheet and
+horizon shifts; compose to both parity channels; and survive the origin,
+primitive-core, reflection, collision, and common-horizon gates. Campaign 018
+will exist for this branch only after one such prospective theorem is explicit
+and smaller than the desired signs. Other theta-derived operator- or state-
+dependent transfers, source-renormalized nonlocal currents, range identities,
+or moving-horizon theorems remain eligible under the same entry gates. The
+remaining architecture delta is mathematical, not
+software: no proof object discharges the first dependency gap, and the system
+has not yet been exercised by a second theorem project.
