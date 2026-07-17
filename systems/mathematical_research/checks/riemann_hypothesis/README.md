@@ -53,6 +53,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   does not verify the L1/distributional proof, Poisson legality, a
   nonfactorwise theta transform, either operator sign, T-001, the Stieltjes
   bridge, or RH.
+- `check_native_campaign_018.py` checks only the finite four-block source
+  polarization, nine ordered interior/cell C-55 blocks, twenty templates per
+  block, shifted first moment and filter coordinates, two-face-plus-corner
+  cutoff identity, unweighted connection coefficient, and valuation weight.
+  It does not prove the physical C-60-to-C-55 intertwiner, self-adjointness of
+  partial blocks, any operator-limit passage, either parity sign, T-001, the
+  Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total

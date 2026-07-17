@@ -408,16 +408,23 @@ mandatory, sheet exchange and horizon translation do not commute, and CE-050
 excludes raw sign-definite characteristic, base-stratum, two-feature local-
 Gram packages.
 
-Campaign 018 revision 1 activates the selected finite-horizon branch in
-discovery posture without assuming that its missing transfer exists. It first
-derives the complete one-step regulated C-55 ledger induced by
-`g_N=(I-2^(-1/2)T_(log 2))Phi_N` and independently derives the operator-side
-bridge from C-60. The branch must retain both C-56 boundary cells, connection,
-noncommuting sheet/horizon shifts, exact two-parity composition, and distinct
-operator-horizon, valuation-depth, and component-cutoff limits. Only after
-those objects agree may it define a transfer candidate. Other theta-derived
-operator- or state-dependent transfers, source-renormalized nonlocal currents,
-range identities, or moving-horizon theorems remain eligible under the same
-mathematical gates. The remaining architecture delta is mathematical, not
-software: no proof object discharges the first dependency gap, and the system
-has not yet been exercised by a second theorem project.
+Campaign 018 closed the selected finite-horizon discovery branch without
+assuming its missing transfer. C-61 gives the complete one-step regulated
+C-55 ledger induced by `g_N=(I-2^(-1/2)T_(log 2))Phi_N`; C-62 gives the
+component/valuation reconstruction, both faces and corner, and licensed limit
+order; and C-63 gives the fixed-horizon dyadic moment-state telescope. CE-051
+excludes literal raw cell-mass zero-sum, while CE-052 excludes interpreting the
+lone ordered non-self-adjoint connection factor as the symmetric physical
+C-60 connection.
+
+The first missing transfer is therefore sharper, not solved: a C-56-compatible
+bilinear physical-to-operator intertwiner must build a complete Hermitian
+aggregate from the non-even partial states, carry both exchanged sheets and
+boundary cells, and prove the core and operator/component/valuation limits.
+Other theta-derived operator- or state-dependent transfers, source-
+renormalized nonlocal currents, range identities, arithmetic allocations, or
+moving-horizon theorems remain eligible under the same mathematical gates. The
+campaign slot is idle until one explicit falsifiable successor statement
+exists. The remaining architecture delta is mathematical, not software: no
+proof object discharges the first dependency gap, and the system has not yet
+been exercised by a second theorem project.
