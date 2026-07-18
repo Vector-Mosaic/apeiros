@@ -81,6 +81,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   channels with geometric component tails and midpoint remainders. It does not
   prove positivity after the horizon limit, either Hankel sign, T-001, the
   Stieltjes bridge, or RH.
+- `check_c22_limit_first_refinement.py` checks C-68's C-22 sum/difference,
+  polynomial-moment, bilateral-Laplace parity-fold, and conditional Stieltjes
+  feature algebra, then interval-certifies CE-057's strict negative
+  `H[1-6x,1-6x]` witness with explicit theta-component and post-horizon tails.
+  It does not construct a Stieltjes measure, prove either limiting operator
+  sign, T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total

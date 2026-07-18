@@ -447,11 +447,24 @@ minors in both channels. Raw finite-horizon PSD, Gram, positive-compression,
 and contractive-range-graph architectures are therefore excluded, while the
 complete horizon limit remains open.
 
+The limit-first C-22 refinement adds C-68's exact radial-projection,
+source-pair-injectivity, and bilateral-Laplace/Loewner normal forms. CE-056
+excludes every nontrivial positive conditional-iid source recoupling that
+retains the unchanged pair transform and reproduces both complete kernels.
+CE-057 excludes a common-feature positive survival/attenuation relation from
+`j_0` to `j_1` by an interval-certified negative `A+C` polynomial witness.
+The complete Loewner pair becomes a Gram only after supplying the missing
+Stieltjes measure, so it is a target-equivalent normal form rather than a sign
+proof. Non-iid, signed, operator-valued, and cross-index limiting mechanisms
+remain open.
+
 The remaining architecture delta is sign-producing limit mathematics, not
 another bookkeeping bridge or finite-cutoff positivity claim. A successor
-must derive from the actual theta source one non-target-equivalent positive
-remainder, range restriction, Gram identity, latent factorization, or other
-exact mechanism for the complete limiting operator. A finite-horizon route
+must derive from the actual theta source one non-target-equivalent,
+non-diagonal theta-index transition or cancellation identity, positive
+remainder, range restriction, Gram identity, or other exact mechanism for the
+complete limiting operator. It may not reuse the excluded conditional-iid or
+common-survival classes. A finite-horizon route
 must instead include an independently justified signed correction and prove
 its complete-limit law. Any candidate must retain the complete shear-corrected
 base-tail operator in both channels. Other theta-derived operator- or
