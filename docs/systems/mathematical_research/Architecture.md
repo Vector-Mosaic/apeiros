@@ -473,10 +473,19 @@ dyadic projection, positive-half-line boundary enlargement, and quadratic-
 tilt hierarchy. CE-060 excludes only the listed generic static scalar source
 and coefficient properties, and CE-061 excludes only source-independent
 backward invariance under the universal tilt PDE. The coefficient-local
-subtree is dormant only without additional actual-theta structure. The
-preferred serial interface is now the C-52 positive half-line state augmented
-by every incomplete boundary moment; no closure or positive production law is
-yet claimed.
+subtree is dormant only without additional actual-theta structure.
+
+The augmented dyadic-state refinement adds C-71's complete positive-half-line
+tail, cell, parity, and valuation state. Its Pascal and hyperbolic transfers,
+incomplete-gamma component formulas, and super-exponentially vanishing
+terminal tails are exact, but the positive Pascal production is generic
+measure bookkeeping. CE-062 through CE-064 exclude the literal filtered
+scalar total-nonnegativity, dyadic-level scalar Stieltjes, and shellwise
+logarithmic-Stieltjes induction routes. C-72 adds a genuinely arithmetic
+`chi_8` reflection and an all-valuation companion whose disk multiplier has an
+explicit rank-three Pick defect. CE-065 excludes treating the single color
+split as a positive half-line production closure. Cross-character,
+cross-level, and matrix mechanisms remain open.
 
 The remaining architecture delta is sign-producing all-order mathematics, not
 another bookkeeping bridge, coordinate recurrence, or finite-cutoff
@@ -485,7 +494,11 @@ non-target-equivalent theta transition, augmented-state production law,
 cancellation identity, positive remainder, range restriction, Gram identity,
 or other exact mechanism for both complete ladders. It may not reuse the
 excluded conditional-iid, common-survival, generic static-scalar, or universal
-backward-tilt classes. A finite-horizon route
+backward-tilt classes, nor the scoped scalar and colorwise C-71/C-72
+production failures. The preferred serial interface is now an explicit
+cross-color, cross-level intertwiner carrying C-72's auxiliary Pick defect and
+C-71's complete boundary innovations into both scalar logarithmic Hankel
+forms. A finite-horizon route
 must instead include an independently justified signed correction and prove
 its complete-limit law. Any candidate must retain the complete shear-corrected
 base-tail operator in both channels. Other theta-derived operator- or

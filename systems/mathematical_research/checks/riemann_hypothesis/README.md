@@ -100,6 +100,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   falsifier. It does not prove the all-order Kummer fraction from finite
   symbolic depth, an actual-theta invariant, either complete Hankel ladder,
   T-001, the Stieltjes bridge, or RH.
+- `check_augmented_dyadic_state_refinement.py` checks C-71's cell/Pascal
+  identities, the exact filtered-transfer obstruction, scale diagnostic,
+  hyperbolic threshold,
+  and deep-tail first pivot, plus C-72's mod-eight Gauss sum, color matrix,
+  signed dual coefficient, and auxiliary disk Pick Gram identity. It does not
+  prove analytic convergence, a cross-color/cross-level intertwiner, either
+  complete Hankel ladder, T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
