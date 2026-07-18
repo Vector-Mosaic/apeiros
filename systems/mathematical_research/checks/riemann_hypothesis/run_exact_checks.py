@@ -26,6 +26,7 @@ import check_native_campaign_016
 import check_native_campaign_017
 import check_native_campaign_018
 import check_n1k1_sorted_orientation_group
+import check_post_c66_range_refinement
 import check_post_campaign_017_refinement
 import check_post_campaign_017_spectral_refinement
 import check_c49_certificate_refinement
@@ -66,6 +67,7 @@ def main() -> None:
     check_native_campaign_017.main()
     check_native_campaign_018.main()
     check_n1k1_sorted_orientation_group.main()
+    check_post_c66_range_refinement.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

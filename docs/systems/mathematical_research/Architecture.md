@@ -436,13 +436,28 @@ does not cancel inside the one-step base before its actual shifted tail is
 restored. C-66's complete cancellation is reconstruction plus evenness, not a
 positive remainder or parity sign.
 
-The remaining architecture delta is therefore sign-producing mathematics,
-not another bookkeeping bridge. A successor must derive from the actual theta
-source one non-target-equivalent positive remainder, range restriction, Gram
-identity, or other exact mechanism for the complete shear-corrected base-tail
-operator in both channels. Other theta-derived operator- or state-dependent
-transfers, source-renormalized nonlocal currents, range identities, arithmetic
-allocations, or moving-horizon theorems remain eligible under the same gates.
+The post-C-66 range refinement adds C-67's complete two-sheet derivative
+state, exact Krein difference of squares, positive theta-pair Euler covariance
+matrices, and full-line unitary scattering normal form. These representations
+locate the sign loss but do not repair it: ordinary shift-shear contraction is
+indefinite in the parity metric, the remaining C-57 source factors require
+cross-index cancellation, and positive-ray compression retains a mandatory
+Hankel defect. CE-055 then gives directed-interval negative `N=1` two-point
+minors in both channels. Raw finite-horizon PSD, Gram, positive-compression,
+and contractive-range-graph architectures are therefore excluded, while the
+complete horizon limit remains open.
+
+The remaining architecture delta is sign-producing limit mathematics, not
+another bookkeeping bridge or finite-cutoff positivity claim. A successor
+must derive from the actual theta source one non-target-equivalent positive
+remainder, range restriction, Gram identity, latent factorization, or other
+exact mechanism for the complete limiting operator. A finite-horizon route
+must instead include an independently justified signed correction and prove
+its complete-limit law. Any candidate must retain the complete shear-corrected
+base-tail operator in both channels. Other theta-derived operator- or
+state-dependent transfers, source-renormalized nonlocal currents, range
+identities, arithmetic allocations, or moving-horizon theorems remain eligible
+under the same gates.
 The campaign slot is idle until one explicit falsifiable sign candidate exists.
 No proof object discharges the first dependency gap, and the system has not yet
 been exercised by a second theorem project.

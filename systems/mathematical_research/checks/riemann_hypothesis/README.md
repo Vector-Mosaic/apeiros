@@ -2,10 +2,10 @@
 
 This directory promotes the reproducible checks used in the 2026-07-10 audit.
 
-- `run_exact_checks.py` runs finite exact symbolic identities and elementary
-  counterexamples with SymPy, including the promoted Fourier-interval
-  feature identities, pairwise factor-one route exclusions, and all tracked
-  native-campaign exact check modules.
+- `run_exact_checks.py` runs finite exact symbolic identities, elementary
+  counterexamples, and promoted directed-interval certificates, including the
+  Fourier-interval feature identities, pairwise factor-one route exclusions,
+  and all tracked native-campaign exact check modules.
 - `check_native_campaign_010.py` checks only the finite signed-resolvent
   factorization, retained-interface count and finite gap pattern,
   multiplicative word origins, the operator factor `2^j`, and finite cases of
@@ -75,6 +75,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   estimate, Hilbert--Schmidt primitive extension, weak cutoff passage,
   component or horizon limits, either parity sign, T-001, the Stieltjes bridge,
   or RH.
+- `check_post_c66_range_refinement.py` checks C-67's finite shift-shear,
+  parity-metric, Krein, theta-pair covariance, and source-factor algebra, then
+  reruns CE-055's 128-panel directed-interval `N=1` minor certificate in both
+  channels with geometric component tails and midpoint remainders. It does not
+  prove positivity after the horizon limit, either Hankel sign, T-001, the
+  Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
