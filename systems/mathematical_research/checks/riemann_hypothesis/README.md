@@ -107,6 +107,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   signed dual coefficient, and auxiliary disk Pick Gram identity. It does not
   prove analytic convergence, a cross-color/cross-level intertwiner, either
   complete Hankel ladder, T-001, the Stieltjes bridge, or RH.
+- `check_color_level_intertwiner_refinement.py` checks C-73's exact color
+  sectors, matrix Pick defect, selector qualification, separable-filter and
+  logarithmic-mixture algebra, and even-extension cocycle, plus C-74's
+  higher-degree Pick formulas and exact mod-16 tensor convolutions. It does
+  not prove the full Poisson/convergence arguments, a positive boundary
+  current, either complete Hankel ladder, T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
