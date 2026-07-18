@@ -87,6 +87,19 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   `H[1-6x,1-6x]` witness with explicit theta-component and post-horizon tails.
   It does not construct a Stieltjes measure, prove either limiting operator
   sign, T-001, the Stieltjes bridge, or RH.
+- `check_c22_cross_index_refinement.py` checks C-69's legal unordered-pair
+  folds, ordered-pair pole cancellation, score/Fisher and finite Abel
+  identities, theta likelihood-ratio derivative, dyadic Lorentz algebra, and
+  the finite CE-058/CE-059 discriminators. It does not prove infinite Abel
+  convergence, an analytic positive coupling, either complete limiting sign,
+  T-001, the Stieltjes bridge, or RH.
+- `check_coefficient_source_induction_refinement.py` checks C-70's triangular
+  coefficient/source-moment transform, determinant-pivot formulas, bounded
+  Kummer continued-fraction pattern, exact CE-060 witness, signed dyadic and
+  shifted-qd interfaces, quadratic-tilt hierarchy, and CE-061 two-atom
+  falsifier. It does not prove the all-order Kummer fraction from finite
+  symbolic depth, an actual-theta invariant, either complete Hankel ladder,
+  T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total

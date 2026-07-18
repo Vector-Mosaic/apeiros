@@ -458,13 +458,34 @@ Stieltjes measure, so it is a target-equivalent normal form rather than a sign
 proof. Non-iid, signed, operator-valued, and cross-index limiting mechanisms
 remain open.
 
-The remaining architecture delta is sign-producing limit mathematics, not
-another bookkeeping bridge or finite-cutoff positivity claim. A successor
-must derive from the actual theta source one non-target-equivalent,
-non-diagonal theta-index transition or cancellation identity, positive
-remainder, range restriction, Gram identity, or other exact mechanism for the
-complete limiting operator. It may not reuse the excluded conditional-iid or
-common-survival classes. A finite-horizon route
+The complete C-22 cross-index refinement adds C-69's legal unordered-pair
+folds, score/Fisher transport, strict component order, cumulative Abel ledger,
+and marginal reallocation freedom. CE-058 excludes only incrementwise
+positivity of that canonical cumulative allocation, and CE-059 excludes only
+the uncorrected dyadic Lorentz current as a PSD two-frequency kernel. Bare
+ordinary modular regrouping is dormant without an additional source coupling,
+range, boundary, or correction identity; nonfactorwise and corrected
+cross-index architectures remain open.
+
+The orthogonal coefficient-source refinement adds C-70's exact triangular
+source transform, determinant/S-fraction and qd boundary, signed full-line
+dyadic projection, positive-half-line boundary enlargement, and quadratic-
+tilt hierarchy. CE-060 excludes only the listed generic static scalar source
+and coefficient properties, and CE-061 excludes only source-independent
+backward invariance under the universal tilt PDE. The coefficient-local
+subtree is dormant only without additional actual-theta structure. The
+preferred serial interface is now the C-52 positive half-line state augmented
+by every incomplete boundary moment; no closure or positive production law is
+yet claimed.
+
+The remaining architecture delta is sign-producing all-order mathematics, not
+another bookkeeping bridge, coordinate recurrence, or finite-cutoff
+positivity claim. A successor must derive from the actual theta source one
+non-target-equivalent theta transition, augmented-state production law,
+cancellation identity, positive remainder, range restriction, Gram identity,
+or other exact mechanism for both complete ladders. It may not reuse the
+excluded conditional-iid, common-survival, generic static-scalar, or universal
+backward-tilt classes. A finite-horizon route
 must instead include an independently justified signed correction and prove
 its complete-limit law. Any candidate must retain the complete shear-corrected
 base-tail operator in both channels. Other theta-derived operator- or
