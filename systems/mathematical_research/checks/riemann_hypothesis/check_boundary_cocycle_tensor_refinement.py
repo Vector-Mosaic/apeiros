@@ -285,7 +285,7 @@ def check_mod16_tensor_allocation() -> None:
         opposite_selector.eigenvals() == {2: 1, -2: 1, 0: 2},
     )
     _assert_zero(
-        "imaginary orientation allocation reaches the opposite-color matrix",
+        "imaginary same-conjugate allocation reaches the opposite-color matrix",
         (
             q_matrix(2, True)
             - q_matrix(6, True)
@@ -294,6 +294,72 @@ def check_mod16_tensor_allocation() -> None:
         )
         / 2
         - opposite_selector,
+    )
+    q_imaginary = (
+        q_matrix(2, True)
+        - q_matrix(6, True)
+        - q_matrix(10, True)
+        + q_matrix(14, True)
+    ) / 2
+    _assert_zero(
+        "imaginary same-conjugate allocation is label-swap symmetric",
+        q_imaginary - q_imaginary.T,
+    )
+    _require(
+        "imaginary same-conjugate d=2 pair does not cancel under label swap",
+        q_matrix(2, True)[0, 1] == q_matrix(2, True)[1, 0] == 1,
+    )
+
+    p_imaginary = (
+        sp.Matrix(
+            [
+                [
+                    orientation_count(2, left, right)
+                    * _imag(sp.conjugate(eta(left)) * eta(right))
+                    for right in residues
+                ]
+                for left in residues
+            ]
+        )
+        - sp.Matrix(
+            [
+                [
+                    orientation_count(6, left, right)
+                    * _imag(sp.conjugate(eta(left)) * eta(right))
+                    for right in residues
+                ]
+                for left in residues
+            ]
+        )
+        - sp.Matrix(
+            [
+                [
+                    orientation_count(10, left, right)
+                    * _imag(sp.conjugate(eta(left)) * eta(right))
+                    for right in residues
+                ]
+                for left in residues
+            ]
+        )
+        + sp.Matrix(
+            [
+                [
+                    orientation_count(14, left, right)
+                    * _imag(sp.conjugate(eta(left)) * eta(right))
+                    for right in residues
+                ]
+                for left in residues
+            ]
+        )
+    ) / 2
+    color_sign = sp.diag(*[chi8(item) for item in residues])
+    _assert_zero(
+        "imaginary correlation allocation is label-swap skew",
+        p_imaginary + p_imaginary.T,
+    )
+    _assert_zero(
+        "imaginary correlation allocation is the distinct skew opposite-color hook",
+        p_imaginary + color_sign * opposite_selector,
     )
 
     _require(

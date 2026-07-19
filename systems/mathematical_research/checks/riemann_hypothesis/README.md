@@ -116,11 +116,17 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
 - `check_boundary_cocycle_tensor_refinement.py` checks the finite C-75/C-76
   shift factorization, physical valuation and terminal-horizon coefficients,
   Pascal and cell-current algebra, basis-correct color commutators, Pick
-  boundary exhaustion, Fisher-current factors, mod-16 orientation
-  normalization, same/opposite-color allocation matrices, and exact collision
-  labels. It does not prove the analytic theta-tail bounds, an operator-domain
-  composition, either logarithmic Hankel ladder, T-001, the Stieltjes bridge,
-  or RH.
+  boundary exhaustion, Fisher-current factors, mod-16 normalization, the
+  corrected symmetric same-conjugate versus skew correlation allocation
+  matrices, and exact collision labels. It does not prove the analytic
+  theta-tail bounds, an operator-domain composition, either logarithmic Hankel
+  ladder, T-001, the Stieltjes bridge, or RH.
+- `check_orientation_current_refinement.py` checks C-77's corrected imaginary
+  tensor involutions, fiber reversal, `O` and `A` identities, norm-saturated
+  complex-structure Gram, shift-Wronskian reduction, component-ratio
+  derivative, cross-sheet and horizon algebra, collision invisibility, and
+  CE-070's finite determinants. It does not identify the Gram with C-55/C-70,
+  prove a Hankel sign, T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
