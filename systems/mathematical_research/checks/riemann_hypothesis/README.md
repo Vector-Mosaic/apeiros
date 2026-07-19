@@ -139,6 +139,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   algebra. The analytic boundedness obstruction, multiplier domains, and
   weak-limit argument remain written mathematics; the checker proves no
   channel sign, T-001, Stieltjes bridge, or RH.
+- `check_c79_unbounded_form_domain.py` checks C-80's sheet-parity
+  conjugation, physical two-legged form, parity reduction, safe-core boundary
+  commutator, augmented graph block, simple-zero second-iterate pole, and
+  shifted finite-horizon quotient algebra. Weighted Paley-Wiener density,
+  graph-core completeness, domain-trace witnesses, form closability, every
+  Hankel sign, and all RH-facing conclusions remain written mathematics.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
