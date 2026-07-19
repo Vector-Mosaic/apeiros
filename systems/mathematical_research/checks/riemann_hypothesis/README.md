@@ -168,6 +168,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   tails. It does not prove the Mellin continuation, negative-ray asymptotic,
   common-horizon commutator limit, either parity sign, T-001, the Stieltjes
   bridge, or RH.
+- `check_c85_gamma_boundary_refinement.py` checks C-86/C-87's completed-gamma
+  pole and directed-weight algebra, half-line parity matrix and positive skew
+  rotation, same-parity sign witnesses, one-atom gamma folds, continuum-anomaly
+  bookkeeping, and the nonzero shifted-mask coefficient inside CE-078's
+  defect. It does not prove
+  the tempered-distribution limit, Carleman bound, noncompactness, graph-domain
+  convergence, theta component limits, face/corner composition, either parity
+  sign, T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
