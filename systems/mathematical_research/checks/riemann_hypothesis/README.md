@@ -153,6 +153,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   not prove completed-zeta decay, a zero theorem, graph-core density,
   continuous-kernel Hankel indefiniteness, Hardy reconstruction, operator
   limits, either parity sign, T-001, the Stieltjes bridge, or RH.
+- `check_c81_two_scale_matrix_refinement.py` checks C-82's generic
+  base/tail Hadamard reflection, Fourier-state frame and Wronskian, complete
+  pointwise color-transport family, Tikhonov color residual, invariant jet
+  metric, factorwise tensor, and anisotropic collision discriminators. It
+  does not prove analytic theta convergence, operator domains, finite-horizon
+  limits, either parity sign, T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
