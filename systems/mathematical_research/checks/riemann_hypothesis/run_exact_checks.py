@@ -37,6 +37,7 @@ import check_orientation_current_refinement
 import check_c77_feature_composition_refinement
 import check_c78_transport_obstruction
 import check_c79_unbounded_form_domain
+import check_c80_tikhonov_regularization
 import check_post_campaign_017_refinement
 import check_post_campaign_017_spectral_refinement
 import check_c49_certificate_refinement
@@ -88,6 +89,7 @@ def main() -> None:
     check_c77_feature_composition_refinement.main()
     check_c78_transport_obstruction.main()
     check_c79_unbounded_form_domain.main()
+    check_c80_tikhonov_regularization.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

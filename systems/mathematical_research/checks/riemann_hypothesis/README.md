@@ -145,6 +145,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   shifted finite-horizon quotient algebra. Weighted Paley-Wiener density,
   graph-core completeness, domain-trace witnesses, form closability, every
   Hankel sign, and all RH-facing conclusions remain written mathematics.
+- `check_c80_tikhonov_regularization.py` checks C-81's scalar Tikhonov masks,
+  exact transport/residual reconstruction, strict least-squares minimizer,
+  logarithmic/arctangent potentials, signed one-over-pi mixed Bezoutians,
+  simple-zero transport sign, two-channel Lyapunov blocks, residual
+  determinant limit, shifted q-shear slots, and exact recombination. It does
+  not prove completed-zeta decay, a zero theorem, graph-core density,
+  continuous-kernel Hankel indefiniteness, Hardy reconstruction, operator
+  limits, either parity sign, T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
