@@ -34,6 +34,7 @@ import check_augmented_dyadic_state_refinement
 import check_boundary_cocycle_tensor_refinement
 import check_color_level_intertwiner_refinement
 import check_orientation_current_refinement
+import check_c77_feature_composition_refinement
 import check_post_campaign_017_refinement
 import check_post_campaign_017_spectral_refinement
 import check_c49_certificate_refinement
@@ -82,6 +83,7 @@ def main() -> None:
     check_color_level_intertwiner_refinement.main()
     check_boundary_cocycle_tensor_refinement.main()
     check_orientation_current_refinement.main()
+    check_c77_feature_composition_refinement.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

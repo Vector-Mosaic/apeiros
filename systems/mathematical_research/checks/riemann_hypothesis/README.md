@@ -127,6 +127,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   derivative, cross-sheet and horizon algebra, collision invisibility, and
   CE-070's finite determinants. It does not identify the Gram with C-55/C-70,
   prove a Hankel sign, T-001, the Stieltjes bridge, or RH.
+- `check_c77_feature_composition_refinement.py` checks C-78's C-50
+  central/contrast split, universal C-77 feature parametrization, canonical
+  Volterra wrong-sign reserve, Fisher split, and finite-dimensional shadow of
+  the bounded common two-parity transport cone. It does not construct the
+  theta transport, prove its range or horizon limits, establish either Hankel
+  sign, T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
