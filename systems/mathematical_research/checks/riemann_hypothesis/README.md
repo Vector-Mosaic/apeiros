@@ -133,6 +133,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   the bounded common two-parity transport cone. It does not construct the
   theta transport, prove its range or horizon limits, establish either Hankel
   sign, T-001, the Stieltjes bridge, or RH.
+- `check_c78_transport_obstruction.py` checks C-79's sheet reconstruction,
+  theta first-moment/source-position split, forced C-78 first row, simple-zero
+  packet scaling, formal source quotient, and signed finite-horizon residual
+  algebra. The analytic boundedness obstruction, multiplier domains, and
+  weak-limit argument remain written mathematics; the checker proves no
+  channel sign, T-001, Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
