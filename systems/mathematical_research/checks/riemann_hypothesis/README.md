@@ -159,6 +159,15 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   metric, factorwise tensor, and anisotropic collision discriminators. It
   does not prove analytic theta convergence, operator domains, finite-horizon
   limits, either parity sign, T-001, the Stieltjes bridge, or RH.
+- `check_c82_second_feature_refinement.py` checks C-83 through C-85's binary theta
+  covariance and strict Schur reserve, label-log covariance, logarithmic
+  zero-mode coefficient, nonquotient anti-invariant-jet coordinate change,
+  dyadic log cocycle, renormalized-moment obstruction, tower-star diagonal
+  completion gate, collision discriminators, and the `x=1` directed
+  theta/digamma enclosure with explicit component, quadrature, and horizon
+  tails. It does not prove the Mellin continuation, negative-ray asymptotic,
+  common-horizon commutator limit, either parity sign, T-001, the Stieltjes
+  bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
