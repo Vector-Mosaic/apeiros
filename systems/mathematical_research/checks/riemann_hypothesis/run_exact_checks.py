@@ -31,6 +31,7 @@ import check_c22_limit_first_refinement
 import check_c22_cross_index_refinement
 import check_coefficient_source_induction_refinement
 import check_augmented_dyadic_state_refinement
+import check_boundary_cocycle_tensor_refinement
 import check_color_level_intertwiner_refinement
 import check_post_campaign_017_refinement
 import check_post_campaign_017_spectral_refinement
@@ -78,6 +79,7 @@ def main() -> None:
     check_coefficient_source_induction_refinement.main()
     check_augmented_dyadic_state_refinement.main()
     check_color_level_intertwiner_refinement.main()
+    check_boundary_cocycle_tensor_refinement.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()
