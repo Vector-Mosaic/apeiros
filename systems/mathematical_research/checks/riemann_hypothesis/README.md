@@ -309,6 +309,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   reproduces an actual-theta `C_-` sign transition with two non-interval
   quadratures plus cutoff refinement. Only the origin enclosure is a proof
   certificate.
+- `check_c96_odd_prime_continuum.py` checks C-96's exact odd gamma/polar
+  split, polar/Dirichlet kernel algebra, `f=1` continuous-prime-surrogate
+  normalization, reflection-shell discriminator, and directed interval
+  certificates for the logarithmic-form and digamma-multiplier bounds. It
+  does not sign the von-Mangoldt discrepancy, prove odd Weil positivity,
+  either Hankel channel, T-001, the Stieltjes bridge, or RH.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, finite integer complete-alternation diagnostics for the
   selected Mellin-ratio candidate, the CE-036 five-by-five PF5 interval reproduction with
@@ -319,5 +325,6 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
 Install the pinned packages into an ignored environment, activate it, then run
 the `SYS-FULL` verification target. The directed C-90 enclosure is proof
 evidence only for CE-081's finite counterexample; the C-91 checker has only
-the finite-algebra scope stated above. Passing output is never an all-order
-proof or a proof of RH.
+the finite-algebra scope stated above; and the C-96 directed enclosure
+certifies only the stated finite Schur and scalar bounds. Passing output is
+never an all-order proof or a proof of RH.

@@ -621,14 +621,29 @@ contained in ordinary `L2`. Injectivity of the compact `L2` kernel operator is
 therefore insufficient without separately proving zero-mode `H0^1`
 regularity, boundary traces, and projected-convolution unique continuation.
 
-The selected serial architecture is now the odd localized Weil sector. Its
-half-line logarithmic form exposes the positive plus-combination cross-origin
-Carleman reserve, while the even fold has the difference-combination analogue,
-and strict positivity of every nonzero odd Weil test is already RH-sufficient.
-The same-side shifts, reflected prime pieces, and odd gamma kernel remain
-signed, so the selected work is candidate formation rather than construction.
-One explicit source inequality must retain every threshold, collision,
-multiplicity, and domain term and must survive symmetric/antisymmetric
-reflection-shell falsifiers. Campaign 019 stays idle until such a concrete
-identity survives. C-91 through C-95 and CE-082 through CE-085 move no
-RH-facing theorem-DAG edge.
+C-96 completes that bounded odd-sector formation pass. It splits the gamma
+term into a polar rank-one part and a continuous remainder, proves a strict
+closed-form reserve for the logarithmic base minus that remainder, and
+replaces the discrete von-Mangoldt measure by its exact continuous pole model.
+The pole model cancels the polar rank-one term and leaves a positive
+Dirichlet kernel. Every remaining arithmetic uncertainty is therefore
+collected into one signed prime-versus-continuum discrepancy measure
+`mu_a`, with all prime powers, thresholds, reflections, same-side shifts,
+scalars, and domains retained.
+
+This is a source-natural compression, not odd positivity. The discrepancy has
+no proved sign. CE-086 excludes only four local or separately budgeted
+shortcuts: local-potential-only completion, pointwise-kernel-to-operator-PSD,
+direct active-atom domination of the polar term, and a norm-only repair using
+only the constant and Dirichlet reserves. Joint nonlocal transport, matrix or
+mode-sensitive allocation, and source-specific range restrictions remain
+open.
+
+The selected serial architecture is now the cumulative discrepancy
+`M_a(s)=mu_a((0,s])`. The next bounded pass must derive its complete Stieltjes
+summation-by-parts ledger, including the `s=1` geometry change, `s=2`
+endpoint, every prime-power jump, and form closure, and then test one
+noncircular mode-sensitive transport against a strict subset of C-96's
+positive reserves. Campaign 019 stays idle until such an inequality survives.
+C-91 through C-96 and CE-082 through CE-086 move no RH-facing theorem-DAG
+edge.
