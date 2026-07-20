@@ -37,6 +37,7 @@ import check_c94_suzuki_ground_regular
 import check_c95_suzuki_ground_cluster
 import check_c96_odd_prime_continuum
 import check_c97_cumulative_screw
+import check_c98_prime_power_reserve
 import check_c22_limit_first_refinement
 import check_c22_cross_index_refinement
 import check_coefficient_source_induction_refinement
@@ -120,6 +121,7 @@ def main() -> None:
     check_c95_suzuki_ground_cluster.main()
     check_c96_odd_prime_continuum.main()
     check_c97_cumulative_screw.main()
+    check_c98_prime_power_reserve.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

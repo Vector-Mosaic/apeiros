@@ -43,7 +43,12 @@ dilation-compression, ground-projection trace, legal-commutator,
 continuous-kernel energy-space, and odd-sector source ledgers. C-96 adds the
 exact gamma-polar split, strict odd logarithmic reserve, positive Dirichlet
 remainder, signed prime-versus-continuum discrepancy ledger, and narrowly
-scoped CE-086 mechanisms without adding a source record or theorem-DAG edge.
+scoped CE-086 mechanisms. C-97 adds the exact cumulative-discrepancy primitive,
+non-archimedean screw identification, closed-domain boundary, and prime-power
+Lyapunov ledger. C-98 adds the exact accumulated-state reserve and
+characteristic-envelope ledgers, Suzuki's weighted-Chebyshev oscillation route
+gate, scoped CE-087/CE-088 exclusions, and the finite directed Arb certificate.
+These records add no theorem-DAG edge.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

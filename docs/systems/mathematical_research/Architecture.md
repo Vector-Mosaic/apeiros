@@ -639,11 +639,27 @@ only the constant and Dirichlet reserves. Joint nonlocal transport, matrix or
 mode-sensitive allocation, and source-specific range restrictions remain
 open.
 
-The selected serial architecture is now the cumulative discrepancy
-`M_a(s)=mu_a((0,s])`. The next bounded pass must derive its complete Stieltjes
-summation-by-parts ledger, including the `s=1` geometry change, `s=2`
-endpoint, every prime-power jump, and form closure, and then test one
-noncircular mode-sensitive transport against a strict subset of C-96's
-positive reserves. Campaign 019 stays idle until such an inequality survives.
-C-91 through C-96 and CE-082 through CE-086 move no RH-facing theorem-DAG
-edge.
+C-97 completes that cumulative-discrepancy pass. Its first Stieltjes primitive
+is exactly Suzuki's non-archimedean screw component, so the complete primitive
+sign is target-equivalent rather than a smaller source lemma. C-97 also derives
+an exact prime-power Lyapunov ledger that separates continuous production from
+positive-slope jump injection.
+
+C-98 closes the bounded arithmetic discriminator around that ledger. It gives
+an exact accumulated-state reserve threshold for every consecutive
+prime-power step. Suzuki's weighted-Chebyshev oscillation result excludes
+global or eventual nonpositive slope, while CE-088 excludes adjacent
+gap/jump-weight-only and normalized along-characteristic-regular local scalar
+barriers.
+Neither exclusion refutes the actual accumulated-state inequality. That
+subtree is therefore dormant, with revival requiring an independent estimate
+for the actual entering state or a predefined history-dependent block state
+with within-block prefix control.
+
+The preferred orthogonal successor returns to the complete limiting C-22
+operators. Candidate formation must supply an independently theta-derived
+non-iid, operator-valued, or equivalent factorization of the full both-channel
+block. An abstract square root, target-defined positive measure, local scalar
+reweighting, or bare modular regrouping does not qualify. Campaign 019 stays
+idle until one such identity survives preliminary falsification. C-91 through
+C-98 and CE-082 through CE-088 move no RH-facing theorem-DAG edge.
