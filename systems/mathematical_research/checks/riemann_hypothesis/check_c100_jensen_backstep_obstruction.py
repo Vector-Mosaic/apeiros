@@ -14,10 +14,14 @@ This checker reuses C-90's rigorous Arb theta-moment enclosures and certifies
 that the first multiplier-test cubic R_(3,0) has negative discriminant.  It
 also checks the exact degree-two discriminant algebra for the positive theta
 dilation average; strict Cauchy--Schwarz supplies the written negative sign.
-It also checks C-101's finite score-matrix collapse and shift congruence.
-It therefore excludes only the universal diagonal ratio-tail multiplier and
-scalar dilation-average mechanisms.  C-101's congruence is not a matrix
-stability-preserver theorem and does not recover its missing j=0 boundary.
+It also checks C-101's finite score-matrix collapse and shift congruence and
+C-102's exact principal congruence and boundary-complete raising identity.
+The latter has its own degree-two universal-preserver obstruction.
+It therefore excludes only the universal diagonal ratio-tail multiplier,
+scalar dilation-average, and canonical universal boundary-preserver
+mechanisms.  C-101's congruence is not a matrix stability-preserver theorem.
+C-102 repairs the j=0 boundary algebraically, but CE-093 excludes its
+canonical universal real-stability interpretations.
 The checker proves no weaker preservation on the special Jensen family,
 either Hankel sign, the Stieltjes bridge, or RH.
 """
@@ -101,6 +105,128 @@ def verify_score_matrix_shift_congruence() -> None:
     print("exact C-101 theta score-matrix collapse and shift verified")
 
 
+def verify_boundary_complete_score_action() -> None:
+    """Check both of C-102's exact fixed-degree boundary completions."""
+
+    x = sp.symbols("x")
+    degree = 5
+    gamma = sp.symbols(f"g0:{degree + 2}", positive=True)
+    q = sp.symbols(f"q0:{degree + 2}", positive=True)
+    shift = sp.Matrix([[1, 0], [-2, 1]])
+    shift_inverse = shift.inv()
+
+    def p(index: int) -> sp.Matrix:
+        return sp.Matrix([[1, 0], [2 * index, 1]])
+
+    # Principal coefficientwise congruence.  Write the positive square-root
+    # ratios as a and b, so the current diagonal is obtained from the next
+    # diagonal by H diag(g,q) H^T.
+    symbolic_j = sp.symbols("j", integer=True, nonnegative=True)
+    a, b, next_gamma, next_q = sp.symbols(
+        "a b next_gamma next_q", positive=True
+    )
+    symbolic_p = sp.Matrix([[1, 0], [2 * symbolic_j, 1]])
+    h = sp.diag(a, b)
+    principal_action = symbolic_p * h * symbolic_p.inv()
+    next_coefficient = (
+        symbolic_p * sp.diag(next_gamma, next_q) * symbolic_p.T
+    )
+    current_coefficient = (
+        symbolic_p
+        * sp.diag(a**2 * next_gamma, b**2 * next_q)
+        * symbolic_p.T
+    )
+    principal_reconstruction = (
+        principal_action * next_coefficient * principal_action.T
+    )
+    require(
+        all(
+            sp.expand(entry) == 0
+            for entry in principal_reconstruction - current_coefficient
+        ),
+        "theta score-matrix principal congruence mismatch",
+    )
+
+    z0, z1, z2 = sp.symbols("z0 z1 z2")
+    symmetric_state = sp.Matrix([[z0, z1], [z1, z2]])
+    induced_state = (
+        principal_action * symmetric_state * principal_action.T
+    )
+    require(
+        sp.expand(induced_state[0, 0] - a**2 * z0) == 0,
+        "principal congruence does not recover the scalar ratio coordinate",
+    )
+
+    def matrix_lift(offset: int) -> sp.Matrix:
+        total = sp.zeros(2)
+        for j in range(degree + 1):
+            total += (
+                sp.binomial(degree, j)
+                * p(j)
+                * sp.diag(gamma[offset + j], q[offset + j])
+                * p(j).T
+                * x**j
+            )
+        return total
+
+    def raising(poly: sp.Expr) -> sp.Expr:
+        result = 0
+        expanded = sp.Poly(sp.expand(poly), x)
+        for j in range(degree):
+            result += (
+                expanded.nth(j)
+                * sp.Rational(degree - j, j + 1)
+                * x ** (j + 1)
+            )
+        return sp.expand(result)
+
+    current = matrix_lift(0)
+    following = matrix_lift(1)
+    raised = following.applyfunc(raising)
+    boundary = sp.diag(gamma[0], q[0])
+    reconstructed = boundary + shift_inverse * raised * shift_inverse.T
+    require(
+        all(sp.expand(entry) == 0 for entry in current - reconstructed),
+        "theta score-matrix boundary completion mismatch",
+    )
+
+    first_compression = sp.expand(current[0, 0])
+    scalar_reconstruction = sp.expand(
+        gamma[0] + raising(following[0, 0])
+    )
+    require(
+        sp.expand(first_compression - scalar_reconstruction) == 0,
+        "boundary action does not recover the scalar Jensen backstep",
+    )
+    print("exact C-102 principal and boundary-complete score actions verified")
+
+
+def certify_boundary_preserver_obstruction() -> None:
+    """Certify CE-093's smallest canonical boundary-action witness."""
+
+    x, r = sp.symbols("x r", real=True)
+    input_polynomial = (1 + x) ** 2
+    # For d=2, I_d(X^j)=(2-j)X^(j+1)/(j+1).
+    raised = 2 * x + x**2
+    output_polynomial = sp.expand(r * input_polynomial.subs(x, 0) + raised)
+    discriminant = sp.factor(sp.discriminant(output_polynomial, x))
+    require(
+        sp.expand(discriminant - 4 * (1 - r)) == 0,
+        "boundary discriminant mismatch",
+    )
+
+    moment0 = moment_ball(0, 0)[0]
+    moment2 = moment_ball(2, 0)[0]
+    r0 = moment0 / (2 * moment2)
+    require(r0.lower() > 1, "r_0 is not certified above one")
+    print(f"boundary-action r_0 = {r0}")
+    print("exact d=2 boundary discriminant = 4(1-r_0) < 0")
+    print(
+        "RIGOROUS SCOPED RESULT: the canonical C-102 shift-boundary "
+        "completion is not a universal real-stability preserver."
+    )
+
+
 def certify_ratio_symbol_obstruction() -> None:
     """Certify that the actual-theta R_(3,0) cubic is nonhyperbolic."""
 
@@ -146,9 +272,11 @@ def main() -> None:
     verify_backstep_normalization()
     verify_dilation_average_discriminant()
     verify_score_matrix_shift_congruence()
+    verify_boundary_complete_score_action()
+    certify_boundary_preserver_obstruction()
     certify_ratio_symbol_obstruction()
     print(
-        "No boundary-complete matrix stability backstep, Hankel sign, "
+        "No invariant theta-specific matrix stability cone, Hankel sign, "
         "Stieltjes property, or RH conclusion is licensed."
     )
 

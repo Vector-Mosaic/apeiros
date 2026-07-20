@@ -334,12 +334,16 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   strictly negative discriminant. It also checks CE-092's exact degree-two
   dilation-average discriminant reduction; strict Cauchy--Schwarz is a written
   proof. It checks C-101's exact two-sequence score-matrix collapse and shift
-  congruence. It excludes only the universal diagonal coefficient-ratio
-  multiplier and scalar positive-dilation-average mechanisms. The general
-  backstep derivation, Stein endpoint argument, missing `j=0` boundary,
-  boundary-complete matrix stability transport, source-specific preservation
-  on the Jensen family, either complete channel sign, T-001, the Stieltjes
-  bridge, and RH remain written mathematics outside the checker.
+  congruence, C-102's principal and minimal fixed-degree boundary completions,
+  and their exact scalar C-100 recovery. It also certifies CE-093's
+  actual-theta degree-two negative discriminant for the minimal action. It
+  excludes only the universal diagonal coefficient-ratio, scalar positive-
+  dilation-average, and canonical universal boundary-preserver mechanisms.
+  The general backstep derivation, Stein endpoint argument, Borcea--Branden
+  theorem interface, independently theta-defined actual-orbit cone,
+  source-specific preservation on the Jensen family, either complete channel
+  sign, T-001, the Stieltjes bridge, and RH remain written mathematics outside
+  the checker.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, finite integer complete-alternation diagnostics for the
   selected Mellin-ratio candidate, the CE-036 five-by-five PF5 interval reproduction with
