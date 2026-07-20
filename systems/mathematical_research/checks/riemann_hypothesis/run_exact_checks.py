@@ -30,6 +30,7 @@ import check_n1k1_sorted_orientation_group
 import check_post_c66_range_refinement
 import check_post_c89_strategic_synthesis
 import check_c90_mellin_loewner_obstruction
+import check_c91_weil_localization
 import check_c22_limit_first_refinement
 import check_c22_cross_index_refinement
 import check_coefficient_source_induction_refinement
@@ -106,6 +107,7 @@ def main() -> None:
     check_c89_boundary_order_refinement.main()
     check_post_c89_strategic_synthesis.main()
     check_c90_mellin_loewner_obstruction.main()
+    check_c91_weil_localization.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

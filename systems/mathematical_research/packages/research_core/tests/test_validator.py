@@ -36,10 +36,10 @@ class ResearchStateValidatorTests(unittest.TestCase):
     def test_canonical_state_is_valid(self) -> None:
         result = validate_file(STATE_PATH)
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
-        self.assertEqual(result.counts["claims"], 91)
-        self.assertEqual(result.counts["counterexamples"], 81)
-        self.assertEqual(result.counts["sources"], 26)
-        self.assertEqual(result.counts["receipts"], 59)
+        self.assertEqual(result.counts["claims"], 92)
+        self.assertEqual(result.counts["counterexamples"], 82)
+        self.assertEqual(result.counts["sources"], 27)
+        self.assertEqual(result.counts["receipts"], 60)
 
     def test_both_hankel_obligations_are_permanent_gates(self) -> None:
         state = copy.deepcopy(self.state)

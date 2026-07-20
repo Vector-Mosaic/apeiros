@@ -29,10 +29,12 @@ change.
 The current RH state includes independently audited primary-source records for
 the raw de Bruijn--Newman PF5 counterexample, the externally audited
 Weyl/Volterra preprint, the KPS Bernstein--Pick implication, and the standard
-complete-Bernstein equivalences. It also records the exact ball-arithmetic
-software interfaces used by CE-081. A literature or software record supplies
-provenance only; it does not promote a theorem, computation, or proof status
-without a separate claim and receipt audit.
+complete-Bernstein equivalences. It also records Bombieri's primary-source
+Weil-functional convention and local-support estimate (Theorems 2 and 12),
+plus the exact ball-arithmetic software interfaces used by CE-081. A
+literature or software record supplies provenance only; it does not promote a
+theorem, computation, or proof status without a separate claim and receipt
+audit.
 
 Schema version 2 makes exclusions and attention state explicit. Counterexamples
 carry kind, exact scope, evidence basis, route effect, non-exclusions, and a

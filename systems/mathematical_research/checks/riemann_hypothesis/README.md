@@ -205,6 +205,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   integer-vector quadratic form as negative. It proves CE-081 only; it does
   not disprove ordinary Bernstein status, another interpolation, either
   Hankel sign, T-001, the Stieltjes bridge, or RH.
+- `check_c91_weil_localization.py` checks C-91/CE-082's finite exact algebra:
+  reflected-prime normalization, equivalent archimedean kernel factors, the
+  quadratic-partition sign, the gamma factor and quarter value, phase-reversed
+  prime-2 limiting signs, and finite row-diagonal dominance. It does not prove
+  Bombieri's theorems, the compact-bump limit, analytic integrability or
+  boundedness, global Weil positivity, either Hankel sign, T-001, the
+  Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
@@ -280,5 +287,6 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
 
 Install the pinned packages into an ignored environment, activate it, then run
 the `SYS-FULL` verification target. The directed C-90 enclosure is proof
-evidence only for CE-081's finite counterexample; passing output is never an
-all-order proof or a proof of RH.
+evidence only for CE-081's finite counterexample; the C-91 checker has only
+the finite-algebra scope stated above. Passing output is never an all-order
+proof or a proof of RH.

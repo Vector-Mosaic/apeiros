@@ -558,11 +558,31 @@ or KPS `BP1`; its two equivalent positive Stieltjes representations are also
 excluded. Ordinary Bernstein status and other interpolations remain open.
 
 The broader interpolation idea is dormant unless a genuinely different
-theta-defined interpolant or non-`BP1` theorem supplies new content. The next
-orthogonal architecture under serial refinement is Weil explicit-form
-localization and cell gluing. Before campaign dispatch it must fix a
-primary-source normalization and legal dense core, derive the full localized
-prime/gamma/endpoint blocks, and produce one source-defined adjacent-cell
-gluing inequality stronger than the target-equivalent global positivity
-statement. Campaign 019 remains idle until such a candidate survives its
-smallest falsifier.
+theta-defined interpolant or non-`BP1` theorem supplies new content.
+
+C-91 now fixes Bombieri's additive Weil convention on
+`C_c^infinity(R;C)`, including the endpoint cross term, reflected prime
+normalization, complete archimedean term, and positive gamma Dirichlet
+reserve. Bombieri's local-support theorem supplies a diagonal reserve tending
+to infinity as the support width shrinks. C-91 uses that reserve to prove
+positivity for every fixed finite configuration of sufficiently narrow,
+distinct Weil test tiles, and it records the exact smooth quadratic-partition
+localization ledger. A *Weil test tile* is a support piece of the additive
+explicit-form test; it is not one of C-61 through C-67's theta-source or
+regulator cells.
+
+CE-082 proves that the bare localization residual and an isolated prime edge
+have no universal sign: two normalized test bumps separated by `log 2` give a
+negative limiting mixed form, and a relative phase flip reverses the residual
+sign. This excludes only sign-definite or phase-blind scalar treatment of the
+raw correction. It does not exclude local-reserve Schur domination,
+phase-sensitive matrix gluing, a nonlocal multi-tile identity, or complete
+prime/gamma/endpoint compensation.
+
+The remaining Weil architecture target is therefore one source-defined,
+nonlocal, phase-sensitive identity that combines the prime atoms, gamma
+reserve, and endpoint term before assigning a sign. It must be strictly
+smaller than global Weil positivity and retain arbitrary support horizons.
+Campaign 019 remains idle until such a candidate survives the first `n=2`
+activation and prime-power-collision falsifiers. C-91 and CE-082 move no
+RH-facing theorem-DAG edge.
