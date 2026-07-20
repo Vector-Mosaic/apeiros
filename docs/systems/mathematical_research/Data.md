@@ -74,10 +74,16 @@ fourth cumulant and excludes only direct classical infinite-divisibility and
 centered Gaussian scale-mixture realizations of that tilted logarithmic
 variable. Six primary-source records ground the Brownian/Gamma,
 infinite-divisibility, archimedean Weil, semilocal scaling, semilocal Sonin,
-and one-prime moment statements. The selected next discriminator is the
-unproved `Q=3`, `S={infinity,2}` semilocal trace-domination candidate on the
-triple-zero core; its exact four-translate common-bump probe is a falsifier,
-not a theorem or an active campaign.
+and one-prime moment statements. C-104 now records the exact normalized
+`Q=3`, `S={infinity,2}` Hilbert space, nonunitary Euler-factor range map,
+native orthogonal Sonin projection, positive trace-class scaling compression,
+norm-convergent inverse path expansion, C-91 sign bridge, and complete defect.
+The semilocal trace-domination candidate remains unproved. Its exact
+four-translate common-bump profile is a minimal legality test with a favorable
+prime-2 term, not a theorem or counterexample. The negative periodic
+calculation is only a floating-SVD approximation to an intended legal
+17-bump continuum family and is stored as a numerical diagnostic pending an
+exact witness and true Sonin/prolate and inverse-compression tail bounds.
 These records add no theorem-DAG edge.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A

@@ -9,6 +9,7 @@ import numpy
 
 import check_weyl_volterra_bridge_numerical
 import check_curvature_candidate_numerical
+import diagnose_c104_q3_semilocal
 from theta_numerical_diagnostics import (
     run_bernstein_pick_candidate_diagnostic,
     run_finite_hankel,
@@ -32,6 +33,8 @@ def main() -> None:
     check_weyl_volterra_bridge_numerical.main()
     print()
     check_curvature_candidate_numerical.main()
+    print()
+    diagnose_c104_q3_semilocal.main()
     print("\nNumerical suite complete. No all-order or RH conclusion is licensed.")
 
 

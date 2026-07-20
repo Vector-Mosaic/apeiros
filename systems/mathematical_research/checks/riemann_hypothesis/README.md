@@ -344,11 +344,26 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   source-specific preservation on the Jensen family, either complete channel
   sign, T-001, the Stieltjes bridge, and RH remain written mathematics outside
   the checker.
+- `check_c103_brownian_semilocal_synthesis.py` checks the exact critical-tilt
+  normalization, the Arb-certified negative fourth cumulant used by CE-094,
+  and the minimal four-translate triple-zero constraints. It does not verify
+  the Brownian theorem or any semilocal operator statement.
+- `check_c104_q3_semilocal_projection.py` checks the exact `p=2` Euler weight,
+  coercivity and inverse coefficient, a noncommuting closed-range projection
+  and trace-orientation model, and the minimal probe's unique prime-2
+  correlation. The primary-source infinite-dimensional theorems and the sign
+  of the Q=3 defect remain written mathematics.
+- `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
+  floating SVD constraints to reproduce a negative finite-model approximation
+  to an intended legal 17-common-bump triple-zero family. Its exact continuum
+  witness, projection, mode, window, and inverse-trace tails are uncontrolled,
+  so it has no counterexample or proof authority.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, finite integer complete-alternation diagnostics for the
   selected Mellin-ratio candidate, the CE-036 five-by-five PF5 interval reproduction with
   an explicit super-exponential theta-tail perturbation bound, and the C-58
-  curvature diagnostic.
+  curvature diagnostic, and the explicitly non-rigorous C-104 Q=3 periodic
+  Sonin diagnostic.
 - `requirements.lock.txt` records the exact audited dependency versions.
 
 Install the pinned packages into an ignored environment, activate it, then run
