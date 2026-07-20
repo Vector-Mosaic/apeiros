@@ -550,9 +550,19 @@ used. It may not be
 inferred from finite differences, auxiliary Pick defects, desired zeros, or
 Hankel signs.
 
-The next architecture gate is therefore candidate formation, not campaign
-dispatch: derive an explicit theta-side complete-Bernstein representation of
-`varphi_theta`, equivalently a positive Stieltjes representation of
-`varphi_theta(u)/u`, or a positive Loewner kernel, then separately
-address meromorphic continuation and KPS one-separation. Campaign 019 stays
-idle until one such smaller identity survives its first rigorous falsifiers.
+C-90 and CE-081 close that exact architecture at its first decisive gate. The
+source Mellin calculus is valid, but a directed Arb certificate at the exact
+nodes `(1,2,4,6)` gives a negative four-by-four Loewner quadratic form. Thus
+the fixed `varphi_theta` cannot be Pick, operator monotone, complete Bernstein,
+or KPS `BP1`; its two equivalent positive Stieltjes representations are also
+excluded. Ordinary Bernstein status and other interpolations remain open.
+
+The broader interpolation idea is dormant unless a genuinely different
+theta-defined interpolant or non-`BP1` theorem supplies new content. The next
+orthogonal architecture under serial refinement is Weil explicit-form
+localization and cell gluing. Before campaign dispatch it must fix a
+primary-source normalization and legal dense core, derive the full localized
+prime/gamma/endpoint blocks, and produce one source-defined adjacent-cell
+gluing inequality stronger than the target-equivalent global positivity
+statement. Campaign 019 remains idle until such a candidate survives its
+smallest falsifier.

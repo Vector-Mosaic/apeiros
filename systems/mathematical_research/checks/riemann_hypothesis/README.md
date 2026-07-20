@@ -198,6 +198,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   telescoping `W_Psi(n+1)=1/a_n`. It does not prove the regularized integral
   domain, a Bernstein or Pick property, meromorphic one-separation, either
   Hankel channel, T-001, the Stieltjes bridge, or RH.
+- `check_c90_mellin_loewner_obstruction.py` uses python-flint/Arb to enclose
+  the exact four-node Loewner matrix for the fixed theta Mellin interpolation.
+  It integrates a finite theta sum and adds proved left-endpoint,
+  omitted-component, and positive-ray tails before certifying one exact
+  integer-vector quadratic form as negative. It proves CE-081 only; it does
+  not disprove ordinary Bernstein status, another interpolation, either
+  Hankel sign, T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
@@ -272,5 +279,6 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
 - `requirements.lock.txt` records the exact audited dependency versions.
 
 Install the pinned packages into an ignored environment, activate it, then run
-the `SYS-FULL` verification target. Passing output is never an all-order proof
-or a proof of RH.
+the `SYS-FULL` verification target. The directed C-90 enclosure is proof
+evidence only for CE-081's finite counterexample; passing output is never an
+all-order proof or a proof of RH.

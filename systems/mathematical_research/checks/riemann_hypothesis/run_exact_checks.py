@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 
+import flint
 import sympy
 
 import check_audit_extensions
@@ -28,6 +29,7 @@ import check_native_campaign_018
 import check_n1k1_sorted_orientation_group
 import check_post_c66_range_refinement
 import check_post_c89_strategic_synthesis
+import check_c90_mellin_loewner_obstruction
 import check_c22_limit_first_refinement
 import check_c22_cross_index_refinement
 import check_coefficient_source_induction_refinement
@@ -63,6 +65,7 @@ import check_weyl_volterra_bridge
 def main() -> None:
     print(f"python={platform.python_version()}")
     print(f"sympy={sympy.__version__}")
+    print(f"python-flint={flint.__version__}")
     check_symbolic_identities.main()
     check_audit_extensions.main()
     check_native_campaign_001.main()
@@ -102,6 +105,7 @@ def main() -> None:
     check_c87_corrected_intertwiner_refinement.main()
     check_c89_boundary_order_refinement.main()
     check_post_c89_strategic_synthesis.main()
+    check_c90_mellin_loewner_obstruction.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

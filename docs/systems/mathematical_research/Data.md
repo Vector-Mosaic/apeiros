@@ -27,10 +27,12 @@ citation, or target edit must leave every cross-reference valid in the same
 change.
 
 The current RH state includes independently audited primary-source records for
-the raw de Bruijn--Newman PF5 counterexample and for the externally audited
-Weyl/Volterra preprint. A literature record supplies provenance only; it does
-not promote the paper's claims or change a proof status without a separate
-claim or receipt audit.
+the raw de Bruijn--Newman PF5 counterexample, the externally audited
+Weyl/Volterra preprint, the KPS Bernstein--Pick implication, and the standard
+complete-Bernstein equivalences. It also records the exact ball-arithmetic
+software interfaces used by CE-081. A literature or software record supplies
+provenance only; it does not promote a theorem, computation, or proof status
+without a separate claim and receipt audit.
 
 Schema version 2 makes exclusions and attention state explicit. Counterexamples
 carry kind, exact scope, evidence basis, route effect, non-exclusions, and a

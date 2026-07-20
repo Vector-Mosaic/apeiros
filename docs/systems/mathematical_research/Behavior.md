@@ -103,7 +103,7 @@ conclusions. Neither route mutates canonical state.
 - Missing campaign control, baseline hash drift, incomplete transfer coverage,
   prediction/closeout incoherence, lane path escape, or campaign contract drift
   returns nonzero before worker dispatch.
-- Missing SymPy/mpmath affects only the optional full diagnostic target; install
-  the pinned research requirements in an ignored environment.
+- Missing SymPy, mpmath, NumPy, or python-flint affects only the optional full
+  research target; install the pinned requirements in an ignored environment.
 - A failing research calculation must be investigated and audited before any
   state verdict is changed.
