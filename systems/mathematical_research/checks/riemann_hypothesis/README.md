@@ -186,6 +186,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   limits, an orientation-defect or residual sign, composition with the
   remaining source ledger, either Hankel channel, T-001, the Stieltjes bridge,
   or RH.
+- `check_c89_boundary_order_refinement.py` checks C-89/CE-080's exact C-53
+  channel sum and difference factors, translated-probe sign integrand,
+  finite-horizon support reduction, simultaneous-channel `S>=abs(D)`
+  criterion, doubled-boundary compression, outward rotation, and signed
+  compression-defect algebra. It does not prove theta positivity or decay,
+  sharp-mask graph passage, either complete channel sign, T-001, the
+  Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total

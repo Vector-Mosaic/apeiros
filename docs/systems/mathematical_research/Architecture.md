@@ -500,18 +500,24 @@ source-to-state residual and proves that C-86's positive skew block controls a
 signed-corrected difference of the two `H_N` commutator-slot contributions.
 The natural C-64/C-65 two-source polarization is a different type and cannot
 serve as the missing state-pair realization. CE-079 excludes only closing the
-slot result inside the grading-diagonal channelwise direct-sum class.
-The preferred serial interface is therefore a theta-defined boundary-indexed
-cross-parity transport that converts origin-centered translated parity
-coordinates into the opposite outward rotations at the two endpoints, while
-retaining every face, corner, shear, tail, anomaly, orientation defect, and
-licensed limit. Within this boundary-hook route, that slot must then be
-reassembled exactly with the remaining `mA_N-Z_N` ledger. Since even the
-resulting full-form difference could not prove two signs, the architecture
-also requires an independently theta-derived lower-baseline bound
-`Q_-^(full)>=0`, equivalently quantitative sum-difference dominance
-`S_full>=D_full` after `D_full>=0`. Mere nonnegativity of `S_full` is
-insufficient. Other theta-derived operator- or
+slot result inside the grading-diagonal channelwise direct-sum class. C-89
+now gives the exact doubled-boundary compression with the opposite outward
+rotations and exposes its signed range-leakage and rotation defects. CE-080
+proves that the attempted next ordering
+`D_full=Q_+^(full)-Q_-^(full)>=0` is false for legal causal tests at every
+fixed horizon and in the complete limit. The fixed-orientation channel-order
+subbranch is excluded, while the broader boundary hook is dormant with a
+revival condition requiring a simultaneous or state-coupled theta identity
+that permits either sign of `D_full`.
+
+The exact two-channel geometry is `S_full>=abs(D_full)`, but that condition is
+target-equivalent and is not an admissible source lemma by itself. The
+preferred serial interface is therefore one independently theta-derived
+simultaneous block Gram, covariance, state-coupled transport, signed
+remainder, or orthogonal aggregate/spectral identity that implies both signs
+without imposing a fixed channel order and retains every C-55/C-88 face,
+corner, shear, tail, anomaly, residual, domain, and licensed limit. Other
+theta-derived operator- or
 state-dependent transfers, source-renormalized nonlocal currents, range
 identities, arithmetic allocations, or moving-horizon theorems remain eligible
 under the same gates.
