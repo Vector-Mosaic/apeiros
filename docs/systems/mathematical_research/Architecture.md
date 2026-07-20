@@ -676,5 +676,18 @@ couplings, positive field scales, source symmetry, and all-order convergence
 surviving the smallest finite gates. No earlier route is automatically
 revived. Campaign 019 stays idle pending another bounded orthogonal
 branch-selection pass or a construction meeting an existing revival trigger.
-C-91 through C-99 and CE-082 through CE-090 move no RH-facing theorem-DAG
-edge.
+That orthogonal pass is now complete. C-100 gives the exact adjacent-shift
+Jensen coefficient-ratio backstep and a correct conditional propagation
+criterion. CE-091 proves that the actual theta ratios are not a universal
+diagonal multiplier sequence, and CE-092 proves that the canonical positive
+theta dilation average is not a generic hyperbolicity preserver. Direct
+Krein-string, Nyman--Beurling, and de Bruijn--Newman comparisons produced no
+smaller source theorem. C-101 then proves that the normalized theta score
+matrix closes exactly into the two sequences `gamma_k` and `q_k` under a
+simultaneous Jensen-shift and moment-index congruence. The selected bounded
+serial successor is therefore the narrower boundary-complete stability-
+backstep discriminator: repair the missing fixed-degree `j=0` interface,
+recover the scalar C-100 backstep, and satisfy a named matrix stability-
+preserver theorem. Campaign 019 remains idle until that candidate passes its
+degree-three gate. C-91 through C-101 and CE-082 through CE-092 move no
+RH-facing theorem-DAG edge.

@@ -57,7 +57,16 @@ CE-090. C-99 is a proved composition criterion only; no theta-derived finite
 ferromagnet satisfies its hypotheses. CE-090 excludes the exact
 uniform-dyadic midpoint family for `N>=2`, preserves the `N=1` single-cosh
 exception, and leaves other source models open. The broader branch is dormant
-under an explicit nonlinear theta-to-Ising revival trigger.
+under an explicit nonlinear theta-to-Ising revival trigger. The post-C-99
+orthogonal pass adds primary Polya--Schur and eventual-Jensen source records,
+the two Baez-Duarte Nyman comparison records, conditional C-100, exact C-101,
+rigorous CE-091, and exact CE-092. C-100 owns the adjacent-shift Jensen
+backstep only. C-101 owns the finite score-matrix factorization and shifted
+congruence only. CE-091 excludes the universal diagonal multiplier premise,
+while CE-092 excludes generic positive theta dilation-average preservation.
+None excludes a boundary-complete score-retaining theta matrix transport.
+No same-degree stability backstep, valid preserver symbol, or campaign theorem
+is recorded.
 These records add no theorem-DAG edge.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A

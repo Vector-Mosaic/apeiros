@@ -328,6 +328,18 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   convergence, analytic cell comparison, any other theta-to-Ising model,
   either complete channel sign, T-001, the Stieltjes bridge, and RH remain
   written mathematics outside the checker.
+- `check_c100_jensen_backstep_obstruction.py` checks a representative exact
+  coefficientwise Jensen backstep and reuses C-90's rigorous Arb moment balls
+  to certify that the actual-theta degree-three multiplier-test symbol has
+  strictly negative discriminant. It also checks CE-092's exact degree-two
+  dilation-average discriminant reduction; strict Cauchy--Schwarz is a written
+  proof. It checks C-101's exact two-sequence score-matrix collapse and shift
+  congruence. It excludes only the universal diagonal coefficient-ratio
+  multiplier and scalar positive-dilation-average mechanisms. The general
+  backstep derivation, Stein endpoint argument, missing `j=0` boundary,
+  boundary-complete matrix stability transport, source-specific preservation
+  on the Jensen family, either complete channel sign, T-001, the Stieltjes
+  bridge, and RH remain written mathematics outside the checker.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, finite integer complete-alternation diagnostics for the
   selected Mellin-ratio candidate, the CE-036 five-by-five PF5 interval reproduction with

@@ -40,6 +40,7 @@ import check_c97_cumulative_screw
 import check_c98_prime_power_reserve
 import check_post_c98_strategic_synthesis
 import check_c99_lee_yang_candidate_formation
+import check_c100_jensen_backstep_obstruction
 import check_c22_limit_first_refinement
 import check_c22_cross_index_refinement
 import check_coefficient_source_induction_refinement
@@ -126,6 +127,7 @@ def main() -> None:
     check_c98_prime_power_reserve.main()
     check_post_c98_strategic_synthesis.main()
     check_c99_lee_yang_candidate_formation.main()
+    check_c100_jensen_backstep_obstruction.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

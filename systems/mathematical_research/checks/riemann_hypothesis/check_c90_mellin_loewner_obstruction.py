@@ -16,6 +16,8 @@ RH.
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from flint import acb, arb, ctx
 
 
@@ -157,6 +159,7 @@ def right_tail_bound(s: int, log_order: int) -> arb:
     return source_factor * gamma_tail / (4 * pi ** (arb(9) / 4))
 
 
+@lru_cache(maxsize=None)
 def moment_ball(s: int, log_order: int) -> tuple[arb, dict[str, arb]]:
     finite = finite_integral(s, log_order)
     errors = {
