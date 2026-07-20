@@ -227,6 +227,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   shell obstructions. It does not prove Suzuki's theorem inputs, common-domain
   closure, logarithmic-symbol or packet estimates, ground-state regularity or
   flow, global Weil positivity, either Hankel sign, T-001, Stieltjes, or RH.
+- `check_c94_suzuki_ground_regular.py` checks one finite-dimensional instance
+  of C-94/CE-085's finite-rank spectral-lift construction, sampled finite
+  logarithmic-hierarchy scale separation, and first-zero sign logic. It does
+  not prove compactness, norm-resolvent continuity, Fourier or boundary-tail
+  tightness, packet
+  separation, a source-cluster identity, either Hankel sign, T-001, the
+  Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total

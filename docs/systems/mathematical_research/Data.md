@@ -35,7 +35,11 @@ Suzuki's canonical finite-horizon Friedrichs operator, proved small-horizon
 results, and explicitly conjectural global-limit boundary (Theorems 1.1, 1.3,
 1.4, and 1.5; formulas (1.7)-(1.9) and (4.1)-(4.9); Corollary 1.6), including
 C-93's source-side bounded-perturbation domains, finite differences, and
-threshold strips, plus the exact ball-arithmetic interfaces used by CE-081. A
+threshold strips; Chen--Weth's logarithmic Dirichlet form and domain;
+Feulefack--Jarohs--Weth's pure-eigenfunction regularity boundary; and the sharp
+bounded-solution boundary theorem of Hernandez-Santamaria--Lopez Rios--Saldana,
+including C-94's applicability restrictions. The source set also retains the
+exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
 theorem, computation, or proof status without a separate claim and receipt
 audit.

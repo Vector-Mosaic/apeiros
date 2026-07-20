@@ -592,12 +592,21 @@ The scalar tile-gluing subtree is therefore dormant. Global asymmetric or
 matrix Schur allocation, nonstationary prime/gamma/endpoint compensation, and
 Suzuki's canonical finite-horizon operators remain open.
 
-C-93 now supplies the exact fixed-domain architecture. Every scaled localized
-form is the same logarithmic base form plus a bounded self-adjoint source
-operator, giving common closed form and operator domains. Finite differences
-are the canonical horizon interface; core derivatives and endpoint-trace jumps
-are used only on their legal smaller domains. The spectral bottom is continuous
-and nonincreasing, but absolute continuity and a global simple eigenbranch are
-not assumed.
+C-93 supplies the exact fixed-domain architecture. Every scaled localized form
+is the same logarithmic base form plus a bounded self-adjoint source operator,
+giving common closed form and operator domains. C-94 adds the legal ground-
+cluster topology: compact resolvent, finite multiplicity, compact-horizon graph
+and form compactness, norm-resolvent continuity, and a uniform inverse-
+logarithmic modulus for every prime autocorrelation, threshold strip, and
+complete finite difference.
 
 [Private operational or separate-project material omitted.]
+
+The scalar regularity-only flow architecture is dormant. The selected serial
+experiment is now a source-defined compressed ground-cluster matrix,
+cancellation, or commutator identity. It must define every coefficient and
+operator independently from the unknown spectral bottom, retain all one-sided
+`log 2`, `log 3`, and `log 4` activations and the complete `log 6` collision
+reserve, and justify every domain and commutator expectation. Campaign 019
+stays idle until one concrete identity survives CE-084 and CE-085. C-91
+through C-94 and CE-082 through CE-085 move no RH-facing theorem-DAG edge.
