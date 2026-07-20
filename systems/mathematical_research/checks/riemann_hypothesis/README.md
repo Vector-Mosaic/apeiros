@@ -320,6 +320,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   `M=2m` normalization algebra. It does not classify any theta kernel as
   PF-infinity, prove a Lee--Yang approximation, either complete channel sign,
   T-001, the Stieltjes bridge, or RH.
+- `check_c99_lee_yang_candidate_formation.py` checks only the exact
+  positive-addition discriminant, a sampled finite normalization of the
+  uniform-dyadic midpoint polynomial's top coefficient gap, and the elementary
+  all-level logarithmic cell-ratio inequality used by CE-090. The general
+  top-gap identity, finite Lee--Yang theorem, local-uniform theta
+  convergence, analytic cell comparison, any other theta-to-Ising model,
+  either complete channel sign, T-001, the Stieltjes bridge, and RH remain
+  written mathematics outside the checker.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, finite integer complete-alternation diagnostics for the
   selected Mellin-ratio candidate, the CE-036 five-by-five PF5 interval reproduction with

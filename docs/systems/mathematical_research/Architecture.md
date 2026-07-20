@@ -665,11 +665,16 @@ CE-089 separately excludes positive-sum closure of PF-infinity kernels and the
 paper-specific proof that relies on it; it does not classify a particular
 theta sum by another argument.
 
-The preferred uncampaigned experiment is now a bounded attempt to define one
-finite theta-derived Lee--Yang family with independently fixed ferromagnetic
-couplings and locally uniform convergence to `h`. This is candidate formation,
-not a second proof mechanism or an active campaign. If it produces no explicit
-model and convergence map, the source-model branch pauses and the earlier
-routes retain their recorded revival triggers. Campaign 019 stays idle until
-one source-defined theorem survives preliminary falsification. C-91 through
-C-98 and CE-082 through CE-089 move no RH-facing theorem-DAG edge.
+That bounded finite Lee--Yang experiment is now closed. C-99 gives the exact
+conditional source-to-LP+ composition. The source-fixed uniform-dyadic
+midpoint family converges locally uniformly to the correct theta transform,
+but CE-090 proves that every `N>=2` member violates a necessary unit-circle
+root bound; `N=1` is trivial. The linear dyadic selector supplies no nonlinear
+ferromagnetic block identity, so the broader Lee--Yang/Griffiths--Simon branch
+is dormant rather than false. Its revival requires explicit nonnegative
+couplings, positive field scales, source symmetry, and all-order convergence
+surviving the smallest finite gates. No earlier route is automatically
+revived. Campaign 019 stays idle pending another bounded orthogonal
+branch-selection pass or a construction meeting an existing revival trigger.
+C-91 through C-99 and CE-082 through CE-090 move no RH-facing theorem-DAG
+edge.

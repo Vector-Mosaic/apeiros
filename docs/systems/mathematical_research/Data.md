@@ -51,8 +51,13 @@ gate, scoped CE-087/CE-088 exclusions, and the finite directed Arb certificate.
 The post-C-98 synthesis adds scoped CE-089 against positive-sum closure of
 PF-infinity translation kernels, the audited Watson primitive-cycle source
 record, and explicit dormant dispositions for the tested complete-limit and
-Langevin subbranches. Its finite theta Lee--Yang successor is candidate
-formation only; no model or theorem is stored as proved.
+Langevin subbranches. The bounded successor adds conditional C-99, four
+primary Lee--Yang and ferromagnetic block-spin source records, and scoped
+CE-090. C-99 is a proved composition criterion only; no theta-derived finite
+ferromagnet satisfies its hypotheses. CE-090 excludes the exact
+uniform-dyadic midpoint family for `N>=2`, preserves the `N=1` single-cosh
+exception, and leaves other source models open. The broader branch is dormant
+under an explicit nonlinear theta-to-Ising revival trigger.
 These records add no theorem-DAG edge.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
