@@ -97,6 +97,34 @@ def run_finite_hankel() -> None:
     print("\nFINITE DIAGNOSTIC ONLY - no all-order conclusion.")
 
 
+def run_bernstein_pick_candidate_diagnostic() -> None:
+    """Check finite integer complete-alternation signs for the selected candidate."""
+    _, coefficients = source_coefficients(16)
+    values = [
+        coefficients[n - 1] / (n * coefficients[n])
+        for n in range(1, len(coefficients))
+    ]
+
+    print("Theta Mellin-ratio interpolation at positive integers:")
+    for n, value in enumerate(values, start=1):
+        print(f"phi_theta({n}) = {mp.nstr(value, 24)}")
+
+    differences = values
+    print("\nFinite complete-alternation diagnostics:")
+    for order in range(1, 8):
+        differences = [
+            differences[index + 1] - differences[index]
+            for index in range(len(differences) - 1)
+        ]
+        signed = [(-1) ** (order - 1) * value for value in differences]
+        print(
+            f"order={order}: min signed difference="
+            f"{mp.nstr(min(signed), 18)}"
+        )
+
+    print("\nFINITE INTEGER DIAGNOSTIC ONLY - no Bernstein, Pick, or RH conclusion.")
+
+
 def run_pf5_interval_reproduction() -> None:
     """Reproduce the CE-036 Toeplitz sign with an explicit theta-tail bound."""
     mp.iv.dps = 80

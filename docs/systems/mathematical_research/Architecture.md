@@ -524,3 +524,35 @@ under the same gates.
 The campaign slot is idle until one explicit falsifiable sign candidate exists.
 No proof object discharges the first dependency gap, and the system has not yet
 been exercised by a second theorem project.
+
+The post-C-89 strategic branch selection adds no mechanism or authority plane.
+It changes only research attention. The C-86 through C-89 boundary hook, bare
+C-69 regrouping, and audited C-70 through C-77 static/local production
+subtrees are dormant at their exact scopes. Their receipts remain
+conditionally loadable and their revival triggers remain authoritative.
+
+The preferred orthogonal interface is now the source-defined regularized
+Mellin interpolation
+
+```text
+varphi_theta(u)
+  = -(1/2) integral t^(2u-1) rho'(t) dt
+      / integral t^(2u) rho(t) dt.
+```
+
+Its positive-integer samples are exactly `a_(n-1)/(n a_n)`, so
+`Psi=u varphi_theta` gives `J_Psi(t)=h(-t^2)` by telescoping. The external KPS
+Bernstein--Pick theorem supplies a conditional route from `varphi_theta in
+BP1` to the real-zero conclusion and hence both Hankel ladders. That
+membership is an RH-sufficient target-plus condition and remains wholly
+unproved; no converse is established in KPS or in this audit, and none is
+used. It may not be
+inferred from finite differences, auxiliary Pick defects, desired zeros, or
+Hankel signs.
+
+The next architecture gate is therefore candidate formation, not campaign
+dispatch: derive an explicit theta-side complete-Bernstein representation of
+`varphi_theta`, equivalently a positive Stieltjes representation of
+`varphi_theta(u)/u`, or a positive Loewner kernel, then separately
+address meromorphic continuation and KPS one-separation. Campaign 019 stays
+idle until one such smaller identity survives its first rigorous falsifiers.

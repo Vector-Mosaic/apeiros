@@ -193,6 +193,11 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   compression-defect algebra. It does not prove theta positivity or decay,
   sharp-mask graph passage, either complete channel sign, T-001, the
   Stieltjes bridge, or RH.
+- `check_post_c89_strategic_synthesis.py` checks only the factor normalization
+  between C-70's theta moments and coefficients and the finite symbolic
+  telescoping `W_Psi(n+1)=1/a_n`. It does not prove the regularized integral
+  domain, a Bernstein or Pick property, meromorphic one-separation, either
+  Hankel channel, T-001, the Stieltjes bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
@@ -260,7 +265,8 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   quadratures plus cutoff refinement. Only the origin enclosure is a proof
   certificate.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
-  Hankel diagnostics, the CE-036 five-by-five PF5 interval reproduction with
+  Hankel diagnostics, finite integer complete-alternation diagnostics for the
+  selected Mellin-ratio candidate, the CE-036 five-by-five PF5 interval reproduction with
   an explicit super-exponential theta-tail perturbation bound, and the C-58
   curvature diagnostic.
 - `requirements.lock.txt` records the exact audited dependency versions.
