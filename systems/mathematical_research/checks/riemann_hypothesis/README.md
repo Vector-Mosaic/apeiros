@@ -176,6 +176,16 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   the tempered-distribution limit, Carleman bound, noncompactness, graph-domain
   convergence, theta component limits, face/corner composition, either parity
   sign, T-001, the Stieltjes bridge, or RH.
+- `check_c87_corrected_intertwiner_refinement.py` checks C-88/CE-079's nested
+  commutator, complete source-label reconstruction, valuation tail, shifted-log
+  shear, first-anomaly cancellation and retained higher current,
+  commutator-slot difference normalization, source/state type discriminator,
+  channel-grading obstruction, slot-to-target and quantitative full-form
+  companion discriminators, and two-boundary orientation matrices.
+  It does not prove the logarithmic graph estimates, component or horizon
+  limits, an orientation-defect or residual sign, composition with the
+  remaining source ledger, either Hankel channel, T-001, the Stieltjes bridge,
+  or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total

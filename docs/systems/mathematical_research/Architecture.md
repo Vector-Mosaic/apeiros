@@ -495,13 +495,23 @@ cancellation identity, positive remainder, range restriction, Gram identity,
 or other exact mechanism for both complete ladders. It may not reuse the
 excluded conditional-iid, common-survival, generic static-scalar, or universal
 backward-tilt classes, nor the scoped scalar and colorwise C-71/C-72
-production failures. The preferred serial interface is now an explicit
-cross-color, cross-level intertwiner carrying C-72's auxiliary Pick defect and
-C-71's complete boundary innovations into both scalar logarithmic Hankel
-forms. A finite-horizon route
-must instead include an independently justified signed correction and prove
-its complete-limit law. Any candidate must retain the complete shear-corrected
-base-tail operator in both channels. Other theta-derived operator- or
+production failures. C-88 now owns the complete fixed-horizon corrected
+source-to-state residual and proves that C-86's positive skew block controls a
+signed-corrected difference of the two `H_N` commutator-slot contributions.
+The natural C-64/C-65 two-source polarization is a different type and cannot
+serve as the missing state-pair realization. CE-079 excludes only closing the
+slot result inside the grading-diagonal channelwise direct-sum class.
+The preferred serial interface is therefore a theta-defined boundary-indexed
+cross-parity transport that converts origin-centered translated parity
+coordinates into the opposite outward rotations at the two endpoints, while
+retaining every face, corner, shear, tail, anomaly, orientation defect, and
+licensed limit. Within this boundary-hook route, that slot must then be
+reassembled exactly with the remaining `mA_N-Z_N` ledger. Since even the
+resulting full-form difference could not prove two signs, the architecture
+also requires an independently theta-derived lower-baseline bound
+`Q_-^(full)>=0`, equivalently quantitative sum-difference dominance
+`S_full>=D_full` after `D_full>=0`. Mere nonnegativity of `S_full` is
+insufficient. Other theta-derived operator- or
 state-dependent transfers, source-renormalized nonlocal currents, range
 identities, arithmetic allocations, or moving-horizon theorems remain eligible
 under the same gates.

@@ -41,6 +41,7 @@ import check_c80_tikhonov_regularization
 import check_c81_two_scale_matrix_refinement
 import check_c82_second_feature_refinement
 import check_c85_gamma_boundary_refinement
+import check_c87_corrected_intertwiner_refinement
 import check_post_campaign_017_refinement
 import check_post_campaign_017_spectral_refinement
 import check_c49_certificate_refinement
@@ -96,6 +97,7 @@ def main() -> None:
     check_c81_two_scale_matrix_refinement.main()
     check_c82_second_feature_refinement.main()
     check_c85_gamma_boundary_refinement.main()
+    check_c87_corrected_intertwiner_refinement.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()
