@@ -32,6 +32,7 @@ import check_post_c89_strategic_synthesis
 import check_c90_mellin_loewner_obstruction
 import check_c91_weil_localization
 import check_c92_weil_schur_obstruction
+import check_c93_suzuki_flow_obstruction
 import check_c22_limit_first_refinement
 import check_c22_cross_index_refinement
 import check_coefficient_source_induction_refinement
@@ -110,6 +111,7 @@ def main() -> None:
     check_c90_mellin_loewner_obstruction.main()
     check_c91_weil_localization.main()
     check_c92_weil_schur_obstruction.main()
+    check_c93_suzuki_flow_obstruction.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

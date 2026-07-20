@@ -590,14 +590,14 @@ the complete Weil form.
 
 The scalar tile-gluing subtree is therefore dormant. Global asymmetric or
 matrix Schur allocation, nonstationary prime/gamma/endpoint compensation, and
-Suzuki's canonical finite-horizon operators remain open. The selected
-architecture experiment is to reuse and audit Suzuki's existing fixed-domain
-forms `\bar q_a` on `L^2(-1,1)` and derive a source-defined relative lower-flow
-inequality for their continuous spectral bottom, with every moving boundary
-and one-sided prime threshold retained. The coefficient may not be defined
-from the unknown spectral bottom, assumed positivity, or an RH-equivalent
-target. This is stronger than global nonnegativity rather than a restatement
-of it; it remains unproved. Campaign 019 stays idle until one explicit estimate
-survives the `log 2`, `log 3`, and `log 4` prime gates and the separate `log 6`
-four-tile path-collision gate. C-91/C-92 and CE-082/CE-083 move no RH-facing
-theorem-DAG edge.
+Suzuki's canonical finite-horizon operators remain open.
+
+C-93 now supplies the exact fixed-domain architecture. Every scaled localized
+form is the same logarithmic base form plus a bounded self-adjoint source
+operator, giving common closed form and operator domains. Finite differences
+are the canonical horizon interface; core derivatives and endpoint-trace jumps
+are used only on their legal smaller domains. The spectral bottom is continuous
+and nonincreasing, but absolute continuity and a global simple eigenbranch are
+not assumed.
+
+[Private operational or separate-project material omitted.]

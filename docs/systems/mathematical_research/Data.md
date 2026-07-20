@@ -33,8 +33,9 @@ complete-Bernstein equivalences. It also records Bombieri's primary-source
 Weil-functional convention and local-support estimate (Theorems 2 and 12),
 Suzuki's canonical finite-horizon Friedrichs operator, proved small-horizon
 results, and explicitly conjectural global-limit boundary (Theorems 1.1, 1.3,
-1.4, and 1.5; Corollary 1.6), plus the exact ball-arithmetic interfaces used by
-CE-081. A
+1.4, and 1.5; formulas (1.7)-(1.9) and (4.1)-(4.9); Corollary 1.6), including
+C-93's source-side bounded-perturbation domains, finite differences, and
+threshold strips, plus the exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
 theorem, computation, or proof status without a separate claim and receipt
 audit.

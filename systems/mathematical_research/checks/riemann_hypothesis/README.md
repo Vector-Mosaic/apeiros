@@ -220,6 +220,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   prime-star asymptotic, Bombieri and Suzuki theorem inputs, operator domains,
   horizon-flow candidate, global Weil positivity, either Hankel sign, T-001,
   the Stieltjes bridge, and RH remain written-proof obligations.
+- `check_c93_suzuki_flow_obstruction.py` checks C-93/CE-084's finite exact
+  algebra: the removable `r''(0)` value, the first three prime-power threshold
+  coefficients, `Lambda(6)=0`, the normalized prime-2 phase-flip loss, and the
+  elementary asymptotic scales behind the common-form and finite-log-energy
+  shell obstructions. It does not prove Suzuki's theorem inputs, common-domain
+  closure, logarithmic-symbol or packet estimates, ground-state regularity or
+  flow, global Weil positivity, either Hankel sign, T-001, Stieltjes, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total
