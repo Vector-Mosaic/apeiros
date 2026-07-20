@@ -34,6 +34,7 @@ import check_c91_weil_localization
 import check_c92_weil_schur_obstruction
 import check_c93_suzuki_flow_obstruction
 import check_c94_suzuki_ground_regular
+import check_c95_suzuki_ground_cluster
 import check_c22_limit_first_refinement
 import check_c22_cross_index_refinement
 import check_coefficient_source_induction_refinement
@@ -114,6 +115,7 @@ def main() -> None:
     check_c92_weil_schur_obstruction.main()
     check_c93_suzuki_flow_obstruction.main()
     check_c94_suzuki_ground_regular.main()
+    check_c95_suzuki_ground_cluster.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

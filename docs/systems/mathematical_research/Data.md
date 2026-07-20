@@ -38,7 +38,10 @@ C-93's source-side bounded-perturbation domains, finite differences, and
 threshold strips; Chen--Weth's logarithmic Dirichlet form and domain;
 Feulefack--Jarohs--Weth's pure-eigenfunction regularity boundary; and the sharp
 bounded-solution boundary theorem of Hernandez-Santamaria--Lopez Rios--Saldana,
-including C-94's applicability restrictions. The source set also retains the
+including C-94's applicability restrictions. C-95 adds the audited Suzuki
+dilation-compression, ground-projection trace, legal-commutator,
+continuous-kernel energy-space, and odd-sector source ledgers without adding a
+source record or theorem-DAG edge. The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
 theorem, computation, or proof status without a separate claim and receipt

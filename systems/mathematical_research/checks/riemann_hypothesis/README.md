@@ -234,6 +234,15 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   tightness, packet
   separation, a source-cluster identity, either Hankel sign, T-001, the
   Stieltjes bridge, or RH.
+- `check_c95_suzuki_ground_cluster.py` checks finite exact analogues of C-95's
+  ground-compression Gram identity, minimum/trace/maximum hierarchy,
+  ground-compressed commutator cancellation, affine spectral-bottom
+  concavity, oriented one-sided `log 4` and `log 6` bulk path-collision
+  algebra, and reflection indefiniteness. It does not test commutation of the
+  complete self-adjoint finite-interval prime operators and does not prove the infinite-dimensional form covariance
+  or domains, a source-relative leakage bound, odd-sector positivity,
+  energy-space zero-mode regularity, either Hankel sign, T-001, the Stieltjes
+  bridge, or RH.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total

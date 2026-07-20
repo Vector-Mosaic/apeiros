@@ -602,11 +602,33 @@ complete finite difference.
 
 [Private operational or separate-project material omitted.]
 
-The scalar regularity-only flow architecture is dormant. The selected serial
-experiment is now a source-defined compressed ground-cluster matrix,
-cancellation, or commutator identity. It must define every coefficient and
-operator independently from the unknown spectral bottom, retain all one-sided
-`log 2`, `log 3`, and `log 4` activations and the complete `log 6` collision
-reserve, and justify every domain and commutator expectation. Campaign 019
-stays idle until one concrete identity survives CE-084 and CE-085. C-91
-through C-94 and CE-082 through CE-085 move no RH-facing theorem-DAG edge.
+The scalar regularity-only flow architecture is dormant. C-95 completes the
+selected cluster experiment. The physical dilation is a proper isometry and
+gives an exact positive ground-compression Gram, minimum/trace/maximum
+hierarchy, and source projection trace. A relative upper bound on the minimum
+leakage would propagate positivity, but trace averaging is identical to the
+old scalar defect at ground multiplicity one. Every legal ground-compressed
+commutator vanishes; the formal dilation generator has an endpoint-domain
+anomaly; and the oriented one-sided `log 4` and `log 6` bulk paths contain no
+prime-shift commutator reserve. The full self-adjoint finite-interval prime
+operators need not commute because mixed-orientation boundary terms remain.
+Trace-only and legal-commutator-only flow are therefore dormant without a new
+source-defined noncommuting remainder.
+
+The compact-kernel zero-mode program also has a strict domain boundary.
+Suzuki's generalized zero mode lies in a completed energy space that is not
+contained in ordinary `L2`. Injectivity of the compact `L2` kernel operator is
+therefore insufficient without separately proving zero-mode `H0^1`
+regularity, boundary traces, and projected-convolution unique continuation.
+
+The selected serial architecture is now the odd localized Weil sector. Its
+half-line logarithmic form exposes the positive plus-combination cross-origin
+Carleman reserve, while the even fold has the difference-combination analogue,
+and strict positivity of every nonzero odd Weil test is already RH-sufficient.
+The same-side shifts, reflected prime pieces, and odd gamma kernel remain
+signed, so the selected work is candidate formation rather than construction.
+One explicit source inequality must retain every threshold, collision,
+multiplicity, and domain term and must survive symmetric/antisymmetric
+reflection-shell falsifiers. Campaign 019 stays idle until such a concrete
+identity survives. C-91 through C-95 and CE-082 through CE-085 move no
+RH-facing theorem-DAG edge.
