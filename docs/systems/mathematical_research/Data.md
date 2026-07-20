@@ -31,7 +31,10 @@ the raw de Bruijn--Newman PF5 counterexample, the externally audited
 Weyl/Volterra preprint, the KPS Bernstein--Pick implication, and the standard
 complete-Bernstein equivalences. It also records Bombieri's primary-source
 Weil-functional convention and local-support estimate (Theorems 2 and 12),
-plus the exact ball-arithmetic software interfaces used by CE-081. A
+Suzuki's canonical finite-horizon Friedrichs operator, proved small-horizon
+results, and explicitly conjectural global-limit boundary (Theorems 1.1, 1.3,
+1.4, and 1.5; Corollary 1.6), plus the exact ball-arithmetic interfaces used by
+CE-081. A
 literature or software record supplies provenance only; it does not promote a
 theorem, computation, or proof status without a separate claim and receipt
 audit.

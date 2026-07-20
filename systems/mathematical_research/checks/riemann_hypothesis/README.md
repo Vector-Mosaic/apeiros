@@ -212,6 +212,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   Bombieri's theorems, the compact-bump limit, analytic integrability or
   boundedness, global Weil positivity, either Hankel sign, T-001, the
   Stieltjes bridge, or RH.
+- `check_c92_weil_schur_obstruction.py` checks C-92/CE-083's finite exact
+  algebra: the Poisson-resolvent identity, endpoint Krein split, negative
+  zero-frequency completed-Euler normalization, two-block Schur determinant,
+  prime-power collision spectrum and scalar discriminator, distinct-prime
+  tensor spectrum, and relative-phase tail reversal. The endpoint-null
+  prime-star asymptotic, Bombieri and Suzuki theorem inputs, operator domains,
+  horizon-flow candidate, global Weil positivity, either Hankel sign, T-001,
+  the Stieltjes bridge, and RH remain written-proof obligations.
 - `check_post_campaign_017_refinement.py` checks only the C-45 half-step
   diagonalization factors and the finite C-21 `x^2` reverse-multiplier
   algebra. It does not verify the completed-space domain proof, total

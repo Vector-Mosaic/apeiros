@@ -579,10 +579,25 @@ raw correction. It does not exclude local-reserve Schur domination,
 phase-sensitive matrix gluing, a nonlocal multi-tile identity, or complete
 prime/gamma/endpoint compensation.
 
-The remaining Weil architecture target is therefore one source-defined,
-nonlocal, phase-sensitive identity that combines the prime atoms, gamma
-reserve, and endpoint term before assigning a sign. It must be strictly
-smaller than global Weil positivity and retain arbitrary support horizons.
-Campaign 019 remains idle until such a candidate survives the first `n=2`
-activation and prime-power-collision falsifiers. C-91 and CE-082 move no
-RH-facing theorem-DAG edge.
+C-92 resolves the first Schur/gluing discriminator. The exact prime-power
+Poisson resolvents and completed-Euler multiplier are source-defined but
+indefinite. CE-083's endpoint-null prime star excludes universal scalar
+row/Gershgorin and symmetric absolute-edge charging; its collision matrices
+exclude composing pairwise tests without allocating the shared reserve; and
+its arbitrary distant-prime witness excludes a sign-definite fixed-range
+tail. These are scoped architecture exclusions, not negative witnesses for
+the complete Weil form.
+
+The scalar tile-gluing subtree is therefore dormant. Global asymmetric or
+matrix Schur allocation, nonstationary prime/gamma/endpoint compensation, and
+Suzuki's canonical finite-horizon operators remain open. The selected
+architecture experiment is to reuse and audit Suzuki's existing fixed-domain
+forms `\bar q_a` on `L^2(-1,1)` and derive a source-defined relative lower-flow
+inequality for their continuous spectral bottom, with every moving boundary
+and one-sided prime threshold retained. The coefficient may not be defined
+from the unknown spectral bottom, assumed positivity, or an RH-equivalent
+target. This is stronger than global nonnegativity rather than a restatement
+of it; it remains unproved. Campaign 019 stays idle until one explicit estimate
+survives the `log 2`, `log 3`, and `log 4` prime gates and the separate `log 6`
+four-tile path-collision gate. C-91/C-92 and CE-082/CE-083 move no RH-facing
+theorem-DAG edge.
