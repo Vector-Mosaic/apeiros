@@ -65,8 +65,19 @@ backstep only. C-101 owns the finite score-matrix factorization and shifted
 congruence only. CE-091 excludes the universal diagonal multiplier premise,
 while CE-092 excludes generic positive theta dilation-average preservation.
 None excludes a boundary-complete score-retaining theta matrix transport.
-No same-degree stability backstep, valid preserver symbol, or campaign theorem
-is recorded.
+C-102 records the two exact fixed-degree boundary completions and scalar
+recovery; CE-093 excludes only their canonical universal full-cone stability
+uses. C-103 records the exact Biane--Pitman--Yor Brownian-range and
+Gamma-series representation of the canonical C-02 law, with the corrected
+normalization `R^2 = (pi/2) Sigma_2`. CE-094 records the Arb-certified negative
+fourth cumulant and excludes only direct classical infinite-divisibility and
+centered Gaussian scale-mixture realizations of that tilted logarithmic
+variable. Six primary-source records ground the Brownian/Gamma,
+infinite-divisibility, archimedean Weil, semilocal scaling, semilocal Sonin,
+and one-prime moment statements. The selected next discriminator is the
+unproved `Q=3`, `S={infinity,2}` semilocal trace-domination candidate on the
+triple-zero core; its exact four-translate common-bump probe is a falsifier,
+not a theorem or an active campaign.
 These records add no theorem-DAG edge.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
