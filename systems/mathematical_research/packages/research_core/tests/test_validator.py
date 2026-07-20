@@ -37,9 +37,9 @@ class ResearchStateValidatorTests(unittest.TestCase):
         result = validate_file(STATE_PATH)
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
         self.assertEqual(result.counts["claims"], 99)
-        self.assertEqual(result.counts["counterexamples"], 88)
-        self.assertEqual(result.counts["sources"], 32)
-        self.assertEqual(result.counts["receipts"], 67)
+        self.assertEqual(result.counts["counterexamples"], 89)
+        self.assertEqual(result.counts["sources"], 33)
+        self.assertEqual(result.counts["receipts"], 68)
 
     def test_both_hankel_obligations_are_permanent_gates(self) -> None:
         state = copy.deepcopy(self.state)

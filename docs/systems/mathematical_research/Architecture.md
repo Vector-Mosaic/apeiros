@@ -656,10 +656,20 @@ subtree is therefore dormant, with revival requiring an independent estimate
 for the actual entering state or a predefined history-dependent block state
 with within-block prefix control.
 
-The preferred orthogonal successor returns to the complete limiting C-22
-operators. Candidate formation must supply an independently theta-derived
-non-iid, operator-valued, or equivalent factorization of the full both-channel
-block. An abstract square root, target-defined positive measure, local scalar
-reweighting, or bare modular regrouping does not qualify. Campaign 019 stays
-idle until one such identity survives preliminary falsification. C-91 through
-C-98 and CE-082 through CE-088 move no RH-facing theorem-DAG edge.
+The post-C-98 strategic synthesis attacks that complete-limit successor before
+campaign formation. The covariance midpoint is duplicate C-22, while the
+tested marginal recouplings, fiberwise cross-Grams, analytic-unitary
+same-diagonal transport, and generic Langevin cone propagation supply no
+smaller both-channel theorem. Those exact subbranches are dormant, not false.
+CE-089 separately excludes positive-sum closure of PF-infinity kernels and the
+paper-specific proof that relies on it; it does not classify a particular
+theta sum by another argument.
+
+The preferred uncampaigned experiment is now a bounded attempt to define one
+finite theta-derived Lee--Yang family with independently fixed ferromagnetic
+couplings and locally uniform convergence to `h`. This is candidate formation,
+not a second proof mechanism or an active campaign. If it produces no explicit
+model and convergence map, the source-model branch pauses and the earlier
+routes retain their recorded revival triggers. Campaign 019 stays idle until
+one source-defined theorem survives preliminary falsification. C-91 through
+C-98 and CE-082 through CE-089 move no RH-facing theorem-DAG edge.

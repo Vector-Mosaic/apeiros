@@ -48,6 +48,11 @@ non-archimedean screw identification, closed-domain boundary, and prime-power
 Lyapunov ledger. C-98 adds the exact accumulated-state reserve and
 characteristic-envelope ledgers, Suzuki's weighted-Chebyshev oscillation route
 gate, scoped CE-087/CE-088 exclusions, and the finite directed Arb certificate.
+The post-C-98 synthesis adds scoped CE-089 against positive-sum closure of
+PF-infinity translation kernels, the audited Watson primitive-cycle source
+record, and explicit dormant dispositions for the tested complete-limit and
+Langevin subbranches. Its finite theta Lee--Yang successor is candidate
+formation only; no model or theorem is stored as proved.
 These records add no theorem-DAG edge.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A

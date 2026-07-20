@@ -315,6 +315,11 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   certificates for the logarithmic-form and digamma-multiplier bounds. It
   does not sign the von-Mangoldt discrepancy, prove odd Weil positivity,
   either Hankel channel, T-001, the Stieltjes bridge, or RH.
+- `check_post_c98_strategic_synthesis.py` checks only CE-089's exact rational
+  order-two translation minor and the finite C-22 covariance-midpoint and
+  `M=2m` normalization algebra. It does not classify any theta kernel as
+  PF-infinity, prove a Lee--Yang approximation, either complete channel sign,
+  T-001, the Stieltjes bridge, or RH.
 - `run_numerical_diagnostics.py` runs truncated theta quadrature, finite
   Hankel diagnostics, finite integer complete-alternation diagnostics for the
   selected Mellin-ratio candidate, the CE-036 five-by-five PF5 interval reproduction with
