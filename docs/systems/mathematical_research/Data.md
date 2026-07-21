@@ -86,8 +86,15 @@ with complete support, transform-zero, norm, and prime-autocorrelation ledgers.
 It supplies no defect sign. No independently frozen continuum finite-Gram span
 has a stable supercritical trace margin, so the earlier periodic calculation
 remains diagnostic and the semilocal certification subtree is dormant with a
-continuum-pilot revival condition. These records add no counterexample and no
-theorem-DAG edge.
+continuum-pilot revival condition. The post-C-105 synthesis adds C-106's exact
+critically tilted `BES(3)` path law, cross-swap likelihood ratio,
+self-adjoint-unitary sectors, and orbit conditional-expectation projection.
+It also adds three distinct scoped gates: CE-095 for `PF4` of the ordinary
+coefficient-ratio sequence, CE-096 for the simple-bridge range Lee--Yang
+exhaustion, and CE-097 for association/MTP2 of the first raw tilted Gamma
+block. Three new primary-source records ground the Pitman--Yor excursion
+decomposition and the audited Suzuki canonical-system comparison. No C-22
+compression, Hankel sign, or theorem-DAG edge is added.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

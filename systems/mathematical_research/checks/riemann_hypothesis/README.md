@@ -361,6 +361,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   six-bump support, transform-zero, norm, and prime-autocorrelation ledger. It
   does not select a continuum trial span, compute the semilocal trace for that
   span, determine a defect sign, or prove a theorem-DAG edge.
+- `check_post_c105_strategic_synthesis.py` interval-certifies CE-095's negative
+  ordinary-ratio solid `PF4` Toeplitz minor and checks CE-096's four-step
+  bridge-range zero line, CE-097's first tilted-Gamma-block covariance and
+  mixed log-curvature, and C-106's generic two-point weighted-swap unitary and
+  orbit-projection matrices exactly. It does not verify the Brownian/BES(3)
+  path-law literature input, construct either C-22 intertwiner, prove either
+  complete channel sign, or prove a theorem-DAG edge.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum

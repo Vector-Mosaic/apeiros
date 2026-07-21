@@ -691,3 +691,32 @@ recover the scalar C-100 backstep, and satisfy a named matrix stability-
 preserver theorem. Campaign 019 remains idle until that candidate passes its
 degree-three gate. C-91 through C-101 and CE-082 through CE-092 move no
 RH-facing theorem-DAG edge.
+
+The later C-102 through C-105 passes completed the boundary-stability,
+Brownian-source, and first-prime semilocal discriminators without moving that
+edge. The semilocal certification subtree is dormant under its recorded
+continuum-pilot revival trigger; the boundary hook remains dormant under its
+separate simultaneous-source trigger.
+
+The post-C-105 strategic comparison now adds three narrow gates. CE-095
+excludes only the exact premise that the ordinary coefficient-ratio sequence
+`(s_n)` is `PF4`; CE-096 excludes only the simple-bridge range Lee--Yang
+exhaustion; and CE-097 excludes only association/MTP2 of the first raw
+critically tilted Gamma block. Bare canonical omega monotonicity pauses without
+a rigorous counterexample gate.
+
+C-106 supplies the selected new source architecture. The canonical C-02 law
+is lifted to two stopped `BES(3)` paths with the mandatory `S^(1/4)` coupling.
+Across two independent draws, the right-half cross-swap is quasi-invariant;
+its exact likelihood ratio produces a self-adjoint unitary involution and a
+separate orbit conditional-expectation projection. Their complementary
+operators are positive before either C-22 sign is assumed. No C-22 compression
+is known.
+
+The next bounded serial unit is the explicit-intertwiner reconstruction
+`P_epsilon ?= J_epsilon^*(I-C)J_epsilon` on the canonical core, with
+`J_epsilon` prescribed from the ordered paths and the existing C-21/C-22
+interval-reflection maps before kernel comparison. The weighted-unitary
+sectors are secondary orientations only if forced by reconstruction. Campaign
+019 remains idle until both grade identities are explicit and survive the
+constant, `Q=x`, normalization, invariant-splice, and domain gates.
