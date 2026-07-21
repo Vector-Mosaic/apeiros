@@ -429,6 +429,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   composition factor. It does not independently verify the PNT remainder
   theorem, the Bohr limit, the analytic one-cell bounds, the dyadic shell
   bound, UCHE, ST2, either Hankel sign, the Stieltjes bridge, or RH.
+- `check_post_c119_strategic_synthesis.py` checks C-120's exact
+  Hedenmalm-to-C-52 component normalization, the Freedman factor two, the C-01
+  correction of Hedenmalm's missing Fourier factor two, the
+  first-order pencil and theta-null-vector identities, CE-117's scalar local
+  coefficient ledger and theta-asymptotic contradiction, and a finite cyclic
+  multiplier analogue. It does not prove the boundary-spectrum theorem,
+  strong commutation, form closability, a legal zero-independent domain, a
+  positive metric, either Hankel sign, the Stieltjes bridge, or RH.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum

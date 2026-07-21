@@ -225,6 +225,26 @@ kept as a duplicate witness under CE-110 rather than a new gate. The analytic
 target-formation child and every unmet orthogonal route are dormant, no
 Campaign 020 data is created, and no theorem-DAG edge changes.
 
+The post-C-119 strategic-synthesis pass adds C-120, CE-117, one primary-source
+record, and one target-refinement receipt. C-120 stores the exact normalization
+between Hedenmalm's theta source and the canonical C-52 source, the complete
+complex-parameter differential-pencil boundary spectrum, and the conditional
+positive-form composition. It does not store or assert a positive form.
+CE-117 stores two scoped metric exclusions: scalar local weighted-`L2` pair
+symmetry on the full compact core, and closed full-space dilation-invariant
+pullback forms containing the theta null vector. Its non-exclusions preserve
+nonlocal, non-invariant, matrix, augmented, moving-horizon, and restricted
+forms that fail at least one named Class-B hypothesis. The source record supplies provenance for
+Hedenmalm's Theorems 3.3.1, 3.3.3, and 4.2.2 and Corollary 4.2.3; it does not
+promote the paper's zero-spanned `H_finite` as a legal source premise.
+
+The same receipt records no-qualifier transfer audits for the theta-production
+and Fourier/Lee--Yang programs, corrects the non-transfer from CE-081 to every
+possible interpolation, and retains CE-089 against only the positive-PF-sum
+closure step. One bounded zero-independent metric target-formation experiment
+is selected, but no Campaign 020 data is created and no theorem-DAG edge
+changes.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
