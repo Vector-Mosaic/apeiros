@@ -757,3 +757,15 @@ resolvent/normal-family uniqueness program only after exact agreement; it is
 not Campaign 019 activation and moves no theorem-DAG edge. GGC, transformed
 total positivity, boundary hook, and other paused programs retain explicit
 revival boundaries rather than being declared false.
+
+C-111 corrects that discriminator's target semantics without changing the
+finite architecture. Suzuki's arbitrary-shift family depends on
+`R_(a,tau)=(A_a-tau I)^(-1)`, and the even/odd matrix elements give an exact
+two-shift defect at `z=2i`. C-110's unconditional choice
+`tau=lambda_a-1` is a unit-gap shift, whereas Suzuki's formal `Xi/Xi'`
+discussion uses `tau=0`. Neither equivalent energy norms, parity, odd
+Herglotz structure, nor `m(i)=i` identifies those families. The direct
+unit-gap-to-unshifted comparison is therefore dormant pending a theta-specific
+shift-transport, shift-aware target, or boundary correction. This correction
+does not invalidate the finite Weyl objects or exclude broader spectral,
+canonical-system, or de Branges constructions.

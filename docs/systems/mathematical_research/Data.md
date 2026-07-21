@@ -137,6 +137,17 @@ not promoted conclusions. CE-104 excludes only its two enumerated bridge
 mechanisms; cross-component Thorin, theta-specific finite-prefix transport,
 and other spectral or source-defined programs remain unclassified. No
 RH-facing edge is added.
+
+The post-C-110 discriminator adds C-111, scoped CE-105, the scalar Herglotz
+representation source record, and its correction receipt. C-111 stores the
+arbitrary-shift even/odd resolvent matrix elements, the exact unit-gap versus
+unshifted scalar discrepancy, and the positive normalized Herglotz defect.
+CE-105 stores only the generic counterexample to identifying a Weyl target
+from oddness, Herglotz positivity, parity interlacing, and `m(i)=i`. No actual
+theta-family limit is stored as proved or refuted. The direct C-110 unit-gap
+comparison with the unshifted `Xi/Xi'` target is dormant under its explicit
+revival condition; the broader spectral program remains unclassified.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

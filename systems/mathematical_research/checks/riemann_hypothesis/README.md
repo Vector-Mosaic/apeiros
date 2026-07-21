@@ -406,6 +406,11 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   ratio. Generic Andreief total nonnegativity, all-order `APF_m`, the analytic
   GGC equivalence, and the unproved large-horizon Weyl limit remain written
   mathematics outside the checker.
+- `check_post_c110_weyl_shift_discriminator.py` checks C-111's exact
+  even/odd resolvent reduction, the two-shift scalar discrepancy, the
+  normalized odd-Herglotz positive defect, and CE-105's one-parameter
+  normalization counterexample. It does not certify a large-horizon Weyl
+  limit, a theta-specific shift cancellation, either Hankel sign, or RH.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum
