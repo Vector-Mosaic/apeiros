@@ -489,6 +489,15 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   origin `W_6` discriminator. The checker does not prove the written strict
   C-124/C-127 tail composition, `RR6`, any order above five, either Hankel
   sign, the Stieltjes bridge, or RH.
+- `check_post_c128_sixth_order_dominance.py` certifies C-129's complete
+  first-tail sixth-order arithmetic dominance theorem. It verifies the exact
+  C-126 normalization, sharpened five/six-term incomplete-gamma bounds, 440
+  whole-cell directed Taylor enclosures on `[pi,pi+22]`, exact remote indices
+  two through four, every omitted Gaussian tail, and a normalized cofactor-
+  error proof on `Q>=25`. Together with C-127 and Nuttall's audited sufficient
+  criterion, this proves the complete first-tail kernel is `RR6`. It proves no
+  order-six coefficient boundary, order above six, Hankel sign, Stieltjes
+  bridge, or RH.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

@@ -338,6 +338,18 @@ is therefore the explicit sixth-order first-component dominance inequality,
 not another local boundary rewrite. This remains finite-order, creates no
 Campaign 020 data, and moves no theorem-DAG edge.
 
+The post-C-128 dominance pass adds C-129, one rigorous checker, and one audit
+receipt. C-129 proves the selected inequality
+`c_1(Q)>sum_(n>=2)|c_n(Q)|` on the full ray `Q>=pi` by combining sharpened
+incomplete-gamma endpoints, whole-cell directed Taylor models, an exact
+cofactor remote-tail majorant, and a normalized far-ray proof. C-126 then
+gives the strict complete sixth Wronskian sign; with C-127's lower signs and
+Nuttall's audited criterion, the complete first-tail kernel is `RR6`. CE-124
+remains active because its negative individual `n=2` package is dominated,
+not reclassified. The next finite target is strict order-six coefficient
+closure, beginning with `D(k,6)>0` for `0<=k<=5`. C-129 remains finite-order,
+creates no Campaign 020 data, and moves no theorem-DAG edge.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
