@@ -452,6 +452,17 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   primary paper's missing ancillary certificate suite, verify its uniform
   analytic tail theorem, propagate into the critical wedge, prove all
   Toeplitz minors, either Hankel sign, the Stieltjes bridge, or RH.
+- `check_post_c122_coefficient_critical_wedge.py` checks C-123's representative
+  centered-remainder telescopes, fixed-center q-Pascal LDL signature, exact
+  generic signature-aware Schur congruence used in the written parity-block
+  derivation, legal interior order-three formula, and
+  CE-119's rational Hausdorff-CM scalar counterexample. It proves no
+  actual-theta CM theorem, recursive factorization, Nuttall sign regularity,
+  coefficient boundary, PF-infinity, either Hankel sign, the Stieltjes bridge,
+  or RH.
+- `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
+  order-five through order-seven signature-block spectra after explicitly
+  discarding the input Arb radii. Its output is diagnostic only.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum
