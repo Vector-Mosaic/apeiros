@@ -245,6 +245,25 @@ closure step. One bounded zero-independent metric target-formation experiment
 is selected, but no Campaign 020 data is created and no theorem-DAG edge
 changes.
 
+The post-C-120 metric target-formation pass adds C-121, CE-118, three
+primary-source records, and one target-refinement receipt. C-121 stores the
+right-inverse gauge ambiguity, causal Volterra kernel and trace wedge,
+orthogonal Green kernel and strict real-mode residual, autocorrelation
+coefficient, and canonical positive augmented block. The augmentation is
+self-adjoint in source coordinates but retains the universal `(0,-i)` forcing,
+so it does not make the C-120 modes eigenvectors.
+
+CE-118 excludes only its pre-promotion-frozen scalar-section, causal-closability,
+orthogonal-Green, local-two-state, endpoint-only, and direct-trace completion
+classes. Its non-exclusions preserve genuinely nonlocal scalar or matrix
+non-section metrics, noncanonical or multicoordinate Green augmentations, new
+auxiliary bulk dynamics, singular or restricted domains, C-89 simultaneous or
+state-coupled work, other source representations, both Hankel targets, and RH. The new source records
+document the exact assumptions in the nearest Krein-pencil, boundary-triple,
+and quasi-Hermitian theorems; none supplies the missing theta symmetrizer. The
+Hedenmalm and boundary-hook subtrees are dormant under explicit revival
+conditions, no Campaign 020 data exists, and no theorem-DAG edge changes.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

@@ -437,6 +437,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   multiplier analogue. It does not prove the boundary-spectrum theorem,
   strong commutation, form closability, a legal zero-independent domain, a
   positive metric, either Hankel sign, the Stieltjes bridge, or RH.
+- `check_post_c120_metric_target_formation.py` checks C-121/CE-118's exact
+  commutator and right-inverse gauge algebra, causal trace wedge, Green mode
+  residual, retained augmented forcing, local two-state coefficient equations,
+  divergence-pencil bulk anomaly, and direct trace-augmentation dichotomy. It
+  does not prove density, nonclosability, the Green kernel, theta
+  autocorrelation monotonicity, the half-period sine argument, endpoint-domain
+  completeness, a different positive metric, either Hankel sign, the
+  Stieltjes bridge, or RH.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum
