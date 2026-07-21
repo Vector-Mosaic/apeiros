@@ -109,7 +109,14 @@ consequences. CE-100 excludes only raw backward Hankel monotonicity and one
 fixed diagonal endpoint gauge; all other diagonal, non-diagonal, augmented,
 cross-degree, and cross-channel heat invariants remain unclassified. The
 diffusion and Fredholm screens are dormant no-result dispositions, not
-counterexamples. No new claim number or RH-facing edge is added.
+counterexamples.
+The affine heat-rigidity follow-up adds C-108 and the D.H.J. Polymath and DLMF
+Kummer source records. CE-101 excludes only coherent cutoff-independent
+affine-in-index diagonal heat gauges. CE-102 excludes only raw monotonicity of
+the normalized coupled Hausdorff block and its exact `m_0^(-2)` scalar repair.
+Cutoff-dependent, nonlinear diagonal, non-diagonal, augmented, and broader
+cross-channel fields remain unclassified. The new records add no RH-facing
+edge.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

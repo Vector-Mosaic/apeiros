@@ -382,6 +382,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   not verify the cited heat-flow or nonintersection theorems, exclude other
   diagonal or non-diagonal invariants, construct a C-22 diffusion or latent,
   prove either complete channel sign, or prove a theorem-DAG edge.
+- `check_post_c107_affine_heat_rigidity.py` checks C-108's coherent affine
+  residual, local double-pole coefficient, and forced Kummer coefficient
+  recurrence; it also checks CE-102's normalized coupled-block recurrence and
+  reuses C-90's audited Arb moment balls to certify `dot(p_1)>0` and the
+  positive `N=1` scalar-repair witness. It does not prove the compact
+  Hamburger/Cauchy-transform step, entire-function order comparison, cited
+  heat-flow literature, any `N`-dependent or non-affine no-go, either Hankel
+  sign, the Stieltjes bridge, or RH.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum
