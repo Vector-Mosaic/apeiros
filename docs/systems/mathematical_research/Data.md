@@ -128,6 +128,15 @@ both `N=1` gates for one rational parameter before its rigorous all-parameter
 augmented, cross-degree, cross-channel, and theta-corrected mechanisms remain
 unclassified. The selected heat child is dormant with a revival trigger; no
 RH-facing edge is added.
+The post-C-109 synthesis adds C-110, scoped CE-104, the Polson literature
+record, and its target-refinement receipt. C-110 stores the exact reciprocal-
+GGC equivalence, the transformed-total-positivity and asymptotic-PF boundaries,
+the normalized finite Suzuki Weyl family, and the exact `z=2i` discriminator.
+The Weyl limit and scalar limit remain unproved fields of mathematical content,
+not promoted conclusions. CE-104 excludes only its two enumerated bridge
+mechanisms; cross-component Thorin, theta-specific finite-prefix transport,
+and other spectral or source-defined programs remain unclassified. No
+RH-facing edge is added.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

@@ -739,3 +739,21 @@ diffusion or network, and abstract Fredholm/Mercer factorization without a
 source-defined latent remains target-equivalent. No branch supplied a
 freeze-ready theorem, so Campaign 019 stays idle and the first RH-facing gap
 is unchanged.
+
+The later C-108/C-109 heat passes close only the audited affine and four
+enumerated non-affine mechanism classes. The bounded post-C-109 synthesis then
+switches source families instead of continuing local heat parameter search.
+C-110 fixes the reciprocal-GGC target-equivalence boundary, the generic and
+asymptotic total-positivity composition boundary, and the canonical normalized
+finite Suzuki Weyl family. CE-104 excludes only the componentwise geometric-
+Thorin repair and the inference from asymptotic PF of every fixed order to the
+unshifted logarithmic Hankel ladders.
+
+The finite Weyl functions are valid source-defined Herglotz objects, but their
+large-horizon identification with the normalized `Xi/Xi'` function is an
+unproved RH-sufficient candidate, not architecture truth. The selected next
+unit is one scalar `z=2i` source-limit discriminator. It may justify a later
+resolvent/normal-family uniqueness program only after exact agreement; it is
+not Campaign 019 activation and moves no theorem-DAG edge. GGC, transformed
+total positivity, boundary hook, and other paused programs retain explicit
+revival boundaries rather than being declared false.

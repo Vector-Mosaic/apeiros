@@ -399,6 +399,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   not classify degree-dependent, differently normalized,
   wider-band, augmented, or cross-channel heat fields, prove either Hankel
   sign, the Stieltjes bridge, or RH.
+- `check_post_c109_orthogonal_target_formation.py` checks C-110's exact
+  Jensen/component-Thorin defect, CE-002's first logarithmic-moment failure,
+  CE-104's `h_*` moments and its first seven exact tail coefficients, and the
+  parity plus deficiency-point normalization of the selected finite Weyl
+  ratio. Generic Andreief total nonnegativity, all-order `APF_m`, the analytic
+  GGC equivalence, and the unproved large-horizon Weyl limit remain written
+  mathematics outside the checker.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum
