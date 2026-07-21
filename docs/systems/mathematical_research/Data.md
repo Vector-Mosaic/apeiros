@@ -188,9 +188,8 @@ UCHE, a derivative-Carleson formulation for the continuum component, or any
 weighted or source-specific substitute. The
 common-frequency core child and the independently screened direct-Hankel,
 Weil/Suzuki, and Weyl/canonical-system programs are dormant under explicit
-revival conditions. The campaign slot remains idle and contains no Campaign
-020 data; the next bounded action is source acquisition, not another local
-derivation.
+revival conditions. The campaign slot remained idle and contained no Campaign
+020 data; the selected source-acquisition action is recorded below.
 
 The post-C-115 source-acquisition pass adds C-116, CE-109 through CE-111,
 seven primary-source records, and one target-refinement receipt. C-116 stores
@@ -206,6 +205,25 @@ no theorem satisfying the common-frequency, direct-Hankel, Weil/Suzuki,
 Weyl/canonical-system, Nyman--Beurling, or boundary-hook revival conditions.
 Those programs remain dormant rather than false, and no Campaign 020 data is
 created.
+
+The post-C-116 target-formation pass adds C-117 through C-119, CE-112 through
+CE-116, six source records, and one target-refinement receipt. C-117 stores
+the exact Cayley--Laguerre coefficient norm, source coefficients, and row-finite
+exponential recurrence. C-118 stores the exact Poisson product, Cox survival,
+signed-spin, OU-square, and nested-source martingale lifts. C-119 stores the
+finite-at-each-point continuum Bessel shifts, collision-safe prime composition,
+critical tilt covariance, singular-inner factor, autocorrelation, and complete
+causal energy identity. These claims are representation-local supporting data,
+not uniform estimates.
+
+CE-112 through CE-116 store only the literal scalar-accelerant, raw-coefficient,
+unrenormalized Lebedev--Milin, factorwise Cauchy-decoupling, and finite-Bessel or
+positive-cutoff failures. Their non-exclusions preserve altered, matrix, signed,
+renormalized, grouped, nonlocal, operator-valued, and complete infinite
+cancellation. Complete monotonicity of the literal continuum exponential is
+kept as a duplicate witness under CE-110 rather than a new gate. The analytic
+target-formation child and every unmet orthogonal route are dormant, no
+Campaign 020 data is created, and no theorem-DAG edge changes.
 
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
