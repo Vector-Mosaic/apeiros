@@ -169,6 +169,16 @@ as an unproved candidate, never as a claim conclusion. CE-107 stores only the
 first-prime sign obstruction and a generic finite-source-data insufficiency
 class. Complete theta arithmetic and UCHE remain unclassified.
 
+Campaign 019 adds C-114 and one campaign-closeout receipt without adding a
+counterexample record. C-114 stores the exact weighted horizon evolution,
+Bessel jumps, common PNT-remainder normalization, uniform fixed-horizon Bohr
+mean, `c=1/2` compact-frequency theorem, complete one-cell comparison, and the
+unproved dyadic-shell composition hook. The campaign prediction is stored as
+inconclusive with no mathematical inference. Generic diagnostic witnesses and
+the one-cell theorem are preserved inside the receipt and claim boundaries,
+not converted into a post-hoc permanent exclusion. The active campaign slot is
+idle and contains no Campaign 020 data.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

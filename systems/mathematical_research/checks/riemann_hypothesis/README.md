@@ -421,6 +421,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   sign change, CE-107 finite-data source transform, theta-one convolution
   square, and sharp finite-source transform. It does not prove UCHE for
   `0<c<=1/2`, ST2, either Hankel sign, the Stieltjes bridge, or RH.
+- `check_native_campaign_019.py` is a finite normalization/regression surface
+  for C-114's weighted-source factors, Bessel coefficients through its stated
+  finite orders, shift-train and primitive-only witnesses, shared
+  PNT-remainder factor of two, finite-prime torus second moment, generic
+  Bohr-versus-anchor arithmetic witness, one-cell exponents, and dyadic-shell
+  composition factor. It does not independently verify the PNT remainder
+  theorem, the Bohr limit, the analytic one-cell bounds, the dyadic shell
+  bound, UCHE, ST2, either Hankel sign, the Stieltjes bridge, or RH.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum

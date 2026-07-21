@@ -26,6 +26,7 @@ import check_native_campaign_015
 import check_native_campaign_016
 import check_native_campaign_017
 import check_native_campaign_018
+import check_native_campaign_019
 import check_n1k1_sorted_orientation_group
 import check_post_c66_range_refinement
 import check_post_c89_strategic_synthesis
@@ -109,6 +110,7 @@ def main() -> None:
     check_native_campaign_016.main()
     check_native_campaign_017.main()
     check_native_campaign_018.main()
+    check_native_campaign_019.main()
     check_n1k1_sorted_orientation_group.main()
     check_post_c66_range_refinement.main()
     check_c22_limit_first_refinement.main()

@@ -793,3 +793,19 @@ sharp finite-source `L2` energies. The uniform energy is proved only for
 CE-107 excludes one-sign scalar cumulative use and generic finite-feature
 closure only. The theorem DAG and all prior dormant-route boundaries remain
 unchanged.
+
+C-114 closes Campaign 019 without changing that target boundary. It rewrites
+the exact sharp-source horizon evolution as an actual-orbit autocorrelation
+flow with modified-Bessel threshold jumps, proves a uniformly bounded
+fixed-horizon asymptotic Bohr mean for every `sigma>1/2`, proves compact-
+frequency control at `sigma=1`, and shows that complete individual cells are
+asymptotically neutral there. These are localization theorems, not UCHE.
+
+The remaining architecture is a moving-frequency, growing-history problem.
+The preferred serial target is a source-specific arithmetic inequality giving
+uniform dyadic shell mass `O_sigma(2^j)` for
+`exp(2D_T(sigma+it))`; quadratic gamma decay would then make the weighted
+shells summable. The shell statement itself is unproved and cannot activate a
+campaign. Source-blind eventwise, primitive-only, asymptotic-Bohr-only, and
+isolated-cell attempts are dormant diagnostics rather than a new post-hoc
+counterexample gate. Campaign 020 does not yet exist.
