@@ -293,6 +293,26 @@ program stays open. One bounded Nuttall iterated-tail-kernel source-acquisition
 pass is selected; no Campaign 020 data is created and no theorem-DAG edge
 changes.
 
+The post-C-123 Nuttall source-acquisition pass adds C-124 through C-126,
+CE-120 through CE-122, one stronger primary-source record, and one target-
+refinement receipt. C-124 stores the exact iterated-tail and ordered-compound
+composition, corrected determinant orientation, threshold
+`k_L(r,m)=r-1+ceil(m/2)`, and odd-`m` endpoint limit. C-125 stores the strict
+order-five reverse-sign-regularity proof for every individual square-indexed
+theta component. C-126 stores the complete first tail's positive arithmetic
+Laplace density, mixed-jet and endpoint identities, and asymmetric `J_p`
+component allocation.
+
+CE-120 excludes only bare-kernel `RR5` and proof architectures requiring its
+fifth Wronskian or the corresponding near-diagonal first-tail density to be
+pointwise nonnegative. CE-121 excludes only ordinary scalar multiplicative
+total-positivity closure of C-126's density. CE-122 excludes only
+coefficientwise-positive homogeneous component expansion at the first
+two-component fifth-order origin package. The complete first-tail `RR5`
+statement remains open. Its mixed complete-local/single-remote `J_p`
+inequality is the selected serial target; it creates no Campaign 020 data and
+moves no theorem-DAG edge.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

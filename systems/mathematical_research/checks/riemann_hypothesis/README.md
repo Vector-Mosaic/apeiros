@@ -460,6 +460,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   actual-theta CM theorem, recursive factorization, Nuttall sign regularity,
   coefficient boundary, PF-infinity, either Hankel sign, the Stieltjes bridge,
   or RH.
+- `check_post_c123_nuttall_tail_source.py` checks C-124 through C-126's
+  normalized one-component first-tail Wronskian formulas, exact polynomial
+  sign comparisons, complete-tail endpoint squares, arithmetic density
+  inequalities, CE-120's directed-Arb bare order-five failure, CE-121's scalar
+  jump obstruction, and CE-122's directed-Arb negative first homogeneous
+  mixed-component coefficient. It does not prove the complete theta tail is RR5,
+  the mixed `J_p` candidate, an all-order coefficient theorem, either Hankel
+  sign, the Stieltjes bridge, or RH.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
