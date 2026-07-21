@@ -411,6 +411,11 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   normalized odd-Herglotz positive defect, and CE-105's one-parameter
   normalization counterexample. It does not certify a large-horizon Weyl
   limit, a theta-specific shift cancellation, either Hankel sign, or RH.
+- `check_post_c111_suzuki_tail_selection.py` checks C-112's exact C-28-to-
+  Suzuki dilation, ordinary signed Volterra source, first arithmetic
+  coefficients, archimedean origin slope, and CE-106's exponential-weight
+  boundary. It does not prove ST2, a signed global cancellation estimate,
+  either Hankel sign, the Stieltjes bridge, or RH.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum

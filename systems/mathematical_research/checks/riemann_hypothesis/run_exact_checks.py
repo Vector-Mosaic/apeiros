@@ -46,6 +46,7 @@ import check_post_c107_affine_heat_rigidity
 import check_post_c108_nonaffine_heat_discriminators
 import check_post_c109_orthogonal_target_formation
 import check_post_c110_weyl_shift_discriminator
+import check_post_c111_suzuki_tail_selection
 import check_c99_lee_yang_candidate_formation
 import check_c100_jensen_backstep_obstruction
 import check_c103_brownian_semilocal_synthesis
@@ -148,6 +149,7 @@ def main() -> None:
     check_post_c108_nonaffine_heat_discriminators.main()
     check_post_c109_orthogonal_target_formation.main()
     check_post_c110_weyl_shift_discriminator.main()
+    check_post_c111_suzuki_tail_selection.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

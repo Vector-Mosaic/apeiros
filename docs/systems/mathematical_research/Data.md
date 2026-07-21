@@ -148,6 +148,17 @@ theta-family limit is stored as proved or refuted. The direct C-110 unit-gap
 comparison with the unshifted `Xi/Xi'` target is dormant under its explicit
 revival condition; the broader spectral program remains unclassified.
 
+The post-C-111 synthesis adds C-112, scoped CE-106, Suzuki's 2020 single-
+kernel source record, and its target-refinement receipt. C-112 stores the exact
+C-28 dilation, signed ordinary Volterra measure, arithmetic recurrence,
+archimedean origin gate, and the target-side equivalence between the
+all-epsilon absolute tail ST2 and RH. ST2 is stored only as an unproved source
+conclusion inside C-112; its reverse zero/contour proof is classification-only,
+not a new DAG edge or source premise. CE-106 stores only the failure of
+componentwise triangle and standard fixed-exponential global absolute-`q`
+convolution majorants for `0<epsilon<=1/2`. Signed global
+cancellation and the complete `K_2` tail remain unclassified.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

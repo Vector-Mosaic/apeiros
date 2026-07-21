@@ -769,3 +769,16 @@ unit-gap-to-unshifted comparison is therefore dormant pending a theta-specific
 shift-transport, shift-aware target, or boundary correction. This correction
 does not invalidate the finite Weyl objects or exclude broader spectral,
 canonical-system, or de Branges constructions.
+
+C-112 begins a separate single-kernel source branch rather than extending the
+unit-gap Weyl family. Suzuki's `theta=2` causal kernel is identified with the
+convolution exponential of the dilated C-28 distribution on their common
+Laplace half-plane. Multiplication by the independent coordinate removes the
+finite-part singularity and yields an ordinary signed Volterra source with
+explicit gamma density and prime-power atoms. The absolute-tail condition ST2
+is exactly RH-equivalent and remains unproved as a source conclusion; its
+RH-to-ST2 zero/contour argument is classification-only. CE-106 forbids only
+componentwise-absolute and absolute-source estimates at the required
+abscissa. The selected child must instead derive cancellation before absolute
+values. Campaign 019 remains idle until one independently source-defined local
+cancellation estimate survives preliminary falsification.
