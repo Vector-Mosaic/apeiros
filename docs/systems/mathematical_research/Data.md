@@ -117,6 +117,17 @@ the normalized coupled Hausdorff block and its exact `m_0^(-2)` scalar repair.
 Cutoff-dependent, nonlinear diagonal, non-diagonal, augmented, and broader
 cross-channel fields remain unclassified. The new records add no RH-facing
 edge.
+The post-C-108 non-affine pass adds C-109's exact finite Toeplitz heat ledger,
+source-coefficient Bezoutians, and connected-source mixed-coefficient formulas,
+together with scoped CE-103. CE-103 excludes only the enumerated scalar
+product-ordering, normalized one-Toeplitz orientation, raw or `B_00`-neutral
+Bezoutian, and direct uncorrected connected-log coefficient mechanisms. The
+normalized orientation family passes
+both `N=1` gates for one rational parameter before its rigorous all-parameter
+`N=2` failure. Degree-dependent, differently normalized, wider-band,
+augmented, cross-degree, cross-channel, and theta-corrected mechanisms remain
+unclassified. The selected heat child is dormant with a revival trigger; no
+RH-facing edge is added.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

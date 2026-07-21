@@ -390,6 +390,15 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   Hamburger/Cauchy-transform step, entire-function order comparison, cited
   heat-flow literature, any `N`-dependent or non-affine no-go, either Hankel
   sign, the Stieltjes bridge, or RH.
+- `check_post_c108_nonaffine_heat_discriminators.py` checks C-109's exact
+  Toeplitz--Hankel convolution and finite-cutoff residual, the scalar-ordering
+  zero-row formulas, CE-103's directed `N=1` feasibility and all-real-parameter
+  `N=2` orientation obstructions, the source Bezoutian and scale-neutral
+  raw-moment defect, and the normalized connected-log germ's exact odd/even
+  mixed coefficients and negative smallest even diagonal coefficient. It does
+  not classify degree-dependent, differently normalized,
+  wider-band, augmented, or cross-channel heat fields, prove either Hankel
+  sign, the Stieltjes bridge, or RH.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum
