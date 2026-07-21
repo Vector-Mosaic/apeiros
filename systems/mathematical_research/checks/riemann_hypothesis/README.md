@@ -374,6 +374,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   feature normalizations exactly. It does not derive the path law, certify the
   strict theta-kernel inequalities, construct either C-22 compression, prove
   either complete channel sign, or prove a theorem-DAG edge.
+- `check_post_c107_orthogonal_source_synthesis.py` checks C-70's normalized
+  `h` and logarithmic-derivative heat flows, the formal all-order `m_n`
+  recurrence on finite symbolic jets, the exact scalar-variance obstruction,
+  and the fixed diagonal-gauge residual. Reusing C-90's audited Arb moment
+  balls, it certifies CE-100's negative `B1,N=2` residual quadratic. It does
+  not verify the cited heat-flow or nonintersection theorems, exclude other
+  diagonal or non-diagonal invariants, construct a C-22 diffusion or latent,
+  prove either complete channel sign, or prove a theorem-DAG edge.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum

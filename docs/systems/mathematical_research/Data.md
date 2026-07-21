@@ -101,6 +101,15 @@ the source anti-orbit carrier. CE-098 records four literal weighted-swap
 mechanism exclusions at exact scope. These records add no C-22 sign; the
 broader spatially nonlocal and operator-valued path branch remains dormant and
 revivable.
+The post-C-107 synthesis extends C-70 with the normalized de Bruijn--Newman
+flow and records the primary de Bruijn, Newman, Rodgers--Tao, and
+Karlin--McGregor sources. CE-099 excludes only the four named scalar
+theta-score Bernstein/Pick coordinates and their stated Stieltjes
+consequences. CE-100 excludes only raw backward Hankel monotonicity and one
+fixed diagonal endpoint gauge; all other diagonal, non-diagonal, augmented,
+cross-degree, and cross-channel heat invariants remain unclassified. The
+diffusion and Fredholm screens are dormant no-result dispositions, not
+counterexamples. No new claim number or RH-facing edge is added.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

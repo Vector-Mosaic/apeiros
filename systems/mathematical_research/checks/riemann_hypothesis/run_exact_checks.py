@@ -41,6 +41,7 @@ import check_c98_prime_power_reserve
 import check_post_c98_strategic_synthesis
 import check_post_c105_strategic_synthesis
 import check_post_c106_weighted_swap_discriminator
+import check_post_c107_orthogonal_source_synthesis
 import check_c99_lee_yang_candidate_formation
 import check_c100_jensen_backstep_obstruction
 import check_c103_brownian_semilocal_synthesis
@@ -138,6 +139,7 @@ def main() -> None:
     check_c105_q3_certificate_framework.main()
     check_post_c105_strategic_synthesis.main()
     check_post_c106_weighted_swap_discriminator.main()
+    check_post_c107_orthogonal_source_synthesis.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

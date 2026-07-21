@@ -724,3 +724,18 @@ an independently theta/BES-derived
 nonlocal cross-sector response that retains the odd zero mode and reconstructs
 both complete kernels without a target-derived square root. Campaign 019
 remains idle.
+
+The post-C-107 orthogonal-source synthesis does not reactivate that path or
+the earlier boundary route. It extends existing C-70, rather than creating a
+parallel claim, with the normalized de Bruijn--Newman evolution of `h`, `L`,
+and every logarithmic moment. De Bruijn's `lambda=1/2` endpoint supplies both
+finite Hankel signs, but backward propagation still requires a new
+theta-defined cone invariant. CE-100 excludes raw Loewner monotonicity and one
+fixed diagonal gauge only; other diagonal, non-diagonal, augmented,
+cross-degree, and cross-channel invariants remain open. CE-099 separately
+excludes four named scalar score Bernstein--Loewner coordinates. A
+Karlin--McGregor route remains conditional on deriving an actual C-22
+diffusion or network, and abstract Fredholm/Mercer factorization without a
+source-defined latent remains target-equivalent. No branch supplied a
+freeze-ready theorem, so Campaign 019 stays idle and the first RH-facing gap
+is unchanged.
