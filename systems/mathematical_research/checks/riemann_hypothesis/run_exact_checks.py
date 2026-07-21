@@ -50,6 +50,7 @@ import check_post_c110_weyl_shift_discriminator
 import check_post_c111_suzuki_tail_selection
 import check_post_c112_compensated_half_parameter
 import check_post_c114_strategic_synthesis
+import check_post_c115_source_acquisition
 import check_c99_lee_yang_candidate_formation
 import check_c100_jensen_backstep_obstruction
 import check_c103_brownian_semilocal_synthesis
@@ -156,6 +157,7 @@ def main() -> None:
     check_post_c111_suzuki_tail_selection.main()
     check_post_c112_compensated_half_parameter.main()
     check_post_c114_strategic_synthesis.main()
+    check_post_c115_source_acquisition.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

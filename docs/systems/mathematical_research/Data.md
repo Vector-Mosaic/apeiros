@@ -192,6 +192,21 @@ revival conditions. The campaign slot remains idle and contains no Campaign
 020 data; the next bounded action is source acquisition, not another local
 derivation.
 
+The post-C-115 source-acquisition pass adds C-116, CE-109 through CE-111,
+seven primary-source records, and one target-refinement receipt. C-116 stores
+the exact signed convolution exponential, Cauchy-resolvent Gram, positive
+half-line tail decomposition, Hardy-space normal form, and conditional
+zero-free-half-plane implication for the C-115 energy. CE-109 excludes only a
+full unrestricted coefficient-`l2` log-ratio embedding; CE-110 excludes only
+treating the literal positive-horizon convolution exponential as a positive
+Levy or QID law (the degenerate `T=0` measure is `delta_0`);
+and CE-111 excludes only generic control from input `H^{-1}` norm alone. The
+actual theta-source family remains unclassified. Primary-source screens found
+no theorem satisfying the common-frequency, direct-Hankel, Weil/Suzuki,
+Weyl/canonical-system, Nyman--Beurling, or boundary-hook revival conditions.
+Those programs remain dormant rather than false, and no Campaign 020 data is
+created.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
