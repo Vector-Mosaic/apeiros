@@ -95,6 +95,12 @@ exhaustion, and CE-097 for association/MTP2 of the first raw tilted Gamma
 block. Three new primary-source records ground the Pitman--Yor excursion
 decomposition and the audited Suzuki canonical-system comparison. No C-22
 compression, Hankel sign, or theorem-DAG edge is added.
+The post-C-106 discriminator adds C-107's exact weighted matching variance,
+the multiplier bridge between the orbit and weighted-unitary projections, and
+the source anti-orbit carrier. CE-098 records four literal weighted-swap
+mechanism exclusions at exact scope. These records add no C-22 sign; the
+broader spatially nonlocal and operator-valued path branch remains dormant and
+revivable.
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

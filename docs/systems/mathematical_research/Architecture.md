@@ -705,18 +705,22 @@ exhaustion; and CE-097 excludes only association/MTP2 of the first raw
 critically tilted Gamma block. Bare canonical omega monotonicity pauses without
 a rigorous counterexample gate.
 
-C-106 supplies the selected new source architecture. The canonical C-02 law
-is lifted to two stopped `BES(3)` paths with the mandatory `S^(1/4)` coupling.
+C-106/C-107 supply the stopped-path architecture. The canonical C-02 law is
+lifted to two stopped `BES(3)` paths with the mandatory `S^(1/4)` coupling.
 Across two independent draws, the right-half cross-swap is quasi-invariant;
-its exact likelihood ratio produces a self-adjoint unitary involution and a
-separate orbit conditional-expectation projection. Their complementary
-operators are positive before either C-22 sign is assumed. No C-22 compression
-is known.
+its exact likelihood ratio produces a self-adjoint unitary, an orbit
+conditional expectation, their exact multiplier bridge, and a weighted
+binary matching-variance form. A source-defined anti-orbit carrier embeds any
+separable Hilbert space isometrically in the complementary sector without
+assuming either C-22 sign.
 
-The next bounded serial unit is the explicit-intertwiner reconstruction
-`P_epsilon ?= J_epsilon^*(I-C)J_epsilon` on the canonical core, with
-`J_epsilon` prescribed from the ordered paths and the existing C-21/C-22
-interval-reflection maps before kernel comparison. The weighted-unitary
-sectors are secondary orientations only if forced by reconstruction. Campaign
-019 remains idle until both grade identities are explicit and survive the
-constant, `Q=x`, normalization, invariant-splice, and domain gates.
+CE-098 shows why that positive carrier is not itself the missing mechanism.
+Assignment-diagonal atom lifts stay local in the C-22 coordinate, bounded
+linear pure grade-zero defect pullbacks kill the constant, bounded linear
+zero-mode-discarding grade-one pullbacks kill `Q=x`, and the first affine
+carrier retains a forced positive `K_epsilon^2/4` reserve. The broader
+weighted-swap architecture is dormant, not false. It can revive only through
+an independently theta/BES-derived
+nonlocal cross-sector response that retains the odd zero mode and reconstructs
+both complete kernels without a target-derived square root. Campaign 019
+remains idle.

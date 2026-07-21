@@ -368,6 +368,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   orbit-projection matrices exactly. It does not verify the Brownian/BES(3)
   path-law literature input, construct either C-22 intertwiner, prove either
   complete channel sign, or prove a theorem-DAG edge.
+- `check_post_c106_weighted_swap_discriminator.py` checks C-107's generic
+  two-point orbit bridge, source anti-orbit carrier, affine `K^2/4` reserve,
+  scalar-Gram boundary, assignment-diagonal locality, and the constant/`Q=x`
+  feature normalizations exactly. It does not derive the path law, certify the
+  strict theta-kernel inequalities, construct either C-22 compression, prove
+  either complete channel sign, or prove a theorem-DAG edge.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum
