@@ -179,6 +179,19 @@ the one-cell theorem are preserved inside the receipt and claim boundaries,
 not converted into a post-hoc permanent exclusion. The active campaign slot is
 idle and contains no Campaign 020 data.
 
+The post-C-114 strategic synthesis adds C-115, CE-108, two primary-source
+records, and one audit receipt. C-115 stores the exact weighted dyadic-shell
+criterion for fixed-parameter UCHE, the automatic far-tail estimate, and the
+Rankin--Montgomery--Vaughan moving-core localization. CE-108 excludes only
+uniform classical BMOA for the actual source family. It does not classify
+UCHE, a derivative-Carleson formulation for the continuum component, or any
+weighted or source-specific substitute. The
+common-frequency core child and the independently screened direct-Hankel,
+Weil/Suzuki, and Weyl/canonical-system programs are dormant under explicit
+revival conditions. The campaign slot remains idle and contains no Campaign
+020 data; the next bounded action is source acquisition, not another local
+derivation.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
