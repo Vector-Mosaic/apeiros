@@ -416,6 +416,11 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   coefficients, archimedean origin slope, and CE-106's exponential-weight
   boundary. It does not prove ST2, a signed global cancellation estimate,
   either Hankel sign, the Stieltjes bridge, or RH.
+- `check_post_c112_compensated_half_parameter.py` checks C-113's critical-
+  gauge source algebra, explicit cumulative constant, rigorous first-prime
+  sign change, CE-107 finite-data source transform, theta-one convolution
+  square, and sharp finite-source transform. It does not prove UCHE for
+  `0<c<=1/2`, ST2, either Hankel sign, the Stieltjes bridge, or RH.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum

@@ -159,6 +159,16 @@ componentwise triangle and standard fixed-exponential global absolute-`q`
 convolution majorants for `0<epsilon<=1/2`. Signed global
 cancellation and the complete `K_2` tail remain unclassified.
 
+The post-C-112 pass adds C-113, scoped CE-107, the Johnston--Yang PNT source,
+and one target-refinement receipt. C-113 stores the critical cumulative source,
+its explicit limiting constant and integrable remainder, the compensated
+renewal identity, the separately constructed theta-one boundary half-kernel,
+the exact convolution square, and finite-source Plancherel energies. The
+uniform energy record is proved only for `c>1/2`; the difficult range is stored
+as an unproved candidate, never as a claim conclusion. CE-107 stores only the
+first-prime sign obstruction and a generic finite-source-data insufficiency
+class. Complete theta arithmetic and UCHE remain unclassified.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

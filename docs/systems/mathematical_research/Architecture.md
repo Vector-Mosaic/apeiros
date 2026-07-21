@@ -782,3 +782,14 @@ componentwise-absolute and absolute-source estimates at the required
 abscissa. The selected child must instead derive cancellation before absolute
 values. Campaign 019 remains idle until one independently source-defined local
 cancellation estimate survives preliminary falsification.
+
+C-113 performs that cancellation-first pass. At the critical gauge, the gamma
+continuum and prime-power source have an explicit cumulative whose centered
+remainder is integrable with every polynomial moment; this yields an exact
+compensated renewal identity but no coercive sign. A separate theta-parameter
+factorization constructs a causal boundary half-kernel with `K_2=K_1*K_1` and
+sharp finite-source `L2` energies. The uniform energy is proved only for
+`c>1/2`; `0<c<=1/2` remains the proposed Campaign 019 discovery target.
+CE-107 excludes one-sign scalar cumulative use and generic finite-feature
+closure only. The theorem DAG and all prior dormant-route boundaries remain
+unchanged.
