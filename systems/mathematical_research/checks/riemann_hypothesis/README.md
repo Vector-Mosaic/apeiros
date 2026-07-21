@@ -353,6 +353,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   and trace-orientation model, and the minimal probe's unique prime-2
   correlation. The primary-source infinite-dimensional theorems and the sign
   of the Q=3 defect remain written mathematics.
+- `check_c105_q3_certificate_framework.py` certifies the explicit rational
+  prolate filter in operator and trace norm below `6e-23`, including every
+  rational-root head leakage and the complete source tail. It also checks
+  finite exact models of the compact-interior polynomial-filter identity and
+  the correctly oriented inverse-Gram positive-trace theorem, plus the exact
+  six-bump support, transform-zero, norm, and prime-autocorrelation ledger. It
+  does not select a continuum trial span, compute the semilocal trace for that
+  span, determine a defect sign, or prove a theorem-DAG edge.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum
