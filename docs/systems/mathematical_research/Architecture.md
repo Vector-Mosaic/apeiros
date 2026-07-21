@@ -789,7 +789,7 @@ remainder is integrable with every polynomial moment; this yields an exact
 compensated renewal identity but no coercive sign. A separate theta-parameter
 factorization constructs a causal boundary half-kernel with `K_2=K_1*K_1` and
 sharp finite-source `L2` energies. The uniform energy is proved only for
-`c>1/2`; `0<c<=1/2` remains the proposed Campaign 019 discovery target.
+`c>1/2`; `0<c<=1/2` is the frozen Campaign 019 discovery target.
 CE-107 excludes one-sign scalar cumulative use and generic finite-feature
 closure only. The theorem DAG and all prior dormant-route boundaries remain
 unchanged.
