@@ -468,6 +468,16 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   mixed-component coefficient. It does not prove the complete theta tail is RR5,
   the mixed `J_p` candidate, an all-order coefficient theorem, either Hankel
   sign, the Stieltjes bridge, or RH.
+- `check_post_c126_jp_certificate.py` rigorously certifies C-127's strict
+  mixed `J_p` inequalities for `2<=p<=5` on the complete domain
+  `s>=x>=0`. It checks the exact gamma-endpoint gap polynomials, all
+  one-component coefficients, 40,800 directed compact Taylor enclosures with
+  explicit derivative tails, the normalized far-ray cofactor-error bound,
+  and CE-123's two negative labeled `J_5` packages. Together with C-126 and
+  Nuttall's independently audited sufficient criterion, this proves the
+  complete first-tail kernel is `RR5`. It proves no strict `k=4` coefficient
+  endpoint, one-sided coefficient prefix, order above five, Hankel sign,
+  Stieltjes bridge, or RH.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

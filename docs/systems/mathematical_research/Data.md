@@ -308,10 +308,23 @@ fifth Wronskian or the corresponding near-diagonal first-tail density to be
 pointwise nonnegative. CE-121 excludes only ordinary scalar multiplicative
 total-positivity closure of C-126's density. CE-122 excludes only
 coefficientwise-positive homogeneous component expansion at the first
-two-component fifth-order origin package. The complete first-tail `RR5`
-statement remains open. Its mixed complete-local/single-remote `J_p`
-inequality is the selected serial target; it creates no Campaign 020 data and
-moves no theorem-DAG edge.
+two-component fifth-order origin package. At that checkpoint the complete
+first-tail `RR5` statement remained open and its mixed complete-local/single-
+remote `J_p` inequality became the selected serial target. The following
+post-C-126 pass resolves that finite-order target.
+
+The post-C-126 mixed-column pass adds C-127, CE-123, one rigorous checker,
+and one audit receipt. C-127 proves the strict asymmetric inequalities
+`epsilon_p J_p(x,s)>0` for `2<=p<=5` and `s>=x>=0` by a global gamma-endpoint
+reduction, 40,800 directed compact Taylor enclosures, and a complete
+first-component-dominance estimate on the far ray. C-126 then sums these
+strict signs to the complete first tail, and Nuttall's sufficient criterion
+proves `K_1(u,v)=Psi_1(u+v)` is `RR5`. C-124 consequently supplies the
+fifth-order coefficient tail nonnegatively, including the non-strict `k=4`
+endpoint. CE-123 excludes only tuplewise-positive individually labeled local
+columns inside `J_5`; the aggregate theorem remains positive. The exact next
+serial target is strict `D(k,5)>0` for `0<=k<=4`. This finite-order result
+creates no Campaign 020 data and moves no theorem-DAG edge.
 
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
