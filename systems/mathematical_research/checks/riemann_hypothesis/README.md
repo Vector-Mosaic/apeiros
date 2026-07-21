@@ -496,8 +496,18 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   two through four, every omitted Gaussian tail, and a normalized cofactor-
   error proof on `Q>=25`. Together with C-127 and Nuttall's audited sufficient
   criterion, this proves the complete first-tail kernel is `RR6`. It proves no
-  order-six coefficient boundary, order above six, Hankel sign, Stieltjes
-  bridge, or RH.
+  order-six coefficient boundary by itself, order above six, Hankel sign,
+  Stieltjes bridge, or RH; the separate C-130 checker supplies the order-six
+  coefficient closure.
+- `check_post_c129_sixth_order_boundary.py` certifies C-130's complete strict
+  order-six consecutive-coefficient result. It checks the zero-padded
+  canonical scaling, exact C-124 threshold/orientation, and dual Jacobi--Trudi
+  reduction; encloses `A_0` through `A_10` with explicit left, omitted-theta,
+  and superexponential-right error ledgers; and evaluates every `D(k,6)` for
+  `0<=k<=5` through direct Arb, exact expanded-polynomial, and reciprocal-dual
+  routes. The strict `k>=6` composition remains a separately audited analytic
+  proof. This checker proves no order above six, all-order coefficient
+  theorem, Hankel sign, Stieltjes bridge, or RH.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
