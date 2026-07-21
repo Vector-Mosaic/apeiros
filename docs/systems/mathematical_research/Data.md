@@ -264,6 +264,23 @@ and quasi-Hermitian theorems; none supplies the missing theta symmetrizer. The
 Hedenmalm and boundary-hook subtrees are dormant under explicit revival
 conditions, no Campaign 020 data exists, and no theorem-DAG edge changes.
 
+The post-C-121 strategic-synthesis pass adds C-122, five primary-source
+records, and one target-refinement receipt. C-122 stores the exact positive
+normalization between the ordinary xi coefficients in arXiv:2607.16795v1 and
+the canonical coefficients of `h`, the resulting consecutive-Toeplitz-minor
+sign transfer, the fixed-center interpretation of the paper's q-Pascal
+comparison semigroup, the exact first centered defect, and its directed
+actual-theta `k=1` enclosure. The paper's reported uniform tail theorem is
+literature provenance only because its computer-assisted ancillary suite was
+not present in the retrieved source package and was not independently rerun.
+
+The same receipt stores the bounded coefficient, spectral, and arithmetic
+transfer audit. It leaves every prior exclusion at exact scope, keeps the
+boundary-hook, metric, canonical-system, and common-frequency routes dormant,
+and selects one bounded serial coefficient-critical-wedge source-cancellation
+formation pass. No new counterexample record or Campaign 020 data is created,
+and no theorem-DAG edge changes.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

@@ -445,6 +445,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   autocorrelation monotonicity, the half-period sine argument, endpoint-domain
   completeness, a different positive metric, either Hankel sign, the
   Stieltjes bridge, or RH.
+- `check_post_c121_strategic_synthesis.py` checks C-122's representative exact
+  canonical coefficient-minor rescaling, a rational fixed-center q-Pascal
+  bidiagonal step, the centered-defect and C-100 ratio algebra, and the
+  directed actual-theta `H_(1,2)>0` enclosure. It does not reproduce the
+  primary paper's missing ancillary certificate suite, verify its uniform
+  analytic tail theorem, propagate into the critical wedge, prove all
+  Toeplitz minors, either Hankel sign, the Stieltjes bridge, or RH.
 - `diagnose_c104_q3_semilocal.py` uses three odd periodic log grids and
   floating SVD constraints to reproduce a negative finite-model approximation
   to an intended legal 17-common-bump triple-zero family. Its exact continuum
