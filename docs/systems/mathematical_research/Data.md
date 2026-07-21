@@ -320,11 +320,23 @@ reduction, 40,800 directed compact Taylor enclosures, and a complete
 first-component-dominance estimate on the far ray. C-126 then sums these
 strict signs to the complete first tail, and Nuttall's sufficient criterion
 proves `K_1(u,v)=Psi_1(u+v)` is `RR5`. C-124 consequently supplies the
-fifth-order coefficient tail nonnegatively, including the non-strict `k=4`
-endpoint. CE-123 excludes only tuplewise-positive individually labeled local
-columns inside `J_5`; the aggregate theorem remains positive. The exact next
-serial target is strict `D(k,5)>0` for `0<=k<=4`. This finite-order result
-creates no Campaign 020 data and moves no theorem-DAG edge.
+fifth-order coefficient tail nonnegatively. CE-123 excludes only tuplewise-
+positive individually labeled local columns inside `J_5`; the aggregate
+theorem remains positive. The following post-C-127 pass closes the remaining
+strict coefficient boundary.
+
+The post-C-127 coefficient-closure pass adds C-128, CE-124, one rigorous
+checker, and one audit receipt. C-128 proves `D(k,5)>0` for every integer
+`k>=0`: C-124/C-127 give a strict positive-compound tail for `k>=5`, while
+directed complete-theta moment enclosures certify `k=0,...,4`. The exact dual
+Jacobi--Trudi identity records the finite boundary structurally without
+pretending it supplies positivity by itself. CE-124 shows that the literal
+uniform complete-local/single-remote `J_6` extension is false at the actual
+remote component `n=2`, while a positive complete origin `W_6` discriminator
+leaves signed cross-component cancellation open. The selected serial target
+is therefore the explicit sixth-order first-component dominance inequality,
+not another local boundary rewrite. This remains finite-order, creates no
+Campaign 020 data, and moves no theorem-DAG edge.
 
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A

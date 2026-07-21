@@ -58,6 +58,7 @@ import check_post_c121_strategic_synthesis
 import check_post_c122_coefficient_critical_wedge
 import check_post_c123_nuttall_tail_source
 import check_post_c126_jp_certificate
+import check_post_c127_fifth_order_boundary
 import check_c99_lee_yang_candidate_formation
 import check_c100_jensen_backstep_obstruction
 import check_c103_brownian_semilocal_synthesis
@@ -172,6 +173,7 @@ def main() -> None:
     check_post_c122_coefficient_critical_wedge.main()
     check_post_c123_nuttall_tail_source.main()
     check_post_c126_jp_certificate.main()
+    check_post_c127_fifth_order_boundary.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

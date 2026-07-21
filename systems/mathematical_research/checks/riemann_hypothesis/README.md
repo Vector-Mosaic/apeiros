@@ -475,9 +475,20 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   explicit derivative tails, the normalized far-ray cofactor-error bound,
   and CE-123's two negative labeled `J_5` packages. Together with C-126 and
   Nuttall's independently audited sufficient criterion, this proves the
-  complete first-tail kernel is `RR5`. It proves no strict `k=4` coefficient
-  endpoint, one-sided coefficient prefix, order above five, Hankel sign,
-  Stieltjes bridge, or RH.
+  complete first-tail kernel is `RR5`. This checker alone proves no strict
+  `k=4` coefficient endpoint, one-sided coefficient prefix, order above five,
+  Hankel sign, Stieltjes bridge, or RH; the separate C-128 checker supplies the
+  order-five coefficient closure.
+- `check_post_c127_fifth_order_boundary.py` certifies C-128's complete strict
+  order-five consecutive-coefficient result. It checks the zero-padded
+  canonical scaling and dual Jacobi--Trudi reduction, encloses `A_0` through
+  `A_8` from the complete theta integral with explicit endpoint,
+  theta-component, and superexponential-tail errors, and evaluates every
+  `D(k,5)` for `0<=k<=4` by two directed routes. It also certifies CE-124's
+  negative actual `n=2` normalized `J_6` package and a positive aggregate
+  origin `W_6` discriminator. The checker does not prove the written strict
+  C-124/C-127 tail composition, `RR6`, any order above five, either Hankel
+  sign, the Stieltjes bridge, or RH.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
