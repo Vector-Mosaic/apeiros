@@ -543,6 +543,15 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   tails, and integrated incomplete-gamma bounds. It proves no all-`Q`
   second-tail sign, `RR8`, `D(k,8)`, all-order theorem, either Hankel sign,
   the Stieltjes bridge, or RH.
+- `check_post_c134_second_tail_global.py` certifies C-135's complete all-`Q`
+  second-tail eighth Wronskian sign. It combines 165 rigorous whole-cell
+  Taylor enclosures on `[pi,pi+55]` with an overlapping `Q>=58` symbolic
+  one-component expansion, complete analytic remainders, and all 255
+  nonempty normalized theta-tail column subsets. The checker passed
+  independent 180- and 240-digit audits. The separately audited C-133,
+  Nuttall, and C-124 interfaces compose this finite sign to second-tail `RR8`
+  and strict `D(k,8)>0` only for `k>=8`; the eight boundary cases, every
+  higher order, both Hankel ladders, the Stieltjes bridge, and RH remain open.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

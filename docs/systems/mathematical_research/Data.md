@@ -408,6 +408,15 @@ pointwise or componentwise-positive implementations. The all-`Q` integrated
 sign remains an unproved serial target. No Campaign 020 or RH-facing DAG data
 is created.
 
+The post-C-134 construction adds C-135, one complete-ray checker, and one audit
+receipt. C-135 stores the strict all-`Q` second-tail eighth Wronskian sign, its
+finite `RR8` composition, and strict `D(k,8)>0` for `k>=8`. The checker stores
+165 compact whole-cell certificates plus a complete overlapping far-ray
+certificate with every analytic and theta-tail remainder. It does not store or
+infer the eight coefficient-boundary signs, any higher order, either complete
+logarithmic Hankel ladder, the Stieltjes bridge, or RH. No counterexample,
+Campaign 020, or RH-facing DAG record is added.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
