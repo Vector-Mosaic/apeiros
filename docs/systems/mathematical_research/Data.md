@@ -417,6 +417,25 @@ infer the eight coefficient-boundary signs, any higher order, either complete
 logarithmic Hankel ladder, the Stieltjes bridge, or RH. No counterexample,
 Campaign 020, or RH-facing DAG record is added.
 
+The post-C-135 closure adds C-136, one directed boundary checker, and one audit
+receipt. C-136 stores strict `D(k,8)>0` for every integer `k>=0`: C-124/C-135
+supply `k>=8`, while directed `A_0` through `A_14` moment balls and five exact
+determinant routes certify `0<=k<=7`. Two independent source integrations use
+different variables, component cutoffs, partitions, and determinant algorithms
+and reproduce all eight signs. The record is finite-order only; it does not
+store an order-nine sign, an all-order coefficient theorem, either logarithmic
+Hankel ladder, the Stieltjes bridge, or RH. No counterexample, Campaign 020, or
+RH-facing DAG record is added.
+
+The post-C-136 discriminator adds C-137, scoped CE-127, one directed checker,
+and one audit receipt. C-137 stores the exact order-nine sequence
+`(T_2,-T_1,S_0,...,S_14)` and complete-source signs showing that
+`B(Q)^(-9)W_9[Psi_2](x_Q)` changes sign. CE-127 excludes only the literal
+complete-second-tail `K_2 in RR9` continuation. It does not store or infer a
+sign for `D(k,9)`, any third-or-later tail, an all-order coefficient theorem,
+either logarithmic Hankel ladder, the Stieltjes bridge, or RH. Campaign 020 and
+the RH-facing DAG remain unchanged.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

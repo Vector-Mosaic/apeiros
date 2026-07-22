@@ -552,6 +552,22 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   Nuttall, and C-124 interfaces compose this finite sign to second-tail `RR8`
   and strict `D(k,8)>0` only for `k>=8`; the eight boundary cases, every
   higher order, both Hankel ladders, the Stieltjes bridge, and RH remain open.
+- `check_post_c135_eighth_order_boundary.py` certifies C-136's eight remaining
+  zero-padded coefficient determinants `D(k,8)>0` for `0<=k<=7`. It computes
+  directed theta-moment balls through `A_14`, retains left, omitted-index, and
+  right-tail errors, and requires agreement and strict positivity from direct,
+  transposed, subset-DP, exact expanded-polynomial, and dual Jacobi--Trudi
+  evaluations. Combined with the separately audited C-124/C-135 tail, this
+  closes order eight for every center only. It proves no order nine, all-order
+  coefficient theorem, Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c136_order_nine_discriminator.py` certifies C-137 and CE-127.
+  It builds the exact sequence `(T2,-T1,S0,...,S14)`, retains theta components
+  one through eight, encloses every later component, and evaluates the ninth
+  Wronskian by Arb LU and division-free subset DP. Strict positive values on
+  both sides of a strict negative `Q=109/27` witness prove that the complete
+  second-tail ninth Wronskian changes sign and exclude only literal `K_2 in
+  RR9`. The checker determines no `D(k,9)`, later tail, all-order theorem,
+  Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

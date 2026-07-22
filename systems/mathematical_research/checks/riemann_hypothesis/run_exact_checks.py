@@ -66,6 +66,8 @@ import check_post_c131_seventh_order_boundary
 import check_post_c132_eighth_order_transition
 import check_post_c133_second_tail_synthesis
 import check_post_c134_second_tail_global
+import check_post_c135_eighth_order_boundary
+import check_post_c136_order_nine_discriminator
 import check_c99_lee_yang_candidate_formation
 import check_c100_jensen_backstep_obstruction
 import check_c103_brownian_semilocal_synthesis
@@ -188,6 +190,8 @@ def main() -> None:
     check_post_c132_eighth_order_transition.main()
     check_post_c133_second_tail_synthesis.main()
     check_post_c134_second_tail_global.main()
+    check_post_c135_eighth_order_boundary.main()
+    check_post_c136_order_nine_discriminator.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()
