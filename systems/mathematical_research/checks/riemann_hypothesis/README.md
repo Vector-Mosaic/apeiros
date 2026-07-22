@@ -536,6 +536,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   argument therefore excludes complete first-tail `RR8`. It does not
   determine `D(k,8)`, any higher iterated tail, either Hankel sign, the
   Stieltjes bridge, or RH.
+- `check_post_c133_second_tail_synthesis.py` certifies C-134's two frozen
+  second-tail order-eight signs and CE-126's raw local/componentwise
+  obstruction witnesses. It checks the exact one-column orientation,
+  two-remote source factor, `Y` Jacobian, derivative range, complete theta
+  tails, and integrated incomplete-gamma bounds. It proves no all-`Q`
+  second-tail sign, `RR8`, `D(k,8)`, all-order theorem, either Hankel sign,
+  the Stieltjes bridge, or RH.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

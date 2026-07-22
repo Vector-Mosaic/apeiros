@@ -397,6 +397,17 @@ The next serial data target is therefore the exact two-remote-column allocation
 and remaining order-eight sign for the second tail `Psi_2`. No Campaign 020 or
 RH-facing DAG data is created.
 
+The post-C-133 synthesis pass adds C-134, scoped CE-126, one rigorous checker,
+and one audit receipt. C-134 stores the exact one-column, two-remote, and
+ordered double-Phi representations of `W_8[Psi_2]`, including complete
+convergence hypotheses. Directed complete-theta and integrated incomplete-
+gamma bounds certify the positive target sign at `Q=pi` and exact `Q=9/2`.
+CE-126 stores the distinct negative/positive raw-density witnesses and the
+opposite-sign labeled-component witnesses; its scope excludes only raw
+pointwise or componentwise-positive implementations. The all-`Q` integrated
+sign remains an unproved serial target. No Campaign 020 or RH-facing DAG data
+is created.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
