@@ -606,6 +606,15 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   arbitrary-order dominated asymptotic remains a written proof, and the
   checker proves no global `RR_r`, critical-depth law, boundary theorem,
   order-ten sign, Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c141_mixed_tail_boundary.py` certifies the finite algebra behind
+  C-142's mixed-tail continuation: negative-integer traces and zero padding,
+  row reversal through order six, the even Vandermonde and factorials through
+  order four, and forced-zero quotient normalization through order six. It
+  also gives directed complete-source Arb certificates for CE-131's opposite
+  signed-order origin orientation and strict negative `r=4,k=0` interior
+  pointwise integrand. The arbitrary-order distributional/Andreief statements
+  remain written proofs, and no determinant sign, all-order theorem, Hankel
+  ladder, Stieltjes bridge, or RH follows.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

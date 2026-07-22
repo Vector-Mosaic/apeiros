@@ -476,6 +476,21 @@ theta-specific non-exclusions. The surviving distributional identity
 `<I_s,Psi_m>=Psi_(m+s)` is recorded only as a serial target-formation
 interface. Campaign 020 and the RH-facing DAG remain unchanged.
 
+The post-C-141 pass adds C-142, scoped CE-131, one exact checker, and one audit
+receipt. C-142 stores the entire Riemann--Liouville distribution family, safe
+full-orthant exterior pairing, classical one-simplex mixed-tail identity,
+exact zero padding, and forced-zero quotient ledger. CE-131 stores two
+complete-source directed actual-theta witnesses excluding pointwise classical-
+integrand positivity and uniform favorable signed-order orientation only. The
+coefficient program and bare aggregate `P0/P1` Gram request are dormant rather
+than false, with explicit revival conditions. The next bounded data-producing
+action is a text-first audit of the all-degree coefficient estimate and zero-
+free saddle continuation in the reported uniform cubic-wedge source. Its
+advertised ancillary certificate suite is absent from the retrieved source
+package, so no source theorem is promoted. Canonical state now contains 143
+claims, 131 counterexample records, 108 audit receipts, 88 source records, and
+five unchanged theorem-DAG edges. No Campaign 020 data is created.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

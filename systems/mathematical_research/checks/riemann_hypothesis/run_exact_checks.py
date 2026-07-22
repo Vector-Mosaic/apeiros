@@ -73,6 +73,7 @@ import check_post_c138_fourth_tail_global
 import check_post_c139_ninth_order_boundary
 import check_post_c139_ninth_order_boundary_independent
 import check_post_c140_order_raising_synthesis
+import check_post_c141_mixed_tail_boundary
 import check_c99_lee_yang_candidate_formation
 import check_c100_jensen_backstep_obstruction
 import check_c103_brownian_semilocal_synthesis
@@ -202,6 +203,7 @@ def main() -> None:
     check_post_c139_ninth_order_boundary.main()
     check_post_c139_ninth_order_boundary_independent.main()
     check_post_c140_order_raising_synthesis.main()
+    check_post_c141_mixed_tail_boundary.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()
