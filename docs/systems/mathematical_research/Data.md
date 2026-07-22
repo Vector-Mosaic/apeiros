@@ -514,7 +514,7 @@ bounded data-producing action is the Gate C source audit.
 
 The post-C-144 source audit adds corrected C-145, scoped CE-133, one exact
 checker, and one audit receipt without adding a source record. C-145 stores
-strict `D(r,k)>0` for every `r>=2` and `k>=10^18 r^3`; CE-133 excludes only
+strict `D_(r,k)>0` for every `r>=2` and `k>=10^18 r^3`; CE-133 excludes only
 the under-scoped centered-expansion and response-calculus readings. The
 corrected wedge, diagonal orientation, directed nonlinear envelope, and sign
 assembly are independently reconstructed. The complementary critical cone,

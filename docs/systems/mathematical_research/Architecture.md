@@ -861,7 +861,7 @@ C-145 now verifies the corrected Gate C assembly and the uniform cubic far-
 tail theorem
 
 ```text
-D(r,k)>0  for every r>=2 and k>=10^18 r^3.
+D_(r,k)>0  for every r>=2 and k>=10^18 r^3.
 ```
 
 The proof uses C-143 and C-144 only in their corrected domains. CE-133 records
