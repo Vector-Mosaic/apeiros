@@ -508,6 +508,15 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   routes. The strict `k>=6` composition remains a separately audited analytic
   proof. This checker proves no order above six, all-order coefficient
   theorem, Hankel sign, Stieltjes bridge, or RH.
+- `check_post_c130_seventh_order_dominance.py` certifies C-131's exact
+  seventh-order allocation and strict first-component dominance for every
+  `Q>=pi`. It uses 100 whole-cell directed Taylor certificates on
+  `[pi,pi+31]`, corrected `Q^48 u^21` normalization on `Q>=34`, exact dominant
+  theta indices, complete omitted-index tails, and both incomplete-gamma
+  endpoints. The compact and far regions overlap. The checker itself stops
+  before the separately audited composition to the complete seventh
+  Wronskian and `RR7`; it proves no order-seven coefficient theorem, Hankel
+  sign, Stieltjes bridge, or RH.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

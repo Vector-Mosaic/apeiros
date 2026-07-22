@@ -362,6 +362,17 @@ finite coefficient order. The next bounded discriminator is whether C-129's
 arithmetic-dominance mechanism survives at the complete seventh Wronskian;
 no Campaign 020 data or RH-facing theorem-DAG edge is created.
 
+The post-C-130 dominance pass adds C-131, one rigorous checker, and one audit
+receipt. It derives the exact seventh-order complete-local / single-remote
+ledger using `S_0,...,S_11`, `P_0,...,P_5`, and `epsilon_7=-1`. A 100-cell
+directed Taylor certificate proves strict first-component dominance on
+`pi<=Q<=pi+31`; exact `Q^48 u^21` normalization and a complete cofactor-tail
+bound prove the same dominance on `Q>=34`. The regions overlap, so C-131
+proves the complete seventh Wronskian sign and, through the previously audited
+Nuttall interface and lower signs, complete first-tail `RR7`. It creates no
+coefficient-order-seven, higher-order, Hankel, Stieltjes, campaign, or
+RH-facing DAG data.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
