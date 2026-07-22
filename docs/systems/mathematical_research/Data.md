@@ -531,11 +531,25 @@ C-146 stores a correct conditional Hermite--Genocchi composition but has
 `conditional_only` chain status because CE-135 certifies an actual-theta
 negative point at `r=5,k=3,y=3`. CE-134 separately stores the exact generic
 curvature-plus-far-tail counterexample. Neither record decides a weighted
-Hermite--Genocchi average or an actual xi determinant. Canonical state now
-contains 147 claims, 135 counterexample records, 112 audit receipts, 89 source
-records, and five unchanged theorem-DAG edges. No Campaign 020 data is
-created; the next bounded data-producing action is the diagonal integer-tail
-discriminator `-W_10[Psi_6](x)>0` for `x>=0`.
+Hermite--Genocchi average or an actual xi determinant. At that checkpoint
+canonical state contained 147 claims, 135 counterexample records, 112 audit
+receipts, 89 source records, and five unchanged theorem-DAG edges. No Campaign
+020 data was created; the next bounded data-producing action at that checkpoint
+was the diagonal integer-tail discriminator `-W_10[Psi_6](x)>0` for `x>=0`.
+
+The post-C-146 construction adds C-147, one exact complete-ray checker, and
+one audit receipt without adding a counterexample or source record. C-147
+stores the complete sixth-tail tenth-Wronskian sign, `K_6 in RR10`, strict
+`D(k,10)>0` for `k>=12`, and the elementary zero-padded sign
+`D(0,10)=A_0^10>0`. It also stores the exact non-inference that `k=1,...,11`,
+every higher order, both Hankel ladders, Stieltjes, and RH remain open. The
+all-depth diagonal law is attention-paused with a uniform-theorem-plus-prefix
+revival trigger; no false or counterexample record is created. Canonical state
+now contains 148 claims, 135 counterexample records, 113 audit receipts, 89
+source records, and five unchanged theorem-DAG edges. No Campaign 020 data is
+created; the next bounded data-producing action is target formation for the
+joint large-`(r,k)` saddle structure in C-142's complete ordered-simplex
+identity.
 
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A

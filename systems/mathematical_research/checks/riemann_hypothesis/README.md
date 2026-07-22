@@ -642,6 +642,16 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   and right tails. It does not decide the weighted Hermite--Genocchi average,
   any unresolved coefficient determinant, either Hankel ladder, Stieltjes, or
   RH.
+- `check_post_c146_diagonal_tail_order_ten.py` certifies C-147's complete-ray
+  sixth-tail tenth-Wronskian sign. It combines 635 exact rational whole-cell
+  Taylor certificates through `pi+125` with an overlapping `Q>=128` theorem
+  using a 64-term Volterra ledger, the exact degree-418 determinant of
+  valuation 45, the determinant-one Pascal congruence, and all 1023 nonempty
+  perturbed-column subsets. Separately audited one-column inheritance,
+  Nuttall, and C-124 interfaces give `K_6 in RR10` and strict `D(k,10)>0` for
+  `k>=12`; zero padding gives `D(0,10)>0`. The eleven centers `1<=k<=11`,
+  every higher order, both Hankel ladders, the Stieltjes bridge, and RH remain
+  open.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

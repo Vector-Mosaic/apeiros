@@ -902,3 +902,30 @@ all-order architecture: even the full pattern would leave a linearly growing
 zero-padded coefficient prefix. Aggregate, boundary-hook, and adjacent-center
 routes remain dormant under their existing revival triggers. Campaign 020
 does not exist, and the RH-facing theorem DAG is unchanged.
+
+### Current post-C-146 branch boundary
+
+C-147 closes the first unseen diagonal discriminator at one fixed order. Its
+general one-column identity transfers strict lower Wronskian signs through a
+tail integration, while its order-ten sign comes from an overlapping 635-cell
+compact certificate and exact far-ray determinant theorem. With both parts of
+C-139 and Nuttall's audited criterion, this gives `K_6 in RR10`; C-124 gives
+strict `D(k,10)>0` only for `k>=12`. Zero padding gives `D(0,10)>0`, leaving
+the nontrivial prefix `1<=k<=11` open.
+
+The architectural lesson is bounded. The one-column map is uniform, but the
+sign proof is not: its partition, Taylor degrees, determinant polynomial, and
+far reserve are specific to `(r,m)=(10,6)`. The all-depth diagonal law is
+therefore dormant, not excluded. Its revival requires an explicit theorem
+uniform in tail depth and a separate production rule for every growing
+zero-padded coefficient prefix. Neither another isolated order nor a finite
+boundary closure satisfies that trigger.
+
+The preferred next architecture is orthogonal target formation on C-142's
+complete ordered-simplex coefficient identity in a joint large-`(r,k)`
+scaling. Before any sign claim, it must retain the complete action, all
+interior and boundary saddles, Hessian signatures, origin/collision strata,
+and competing exponential scales. A uniform source-defined dominance gap
+with sign-preserving error would qualify as new leverage; a competing saddle
+or degenerate Hessian is its smallest structural falsifier. Campaign 020
+remains nonexistent and T-001 remains the sole immediate RH-facing target.
