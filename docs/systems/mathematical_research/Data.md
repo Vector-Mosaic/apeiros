@@ -382,6 +382,21 @@ positive-half-line integrations and complete 5,040-permutation sums reproduce
 every sign. Thus C-132 proves `D(k,7)>0` for every integer `k>=0`. It creates
 no order-eight, all-order, Hankel, Stieltjes, campaign, or RH-facing DAG data.
 
+The post-C-132 first-tail transition pass adds C-133, scoped CE-125, one
+rigorous checker, and one audit receipt. Its exact order-eight allocation uses
+`S_0,...,S_13`, `P_0,...,P_6`, and `epsilon_8=+1`. At `Q=pi`, exact parity and
+a complete remote-tail certificate prove strict first-component dominance.
+At exact `Q=9/2`, complete local and remote enclosures instead prove the
+aggregate eighth Wronskian has the wrong sign. The necessary two-sided
+confluent limit therefore proves that the complete first-tail kernel is not
+`RR8`. CE-125 excludes only that fixed-first-tail order-eight composition;
+`D(k,8)`, the second-tail order-eight sign, and every third-or-later tail
+classification remain undetermined. The exact mixed-tail determinant identity
+and C-131 already imply all strict `Psi_2` Wronskian signs through order seven.
+The next serial data target is therefore the exact two-remote-column allocation
+and remaining order-eight sign for the second tail `Psi_2`. No Campaign 020 or
+RH-facing DAG data is created.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

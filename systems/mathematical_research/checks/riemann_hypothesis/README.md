@@ -526,6 +526,16 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   `D(k,7)`, `0<=k<=6`. The strict `k>=7` composition remains a separately
   audited analytic proof. This checker proves no order above seven, all-order
   coefficient theorem, Hankel sign, Stieltjes bridge, or RH.
+- `check_post_c132_eighth_order_transition.py` certifies C-133 and CE-125.
+  It derives the exact complete-local/single-remote order-eight ledger,
+  proves strict first-component dominance at `Q=pi` using exact parity and a
+  complete remote tail, and separately proves the complete eighth Wronskian
+  has the wrong sign at exact `Q=9/2`. The latter certificate retains all
+  local theta tails, the actual incomplete-gamma entries through remote index
+  four, and every omitted remote index. The written exponent-56 confluent
+  argument therefore excludes complete first-tail `RR8`. It does not
+  determine `D(k,8)`, any higher iterated tail, either Hankel sign, the
+  Stieltjes bridge, or RH.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
