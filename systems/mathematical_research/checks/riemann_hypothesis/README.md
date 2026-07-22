@@ -622,6 +622,12 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   counterexample to the unrestricted printed tube lemma. Gate B, Gate C, the
   reported cubic wedge, coefficient boundaries, Hankel ladders, the Stieltjes
   bridge, and RH remain outside this checker's authority.
+- `check_post_c143_michalowski_gate_b.py` certifies representative exact
+  q-Pascal `LDL^T`, auxiliary group, signature-whitening, and all-degree
+  response identities, together with the rational scalar margins behind
+  C-144's written uniform generator proof. It merges duplicate fixed-center
+  algebra with C-122/C-123 and proves no Gate C nonlinear estimate, cubic
+  wedge, coefficient sign, Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

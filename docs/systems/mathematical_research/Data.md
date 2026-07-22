@@ -494,10 +494,23 @@ Gate A tube satisfies the repaired first-sector and geometric-ratio conditions.
 The advertised author certificate suite remains absent, but the promoted
 statement rests on the project's independent reconstruction. Gate B, Gate C,
 the full cubic wedge, the critical coefficient prefix, both Hankel ladders,
-the Stieltjes bridge, and RH remain unproved. Canonical state now contains 144
-claims, 132 counterexample records, 109 audit receipts, 89 source records, and
+the Stieltjes bridge, and RH remain unproved. At that checkpoint canonical
+state contained 144 claims, 132 counterexample records, 109 audit receipts,
+89 source records, and
+five unchanged theorem-DAG edges. No Campaign 020 data was created; the next
+bounded data-producing action at that checkpoint was the Gate B source audit.
+
+The post-C-143 source audit adds C-144, one exact symbolic checker, and one
+audit receipt without adding a counterexample or source record. C-144 stores
+the fixed-center small-generator and all-degree polynomial-response theorem;
+its q-Pascal factorization, auxiliary dilation, and bare whitening are merged
+with C-122/C-123 as duplicate algebra. The source proof's endpoint equality is
+corrected to an inequality while its constants remain valid. Gate C, the full
+cubic wedge, the critical coefficient prefix, both Hankel ladders, the
+Stieltjes bridge, and RH remain unproved. Canonical state now contains 145
+claims, 132 counterexample records, 110 audit receipts, 89 source records, and
 five unchanged theorem-DAG edges. No Campaign 020 data is created; the next
-bounded data-producing action is the Gate B source audit.
+bounded data-producing action is the Gate C source audit.
 
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A

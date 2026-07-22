@@ -834,3 +834,23 @@ exact q-Pascal `LDL^T`, dilation/semigroup, and whitened-generator chain. This
 continues the selected far-tail source audit; it does not revive the dormant
 critical-region coefficient, aggregate `P0/P1`, or boundary-hook programs.
 Campaign 020 remains nonexistent and the RH-facing theorem DAG is unchanged.
+
+### Current post-C-143 branch boundary
+
+C-144 now verifies Gate B's fixed-center small-generator and all-degree
+polynomial-response theorem. The underlying q-Pascal `LDL^T`, auxiliary
+dilation group, and signature whitening are not a new architecture: they are
+the same fixed-center comparison model already bounded by C-122/C-123. The new
+content is a uniform response estimate under `r*(-log q)<=1/64`, valid for
+every polynomial degree. A source-proof equality is corrected to an inequality
+without changing the theorem constant.
+
+This result still does not control the actual centered nonlinear defect, move
+the coefficient center, or handle the zero-padded prefix. It therefore does
+not revive the dormant critical-region coefficient-production, bare aggregate
+`P0/P1`, or boundary-hook programs, and it supplies no canonical Hankel sign.
+
+The active bounded research action is the dependency-ordered Gate C audit:
+centered expansion, weighted Banach algebra, infinite-series response,
+nonlinear majorant, and exact actual-block sign assembly. Campaign 020 remains
+nonexistent and the RH-facing theorem DAG is unchanged.
