@@ -929,3 +929,39 @@ and competing exponential scales. A uniform source-defined dominance gap
 with sign-preserving error would qualify as new leverage; a competing saddle
 or degenerate Hessian is its smallest structural falsifier. Campaign 020
 remains nonexistent and T-001 remains the sole immediate RH-facing target.
+
+### Current post-C-147 branch boundary
+
+C-148 now supplies the first exact positive reserve inside the joint C-142
+architecture. For `k>=r`, the mixed-tail determinant has a balanced two-
+simplex representation. The theta identity `Phi=-(partial+1)B/2` converts it,
+without origin, collision, or infinity remainder, into an integral of three
+determinants: a transformed gamma alternant `J`, the complete theta kernel
+`B(u+v)`, and an ordinary gamma alternant.
+
+The transformed `J` family is an extended complete Chebyshev system on the
+strict interval `0<u<k-r+1/2`. Its complete ordered determinant is therefore
+positive to every order there. The pure first theta component of `B` has the
+required reverse determinant sign on every ordered chamber, so their product
+defines a strictly positive source-side reserve. This is new leverage rather
+than another coordinate-only rewrite.
+
+The reserve is not the complete answer. CE-136 proves that the complete
+`B(u+v)` kernel is not globally reverse-sign regular through order eight, and
+collision scales prevent one reverse permutation from dominating uniformly.
+The architecture must therefore remain collective: it must control the full
+mixed-component determinant and the complementary `J` region after collision
+normalization.
+
+The selected bounded serial target is the uniform asymptotic
+
+```text
+sup_{2r<=k<=3r} (E_theta(r,k) + E_ext(r,k)) / Z_1(r,k) -> 0
+as r -> infinity, with integer k.
+```
+
+It would eventually imply strict `D(k,r)>0` throughout that linear slab, but
+it is unproved and one slab does not cover the critical cone or either Hankel
+ladder. The boundary-hook, aggregate, and fixed-order diagonal architectures
+remain dormant rather than false. Campaign 020 remains nonexistent, and T-001
+remains the sole immediate RH-facing target.

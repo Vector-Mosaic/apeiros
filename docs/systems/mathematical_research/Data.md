@@ -551,6 +551,22 @@ created; the next bounded data-producing action is target formation for the
 joint large-`(r,k)` saddle structure in C-142's complete ordered-simplex
 identity.
 
+The post-C-147 strategic synthesis adds C-148, scoped CE-136, one exact and
+directed checker, and one audit receipt without adding a source record. C-148
+stores the balanced two-simplex C-142 representation, its exact `J/B` theta
+transmutation, all-order strict `J`-alternant positivity on the explicit open
+chamber, and a positive pure first-component reserve. CE-136 stores the
+directed actual-theta obstruction to global complete-`B` reverse sign through
+order eight; it does not constrain localized or integrated domination. The
+uniform reserve-dominance asymptotic is stored in canonical state and the
+receipt only as an unproved prospective target, not as a promoted theorem.
+Canonical state now contains 149
+claims, 136 counterexample records, 114 audit receipts, 89 source records, and
+five unchanged theorem-DAG edges. No Campaign 020 data is created; the next
+bounded data-producing action is a collision-normalized uniform estimate of
+the mixed-component and outside-chamber errors against the positive reserve in
+the slab `2r<=k<=3r` as `r` tends to infinity.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

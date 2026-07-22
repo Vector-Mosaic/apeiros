@@ -652,6 +652,15 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   `k>=12`; zero padding gives `D(0,10)>0`. The eleven centers `1<=k<=11`,
   every higher order, both Hankel ladders, the Stieltjes bridge, and RH remain
   open.
+- `check_post_c147_joint_saddle_target.py` calibrates C-148's balanced moment
+  indexing, row reversal, `J/B` adjoint factor, Darboux coefficient recurrence,
+  strict open-chamber boundary, and pure first-component reverse orientation.
+  It also gives CE-136's directed complete-theta certificate
+  `epsilon_8 W_8[B](1/10)<0`, retaining twelve components and enclosing the
+  complete omitted Gaussian tail. The arbitrary-order Andreief, integration-
+  by-parts, Chebyshev, and sign-regularity results remain written proofs. The
+  checker proves no uniform reserve-dominance asymptotic, unresolved
+  coefficient sign, Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
