@@ -615,6 +615,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   pointwise integrand. The arbitrary-order distributional/Andreief statements
   remain written proofs, and no determinant sign, all-order theorem, Hankel
   ladder, Stieltjes bridge, or RH follows.
+- `check_post_c142_michalowski_gate_a.py` uses directed Arb arithmetic to
+  certify C-143's corrected operative theta tubes, saddle-continuation margins,
+  global and local sector gates, phase/contour error budget, zero-free reserve,
+  and all-degree coefficient constant. It also certifies CE-132's exact
+  counterexample to the unrestricted printed tube lemma. Gate B, Gate C, the
+  reported cubic wedge, coefficient boundaries, Hankel ladders, the Stieltjes
+  bridge, and RH remain outside this checker's authority.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

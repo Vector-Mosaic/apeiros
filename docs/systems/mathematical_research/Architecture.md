@@ -810,7 +810,7 @@ campaign. Source-blind eventwise, primitive-only, asymptotic-Bohr-only, and
 isolated-cell attempts are dormant diagnostics rather than a new post-hoc
 counterexample gate. Campaign 020 does not yet exist.
 
-### Current post-C-141 branch boundary
+### Current post-C-142 branch boundary
 
 The later coefficient program now culminates in C-142's exact mixed-tail
 boundary identity. CE-131 excludes its natural pointwise integrand and uniform
@@ -821,10 +821,16 @@ theta-oscillation revival trigger. The direct aggregate `P0/P1` and boundary-
 hook programs are also dormant until an explicit theta-defined complete-sum
 feature supplies new leverage rather than an abstract Gram restatement.
 
-The active bounded research action is a text-first audit of the all-degree
-coefficient estimate and zero-free saddle continuation in Michalowski's
-reported uniform cubic coefficient wedge. Its advertised ancillary suite is
-absent from the retrieved source package, so no theorem is accepted from that
-source without independent reconstruction. This is serial source audit, not a
-new mechanism or a campaign. Campaign 020 remains nonexistent and the
-RH-facing theorem DAG is unchanged.
+That audit now promotes C-143's independently reconstructed Gate A with
+conditions. The source's unrestricted tube lemma is false by CE-132; adding
+`0<=nu<pi/8` and the missing geometric-ratio condition repairs every tube
+actually used in Gate A. The corrected zero-free saddle disk and all-degree
+coefficient estimate survive independent analytic and directed-Arb audits.
+They do not prove Gate B, Gate C, the reported cubic wedge, any critical-prefix
+coefficient sign, either Hankel ladder, the Stieltjes bridge, or RH.
+
+The active bounded research action is therefore a text-first audit of Gate B's
+exact q-Pascal `LDL^T`, dilation/semigroup, and whitened-generator chain. This
+continues the selected far-tail source audit; it does not revive the dormant
+critical-region coefficient, aggregate `P0/P1`, or boundary-hook programs.
+Campaign 020 remains nonexistent and the RH-facing theorem DAG is unchanged.

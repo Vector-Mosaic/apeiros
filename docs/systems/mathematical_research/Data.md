@@ -483,13 +483,21 @@ exact zero padding, and forced-zero quotient ledger. CE-131 stores two
 complete-source directed actual-theta witnesses excluding pointwise classical-
 integrand positivity and uniform favorable signed-order orientation only. The
 coefficient program and bare aggregate `P0/P1` Gram request are dormant rather
-than false, with explicit revival conditions. The next bounded data-producing
-action is a text-first audit of the all-degree coefficient estimate and zero-
-free saddle continuation in the reported uniform cubic-wedge source. Its
-advertised ancillary certificate suite is absent from the retrieved source
-package, so no source theorem is promoted. Canonical state now contains 143
-claims, 131 counterexample records, 108 audit receipts, 88 source records, and
-five unchanged theorem-DAG edges. No Campaign 020 data is created.
+than false, with explicit revival conditions.
+
+The post-C-142 source audit adds C-143, scoped CE-132, one directed-Arb
+checker, one audit receipt, and the primary CNV source record. C-143 stores the
+corrected Gate A zero-free saddle disk, uniform factorization, all-degree
+coefficient bound, and exact CNV normalization. CE-132 excludes only the
+paper's tube lemma under its unrestricted printed hypotheses; every operative
+Gate A tube satisfies the repaired first-sector and geometric-ratio conditions.
+The advertised author certificate suite remains absent, but the promoted
+statement rests on the project's independent reconstruction. Gate B, Gate C,
+the full cubic wedge, the critical coefficient prefix, both Hankel ladders,
+the Stieltjes bridge, and RH remain unproved. Canonical state now contains 144
+claims, 132 counterexample records, 109 audit receipts, 89 source records, and
+five unchanged theorem-DAG edges. No Campaign 020 data is created; the next
+bounded data-producing action is the Gate B source audit.
 
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
