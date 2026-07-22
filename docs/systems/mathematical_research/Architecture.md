@@ -965,3 +965,32 @@ it is unproved and one slab does not cover the critical cone or either Hankel
 ladder. The boundary-hook, aggregate, and fixed-order diagonal architectures
 remain dormant rather than false. Campaign 020 remains nonexistent, and T-001
 remains the sole immediate RH-facing target.
+
+### Current post-C-148 branch boundary
+
+C-149 turns the positive first-component reserve into an explicit
+collision-normalized probability ensemble. Two Andreief reductions give a
+finite determinant of scalar integrals, the hard wall is isolated by
+regularized incomplete beta functions, and normalized-Haar HCIZ exposes every
+positive collision factor. This is a source-defined analytic architecture,
+not an abstract measure chosen from the desired sign.
+
+The complete outside-`J` chamber is now closed: its theta tail is
+superexponentially small, while an explicit interior reserve box loses only
+`exp(O(r^4 log r))`. Hence `E_ext/Z_1` vanishes uniformly on
+`2r<=k<=3r`.
+
+C-150 then separates theta colors without destroying collisions. All-equal
+higher colors are translated copies of the first color and contribute at most
+`zeta(r/2)-1` after reserve normalization. Only heterogeneous label multisets
+remain. CE-137 proves that these cannot be handled by pointwise positive or
+pure-determinant-dominated packages: the grouped one-`n=2` order-eight
+confluent quotient is below `-1.92` at an interior point.
+
+The architecture is therefore probabilistic and collective. Its sole live
+child is the reserve-weighted `L1` norm of the complete heterogeneous sum,
+with all heterogeneous packages combined before the absolute value. The first
+bounded discriminator is whether determinantal repulsion makes the CE-137
+joint-collision tube exponentially rare. Even success leaves a regular-region
+heterogeneous estimate. Campaign 020 remains nonexistent and T-001 remains
+the sole immediate RH-facing target.

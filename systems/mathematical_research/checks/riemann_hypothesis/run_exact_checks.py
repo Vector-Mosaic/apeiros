@@ -80,6 +80,7 @@ import check_post_c144_michalowski_gate_c
 import check_post_c145_critical_cone_synthesis
 import check_post_c146_diagonal_tail_order_ten
 import check_post_c147_joint_saddle_target
+import check_post_c148_reserve_ensemble
 import check_c99_lee_yang_candidate_formation
 import check_c100_jensen_backstep_obstruction
 import check_c103_brownian_semilocal_synthesis
@@ -216,6 +217,7 @@ def main() -> None:
     check_post_c145_critical_cone_synthesis.main()
     check_post_c146_diagonal_tail_order_ten.main()
     check_post_c147_joint_saddle_target.main()
+    check_post_c148_reserve_ensemble.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

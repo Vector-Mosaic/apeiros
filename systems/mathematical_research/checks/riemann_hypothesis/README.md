@@ -661,6 +661,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   by-parts, Chebyshev, and sign-regularity results remain written proofs. The
   checker proves no uniform reserve-dominance asymptotic, unresolved
   coefficient sign, Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c148_reserve_ensemble.py` calibrates C-149's beta-convolution and
+  normalized-Haar HCIZ constants, C-150's collision-safe multiset grouping,
+  equal-color translation, and Charlier--Laguerre coefficient, and gives
+  CE-137's directed order-eight one-`n=2` quotient below `-1.92`. The
+  arbitrary-order exterior estimate and equal-color theorem remain written
+  proofs. The checker proves no heterogeneous mixed-color estimate, complete
+  slab, Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

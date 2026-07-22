@@ -612,6 +612,15 @@ remain non-authoritative card data until independently audited and promoted.
 Campaign closeout must dispose every atomic result before any independently
 audited subset is promoted into a tracked receipt or transactional state edit.
 
+The post-C-148 audit adds C-149, C-150, scoped CE-137, one primary HCIZ source
+record, one exact and directed checker, and one tracked receipt. C-149 stores
+the finite reserve matrix, incomplete-beta wall kernel, collision-normalized
+HCIZ density, reserve probability law, and uniform exterior-error theorem.
+C-150 stores collision-safe theta-label multisets, equal-color reserve bounds,
+and the exact heterogeneous-error reduction. CE-137 stores only the exact
+pointwise grouped one-`n=2` obstruction; it is not an integrated or coefficient
+counterexample.
+
 The initial bundle ZIP hash is:
 
 ```text
