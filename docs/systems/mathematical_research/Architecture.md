@@ -854,3 +854,51 @@ The active bounded research action is the dependency-ordered Gate C audit:
 centered expansion, weighted Banach algebra, infinite-series response,
 nonlinear majorant, and exact actual-block sign assembly. Campaign 020 remains
 nonexistent and the RH-facing theorem DAG is unchanged.
+
+### Current post-C-144 branch boundary
+
+C-145 now verifies the corrected Gate C assembly and the uniform cubic far-
+tail theorem
+
+```text
+D(r,k)>0  for every r>=2 and k>=10^18 r^3.
+```
+
+The proof uses C-143 and C-144 only in their corrected domains. CE-133 records
+that the source's unrestricted centered-expansion and response-calculus
+readings omit necessary hypotheses; the cubic wedge supplies those hypotheses.
+The explicit geometric normalization also requires the inverse diagonal from
+the one printed around the actual block, and one intermediate directed decimal
+must be rounded upward. Neither correction changes the inertia or final sign.
+
+This is the first independently verified coefficient theorem uniform in
+determinant order, but it is not a finite reduction: the unresolved region
+`0<=k<10^18 r^3` grows with `r`. The active bounded action is therefore a
+strategic synthesis of that critical cone. It must select a source-defined
+propagation, decomposition, oscillation, or boundary-production statement
+with a noncircular composition beyond the far-tail boundary. The dormant
+aggregate and boundary-hook architectures remain dormant, Campaign 020 does
+not exist, and the RH-facing theorem DAG is unchanged.
+
+### Current post-C-145 branch boundary
+
+C-146 records an exact conditional composition from a pointwise sign for
+C-142's Hermite--Genocchi derivative current, through C-145's complementary
+cubic wedge, to all consecutive coefficient minors and the accepted RH-facing
+chain. The implication is correct, but CE-135 proves that its universal
+actual-theta pointwise premise is false at `r=5,k=3,y=3`. C-146 therefore has
+`conditional_only` chain status and is not an active proof route. The weighted
+Hermite--Genocchi average and every actual determinant remain undecided.
+
+CE-134 independently excludes source-free inward propagation from positive
+coefficients, order one-half, normalized strict Turan curvature, the standard
+curvature window, PF2, far-tail positivity, and Dodgson condensation. It does
+not constrain theta-specific mechanisms absent from its witness.
+
+The selected bounded successor is the first unseen case of the diagonal
+integer-tail pattern, `-W_10[Psi_6](x)>0` for every `x>=0`, preceded by the
+general one-column production ledger. This is a discriminator, not a promoted
+all-order architecture: even the full pattern would leave a linearly growing
+zero-padded coefficient prefix. Aggregate, boundary-hook, and adjacent-center
+routes remain dormant under their existing revival triggers. Campaign 020
+does not exist, and the RH-facing theorem DAG is unchanged.

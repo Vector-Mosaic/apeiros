@@ -76,6 +76,8 @@ import check_post_c140_order_raising_synthesis
 import check_post_c141_mixed_tail_boundary
 import check_post_c142_michalowski_gate_a
 import check_post_c143_michalowski_gate_b
+import check_post_c144_michalowski_gate_c
+import check_post_c145_critical_cone_synthesis
 import check_c99_lee_yang_candidate_formation
 import check_c100_jensen_backstep_obstruction
 import check_c103_brownian_semilocal_synthesis
@@ -208,6 +210,8 @@ def main() -> None:
     check_post_c141_mixed_tail_boundary.main()
     check_post_c142_michalowski_gate_a.main()
     check_post_c143_michalowski_gate_b.main()
+    check_post_c144_michalowski_gate_c.main()
+    check_post_c145_critical_cone_synthesis.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

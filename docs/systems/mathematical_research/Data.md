@@ -512,6 +512,31 @@ claims, 132 counterexample records, 110 audit receipts, 89 source records, and
 five unchanged theorem-DAG edges. No Campaign 020 data is created; the next
 bounded data-producing action is the Gate C source audit.
 
+The post-C-144 source audit adds corrected C-145, scoped CE-133, one exact
+checker, and one audit receipt without adding a source record. C-145 stores
+strict `D(r,k)>0` for every `r>=2` and `k>=10^18 r^3`; CE-133 excludes only
+the under-scoped centered-expansion and response-calculus readings. The
+corrected wedge, diagonal orientation, directed nonlinear envelope, and sign
+assembly are independently reconstructed. The complementary critical cone,
+both Hankel ladders, the Stieltjes bridge, and RH remain unproved. At that
+checkpoint canonical state contained 146 claims, 133 counterexample records,
+111 audit receipts,
+89 source records, and five unchanged theorem-DAG edges. No Campaign 020 data
+is created; the next bounded data-producing action is critical-cone strategic
+synthesis.
+
+The post-C-145 strategic synthesis adds C-146, scoped CE-134 and CE-135, one
+exact directed checker, and one audit receipt without adding a source record.
+C-146 stores a correct conditional Hermite--Genocchi composition but has
+`conditional_only` chain status because CE-135 certifies an actual-theta
+negative point at `r=5,k=3,y=3`. CE-134 separately stores the exact generic
+curvature-plus-far-tail counterexample. Neither record decides a weighted
+Hermite--Genocchi average or an actual xi determinant. Canonical state now
+contains 147 claims, 135 counterexample records, 112 audit receipts, 89 source
+records, and five unchanged theorem-DAG edges. No Campaign 020 data is
+created; the next bounded data-producing action is the diagonal integer-tail
+discriminator `-W_10[Psi_6](x)>0` for `x>=0`.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

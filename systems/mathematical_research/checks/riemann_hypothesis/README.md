@@ -628,6 +628,20 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   C-144's written uniform generator proof. It merges duplicate fixed-center
   algebra with C-122/C-123 and proves no Gate C nonlinear estimate, cubic
   wedge, coefficient sign, Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c144_michalowski_gate_c.py` certifies C-145's centered and model-
+  assembly identities, CE-133's two exact missing-domain discriminators, the
+  corrected geometric normalization, reversal-sign parity, and directed
+  nonlinear envelope for `k>=10^18 r^3`. The arbitrary-order theorem also
+  depends on the written analytic derivation in the Gate C receipt. It proves
+  nothing in the complementary critical cone and no Hankel, Stieltjes, or RH
+  conclusion.
+- `check_post_c145_critical_cone_synthesis.py` verifies C-146's conditional
+  Hermite--Genocchi sign/factorial composition, CE-134's exact generic
+  curvature-plus-far-tail obstruction, and CE-135's directed actual-theta
+  counterexample `F_(5,3,0)^(4)(3)<0` with explicit left, theta-component,
+  and right tails. It does not decide the weighted Hermite--Genocchi average,
+  any unresolved coefficient determinant, either Hankel ladder, Stieltjes, or
+  RH.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
