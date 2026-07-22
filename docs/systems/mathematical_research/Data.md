@@ -436,6 +436,21 @@ sign for `D(k,9)`, any third-or-later tail, an all-order coefficient theorem,
 either logarithmic Hankel ladder, the Stieltjes bridge, or RH. Campaign 020 and
 the RH-facing DAG remain unchanged.
 
+The post-C-137 discriminator adds C-138, scoped CE-128, one directed checker,
+and one audit receipt. C-138 stores the exact sequence
+`(T_3,-T_2,T_1,-S_0,...,-S_13)` and complete-source signs proving that
+`B(Q)^(-9)W_9[Psi_3](x_Q)` changes sign. CE-128 excludes only the literal
+complete-third-tail `K_3 in RR9` continuation. It does not infer a sign for
+`D(k,9)`, the fourth or any later tail, either Hankel ladder, Stieltjes, or RH.
+
+The post-C-138 construction adds C-139, one complete-ray checker, and one audit
+receipt. C-139 stores 325 continuous compact cells, the exact 21-monomial far
+ledger, all 511 theta-tail determinant perturbations, and the audited analytic
+tail-lift composition. It proves `K_4 in RR9` and strict `D(k,9)>0` only for
+`k>=10`. The ten boundary centers `0<=k<=9`, order ten, all orders, both Hankel
+ladders, the Stieltjes bridge, and RH remain unproved. No new counterexample,
+Campaign 020, or RH-facing DAG edge is added.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

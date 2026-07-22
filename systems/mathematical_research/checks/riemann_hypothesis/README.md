@@ -568,6 +568,20 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   second-tail ninth Wronskian changes sign and exclude only literal `K_2 in
   RR9`. The checker determines no `D(k,9)`, later tail, all-order theorem,
   Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c137_third_tail_discriminator.py` certifies C-138 and CE-128.
+  It derives the exact `(T3,-T2,T1,-S0,...,-S13)` sequence, evaluates the
+  logarithmic-square incomplete-gamma source with complete theta tails, and
+  requires agreement of Arb LU and subset DP. The strict negative `Q=4`
+  witness excludes only literal `K_3 in RR9`; `D(k,9)`, the fourth tail, and
+  every all-order or RH-facing conclusion remain open at this checkpoint.
+- `check_post_c138_fourth_tail_global.py` certifies C-139's complete-ray fourth-
+  tail ninth Wronskian sign. It combines 325 closed-cell Taylor certificates
+  through `pi+77` with an overlapping `Q>=63` proof using exact `Q^-33`
+  Volterra remainders, the full 21-monomial pure ledger, and all 511 nonempty
+  theta-tail column subsets. Separately audited tail inheritance, Nuttall, and
+  C-124 interfaces give `K_4 in RR9` and strict `D(k,9)>0` for `k>=10`. The
+  ten boundary centers, order ten, all orders, both Hankel ladders, the
+  Stieltjes bridge, and RH remain open.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
