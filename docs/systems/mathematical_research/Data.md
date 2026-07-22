@@ -373,6 +373,15 @@ Nuttall interface and lower signs, complete first-tail `RR7`. It creates no
 coefficient-order-seven, higher-order, Hankel, Stieltjes, campaign, or
 RH-facing DAG data.
 
+The post-C-131 coefficient-closure pass adds C-132, one rigorous checker, and
+one audit receipt. C-124/C-131 prove the strict `D(k,7)>0` tail on `k>=7`.
+Directed enclosures of exactly `A_0,...,A_12`, with complete left,
+omitted-theta, and right tails, prove the seven remaining boundary signs by
+direct, expanded-polynomial, and dual Jacobi--Trudi routes. Two independent
+positive-half-line integrations and complete 5,040-permutation sums reproduce
+every sign. Thus C-132 proves `D(k,7)>0` for every integer `k>=0`. It creates
+no order-eight, all-order, Hankel, Stieltjes, campaign, or RH-facing DAG data.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a

@@ -517,6 +517,15 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   before the separately audited composition to the complete seventh
   Wronskian and `RR7`; it proves no order-seven coefficient theorem, Hankel
   sign, Stieltjes bridge, or RH.
+- `check_post_c131_seventh_order_boundary.py` certifies C-132's complete
+  strict order-seven coefficient boundary. It checks zero-padded canonical
+  scaling, the exact C-124 threshold/orientation, the dual Jacobi--Trudi
+  reduction, the exact `A_0,...,A_12` input range, and complete
+  `{left,theta,right}` error ledgers. Direct Arb, exact expanded-polynomial,
+  and directed dual determinants are individually positive for every
+  `D(k,7)`, `0<=k<=6`. The strict `k>=7` composition remains a separately
+  audited analytic proof. This checker proves no order above seven, all-order
+  coefficient theorem, Hankel sign, Stieltjes bridge, or RH.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
