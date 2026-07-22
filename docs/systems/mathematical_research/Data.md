@@ -447,7 +447,20 @@ The post-C-138 construction adds C-139, one complete-ray checker, and one audit
 receipt. C-139 stores 325 continuous compact cells, the exact 21-monomial far
 ledger, all 511 theta-tail determinant perturbations, and the audited analytic
 tail-lift composition. It proves `K_4 in RR9` and strict `D(k,9)>0` only for
-`k>=10`. The ten boundary centers `0<=k<=9`, order ten, all orders, both Hankel
+`k>=10`. At the C-139 checkpoint, the ten boundary centers `0<=k<=9` were
+still unproved; the following C-140 paragraph records their closure. Order ten,
+all orders, both Hankel ladders, the Stieltjes bridge, and RH remain unproved.
+No new counterexample, Campaign 020, or RH-facing DAG edge is added by C-139.
+
+The post-C-139 construction adds C-140, two independent complete-source
+boundary checkers, and one audit receipt. The primary checker stores the
+byte-exact exhaustive order-nine determinant ledgers and proves all ten
+zero-padded signs through five mutually checked Arb routes. The independent
+checker rederives the source bounds from the positive-`u` theta formula and
+also checks the hardest center with the complete `362880`-term Leibniz sum.
+Together with C-139's disjoint `k>=10` tail, C-140 proves
+`D(k,9)>0` for every integer `k>=0`. This is order-nine closure only: order
+ten, induction, an all-order coefficient theorem, both logarithmic Hankel
 ladders, the Stieltjes bridge, and RH remain unproved. No new counterexample,
 Campaign 020, or RH-facing DAG edge is added.
 

@@ -580,8 +580,23 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   Volterra remainders, the full 21-monomial pure ledger, and all 511 nonempty
   theta-tail column subsets. Separately audited tail inheritance, Nuttall, and
   C-124 interfaces give `K_4 in RR9` and strict `D(k,9)>0` for `k>=10`. The
-  ten boundary centers, order ten, all orders, both Hankel ladders, the
-  Stieltjes bridge, and RH remain open.
+  ten boundary centers were still open at the C-139 checkpoint and are closed
+  by the following two C-140 checkers. Order ten, all orders, both Hankel
+  ladders, the Stieltjes bridge, and RH remain open.
+- `check_post_c139_ninth_order_boundary.py` certifies C-140's ten zero-padded
+  order-nine boundary determinants with the pinned canonical moment source.
+  It exhaustively aggregates each exact `9!` permutation ledger, checks the
+  positive coefficient scaling and the `1/H(-z)` dual orientation, and proves
+  all ten signs through Arb LU, transpose, subset DP, exact collected
+  polynomials, and dual determinants with complete source errors.
+- `check_post_c139_ninth_order_boundary_independent.py` rederives the same ten
+  signs without the canonical moment helper. It integrates the positive-`u`
+  theta source on seventeen rational cells with twelve retained components,
+  derives independent endpoint and omitted-index bounds, and certifies the
+  hardest center again by the complete `362880`-term Leibniz sum. Together
+  with C-139's disjoint `k>=10` tail these checkers prove `D(k,9)>0` for every
+  integer `k>=0`, but no order ten, induction, all-order coefficient theorem,
+  Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
