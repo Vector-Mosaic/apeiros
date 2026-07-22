@@ -597,6 +597,15 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   with C-139's disjoint `k>=10` tail these checkers prove `D(k,9)>0` for every
   integer `k>=0`, but no order ten, induction, all-order coefficient theorem,
   Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c140_order_raising_synthesis.py` reproduces the exact finite
+  algebra supporting C-141's theta-component tail normal form and fixed-order
+  far-sign theorem. It checks representative shifted-Touchard determinants,
+  the C-135/C-139 leading constants, CE-129's generic fractional-smoothing
+  obstructions, CE-130's source-free order-raising obstruction, the factorial
+  boundary half-wedge, and the signed Riemann--Liouville calibration. The
+  arbitrary-order dominated asymptotic remains a written proof, and the
+  checker proves no global `RR_r`, critical-depth law, boundary theorem,
+  order-ten sign, Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

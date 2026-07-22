@@ -464,6 +464,18 @@ ten, induction, an all-order coefficient theorem, both logarithmic Hankel
 ladders, the Stieltjes bridge, and RH remain unproved. No new counterexample,
 Campaign 020, or RH-facing DAG edge is added.
 
+The post-C-140 strategic synthesis adds C-141, scoped CE-129/CE-130, one exact
+symbolic checker, and one audit receipt. C-141 stores the exact component-tail
+normal form, half-log theta translation, normalized Volterra recurrence, and
+the universal fixed-`(r,m)` shifted-Touchard far asymptotic. It proves only
+that every fixed depth has the correct eventual Wronskian sign; it stores no
+global `RR_r`, critical-depth formula, order-ten sign, or all-order coefficient
+theorem. CE-129 excludes generic fractional-semigroup order raising, while
+CE-130 excludes source-free Dodgson order raising; both retain explicit
+theta-specific non-exclusions. The surviving distributional identity
+`<I_s,Psi_m>=Psi_(m+s)` is recorded only as a serial target-formation
+interface. Campaign 020 and the RH-facing DAG remain unchanged.
+
 The source set also retains the
 exact ball-arithmetic interfaces used by CE-081. A
 literature or software record supplies provenance only; it does not promote a
