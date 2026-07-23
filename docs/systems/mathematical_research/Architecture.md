@@ -1104,3 +1104,40 @@ certificate; the radial sign may still hold through compensation among the
 positive Bernstein evaluation terms and would become the next direct target.
 The integrated `Lambda` verdict, complete critical cone, both Hankel ladders,
 Stieltjes bridge, and RH remain open. Campaign 020 does not exist.
+
+### Post-C-155 strategic branch boundary
+
+C-156 repairs the selected derivative discriminator without claiming its
+missing sign. After reversing both axes, every C-155 derivative polynomial is
+the `x`-linear slice of one determinant
+
+```text
+F_S(x,y)
+ = det[(a_l+x) binom(2l,s_i)
+       +(a_l+y) binom(2l,s_i-1)].
+```
+
+The first and last required coefficients are nonnegative at every rank. The
+interior coefficients expose genuine `x-y` cancellation, an exact weighted
+Young-lattice raising law, and a positive Volterra action whose required
+first-variation or compound-positivity theorem remains unproved. CE-140 proves
+that neither independent local colored gates nor weak monotonicity of the
+tested real-root parameters alone supplies the missing theorem.
+
+The stronger full weighted-Pascal matrix is now the sole bounded closure
+discriminator for this subtree. Coefficientwise total nonnegativity of every
+minor would imply the complete C-155 sufficient family; one negative minor
+would falsify that stronger statement. Exact finite checks through `n=6` and
+exhaustive selected-minor checks through rank eleven are diagnostic only.
+The direct selected-minor hierarchy is dormant and unproved; its immediate
+research role is superseded by the stronger full-matrix discriminator, not
+its mathematical content.
+
+The C-154 fixed-rate orbital upper-gap child is dormant, not false. It may
+revive only through a new integrated theta identity or an exact obstruction
+to the adverse radial-sign direction. The weighted-Pascal theorem receives
+one coherent proof/falsification pass because it is a stronger source-defined
+matrix statement with a smallest falsifier, not because finite evidence is
+treated as proof. If that pass produces neither theorem nor counterexample,
+the next branch is orthogonal source acquisition at the unchanged first
+RH-facing edge. Campaign 020 remains nonexistent.

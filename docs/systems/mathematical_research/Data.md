@@ -676,6 +676,18 @@ polynomially separated pointwise stress; it does not classify integrated
 The selected next data-producing action is the all-r Catalan Pascal/Pluecker
 derivative-minor discriminator. No Campaign 020 data is created.
 
+The post-C-155 synthesis adds C-156, scoped CE-140, one exact checker, and one
+tracked receipt without adding a source or campaign record. C-156 stores the
+common-coordinate determinant, exact coefficient identification, both
+all-r endpoint signs, the weighted Young-lattice raising law, and the Volterra
+monomial action. CE-140 stores only the local independent-color-gate and weak
+root-parameter-monotonicity mechanism obstructions. The all-r coefficient
+hierarchy remains unproved. Canonical state now contains 157 claims, 140 counterexample
+records, 121 audit receipts, 90 source records, and five unchanged theorem-DAG
+edges. The C-154 fixed-rate orbital child is dormant; one bounded full
+weighted-Pascal total-nonnegativity discriminator is selected before
+orthogonal source acquisition. No Campaign 020 data is created.
+
 The initial bundle ZIP hash is:
 
 ```text

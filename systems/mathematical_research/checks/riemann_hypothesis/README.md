@@ -708,6 +708,17 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   virial implication. The checker proves no all-r Pascal/Pluecker sign,
   integrated orbital verdict, complete slab, Hankel ladder, Stieltjes bridge,
   or RH conclusion.
+- `check_post_c155_global_cancellation.py` calibrates C-156's exact
+  common-coordinate derivative reduction, both all-r endpoint formulas,
+  weighted Young-lattice raising law, Volterra monomial action, and CE-140's
+  local-gate and weak root-parameter-monotonicity obstructions. The default
+  mode checks every
+  full weighted-Pascal minor through `n=5`; `--extended` reaches `n=6`, and
+  `--exhaustive-original` reproduces every positively scaled original
+  derivative polynomial through rank eleven with byte-exact hashes. These
+  finite checks prove no full weighted-Pascal total-nonnegativity theorem,
+  all-r C-155 sign, radial inequality, orbital verdict, Hankel ladder,
+  Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
