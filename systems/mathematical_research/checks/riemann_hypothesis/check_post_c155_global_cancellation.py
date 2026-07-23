@@ -1,10 +1,12 @@
-"""Exact finite checks for C-156 and CE-140.
+"""Exact finite checks for C-156, C-157, and CE-140.
 
 The written post-C-155 receipt owns the arbitrary-r determinant reductions,
 endpoint coefficient proofs, Young-lattice reformulation, and Volterra
-identity.  This checker independently calibrates those formulas at bounded
-rank, reproduces the two scoped mechanism obstructions, and tests the stronger
-weighted-Pascal candidate on finite matrices.
+identity.  The weighted-Pascal closeout receipt owns the all-size pointwise
+total-nonnegativity proof, the all-size consecutive-column coefficient theorem,
+and the separated-run product-binomial observation.  This checker independently calibrates
+those formulas at bounded rank, reproduces the scoped mechanism obstructions,
+and tests the stronger unresolved weighted-Pascal candidate on finite matrices.
 
 Finite coefficient checks are diagnostic only.  In particular, this module
 does not prove coefficientwise total nonnegativity at all size, the complete
@@ -45,6 +47,19 @@ EXPECTED_ORIGINAL_HASHES = {
 
 EXPECTED_ORIGINAL_META_HASH = (
     "e13c0c1647d0877a4bee9f8b3f1c6be91b73a9841cc05b131917f58503482da8"
+)
+
+EXPECTED_STRICT_WEIGHTED_PASCAL_N10_BY_ORDER = (
+    55,
+    825,
+    4950,
+    13860,
+    19404,
+    13860,
+    4950,
+    825,
+    55,
+    1,
 )
 
 
@@ -369,6 +384,277 @@ def weighted_pascal_matrix(n: int) -> sp.Matrix:
     return sp.Matrix(n + 1, n + 1, entry)
 
 
+def pascal_matrix(n: int) -> sp.Matrix:
+    """Return the square Pascal coefficient matrix through degree ``n``."""
+
+    return sp.Matrix(
+        n + 1,
+        n + 1,
+        lambda row, column: choose(column, row),
+    )
+
+
+def weighted_pascal_bidiagonal(n: int) -> sp.Matrix:
+    """Return the upper-bidiagonal factor in ``K^(n)=P^(n) B^(n)``."""
+
+    matrix = sp.zeros(n + 1)
+    matrix[0, 0] = n + x
+    for column in range(1, n + 1):
+        matrix[column, column] = n - column + y
+        matrix[column - 1, column] = x - y
+    return matrix
+
+
+def rencontres_polynomial(
+    order: int,
+    x_value: sp.Expr = x,
+    y_value: sp.Expr = y,
+) -> sp.Expr:
+    """Return the fixed-point/nontrivial-cycle polynomial ``R_order``."""
+
+    return sp.expand(
+        sum(
+            sp.binomial(order, omitted)
+            * (x_value - y_value) ** omitted
+            * sp.rf(y_value, order - omitted)
+            for omitted in range(order + 1)
+        )
+    )
+
+
+def permutation_rencontres_polynomial(order: int) -> sp.Expr:
+    """Enumerate the permutation interpretation of ``R_order``."""
+
+    total = sp.Integer(0)
+    for permutation in itertools.permutations(range(order)):
+        seen: set[int] = set()
+        fixed = 0
+        cycles = 0
+        for start in range(order):
+            if start in seen:
+                continue
+            cycles += 1
+            current = start
+            length = 0
+            while current not in seen:
+                seen.add(current)
+                length += 1
+                current = permutation[current]
+            if length == 1:
+                fixed += 1
+        total += x**fixed * y ** (cycles - fixed)
+    return sp.expand(total)
+
+
+def verify_weighted_pascal_closure_lemmas(max_n: int) -> None:
+    """Calibrate C-157's exact factors and consecutive-run formulas."""
+
+    for n in range(1, max_n + 1):
+        matrix = weighted_pascal_matrix(n)
+        pascal = pascal_matrix(n)
+        bidiagonal = weighted_pascal_bidiagonal(n)
+        require(
+            matrix == pascal * bidiagonal,
+            f"weighted-Pascal bidiagonal factorization changed at n={n}",
+        )
+
+        transpose = matrix.T
+        for order in range(1, n + 1):
+            right_rows = tuple(range(order))
+            right_columns = tuple(range(n - order + 1, n + 1))
+            right_minor = sp.expand(
+                matrix.extract(right_rows, right_columns).det()
+            )
+            require(
+                sp.expand(right_minor - rencontres_polynomial(order)) == 0,
+                "rightmost rencontres minor changed at "
+                    f"n={n}, order={order}",
+                )
+
+        for order in range(1, n + 2):
+            for initial_row in range(n - order + 2):
+                row_set = tuple(
+                    range(initial_row, initial_row + order)
+                )
+                column_set = tuple(range(order))
+                initial_minor = sp.expand(
+                    transpose.extract(row_set, column_set).det()
+                )
+                if initial_row == 0:
+                    expected_initial = (n + x) * sp.prod(
+                        n - column + y
+                        for column in range(1, order)
+                    )
+                else:
+                    shift = n - initial_row - order + 1
+                    expected_initial = rencontres_polynomial(
+                        order,
+                        x + shift,
+                        y + shift,
+                    )
+                require(
+                    sp.expand(initial_minor - expected_initial) == 0,
+                    "Neville initial-minor formula changed at "
+                    f"n={n}, i={initial_row}, order={order}",
+                )
+
+        for first_column in range(n + 1):
+            for last_column in range(first_column, n + 1):
+                order = last_column - first_column + 1
+                columns = tuple(range(first_column, last_column + 1))
+                for rows in itertools.combinations(range(n + 1), order):
+                    determinant = sp.expand(
+                        matrix.extract(rows, columns).det()
+                    )
+                    if first_column == 0:
+                        pascal_minor = pascal.extract(rows, columns).det()
+                        expected = (
+                            pascal_minor
+                            * (n + x)
+                            * sp.prod(
+                                n - column + y
+                                for column in range(1, last_column + 1)
+                            )
+                        )
+                        require(
+                            sp.expand(determinant - expected) == 0,
+                            "column-zero run formula changed at "
+                            f"n={n}, rows={rows}, columns={columns}",
+                        )
+                        continue
+
+                    extended_columns = tuple(
+                        range(first_column - 1, last_column + 1)
+                    )
+                    deltas = []
+                    for omitted in range(order + 1):
+                        selected = (
+                            extended_columns[:omitted]
+                            + extended_columns[omitted + 1 :]
+                        )
+                        deltas.append(pascal.extract(rows, selected).det())
+
+                    run_base = y + n - last_column
+                    omission_expansion = sp.expand(
+                        sum(
+                            deltas[omitted]
+                            * (x - y) ** omitted
+                            * sp.rf(run_base, order - omitted)
+                            for omitted in range(order + 1)
+                        )
+                    )
+                    require(
+                        sp.expand(determinant - omission_expansion) == 0,
+                        "consecutive-run omission formula changed at "
+                        f"n={n}, rows={rows}, columns={columns}",
+                    )
+
+                    binomial_coefficients = [sp.Integer(0)] * (order + 1)
+                    for index in range(order, -1, -1):
+                        binomial_coefficients[index] = sp.expand(
+                            deltas[index]
+                            - sum(
+                                binomial_coefficients[higher]
+                                * sp.binomial(higher, index)
+                                for higher in range(index + 1, order + 1)
+                            )
+                        )
+                        require(
+                            bool(binomial_coefficients[index] >= 0),
+                            "bounded Pascal binomial inversion lost "
+                            f"nonnegativity at n={n}, rows={rows}, "
+                            f"columns={columns}, index={index}",
+                        )
+
+                    regrouped = sp.expand(
+                        sum(
+                            binomial_coefficients[index]
+                            * sp.rf(run_base, order - index)
+                            * sum(
+                                sp.binomial(index, omitted)
+                                * (x - y) ** omitted
+                                * sp.rf(
+                                    y + n - first_column + 1 - index,
+                                    index - omitted,
+                                )
+                                for omitted in range(index + 1)
+                            )
+                            for index in range(order + 1)
+                        )
+                    )
+                    require(
+                        sp.expand(determinant - regrouped) == 0,
+                        "consecutive-run positive regrouping changed at "
+                        f"n={n}, rows={rows}, columns={columns}",
+                    )
+                    polynomial = sp.Poly(determinant, x, y)
+                    require(
+                        all(value >= 0 for _, value in polynomial.terms()),
+                        "consecutive-run coefficient positivity changed at "
+                        f"n={n}, rows={rows}, columns={columns}",
+                    )
+
+    for order in range(max_n + 2):
+        direct = rencontres_polynomial(order)
+        enumerated = permutation_rencontres_polynomial(order)
+        require(
+            sp.expand(direct - enumerated) == 0,
+            f"rencontres permutation interpretation changed at order={order}",
+        )
+        require(
+            all(value >= 0 for _, value in sp.Poly(direct, x, y).terms()),
+            f"rencontres coefficient positivity changed at order={order}",
+        )
+
+    print(
+        "C-157 weighted-Pascal factorization, Neville initial minors, "
+        "rencontres boundary, and consecutive-column theorem calibrated "
+        f"through n={max_n}"
+    )
+
+
+def verify_product_binomial_tensor_observation() -> None:
+    """Reproduce the failed product-binomial run tensorization."""
+
+    n = 3
+    rows = (0, 1)
+    columns = (1, 3)
+    pascal = pascal_matrix(n)
+    omission_array = (
+        pascal.extract(rows, (0, 2)).det(),
+        pascal.extract(rows, (1, 2)).det(),
+        pascal.extract(rows, (0, 3)).det(),
+        pascal.extract(rows, (1, 3)).det(),
+    )
+    require(
+        omission_array == (2, 1, 3, 2),
+        "separated-run Pascal omission array changed",
+    )
+    delta_00, delta_01, delta_10, delta_11 = omission_array
+    c_11 = delta_11
+    c_10 = delta_10 - c_11
+    c_01 = delta_01 - c_11
+    c_00 = delta_00 - c_10 - c_01 - c_11
+    tensor_binomial_inversion = (c_00, c_01, c_10, c_11)
+    require(
+        tensor_binomial_inversion == (0, -1, 1, 2),
+        "separated-run negative tensor coefficient changed",
+    )
+    determinant = sp.expand(
+        weighted_pascal_matrix(n).extract(rows, columns).det()
+    )
+    expected = 2 * x**2 + 2 * x + 2 * y
+    require(
+        sp.expand(determinant - expected) == 0,
+        "positive complete separated-run minor changed",
+    )
+
+    print(
+        "Separated-run product-binomial tensorization observation calibrated; "
+        "no broader mechanism gate inferred"
+    )
+
+
 def verify_weighted_pascal_diagnostics(max_n: int) -> None:
     """Check every finite minor of the stronger candidate through ``max_n``."""
 
@@ -399,7 +685,121 @@ def verify_weighted_pascal_diagnostics(max_n: int) -> None:
 
     print(
         "C-156 weighted-Pascal candidate has coefficientwise nonnegative "
-        f"minors through n={max_n}: {observed_counts}; all-size theorem unproved"
+        f"minors through n={max_n}: {observed_counts}; "
+        "arbitrary-gapped coefficientwise all-size theorem unproved"
+    )
+
+
+def affine_shift_add(
+    target: dict[tuple[int, int], int],
+    source: dict[tuple[int, int], int],
+    scalar: int,
+    x_shift: int,
+    y_shift: int,
+) -> None:
+    """Accumulate one integer-affine polynomial multiple."""
+
+    if scalar == 0:
+        return
+    for (x_degree, y_degree), value in source.items():
+        key = (x_degree + x_shift, y_degree + y_shift)
+        target[key] = target.get(key, 0) + scalar * value
+
+
+def sparse_weighted_pascal_minor(
+    n: int,
+    rows: tuple[int, ...],
+    columns: tuple[int, ...],
+) -> dict[tuple[int, int], int]:
+    """Return one exact determinant as a sparse integer polynomial."""
+
+    order = len(rows)
+    states: dict[int, dict[tuple[int, int], int]] = {0: {(0, 0): 1}}
+    for row in rows:
+        next_states: dict[int, dict[tuple[int, int], int]] = {}
+        for mask, polynomial in states.items():
+            for position, column in enumerate(columns):
+                if mask & (1 << position) or row > column:
+                    continue
+                if column == 0:
+                    constant_part, x_part, y_part = n, 1, 0
+                else:
+                    constant_part = (n - column) * math.comb(column, row)
+                    x_part = (
+                        math.comb(column - 1, row)
+                        if row <= column - 1
+                        else 0
+                    )
+                    y_part = (
+                        math.comb(column - 1, row - 1)
+                        if 1 <= row <= column
+                        else 0
+                    )
+                sign = (
+                    -1
+                    if ((mask >> (position + 1)).bit_count() & 1)
+                    else 1
+                )
+                new_mask = mask | (1 << position)
+                destination = next_states.setdefault(new_mask, {})
+                affine_shift_add(
+                    destination,
+                    polynomial,
+                    sign * constant_part,
+                    0,
+                    0,
+                )
+                affine_shift_add(
+                    destination,
+                    polynomial,
+                    sign * x_part,
+                    1,
+                    0,
+                )
+                affine_shift_add(
+                    destination,
+                    polynomial,
+                    sign * y_part,
+                    0,
+                    1,
+                )
+        states = next_states
+    return states.get((1 << order) - 1, {})
+
+
+def verify_strict_weighted_pascal_n10_diagnostic() -> None:
+    """Check every irreducible support pattern at ``n=10`` exactly."""
+
+    n = 10
+    universe = range(n + 1)
+    counts = []
+    for order in range(1, n + 1):
+        checked = 0
+        for rows in itertools.combinations(universe, order):
+            for columns in itertools.combinations(universe, order):
+                if not all(row < column for row, column in zip(rows, columns)):
+                    continue
+                polynomial = sparse_weighted_pascal_minor(
+                    n,
+                    rows,
+                    columns,
+                )
+                require(
+                    all(value >= 0 for value in polynomial.values()),
+                    "strict weighted-Pascal diagnostic found a negative "
+                    f"coefficient at n={n}, rows={rows}, columns={columns}",
+                )
+                checked += 1
+        counts.append(checked)
+
+    require(
+        tuple(counts) == EXPECTED_STRICT_WEIGHTED_PASCAL_N10_BY_ORDER,
+        "strict weighted-Pascal n=10 count changed",
+    )
+    print(
+        "Weighted-Pascal strict irreducible n=10 diagnostic checked "
+        f"{sum(counts)} minors by order {counts}; "
+        "arbitrary-gapped coefficientwise all-size theorem unproved"
     )
 
 
@@ -531,6 +931,7 @@ def main(
     *,
     extended: bool = False,
     exhaustive_original: bool = False,
+    exhaustive_weighted_pascal: bool = False,
 ) -> None:
     """Run all bounded post-C-155 checks."""
 
@@ -539,13 +940,18 @@ def main(
     verify_tangent_and_young_lattice(5 if extended else 4)
     verify_volterra_identity()
     verify_scoped_obstructions()
+    verify_weighted_pascal_closure_lemmas(6 if extended else 5)
+    verify_product_binomial_tensor_observation()
     verify_weighted_pascal_diagnostics(6 if extended else 5)
     if exhaustive_original:
         verify_exhaustive_original_diagnostics()
+    if exhaustive_weighted_pascal:
+        verify_strict_weighted_pascal_n10_diagnostic()
     print(
-        "Post-C-155 global-cancellation checks passed; weighted-Pascal total "
-        "nonnegativity, the all-r C-155 family, the radial sign, orbital "
-        "verdict, Hankel ladders, Stieltjes bridge, and RH remain unproved."
+        "Post-C-155 weighted-Pascal closure checks passed; arbitrary-gapped "
+        "coefficientwise total nonnegativity, the all-r C-155 family, the "
+        "radial sign, orbital verdict, Hankel ladders, Stieltjes bridge, and "
+        "RH remain unproved."
     )
 
 
@@ -561,8 +967,17 @@ if __name__ == "__main__":
         action="store_true",
         help="reproduce every scaled C-155 derivative polynomial for r=6,...,11",
     )
+    parser.add_argument(
+        "--exhaustive-weighted-pascal",
+        action="store_true",
+        help=(
+            "check all 58,785 strict irreducible weighted-Pascal minors "
+            "at n=10"
+        ),
+    )
     arguments = parser.parse_args()
     main(
         extended=arguments.extended,
         exhaustive_original=arguments.exhaustive_original,
+        exhaustive_weighted_pascal=arguments.exhaustive_weighted_pascal,
     )

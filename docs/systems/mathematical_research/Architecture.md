@@ -1124,20 +1124,26 @@ first-variation or compound-positivity theorem remains unproved. CE-140 proves
 that neither independent local colored gates nor weak monotonicity of the
 tested real-root parameters alone supplies the missing theorem.
 
-The stronger full weighted-Pascal matrix is now the sole bounded closure
-discriminator for this subtree. Coefficientwise total nonnegativity of every
-minor would imply the complete C-155 sufficient family; one negative minor
-would falsify that stronger statement. Exact finite checks through `n=6` and
-exhaustive selected-minor checks through rank eleven are diagnostic only.
-The direct selected-minor hierarchy is dormant and unproved; its immediate
-research role is superseded by the stronger full-matrix discriminator, not
-its mathematical content.
+The stronger full weighted-Pascal matrix received the one bounded closure
+pass authorized for this subtree. C-157 proves pointwise total nonnegativity
+of the complete matrix at every size and coefficientwise total
+nonnegativity for every minor whose selected columns form one consecutive
+run. The first separated example has a negative coefficient in the canonical
+product-binomial tensor extension of the one-run proof. This is retained as
+an exact structural observation, not as a general network or Gram exclusion.
+The arbitrary-gapped coefficientwise statement survived but remains unproved
+and unrefuted.
 
-The C-154 fixed-rate orbital upper-gap child is dormant, not false. It may
-revive only through a new integrated theta identity or an exact obstruction
-to the adverse radial-sign direction. The weighted-Pascal theorem receives
-one coherent proof/falsification pass because it is a stronger source-defined
-matrix statement with a smallest falsifier, not because finite evidence is
-treated as proof. If that pass produces neither theorem nor counterexample,
-the next branch is orthogonal source acquisition at the unchanged first
-RH-facing edge. Campaign 020 remains nonexistent.
+The full weighted-Pascal candidate, its common-marker lift, the direct
+selected-minor hierarchy, and the C-154 fixed-rate orbital upper-gap child are
+dormant, not false. Their exact revival triggers require new gap-coupled,
+odd-column, or integrated theta content rather than another repetition of
+the bounded pass.
+
+The active serial architecture is now a bounded orthogonal theta-source
+acquisition and target-formation pass at the unchanged first RH-facing edge.
+It must acquire an independently theta-defined identity with complete
+domains, a smallest actual-source falsifier, and separate exact compositions
+to both channel signs or another accepted RH-facing bridge. It creates no
+campaign authority until such a statement exists. Campaign 020 remains
+nonexistent.

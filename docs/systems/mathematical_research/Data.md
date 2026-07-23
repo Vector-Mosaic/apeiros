@@ -688,6 +688,21 @@ edges. The C-154 fixed-rate orbital child is dormant; one bounded full
 weighted-Pascal total-nonnegativity discriminator is selected before
 orthogonal source acquisition. No Campaign 020 data is created.
 
+The weighted-Pascal bounded closeout adds C-157, one extended exact checker,
+and one tracked receipt without adding a counterexample, source, or campaign
+record. C-157 stores the exact Pascal--bidiagonal factorization, rencontres
+initial-minor formulas, all-size pointwise total nonnegativity, and all-size
+coefficientwise total nonnegativity for every consecutive selected-column
+run. The failed product-binomial tensorization of the first separated example
+is stored only as a structural observation because no universality theorem or
+predeclared mechanism class justifies a broader gate. The full
+arbitrary-gapped coefficientwise theorem remains unproved and unrefuted.
+Canonical state now contains 158 claims, 140 counterexample records, 122 audit
+receipts, 90 source records, and five unchanged theorem-DAG edges. The
+weighted-Pascal, direct C-155, and orbital continuations are dormant; one
+bounded orthogonal theta-source acquisition and target-formation pass is
+selected. No Campaign 020 data is created.
+
 The initial bundle ZIP hash is:
 
 ```text
