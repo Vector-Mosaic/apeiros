@@ -1045,3 +1045,32 @@ only in the current linear coefficient slab; it would not cover the complete
 critical cone or either Hankel ladder. The older one-center discriminator is
 superseded in role but retained as a true supporting lemma. Campaign 020
 remains nonexistent and T-001 remains the sole immediate RH-facing target.
+
+C-154 now gives the exact positive reduction for that regular child.  Expanding
+the determinant by permutations and subtracting every constant theta color
+before taking absolute values produces a permanent-Gibbs envelope.  The
+complete infinite heterogeneous tail is then bounded by one selected
+`n=2` edge:
+
+```text
+E_mu[|R_r^het|; regular]
+  <= C_theta (1 + tau_pi)^(r-1) Lambda_(r,k),
+tau_pi < 1/3000,  C_theta < 5.
+```
+
+`Lambda_(r,k)` is exactly the reserve-normalized positive integral of the sum
+of permanents obtained by replacing one `B_1` column with `B_2`, with the
+factor `1/4` from `B_2/B_1=4 exp(-3q)`.  Thus an integrated orbital
+free-energy gap
+
+```text
+sup_(2r<=k<=3r) Lambda_(r,k) <= exp(-gamma r),
+gamma > 1/3000,
+```
+
+would close the current slab.  CE-138 proves that the corresponding pointwise
+condition factor diverges at a one-sided rank-two collision even inside the
+regular set, so this architecture must remain integrated and must account for
+partial collisions.  C-154 proves the reduction, not the orbital gap.
+Campaign 020 remains nonexistent because the reduction has neither a complete
+critical-cone nor a two-Hankel composition.

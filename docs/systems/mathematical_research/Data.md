@@ -652,6 +652,18 @@ the weighted heterogeneous contribution is at most `r^(-19r^2)`. No new
 counterexample or source record is created. The selected next data-producing
 action is the complementary regular-region heterogeneous expectation.
 
+The post-C-153 synthesis adds C-154, scoped CE-138, one exact finite checker,
+and one tracked receipt without adding a source or campaign record. C-154
+stores the complete color-permutation ledger, the positive permanent-Gibbs
+law, the elementary theta-tail constants, and the exact one-`B_2`-column
+integral `Lambda_(r,k)`. CE-138 stores only the rank-two one-sided-collision
+failure of a uniform pointwise orbital bound; the integrated statistic remains
+finite and open. Canonical state now contains 155 claims, 138 counterexample
+records, 119 audit receipts, 90 source records, and five unchanged theorem-DAG
+edges. The selected next data-producing action is the integrated orbital
+one-defect gap with an explicit rate greater than `1/3000`. No Campaign 020
+data is created.
+
 The initial bundle ZIP hash is:
 
 ```text

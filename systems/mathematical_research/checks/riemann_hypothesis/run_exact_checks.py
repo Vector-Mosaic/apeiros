@@ -84,6 +84,7 @@ import check_post_c148_reserve_ensemble
 import check_post_c150_collision_profile
 import check_post_c151_confluence_stability
 import check_post_c152_all_center_crowding
+import check_post_c153_orbital_reduction
 import check_c99_lee_yang_candidate_formation
 import check_c100_jensen_backstep_obstruction
 import check_c103_brownian_semilocal_synthesis
@@ -224,6 +225,7 @@ def main() -> None:
     check_post_c150_collision_profile.main()
     check_post_c151_confluence_stability.main()
     check_post_c152_all_center_crowding.main()
+    check_post_c153_orbital_reduction.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

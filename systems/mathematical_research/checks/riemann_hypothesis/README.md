@@ -690,6 +690,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   HCIZ-tail, all-center integration, and probability proof. The checker proves
   no regular-region estimate, complete slab, Hankel ladder, Stieltjes bridge,
   or RH conclusion.
+- `check_post_c153_orbital_reduction.py` calibrates C-154's finite
+  heterogeneous color-permutation ledger, exact single-`B_2`-column permanent
+  factor, rational theta-tail budgets, exponential threshold, shifted-`I`
+  insertion ratio, and CE-138's rank-two `coth(D/2)` pointwise obstruction.
+  The written audit owns the arbitrary-order infinite-color, marked-cell,
+  Tonelli, integrability, and conditional composition arguments. The checker
+  proves no orbital free-energy estimate, regular-region limit, complete slab,
+  Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
