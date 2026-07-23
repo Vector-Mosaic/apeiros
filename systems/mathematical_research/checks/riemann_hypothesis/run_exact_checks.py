@@ -89,6 +89,7 @@ import check_post_c154_paired_radial
 import check_post_c155_global_cancellation
 import check_post_c157_theta_source_acquisition
 import check_post_c158_cyclic_heat_discriminator
+import check_post_c159_two_particle_discriminator
 import check_c99_lee_yang_candidate_formation
 import check_c100_jensen_backstep_obstruction
 import check_c103_brownian_semilocal_synthesis
@@ -234,6 +235,7 @@ def main() -> None:
     check_post_c155_global_cancellation.main()
     check_post_c157_theta_source_acquisition.main()
     check_post_c158_cyclic_heat_discriminator.main()
+    check_post_c159_two_particle_discriminator.main()
     check_post_campaign_017_refinement.main()
     check_post_campaign_017_spectral_refinement.main()
     check_weyl_volterra_bridge.main()

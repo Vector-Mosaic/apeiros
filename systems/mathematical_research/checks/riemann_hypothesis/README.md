@@ -732,6 +732,16 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   matched-index PSD-remainder repair. The written receipt and primary cyclic
   Gaussian theorem own the analytic and all-order scope. The checker proves
   no complete C-22 sign, Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c159_two_particle_discriminator.py` calibrates C-160's
+  square-root all-pairs norm, symmetric and antisymmetric exchange-sector
+  factors, the A/B/C heat-coordinate substitutions, the exact transport
+  discrepancy required by the natural free B-ray exchange architecture, the
+  single- and two-interval common-total-energy source multipliers, and the
+  four-term compression forced by unequal tensor assignments. The written
+  receipt and primary noncollision theorem own the infinite-dimensional,
+  chamber-normalization, strict-diagonal, and analytic scope. The checker
+  proves no parity-complete C-22 transport, aggregate semigroup or dilation,
+  Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

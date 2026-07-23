@@ -1214,3 +1214,36 @@ the existing component-pair ledgers before it can become a theorem target.
 
 Campaign 020 remains nonexistent. Both C-22 parity signs, T-001, the
 Stieltjes bridge, and RH remain open, and no RH-facing theorem-DAG edge moves.
+
+### Post-C-159 two-particle discriminator boundary
+
+C-160 retains every independent positive theta-component pair through the
+source-normalized square-root state
+
+```text
+v_(tau,sigma)(n,m) = 2 sqrt(c_n(tau)c_m(sigma)).
+```
+
+Its symmetric and antisymmetric coordinate-exchange sectors are exact positive
+fiber norms, and the C-159 substitutions reproduce each raw `A`, `B`, and `C`
+integral. These states depend jointly on both external variables, however, so
+they are not separate-variable kernel Grams.
+
+CE-142 excludes only the uncorrected free exchange transport. Its exchange
+integral `B_X` would have to equal `A+C`; at every `x=y>0`, instead, `B_X=B`
+while strict C-11/C-22 score gain gives `B-A-C=8j_1>0`. Interacting, boundary,
+color, matrix, cross-ray, mixed-determinant, multi-Haar, and higher-particle
+corrections remain open.
+
+The standard `N=2` cyclic noncollision semigroup supplies a valid positive
+common-total-energy source differential on the forced half-integer exterior
+sector. It does not reproduce the independent integer energies, repeated
+labels, or moving C-22 geometries. The free/factorized and unmodified standard
+noncollision children are therefore dormant rather than broadly false.
+
+The selected next bounded architecture-formation pass is aggregate and
+orthogonal: seek an explicitly theta-defined self-adjoint semigroup of the
+complete residual operators `P_0` and `P_1`. An abstract logarithm, square
+root, or semigroup derived from the desired sign is circular and does not
+qualify. No such family is presently constructed, Campaign 020 remains
+nonexistent, and the first RH-facing theorem-DAG edge is unchanged.

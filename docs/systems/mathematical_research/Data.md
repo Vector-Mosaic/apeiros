@@ -731,6 +731,21 @@ and five unchanged theorem-DAG edges. The corrected one-circle child is
 dormant, and one bounded two-particle direct/exchange candidate-formation pass
 is selected. No Campaign 020 data is created.
 
+The post-C-159 two-particle discriminator adds C-160, scoped CE-142, the
+Liechty--Wang primary-source record, one exact checker, and one tracked receipt
+without creating a campaign record. C-160 stores the source-normalized
+square-root all-pairs lift, exact exchange-sector norms, complete A/B/C fiber
+representations, and positive common-total-energy `N=2` cyclic auxiliaries.
+CE-142 stores only the failure of the uncorrected free B-ray exchange
+identification `B_X=A+C`; all interacting, boundary, color, cross-ray,
+mixed-determinant, and broader multi-particle constructions remain outside its
+scope. Canonical state now contains 161 claims, 142 counterexample records,
+125 audit receipts, 98 source records, and five unchanged theorem-DAG edges.
+The free/factorized and standard common-time `N=2` children are dormant, and
+one bounded aggregate self-adjoint-semigroup candidate-formation pass is
+selected.
+No Campaign 020 data is created.
+
 The initial bundle ZIP hash is:
 
 ```text
