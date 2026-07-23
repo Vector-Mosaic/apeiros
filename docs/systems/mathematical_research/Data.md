@@ -703,6 +703,20 @@ weighted-Pascal, direct C-155, and orbital continuations are dormant; one
 bounded orthogonal theta-source acquisition and target-formation pass is
 selected. No Campaign 020 data is created.
 
+The post-C-157 theta-source acquisition adds C-158, seven primary-source
+records, one exact calibration checker, and one tracked receipt without adding
+a counterexample or campaign record. C-158 stores the all-order
+fixed-coordinate positive-index PF-infinity theorem, its exact C-56
+normalization, and the non-gating order-two obstruction to the naive symmetric
+bilateral lift. The source records preserve the exact Hutchinson,
+Pólya--Schur, Aissen--Edrei--Schoenberg--Whitney, cyclic heat-kernel, Jacobi,
+associated-kernel, and data-augmentation theorem interfaces used in the
+branch comparison. Canonical state now contains 159 claims, 140
+counterexample records, 123 audit receipts, 97 source records, and five
+unchanged theorem-DAG edges. One bounded joint
+cyclic-heat/source-differential compression discriminator is selected; no
+Campaign 020 data is created.
+
 The initial bundle ZIP hash is:
 
 ```text

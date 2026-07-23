@@ -1147,3 +1147,34 @@ domains, a smallest actual-source falsifier, and separate exact compositions
 to both channel signs or another accepted RH-facing bridge. It creates no
 campaign authority until such a statement exists. Campaign 020 remains
 nonexistent.
+
+### Post-C-157 theta-source acquisition boundary
+
+The bounded orthogonal acquisition pass promotes C-158 as new source-side
+leverage. At each fixed nonnegative physical C-56 coordinate, the actual
+positive-index theta-component sequence is PF-infinity in its discrete
+component index. This is an all-order theorem obtained from Hutchinson
+real-rootedness, an explicit Pólya--Schur multiplier, and the
+Aissen--Edrei--Schoenberg--Whitney characterization.
+
+The theorem is intentionally one-sided and pointwise. Its naive symmetric
+bilateral Toeplitz lift fails already at order two because the source
+differential kills the zero mode while leaving the first modes positive. That
+failure is a discriminator, not a broad route exclusion: cyclic,
+boundary-corrected, determinant-before-confluence, signed, and operator-valued
+transports remain eligible.
+
+No audited primary-source theorem transports C-158, cyclic Gaussian
+Pólya-frequency positivity, Jacobi product identities, or abstract
+data-augmentation positivity through the complete C-22 differential, unequal
+moduli, moving boundaries, and both parity folds. The next serial architecture
+is therefore one bounded joint cyclic-heat/source-differential compression
+discriminator. It must construct the complete two-sheet block from
+independently theta-defined data before positivity is invoked and pass the
+constant, sheet-odd, bilateral, boundary, and convergence gates.
+
+This is a refined return to the global latent-factorization direction, now
+with a new source theorem and a concrete cyclic-confluence interface. It is
+not a frozen conjecture or campaign. Campaign 020 remains nonexistent, the
+boundary-hook and weighted-Pascal continuations remain dormant under their
+recorded triggers, and the first RH-facing theorem-DAG edge is unchanged.
