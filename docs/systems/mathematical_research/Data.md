@@ -664,6 +664,18 @@ edges. The selected next data-producing action is the integrated orbital
 one-defect gap with an explicit rate greater than `1/3000`. No Campaign 020
 data is created.
 
+The post-C-154 refinement adds C-155, scoped CE-139, one exact finite checker,
+and one tracked receipt without adding a source or campaign record. C-155
+stores the exact full-cube paired law, signed orientation variable,
+free-energy normal form, paired total-collision exponent, Euler and hard-wall
+ledgers, the all-r Bernstein/Pascal reduction, and the conditional consequence
+of the still-unproved radial sign. CE-139 stores only the balanced
+polynomially separated pointwise stress; it does not classify integrated
+`Lambda`. Canonical state now contains 156 claims, 139 counterexample records,
+120 audit receipts, 90 source records, and five unchanged theorem-DAG edges.
+The selected next data-producing action is the all-r Catalan Pascal/Pluecker
+derivative-minor discriminator. No Campaign 020 data is created.
+
 The initial bundle ZIP hash is:
 
 ```text

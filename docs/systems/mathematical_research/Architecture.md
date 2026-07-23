@@ -1074,3 +1074,33 @@ regular set, so this architecture must remain integrated and must account for
 partial collisions.  C-154 proves the reduction, not the orbital gap.
 Campaign 020 remains nonexistent because the reduction has neither a complete
 critical-cone nor a two-Hankel composition.
+
+### Current post-C-154 branch boundary
+
+C-155 does not add another proof architecture. It unfolds C-154's existing
+permanent statistic into one positive paired law and identifies the exact
+orientation variable whose expectation recovers the reserve determinant.
+Consequently `Lambda` is the ratio of a positive one-defect expectation to a
+signed orientation expectation. The equivalent free-energy ledger is
+insertion cost minus permanent-to-determinant cancellation gain.
+
+The paired law has two collision powers rather than C-153's four, but its
+total-collision mass is still negligible at `r^(-50)`. Exact `v`-Euler and
+hard-wall `u`-divergence identities then isolate one radial determinant sign.
+C-155 reduces that sign to a node-free Catalan Pascal/Pluecker derivative
+family. The reduction is all-r; the sign is proved only at ranks one and two.
+
+If the all-r sign holds, C-155 gives a subexponential lower bound for `Lambda`,
+which rules out every fixed-rate exponential upper bound. Therefore the
+Pascal/Pluecker family is an adversarial discriminator, not a supporting
+premise. CE-139 independently excludes pointwise orbital control even on
+balanced polynomially separated configurations, but does not control their
+integrated reserve mass.
+
+The active bounded research action is to prove or falsify the all-r
+Pascal/Pluecker derivative family. A proof excludes the current fixed-rate
+orbital target. A negative coefficient minor excludes only this sufficient
+certificate; the radial sign may still hold through compensation among the
+positive Bernstein evaluation terms and would become the next direct target.
+The integrated `Lambda` verdict, complete critical cone, both Hankel ladders,
+Stieltjes bridge, and RH remain open. Campaign 020 does not exist.

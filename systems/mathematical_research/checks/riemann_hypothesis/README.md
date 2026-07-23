@@ -698,6 +698,16 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   Tonelli, integrability, and conditional composition arguments. The checker
   proves no orbital free-energy estimate, regular-region limit, complete slab,
   Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c154_paired_radial.py` calibrates C-155's single-factorial
+  paired-cube orientation, Euler degrees, paired collision exponent,
+  Bernstein/Pascal reconstruction, exact low-rank radial signs, complex-root
+  shortcut obstruction, bounded derivative-minor diagnostics through `r=5`,
+  CE-139 balanced separated stress, and the arithmetic after the explicitly
+  unproved radial premise. The written audit owns the arbitrary-order chamber
+  unfolding, center integration, hard-wall divergence, and conditional
+  virial implication. The checker proves no all-r Pascal/Pluecker sign,
+  integrated orbital verdict, complete slab, Hankel ladder, Stieltjes bridge,
+  or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
