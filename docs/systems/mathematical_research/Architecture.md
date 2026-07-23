@@ -995,7 +995,7 @@ joint-collision tube exponentially rare. Even success leaves a regular-region
 heterogeneous estimate. Campaign 020 remains nonexistent and T-001 remains
 the sole immediate RH-facing target.
 
-### Current post-C-150 branch boundary
+### Current post-C-151 branch boundary
 
 C-151 proves the literal collision-tube estimate. Its exact center/deviation
 law exposes three reserve collision factors, while a perturbed-Chebyshev box
@@ -1012,12 +1012,36 @@ saddle. More importantly, probability by itself does not bound the
 heterogeneous determinant quotient whose expectation is the actual C-150
 target.
 
-The proof-relevant collision child is now the reserve-weighted absolute
-heterogeneous quotient over the entire deep-collision set. Its first bounded
-subtarget is an all-order quantitative confluence-stability and quotient-growth
-bound that fixes a non-arbitrary collision radius. Only after that bound is
-known should an all-center crowding estimate be matched against it. The
-regular region remains separate even on success. The older probability
-discriminator is superseded in role but retained as a true supporting lemma.
-Campaign 020 remains nonexistent and T-001 remains the sole immediate
-RH-facing target.
+The proof-relevant collision child is the reserve-weighted absolute
+heterogeneous quotient over the entire deep-collision set. C-152 now proves
+its missing all-order confluence-stability half. On the complete nonnegative
+safe-support collision closure, every tube of radius at most `r^(-6)` obeys
+
+```text
+|R_r^het| <= r^(30r^2).
+```
+
+The proof retains the complete theta-label sum, uses two-sided Newton divided
+differences through partial and total collisions, and divides only by C-149's
+strictly positive real HCIZ denominator. The support qualifier is essential:
+an arbitrary negative-center version is false but irrelevant to the reserve
+measure.
+
+C-153 now proves that child. The generalized-Vandermonde expansion of the
+`J` alternant retains a fourth collision factor, while HCIZ decay integrates
+every center. Uniformly in the slab,
+
+```text
+mu(C_r(delta)) <= r^(50r^2) delta^(2r^2-2).
+```
+
+At `delta=r^(-50)`, the probability is at most `r^(-49r^2)` and C-152
+reduces the weighted deep-collision contribution to `r^(-19r^2)`. The
+deep-collision child is therefore complete.
+
+The selected child is now the complementary regular-region expectation of the
+same complete heterogeneous quotient. Closing it would settle C-150's error
+only in the current linear coefficient slab; it would not cover the complete
+critical cone or either Hankel ladder. The older one-center discriminator is
+superseded in role but retained as a true supporting lemma. Campaign 020
+remains nonexistent and T-001 remains the sole immediate RH-facing target.

@@ -632,6 +632,26 @@ DAG edge is created. The selected next data-producing action is an all-order
 confluence-stability and growth bound for the collision-normalized
 heterogeneous quotient on the entire deep-collision locus.
 
+The post-C-151 audit adds C-152, one exact finite checker, and one tracked
+receipt. C-152 stores the unique two-sided divided-difference continuation of
+the heterogeneous quotient, the exact derivative-polynomial recurrence, the
+complete Gaussian theta-label majorant, the positive HCIZ denominator, and
+the uniform source-supported estimate `|R_r^het|<=r^(30r^2)` for both
+diameters at most `r^(-6)`. The record explicitly excludes arbitrary negative
+centers, adds no counterexample gate, and makes no crowding, regular-region,
+coefficient, Hankel, Stieltjes, or RH claim. The selected next data-producing
+action is an all-center reserve-crowding exponent greater than `30` at one
+C-152-licensed radius.
+
+The post-C-152 audit adds C-153, one exact finite checker, and one tracked
+receipt. C-153 stores the generalized-Vandermonde/Schur expansion of the `J`
+alternant, all four collision powers, the global HCIZ center-tail bound, the
+uniform reserve-crowding theorem, and its exact composition with C-152. At
+radius `r^(-50)`, the deep-collision probability is at most `r^(-49r^2)` and
+the weighted heterogeneous contribution is at most `r^(-19r^2)`. No new
+counterexample or source record is created. The selected next data-producing
+action is the complementary regular-region heterogeneous expectation.
+
 The initial bundle ZIP hash is:
 
 ```text

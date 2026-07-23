@@ -676,6 +676,20 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   bound, and confluence asymptotic remain written proofs. The checker proves no
   heterogeneous-quotient amplification bound, all-center crowding estimate,
   complete slab, Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c151_confluence_stability.py` calibrates C-152's exact
+  derivative-polynomial formula, confluent `B_1` Hankel determinant,
+  total-collision heterogeneous color ledger, Gaussian-tail constants, and
+  final `r^(30r^2)` power bookkeeping. The written audit owns the arbitrary-
+  order Hermite--Genocchi, theta-tail, HCIZ, and quotient-supremum proof. The
+  checker proves no crowding estimate, regular-region bound, complete slab,
+  Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c152_all_center_crowding.py` calibrates C-153's generalized-
+  Vandermonde/Schur factorization, exact `J` column expansion, four-factor
+  collision exponent, selected radius composition, and conservative center-
+  integral constants. The written audit owns the arbitrary-order Schur,
+  HCIZ-tail, all-center integration, and probability proof. The checker proves
+  no regular-region estimate, complete slab, Hankel ladder, Stieltjes bridge,
+  or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.
