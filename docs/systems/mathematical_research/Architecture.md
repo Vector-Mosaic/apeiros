@@ -994,3 +994,30 @@ bounded discriminator is whether determinantal repulsion makes the CE-137
 joint-collision tube exponentially rare. Even success leaves a regular-region
 heterogeneous estimate. Campaign 020 remains nonexistent and T-001 remains
 the sole immediate RH-facing target.
+
+### Current post-C-150 branch boundary
+
+C-151 proves the literal collision-tube estimate. Its exact center/deviation
+law exposes three reserve collision factors, while a perturbed-Chebyshev box
+improves the reserve normalization from `exp(-O(r^4 log r))` to
+`exp(-O(r^2 log r))`. Together they give an explicit uniform
+`exp(-r^2 log r)` probability bound for the earlier tube.
+
+That theorem also corrects the architecture. The tube center
+`q=(2r+3)/4` is the saddle only of the confluent pure `B_1` determinant. The
+complete reserve collision profile includes the gamma alternants and split
+integral and is strictly increasing at that point throughout the slab. A
+small probability at this one center therefore does not locate the reserve
+saddle. More importantly, probability by itself does not bound the
+heterogeneous determinant quotient whose expectation is the actual C-150
+target.
+
+The proof-relevant collision child is now the reserve-weighted absolute
+heterogeneous quotient over the entire deep-collision set. Its first bounded
+subtarget is an all-order quantitative confluence-stability and quotient-growth
+bound that fixes a non-arbitrary collision radius. Only after that bound is
+known should an all-center crowding estimate be matched against it. The
+regular region remains separate even on success. The older probability
+discriminator is superseded in role but retained as a true supporting lemma.
+Campaign 020 remains nonexistent and T-001 remains the sole immediate
+RH-facing target.

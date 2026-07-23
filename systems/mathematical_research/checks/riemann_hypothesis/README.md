@@ -668,6 +668,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   arbitrary-order exterior estimate and equal-color theorem remain written
   proofs. The checker proves no heterogeneous mixed-color estimate, complete
   slab, Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_post_c150_collision_profile.py` calibrates C-151's exact
+  center/deviation Jacobian, interpolation factorization and nodal conjugation,
+  uniform and fixed-r collision exponents, full-reserve saddle bookkeeping,
+  and the exact order-six/order-eight one-`n=2` sign comparison. The
+  arbitrary-order Chebyshev perturbation, normalization lower bound, tube upper
+  bound, and confluence asymptotic remain written proofs. The checker proves no
+  heterogeneous-quotient amplification bound, all-center crowding estimate,
+  complete slab, Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

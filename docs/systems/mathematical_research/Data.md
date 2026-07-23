@@ -621,6 +621,17 @@ and the exact heterogeneous-error reduction. CE-137 stores only the exact
 pointwise grouped one-`n=2` obstruction; it is not an integrated or coefficient
 counterexample.
 
+The post-C-150 audit adds C-151, one exact finite checker, and one tracked
+receipt. C-151 stores the collision-adapted center/deviation coordinates, the
+correct nodal interpolation norm, the perturbed-Chebyshev reserve box, the
+uniform `exp(-O(r^2 log r))` normalization, the explicit tube-probability
+bound, the fixed-order collision exponent, and the complete collision-stratum
+profile. It also records that the earlier tube center is not the full reserve
+saddle. No new counterexample, source authority, campaign record, or theorem-
+DAG edge is created. The selected next data-producing action is an all-order
+confluence-stability and growth bound for the collision-normalized
+heterogeneous quotient on the entire deep-collision locus.
+
 The initial bundle ZIP hash is:
 
 ```text
