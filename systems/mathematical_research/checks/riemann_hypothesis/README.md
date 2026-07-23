@@ -724,6 +724,14 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   prove no full arbitrary-gapped coefficientwise theorem, all-r C-155 sign,
   radial inequality, orbital verdict, Hankel ladder, Stieltjes bridge, or RH
   conclusion.
+- `check_post_c158_cyclic_heat_discriminator.py` calibrates C-159's circle
+  heat/source multiplier, C-22 and C-56 factors, unequal-modulus heat-time
+  map, determinant mixed Leibniz term, CE-141's directed integer and
+  half-integer cyclic witnesses, the matched-index/all-pairs decomposition,
+  and the exact two-time negative direction against a fixed-scalar
+  matched-index PSD-remainder repair. The written receipt and primary cyclic
+  Gaussian theorem own the analytic and all-order scope. The checker proves
+  no complete C-22 sign, Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

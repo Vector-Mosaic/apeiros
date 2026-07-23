@@ -1178,3 +1178,39 @@ with a new source theorem and a concrete cyclic-confluence interface. It is
 not a frozen conjecture or campaign. Campaign 020 remains nonexistent, the
 boundary-hook and weighted-Pascal continuations remain dormant under their
 recorded triggers, and the first RH-facing theorem-DAG edge is unchanged.
+
+### Post-C-158 cyclic-heat compression boundary
+
+C-159 completes the selected discriminator. With the normalized circle heat
+kernel and the independently defined source differential
+`L_tau=2 tau partial_tau^2+3 partial_tau`, it reproduces the actual C-22
+source factors at the unequal heat times
+
+```text
+tau_+ = pi exp(2p+2u),  tau_- = pi exp(2p-2u).
+```
+
+This exposes the complete moving-face, fixed-ratio, and fixed-product
+geometries of `A`, `B`, and `C`. It also supplies a genuine all-size
+unequal-time Haar Gram. That Gram is useful source structure, but it conserves
+one Fourier index; the C-22 source product requires all independent `(n,m)`
+pairs.
+
+CE-141 excludes only the preselected literal inheritance obtained by applying
+the source differential independently to the canonical integer and
+half-integer cyclic Gaussian entries or columns. The integer kernel fails
+cyclic PF at order one and the half-integer companion fails its order-two
+confluent test. Full-determinant differentiation with mixed Leibniz terms,
+zero-mode or boundary corrections, multi-circle constructions, and
+post-integration identities remain open.
+
+The broader corrected one-circle child is dormant, not false. Its revival
+requires a fully specified theta-derived correction with the complete C-22
+normalization and smallest parity falsifiers. The next bounded architecture-
+formation pass may seek a genuinely theta-derived two-particle
+direct/exchange identity because two component labels survive there. It must
+add a transition, coupling, semigroup, or equivalent source identity beyond
+the existing component-pair ledgers before it can become a theorem target.
+
+Campaign 020 remains nonexistent. Both C-22 parity signs, T-001, the
+Stieltjes bridge, and RH remain open, and no RH-facing theorem-DAG edge moves.

@@ -717,6 +717,20 @@ unchanged theorem-DAG edges. One bounded joint
 cyclic-heat/source-differential compression discriminator is selected; no
 Campaign 020 data is created.
 
+The post-C-158 cyclic-heat discriminator adds C-159, scoped CE-141, one exact
+checker, and one tracked receipt without adding a source or campaign record.
+C-159 stores the fixed circle-heat convention, source differential, complete
+unequal-modulus C-22 map, primary cyclic-Gaussian confluence interface,
+unequal-time Haar Gram, all-pairs mismatch, determinant Leibniz correction,
+and fixed-scalar matched-index obstruction. CE-141 stores only the literal
+uncorrected entrywise or columnwise cyclic-source inheritance failures; its
+non-inferences preserve full-determinant, boundary-corrected, multi-circle,
+two-particle, and complete C-22 constructions. Canonical state now contains
+160 claims, 141 counterexample records, 124 audit receipts, 97 source records,
+and five unchanged theorem-DAG edges. The corrected one-circle child is
+dormant, and one bounded two-particle direct/exchange candidate-formation pass
+is selected. No Campaign 020 data is created.
+
 The initial bundle ZIP hash is:
 
 ```text
