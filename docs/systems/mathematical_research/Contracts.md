@@ -121,6 +121,35 @@ owns only:
 - outcome/evidence vocabularies, cheap gates, review trigger, and research-card
   fields.
 
+The lane objects bind mathematical methods only for one frozen revision. The
+functional evidence obligations are stable, but lane count, titles, and method
+classes may change in a successor revision after serial synthesis. A discovery
+revision may therefore freeze candidate formation itself: it needs one exact
+acceptance contract, materially distinct source-construction lanes, and the
+required audit and falsification roles, but it does not need to pretend that a
+theorem candidate has already survived.
+
+Lane transitions reuse the existing fields and outcome vocabulary; they do not
+create Campaign Contract v5. Retention requires a surviving candidate, an exact
+partial result with an audited composition hook, or continuation of the same
+frozen method against a concrete unresolved discriminator within its accepted
+scope and budget. Every materially distinct attack is a replacement or
+addition and requires new source leverage, a non-overlap boundary, a smallest
+discriminator, and a finite budget. Duplicate or circular work is merged or
+stopped. A scoped counterexample or structural obstruction affects only its
+audited scope. An all-lane `no_result_within_budget` closeout cannot generate
+another wave unless a new source input or materially distinct mechanism is
+identified.
+
+The acceptance-contract text fixes a campaign-wide maximum wave count and
+cumulative compute, elapsed-time, and cost ceilings. Existing
+`campaign_revision` and `campaign_wave` identify progress, while every lane's
+`work_budget` states both its current allocation and the remaining cumulative
+envelope. Successor revisions consume rather than reset that envelope. These
+fields authorize research jobs only; they never authorize provider
+provisioning, resizing, credential or firewall mutation, new spending
+authority, or deletion.
+
 Every active status remains bound to the declared hashes. The idle variant has
 status `idle` and contains only the common project/path/target references plus a
 nonempty `idle_reason` and `activation_rule`. It must contain no campaign id,

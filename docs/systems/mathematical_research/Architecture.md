@@ -34,9 +34,14 @@ provenance artifacts.
    names the exact branch being tested, classifies prior evidence, freezes
    prospective predictions and route-decision semantics, decomposes the sole
    target into bounded method lanes, assigns isolated artifact outputs, and
-   defines research/review/closeout gates. Construction uses this same plane
-   and adds an audited finite lemma ladder rather than a parallel program. Idle
-   contains no branch, lanes, or dispatch authority.
+   defines research/review/closeout gates. Discovery may begin from a frozen
+   candidate-formation acceptance contract before one theorem statement has
+   survived, provided every source-construction lane names a distinct source
+   mechanism and every lane names an exact role, non-overlap boundary, smallest
+   discriminator, and finite budget.
+   Construction uses this same plane and adds an audited finite lemma ladder
+   rather than a parallel program. Idle contains no branch, lanes, or dispatch
+   authority.
 4. **Validation plane** - a standard-library package checks shape,
    cross-references, sole-gap/target invariants, prohibited proof inputs, and
    proof-strength restrictions, plus the campaign's hash, authority, path,
@@ -61,6 +66,16 @@ docs explain system-wide current truth; they do not duplicate every claim.
   not wrapped or shared.
 - Native subagents specialize the repo's existing investigation and verification
   archetypes. The campaign packet is not another orchestrator or runner.
+- Discovery portfolios keep functional evidence coverage stable while allowing
+  mathematical methods to change between frozen waves. The default
+  candidate-formation coverage is two genuinely distinct source-construction
+  lanes, one analytic-legality/both-channel composition lane, and one
+  adversarial falsification lane. This is a default portfolio, not four
+  permanent method names or a requirement to fill an unproductive lane.
+- Lane retention, replacement, addition, merge, and removal occur only during
+  serial synthesis under the frozen transition rules. Workers cannot change
+  their own assignment, recruit a competing branch, or treat agreement as
+  evidence.
 - Evidence transfer is campaign-relative. Canonical claims and counterexamples
   continue to own their mathematical meaning; the campaign packet records only
   whether and why they are mandatory, suggestive, inapplicable, or
@@ -84,6 +99,15 @@ docs explain system-wide current truth; they do not duplicate every claim.
   target; lanes never become competing canonical targets.
 - Frozen/running campaign revisions are immutable inputs. Workers write only to
   unique ignored artifact paths and cannot promote mathematical truth.
+- A candidate-formation campaign may start from one exact acceptance contract
+  even when no theorem candidate has survived. The contract must name the
+  common objects, source-provenance requirement, composition obligations,
+  smallest falsifiers, finite budgets, and the outcome-driven lane transition
+  table.
+- Successor waves are permitted only when serial synthesis identifies a
+  materially distinct source input, representation, composition hook, or
+  falsifier. Repeating a coordinate rewrite or an unchanged failed search is
+  not a successor.
 - A campaign transfer judgment requires an exact object/hypothesis basis.
   Coordinate reformulations are not independent evidence, and structural
   analogy alone may be used only as a suggestive test source.

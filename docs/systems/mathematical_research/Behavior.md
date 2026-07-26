@@ -70,7 +70,19 @@ commits it, then freezes one revision before dispatch. Before that freeze, the
 coordinator manually audits how each selected claim and every active
 counterexample applies to the exact branch, declares discovery or construction
 posture, and either states a prospective prediction with three outcomes or
-records why no honest prediction exists.
+records why no honest prediction exists. A discovery revision may freeze a
+candidate-formation acceptance contract before one theorem candidate survives.
+That contract fixes the common objects, source requirements, both-channel
+composition obligations, smallest falsifiers, finite budget, and transition
+rules shared by every lane.
+
+The default candidate-formation portfolio covers four functions: two
+materially distinct source-construction attacks, one analytic-legality and
+both-channel composition audit, and one adversarial falsification attack. These
+are evidence roles, not permanent mathematical methods or a fixed lane quota.
+Lane methods and count may change only in a successor revision after serial
+synthesis; no worker may change its assignment during a frozen wave.
+
 Native workers receive one lane ID, record the dispatch commit and packet
 SHA-256, consume only role-compatible canonical inputs, and write one discovery
 card under the lane's ignored artifact path. They do not edit state, docs,
@@ -80,6 +92,33 @@ After discovery, the coordinator applies cheap gates serially. A concrete
 survivor is frozen in a new revision for blind rederivation, analytic-legality,
 both-channel, and falsification review. Synthesis may recommend a promotion but
 cannot mutate canonical truth without a separate independent audit.
+
+At a wave boundary, serial synthesis applies the frozen transition table:
+
+- retain a lane only for a surviving candidate, an exact partial result with an
+  audited composition hook, or continuation of the same frozen method against
+  a concrete unresolved discriminator within its accepted scope and budget;
+- replace or add a lane only when a new source input, representation,
+  composition hook, or falsifier supplies a non-overlap boundary, smallest
+  discriminator, and finite budget. Every materially distinct attack uses this
+  gate rather than being relabeled as retention;
+- merge or stop duplicate, target-restating, or circular work;
+- narrow only the exact audited mechanism after a counterexample or structural
+  obstruction; and
+- treat `no_result_within_budget` as neutral. Another wave then requires a
+  materially distinct opportunity, not more budget for the unchanged search.
+
+Within an accepted campaign envelope, the coordinator may validate, freeze,
+dispatch, collect, gate, synthesize, and form an eligible successor wave
+without requesting approval at each mechanical boundary. The envelope fixes a
+maximum wave count and cumulative compute, elapsed-time, and cost ceilings;
+successor revisions consume rather than reset those ceilings. It stops for an
+independently reviewed promotion candidate, a scoped obstruction that changes
+the possibility space, the absence of a qualifying successor, exhaustion of
+the cumulative envelope, or an authority or accepted-meaning conflict.
+
+[Private operational or separate-project material omitted.]
+
 Campaign completion creates a tracked closeout receipt with explicit scoped
 continue, pause, exclude, or supersede decisions and atomically replaces the
 active variant with either one exact successor campaign or the idle variant;

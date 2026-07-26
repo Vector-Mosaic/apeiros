@@ -179,8 +179,71 @@ a persistent packet status: receipt creation, any audited state promotion, and
 replacement of the active variant with either one exact successor or the idle
 variant occur in one transactional change. Idle means no campaign branch,
 prediction, lane, or dispatch authority exists; it is not a route pause or
-mathematical inference. Activation requires an exact branch and discriminator,
-not merely a desire to find one.
+mathematical inference. Activation requires an exact branch and a frozen set of
+discriminators, not merely a desire to find something. In discovery posture,
+those discriminators may form a candidate-formation acceptance contract before
+one theorem-ready statement exists.
+
+## Discovery lane lifecycle and bounded automation
+
+The default candidate-formation portfolio provides four functional kinds of
+evidence:
+
+1. a theta/Jacobi or other direct-source construction;
+2. a materially distinct source construction, such as an interacting,
+   boundary, mixed-determinant, or equivalent non-overlapping mechanism;
+3. analytic legality plus exact composition to both required channels; and
+4. adversarial falsification using exact smallest witnesses and finite
+   diagnostics at their proper proof strength.
+
+These functions are stable coverage requirements, not permanent mathematical
+method names and not a fixed four-lane quota. A frozen wave fixes every lane.
+Only the coordinator's serial synthesis may retain, replace, add, merge, or
+remove lanes in a successor revision.
+
+The transition rules are:
+
+- retain when a lane has a surviving candidate, an exact partial lemma with an
+  independently audited composition hook, or continuation of the same frozen
+  method against a concrete unresolved discriminator within its accepted scope
+  and budget;
+- replace or add only when the successor has new source leverage, a precise
+  non-overlap boundary, a smallest discriminator, and a finite budget. Every
+  materially distinct attack is a replacement or addition;
+- merge or stop duplicate, target-equivalent, circular, or merely
+  coordinate-rewritten work;
+- after a counterexample or structural obstruction, exclude only the exact
+  audited statement or predefined mechanism class and preserve all stated
+  non-inferences;
+- after `no_result_within_budget`, infer nothing. A successor wave requires a
+  newly identified source input, representation, composition hook, or
+  falsifier; otherwise the branch becomes dormant with a revival condition.
+
+There is no universal attempt-count rule. Each campaign freezes a finite
+envelope with a maximum wave count and cumulative compute, elapsed-time, and
+cost ceilings. Every successor revision consumes and reports the remaining
+envelope; it cannot reset those ceilings. Each lane's existing `work_budget`
+states both its current-wave allowance and the remaining cumulative envelope,
+so this rule does not introduce a new campaign schema.
+
+[Private operational or separate-project material omitted.]
+
+[Private operational or separate-project material omitted.]
+
+- an independently reviewed promotion candidate or exact partial result with a
+  verified composition hook appears;
+- a scoped counterexample or general obstruction materially changes the
+  possibility space;
+- no qualifying successor remains;
+- the cumulative wave, compute, time, or cost envelope is exhausted;
+- authority, target meaning, or the accepted proof boundary conflicts;
+- the next action changes the accepted branch or requires any provider
+  lifecycle, destructive-infrastructure, or other resource authority not
+  already granted by its separate owning plan.
+
+Automation may manage evidence and transitions. Mathematical synthesis,
+promotion, theorem-DAG changes, and proof-status changes remain serial,
+independently audited, and non-automatic.
 
 ## Research posture
 
