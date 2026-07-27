@@ -2,16 +2,14 @@
 
 # Mathematical Research Behavior
 
-## Authority and relationships
+## Navigation
 
-| Relation category | Target | Edge | Grounding role | Significance / reason |
-|---|---|---|---|---|
-| Owning system index | `docs/systems/mathematical_research/INDEX.md` | node_listed_in_index | scope_authority | Routes current behavior through the canonical system docs. |
-| Machine state | `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` | constrained_by | current_truth | The state document is the input consumed by current validation behavior. |
-| Campaign slot | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | constrained_by | current_truth | The stable slot controls one current native campaign or records explicitly that no campaign is active, without owning proof state. |
-| CLI implementation | `scripts/tools/validate_mathematical_research.py`; `systems/mathematical_research/packages/research_core/research_core/validator.py`; `systems/mathematical_research/packages/research_core/research_core/campaign_validator.py`; `systems/mathematical_research/packages/research_core/research_core/campaign_discovery_validator.py` | evidence_for | current_truth | The wrapper and package implement the observable state and campaign validation behavior; the historically named helper now validates research context and construction posture as an internal split of the same validator mechanism. |
-| Contracts | `docs/systems/mathematical_research/Contracts.md`; `systems/mathematical_research/contracts/schemas/research_state.schema.json` | constrained_by | current_truth | Contracts define accepted state and result semantics. |
-| Testing | `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/verification.manifest.json` | evidence_for | current_truth | Tests and targets prove the described read-only behavior. |
+- `docs/systems/mathematical_research/INDEX.md` — Routes current behavior through the canonical system docs.
+- `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — The state document is the input consumed by current validation behavior.
+- `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — The stable slot controls one current native campaign or records explicitly that no campaign is active, without owning proof state.
+- `scripts/tools/validate_mathematical_research.py`; `systems/mathematical_research/packages/research_core/research_core/validator.py`; `systems/mathematical_research/packages/research_core/research_core/campaign_validator.py`; `systems/mathematical_research/packages/research_core/research_core/campaign_discovery_validator.py` — The wrapper and package implement the observable state and campaign validation behavior; the historically named helper now validates research context and construction posture as an internal split of the same validator mechanism.
+- `docs/systems/mathematical_research/Contracts.md`; `systems/mathematical_research/contracts/schemas/research_state.schema.json` — Contracts define accepted state and result semantics.
+- `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/verification.manifest.json` — Tests and targets prove the described read-only behavior.
 
 ## Current interfaces
 

@@ -142,7 +142,6 @@ EXPECTED_CARD_FIELDS = {
 }
 ACTIVE_REQUIRED_HEADINGS = (
     "# RH Active Research Campaign",
-    "## Authority and relationships",
     "## Campaign control",
     "## Campaign objective",
     "## Frozen mathematical baseline",
@@ -158,7 +157,6 @@ ACTIVE_REQUIRED_HEADINGS = (
 )
 IDLE_REQUIRED_HEADINGS = (
     "# RH Active Research Campaign",
-    "## Authority and relationships",
     "## Campaign slot control",
     "## Idle boundary",
 )

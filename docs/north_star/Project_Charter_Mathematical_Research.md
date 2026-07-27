@@ -2,15 +2,13 @@
 
 # Mathematical Research Project Charter
 
-## Authority and relationships
+## Navigation
 
-| Relation category | Target | Edge | Grounding role | Significance / reason |
-|---|---|---|---|---|
-| Owning north-star index | `docs/north_star/INDEX.md` | node_listed_in_index | scope_authority | Routes this charter through the canonical intent index. |
-| Downstream system | `docs/systems/mathematical_research/INDEX.md` | constrains | scope_authority | The system docs implement this research and epistemic boundary. |
-| Current proof / status surface | `docs/systems/mathematical_research/Status.md`; `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` | evidence_for | current_truth | Status and tracked state record what has and has not been proved. |
-| Related standards | `docs/instructions/repo_organization/design_to_execution_standard_v1.md`; `docs/instructions/repo_organization/testing_verification_standard_v1.md` | constrained_by | policy_authority | Repo standards control durable proof work and executable verification. |
-| Portfolio charter | `docs/north_star/Project_Charter_Vector_Mosaic_Company.md` | fits_into | scope_authority | Mathematical Research is an internal research system in the Vector Mosaic portfolio. |
+- `docs/north_star/INDEX.md` — Routes this charter through the canonical intent index.
+- `docs/systems/mathematical_research/INDEX.md` — The system docs implement this research and epistemic boundary.
+- `docs/systems/mathematical_research/Status.md`; `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — Status and tracked state record what has and has not been proved.
+- `docs/instructions/repo_organization/design_to_execution_standard_v1.md`; `docs/instructions/repo_organization/testing_verification_standard_v1.md` — Repo standards control durable proof work and executable verification.
+- `docs/north_star/Project_Charter_Vector_Mosaic_Company.md` — Mathematical Research is an internal research system in the Vector Mosaic portfolio.
 
 ## Intent
 

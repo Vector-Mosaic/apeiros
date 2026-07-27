@@ -2,17 +2,15 @@
 
 # Mathematical Research Protocol
 
-## Authority and relationships
+## Navigation
 
-| Relation category | Target | Edge | Grounding role | Significance / reason |
-|---|---|---|---|---|
-| Owning operations index | `docs/systems/mathematical_research/Operations/INDEX.md` | node_listed_in_index | scope_authority | Routes this operating doctrine through system operations. |
-| Upstream charter | `docs/north_star/Project_Charter_Mathematical_Research.md` | constrained_by | policy_authority | The charter defines the enduring epistemic invariants. |
-| Canonical state | `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` | constrained_by | current_truth | State records the protocol's current claim, DAG, and counterexample decisions. |
-| Campaign slot | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | constrained_by | current_truth | The stable slot freezes one run-specific campaign or records an explicit no-campaign boundary under this doctrine. |
-| Semantic enforcement | `systems/mathematical_research/packages/research_core/research_core/validator.py` | evidence_for | current_truth | The validator hard-gates deterministic parts of this protocol. |
-| Current status | `docs/systems/mathematical_research/Status.md` | evidence_for | current_truth | Status names the first gap and sole immediate target. |
-| Audit receipt | `docs/systems/mathematical_research/Operations/Receipts/RH_Audit_2026-07-10.md` | evidence_for | process_evidence | The initial audit demonstrates this protocol's required output shape. |
+- `docs/systems/mathematical_research/Operations/INDEX.md` — Routes this operating doctrine through system operations.
+- `docs/north_star/Project_Charter_Mathematical_Research.md` — The charter defines the enduring epistemic invariants.
+- `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — State records the protocol's current claim, DAG, and counterexample decisions.
+- `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — The stable slot freezes one run-specific campaign or records an explicit no-campaign boundary under this doctrine.
+- `systems/mathematical_research/packages/research_core/research_core/validator.py` — The validator hard-gates deterministic parts of this protocol.
+- `docs/systems/mathematical_research/Status.md` — Status names the first gap and sole immediate target.
+- `docs/systems/mathematical_research/Operations/Receipts/RH_Audit_2026-07-10.md` — The initial audit demonstrates this protocol's required output shape.
 
 ## Read order
 

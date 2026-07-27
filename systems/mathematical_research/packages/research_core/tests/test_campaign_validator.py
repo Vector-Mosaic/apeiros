@@ -189,10 +189,6 @@ def _synthetic_active_markdown(control: dict) -> str:
     lines = [
         "# RH Active Research Campaign",
         "",
-        "## Authority and relationships",
-        "",
-        "Synthetic validator fixture.",
-        "",
         "## Campaign control",
         "",
         "```campaign-control",
@@ -297,10 +293,6 @@ def _synthetic_idle_markdown(control: dict) -> str:
     return "\n".join(
         [
             "# RH Active Research Campaign",
-            "",
-            "## Authority and relationships",
-            "",
-            "Synthetic idle validator fixture.",
             "",
             "## Campaign slot control",
             "",

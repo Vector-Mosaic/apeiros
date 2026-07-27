@@ -2,16 +2,14 @@
 
 # Mathematical Research Data
 
-## Authority and relationships
+## Navigation
 
-| Relation category | Target | Edge | Grounding role | Significance / reason |
-|---|---|---|---|---|
-| Owning system index | `docs/systems/mathematical_research/INDEX.md` | node_listed_in_index | scope_authority | Routes data ownership through the system entrypoint. |
-| Canonical state | `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` | evidence_for | current_truth | This tracked document owns structured RH research state. |
-| Campaign slot | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | evidence_for | current_truth | This tracked document owns one current campaign instance or an explicit idle boundary, not mathematical truth. |
-| Data contract | `systems/mathematical_research/contracts/schemas/research_state.schema.json`; `docs/systems/mathematical_research/Contracts.md` | constrained_by | current_truth | Schema and contract define record families and versioning. |
-| Migration runbook | `docs/systems/mathematical_research/Operations/Migrations.md` | depends_on | current_truth | Migrations govern future state-version changes. |
-| Artifact policy | `docs/instructions/repo_organization/artifacts_policy_v1.md`; `artifacts/README.md` | constrained_by | policy_authority | Repo policy keeps generated and raw research material non-authoritative. |
+- `docs/systems/mathematical_research/INDEX.md` — Routes data ownership through the system entrypoint.
+- `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — This tracked document owns structured RH research state.
+- `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — This tracked document owns one current campaign instance or an explicit idle boundary, not mathematical truth.
+- `systems/mathematical_research/contracts/schemas/research_state.schema.json`; `docs/systems/mathematical_research/Contracts.md` — Schema and contract define record families and versioning.
+- `docs/systems/mathematical_research/Operations/Migrations.md` — Migrations govern future state-version changes.
+- `docs/instructions/repo_organization/artifacts_policy_v1.md`; `artifacts/README.md` — Repo policy keeps generated and raw research material non-authoritative.
 
 ## Canonical data
 

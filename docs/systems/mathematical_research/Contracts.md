@@ -2,17 +2,15 @@
 
 # Mathematical Research Contracts
 
-## Authority and relationships
+## Navigation
 
-| Relation category | Target | Edge | Grounding role | Significance / reason |
-|---|---|---|---|---|
-| Owning system index | `docs/systems/mathematical_research/INDEX.md` | node_listed_in_index | scope_authority | Routes contract truth through the system entrypoint. |
-| Schema | `systems/mathematical_research/contracts/schemas/research_state.schema.json` | evidence_for | current_truth | JSON Schema defines the portable structural contract. |
-| Semantic validator | `systems/mathematical_research/packages/research_core/research_core/validator.py` | evidence_for | current_truth | Code enforces cross-record and epistemic invariants. |
-| Canonical instance | `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` | constrained_by | current_truth | The RH state is the first contract-conforming instance. |
-| Research protocol | `docs/systems/mathematical_research/Operations/Research_Protocol.md` | constrained_by | policy_authority | Protocol defines the human proof-audit rules behind machine gates. |
-| Campaign slot | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | constrained_by | current_truth | The stable slot contains either one current campaign or an explicit idle boundary and cannot define claims or verdicts. |
-| Testing | `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/packages/research_core/tests/test_validator.py`; `systems/mathematical_research/packages/research_core/tests/test_campaign_validator.py` | evidence_for | current_truth | Tests exercise valid and adversarial state and campaign mutations. |
+- `docs/systems/mathematical_research/INDEX.md` — Routes contract truth through the system entrypoint.
+- `systems/mathematical_research/contracts/schemas/research_state.schema.json` — JSON Schema defines the portable structural contract.
+- `systems/mathematical_research/packages/research_core/research_core/validator.py` — Code enforces cross-record and epistemic invariants.
+- `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — The RH state is the first contract-conforming instance.
+- `docs/systems/mathematical_research/Operations/Research_Protocol.md` — Protocol defines the human proof-audit rules behind machine gates.
+- `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — The stable slot contains either one current campaign or an explicit idle boundary and cannot define claims or verdicts.
+- `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/packages/research_core/tests/test_validator.py`; `systems/mathematical_research/packages/research_core/tests/test_campaign_validator.py` — Tests exercise valid and adversarial state and campaign mutations.
 
 ## Canonical state contract
 

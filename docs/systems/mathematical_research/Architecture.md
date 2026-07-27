@@ -2,17 +2,15 @@
 
 # Mathematical Research Architecture
 
-## Authority and relationships
+## Navigation
 
-| Relation category | Target | Edge | Grounding role | Significance / reason |
-|---|---|---|---|---|
-| Owning system index | `docs/systems/mathematical_research/INDEX.md` | node_listed_in_index | scope_authority | Routes readers to the canonical system docs and implementation. |
-| Upstream intent | `docs/north_star/Project_Charter_Mathematical_Research.md` | constrained_by | scope_authority | The charter sets purpose, non-goals, and epistemic invariants. |
-| Current implementation | `systems/mathematical_research/system.manifest.json`; `systems/mathematical_research/projects/riemann_hypothesis/research_state.json`; `systems/mathematical_research/packages/research_core/` | evidence_for | current_truth | Tracked manifests, state, and code establish what exists now. |
-| Campaign slot | `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` | depends_on | current_truth | The stable slot owns one current lane portfolio or an explicit idle boundary without owning mathematical verdicts. |
-| Current status / behavior | `docs/systems/mathematical_research/Status.md`; `docs/systems/mathematical_research/Behavior.md` | evidence_for | current_truth | Status and behavior distinguish current implementation from target design. |
-| Contracts / data | `docs/systems/mathematical_research/Contracts.md`; `docs/systems/mathematical_research/Data.md`; `systems/mathematical_research/contracts/schemas/research_state.schema.json` | constrained_by | current_truth | Contracts and schema constrain the state plane. |
-| Verification | `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/verification.manifest.json` | evidence_for | current_truth | Verification targets test structural and epistemic invariants. |
+- `docs/systems/mathematical_research/INDEX.md` — Routes readers to the canonical system docs and implementation.
+- `docs/north_star/Project_Charter_Mathematical_Research.md` — The charter sets purpose, non-goals, and epistemic invariants.
+- `systems/mathematical_research/system.manifest.json`; `systems/mathematical_research/projects/riemann_hypothesis/research_state.json`; `systems/mathematical_research/packages/research_core/` — Tracked manifests, state, and code establish what exists now.
+- `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — The stable slot owns one current lane portfolio or an explicit idle boundary without owning mathematical verdicts.
+- `docs/systems/mathematical_research/Status.md`; `docs/systems/mathematical_research/Behavior.md` — Status and behavior distinguish current implementation from target design.
+- `docs/systems/mathematical_research/Contracts.md`; `docs/systems/mathematical_research/Data.md`; `systems/mathematical_research/contracts/schemas/research_state.schema.json` — Contracts and schema constrain the state plane.
+- `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/verification.manifest.json` — Verification targets test structural and epistemic invariants.
 
 ## Purpose and scope
 
