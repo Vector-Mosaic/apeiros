@@ -135,6 +135,15 @@ checks. Exact checks establish only their displayed finite identities.
 Numerical checks print their approximation regime and disclaim all-order or RH
 conclusions. Neither route mutates canonical state.
 
+The Workstation Control executor runs the profile-defined `SYS-CI`, numerical
+diagnostics, direct exact suite, and `SYS-FULL` serially on one exact pushed
+commit. The Mathematical Research profile
+requires the normalized direct-exact and `SYS-FULL` exact streams to match,
+records bounded resource telemetry, and rejects any tracked or proof-state
+write. Workstation Control owns the operational attempt; Mathematical Research
+owns only the aggregate qualification meaning. A green remote receipt changes
+no proof verdict or theorem-DAG edge.
+
 ## Failure and recovery
 
 - Invalid JSON, missing state, unresolved references, or violated epistemic

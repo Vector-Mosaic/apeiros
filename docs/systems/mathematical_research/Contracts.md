@@ -241,6 +241,37 @@ mathematical completion evidence. The validator checks these structural
 obligations but cannot decide
 whether the architecture or composition is mathematically correct.
 
+## Remote qualification contract
+
+`contracts/rh_remote_execution_qualification_profile.v1.json` freezes the
+single non-sharded four-step RH qualification sequence, exact source/hash
+bindings, Python compatibility and package pins, host-resource minimums,
+timeouts, telemetry, artifact requirements, repeated-exact comparison,
+state-integrity gates, the version-1 no-retry boundary, three fixed replica
+identities, and the finite-evidence disclaimer.
+
+`contracts/schemas/rh_remote_execution_qualification_receipt.schema.json`
+defines the aggregate Mathematical Research receipt. It references exactly one
+hashed Workstation Control batch-attempt receipt containing the four per-step
+execution results and requires the Workstation-owned full collection
+attestation that revalidates the prepared source, bootstrap, retained
+transport, manifest, and receipt evidence. It is not a second operational
+receipt and grants no provider or proof-state authority.
+
+`contracts/schemas/rh_remote_execution_qualification_set_receipt.schema.json`
+defines the closeout over exactly replicas `1`, `2`, and `3`, all at attempt
+`1`. The set opens and validates every Math aggregate and its referenced
+Workstation/bootstrap evidence, requires identical source, authority,
+environment, isolation, proof-boundary, and normalized exact semantic bindings,
+and can be `qualified` only when all three replicas qualify. It does not rerun
+work, schedule jobs, or promote mathematical state.
+
+The standard-library semantic validator in
+`packages/research_core/research_core/remote_execution_contract.py` rejects
+profile drift, unauthorized commands, source/environment mismatch, incomplete
+qualified receipts, invalid retries, state changes, or proof-strength
+escalation.
+
 ## CLI contract
 
 - no args or `usage`: read-only usage handshake, exit zero
