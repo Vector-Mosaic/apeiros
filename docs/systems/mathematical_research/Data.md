@@ -744,6 +744,13 @@ one bounded aggregate self-adjoint-semigroup candidate-formation pass is
 selected.
 No Campaign 020 data is created.
 
+Campaign 020 revision 1 now adds coordination data only in the canonical
+campaign slot: the draft acceptance contract, full claim and counterexample
+transfer audit, four lane contracts, falsifiers, and cumulative two-wave
+resource envelope. It adds no claim, counterexample, source, receipt, theorem
+edge, proof status, provider resource, or remote execution record. Draft status
+creates no worker dispatch authority.
+
 The initial bundle ZIP hash is:
 
 ```text
