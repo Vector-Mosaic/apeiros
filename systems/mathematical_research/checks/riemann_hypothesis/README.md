@@ -742,6 +742,13 @@ This directory promotes the reproducible checks used in the 2026-07-10 audit.
   chamber-normalization, strict-diagonal, and analytic scope. The checker
   proves no parity-complete C-22 transport, aggregate semigroup or dilation,
   Hankel ladder, Stieltjes bridge, or RH conclusion.
+- `check_native_campaign_020.py` calibrates C-161's component heat derivative,
+  two-mode no-homogenization ratio, A/B forward rays, and C fixed-product
+  counterflow, together with C-162's finite compression-leakage identity and
+  smallest unequal-assignment color coefficient. The written closeout receipt
+  owns the infinite-dimensional, domain, continuity, and route-disposition
+  proofs. The checker constructs no endpoint semigroup and proves no C-22
+  sign, Hankel ladder, Stieltjes bridge, or RH conclusion.
 - `diagnose_post_c122_signature_blocks.py` reproduces the actual-theta
   order-five through order-seven signature-block spectra after explicitly
   discarding the input Arb radii. Its output is diagnostic only.

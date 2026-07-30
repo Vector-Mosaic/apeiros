@@ -744,14 +744,23 @@ one bounded aggregate self-adjoint-semigroup candidate-formation pass is
 selected.
 No Campaign 020 data is created.
 
-Campaign 020 revision 1 now adds frozen coordination data only in the canonical
-campaign slot: the acceptance contract, full claim and counterexample
-transfer audit, four lane contracts, falsifiers, and cumulative two-wave
-resource envelope. It adds no claim, counterexample, source, receipt, theorem
-edge, proof status, provider resource, or remote execution record. The frozen
-packet is bound to validated draft commit
-`0000000000000000000000000000000000000000`; dispatch provenance is supplied by
-the commit containing this exact packet.
+Campaign 020 Wave 1 adds C-161, C-162, one exact checker, and one tracked
+closeout receipt without adding a counterexample or source record. C-161
+stores the positive-index component heat cocycle, strong-versus-norm
+continuity boundary, densely defined unbounded reverse, no-common-scalar
+homogenization theorem, and nondegenerate fixed-product counterflow
+discriminator. C-162 stores the fixed self-adjoint compression-leakage
+identity and reducing-subspace equivalence, plus the domain-corrected
+conditional constant-rate raw-heat color witness.
+
+No independently theta-defined common-space semigroup or endpoint sign
+survived. The post-hoc fixed-compression subclass creates no counterexample
+gate. Lane C's dense-core extension rule and Lane D's abstract semigroup
+equivalence merge into existing acceptance and target-equivalence guidance.
+Canonical state now contains 163 claims, 142 counterexample records, 126
+audit receipts, 98 source records, and five unchanged theorem-DAG edges. The
+campaign slot is idle and the aggregate-semigroup subtree is dormant under its
+recorded theta/Jacobi cross-index revival trigger.
 
 The initial bundle ZIP hash is:
 

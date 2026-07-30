@@ -1267,5 +1267,41 @@ The selected next bounded architecture-formation pass is aggregate and
 orthogonal: seek an explicitly theta-defined self-adjoint semigroup of the
 complete residual operators `P_0` and `P_1`. An abstract logarithm, square
 root, or semigroup derived from the desired sign is circular and does not
-qualify. No such family is presently constructed, Campaign 020 remains
-nonexistent, and the first RH-facing theorem-DAG edge is unchanged.
+qualify. That selected architecture became Campaign 020; the result is
+recorded in the following boundary. The first RH-facing theorem-DAG edge
+remained unchanged at selection.
+
+### Campaign 020 semigroup-discriminator boundary
+
+Campaign 020 tested that aggregate architecture under one frozen four-role
+Wave-1 packet. No independently theta-defined common-space semigroup survived.
+
+C-161 identifies the exact portion of C-159/C-160 heat evolution that does
+work. The positive-index source coefficients have a bounded positive
+self-adjoint forward cocycle on their component space. It transports both
+legs forward along the A and B rays, but the C fixed-product segment sends one
+heat time forward and the other backward. The backward diagonal inverse is
+unbounded, and one common scalar heat-time reparameterization cannot
+homogenize every component rate. This is a component-space discriminator, not
+an endpoint semigroup.
+
+C-162 gives the complementary augmented-state boundary. If a bounded
+self-adjoint ambient semigroup is compressed through one fixed isometry, its
+compression defect is exactly the positive norm square of the leaked
+orthogonal state. Exact compressed composition therefore forces the physical
+subspace to reduce the ambient evolution. Under explicit common-domain
+hypotheses, an exchange-symmetric color interaction cannot cancel an
+unequal-assignment off-color generator term.
+
+The constant-rate raw-heat witness is conditional and does not classify every
+future C-159/C-160 construction. Its exact fixed-compression subclass was not
+prospectively frozen, so C-162 is supporting mathematics rather than a new
+mechanism-exclusion gate.
+
+Together these claims rule out neither direct common-space nor non-diagonal,
+exchange-odd, parameter-dependent, nonhomogeneous, or post-integration
+constructions. They provide no P0 or P1 factorization. The aggregate-semigroup
+subtree is dormant until a theta/Jacobi cross-index identity independently
+defines a non-diagonal post-integration half-step, carries the fixed-product
+counterflow, and composes separately to both complete parity endpoints. The
+campaign slot is idle and the first RH-facing theorem-DAG edge is unchanged.
