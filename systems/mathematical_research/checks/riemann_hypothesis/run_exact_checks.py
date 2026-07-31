@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import platform
+import sys
+from pathlib import Path
 
 import flint
 import sympy
+
+CHECKS_ROOT = Path(__file__).resolve().parent
+if str(CHECKS_ROOT) not in sys.path:
+    sys.path.insert(0, str(CHECKS_ROOT))
 
 import check_audit_extensions
 import check_native_campaign_001

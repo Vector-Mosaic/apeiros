@@ -595,6 +595,78 @@ class RhRemoteExecutionContractTests(unittest.TestCase):
         )
         self.assertFalse(errors, [item.message for item in errors])
 
+    def _assert_runner_imports_under_worker_safe_path(
+        self,
+        *,
+        name: str,
+        interpreter: str,
+    ) -> None:
+        checks_root = (
+            REPO_ROOT
+            / "systems/mathematical_research/checks/riemann_hypothesis"
+        )
+        path = checks_root / name
+        probe = (
+            "import runpy; "
+            f"runpy.run_path({str(path)!r}, run_name='remote_import_probe')"
+        )
+        environment = dict(os.environ)
+        environment.update(
+            {
+                "PYTHONSAFEPATH": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONNOUSERSITE": "1",
+            }
+        )
+        environment.pop("PYTHONHOME", None)
+        environment.pop("PYTHONPATH", None)
+        with tempfile.TemporaryDirectory() as raw:
+            outcome = subprocess.run(
+                [interpreter, "-P", "-c", probe],
+                cwd=raw,
+                env=environment,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        self.assertEqual(outcome.returncode, 0, outcome.stderr)
+
+    def test_numerical_runner_imports_under_worker_safe_path(self) -> None:
+        self._assert_runner_imports_under_worker_safe_path(
+            name="run_numerical_diagnostics.py",
+            interpreter=sys.executable,
+        )
+
+    def test_exact_runner_imports_under_worker_safe_path(self) -> None:
+        candidates = (
+            REPO_ROOT / ".venv-mathematical-research/Scripts/python.exe",
+            REPO_ROOT / ".venv-mathematical-research/bin/python",
+            Path(sys.executable),
+        )
+        interpreter = next(
+            (
+                str(candidate)
+                for candidate in candidates
+                if candidate.is_file()
+                and subprocess.run(
+                    [str(candidate), "-P", "-c", "import flint"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                ).returncode
+                == 0
+            ),
+            None,
+        )
+        if interpreter is None:
+            self.skipTest("python-flint is unavailable for the exact-runner probe")
+        self._assert_runner_imports_under_worker_safe_path(
+            name="run_exact_checks.py",
+            interpreter=interpreter,
+        )
+
     def test_qualified_receipt_enforces_kernel_observed_memory_floor(self) -> None:
         receipt = _qualified_receipt()
         receipt["host"]["memory_total_bytes"] = (
