@@ -386,15 +386,26 @@ WORKSTATION_ISOLATION = {
     "memory_swap_max_bytes": 0,
     "af_inet_denied": True,
     "source_tree_os_read_only": True,
+    "environment_os_read_only": True,
+    "control_roots_os_read_only": True,
     "writable_paths": ["runtime", "source/artifacts"],
 }
-WORKSTATION_STATE_INTEGRITY_KEYS = {
+WORKSTATION_STATE_INTEGRITY_BASE_KEYS = {
     "proof_state_writes",
     "changed_tracked_paths",
     "source_tree_clean_after",
     "source_tree_os_read_only",
     "protected_path_hashes",
 }
+WORKSTATION_STATE_INTEGRITY_ENVIRONMENT_KEYS = {
+    "environment_os_read_only",
+    "environment_authority_unchanged",
+    "environment_receipt_sha256",
+}
+WORKSTATION_STATE_INTEGRITY_KEYS = (
+    WORKSTATION_STATE_INTEGRITY_BASE_KEYS
+    | WORKSTATION_STATE_INTEGRITY_ENVIRONMENT_KEYS
+)
 PARTIAL_FAILURE_OUTCOMES = {
     "infrastructure_error",
     "environment_error",
@@ -2096,24 +2107,60 @@ def _validate_operational_receipt_bundle(
         )
     aggregate_integrity = receipt.get("state_integrity")
     if operational_integrity is not None:
-        _exact_keys(
-            operational_integrity,
-            WORKSTATION_STATE_INTEGRITY_KEYS,
-            f"{location}.state_integrity",
-            findings,
-        )
+        integrity_keys = set(operational_integrity)
+        allowed_integrity_keys = {frozenset(WORKSTATION_STATE_INTEGRITY_KEYS)}
+        if partial_failure:
+            allowed_integrity_keys.add(
+                frozenset(WORKSTATION_STATE_INTEGRITY_BASE_KEYS)
+            )
+        if frozenset(integrity_keys) not in allowed_integrity_keys:
+            _error(
+                findings,
+                f"{location}.state_integrity",
+                "must contain exactly the permitted Workstation integrity evidence",
+            )
         expected_integrity = {
             "proof_state_writes": False,
             "changed_tracked_paths": [],
             "source_tree_clean_after": True,
             "source_tree_os_read_only": True,
         }
+        if integrity_keys == WORKSTATION_STATE_INTEGRITY_KEYS:
+            expected_integrity.update(
+                {
+                    "environment_os_read_only": True,
+                    "environment_authority_unchanged": True,
+                }
+            )
         for key, expected in expected_integrity.items():
             if operational_integrity.get(key) != expected:
                 _error(
                     findings,
                     f"{location}.state_integrity.{key}",
                     f"must equal {expected!r}",
+                )
+        if integrity_keys == WORKSTATION_STATE_INTEGRITY_KEYS:
+            environment_receipt_sha = _sha256(
+                operational_integrity.get("environment_receipt_sha256"),
+                f"{location}.state_integrity.environment_receipt_sha256",
+                findings,
+            )
+            operational_environment = operational.get("environment")
+            if not isinstance(operational_environment, Mapping):
+                _error(
+                    findings,
+                    f"{location}.environment",
+                    "augmented integrity evidence requires an environment receipt",
+                )
+            elif (
+                environment_receipt_sha is not None
+                and environment_receipt_sha
+                != _workstation_json_sha256(operational_environment)
+            ):
+                _error(
+                    findings,
+                    f"{location}.state_integrity.environment_receipt_sha256",
+                    "must bind the canonical Workstation environment receipt",
                 )
         if isinstance(aggregate_integrity, Mapping):
             if operational_integrity.get(
@@ -2459,6 +2506,20 @@ def _canonical_json_bytes(value: Any) -> bytes:
         )
         + "\n"
     ).encode("utf-8")
+
+
+def _workstation_json_sha256(value: Any) -> str:
+    data = (
+        json.dumps(
+            value,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
 
 
 def _copy_json(value: Any) -> Any:

@@ -319,6 +319,11 @@ def _operational_receipt(
             "changed_tracked_paths": [],
             "source_tree_clean_after": True,
             "source_tree_os_read_only": True,
+            "environment_os_read_only": True,
+            "environment_authority_unchanged": True,
+            "environment_receipt_sha256": remote_contract._workstation_json_sha256(
+                aggregate["environment"]
+            ),
             "protected_path_hashes": copy.deepcopy(
                 aggregate["state_integrity"]["protected_path_hashes"]
             ),
@@ -573,6 +578,22 @@ class RhRemoteExecutionContractTests(unittest.TestCase):
         result = validate_receipt(_qualified_receipt(), self.profile)
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
         self.assertEqual(result.counts["steps"], 4)
+
+    def test_operational_fixture_matches_workstation_receipt_schema(self) -> None:
+        workstation_schema = json.loads(
+            (
+                REPO_ROOT
+                / "systems/workstation_control/contracts/"
+                "remote-compute-receipt.v1.schema.json"
+            ).read_text(encoding="utf-8")
+        )
+        Draft202012Validator.check_schema(workstation_schema)
+        with tempfile.TemporaryDirectory() as directory:
+            _, operational, _ = _qualified_bundle(Path(directory))
+        errors = list(
+            Draft202012Validator(workstation_schema).iter_errors(operational)
+        )
+        self.assertFalse(errors, [item.message for item in errors])
 
     def test_qualified_receipt_enforces_kernel_observed_memory_floor(self) -> None:
         receipt = _qualified_receipt()
@@ -981,6 +1002,13 @@ class RhRemoteExecutionContractTests(unittest.TestCase):
                 status="infrastructure_error",
                 preserve_available_evidence=True,
             )
+            for key in (
+                "environment_os_read_only",
+                "environment_authority_unchanged",
+                "environment_receipt_sha256",
+            ):
+                operational["state_integrity"].pop(key)
+            _write_json(root, operational_path, operational)
             aggregate, _ = build_aggregate_receipt(
                 repo_root=root,
                 profile=self.profile,
@@ -995,6 +1023,77 @@ class RhRemoteExecutionContractTests(unittest.TestCase):
         self.assertEqual(aggregate["environment"], operational["environment"])
         self.assertIsInstance(aggregate["state_integrity"], dict)
         self.assertEqual(aggregate["failure"]["category"], "infrastructure_error")
+
+    def test_operational_environment_integrity_evidence_is_tamper_detected(
+        self,
+    ) -> None:
+        mutations = (
+            ("environment_os_read_only", None),
+            ("environment_authority_unchanged", False),
+            ("environment_receipt_sha256", DIGEST),
+        )
+        for key, replacement in mutations:
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                aggregate, operational, _ = _qualified_bundle(root)
+                operational_path = aggregate["operational_evidence"][
+                    "attempt_receipts"
+                ][0]["path"]
+                if replacement is None:
+                    operational["state_integrity"].pop(key)
+                else:
+                    operational["state_integrity"][key] = replacement
+                _write_json(root, operational_path, operational)
+                with self.assertRaises(QualificationContractError):
+                    build_aggregate_receipt(
+                        repo_root=root,
+                        profile=self.profile,
+                        operational_receipt_path=operational_path,
+                    )
+
+    def test_operational_isolation_evidence_is_tamper_detected(self) -> None:
+        for key in (
+            "environment_os_read_only",
+            "control_roots_os_read_only",
+        ):
+            for mutation in ("missing", False):
+                with (
+                    self.subTest(key=key, mutation=mutation),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    root = Path(directory)
+                    aggregate, operational, _ = _qualified_bundle(root)
+                    operational_path = aggregate["operational_evidence"][
+                        "attempt_receipts"
+                    ][0]["path"]
+                    if mutation == "missing":
+                        operational["isolation"].pop(key)
+                    else:
+                        operational["isolation"][key] = False
+                    _write_json(root, operational_path, operational)
+                    with self.assertRaises(QualificationContractError):
+                        build_aggregate_receipt(
+                            repo_root=root,
+                            profile=self.profile,
+                            operational_receipt_path=operational_path,
+                        )
+
+    def test_partial_augmented_integrity_requires_environment_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            operational_path, operational, _ = _partial_operational_bundle(
+                root,
+                status="infrastructure_error",
+                preserve_available_evidence=True,
+            )
+            operational["environment"] = None
+            _write_json(root, operational_path, operational)
+            with self.assertRaises(QualificationContractError):
+                build_aggregate_receipt(
+                    repo_root=root,
+                    profile=self.profile,
+                    operational_receipt_path=operational_path,
+                )
 
     def test_partial_failure_category_must_match_outcome(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
