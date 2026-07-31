@@ -255,6 +255,10 @@ def _bootstrap_receipt(aggregate: dict) -> dict:
             "restrict_address_families": ["AF_UNIX"],
             "private_network": True,
             "af_inet_probe_denied": True,
+            "remote_root_read_only_in_job": True,
+            "environment_root_owned": True,
+            "bootstrap_state_root_owned": True,
+            "writable_paths": ["runtime", "source/artifacts"],
         },
         "ssh_access": {
             "steady_dispatcher_sha256": DIGEST,

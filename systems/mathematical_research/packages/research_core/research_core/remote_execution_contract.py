@@ -458,6 +458,10 @@ BOOTSTRAP_ISOLATION_KEYS = {
     "restrict_address_families",
     "private_network",
     "af_inet_probe_denied",
+    "remote_root_read_only_in_job",
+    "environment_root_owned",
+    "bootstrap_state_root_owned",
+    "writable_paths",
 }
 BOOTSTRAP_SSH_KEYS = {
     "steady_dispatcher_sha256",
@@ -1740,6 +1744,10 @@ def _validate_bootstrap_receipt(
             "restrict_address_families": ["AF_UNIX"],
             "private_network": True,
             "af_inet_probe_denied": True,
+            "remote_root_read_only_in_job": True,
+            "environment_root_owned": True,
+            "bootstrap_state_root_owned": True,
+            "writable_paths": ["runtime", "source/artifacts"],
         }
         for key, expected in expected_isolation.items():
             if isolation.get(key) != expected:
