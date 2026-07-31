@@ -127,7 +127,7 @@ EXPECTED_ENVIRONMENT = {
 }
 EXPECTED_HOST_RESOURCES = {
     "minimum_vcpu_count": 8,
-    "minimum_memory_bytes": 34_359_738_368,
+    "minimum_memory_bytes": 32_212_254_720,
     "minimum_disk_bytes": 100_000_000_000,
 }
 EXPECTED_COMMANDS = (

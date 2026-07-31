@@ -22,6 +22,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 from research_core.remote_execution_contract import (  # noqa: E402
     EXPECTED_COMMANDS,
     EXPECTED_HASH_BINDINGS,
+    EXPECTED_HOST_RESOURCES,
     EXPECTED_PACKAGES,
     EXPECTED_PROOF_BOUNDARY,
     EXPECTED_PROTECTED_PATHS,
@@ -158,7 +159,7 @@ def _qualified_receipt() -> dict:
         },
         "host": {
             "vcpu_count": 8,
-            "memory_total_bytes": 34_359_738_368,
+            "memory_total_bytes": EXPECTED_HOST_RESOURCES["minimum_memory_bytes"],
             "disk_total_bytes": 120_000_000_000,
         },
         "operational_evidence": {
@@ -568,6 +569,18 @@ class RhRemoteExecutionContractTests(unittest.TestCase):
         result = validate_receipt(_qualified_receipt(), self.profile)
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
         self.assertEqual(result.counts["steps"], 4)
+
+    def test_qualified_receipt_enforces_kernel_observed_memory_floor(self) -> None:
+        receipt = _qualified_receipt()
+        receipt["host"]["memory_total_bytes"] = (
+            EXPECTED_HOST_RESOURCES["minimum_memory_bytes"] - 1
+        )
+        self.assertTrue(
+            any(
+                "qualified host must provide at least" in item
+                for item in self.messages(receipt)
+            )
+        )
 
     def test_nonfinite_telemetry_and_artifacts_are_rejected(self) -> None:
         for value in (float("nan"), float("inf"), float("-inf")):
