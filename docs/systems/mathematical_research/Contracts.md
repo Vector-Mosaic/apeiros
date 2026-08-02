@@ -270,6 +270,35 @@ profile drift, unauthorized commands, source/environment mismatch, incomplete
 qualified receipts, invalid retries, state changes, or proof-strength
 escalation.
 
+## Remote research-verification contract
+
+`contracts/rh_remote_research_verification_profile.v1.json` is the
+Mathematical Research authority for routine remote check selection. It permits
+exactly `rh_sys_ci`, `rh_numerical_diagnostics`, `rh_direct_exact`, and
+`rh_sys_full`. Each selector owns one complete non-shell argv, timeout,
+collection surface, environment binding, and proof boundary; a caller cannot
+provide or alter those fields.
+
+Workstation Control's version-2 job, receipt, artifact-manifest, and
+collection-attestation schemas carry the operational evidence. One request is
+bound to one exact pushed commit, one explicit `run_number` from `1` through
+`999999`, attempt `1`, no retry, network denial, protected proof state, and the
+same root-owned Python/package closure that passed qualification. A package
+closure change requires controlled rebootstrap rather than an unrecorded
+install.
+
+Version-2 semantic success is `passed`. The existing installed dispatcher may
+retain terminal transport status `qualified`, which is recorded separately as
+`transport_terminal_status` and has no qualification meaning. Version-1
+qualification profile, schemas, stable identities, and evidence remain frozen;
+future selector or contract changes require a new version.
+
+No version-2 receipt can promote a claim, change `audit_verdict` or the
+RH-facing theorem DAG, infer all-order Hankel positivity or the Stieltjes
+property, or prove RH. A campaign-specific checker becomes eligible only by
+entering the canonical exact/SYS-FULL closure or a separately reviewed,
+versioned profile—not by supplying its file path at runtime.
+
 ## CLI contract
 
 - no args or `usage`: read-only usage handshake, exit zero

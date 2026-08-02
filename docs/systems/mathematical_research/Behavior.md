@@ -142,6 +142,23 @@ write. Workstation Control owns the operational attempt; Mathematical Research
 owns only the aggregate qualification meaning. A green remote receipt changes
 no proof verdict or theorem-DAG edge.
 
+Routine remote research verification uses a separate immutable profile and
+exactly one of four selectors: `rh_sys_ci`, `rh_numerical_diagnostics`,
+`rh_direct_exact`, or `rh_sys_full`. Workstation Control still owns execution
+and collection. Mathematical Research's read-only interpreter accepts only the
+canonical collected receipt plus collection attestation:
+
+```text
+python scripts/tools/rh_remote_research_verification.py validate --attempt-id <rca-id> --format json
+```
+
+It exits `0` for valid `passed` evidence, `1` for coherent failed-run evidence,
+and `2` for invalid evidence. Every outcome reports
+`mathematical_effect=none`. The installed worker transport may use terminal
+value `qualified`, but v2 semantic success remains `passed` and never enters
+the qualification-set path. An explicit `run_number` creates a deliberate new
+identity; no failed attempt is silently retried.
+
 ## Failure and recovery
 
 - Invalid JSON, missing state, unresolved references, or violated epistemic
