@@ -4,6 +4,7 @@ import hashlib
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from unittest.mock import patch
@@ -22,9 +23,11 @@ from research_core.canonical_snapshot import (  # noqa: E402
     VALIDATION_CONTRACT_REPO_PATHS,
     load_canonical_snapshot,
     load_legacy_campaign_snapshot,
+    normalized_state_digest,
     validation_contract_digest,
+    verify_snapshot_current,
 )
-from research_core.research_model import SourceClass, TypedReference  # noqa: E402
+from research_core.research_model import SourceClass, TypedReference, deep_thaw  # noqa: E402
 
 
 class CanonicalSnapshotTests(unittest.TestCase):
@@ -46,8 +49,24 @@ class CanonicalSnapshotTests(unittest.TestCase):
             snapshot.state["project"] = {}  # type: ignore[index]
         with self.assertRaises(TypeError):
             snapshot.state["claims"][0]["title"] = "mutated"  # type: ignore[index]
+        with self.assertRaises(TypeError):
+            snapshot.validation.counts["claims"] = 999  # type: ignore[index]
         self.assertFalse(hasattr(snapshot, "write"))
         self.assertFalse(hasattr(snapshot, "save"))
+
+    def test_recomputed_forged_snapshot_meaning_cannot_launder_live_authority(self) -> None:
+        loaded = load_canonical_snapshot(REPO_ROOT)
+        self.assertTrue(loaded.ok, loaded.failure)
+        document = deep_thaw(loaded.value.state)
+        document["project"]["proof_status"] = "proved"
+        forged = replace(
+            loaded.value,
+            state=document,
+            normalized_digest=normalized_state_digest(document),
+        )
+        failure = verify_snapshot_current(forged)
+        self.assertIsNotNone(failure)
+        self.assertEqual(failure.code, "canonical_snapshot_mutated")
 
     def test_live_source_rejects_alternate_path_but_fixture_classes_do_not_launder(self) -> None:
         canonical = (REPO_ROOT / CANONICAL_STATE_REPO_PATH).read_bytes()

@@ -953,9 +953,11 @@ is implied.
 ## Current implementation delta (as-of 2026-08-03)
 
 As of 2026-08-03, the target architecture and its Gate A qualification blueprint
-are durably accepted. Cards 0-7 are authorized for implementation, but the
-qualification behavior is not current truth until the corresponding code,
-fixtures, tests, and Card 7 evidence exist.
+are durably accepted, and Cards 0-7 are implemented inside the existing
+`research_core` package. Gate A supplies read-only qualification behavior,
+immutable evidence fixtures, a synthetic non-authoritative workbench, and
+executable A-L scenario coverage. It does not activate a live workbench,
+replace current orchestration, or authorize an admission or canonical write.
 
 Current authority remains:
 
@@ -977,10 +979,19 @@ discovery. Campaigns, waves, lanes, cards, and receipts remain incumbent
 containers until consumer tracing and parity pass; only then may they become
 derived groupings, representations, or retired compatibility surfaces.
 
-The target proof-program, admission-case, workbench, strategy, session, and
-context-manifest objects do not yet exist as authoritative implementation.
-This promotion changes no RH verdict, theorem-DAG edge, campaign state,
-provider resource, verification result, or public claim. RH remains unproved.
+The implemented Gate A surfaces are immutable snapshots, deterministic derived
+views, a closed synthetic workbench schema with pure in-memory transitions,
+authored context rendering, byte-bound historical replay, and qualification
+tests. Workbench aliases, candidates, construction eligibility, sessions,
+strategies, and contexts remain non-authoritative and qualification-only.
+Revoked contexts preserve their historical authority binding; only an explicit
+context revision regenerates that binding.
+
+The target proof-program and admission-case objects do not yet exist as
+authoritative implementation, and there is no live workbench or successor
+writer. Gate B activation, Gate C admission, and Gate D orchestration cutover
+remain separately deferred. Gate A changes no RH verdict, theorem-DAG edge,
+campaign state, provider resource, or public claim. RH remains unproved.
 
 ## Intentionally unresolved implementation choices
 

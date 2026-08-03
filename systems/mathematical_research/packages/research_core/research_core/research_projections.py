@@ -8,11 +8,16 @@ their source snapshots.
 from __future__ import annotations
 
 import hashlib
-import json
-from dataclasses import asdict, is_dataclass
-from enum import Enum
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
+
+from .canonical_snapshot import (
+    load_legacy_campaign_snapshot,
+    same_canonical_base,
+    verify_legacy_campaign_snapshot_current,
+    verify_snapshot_current,
+)
+from .json_support import canonical_json_bytes
 
 from .research_model import (
     CanonicalStateSnapshot,
@@ -21,54 +26,31 @@ from .research_model import (
     OperationFailure,
     OperationResult,
     ProjectionBundle,
+    deep_freeze,
 )
+from .research_workbench import ResearchWorkbenchSnapshot, workbench_snapshot_failure
 
 
 AUTHORITY_CLASS = "derived_read_only"
 PROJECTION_CONTRACT_VERSION = "reference-model-projection-v1"
 
 
-def _plain(value: Any) -> Any:
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, Mapping):
-        return {str(key): _plain(item) for key, item in value.items()}
-    if isinstance(value, (tuple, list, frozenset, set)):
-        return [_plain(item) for item in value]
-    if is_dataclass(value):
-        return _plain(asdict(value))
-    return value
-
-
-def _freeze(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
-    if isinstance(value, (tuple, list)):
-        return tuple(_freeze(item) for item in value)
-    if isinstance(value, (set, frozenset)):
-        return tuple(sorted((_freeze(item) for item in value), key=repr))
-    return value
-
-
-def canonical_json_bytes(value: Any) -> bytes:
-    """Serialize a projection deterministically; the digest is not authority."""
-
-    return json.dumps(
-        _plain(value),
-        ensure_ascii=False,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-
-
 def _sha256(value: Any) -> str:
     return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
+
+
+class _SnapshotAuthorityError(ValueError):
+    def __init__(self, failure: OperationFailure) -> None:
+        super().__init__(failure.message)
+        self.failure = failure
 
 
 def _require_snapshot(value: Any) -> CanonicalStateSnapshot:
     if not isinstance(value, CanonicalStateSnapshot):
         raise TypeError("canonical projections require CanonicalStateSnapshot authority input")
+    failure = verify_snapshot_current(value)
+    if failure is not None:
+        raise _SnapshotAuthorityError(failure)
     return value
 
 
@@ -91,235 +73,269 @@ def _make_view(
         "source_vector": snapshot.authority_vector.to_mapping(),
         "payload": payload,
     }
-    return DerivedView(
+    view = DerivedView(
         name=name,
         authority_class=AUTHORITY_CLASS,
         source_vector=snapshot.authority_vector,
-        payload=_freeze(payload),
+        payload=deep_freeze(payload),
         digest_sha256=_sha256(envelope),
     )
+    failure = verify_snapshot_current(snapshot)
+    if failure is not None:
+        raise _SnapshotAuthorityError(failure)
+    return view
 
 
-def _parity_row(
-    *,
-    current_identity: str,
-    current_path: str,
-    target_identity: str,
-    owning_plane: str,
-    preserved_meaning: str,
-    exact_references: Iterable[str] = (),
-    ambiguity: str = "none",
-    semantic_review: str = "reviewed_exact_copy",
-    projection_owner: str,
-) -> dict[str, Any]:
-    return {
-        "current_identity": current_identity,
-        "current_path": current_path,
-        "target_logical_identity": target_identity,
-        "owning_plane": owning_plane,
-        "preserved_meaning": preserved_meaning,
-        "exact_references": sorted(set(exact_references)),
-        "ambiguity_or_missing_future_metadata": ambiguity,
-        "structural_verification": "source_identity_and_references_accounted",
-        "semantic_review_disposition": semantic_review,
-        "projection_owner": projection_owner,
-    }
+PRESERVATION_SEMANTIC_KEYS = {
+    "statement", "hypotheses", "definition", "domain", "conjecture",
+    "epistemic_rule", "status", "lifecycle_status", "proof_status",
+    "audit_verdict", "claim_type", "dag_role", "rh_chain_status",
+    "record_kind", "route_effect", "route_decision", "decision",
+    "truth_effect", "exact_scope", "scope", "basis", "does_not_exclude",
+    "non_inferences", "proof_restrictions", "revival_trigger", "disposition",
+    "relation", "blocks_rh_chain", "verdict", "conclusion", "idle_reason",
+    "activation_rule", "depends_on", "implies",
+}
 
 
-def _relation_rows(
-    family: str,
-    record: Mapping[str, Any],
-    index: int,
-    fields: Iterable[str],
-) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    record_id = str(record.get("id", f"{family}[{index}]"))
-    for field in fields:
-        value = record.get(field)
-        if value in (None, "", (), []):
-            continue
-        values = value if isinstance(value, (tuple, list)) else (value,)
-        for relation_index, target in enumerate(values):
-            if isinstance(target, Mapping):
-                references = tuple(
-                    str(item)
-                    for key, item in target.items()
-                    if key.endswith("_ref") and isinstance(item, str)
-                )
-                meaning = f"exact {field} object preserved"
+def _escape_pointer(value: str) -> str:
+    return value.replace("~", "~0").replace("/", "~1")
+
+
+def extract_preservation_references(value: Any, pointer: str = "") -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            child_pointer = f"{pointer}/{_escape_pointer(str(key))}"
+            if str(key).endswith("_ref") or str(key).endswith("_refs") or key in {
+                "from", "to", "active_target", "first_dependency_gap",
+                "immediate_target", "depends_on", "implies",
+            }:
+                result[child_pointer] = child
             else:
-                references = (str(target),) if isinstance(target, str) else ()
-                meaning = f"exact {field} relation preserved"
-            rows.append(
-                _parity_row(
-                    current_identity=f"relation.{record_id}.{field}.{relation_index}",
-                    current_path=f"{family}[{index}].{field}[{relation_index}]",
-                    target_identity="canonical_relation",
-                    owning_plane="canonical",
-                    preserved_meaning=meaning,
-                    exact_references=references,
-                    projection_owner="preservation_parity",
+                result.update(extract_preservation_references(child, child_pointer))
+    elif isinstance(value, (list, tuple)):
+        for index, child in enumerate(value):
+            result.update(extract_preservation_references(child, f"{pointer}/{index}"))
+    return result
+
+
+def preservation_semantic_relation_digests(
+    value: Any, pointer: str = ""
+) -> dict[str, dict[str, str]]:
+    result: dict[str, dict[str, str]] = {}
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            child_pointer = f"{pointer}/{_escape_pointer(str(key))}"
+            if key in PRESERVATION_SEMANTIC_KEYS:
+                if isinstance(child, Mapping):
+                    value_type = "dict"
+                elif isinstance(child, (list, tuple)):
+                    value_type = "list"
+                else:
+                    value_type = type(child).__name__
+                result[child_pointer] = {
+                    "canonical_value_sha256": _sha256(child),
+                    "value_type": value_type,
+                }
+            else:
+                result.update(
+                    preservation_semantic_relation_digests(child, child_pointer)
                 )
+    elif isinstance(value, (list, tuple)):
+        for index, child in enumerate(value):
+            result.update(
+                preservation_semantic_relation_digests(child, f"{pointer}/{index}")
             )
-    return rows
+    return result
+
+
+def _source_binding(
+    binding: Mapping[str, Any], *, campaign: bool = False
+) -> dict[str, Any]:
+    source_class = binding.get("source_class")
+    if hasattr(source_class, "value"):
+        source_class = source_class.value
+    result = {
+        "source_class": source_class,
+        "source_path": binding.get("source_path")
+        or binding.get("campaign_path" if campaign else "canonical_state_path"),
+        "source_commit": binding.get("source_commit"),
+        "source_schema_version": None
+        if campaign
+        else binding.get("source_schema_version", binding.get("canonical_schema_version")),
+    }
+    return result
+
+
+def build_preservation_parity_rows(
+    state: Mapping[str, Any],
+    *,
+    state_binding: Mapping[str, Any],
+    campaign_control: Mapping[str, Any] | None = None,
+    campaign_binding: Mapping[str, Any] | None = None,
+) -> tuple[Mapping[str, Any], ...]:
+    """Build the one exact 557-row Section 8 preservation contract."""
+
+    state_source = _source_binding(state_binding)
+    rows: list[dict[str, Any]] = []
+
+    def add(
+        identity: str,
+        path: str,
+        target: str,
+        plane: str,
+        meaning: str,
+        ambiguity: Sequence[str],
+        owner: str,
+        value: Any,
+        *,
+        source: Mapping[str, Any] = state_source,
+        references: Mapping[str, Any] | None = None,
+        semantic_values: Mapping[str, Any] | None = None,
+        campaign_schema_version: int | None = None,
+    ) -> None:
+        structural = {
+            **source,
+            "source_pointer": path,
+            "canonical_slice_sha256": _sha256(value),
+            "status": "verified_against_source_bytes",
+        }
+        if campaign_schema_version is not None:
+            structural["campaign_schema_version"] = campaign_schema_version
+        rows.append(
+            {
+                "current_identity": identity,
+                "current_path": path,
+                "target_logical_identity": target,
+                "owning_plane": plane,
+                "preserved_meaning": meaning,
+                "exact_references": dict(
+                    extract_preservation_references(value)
+                    if references is None
+                    else references
+                ),
+                "semantic_relation_values": dict(
+                    preservation_semantic_relation_digests(value)
+                    if semantic_values is None
+                    else semantic_values
+                ),
+                "ambiguity_or_missing_future_metadata": list(ambiguity),
+                "structural_verification": structural,
+                "semantic_review_disposition": "preserve_exact_incumbent_meaning_no_inference",
+                "projection_owner": owner,
+                "explained": True,
+            }
+        )
+
+    add(
+        "canonical_state_document", "/", "canonical_contract:research_state.v2",
+        "canonical_mathematics",
+        "Whole-document atomic canonical state, schema version, and kind remain exact.",
+        (), "preservation_parity_projection", state, references={}, semantic_values={},
+    )
+    add(
+        str(state["project"]["id"]), "/project",
+        f"canonical_item:{state['project']['id']}", "canonical_mathematics",
+        "Exact project identity, conjecture, status, active target, source, and epistemic rule remain unchanged.",
+        ("admission_case_reviewer_and_authorization_metadata_unavailable",),
+        "canonical_item_projection", state["project"],
+    )
+    add(
+        "status_model", "/status_model", "canonical_contract:status_model.v2",
+        "canonical_mathematics",
+        "Exact controlled vocabularies and prohibited-input constitution remain unchanged.",
+        (), "canonical_item_projection", state["status_model"],
+    )
+    family_specs = (
+        ("canonical_objects", "canonical_mathematics", "canonical_item", "Exact canonical mathematical symbol, definition, and domain remain unchanged.", (), "canonical_item_projection"),
+        ("obligations", "canonical_mathematics", "canonical_item", "Exact proof obligation statement, proof status, and lifecycle remain unchanged.", (), "canonical_item_projection"),
+    )
+    for family, plane, target_prefix, meaning, ambiguity, owner in family_specs:
+        for record in state[family]:
+            add(str(record["id"]), f"/{family}/@id={record['id']}", f"{target_prefix}:{record['id']}", plane, meaning, ambiguity, owner, record)
+    for family, meaning in (
+        ("nodes", "Exact incumbent theorem-DAG node and status are preserved as theta-program compatibility, not newly admitted proof-program identity."),
+        ("edges", "Exact incumbent theorem-DAG dependency relation, status, references, and blocking flag remain unchanged."),
+    ):
+        for record in state["dag"][family]:
+            add(str(record["id"]), f"/dag/{family}/@id={record['id']}", f"theta_program_compatibility:{record['id']}", "theta_program_compatibility", meaning, ("structural_proof_program_identity_not_admitted",), "theta_program_compatibility_projection", record)
+    for key, meaning in (
+        ("first_dependency_gap", "Exact first dependency gap reference remains unchanged."),
+        ("immediate_target", "Exact immediate target reference remains unchanged."),
+    ):
+        value = state["dag"][key]
+        add(f"dag.{key}", f"/dag/{key}", f"theta_program_compatibility:{key}", "theta_program_compatibility", meaning, ("structural_proof_program_identity_not_admitted",), "theta_program_compatibility_projection", value, references={"/value_ref": value})
+    for record in state["claims"]:
+        add(str(record["id"]), f"/claims/@id={record['id']}", f"canonical_item:{record['id']}", "canonical_mathematics", "Exact claim statement, hypotheses, lifecycle, evidence class, verdict, DAG role, RH-chain status, dependencies, implications, references, and proof restrictions remain unchanged.", ("admission_case_reviewer_and_authorization_metadata_unavailable",), "canonical_item_projection", record)
+    for record in state["counterexamples"]:
+        add(str(record["id"]), f"/counterexamples/@id={record['id']}", f"canonical_item:{record['id']}", "canonical_mathematics", "Exact refutation or non-gate statement, scope, basis, route effect, non-exclusions, lifecycle, revival trigger, restrictions, and evidence remain unchanged.", ("admission_case_reviewer_and_authorization_metadata_unavailable", "applicability_to_future_branches_unavailable_and_must_not_be_inferred"), "refutation_projection", record)
+    for record in state["sources"]:
+        add(str(record["id"]), f"/sources/@id={record['id']}", f"evidence:{record['id']}", "evidence", "Exact source provenance metadata remain evidence and never promote themselves.", ("future_evidence_admission_metadata_unavailable",), "evidence_projection", record)
+    for record in state["audit_receipts"]:
+        add(str(record["id"]), f"/audit_receipts/@id={record['id']}", f"evidence:{record['id']}", "evidence", "Exact receipt verdict, references, route dispositions, conclusion, and tracked provenance remain evidence and never promote themselves.", ("legacy_admission_reviewer_authorization_and_objection_fields_may_be_unavailable",), "evidence_projection", record)
+    if campaign_control is not None:
+        if campaign_binding is None:
+            raise ValueError("campaign parity requires an exact campaign binding")
+        add(
+            "campaign.v4.slot", "markdown:campaign-control",
+            "incumbent_coordination:campaign.v4.slot", "incumbent_coordination",
+            "Campaign Contract v4 remains the sole incumbent coordination slot; idle means no active campaign, closeout is an atomic coordination transition, and the slot has no mathematical authority.",
+            ("campaign_branches_cards_and_waves_are_not_future_branch_registry_records", "future_admission_metadata_unavailable"),
+            "legacy_campaign_compatibility_projection", campaign_control,
+            source=_source_binding(campaign_binding, campaign=True),
+            campaign_schema_version=int(campaign_control["campaign_schema_version"]),
+        )
+    return tuple(rows)
+
+
+def preservation_parity_contract_digest(rows: Sequence[Mapping[str, Any]]) -> str:
+    normalized = []
+    for row in rows:
+        item = {str(key): value for key, value in row.items()}
+        item["structural_verification"] = dict(item["structural_verification"])
+        item["structural_verification"].pop("source_commit", None)
+        normalized.append(item)
+    return _sha256(sorted(normalized, key=lambda item: item["current_identity"]))
 
 
 def build_preservation_parity(
     snapshot: CanonicalStateSnapshot,
     campaign_snapshot: LegacyCampaignSnapshot | None = None,
 ) -> DerivedView:
-    """Account for every incumbent identity and relation without reclassifying it."""
-
     snapshot = _require_snapshot(snapshot)
-    state = snapshot.state
-    rows: list[dict[str, Any]] = [
-        _parity_row(
-            current_identity=str(state["project"]["id"]),
-            current_path="project",
-            target_identity="canonical_item.project",
-            owning_plane="canonical",
-            preserved_meaning="project identity, conjecture, proof status, and epistemic rule",
-            exact_references=(str(state["project"].get("active_target", "")),),
-            projection_owner="universal_proof_kernel",
-        ),
-        _parity_row(
-            current_identity="status_model",
-            current_path="status_model",
-            target_identity="canonical_item.proof_constitution",
-            owning_plane="canonical",
-            preserved_meaning="exact proof-strength and lifecycle vocabularies",
-            projection_owner="universal_proof_kernel",
-        ),
-        _parity_row(
-            current_identity="dag.first_dependency_gap",
-            current_path="dag.first_dependency_gap",
-            target_identity="compatibility_program.frontier.first_gap",
-            owning_plane="derived_compatibility",
-            preserved_meaning="current theta-program first dependency gap",
-            exact_references=(str(state["dag"]["first_dependency_gap"]),),
-            ambiguity="structural proof-program identity is not yet admitted",
-            semantic_review="reviewed_compatibility_mapping",
-            projection_owner="theta_program_compatibility",
-        ),
-        _parity_row(
-            current_identity="dag.immediate_target",
-            current_path="dag.immediate_target",
-            target_identity="compatibility_program.frontier.immediate_target",
-            owning_plane="derived_compatibility",
-            preserved_meaning="current theta-program immediate target",
-            exact_references=(str(state["dag"]["immediate_target"]),),
-            ambiguity="structural proof-program identity is not yet admitted",
-            semantic_review="reviewed_compatibility_mapping",
-            projection_owner="theta_program_compatibility",
-        ),
-    ]
-
-    family_contracts = (
-        ("canonical_objects", "canonical_item.definition", "canonical", "universal_or_program_projection"),
-        ("obligations", "canonical_item.obligation", "canonical", "certified_frontier"),
-        ("claims", "canonical_item.claim", "canonical", "certified_frontier"),
-        ("counterexamples", "canonical_item.refutation", "canonical", "refutation_view"),
-        ("sources", "evidence.source", "evidence", "legacy_admission_view"),
-        ("audit_receipts", "evidence.receipt", "evidence", "legacy_admission_view"),
-    )
-    relation_fields = {
-        "obligations": ("requires",),
-        "claims": (
-            "depends_on", "implies", "citation_refs", "evidence_refs",
-            "dag_node_refs", "dag_edge_refs", "proof_restrictions",
-            "revival_trigger", "refutation", "status", "rh_chain_status",
-        ),
-        "counterexamples": (
-            "exact_scope", "basis", "route_effect", "does_not_exclude",
-            "revival_trigger", "proof_restrictions", "evidence_refs", "status",
-        ),
-        "audit_receipts": (
-            "source_refs", "claim_refs", "evidence_refs", "route_dispositions",
-        ),
-    }
-    for family, target_identity, plane, owner in family_contracts:
-        for index, record in enumerate(state[family]):
-            record_id = str(record["id"])
-            references = tuple(
-                str(item)
-                for key, value in record.items()
-                if key.endswith("_ref")
-                for item in ((value,) if isinstance(value, str) else value if isinstance(value, (tuple, list)) else ())
-            )
-            ambiguity = "none"
-            review = "reviewed_exact_copy"
-            if family == "audit_receipts":
-                ambiguity = "reviewer and authorization fields unavailable unless source receipt supplies them"
-                review = "reviewed_missing_metadata_disclosed"
-            rows.append(
-                _parity_row(
-                    current_identity=record_id,
-                    current_path=f"{family}[{index}]",
-                    target_identity=target_identity,
-                    owning_plane=plane,
-                    preserved_meaning=f"exact incumbent {family[:-1]} record preserved",
-                    exact_references=references,
-                    ambiguity=ambiguity,
-                    semantic_review=review,
-                    projection_owner=owner,
-                )
-            )
-            rows.extend(_relation_rows(family, record, index, relation_fields.get(family, ())))
-
-    for family in ("nodes", "edges"):
-        for index, record in enumerate(state["dag"][family]):
-            rows.append(
-                _parity_row(
-                    current_identity=str(record["id"]),
-                    current_path=f"dag.{family}[{index}]",
-                    target_identity=f"compatibility_program.dag_{family[:-1]}",
-                    owning_plane="derived_compatibility",
-                    preserved_meaning=f"exact current theta DAG {family[:-1]} preserved",
-                    exact_references=tuple(
-                        str(record[key])
-                        for key in ("from", "to", "claim_ref")
-                        if key in record
-                    ),
-                    ambiguity="structural proof-program identity is not yet admitted",
-                    semantic_review="reviewed_compatibility_mapping",
-                    projection_owner="theta_program_compatibility",
-                )
-            )
-
+    state_binding = snapshot.authority_vector.to_mapping()
+    campaign_control = None
+    campaign_binding = None
     if campaign_snapshot is not None:
-        if not isinstance(campaign_snapshot, LegacyCampaignSnapshot):
-            raise TypeError("campaign parity requires LegacyCampaignSnapshot")
-        control = campaign_snapshot.control
-        for key in ("campaign_schema_version", "kind", "campaign_status"):
-            if key in control:
-                rows.append(
-                    _parity_row(
-                        current_identity=f"campaign.{key}",
-                        current_path=f"campaign.control.{key}",
-                        target_identity="incumbent_coordination_compatibility",
-                        owning_plane="coordination",
-                        preserved_meaning=f"Campaign v4 {key} compatibility semantics",
-                        ambiguity="not a future branch registry or mathematical authority",
-                        semantic_review="reviewed_coordination_only",
-                        projection_owner="strategy_workbench_view",
-                    )
-                )
-
-    rows.sort(key=lambda row: (row["current_identity"], row["current_path"]))
+        campaign_failure = verify_legacy_campaign_snapshot_current(campaign_snapshot)
+        if campaign_failure is not None:
+            raise _SnapshotAuthorityError(campaign_failure)
+        if not same_canonical_base(snapshot, campaign_snapshot.canonical_snapshot):
+            raise ValueError("campaign parity snapshot does not share canonical authority")
+        campaign_control = campaign_snapshot.control
+        campaign_binding = campaign_snapshot.authority_vector.to_mapping()
+    rows = build_preservation_parity_rows(
+        snapshot.state,
+        state_binding=state_binding,
+        campaign_control=campaign_control,
+        campaign_binding=campaign_binding,
+    )
     payload = {
         "rows": rows,
         "row_count": len(rows),
-        "unexplained_rows": [],
-        "zero_unexplained_loss": True,
+        "unexplained_rows": () if campaign_snapshot is not None else ("campaign.v4.slot",),
+        "zero_unexplained_loss": campaign_snapshot is not None,
+        "parity_contract_digest": preservation_parity_contract_digest(rows),
         "source_family_counts": {
-            "canonical_objects": len(state["canonical_objects"]),
-            "obligations": len(state["obligations"]),
-            "dag_nodes": len(state["dag"]["nodes"]),
-            "dag_edges": len(state["dag"]["edges"]),
-            "claims": len(state["claims"]),
-            "counterexamples": len(state["counterexamples"]),
-            "sources": len(state["sources"]),
-            "audit_receipts": len(state["audit_receipts"]),
+            "canonical_objects": len(snapshot.state["canonical_objects"]),
+            "obligations": len(snapshot.state["obligations"]),
+            "dag_nodes": len(snapshot.state["dag"]["nodes"]),
+            "dag_edges": len(snapshot.state["dag"]["edges"]),
+            "claims": len(snapshot.state["claims"]),
+            "counterexamples": len(snapshot.state["counterexamples"]),
+            "sources": len(snapshot.state["sources"]),
+            "audit_receipts": len(snapshot.state["audit_receipts"]),
         },
     }
     return _make_view(snapshot, "preservation_parity", payload)
@@ -327,8 +343,6 @@ def build_preservation_parity(
 
 def build_universal_proof_kernel(
     snapshot: CanonicalStateSnapshot,
-    *,
-    explicit_context_guards: Sequence[Mapping[str, Any]] = (),
 ) -> DerivedView:
     snapshot = _require_snapshot(snapshot)
     state = snapshot.state
@@ -348,7 +362,7 @@ def build_universal_proof_kernel(
             "prohibited_circular_inputs": state["status_model"]["prohibited_inputs"],
             "worker_or_compute_promotion_allowed": False,
         },
-        "explicit_context_guards": tuple(explicit_context_guards),
+        "explicit_context_guards": (),
         "route_local_material_included": False,
     }
     return _make_view(snapshot, "universal_proof_kernel", payload)
@@ -456,7 +470,7 @@ def build_legacy_admission_view(snapshot: CanonicalStateSnapshot) -> DerivedView
 
 def build_strategy_workbench_view(
     snapshot: CanonicalStateSnapshot,
-    workbench: Mapping[str, Any] | None,
+    workbench: ResearchWorkbenchSnapshot | None,
 ) -> DerivedView:
     snapshot = _require_snapshot(snapshot)
     if workbench is None:
@@ -470,13 +484,17 @@ def build_strategy_workbench_view(
             "certified_frontier_effect": "none",
         }
     else:
+        failure = workbench_snapshot_failure(workbench, snapshot)
+        if failure is not None:
+            raise _SnapshotAuthorityError(failure)
+        document = workbench.document
         payload = {
             "status": "synthetic_qualification_only",
-            "branches": workbench.get("branches", ()),
-            "strategies": workbench.get("strategies", ()),
-            "contexts": workbench.get("contexts", ()),
-            "sessions": workbench.get("sessions", ()),
-            "candidates": workbench.get("candidates", ()),
+            "branches": document.get("branches", ()),
+            "strategies": document.get("strategies", ()),
+            "contexts": document.get("contexts", ()),
+            "sessions": document.get("sessions", ()),
+            "candidates": document.get("candidates", ()),
             "certified_frontier_effect": "none",
         }
     return _make_view(snapshot, "strategy_workbench_view", payload)
@@ -485,10 +503,86 @@ def build_strategy_workbench_view(
 def build_compact_current_view(
     snapshot: CanonicalStateSnapshot,
     *,
-    workbench: Mapping[str, Any] | None = None,
+    workbench: ResearchWorkbenchSnapshot | None = None,
 ) -> DerivedView:
     snapshot = _require_snapshot(snapshot)
     state = snapshot.state
+    workbench_document: Mapping[str, Any] | None = None
+    if workbench is not None:
+        failure = workbench_snapshot_failure(workbench, snapshot)
+        if failure is not None:
+            raise _SnapshotAuthorityError(failure)
+        workbench_document = workbench.document
+    branches = tuple(
+        {
+            "id": item["id"],
+            "revision": item["revision"],
+            "maturation_state": item["maturation_state"],
+            "target_hook": item["target_hook"],
+            "known_blockers": item["maturation_envelope"]["known_blockers"],
+        }
+        for item in (workbench_document or {}).get("branches", ())
+    )
+    strategies = tuple(
+        {
+            "id": item["id"],
+            "revision": item["revision"],
+            "branch_ref": item["branch_ref"],
+            "allocation": item["allocation"],
+            "cursor_status": item["cursor_status"],
+            "attention_lifecycle": item["attention_lifecycle"],
+            "decision": item["decision"],
+            "budget": item["budget"],
+            "revival_conditions": item["revival_conditions"],
+        }
+        for item in (workbench_document or {}).get("strategies", ())
+    )
+    contexts = tuple(
+        {
+            "id": item["id"],
+            "revision": item["revision"],
+            "approval_state": item["approval_state"],
+            "phase": item["phase"],
+            "staleness": "current"
+            if item["approval_state"] == "approved"
+            else "stale_or_revoked",
+        }
+        for item in (workbench_document or {}).get("contexts", ())
+    )
+    sessions = tuple(
+        {
+            "id": item["id"],
+            "revision": item["revision"],
+            "lifecycle": item["lifecycle"],
+            "role": item["role"],
+            "outcome": item["outcome"],
+            "disposition": item["disposition"],
+        }
+        for item in (workbench_document or {}).get("sessions", ())
+    )
+    candidates = tuple(
+        {
+            "id": item["id"],
+            "revision": item["revision"],
+            "lifecycle": item["lifecycle"],
+            "admission_state": item["admission_state"],
+            "canonical_effect": item["canonical_effect"],
+            "target_ref": item["conclusion"]["target_ref"],
+            "gaps": item["gaps"],
+            "construction_eligibility": item["construction_eligibility"],
+        }
+        for item in (workbench_document or {}).get("candidates", ())
+    )
+    next_actions: list[str] = []
+    if any(item["approval_state"] != "approved" for item in contexts):
+        next_actions.append("author and approve a replacement context before reuse")
+    if any(
+        item["construction_eligibility"]["status"] == "not_reviewed"
+        for item in candidates
+    ):
+        next_actions.append("perform an independent construction-eligibility review")
+    if not next_actions:
+        next_actions.append("retain proof-neutral qualification state")
     payload = {
         "project": {
             "id": state["project"]["id"],
@@ -511,15 +605,22 @@ def build_compact_current_view(
             "dag_edge_count": len(state["dag"]["edges"]),
         },
         "strategy": {
-            "workbench_status": "synthetic_qualification_only" if workbench else "not_activated",
+            "workbench_status": "synthetic_qualification_only" if workbench_document else "not_activated",
             "canonical_effect": "none",
+            "branches": branches,
+            "strategies": strategies,
+            "contexts": contexts,
+            "sessions": sessions,
+            "candidates": candidates,
         },
-        "admission": {"successor_writer_exists": False},
+        "admission": {
+            "successor_writer_exists": False,
+            "not_admitted_candidate_count": sum(
+                item["admission_state"] == "not_admitted" for item in candidates
+            ),
+        },
         "staleness": {"authority_vector": snapshot.authority_vector.to_mapping()},
-        "next_actions": (
-            "complete Gate A qualification",
-            "do not activate Gate B without a separate decision",
-        ),
+        "next_actions": tuple(next_actions),
     }
     return _make_view(snapshot, "compact_current_view", payload)
 
@@ -528,12 +629,24 @@ def build_projection_bundle(
     snapshot: CanonicalStateSnapshot,
     *,
     campaign_snapshot: LegacyCampaignSnapshot | None = None,
-    workbench: Mapping[str, Any] | None = None,
-    explicit_context_guards: Sequence[Mapping[str, Any]] = (),
+    workbench: ResearchWorkbenchSnapshot | None = None,
 ) -> ProjectionBundle:
     snapshot = _require_snapshot(snapshot)
+    if not isinstance(campaign_snapshot, LegacyCampaignSnapshot):
+        raise TypeError("complete projection requires LegacyCampaignSnapshot")
+    campaign_failure = verify_legacy_campaign_snapshot_current(campaign_snapshot)
+    if campaign_failure is not None:
+        raise _SnapshotAuthorityError(campaign_failure)
+    campaign_base = _require_snapshot(campaign_snapshot.canonical_snapshot)
+    if not same_canonical_base(snapshot, campaign_base):
+        raise ValueError("campaign and canonical snapshots do not share one authority base")
+    snapshot = campaign_base
+    if workbench is not None:
+        failure = workbench_snapshot_failure(workbench, snapshot)
+        if failure is not None:
+            raise _SnapshotAuthorityError(failure)
     views = (
-        build_universal_proof_kernel(snapshot, explicit_context_guards=explicit_context_guards),
+        build_universal_proof_kernel(snapshot),
         build_theta_program_compatibility(snapshot),
         build_certified_frontier(snapshot),
         build_strategy_workbench_view(snapshot, workbench),
@@ -552,15 +665,82 @@ def build_projection_bundle(
     return ProjectionBundle(views=MappingProxyType(view_map), digest_sha256=digest)
 
 
+def projection_bundle_failure(
+    snapshot: CanonicalStateSnapshot,
+    bundle: ProjectionBundle,
+    *,
+    workbench: ResearchWorkbenchSnapshot | None = None,
+) -> OperationFailure | None:
+    """Rebuild the complete bundle from current authority before consumption."""
+
+    if not isinstance(bundle, ProjectionBundle):
+        return OperationFailure(
+            "projection_nondeterministic", "projection", "invalid projection bundle"
+        )
+    if snapshot.repo_root is None:
+        return OperationFailure(
+            "projection_nondeterministic",
+            "canonical_snapshot.repo_root",
+            "projection verification requires a repository-bound snapshot",
+        )
+    campaign = load_legacy_campaign_snapshot(snapshot.repo_root)
+    if not campaign.ok or campaign.value is None:
+        failure = campaign.failure
+        return OperationFailure(
+            failure.code if failure else "campaign_compatibility_invalid",
+            failure.location if failure else "campaign",
+            failure.message if failure else "campaign authority could not be loaded",
+        )
+    try:
+        expected = build_projection_bundle(
+            snapshot,
+            campaign_snapshot=campaign.value,
+            workbench=workbench,
+        )
+    except (_SnapshotAuthorityError, KeyError, TypeError, ValueError) as exc:
+        failure = getattr(exc, "failure", None)
+        return failure or OperationFailure(
+            "projection_nondeterministic", "projection", str(exc)
+        )
+    if bundle.digest_sha256 != expected.digest_sha256 or set(bundle.views) != set(
+        expected.views
+    ):
+        return OperationFailure(
+            "projection_nondeterministic",
+            "projection",
+            "projection bundle does not equal the current authoritative rebuild",
+        )
+    for name, view in expected.views.items():
+        supplied = bundle.views[name]
+        if supplied.digest_sha256 != view.digest_sha256 or supplied != view:
+            return OperationFailure(
+                "projection_nondeterministic",
+                f"projection.views.{name}",
+                "projection view does not equal the current authoritative rebuild",
+            )
+    return None
+
+
 def project_reference_model(
     snapshot: CanonicalStateSnapshot,
     *,
     campaign_snapshot: LegacyCampaignSnapshot | None = None,
-    workbench: Mapping[str, Any] | None = None,
-    explicit_context_guards: Sequence[Mapping[str, Any]] = (),
+    workbench: ResearchWorkbenchSnapshot | None = None,
 ) -> OperationResult[ProjectionBundle]:
     """Build and self-check the complete proof-neutral projection bundle."""
 
+    if workbench is not None and not isinstance(workbench, ResearchWorkbenchSnapshot):
+        return OperationResult(
+            value=None,
+            findings=(),
+            authority_vector=getattr(snapshot, "authority_vector", None),
+            metrics={},
+            failure=OperationFailure(
+                code="workbench_authority_violation",
+                location="workbench",
+                message="projection requires a validated ResearchWorkbenchSnapshot",
+            ),
+        )
     try:
         snapshot = _require_snapshot(snapshot)
         state_before = _sha256(snapshot.state)
@@ -568,15 +748,21 @@ def project_reference_model(
             snapshot,
             campaign_snapshot=campaign_snapshot,
             workbench=workbench,
-            explicit_context_guards=explicit_context_guards,
         )
         second = build_projection_bundle(
             snapshot,
             campaign_snapshot=campaign_snapshot,
             workbench=workbench,
-            explicit_context_guards=explicit_context_guards,
         )
         state_after = _sha256(snapshot.state)
+    except _SnapshotAuthorityError as exc:
+        return OperationResult(
+            value=None,
+            findings=(),
+            authority_vector=getattr(snapshot, "authority_vector", None),
+            metrics={},
+            failure=exc.failure,
+        )
     except (KeyError, TypeError, ValueError) as exc:
         return OperationResult(
             value=None,

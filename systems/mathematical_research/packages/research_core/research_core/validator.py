@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
 
 from .json_support import (
@@ -347,6 +348,11 @@ def _schema_violations(
             if parsed is None or parsed.isoformat() != value:
                 violations.append((location, "must be an ISO 8601 calendar date"))
 
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        if isinstance(minimum, (int, float)) and value < minimum:
+            violations.append((location, f"must be at least {minimum}"))
+
     return violations
 
 
@@ -385,6 +391,10 @@ class Finding:
 class ValidationResult:
     findings: tuple[Finding, ...]
     counts: Mapping[str, int]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "findings", tuple(self.findings))
+        object.__setattr__(self, "counts", MappingProxyType(dict(self.counts)))
 
     @property
     def errors(self) -> tuple[Finding, ...]:

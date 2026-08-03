@@ -61,6 +61,57 @@ The validator checks:
 Failures are accumulated so one run exposes the full deterministic defect set.
 The tool performs no network access and writes no file.
 
+## Read-only reference-model qualification behavior
+
+The existing `research_core` package now also implements the Gate A
+qualification slice defined by `Reference_Model_Qualification.md`. Package APIs
+strictly capture the one authorized canonical state and Campaign/protocol
+buffers, recursively freeze them, bind all derived output to a complete
+authority vector, and reread live inputs before returning current views.
+
+Pure projections produce the eight accepted plane-separated views, including a
+complete 557-row preservation ledger. The refutation view copies exact scopes
+and non-exclusions and reports unknown applicability where no admitted relation
+exists. A complete synthetic workbench can carry branch, strategy, context,
+session, and candidate-local proof mathematics, including a purported RH
+conclusion, while enforcing `canonical_effect = none` and
+`admission_state = not_admitted`.
+
+Only an initial revision-one, empty-history synthetic fixture may be bound
+directly. Every later workbench snapshot must be produced by, and is
+revalidated by replaying, its exact pure record transition or literal-duplicate
+merge chain. Candidate-local references cannot cross candidate ownership, the
+combined candidate graph must remain acyclic, and an `eligible` construction
+record requires an independent reviewer, evidence references, and explicit
+non-inferences. Session authorization is a closed Gate A vocabulary with no
+write authority and with every canonical-write, mathematical-admission,
+campaign-dispatch, provider-mutation, and public-proof action prohibited.
+
+Context rendering resolves only human-authored typed inclusions, omissions, and
+restrictions. It renders deterministic `minimal`, `theta_route`, and
+`complete_applicable` packets, fails on stale authority or revision vectors and
+over-budget content, and never selects relevance, infers applicability, or
+silently truncates. Historical replay verifies six byte-bound cases and the
+complete five-pointer Campaign 015 admission delta. Every operation is
+read-only and reports `mathematical_effect = none`.
+
+`complete_applicable` is complete only for an explicitly attested bounded
+materiality universe. Every member is classified exactly once as included or
+intentionally omitted, and every target-strength guard must belong to that
+universe. A non-context transition explicitly revokes approved contexts while
+preserving their historical authority bindings. Only a separate authored
+context revision can regenerate and approve a current binding. Literal
+workbench duplicates may merge through an exact same-kind alias operation;
+nontrivial equivalence is never inferred. Future authored context resolution
+follows the surviving exact alias, while already-issued contexts retain their
+historical binding and cannot silently regenerate. Projection consumers also
+re-extract and revalidate the captured Campaign control against its exact
+Campaign, protocol, and canonical-state buffers before deriving a view.
+
+This behavior has no public CLI and creates no live workbench. Gate B
+activation, canonical admission, orchestration cutover, and mathematical
+promotion remain separately unauthorized.
+
 ## Campaign behavior
 
 The coordinator updates the single slot only between waves, validates and

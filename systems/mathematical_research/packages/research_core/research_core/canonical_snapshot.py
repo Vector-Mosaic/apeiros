@@ -293,6 +293,7 @@ def _build_canonical(
         state=deep_freeze(state),
         validation=validation,
         normalized_digest=normalized,
+        repo_root=root,
     )
     return snapshot, None
 
@@ -307,6 +308,277 @@ def verify_snapshot_integrity(snapshot: CanonicalStateSnapshot) -> bool:
     """Confirm that a snapshot still has its construction-time meaning."""
 
     return normalized_state_digest(snapshot.state) == snapshot.normalized_digest
+
+
+def same_canonical_base(
+    left: CanonicalStateSnapshot, right: CanonicalStateSnapshot
+) -> bool:
+    """Compare the shared canonical authority while ignoring optional overlays."""
+
+    fields = (
+        "canonical_state_path",
+        "canonical_state_sha256",
+        "canonical_schema_version",
+        "validation_contract_sha256",
+        "state_schema_path",
+        "state_schema_sha256",
+        "workbench_schema_path",
+        "workbench_schema_sha256",
+        "architecture_sha256",
+        "contracts_sha256",
+        "status_sha256",
+        "testing_sha256",
+    )
+    return (
+        isinstance(left, CanonicalStateSnapshot)
+        and isinstance(right, CanonicalStateSnapshot)
+        and left.authorized_path == right.authorized_path
+        and left.raw_sha256 == right.raw_sha256
+        and left.normalized_digest == right.normalized_digest
+        and all(
+            getattr(left.authority_vector, field)
+            == getattr(right.authority_vector, field)
+            for field in fields
+        )
+    )
+
+
+def verify_snapshot_current(
+    snapshot: CanonicalStateSnapshot,
+) -> OperationFailure | None:
+    """Re-read every bound live authority surface before returning a live view."""
+
+    if not isinstance(snapshot, CanonicalStateSnapshot):
+        return OperationFailure(
+            "canonical_source_not_authoritative",
+            "snapshot",
+            "operation requires CanonicalStateSnapshot",
+        )
+    if not verify_snapshot_integrity(snapshot):
+        return OperationFailure(
+            "canonical_snapshot_mutated",
+            str(snapshot.authorized_path),
+            "normalized snapshot digest no longer matches its captured state",
+        )
+    if snapshot.authority_vector.source_class is not SourceClass.LIVE_CANONICAL:
+        return None
+    root = snapshot.repo_root
+    if root is None:
+        return OperationFailure(
+            "canonical_source_not_authoritative",
+            str(snapshot.authorized_path),
+            "live snapshot has no bound repository root",
+        )
+    vector = snapshot.authority_vector
+    expected_state_path = (root / CANONICAL_STATE_REPO_PATH).resolve()
+    if snapshot.authorized_path != expected_state_path or vector.canonical_state_path != CANONICAL_STATE_REPO_PATH:
+        return OperationFailure(
+            "canonical_source_not_authoritative",
+            str(snapshot.authorized_path),
+            "live snapshot is not bound to the canonical Research State path",
+        )
+    if (
+        snapshot.raw_sha256 != vector.canonical_state_sha256
+        or snapshot.schema_version != vector.canonical_schema_version
+        or snapshot.validation_contract_sha256 != vector.validation_contract_sha256
+    ):
+        return OperationFailure(
+            "canonical_source_not_authoritative",
+            str(snapshot.authorized_path),
+            "snapshot fields disagree with its authority vector",
+        )
+    if vector.state_schema_path is None:
+        return OperationFailure(
+            "authority_surface_changed",
+            "state_schema",
+            "bound live state-schema path is missing",
+        )
+    checks: list[tuple[str, Path, str | None]] = [
+        ("canonical_state", snapshot.authorized_path, vector.canonical_state_sha256),
+        (
+            "state_schema",
+            (root / vector.state_schema_path).resolve(),
+            vector.state_schema_sha256,
+        ),
+    ]
+    if vector.workbench_schema_path is not None:
+        checks.append(
+            (
+                "workbench_schema",
+                (root / vector.workbench_schema_path).resolve(),
+                vector.workbench_schema_sha256,
+            )
+        )
+    for field, repo_path in AUTHORITY_DOCUMENT_PATHS.items():
+        checks.append(
+            (field, (root / repo_path).resolve(), getattr(vector, field))
+        )
+    for label, path_value, digest in (
+        ("campaign", vector.campaign_path, vector.campaign_sha256),
+        ("protocol", vector.protocol_path, vector.protocol_sha256),
+    ):
+        if path_value is not None:
+            checks.append((label, (root / path_value).resolve(), digest))
+    for label, path, expected in checks:
+        if expected is None:
+            return OperationFailure(
+                "authority_surface_changed",
+                label,
+                "bound live authority digest is missing",
+            )
+        try:
+            raw = path.read_bytes()
+            actual = _sha256(raw)
+        except OSError as exc:
+            return OperationFailure("authority_surface_changed", str(path), str(exc))
+        if actual != expected:
+            return OperationFailure(
+                "authority_surface_changed",
+                str(path),
+                f"{label} bytes differ from the snapshot authority vector",
+            )
+        if label == "canonical_state":
+            try:
+                disk_state = loads_strict_json_bytes(raw)
+            except (UnicodeDecodeError, DuplicateKeyError, NonFiniteJSONError, ValueError) as exc:
+                return OperationFailure(
+                    "canonical_state_schema_invalid", str(path), str(exc)
+                )
+            if not isinstance(disk_state, Mapping):
+                return OperationFailure(
+                    "canonical_state_schema_invalid",
+                    str(path),
+                    "top-level state must be an object",
+                )
+            if normalized_state_digest(disk_state) != snapshot.normalized_digest:
+                return OperationFailure(
+                    "canonical_snapshot_mutated",
+                    str(path),
+                    "snapshot meaning is not the meaning of the authorized raw bytes",
+                )
+    try:
+        current_contract = validation_contract_digest(root)
+    except OSError as exc:
+        return OperationFailure("authority_surface_changed", str(root), str(exc))
+    if current_contract != vector.validation_contract_sha256:
+        return OperationFailure(
+            "authority_surface_changed",
+            str(root),
+            "validation-contract surfaces differ from the snapshot authority vector",
+        )
+    return None
+
+
+def verify_legacy_campaign_snapshot_current(
+    snapshot: LegacyCampaignSnapshot,
+) -> OperationFailure | None:
+    """Verify captured Campaign/protocol meaning before any derived consumer uses it."""
+
+    if not isinstance(snapshot, LegacyCampaignSnapshot):
+        return OperationFailure(
+            "campaign_compatibility_invalid",
+            "campaign_snapshot",
+            "operation requires LegacyCampaignSnapshot",
+        )
+    canonical = snapshot.canonical_snapshot
+    canonical_failure = verify_snapshot_current(canonical)
+    if canonical_failure is not None:
+        return canonical_failure
+    vector = canonical.authority_vector
+    if snapshot.authority_vector != vector:
+        return OperationFailure(
+            "campaign_compatibility_invalid",
+            "campaign_snapshot.authority_vector",
+            "campaign snapshot authority differs from its canonical snapshot",
+        )
+    if snapshot.validation_contract_sha256 != canonical.validation_contract_sha256:
+        return OperationFailure(
+            "campaign_compatibility_invalid",
+            "campaign_snapshot.validation_contract_sha256",
+            "campaign snapshot validation contract differs from canonical authority",
+        )
+    root = canonical.repo_root
+    if root is None:
+        return OperationFailure(
+            "canonical_source_not_authoritative",
+            "campaign_snapshot.canonical_snapshot.repo_root",
+            "campaign verification requires a repository-bound canonical snapshot",
+        )
+    expected_campaign = (
+        root / (vector.campaign_path or CANONICAL_CAMPAIGN_REPO_PATH)
+    ).resolve()
+    expected_protocol = (
+        root / (vector.protocol_path or CANONICAL_PROTOCOL_REPO_PATH)
+    ).resolve()
+    if (
+        snapshot.campaign_path != expected_campaign
+        or snapshot.protocol_path != expected_protocol
+    ):
+        return OperationFailure(
+            "campaign_compatibility_invalid",
+            "campaign_snapshot",
+            "campaign/protocol paths differ from the bound authority vector",
+        )
+    campaign_sha256 = _sha256(snapshot.campaign_bytes)
+    protocol_sha256 = _sha256(snapshot.protocol_bytes)
+    if (
+        campaign_sha256 != snapshot.campaign_sha256
+        or protocol_sha256 != snapshot.protocol_sha256
+        or campaign_sha256 != vector.campaign_sha256
+        or protocol_sha256 != vector.protocol_sha256
+    ):
+        return OperationFailure(
+            "campaign_compatibility_invalid",
+            "campaign_snapshot",
+            "captured Campaign/protocol bytes differ from their bound digests",
+        )
+    try:
+        campaign_text = snapshot.campaign_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        return OperationFailure(
+            "campaign_compatibility_invalid", str(snapshot.campaign_path), str(exc)
+        )
+    control, extraction_findings = extract_campaign_control(campaign_text)
+    if control is None or deep_thaw(control) != deep_thaw(snapshot.control):
+        return OperationFailure(
+            "campaign_compatibility_invalid",
+            "campaign_snapshot.control",
+            "captured Campaign control differs from the exact captured Markdown",
+        )
+    validation = validate_campaign(
+        control,
+        canonical.state,
+        state_sha256=canonical.raw_sha256,
+        protocol_sha256=protocol_sha256,
+        markdown_text=campaign_text,
+        expected_state_path=_repo_path(root, canonical.authorized_path),
+        expected_protocol_path=_repo_path(root, snapshot.protocol_path),
+    )
+    if any(
+        finding.severity == "ERROR" for finding in extraction_findings
+    ) or validation.errors:
+        return OperationFailure(
+            "campaign_compatibility_invalid",
+            "campaign_snapshot.control",
+            "captured Campaign control no longer validates against its bound inputs",
+        )
+    normalized = _sha256(
+        canonical_json_bytes(
+            {
+                "authority_vector": vector.to_mapping(),
+                "control": control,
+                "campaign_sha256": campaign_sha256,
+                "protocol_sha256": protocol_sha256,
+            }
+        )
+    )
+    if normalized != snapshot.normalized_digest:
+        return OperationFailure(
+            "campaign_compatibility_invalid",
+            "campaign_snapshot.normalized_digest",
+            "campaign snapshot normalized digest does not match its captured meaning",
+        )
+    return None
 
 
 def load_canonical_snapshot(

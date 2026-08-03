@@ -34,6 +34,67 @@ prohibited-input vocabulary exactly. Adding a value or authority-bearing field
 requires an explicit future schema migration; unknown top-level families and
 record-level authority aliases are rejected.
 
+## Read-only reference-model qualification contract
+
+`contracts/schemas/research_workbench.schema.json` defines the Gate A synthetic
+workbench. It is structurally closed with `additionalProperties = false` and
+keeps the `branch.*`, `strategy.*`, `context.*`, `session.*`, and `candidate.*`
+namespaces distinct. Candidate-local domains, objects, hypotheses, statements,
+edges, obligations, and conclusions are always `candidate_only`, have no
+canonical effect, and are not admitted.
+
+The package contract has four one-way boundaries:
+
+1. exact canonical/Campaign/protocol bytes become deeply immutable snapshots;
+2. snapshots produce deterministic `derived_read_only` views only;
+3. a `synthetic_fixture` workbench can undergo pure revision-checked in-memory
+   transitions but has no persistence or canonical write method; and
+4. authored context and historical replay return proof-neutral operation
+   envelopes only.
+
+The authority vector binds canonical, Campaign, protocol, schema, validation,
+current-doc, workbench, record-revision, and renderer contracts as applicable.
+The workbench self-digest normalizes every embedded `workbench_sha256` to null
+before hashing, avoiding self-reference while preserving exact staleness. A
+different path cannot be laundered into `live_canonical`; historical and
+synthetic inputs remain explicitly non-authoritative.
+
+The public synthetic binder and validator accept only the initial fixture:
+document revision one, empty revision history and alias map, and revision-one
+records with no predecessor. A derived snapshot is valid only when its parent
+is valid and replaying the recorded transition kind and exact arguments
+reproduces the current bytes. Callers therefore cannot manufacture revision
+history, predecessor hashes, or a later snapshot and have it accepted as an
+initial fixture.
+
+Session authorization is not free text: it declares
+`authority_class = non_authoritative`, `write_authority = none`, chooses only
+from the closed Gate A action vocabulary, and contains the complete mandatory
+prohibition set. Candidate-local identities are owned by exactly one candidate;
+cross-candidate references and cycles in either a candidate or the aggregate
+candidate graph are invalid. `construction_eligibility.status = eligible`
+requires a reviewer, evidence references, and explicit non-inferences.
+
+Approved contexts must carry the exact current workbench, record-revision, and
+renderer binding. Revoked contexts retain the same canonical base and only
+prior revisions of their exact referenced records; they cannot render. A
+generic workbench transition never silently refreshes them. Regeneration is an
+explicit revision-checked context transition. The bounded complete-applicable
+universe, construction-eligibility result, and literal-duplicate alias are all
+closed schema records with no canonical effect.
+
+Literal duplicate normalization changes exact typed `id` fields only; it never
+rewrites arbitrary semantic strings. Alias-aware lookup is used for future
+authored contexts after a merge, while historical contexts keep their original
+reference and revision binding. Before projections consume a captured Campaign
+snapshot, the package rereads current authority, re-extracts Campaign control
+from the exact Markdown bytes, reruns Campaign validation against the bound
+canonical state and protocol, and verifies the normalized snapshot digest.
+
+The reference-model package APIs do not replace the stable validator command,
+Campaign Contract v4, or the whole-document canonical admission transaction.
+Gate B through Gate D remain deferred.
+
 ## Claim contract
 
 Every claim records:

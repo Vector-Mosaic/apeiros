@@ -10,6 +10,8 @@ they are deliberately migrated; importing this module does not change them.
 from __future__ import annotations
 
 import json
+from dataclasses import asdict, is_dataclass
+from enum import Enum
 from typing import Any, Mapping, Sequence
 
 
@@ -67,11 +69,37 @@ def loads_strict_json_object(raw: bytes | str) -> Mapping[str, Any]:
     return value
 
 
+def json_compatible(value: Any) -> Any:
+    """Normalize immutable/domain containers into deterministic JSON values."""
+
+    if isinstance(value, Enum):
+        return json_compatible(value.value)
+    if isinstance(value, Mapping):
+        return {str(key): json_compatible(item) for key, item in value.items()}
+    if is_dataclass(value) and not isinstance(value, type):
+        return json_compatible(asdict(value))
+    if isinstance(value, (list, tuple)):
+        return [json_compatible(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        normalized = [json_compatible(item) for item in value]
+        return sorted(
+            normalized,
+            key=lambda item: json.dumps(
+                item,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+    return value
+
+
 def canonical_json_bytes(value: Any) -> bytes:
     """Return deterministic finite UTF-8 JSON for hashing derived values."""
 
     return json.dumps(
-        value,
+        json_compatible(value),
         ensure_ascii=False,
         allow_nan=False,
         sort_keys=True,

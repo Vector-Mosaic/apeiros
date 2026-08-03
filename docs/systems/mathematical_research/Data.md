@@ -24,6 +24,35 @@ The transaction boundary is the whole document. A dependency, verdict,
 citation, or target edit must leave every cross-reference valid in the same
 change.
 
+## Gate A qualification data
+
+Gate A adds no live mathematical or orchestration datastore. Its tracked data
+is qualification evidence under the existing `research_core/tests` tree:
+
+- a 557-row preservation-parity corpus covering the document, project, status
+  model, eight objects, three obligations, six DAG nodes, five DAG edges, both
+  DAG boundary references, 163 claims, 142 counterexamples, 98 sources, 126
+  receipts, and the Campaign v4 slot;
+- exact historical fixtures for six representative semantic cases, schema v1,
+  and the complete Campaign 015 pre/post state transition; and
+- one complete synthetic workbench fixture with one branch, strategy, context,
+  session, and full-proof candidate; and
+- one evidence-only A-L scenario ledger whose executable Gate A portions are
+  tested while every authoritative or live-write portion is explicitly
+  deferred and every overall scenario remains `partial_deferred`.
+
+Parity and replay fixtures are migration/qualification evidence, not a second
+truth store. Historical missing fields remain unavailable rather than being
+backfilled from current semantics. The synthetic workbench is rebound in
+memory to the current authority vector and is never persisted as a live project
+workbench. Derived packets and views are disposable deterministic values.
+
+Direct binding is limited to the revision-one fixture with no history or
+aliases. Later in-memory snapshots carry a validated parent plus replayable
+transition metadata; revision history is derived evidence, not caller-authored
+authority. Literal duplicate aliases preserve historical records while routing
+future explicit resolution to the surviving same-kind identity.
+
 The current RH state includes independently audited primary-source records for
 the raw de Bruijn--Newman PF5 counterexample, the externally audited
 Weyl/Volterra preprint, the KPS Bernstein--Pick implication, and the standard

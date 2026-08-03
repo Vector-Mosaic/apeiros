@@ -9,6 +9,9 @@ from types import MappingProxyType
 from typing import Any, Generic, Mapping, TypeVar
 
 
+CONTEXT_RENDERER_CONTRACT_VERSION = "reference-model-context-v1"
+
+
 class SourceClass(str, Enum):
     """Authority class declared by every reference-model load."""
 
@@ -55,9 +58,9 @@ def deep_thaw(value: Any) -> Any:
 
     if isinstance(value, Mapping):
         return {str(key): deep_thaw(item) for key, item in value.items()}
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [deep_thaw(item) for item in value]
-    if isinstance(value, frozenset):
+    if isinstance(value, (set, frozenset)):
         return sorted((deep_thaw(item) for item in value), key=repr)
     return value
 
@@ -174,9 +177,12 @@ class CanonicalStateSnapshot:
     state: Mapping[str, Any]
     validation: Any
     normalized_digest: str
+    repo_root: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "authorized_path", self.authorized_path.resolve())
+        if self.repo_root is not None:
+            object.__setattr__(self, "repo_root", self.repo_root.resolve())
         object.__setattr__(self, "state", deep_freeze(self.state))
 
 
