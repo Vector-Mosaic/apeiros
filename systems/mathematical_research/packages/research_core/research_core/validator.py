@@ -6,11 +6,18 @@ cannot express. It is intentionally standard-library only and read-only.
 
 from __future__ import annotations
 
-import json
 import re
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+
+from .json_support import (
+    DuplicateKeyError,
+    NonFiniteJSONError,
+    loads_strict_json_bytes,
+    loads_strict_json_object,
+)
 
 
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -192,6 +199,172 @@ ROUTE_DISPOSITION_KEYS = {
     "non_inferences",
     "revival_trigger",
 }
+
+REPO_ROOT = Path(__file__).resolve().parents[5]
+STATE_SCHEMA_PATH = (
+    REPO_ROOT
+    / "systems"
+    / "mathematical_research"
+    / "contracts"
+    / "schemas"
+    / "research_state.schema.json"
+)
+
+
+def _schema_type_matches(value: Any, expected: str) -> bool:
+    if expected == "object":
+        return isinstance(value, Mapping)
+    if expected == "array":
+        return isinstance(value, (list, tuple))
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "null":
+        return value is None
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return False
+
+
+def _resolve_local_schema_ref(root: Mapping[str, Any], ref: str) -> Mapping[str, Any]:
+    if not ref.startswith("#/"):
+        raise ValueError(f"unsupported schema reference: {ref}")
+    value: Any = root
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(value, Mapping) or part not in value:
+            raise ValueError(f"unresolved schema reference: {ref}")
+        value = value[part]
+    if not isinstance(value, Mapping):
+        raise ValueError(f"schema reference is not an object: {ref}")
+    return value
+
+
+def _schema_violations(
+    value: Any,
+    schema: Mapping[str, Any],
+    root: Mapping[str, Any],
+    location: str,
+) -> list[tuple[str, str]]:
+    """Evaluate the JSON-Schema vocabulary used by Research State v2."""
+
+    violations: list[tuple[str, str]] = []
+    reference = schema.get("$ref")
+    if isinstance(reference, str):
+        violations.extend(
+            _schema_violations(
+                value, _resolve_local_schema_ref(root, reference), root, location
+            )
+        )
+
+    expected_type = schema.get("type")
+    if isinstance(expected_type, str) and not _schema_type_matches(value, expected_type):
+        return violations + [(location, f"must have JSON type {expected_type}")]
+
+    if "const" in schema and value != schema["const"]:
+        violations.append((location, f"must equal schema constant {schema['const']!r}"))
+    enum = schema.get("enum")
+    if isinstance(enum, list) and value not in enum:
+        violations.append((location, "value is not in the schema enum"))
+
+    all_of = schema.get("allOf")
+    if isinstance(all_of, list):
+        for branch in all_of:
+            if isinstance(branch, Mapping):
+                violations.extend(_schema_violations(value, branch, root, location))
+
+    one_of = schema.get("oneOf")
+    if isinstance(one_of, list):
+        successes = 0
+        for branch in one_of:
+            if isinstance(branch, Mapping) and not _schema_violations(
+                value, branch, root, location
+            ):
+                successes += 1
+        if successes != 1:
+            violations.append((location, "must match exactly one schema alternative"))
+
+    condition = schema.get("if")
+    if isinstance(condition, Mapping) and not _schema_violations(
+        value, condition, root, location
+    ):
+        consequence = schema.get("then")
+        if isinstance(consequence, Mapping):
+            violations.extend(_schema_violations(value, consequence, root, location))
+
+    if isinstance(value, Mapping):
+        required = schema.get("required")
+        if isinstance(required, list):
+            for key in required:
+                if isinstance(key, str) and key not in value:
+                    violations.append((location, f"missing required schema field: {key}"))
+        properties = schema.get("properties")
+        declared = properties if isinstance(properties, Mapping) else {}
+        if schema.get("additionalProperties") is False:
+            for key in sorted(set(value) - set(declared)):
+                violations.append((f"{location}.{key}", "unknown field under schema"))
+        for key, child_schema in declared.items():
+            if key in value and isinstance(child_schema, Mapping):
+                violations.extend(
+                    _schema_violations(
+                        value[key], child_schema, root, f"{location}.{key}"
+                    )
+                )
+
+    if isinstance(value, (list, tuple)):
+        minimum = schema.get("minItems")
+        if isinstance(minimum, int) and len(value) < minimum:
+            violations.append((location, f"must contain at least {minimum} item(s)"))
+        if schema.get("uniqueItems") is True:
+            for index, item in enumerate(value):
+                if any(item == previous for previous in value[:index]):
+                    violations.append((location, "must not contain duplicate items"))
+                    break
+        item_schema = schema.get("items")
+        if isinstance(item_schema, Mapping):
+            for index, item in enumerate(value):
+                violations.extend(
+                    _schema_violations(
+                        item, item_schema, root, f"{location}[{index}]"
+                    )
+                )
+
+    if isinstance(value, str):
+        minimum = schema.get("minLength")
+        if isinstance(minimum, int) and len(value) < minimum:
+            violations.append((location, f"must have length at least {minimum}"))
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str) and re.search(pattern, value) is None:
+            violations.append((location, f"must match schema pattern {pattern}"))
+        if schema.get("format") == "date":
+            try:
+                parsed = date.fromisoformat(value)
+            except ValueError:
+                parsed = None
+            if parsed is None or parsed.isoformat() != value:
+                violations.append((location, "must be an ISO 8601 calendar date"))
+
+    return violations
+
+
+def _load_state_schema() -> Mapping[str, Any]:
+    schema = loads_strict_json_object(STATE_SCHEMA_PATH.read_bytes())
+    return schema
+
+
+def _validate_schema_parity(state: Mapping[str, Any]) -> tuple[Finding, ...]:
+    try:
+        schema = _load_state_schema()
+        violations = _schema_violations(state, schema, schema, "$")
+    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+        return (Finding("ERROR", str(STATE_SCHEMA_PATH), f"unable to enforce schema: {exc}"),)
+    return tuple(
+        Finding("ERROR", location, f"Research State schema: {message}")
+        for location, message in violations
+    )
 
 
 @dataclass(frozen=True)
@@ -491,7 +664,7 @@ def _validate_route_disposition(
 def validate_state(state: Mapping[str, Any]) -> ValidationResult:
     """Validate one parsed research-state document."""
 
-    findings: list[Finding] = []
+    findings: list[Finding] = list(_validate_schema_parity(state))
     _exact_keys(state, TOP_LEVEL_KEYS, "$", findings)
     for key in REQUIRED_TOP_LEVEL:
         if key not in state:
@@ -1063,13 +1236,19 @@ def validate_file(path: Path) -> ValidationResult:
     """Load and validate a JSON research-state file."""
 
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = loads_strict_json_bytes(path.read_bytes())
     except FileNotFoundError:
         return ValidationResult(
             findings=(Finding("ERROR", str(path), "research state file does not exist"),),
             counts={},
         )
-    except (OSError, json.JSONDecodeError) as exc:
+    except (
+        OSError,
+        UnicodeDecodeError,
+        ValueError,
+        DuplicateKeyError,
+        NonFiniteJSONError,
+    ) as exc:
         return ValidationResult(
             findings=(Finding("ERROR", str(path), f"unable to load JSON: {exc}"),),
             counts={},

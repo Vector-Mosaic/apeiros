@@ -9,7 +9,6 @@ invariants.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
@@ -37,7 +36,6 @@ from .campaign_contract import (
     extract_campaign_control,
     forbidden_key_locations as _forbidden_key_locations,
     outside_fence_headings as _outside_fence_headings,
-    unique_json_object as _unique_json_object,
 )
 from .campaign_discovery_validator import (
     require_string as _require_string,
@@ -46,7 +44,8 @@ from .campaign_discovery_validator import (
     validate_lane_research_context as _validate_lane_research_context,
     validate_research_context as _validate_research_context,
 )
-from .validator import Finding, ValidationResult
+from .json_support import NonFiniteJSONError, loads_strict_json_bytes
+from .validator import Finding, ValidationResult, validate_state
 
 
 def _record_list(value: Any) -> list[Any]:
@@ -739,15 +738,14 @@ def validate_campaign_file(
         return ValidationResult(extraction_findings, {})
     try:
         state_bytes = state_path.read_bytes()
-        state = json.loads(
-            state_bytes.decode("utf-8"), object_pairs_hook=_unique_json_object
-        )
+        state = loads_strict_json_bytes(state_bytes)
     except (
         FileNotFoundError,
         OSError,
         UnicodeDecodeError,
-        json.JSONDecodeError,
+        ValueError,
         DuplicateKeyError,
+        NonFiniteJSONError,
     ) as exc:
         return ValidationResult(
             (
@@ -762,6 +760,9 @@ def validate_campaign_file(
             (Finding("ERROR", str(state_path), "canonical state must be an object"),),
             {},
         )
+    state_validation = validate_state(state)
+    if not state_validation.ok:
+        return ValidationResult(state_validation.findings, {})
     try:
         protocol_bytes = protocol_path.read_bytes()
     except (FileNotFoundError, OSError) as exc:

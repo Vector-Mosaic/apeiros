@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-import json
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
+from .json_support import (
+    DuplicateKeyError,
+    NonFiniteJSONError,
+    loads_strict_json,
+    unique_json_object,
+)
 from .validator import Finding
 
 
@@ -256,21 +261,8 @@ COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 CANONICAL_STATUS_PATH = "docs/systems/mathematical_research/Status.md"
 
 
-class DuplicateKeyError(ValueError):
-    """Raised when JSON would otherwise silently overwrite a key."""
-
-
 def error(findings: list[Finding], location: str, message: str) -> None:
     findings.append(Finding("ERROR", location, message))
-
-
-def unique_json_object(pairs: Sequence[tuple[str, Any]]) -> dict[str, Any]:
-    value: dict[str, Any] = {}
-    for key, item in pairs:
-        if key in value:
-            raise DuplicateKeyError(f"duplicate JSON key: {key}")
-        value[key] = item
-    return value
 
 
 def forbidden_key_locations(value: Any, path: str = "campaign.control") -> list[str]:
@@ -331,8 +323,8 @@ def extract_campaign_control(
         return None, tuple(findings)
     raw_json = "\n".join(lines[start + 1 : end])
     try:
-        value = json.loads(raw_json, object_pairs_hook=unique_json_object)
-    except (json.JSONDecodeError, DuplicateKeyError) as exc:
+        value = loads_strict_json(raw_json)
+    except (ValueError, DuplicateKeyError, NonFiniteJSONError) as exc:
         error(
             findings,
             "campaign.control",

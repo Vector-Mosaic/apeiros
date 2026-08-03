@@ -229,9 +229,6 @@
         "revival_trigger",
         "status",
         "audit_verdict",
-        "statement",
-        "disposition",
-        "route",
         "proof_restrictions",
         "evidence_refs"
       ],
@@ -294,7 +291,7 @@
     "auditReceipt": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["id", "title", "receipt_kind", "date", "verdict", "source_refs", "claim_refs", "evidence_refs", "tracked_receipt_path", "conclusion"],
+      "required": ["id", "receipt_kind", "date", "verdict", "source_refs", "claim_refs", "evidence_refs", "tracked_receipt_path", "conclusion"],
       "properties": {
         "id": { "type": "string", "minLength": 1 },
         "title": { "type": "string", "minLength": 1 },
