@@ -11,6 +11,9 @@
 - `docs/adr/20260803_mathematical_research_clean_room_reference_architecture.md`
   - Preserves the decision rationale, rejected alternatives, and migration
   consequences for this reference architecture.
+- `docs/systems/mathematical_research/Reference_Model_Qualification.md` -
+  Defines the promoted, executable Gate A blueprint for the read-only
+  reference-model qualification slice and its Cards 0-7 acceptance boundary.
 - `docs/systems/mathematical_research/{Status,Behavior,Contracts,Data,Testing}.md`
   - Define current implementation truth. This target document does not claim
   that unimplemented objects already exist.
@@ -867,8 +870,8 @@ Future contract tests must establish at minimum:
 
 ## Smallest viable vertical slice
 
-Implementation begins only after a separately accepted blueprint. Its first
-coherent slice is:
+The separately accepted implementation blueprint is
+`Reference_Model_Qualification.md`. Its first coherent slice is:
 
 1. a read-only adapter over current canonical state producing the universal
    proof kernel, theta-program capsule, frontier, refutation, and admission
@@ -884,6 +887,13 @@ coherent slice is:
 
 Only after this slice passes may authoritative writes through a successor
 admission membrane be considered.
+
+The blueprint authorizes Gate A qualification only. It fixes package ownership,
+strict parsing and immutable snapshot mechanics, parity and projection
+contracts, a non-authoritative workbench, authored context rendering,
+byte-bound historical replay, shadow admission, and independent qualification.
+It does not authorize a live workbench, canonical admission writer, campaign,
+provider mutation, orchestration cutover, or mathematical promotion.
 
 ## Preservation, migration, cutover, and rollback
 
@@ -942,8 +952,10 @@ is implied.
 
 ## Current implementation delta (as-of 2026-08-03)
 
-As of 2026-08-03, the target architecture above is durably accepted but not
-implemented.
+As of 2026-08-03, the target architecture and its Gate A qualification blueprint
+are durably accepted. Cards 0-7 are authorized for implementation, but the
+qualification behavior is not current truth until the corresponding code,
+fixtures, tests, and Card 7 evidence exist.
 
 Current authority remains:
 
