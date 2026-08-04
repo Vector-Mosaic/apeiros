@@ -1,0 +1,1488 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[5]
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
+
+from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.attempt_contract import (  # noqa: E402
+    inactive_inbox_record,
+    validate_attempt_result_envelope,
+    validate_session_execution_intent,
+)
+from research_core.evidence_store import (  # noqa: E402
+    ClosureMember,
+    ClosureReference,
+    EvidenceCAS,
+    EvidenceItemRevision,
+    build_closure_manifest,
+    prepare_evidence_security_disposition,
+)
+from research_core.json_support import canonical_json_bytes  # noqa: E402
+from research_core.mission_model import validate_mission_bundle  # noqa: E402
+from research_core.research_model import deep_thaw  # noqa: E402
+from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.workspace_schema import (  # noqa: E402
+    IdentityKind,
+    TypedWorkspaceId,
+)
+from research_core.workspace_recovery import (  # noqa: E402
+    ExternalReconciliation,
+    RecoveryError,
+    RecoveryLifecycle,
+    TakeoverPermit,
+    WriterFenceProof,
+    _remove_tree,
+    _remove_windows_write_deny,
+    begin_recovery,
+    confirm_explicit_takeover,
+    create_bound_backup,
+    prepare_offline_migration,
+    prepare_side_by_side_restore,
+    prepare_takeover,
+    transition_recovery,
+    verify_backup_set,
+)
+from research_core.workspace_store import (  # noqa: E402
+    AuxiliaryTable,
+    AuxiliaryWrite,
+    EvidenceHeadAdvance,
+    RevisionCommandFamily,
+    RevisionWrite,
+    StaleCommandError,
+    StaleWriterError,
+    WorkspaceStore,
+    _issue_revision_command_authority,
+)
+from systems.mathematical_research.packages.research_core.tests.test_attempt_contract import (  # noqa: E402
+    intent_document,
+    result_document,
+)
+from systems.mathematical_research.packages.research_core.tests.test_mission_model import (  # noqa: E402
+    mission_bundle_document,
+)
+
+
+def digest(value: bytes | str) -> str:
+    raw = value if isinstance(value, bytes) else value.encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def current_commit() -> str:
+    result = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def structured_digest(payload) -> str:
+    return digest(canonical_json_bytes(payload))
+
+
+def build_valid_closure(
+    cas: EvidenceCAS,
+    record,
+    canonical_pre_state,
+    *,
+    evidence_digests,
+    provenance_digests,
+    independence_digests,
+):
+    members = (
+        ClosureMember(
+            "candidate",
+            "candidate.1",
+            1,
+            digest("candidate"),
+            references=(
+                ClosureReference("evidence", "evidence", "evidence.1", 1),
+                ClosureReference("evidence", "evidence", "evidence.fence", 1),
+                ClosureReference("dependency", "dependency", "dependency.1", 1),
+            ),
+        ),
+        ClosureMember(
+            "evidence",
+            "evidence.1",
+            1,
+            evidence_digests["evidence.1"],
+            references=(
+                ClosureReference("blob", "blob", record.sha256),
+                ClosureReference("provenance", "provenance", "provenance.1", 1),
+                ClosureReference(
+                    "independence_disclosure",
+                    "independence_disclosure",
+                    "independence.1",
+                    1,
+                ),
+            ),
+        ),
+        ClosureMember(
+            "evidence",
+            "evidence.fence",
+            1,
+            evidence_digests["evidence.fence"],
+            references=(
+                ClosureReference("blob", "blob", record.sha256),
+                ClosureReference("provenance", "provenance", "provenance.fence", 1),
+                ClosureReference(
+                    "independence_disclosure",
+                    "independence_disclosure",
+                    "independence.fence",
+                    1,
+                ),
+            ),
+        ),
+        ClosureMember(
+            "provenance", "provenance.1", 1, provenance_digests["provenance.1"]
+        ),
+        ClosureMember(
+            "provenance",
+            "provenance.fence",
+            1,
+            provenance_digests["provenance.fence"],
+        ),
+        ClosureMember(
+            "independence_disclosure",
+            "independence.1",
+            1,
+            independence_digests["independence.1"],
+        ),
+        ClosureMember(
+            "independence_disclosure",
+            "independence.fence",
+            1,
+            independence_digests["independence.fence"],
+        ),
+        ClosureMember("dependency", "dependency.1", 1, digest("dependency")),
+        ClosureMember("blob", record.sha256, None, record.sha256),
+    )
+    return build_closure_manifest(
+        closure_id="closure.1",
+        root=ClosureReference("candidate", "candidate", "candidate.1", 1),
+        members=members,
+        blobs={record.sha256: record},
+        cas=cas,
+        canonical_pre_state=canonical_pre_state,
+    )
+
+
+def build_retired_closure(
+    cas: EvidenceCAS,
+    record,
+    canonical_pre_state,
+    *,
+    evidence_digest: str,
+    provenance_digest: str,
+    independence_digest: str,
+):
+    members = (
+        ClosureMember(
+            "candidate",
+            "candidate.retired",
+            1,
+            digest("candidate.retired"),
+            references=(
+                ClosureReference("evidence", "evidence", "evidence.retired", 1),
+                ClosureReference("dependency", "dependency", "dependency.retired", 1),
+            ),
+        ),
+        ClosureMember(
+            "evidence",
+            "evidence.retired",
+            1,
+            evidence_digest,
+            references=(
+                ClosureReference("blob", "blob", record.sha256),
+                ClosureReference(
+                    "provenance", "provenance", "provenance.retired", 1
+                ),
+                ClosureReference(
+                    "independence_disclosure",
+                    "independence_disclosure",
+                    "independence.retired",
+                    1,
+                ),
+            ),
+        ),
+        ClosureMember(
+            "provenance", "provenance.retired", 1, provenance_digest
+        ),
+        ClosureMember(
+            "independence_disclosure",
+            "independence.retired",
+            1,
+            independence_digest,
+        ),
+        ClosureMember(
+            "dependency", "dependency.retired", 1, digest("dependency.retired")
+        ),
+        ClosureMember("blob", record.sha256, None, record.sha256),
+    )
+    return build_closure_manifest(
+        closure_id="closure.retired",
+        root=ClosureReference("candidate", "candidate", "candidate.retired", 1),
+        members=members,
+        blobs={record.sha256: record},
+        cas=cas,
+        canonical_pre_state=canonical_pre_state,
+    )
+
+
+class WorkspaceRecoveryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        test_parent = Path(os.environ.get("SystemDrive", "C:") + os.sep) / "codex-rh-workspace-tests"
+        test_parent.mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(dir=test_parent)
+        self.root = Path(self.temporary.name)
+        self.paths = WorkspacePaths.from_root(self.root / "workspace")
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit=current_commit())
+        self.assertTrue(loaded.ok, loaded.failure)
+        self.snapshot = loaded.value
+        assert self.snapshot is not None
+        self.canonical_path = self.snapshot.authorized_path
+        self.canonical_bytes = self.canonical_path.read_bytes()
+        self.store = WorkspaceStore.initialize(
+            self.paths,
+            project_id="riemann_hypothesis",
+            canonical_authority=self.snapshot.authority_vector.to_mapping(),
+            actor="test.fixture",
+        )
+        self.paths = self.store.paths
+        self.cas = EvidenceCAS(self.paths)
+        installed = self.cas.ingest_bytes(
+            b"sealed exact Evidence", original_name="evidence.txt"
+        ).record
+        self.blob = replace(installed, availability_state="verified_available")
+        self.retired_blob = self.cas.ingest_bytes(
+            b"security-retired Evidence", original_name="retired.txt"
+        ).record
+        metadata = self.store.read_metadata()
+        lease = self.store.claim_writer(
+            owner="source-writer",
+            creation_basis="persist recovery fixture",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+        )
+        fence_scope = {
+            "project_id": self.store.project_id,
+            "root_identity": self.paths.root_identity,
+            "prior_epoch": lease.epoch,
+            "prior_owner": lease.owner,
+            "old_writer_cannot_write": True,
+            "fence_method": "quiesced epoch plus external host fence",
+            "verification_reference": "fixture://writer-fence/1",
+        }
+        evidence = EvidenceItemRevision(
+            evidence_id="evidence.1",
+            revision=1,
+            subtype="derivation",
+            subject={"candidate_id": "candidate.1"},
+            exact_scope="recovery fixture",
+            rigor="exact_symbolic",
+            limitations=("fixture only",),
+            non_inferences=("does not establish RH",),
+            security_classification="internal",
+            retention="retain",
+            blob_roles=(("primary", self.blob.sha256),),
+            availability_state="verified_available",
+        )
+        fence_evidence = EvidenceItemRevision(
+            evidence_id="evidence.fence",
+            revision=1,
+            subtype="writer_fence_proof",
+            subject={"workspace": self.store.project_id},
+            exact_scope=fence_scope,  # type: ignore[arg-type]
+            rigor="operational_readback",
+            limitations=("fixture only",),
+            non_inferences=("does not establish mathematics",),
+            security_classification="internal",
+            retention="retain",
+            blob_roles=(("supporting", self.blob.sha256),),
+            availability_state="verified_available",
+        )
+        evidence_digests = {
+            evidence.evidence_id: structured_digest(evidence.to_payload()),
+            fence_evidence.evidence_id: structured_digest(fence_evidence.to_payload()),
+        }
+        provenance_payloads = {
+            "provenance.1": {
+                "provenance_id": "provenance.1",
+                "evidence_id": "evidence.1",
+                "evidence_revision": 1,
+                "origin": {"source": "fixture"},
+                "activity": {"kind": "seal"},
+                "agent": {"id": "agent"},
+                "tool": {"id": "unittest"},
+                "input": {"digest": self.blob.sha256},
+                "transformation": {"kind": "none"},
+                "custody": {"state": "sealed"},
+            },
+            "provenance.fence": {
+                "provenance_id": "provenance.fence",
+                "evidence_id": "evidence.fence",
+                "evidence_revision": 1,
+                "origin": {"source": "fixture"},
+                "activity": {"kind": "fence-readback"},
+                "agent": {"id": "agent"},
+                "tool": {"id": "unittest"},
+                "input": {"epoch": lease.epoch},
+                "transformation": {"kind": "none"},
+                "custody": {"state": "sealed"},
+            },
+        }
+        independence_payloads = {
+            "independence.1": {
+                "disclosure_id": "independence.1",
+                "evidence_id": "evidence.1",
+                "evidence_revision": 1,
+                "model": {"model": "fixture"},
+                "exposure": {"context": "minimal"},
+                "method": {"method": "test"},
+                "sources": [],
+                "implementation": {"shared": False},
+                "environment": {"kind": "temporary"},
+                "correlation": {"known": []},
+            },
+            "independence.fence": {
+                "disclosure_id": "independence.fence",
+                "evidence_id": "evidence.fence",
+                "evidence_revision": 1,
+                "model": {"model": "fixture"},
+                "exposure": {"context": "minimal"},
+                "method": {"method": "operational-readback"},
+                "sources": [],
+                "implementation": {"shared": False},
+                "environment": {"kind": "temporary"},
+                "correlation": {"known": []},
+            },
+        }
+        self.closure = build_valid_closure(
+            self.cas,
+            self.blob,
+            self.snapshot.authority_vector.to_mapping(),
+            evidence_digests=evidence_digests,
+            provenance_digests={
+                key: structured_digest(value) for key, value in provenance_payloads.items()
+            },
+            independence_digests={
+                key: structured_digest(value) for key, value in independence_payloads.items()
+            },
+        )
+        retired_available_evidence = EvidenceItemRevision(
+            evidence_id="evidence.retired",
+            revision=1,
+            subtype="security_retired",
+            subject={"fixture": True},
+            exact_scope="retired source before security disposition",
+            rigor="operational",
+            limitations=("fixture",),
+            non_inferences=("not usable",),
+            security_classification="restricted",
+            retention="tombstone",
+            blob_roles=(("retired_source", self.retired_blob.sha256),),
+            availability_state="verified_available",
+        )
+        retired_evidence = EvidenceItemRevision(
+            evidence_id="evidence.retired",
+            revision=2,
+            subtype="security_retired",
+            subject={"fixture": True},
+            exact_scope="retired by separately authorized security disposition",
+            rigor="operational",
+            limitations=("fixture",),
+            non_inferences=("not usable",),
+            security_classification="restricted",
+            retention="tombstone",
+            blob_roles=(("retired_source", self.retired_blob.sha256),),
+            availability_state="unavailable",
+        )
+        retired_provenance = {
+            "provenance_id": "provenance.retired",
+            "evidence_id": "evidence.retired",
+            "evidence_revision": 1,
+            "origin": {"source": "fixture"},
+            "activity": {"kind": "seal-before-security-disposition"},
+            "agent": {"id": "agent"},
+            "tool": {"id": "unittest"},
+            "input": {"digest": self.retired_blob.sha256},
+            "transformation": {"kind": "none"},
+            "custody": {"state": "sealed"},
+        }
+        retired_independence = {
+            "disclosure_id": "independence.retired",
+            "evidence_id": "evidence.retired",
+            "evidence_revision": 1,
+            "model": {"model": "fixture"},
+            "exposure": {"context": "minimal"},
+            "method": {"method": "security-disposition-recovery-test"},
+            "sources": [],
+            "implementation": {"shared": False},
+            "environment": {"kind": "temporary"},
+            "correlation": {"known": []},
+        }
+        self.retired_closure = build_retired_closure(
+            self.cas,
+            self.retired_blob,
+            self.snapshot.authority_vector.to_mapping(),
+            evidence_digest=structured_digest(retired_available_evidence.to_payload()),
+            provenance_digest=structured_digest(retired_provenance),
+            independence_digest=structured_digest(retired_independence),
+        )
+        self.security_authorization = {
+            "actor": "test.security-authority",
+            "basis": "disposable recovery qualification fixture",
+            "scope": {
+                "project_id": self.store.project_id,
+                "evidence_id": retired_evidence.evidence_id,
+                "evidence_revision": retired_evidence.revision,
+                "blob_sha256s": [self.retired_blob.sha256],
+            },
+        }
+        self.security_disposition = prepare_evidence_security_disposition(
+            evidence=retired_evidence,
+            authorization=self.security_authorization,
+            reason="security deletion fixture",
+            blob_sha256s=(self.retired_blob.sha256,),
+            directive_id="deletion.1",
+            tombstone_id="tombstone.1",
+        )
+        self.directive = self.security_disposition.directive
+        self.tombstone = self.security_disposition.tombstone
+        auxiliary: list[AuxiliaryWrite] = [
+            AuxiliaryWrite(
+                AuxiliaryTable.BLOB,
+                {
+                    "sha256": self.blob.sha256,
+                    "byte_length": self.blob.length,
+                    "media_type": self.blob.media_type,
+                    "encoding": self.blob.encoding,
+                    "integrity_state": "verified",
+                    "availability_state": "verified_available",
+                    "logical_cas_path": self.blob.logical_path,
+                    "first_verified_at": self.blob.first_verified_at,
+                    "last_verified_at": self.blob.last_verified_at,
+                    "quarantine_state": "clear",
+                },
+            ),
+        ]
+        for item, exact_scope in ((evidence, {"scope": evidence.exact_scope}), (fence_evidence, fence_scope)):
+            auxiliary.extend(
+                [
+                    AuxiliaryWrite(
+                        AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                        {
+                            "evidence_id": item.evidence_id,
+                            "revision": item.revision,
+                            "subtype": item.subtype,
+                            "subject_json": dict(item.subject),
+                            "exact_scope_json": exact_scope,
+                            "rigor": item.rigor,
+                            "limitations_json": list(item.limitations),
+                            "non_inferences_json": list(item.non_inferences),
+                            "security_json": {"classification": item.security_classification},
+                            "retention_json": {"policy": item.retention},
+                            "availability_state": "verified_available",
+                            "payload_digest": evidence_digests[item.evidence_id],
+                        },
+                    ),
+                    AuxiliaryWrite(
+                        AuxiliaryTable.EVIDENCE_BLOB,
+                        {
+                            "evidence_id": item.evidence_id,
+                            "evidence_revision": item.revision,
+                            "ordinal": 0,
+                            "role": item.blob_roles[0][0],
+                            "blob_sha256": self.blob.sha256,
+                        },
+                    ),
+                ]
+            )
+        for payload in provenance_payloads.values():
+            auxiliary.append(
+                AuxiliaryWrite(
+                    AuxiliaryTable.PROVENANCE_EVENT,
+                    {
+                        "provenance_id": payload["provenance_id"],
+                        "evidence_id": payload["evidence_id"],
+                        "evidence_revision": payload["evidence_revision"],
+                        "origin_json": payload["origin"],
+                        "activity_json": payload["activity"],
+                        "agent_json": payload["agent"],
+                        "tool_json": payload["tool"],
+                        "input_json": payload["input"],
+                        "transformation_json": payload["transformation"],
+                        "custody_json": payload["custody"],
+                    },
+                )
+            )
+        for payload in independence_payloads.values():
+            auxiliary.append(
+                AuxiliaryWrite(
+                    AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
+                    {
+                        "disclosure_id": payload["disclosure_id"],
+                        "evidence_id": payload["evidence_id"],
+                        "evidence_revision": payload["evidence_revision"],
+                        "model_json": payload["model"],
+                        "exposure_json": payload["exposure"],
+                        "method_json": payload["method"],
+                        "sources_json": payload["sources"],
+                        "implementation_json": payload["implementation"],
+                        "environment_json": payload["environment"],
+                        "correlation_json": payload["correlation"],
+                    },
+                )
+            )
+        auxiliary.extend(
+            [
+                AuxiliaryWrite(
+                    AuxiliaryTable.EVIDENCE_RELATION,
+                    {
+                        "relation_id": "relation.1",
+                        "source_evidence_id": "evidence.1",
+                        "source_revision": 1,
+                        "target_evidence_id": "evidence.fence",
+                        "target_revision": 1,
+                        "relation_kind": "consumer_use",
+                        "scope_json": {"scope": "recovery"},
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.CLOSURE_MANIFEST,
+                    {
+                        "closure_id": self.closure.closure_id,
+                        "root_kind": self.closure.root.target_kind,
+                        "root_digest": self.closure.manifest_sha256,
+                        "members_json": [item.to_payload() for item in self.closure.members],
+                        "contract_json": self.closure.to_payload(),
+                    },
+                ),
+            ]
+        )
+        closure_auxiliary = tuple(auxiliary)
+        command_envelope = {
+            "command_id": "command.persist.recovery-fixture",
+            "actor": lease.owner,
+            "command_kind": "commit_verified_evidence_bundle",
+            "request": {"closure_id": self.closure.closure_id},
+            "writes": (),
+            "auxiliary_writes": closure_auxiliary,
+            "evidence_head_advances": (
+                EvidenceHeadAdvance("evidence.1", 1, evidence_digests["evidence.1"]),
+                EvidenceHeadAdvance(
+                    "evidence.fence", 1, evidence_digests["evidence.fence"]
+                ),
+            ),
+            "result": {"accepted": True, "canonical_effect": "none"},
+            "expected_project_commit": int(metadata["current_project_commit"]),
+            "expected_root_digest": str(metadata["current_root_digest"]),
+            "expected_canonical_authority_digest": str(
+                metadata["canonical_authority_digest"]
+            ),
+        }
+        command_authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.EVIDENCE,
+            source=self.closure,
+            project_id=self.store.project_id,
+            root_identity=self.store.paths.root_identity,
+            **command_envelope,
+        )
+        self.store.apply_revision_command(
+            lease=lease,
+            command_authority=command_authority,
+            **command_envelope,
+        )
+        retired_closure_auxiliary = (
+            AuxiliaryWrite(
+                AuxiliaryTable.BLOB,
+                {
+                    "sha256": self.retired_blob.sha256,
+                    "byte_length": self.retired_blob.length,
+                    "media_type": self.retired_blob.media_type,
+                    "encoding": self.retired_blob.encoding,
+                    "integrity_state": "verified",
+                    "availability_state": "verified_available",
+                    "logical_cas_path": self.retired_blob.logical_path,
+                    "first_verified_at": self.retired_blob.first_verified_at,
+                    "last_verified_at": self.retired_blob.last_verified_at,
+                    "quarantine_state": "clear",
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                {
+                    "evidence_id": retired_available_evidence.evidence_id,
+                    "revision": retired_available_evidence.revision,
+                    "subtype": retired_available_evidence.subtype,
+                    "subject_json": dict(retired_available_evidence.subject),
+                    "exact_scope_json": {
+                        "scope": retired_available_evidence.exact_scope
+                    },
+                    "rigor": retired_available_evidence.rigor,
+                    "limitations_json": list(retired_available_evidence.limitations),
+                    "non_inferences_json": list(
+                        retired_available_evidence.non_inferences
+                    ),
+                    "security_json": {
+                        "classification": retired_available_evidence.security_classification
+                    },
+                    "retention_json": {
+                        "policy": retired_available_evidence.retention
+                    },
+                    "availability_state": retired_available_evidence.availability_state,
+                    "payload_digest": structured_digest(
+                        retired_available_evidence.to_payload()
+                    ),
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_BLOB,
+                {
+                    "evidence_id": retired_available_evidence.evidence_id,
+                    "evidence_revision": retired_available_evidence.revision,
+                    "ordinal": 0,
+                    "role": retired_available_evidence.blob_roles[0][0],
+                    "blob_sha256": self.retired_blob.sha256,
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.PROVENANCE_EVENT,
+                {
+                    "provenance_id": retired_provenance["provenance_id"],
+                    "evidence_id": retired_provenance["evidence_id"],
+                    "evidence_revision": retired_provenance["evidence_revision"],
+                    "origin_json": retired_provenance["origin"],
+                    "activity_json": retired_provenance["activity"],
+                    "agent_json": retired_provenance["agent"],
+                    "tool_json": retired_provenance["tool"],
+                    "input_json": retired_provenance["input"],
+                    "transformation_json": retired_provenance["transformation"],
+                    "custody_json": retired_provenance["custody"],
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
+                {
+                    "disclosure_id": retired_independence["disclosure_id"],
+                    "evidence_id": retired_independence["evidence_id"],
+                    "evidence_revision": retired_independence["evidence_revision"],
+                    "model_json": retired_independence["model"],
+                    "exposure_json": retired_independence["exposure"],
+                    "method_json": retired_independence["method"],
+                    "sources_json": retired_independence["sources"],
+                    "implementation_json": retired_independence["implementation"],
+                    "environment_json": retired_independence["environment"],
+                    "correlation_json": retired_independence["correlation"],
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.CLOSURE_MANIFEST,
+                {
+                    "closure_id": self.retired_closure.closure_id,
+                    "root_kind": self.retired_closure.root.target_kind,
+                    "root_digest": self.retired_closure.manifest_sha256,
+                    "members_json": [
+                        item.to_payload() for item in self.retired_closure.members
+                    ],
+                    "contract_json": self.retired_closure.to_payload(),
+                },
+            ),
+        )
+        retired_metadata = self.store.read_metadata()
+        retired_envelope = {
+            "command_id": "command.persist.retired-recovery-source",
+            "actor": lease.owner,
+            "command_kind": "commit_verified_evidence_bundle",
+            "request": {"closure_id": self.retired_closure.closure_id},
+            "writes": (),
+            "auxiliary_writes": retired_closure_auxiliary,
+            "evidence_head_advances": (
+                EvidenceHeadAdvance(
+                    retired_available_evidence.evidence_id,
+                    retired_available_evidence.revision,
+                    structured_digest(retired_available_evidence.to_payload()),
+                ),
+            ),
+            "result": {"accepted": True, "canonical_effect": "none"},
+            "expected_project_commit": int(
+                retired_metadata["current_project_commit"]
+            ),
+            "expected_root_digest": str(retired_metadata["current_root_digest"]),
+            "expected_canonical_authority_digest": str(
+                retired_metadata["canonical_authority_digest"]
+            ),
+        }
+        retired_authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.EVIDENCE,
+            source=self.retired_closure,
+            project_id=self.store.project_id,
+            root_identity=self.store.paths.root_identity,
+            **retired_envelope,
+        )
+        self.store.apply_revision_command(
+            lease=lease,
+            command_authority=retired_authority,
+            **retired_envelope,
+        )
+        security_auxiliary = (
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                {
+                    "evidence_id": retired_evidence.evidence_id,
+                    "revision": retired_evidence.revision,
+                    "subtype": retired_evidence.subtype,
+                    "subject_json": dict(retired_evidence.subject),
+                    "exact_scope_json": {"scope": retired_evidence.exact_scope},
+                    "rigor": retired_evidence.rigor,
+                    "limitations_json": list(retired_evidence.limitations),
+                    "non_inferences_json": list(retired_evidence.non_inferences),
+                    "security_json": {
+                        "classification": retired_evidence.security_classification
+                    },
+                    "retention_json": {"policy": retired_evidence.retention},
+                    "availability_state": retired_evidence.availability_state,
+                    "payload_digest": structured_digest(retired_evidence.to_payload()),
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_BLOB,
+                {
+                    "evidence_id": retired_evidence.evidence_id,
+                    "evidence_revision": retired_evidence.revision,
+                    "ordinal": 0,
+                    "role": retired_evidence.blob_roles[0][0],
+                    "blob_sha256": self.retired_blob.sha256,
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.DELETION_DIRECTIVE,
+                {
+                    "directive_id": self.directive.directive_id,
+                    "authorization_json": {
+                        "authorization_sha256": self.directive.authorization_sha256
+                    },
+                    "exact_scope_json": {
+                        "reason": self.directive.reason,
+                        "blob_sha256s": list(self.directive.blob_sha256s),
+                        "evidence_references": [
+                            list(item) for item in self.directive.evidence_references
+                        ],
+                    },
+                    "lifecycle": self.directive.lifecycle,
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_TOMBSTONE,
+                {
+                    "tombstone_id": self.tombstone.tombstone_id,
+                    "evidence_id": self.tombstone.evidence_id,
+                    "evidence_revision": self.tombstone.evidence_revision,
+                    "directive_id": self.tombstone.directive_id,
+                    "reason_json": {"reason_sha256": self.tombstone.reason_sha256},
+                },
+            ),
+        )
+        security_metadata = self.store.read_metadata()
+        security_envelope = {
+            "command_id": "command.persist.security-disposition",
+            "actor": lease.owner,
+            "command_kind": "commit_evidence_security_disposition",
+            "request": {
+                "evidence_id": "evidence.retired",
+                "revision": 2,
+                "directive_id": self.directive.directive_id,
+                "tombstone_id": self.tombstone.tombstone_id,
+            },
+            "writes": (),
+            "auxiliary_writes": security_auxiliary,
+            "evidence_head_advances": (),
+            "result": {"accepted": True, "canonical_effect": "none"},
+            "expected_project_commit": int(
+                security_metadata["current_project_commit"]
+            ),
+            "expected_root_digest": str(security_metadata["current_root_digest"]),
+            "expected_canonical_authority_digest": str(
+                security_metadata["canonical_authority_digest"]
+            ),
+            "authorization": self.security_authorization,
+        }
+        security_source = (
+            retired_evidence,
+            self.security_disposition,
+        )
+        security_authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.EVIDENCE,
+            source=security_source,
+            project_id=self.store.project_id,
+            root_identity=self.store.paths.root_identity,
+            **security_envelope,
+        )
+        self.store.apply_revision_command(
+            lease=lease,
+            command_authority=security_authority,
+            **security_envelope,
+        )
+        post = self.store.read_metadata()
+        self.store.release_writer(
+            lease,
+            expected_project_commit=int(post["current_project_commit"]),
+            expected_root_digest=str(post["current_root_digest"]),
+            expected_canonical_authority_digest=str(post["canonical_authority_digest"]),
+        )
+        self.fence_reference = WriterFenceProof(
+            "evidence.fence", 1, evidence_digests["evidence.fence"]
+        )
+
+    def tearDown(self) -> None:
+        _remove_tree(self.paths.root, ignore_errors=True)
+        self.temporary.cleanup()
+
+    def create_backup(self, backup_id: str = "backup-1"):
+        return create_bound_backup(
+            store=self.store,
+            cas=self.cas,
+            backup_id=backup_id,
+            authority_repo_root=REPO_ROOT,
+            closure_id=self.closure.closure_id,
+        )
+
+    def rewrite_manifest(self, backup_path: Path, mutate) -> dict:
+        self.unlock_fixture_tree(backup_path)
+        path = backup_path / "manifest.json"
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE if os.name == "nt" else 0o600)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        mutate(payload)
+        body = {key: value for key, value in payload.items() if key != "manifest_sha256"}
+        payload["manifest_sha256"] = digest(canonical_json_bytes(body))
+        path.write_bytes(canonical_json_bytes(payload))
+        return payload
+
+    def unlock_fixture_tree(self, root: Path) -> None:
+        _remove_windows_write_deny(root)
+        for directory in (root, *(item for item in root.rglob("*") if item.is_dir())):
+            os.chmod(directory, stat.S_IMODE(directory.stat().st_mode) | stat.S_IWUSR)
+
+    def test_backup_is_bound_to_real_store_live_authority_exact_closure_and_actual_restore(self) -> None:
+        before = self.canonical_path.read_bytes()
+        backup = self.create_backup()
+        manifest = backup.manifest
+        metadata = self.store.read_metadata()
+        self.assertEqual(manifest.store.project_id, self.store.project_id)
+        self.assertEqual(manifest.store.root_identity, self.paths.root_identity)
+        self.assertEqual(manifest.store.project_root_digest, metadata["current_root_digest"])
+        self.assertEqual(manifest.canonical.sha256, self.snapshot.raw_sha256)
+        self.assertEqual(manifest.closure.manifest_sha256, self.closure.manifest_sha256)
+        self.assertRegex(manifest.evidence_metadata_sha256, r"^[0-9a-f]{64}$")
+        self.assertEqual(
+            tuple(item.version for item in manifest.store.migration_history),
+            tuple(range(1, manifest.store.schema_version + 1)),
+        )
+        self.assertEqual(
+            tuple(item.sha256 for item in manifest.evidence_inventory),
+            self.closure.blob_sha256s,
+        )
+        self.assertEqual(manifest.restore_test.status, "passed")
+        self.assertEqual(manifest.restore_test.sqlite_integrity, "passed")
+        self.assertRegex(manifest.restore_test.receipt_sha256, r"^[0-9a-f]{64}$")
+        self.assertFalse(
+            stat.S_IMODE((backup.path / "workspace.sqlite3").stat().st_mode)
+            & stat.S_IWUSR
+        )
+        if os.name == "nt":
+            with self.assertRaises(PermissionError):
+                (backup.path / "forbidden-new-file").write_bytes(b"forbidden")
+        self.assertFalse(any(self.paths.backups.glob(".restore-test-*")))
+        self.assertEqual(self.canonical_path.read_bytes(), before)
+        with self.assertRaises(RecoveryError) as wrong_store:
+            create_bound_backup(
+                store="toy sqlite",  # type: ignore[arg-type]
+                cas=self.cas,
+                backup_id="toy",
+                authority_repo_root=REPO_ROOT,
+                closure_id=self.closure.closure_id,
+            )
+        self.assertEqual(wrong_store.exception.code, "workspace_store_required")
+        with self.assertRaises(RecoveryError) as absent:
+            create_bound_backup(
+                store=self.store,
+                cas=self.cas,
+                backup_id="absent-closure",
+                authority_repo_root=REPO_ROOT,
+                closure_id="closure.caller-assertion-does-not-exist",
+            )
+        self.assertEqual(absent.exception.code, "persisted_closure_absent")
+
+    def test_restore_reapplies_deletion_fence_without_deleting_source_bytes(self) -> None:
+        backup = self.create_backup()
+        restored = prepare_side_by_side_restore(
+            backup=backup,
+            authority_repo_root=REPO_ROOT,
+        )
+        self.assertEqual(restored.lifecycle, RecoveryLifecycle.VERIFIED_READ_ONLY)
+        self.assertFalse(restored.selected_live_root)
+        self.assertFalse(restored.mission_auto_resume)
+        self.assertEqual(restored.root.parent, self.paths.recovery)
+        self.assertTrue((restored.root / "read_only_seal.json").is_file())
+        self.assertFalse(
+            stat.S_IMODE((restored.root / "workspace.sqlite3").stat().st_mode)
+            & stat.S_IWUSR
+        )
+        with self.assertRaises(sqlite3.OperationalError):
+            connection = sqlite3.connect(restored.root / "workspace.sqlite3")
+            try:
+                connection.execute("CREATE TABLE forbidden_mutation(id TEXT PRIMARY KEY)")
+            finally:
+                connection.close()
+        if os.name == "nt":
+            with self.assertRaises(PermissionError):
+                (restored.root / "forbidden-new-file").write_bytes(b"forbidden")
+        fence = json.loads((restored.root / "deletion_fence.json").read_text(encoding="utf-8"))
+        self.assertEqual(fence["deletion_directives"][0]["directive_id"], "deletion.1")
+        self.assertEqual(fence["tombstones"][0]["tombstone_id"], "tombstone.1")
+        self.assertFalse(fence["automatic_byte_deletion"])
+        self.assertFalse((restored.root / self.retired_blob.logical_path).exists())
+        self.assertTrue(self.cas.path_for_digest(self.retired_blob.sha256).exists())
+        self.assertEqual(self.canonical_path.read_bytes(), self.canonical_bytes)
+
+    def test_incomplete_corrupt_missing_unsafe_or_fabricated_backup_fails_closed(self) -> None:
+        incomplete = self.create_backup("incomplete")
+        self.rewrite_manifest(incomplete.path, lambda value: value.__setitem__("complete", False))
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(incomplete.path)
+        self.assertEqual(captured.exception.code, "backup_incomplete")
+
+        corrupt_db = self.create_backup("corrupt-db")
+        self.unlock_fixture_tree(corrupt_db.path)
+        db_path = corrupt_db.path / "workspace.sqlite3"
+        os.chmod(db_path, stat.S_IREAD | stat.S_IWRITE if os.name == "nt" else 0o600)
+        db_path.write_bytes(b"not sqlite")
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(corrupt_db.path)
+        self.assertEqual(captured.exception.code, "backup_sqlite_corrupt")
+
+        missing_blob = self.create_backup("missing-blob")
+        self.unlock_fixture_tree(missing_blob.path)
+        blob_path = missing_blob.path / self.blob.logical_path
+        os.chmod(blob_path, stat.S_IREAD | stat.S_IWRITE if os.name == "nt" else 0o600)
+        blob_path.unlink()
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(missing_blob.path)
+        self.assertEqual(captured.exception.code, "backup_closure_invalid")
+
+        unsafe = self.create_backup("unsafe-path")
+        def mutate(value):
+            value["evidence_inventory"][0]["logical_path"] = "../../escape"
+            value["evidence_root_sha256"] = digest(
+                canonical_json_bytes(value["evidence_inventory"])
+            )
+        self.rewrite_manifest(unsafe.path, mutate)
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(unsafe.path)
+        self.assertEqual(captured.exception.code, "backup_manifest_invalid")
+
+        fabricated_restore = self.create_backup("fabricated-restore")
+        self.rewrite_manifest(
+            fabricated_restore.path,
+            lambda value: value["restore_test"].__setitem__("status", "passed-without-test"),
+        )
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(fabricated_restore.path)
+        self.assertEqual(captured.exception.code, "backup_not_restore_tested")
+
+        forged_restore_binding = self.create_backup("forged-restore-binding")
+
+        def forge_restore_receipt(value):
+            receipt = value["restore_test"]
+            receipt["evidence_count"] = 999
+            receipt_body = {
+                key: item for key, item in receipt.items() if key != "receipt_sha256"
+            }
+            receipt["receipt_sha256"] = digest(canonical_json_bytes(receipt_body))
+
+        self.rewrite_manifest(forged_restore_binding.path, forge_restore_receipt)
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(forged_restore_binding.path)
+        self.assertEqual(captured.exception.code, "backup_not_restore_tested")
+
+        forged_store = self.create_backup("forged-store-binding")
+        self.rewrite_manifest(
+            forged_store.path,
+            lambda value: value["store"].__setitem__(
+                "root_identity", digest("fabricated store root")
+            ),
+        )
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(forged_store.path)
+        self.assertEqual(captured.exception.code, "backup_store_binding_invalid")
+
+        forged_metadata = self.create_backup("forged-evidence-metadata")
+        self.rewrite_manifest(
+            forged_metadata.path,
+            lambda value: value.__setitem__("evidence_metadata_sha256", "0" * 64),
+        )
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(forged_metadata.path)
+        self.assertEqual(captured.exception.code, "backup_evidence_metadata_invalid")
+
+        forged_migration = self.create_backup("forged-migration-history")
+
+        def forge_migration_history(value):
+            history = value["store"]["migration_history"]
+            history[0]["name"] = "caller-asserted-migration"
+            value["store"]["migration_history_sha256"] = digest(
+                canonical_json_bytes(history)
+            )
+
+        self.rewrite_manifest(forged_migration.path, forge_migration_history)
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(forged_migration.path)
+        self.assertEqual(captured.exception.code, "backup_store_binding_invalid")
+
+        displaced = self.root / "outside-workspace-paths" / "displaced"
+        shutil.copytree(self.create_backup("displaced").path, displaced)
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(displaced)
+        self.assertEqual(captured.exception.code, "backup_path_invalid")
+
+    def test_unclean_restart_and_takeover_pending_have_no_generic_active_transition(self) -> None:
+        state = begin_recovery(
+            RecoveryLifecycle.ACTIVE,
+            writer_epoch=7,
+            clean_shutdown_observed=False,
+        )
+        self.assertEqual(state.lifecycle, RecoveryLifecycle.RECOVERING)
+        self.assertFalse(state.mission_auto_resume)
+        verified = transition_recovery(
+            state,
+            RecoveryLifecycle.VERIFIED_READ_ONLY,
+            reason="closure checks passed",
+        )
+        pending = transition_recovery(
+            verified,
+            RecoveryLifecycle.TAKEOVER_PENDING,
+            reason="explicit fencing review",
+        )
+        with self.assertRaises(RecoveryError) as captured:
+            transition_recovery(pending, RecoveryLifecycle.ACTIVE, reason="shortcut")
+        self.assertEqual(captured.exception.code, "invalid_recovery_transition")
+
+    def test_takeover_requires_fence_reconciliation_restored_integrity_and_fresh_canonical(self) -> None:
+        backup = self.create_backup()
+        self.assertEqual(backup.manifest.store.writer_epoch_high_watermark, 1)
+        restored = prepare_side_by_side_restore(
+            backup=backup,
+            authority_repo_root=REPO_ROOT,
+        )
+        invalid_reference = replace(
+            self.fence_reference,
+            evidence_payload_sha256="0" * 64,
+        )
+        with self.assertRaises(RecoveryError) as captured:
+            prepare_takeover(restored, fence_proof=invalid_reference)
+        self.assertEqual(captured.exception.code, "writer_fence_evidence_invalid")
+
+        plan = prepare_takeover(restored, fence_proof=self.fence_reference)
+        stale_authority = dict(plan.canonical.authority_vector)
+        stale_authority["canonical_state_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "issuer binding"):
+            replace(
+                plan,
+                canonical=replace(
+                    plan.canonical,
+                    sha256="0" * 64,
+                    authority_vector=stale_authority,
+                ),
+            )
+        with self.assertRaisesRegex(ValueError, "issued only"):
+            TakeoverPermit(
+                plan=plan,
+                command_id="command.takeover.forged",
+                actor="caller",
+                explicit=True,
+                canonical_freshness_sha256=plan.canonical.sha256,
+                canonical_authority_root=REPO_ROOT,
+            )
+
+        permit = confirm_explicit_takeover(
+            plan,
+            restored=restored,
+            command_id="command.takeover.1",
+            actor="research operator",
+            expected_manifest_sha256=plan.backup_manifest_sha256,
+            authority_repo_root=REPO_ROOT,
+        )
+        self.assertTrue(permit.explicit)
+        self.assertTrue(permit.requires_writer_transaction)
+        self.assertFalse(permit.mission_auto_resume)
+        self.assertEqual(permit.canonical_effect, "none")
+        self.assertEqual(permit.plan.prior_epoch, 1)
+        self.assertEqual(permit.plan.prior_owner, "source-writer")
+        self.assertEqual(permit.plan.proposed_epoch, 2)
+        self.assertEqual(permit.canonical_authority_root, REPO_ROOT.resolve())
+        target_paths = WorkspacePaths.from_root(restored.root)
+        target_store = WorkspaceStore.open_takeover_target(
+            target_paths,
+            permit,
+            expected_project_id=self.store.project_id,
+        )
+        original_connection = target_store._connection
+
+        with patch(
+            "research_core.workspace_recovery.verify_live_canonical_binding",
+            return_value="f" * 64,
+        ):
+            with self.assertRaisesRegex(
+                StaleWriterError,
+                "canonical freshness is stale",
+            ):
+                target_store.activate_takeover(
+                    permit,
+                    creation_basis="stale canonical recovery test",
+                    expected_project_commit=backup.manifest.store.project_commit_id,
+                    expected_root_digest=backup.manifest.store.project_root_digest,
+                    expected_canonical_authority_digest=(
+                        backup.manifest.store.canonical_authority_digest
+                    ),
+                )
+
+        def fail_only_after_read_only_preflight(*, read_only=False):
+            if read_only:
+                return original_connection(read_only=True)
+            raise RuntimeError("fault after permit-bound unseal")
+
+        with patch.object(
+            target_store,
+            "_connection",
+            side_effect=fail_only_after_read_only_preflight,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "fault after permit-bound unseal"):
+                target_store.activate_takeover(
+                    permit,
+                    creation_basis="fault-injected recovery test",
+                    expected_project_commit=backup.manifest.store.project_commit_id,
+                    expected_root_digest=backup.manifest.store.project_root_digest,
+                    expected_canonical_authority_digest=(
+                        backup.manifest.store.canonical_authority_digest
+                    ),
+                )
+        self.assertTrue((restored.root / "read_only_seal.json").is_file())
+        self.assertFalse((restored.root / ".takeover-unseal.json").exists())
+        self.assertFalse(
+            stat.S_IMODE((restored.root / "workspace.sqlite3").stat().st_mode)
+            & stat.S_IWUSR
+        )
+        target_lease = target_store.activate_takeover(
+            permit,
+            creation_basis="explicit verified recovery test",
+            expected_project_commit=backup.manifest.store.project_commit_id,
+            expected_root_digest=backup.manifest.store.project_root_digest,
+            expected_canonical_authority_digest=(
+                backup.manifest.store.canonical_authority_digest
+            ),
+        )
+        self.assertEqual(target_lease.epoch, 2)
+        target_integrity = target_store.verify_integrity()
+        self.assertEqual(target_integrity.current_writer_epoch, 2)
+        self.assertEqual(target_store.read_metadata()["root_identity"], target_paths.root_identity)
+        self.assertFalse((restored.root / "read_only_seal.json").exists())
+        target_cas = EvidenceCAS(WorkspacePaths.from_root(restored.root))
+        target_read_authorization = {
+            "actor": "recovery.target-reader",
+            "purpose": "verified takeover readback",
+            "scope": {
+                "closure_id": self.closure.closure_id,
+                "evidence_id": "evidence.1",
+                "evidence_revision": 1,
+                "role": "primary",
+            },
+        }
+        target_handle = target_store.issue_evidence_read_handle(
+            cas=target_cas,
+            closure_id=self.closure.closure_id,
+            evidence_id="evidence.1",
+            evidence_revision=1,
+            role="primary",
+            authorization=target_read_authorization,
+        )
+        self.assertEqual(
+            target_cas.read_bytes(
+                target_handle,
+                store=target_store,
+                authorization=target_read_authorization,
+            ),
+            b"sealed exact Evidence",
+        )
+        source_read_authorization = {
+            "actor": "recovery.source-reader",
+            "purpose": "source workspace binding check",
+            "scope": {
+                "closure_id": self.closure.closure_id,
+                "evidence_id": "evidence.1",
+                "evidence_revision": 1,
+                "role": "primary",
+            },
+        }
+        source_handle = self.store.issue_evidence_read_handle(
+            cas=self.cas,
+            closure_id=self.closure.closure_id,
+            evidence_id="evidence.1",
+            evidence_revision=1,
+            role="primary",
+            authorization=source_read_authorization,
+        )
+        with self.assertRaises(StaleCommandError):
+            target_cas.read_bytes(
+                source_handle,
+                store=target_store,
+                authorization=source_read_authorization,
+            )
+
+    def test_reconciliation_is_persisted_and_unknown_effects_cannot_be_hidden(self) -> None:
+        metadata = self.store.read_metadata()
+        lease = self.store.claim_writer(
+            owner="unknown-effect-writer",
+            creation_basis="persist unknown external effect",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+            expected_current_epoch=None,
+        )
+        mission_result = validate_mission_bundle(mission_bundle_document())
+        self.assertTrue(mission_result.ok, mission_result.failure)
+        mission = mission_result.value
+        identity_payloads = (
+            (IdentityKind.MISSION, "mission.1", mission.document["missions"][0]),
+            (IdentityKind.BRANCH, "branch.theta", mission.document["branches"][0]),
+            (
+                IdentityKind.STRATEGY,
+                "strategy.theta.1",
+                mission.document["strategies"][0],
+            ),
+            (IdentityKind.CONTEXT, "context.1", mission.document["contexts"][0]),
+            (IdentityKind.SESSION, "session.1", mission.document["sessions"][0]),
+            (
+                IdentityKind.CANDIDATE,
+                "candidate.1",
+                mission.document["candidates"][0],
+            ),
+        )
+        topology_envelope = {
+            "command_id": "command.persist.unknown-topology",
+            "actor": lease.owner,
+            "command_kind": "persist_validated_inactive_topology",
+            "request": {"bundle_digest": mission.digest_sha256},
+            "writes": tuple(
+                RevisionWrite(TypedWorkspaceId(kind, identity), deep_thaw(payload))
+                for kind, identity, payload in identity_payloads
+            ),
+            "auxiliary_writes": tuple(
+                AuxiliaryWrite(
+                    AuxiliaryTable.RESERVATION,
+                    {
+                        "reservation_id": reservation["reservation_id"],
+                        "mission_id": "mission.1",
+                        "mission_revision": 1,
+                        "session_id": reservation["session_id"],
+                        "ceiling_json": {
+                            "resource_kind": reservation["resource_kind"],
+                            "amount": reservation["amount"],
+                        },
+                        "lifecycle": reservation["status"],
+                        "command_id": "command.persist.unknown-topology",
+                    },
+                )
+                for reservation in mission.document["reservations"]
+            ),
+            "result": {"accepted": True, "canonical_effect": "none"},
+            "expected_project_commit": int(metadata["current_project_commit"]),
+            "expected_root_digest": str(metadata["current_root_digest"]),
+            "expected_canonical_authority_digest": str(
+                metadata["canonical_authority_digest"]
+            ),
+        }
+        topology_authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.MISSION,
+            source=mission,
+            project_id=self.store.project_id,
+            root_identity=self.store.paths.root_identity,
+            **topology_envelope,
+        )
+        self.store.apply_revision_command(
+            lease=lease,
+            command_authority=topology_authority,
+            **topology_envelope,
+        )
+
+        intent_result = validate_session_execution_intent(
+            intent_document(), repo_root=REPO_ROOT
+        )
+        self.assertTrue(intent_result.ok, intent_result.failure)
+        intent = intent_result.value
+        attempt_result = validate_attempt_result_envelope(
+            result_document(lifecycle="unknown", attempt_id="attempt.unknown"),
+            repo_root=REPO_ROOT,
+            intent=intent,
+        )
+        self.assertTrue(attempt_result.ok, attempt_result.failure)
+        attempt = attempt_result.value
+        inbox = inactive_inbox_record(attempt)
+        attempt_metadata = self.store.read_metadata()
+        attempt_envelope = {
+            "command_id": "command.persist.unknown-effect",
+            "actor": lease.owner,
+            "command_kind": "persist_inactive_attempt_result",
+            "request": {
+                "intent": intent.digest_sha256,
+                "result": attempt.digest_sha256,
+            },
+            "writes": (),
+            "auxiliary_writes": (
+                AuxiliaryWrite(
+                    AuxiliaryTable.OUTBOX_INTENT,
+                    {
+                        "intent_id": intent.document["intent_id"],
+                        "session_id": intent.document["session_id"],
+                        "session_revision": intent.document["session_revision"],
+                        "envelope_digest": intent.digest_sha256,
+                        "envelope_json": deep_thaw(intent.document),
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.ATTEMPT_REFERENCE,
+                    {
+                        "attempt_id": "attempt.unknown",
+                        "session_id": attempt.document["session_id"],
+                        "session_revision": 1,
+                        "intent_digest": intent.digest_sha256,
+                        "result_digest": attempt.digest_sha256,
+                        "observed_lifecycle": "unknown",
+                        "settlement_state": "blocked_unknown",
+                        "unknown_effect": True,
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.INBOX_RECEIPT,
+                    {
+                        "receipt_id": inbox.record_id,
+                        "attempt_id": attempt.document["attempt_id"],
+                        "envelope_digest": attempt.digest_sha256,
+                        "envelope_json": deep_thaw(attempt.document),
+                    },
+                ),
+            ),
+            "result": {"accepted": True, "canonical_effect": "none"},
+            "expected_project_commit": int(
+                attempt_metadata["current_project_commit"]
+            ),
+            "expected_root_digest": str(attempt_metadata["current_root_digest"]),
+            "expected_canonical_authority_digest": str(
+                attempt_metadata["canonical_authority_digest"]
+            ),
+        }
+        attempt_authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.ATTEMPT,
+            source=(intent, attempt),
+            project_id=self.store.project_id,
+            root_identity=self.store.paths.root_identity,
+            **attempt_envelope,
+        )
+        outcome = self.store.apply_revision_command(
+            lease=lease,
+            command_authority=attempt_authority,
+            **attempt_envelope,
+        )
+        post = self.store.read_metadata()
+        self.assertEqual(outcome.project_commit, int(post["current_project_commit"]))
+        self.store.release_writer(
+            lease,
+            expected_project_commit=int(post["current_project_commit"]),
+            expected_root_digest=str(post["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                post["canonical_authority_digest"]
+            ),
+        )
+        backup = self.create_backup("unknown-effect")
+        restored = prepare_side_by_side_restore(
+            backup=backup,
+            authority_repo_root=REPO_ROOT,
+        )
+        self.assertEqual(restored.reconciliation.unresolved_attempt_ids, ("attempt.unknown",))
+        self.assertEqual(
+            restored.reconciliation.unknown_effect_attempt_ids,
+            ("attempt.unknown",),
+        )
+        self.assertEqual(
+            restored.reconciliation.unsettled_reservation_ids,
+            tuple(
+                sorted(
+                    reservation["reservation_id"]
+                    for reservation in mission.document["reservations"]
+                )
+            ),
+        )
+        self.assertTrue(restored.reconciliation.blocks_takeover)
+        with self.assertRaises(RecoveryError) as captured:
+            prepare_takeover(restored, fence_proof=self.fence_reference)
+        self.assertEqual(captured.exception.code, "external_effects_unresolved")
+
+        hidden = replace(restored, reconciliation=ExternalReconciliation())
+        with self.assertRaises(RecoveryError) as captured:
+            prepare_takeover(hidden, fence_proof=self.fence_reference)
+        self.assertEqual(captured.exception.code, "external_reconciliation_stale")
+
+    def test_offline_migration_requires_the_verified_backup_object(self) -> None:
+        backup = self.create_backup()
+        with self.assertRaises(RecoveryError) as captured:
+            prepare_offline_migration(
+                backup=backup.manifest.manifest_sha256,  # type: ignore[arg-type]
+                target_schema_version=backup.manifest.store.schema_version + 1,
+                lifecycle=RecoveryLifecycle.OFFLINE,
+            )
+        self.assertEqual(captured.exception.code, "verified_backup_required")
+        with self.assertRaises(RecoveryError) as captured:
+            prepare_offline_migration(
+                backup=backup,
+                target_schema_version=backup.manifest.store.schema_version - 1,
+                lifecycle=RecoveryLifecycle.OFFLINE,
+            )
+        self.assertEqual(captured.exception.code, "automatic_downgrade_forbidden")
+        with self.assertRaises(RecoveryError) as captured:
+            prepare_offline_migration(
+                backup=backup,
+                target_schema_version=backup.manifest.store.schema_version,
+                lifecycle=RecoveryLifecycle.OFFLINE,
+            )
+        self.assertEqual(captured.exception.code, "migration_not_required")
+        with self.assertRaises(RecoveryError) as captured:
+            prepare_offline_migration(
+                backup=backup,
+                target_schema_version=backup.manifest.store.schema_version + 1,
+                lifecycle=RecoveryLifecycle.OFFLINE,
+            )
+        self.assertEqual(captured.exception.code, "migration_target_unregistered")
+
+
+if __name__ == "__main__":
+    unittest.main()

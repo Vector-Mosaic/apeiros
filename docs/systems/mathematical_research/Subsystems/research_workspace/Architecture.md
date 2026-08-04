@@ -222,7 +222,9 @@ Do not create another package or service. Target modules are:
 - `admission_preparation.py` - exact case preparation and canonical decision
   rebind with no canonical writer;
 - `campaign_compatibility.py` - one-way Campaign-v4 observation/replay and
-  post-cutover read-only projection; and
+  post-cutover read-only projection;
+- `attempt_contract.py` - inactive Workstation intent/result envelopes, retry,
+  late/unknown-effect, and semantic-settlement validation; and
 - `operator_views.py` - deterministic Now, Attention, Digest, Closeout, and
   drill-down projections.
 
@@ -513,8 +515,11 @@ actually exists and must preserve unrelated worktree changes.
 - **Acceptance:** pre/post-install crashes, same-digest conflict, orphan
   recovery, missing/corrupt blobs, dedup without provenance collapse, secret/
   traversal/archive attacks, no bulk artifact import, no canonical effect.
-- **Stop:** CAS cannot become durable before metadata reference or evidence
-  identity would duplicate canonical sources/receipts.
+- **Stop:** ordinary CAS availability cannot precede the same-command committed
+  metadata and closure, or Evidence identity would duplicate canonical sources/
+  receipts. A digest-verified physical install may persist safely as
+  `installed_pending_metadata` for store-derived orphan reconciliation; it is
+  not ordinarily readable or available Evidence.
 
 ### Card 4 - Mission, Strategy, Context, Session, Candidate, and accounting
 
@@ -587,6 +592,20 @@ actually exists and must preserve unrelated worktree changes.
 ### Card 10 - Inactive integrated qualification
 
 [Private operational or separate-project material omitted.]
+
+### Cards 1-10 implementation status
+
+The inactive package implementation now exists inside `research_core`, including
+`attempt_contract.py` and `test_inactive_workspace_integration.py`, whose
+disposable-root scenario repeats three times. The sole writer retains a
+digest-bound complete Mission source snapshot so authorization and auxiliary
+transition inputs remain store-owned rather than caller-reconstructed. It has
+no configured live root or public command and cannot launch a Mission, mutate
+Campaign v4 or canonical mathematics, contact a provider, or publish.
+`WORKSPACE-INACTIVE` is the
+registered qualification boundary, but no qualification pass is asserted here
+until the final exact-commit receipt is recorded. Cards 11 and later remain
+separate human authorization gates.
 
 ### Card 11 - Workbench Activation Gate, separately authorized
 

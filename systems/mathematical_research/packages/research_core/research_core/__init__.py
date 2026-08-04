@@ -1,4 +1,4 @@
-"""Validation primitives for canonical research state and campaign control."""
+"""Canonical validators plus the inactive, disposable Research Workspace foundation."""
 
 from .campaign_validator import (
     extract_campaign_control,

@@ -1,0 +1,476 @@
+"""Closed persistence schema and read-only connection profile.
+
+Mutable connections and migration are intentionally package-private.  Callers
+receive snapshot-only connections; the owning :class:`WorkspaceStore` holds
+the sole capability for genesis migration and later offline upgrades.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import sqlite3
+from dataclasses import dataclass
+from enum import Enum
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+from .json_support import canonical_json_bytes, loads_strict_json_object
+
+
+APPLICATION_VERSION = "research-workspace-inactive-v1"
+SCHEMA_VERSION = 1
+DEFAULT_BUSY_TIMEOUT_MS = 5_000
+
+
+class WorkspaceSchemaError(RuntimeError):
+    """Raised when migration or schema verification cannot be trusted."""
+
+
+class IdentityKind(str, Enum):
+    MISSION = "mission"
+    BRANCH = "branch"
+    STRATEGY = "strategy"
+    CONTEXT = "context"
+    SESSION = "session"
+    CANDIDATE = "candidate"
+
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$")
+
+
+@dataclass(frozen=True, slots=True)
+class TypedWorkspaceId:
+    kind: IdentityKind
+    value: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", IdentityKind(self.kind))
+        if not isinstance(self.value, str) or not _IDENTIFIER_RE.fullmatch(self.value):
+            raise ValueError("workspace ID must be 1-192 safe visible characters")
+
+    @property
+    def key(self) -> str:
+        return f"{self.kind.value}:{self.value}"
+
+    @classmethod
+    def parse(cls, value: str) -> "TypedWorkspaceId":
+        kind, separator, identifier = value.partition(":")
+        if not separator:
+            raise ValueError("typed workspace ID must use kind:value syntax")
+        return cls(IdentityKind(kind), identifier)
+
+
+@dataclass(frozen=True, slots=True)
+class RevisionRef:
+    object_id: TypedWorkspaceId
+    revision: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.revision, int) or isinstance(self.revision, bool) or self.revision <= 0:
+            raise ValueError("revision must be a positive integer")
+
+    @property
+    def key(self) -> str:
+        return f"{self.object_id.key}@{self.revision}"
+
+
+@dataclass(frozen=True, slots=True)
+class CanonicalPayload:
+    raw: bytes
+    sha256: str
+
+    @property
+    def text(self) -> str:
+        return self.raw.decode("utf-8")
+
+    def as_object(self) -> Mapping[str, Any]:
+        return loads_strict_json_object(self.raw)
+
+
+def canonical_payload(value: Any) -> CanonicalPayload:
+    raw = canonical_json_bytes(value)
+    return CanonicalPayload(raw=raw, sha256=hashlib.sha256(raw).hexdigest())
+
+
+@dataclass(frozen=True, slots=True)
+class Migration:
+    version: int
+    name: str
+    path: Path
+    sql: str
+    digest_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectionProfile:
+    foreign_keys: bool
+    journal_mode: str
+    synchronous: int
+    busy_timeout_ms: int
+    trusted_schema: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaVerification:
+    schema_version: int
+    migration_digest: str
+    schema_object_digest: str
+    integrity_check: str
+    foreign_key_violations: tuple[tuple[Any, ...], ...]
+    connection_profile: ConnectionProfile
+
+
+@dataclass(frozen=True, slots=True)
+class _MigrationCapability:
+    database: Path
+    root_identity: str
+    purpose: str
+    offline_proof: bool
+
+
+def _genesis_migration_capability(database: Path, *, root_identity: str) -> _MigrationCapability:
+    if database.exists():
+        raise WorkspaceSchemaError("genesis migration requires an absent database")
+    return _MigrationCapability(
+        database=database.resolve(strict=False),
+        root_identity=root_identity,
+        purpose="genesis",
+        offline_proof=True,
+    )
+
+
+MIGRATION_DIRECTORY = Path(__file__).with_name("migrations")
+_MIGRATION_NAME_RE = re.compile(r"^(?P<version>[0-9]{4})_(?P<name>[a-z0-9_]+)\.sql$")
+
+
+REQUIRED_TABLES = frozenset(
+    {
+        "schema_migration",
+        "workspace_metadata",
+        "writer_epoch",
+        "project_commit",
+        "mission_bundle_snapshot",
+        "transition_journal",
+        "command_result",
+        "mission_revision",
+        "mission_head",
+        "branch_revision",
+        "branch_head",
+        "strategy_revision",
+        "strategy_head",
+        "context_revision",
+        "context_head",
+        "session_revision",
+        "session_head",
+        "candidate_revision",
+        "candidate_head",
+        "blob",
+        "evidence_item_revision",
+        "evidence_item_head",
+        "evidence_blob",
+        "provenance_event",
+        "independence_disclosure",
+        "evidence_relation",
+        "closure_manifest",
+        "deletion_directive",
+        "evidence_tombstone",
+        "reservation",
+        "reservation_revision",
+        "session_settlement",
+        "attempt_reference",
+        "outbox_intent",
+        "inbox_receipt",
+        "alert_event",
+        "alert_scope",
+        "alert_delivery_intent",
+        "hold",
+        "hold_resolution",
+        "admission_case_preparation",
+        "admission_objection",
+        "admission_review_binding",
+        "admission_decision_binding",
+    }
+)
+
+
+@lru_cache(maxsize=1)
+def load_migrations() -> tuple[Migration, ...]:
+    migrations: list[Migration] = []
+    if not MIGRATION_DIRECTORY.is_dir():
+        raise WorkspaceSchemaError(f"migration directory is missing: {MIGRATION_DIRECTORY}")
+    for path in sorted(MIGRATION_DIRECTORY.glob("*.sql"), key=lambda item: item.name):
+        match = _MIGRATION_NAME_RE.fullmatch(path.name)
+        if match is None:
+            raise WorkspaceSchemaError(f"invalid migration filename: {path.name}")
+        raw = path.read_bytes()
+        migrations.append(
+            Migration(
+                version=int(match.group("version")),
+                name=match.group("name"),
+                path=path,
+                sql=raw.decode("utf-8", errors="strict"),
+                digest_sha256=hashlib.sha256(raw).hexdigest(),
+            )
+        )
+    if not migrations:
+        raise WorkspaceSchemaError("at least one workspace migration is required")
+    versions = [migration.version for migration in migrations]
+    if versions != list(range(1, len(versions) + 1)):
+        raise WorkspaceSchemaError("migration versions must be contiguous from 0001")
+    if versions[-1] != SCHEMA_VERSION:
+        raise WorkspaceSchemaError("SCHEMA_VERSION does not match the migration set")
+    return tuple(migrations)
+
+
+def migration_set_digest(migrations: Iterable[Migration] | None = None) -> str:
+    selected = tuple(migrations) if migrations is not None else load_migrations()
+    return hashlib.sha256(
+        canonical_json_bytes(
+            [
+                {
+                    "version": migration.version,
+                    "name": migration.name,
+                    "sha256": migration.digest_sha256,
+                }
+                for migration in selected
+            ]
+        )
+    ).hexdigest()
+
+
+def _connect_workspace(
+    database: Path,
+    *,
+    read_only: bool = False,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+) -> sqlite3.Connection:
+    """Open one profiled connection without creating parent directories."""
+
+    if busy_timeout_ms <= 0:
+        raise ValueError("busy_timeout_ms must be positive")
+    if read_only:
+        uri = f"{database.resolve(strict=False).as_uri()}?mode=ro"
+        connection = sqlite3.connect(
+            uri,
+            uri=True,
+            timeout=busy_timeout_ms / 1000,
+            isolation_level=None,
+        )
+    else:
+        connection = sqlite3.connect(
+            database,
+            timeout=busy_timeout_ms / 1000,
+            isolation_level=None,
+        )
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+    connection.execute("PRAGMA trusted_schema = OFF")
+    if not read_only:
+        mode = str(connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]).casefold()
+        if mode != "wal":
+            connection.close()
+            raise WorkspaceSchemaError(f"workspace requires WAL journal mode, received {mode}")
+    connection.execute("PRAGMA synchronous = FULL")
+    return connection
+
+
+def open_snapshot_connection(
+    database: Path,
+    *,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+) -> sqlite3.Connection:
+    """Open a read-only SQLite snapshot; no public mutable connection exists."""
+
+    return _connect_workspace(database, read_only=True, busy_timeout_ms=busy_timeout_ms)
+
+
+def connection_profile(connection: sqlite3.Connection) -> ConnectionProfile:
+    return ConnectionProfile(
+        foreign_keys=bool(connection.execute("PRAGMA foreign_keys").fetchone()[0]),
+        journal_mode=str(connection.execute("PRAGMA journal_mode").fetchone()[0]).casefold(),
+        synchronous=int(connection.execute("PRAGMA synchronous").fetchone()[0]),
+        busy_timeout_ms=int(connection.execute("PRAGMA busy_timeout").fetchone()[0]),
+        trusted_schema=bool(connection.execute("PRAGMA trusted_schema").fetchone()[0]),
+    )
+
+
+def verify_connection_profile(connection: sqlite3.Connection) -> ConnectionProfile:
+    profile = connection_profile(connection)
+    if not profile.foreign_keys:
+        raise WorkspaceSchemaError("foreign key enforcement is disabled")
+    if profile.journal_mode != "wal":
+        raise WorkspaceSchemaError("workspace database is not in WAL mode")
+    if profile.synchronous != 2:
+        raise WorkspaceSchemaError("workspace connection is not synchronous=FULL")
+    if profile.busy_timeout_ms <= 0:
+        raise WorkspaceSchemaError("workspace connection has no bounded busy timeout")
+    if profile.trusted_schema:
+        raise WorkspaceSchemaError("workspace connection must disable trusted_schema")
+    return profile
+
+
+def _iter_statements(sql: str) -> Iterable[str]:
+    buffer = ""
+    for line in sql.splitlines(keepends=True):
+        buffer += line
+        if sqlite3.complete_statement(buffer):
+            statement = buffer.strip()
+            buffer = ""
+            if statement:
+                yield statement
+    if buffer.strip():
+        raise WorkspaceSchemaError("migration contains an incomplete SQL statement")
+
+
+def _applied_migrations(connection: sqlite3.Connection) -> dict[int, tuple[str, str]]:
+    exists = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migration'"
+    ).fetchone()
+    if exists is None:
+        return {}
+    return {
+        int(row["version"]): (str(row["name"]), str(row["digest_sha256"]))
+        for row in connection.execute(
+            "SELECT version, name, digest_sha256 FROM schema_migration ORDER BY version"
+        )
+    }
+
+
+def _apply_migrations(
+    connection: sqlite3.Connection,
+    *,
+    applied_at: str,
+    capability: _MigrationCapability,
+) -> None:
+    """Apply the exact migration set under one explicit exclusive boundary."""
+
+    if not isinstance(capability, _MigrationCapability) or not capability.offline_proof:
+        raise WorkspaceSchemaError("migration requires an offline store capability")
+    database_row = connection.execute("PRAGMA database_list").fetchone()
+    database = Path(str(database_row[2])).resolve(strict=False)
+    if database != capability.database:
+        raise WorkspaceSchemaError("migration capability is bound to another database")
+    if capability.purpose == "genesis" and _applied_migrations(connection):
+        raise WorkspaceSchemaError("genesis migration cannot update an existing schema")
+
+    migrations = load_migrations()
+    connection.execute("BEGIN EXCLUSIVE")
+    try:
+        applied = _applied_migrations(connection)
+        for migration in migrations:
+            existing = applied.get(migration.version)
+            expected = (migration.name, migration.digest_sha256)
+            if existing is not None:
+                if existing != expected:
+                    raise WorkspaceSchemaError(
+                        f"migration {migration.version} digest or name mismatch"
+                    )
+                continue
+            if any(version > migration.version for version in applied):
+                raise WorkspaceSchemaError("workspace migration history has a gap")
+            for statement in _iter_statements(migration.sql):
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migration(version, name, digest_sha256, applied_at) "
+                "VALUES (?, ?, ?, ?)",
+                (migration.version, migration.name, migration.digest_sha256, applied_at),
+            )
+            applied[migration.version] = expected
+        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+
+
+def _schema_object_payload(connection: sqlite3.Connection) -> list[dict[str, str]]:
+    return [
+        {
+            "type": str(row["type"]),
+            "name": str(row["name"]),
+            "table": str(row["tbl_name"]),
+            "sql": " ".join(str(row["sql"]).split()),
+        }
+        for row in connection.execute(
+            "SELECT type, name, tbl_name, sql FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL "
+            "ORDER BY type, name"
+        )
+    ]
+
+
+def schema_object_digest(connection: sqlite3.Connection) -> str:
+    return hashlib.sha256(canonical_json_bytes(_schema_object_payload(connection))).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def expected_schema_object_digest() -> str:
+    connection = sqlite3.connect(":memory:", isolation_level=None)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        for migration in load_migrations():
+            for statement in _iter_statements(migration.sql):
+                connection.execute(statement)
+        return schema_object_digest(connection)
+    finally:
+        connection.close()
+
+
+def verify_schema(
+    connection: sqlite3.Connection,
+    *,
+    allow_sealed_delete: bool = False,
+) -> SchemaVerification:
+    profile = connection_profile(connection)
+    if allow_sealed_delete:
+        if (
+            not profile.foreign_keys
+            or profile.journal_mode != "delete"
+            or profile.synchronous != 2
+            or profile.busy_timeout_ms <= 0
+            or profile.trusted_schema
+        ):
+            raise WorkspaceSchemaError("sealed backup connection profile is invalid")
+    else:
+        profile = verify_connection_profile(connection)
+    applied = _applied_migrations(connection)
+    expected = {
+        migration.version: (migration.name, migration.digest_sha256)
+        for migration in load_migrations()
+    }
+    if applied != expected:
+        raise WorkspaceSchemaError("applied migration set does not match package authority")
+    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if version != SCHEMA_VERSION:
+        raise WorkspaceSchemaError("workspace user_version does not match package schema")
+    tables = {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    missing = sorted(REQUIRED_TABLES - tables)
+    if missing:
+        raise WorkspaceSchemaError(f"workspace schema is missing tables: {', '.join(missing)}")
+    actual_object_digest = schema_object_digest(connection)
+    if actual_object_digest != expected_schema_object_digest():
+        raise WorkspaceSchemaError("workspace schema object digest mismatch")
+    integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
+    if integrity != "ok":
+        raise WorkspaceSchemaError(f"SQLite integrity_check failed: {integrity}")
+    violations = tuple(tuple(row) for row in connection.execute("PRAGMA foreign_key_check"))
+    if violations:
+        raise WorkspaceSchemaError("workspace contains foreign key violations")
+    return SchemaVerification(
+        schema_version=version,
+        migration_digest=migration_set_digest(),
+        schema_object_digest=actual_object_digest,
+        integrity_check=integrity,
+        foreign_key_violations=violations,
+        connection_profile=profile,
+    )

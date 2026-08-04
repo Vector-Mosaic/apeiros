@@ -53,6 +53,43 @@ transition metadata; revision history is derived evidence, not caller-authored
 authority. Literal duplicate aliases preserve historical records while routing
 future explicit resolution to the surviving same-kind identity.
 
+## Inactive Research Workspace data
+
+Cards 1-10 add a package implementation for disposable qualification data, not
+a live or canonical datastore. Tests and package callers must supply a temporary
+root containing one `workspace.sqlite3`, its colocated WAL/SHM files when open,
+one SHA-256 CAS, staging, backups, and side-by-side recovery trees. No default
+project root is created or opened by the current implementation.
+
+SQLite owns inactive workbench identity revisions and heads, project commits,
+writer fencing and command replay, resource reservations and settlement,
+Evidence metadata/closure/provenance/independence, recovery and migration
+bindings, Admission preparations, inactive Attempt envelopes, alerts, and
+holds. It also owns an append-only complete Mission-bundle snapshot for every
+topology-bearing commit. The current snapshot is the durable source for
+authorization and auxiliary meaning used by Mission and Attempt transitions;
+its exact row and bundle digests are part of integrity and recovery validation.
+Campaign observations and operator views remain deterministic derived
+values rather than a second authority store. These records and values are
+non-authoritative operational data. They do not copy or supersede claim
+verdicts, theorem-DAG edges, Campaign coordination authority, or the canonical
+whole-document transaction.
+
+The CAS owns bytes only after digest verification. Physical installation and
+metadata commitment are distinct: an interrupted install may leave a safe
+`installed_pending_metadata` orphan for store-derived reconciliation, while a
+normal read requires the committed closure and a store-issued verified handle.
+Backups bind the exact database, required CAS closure, authority vector, schema
+and migration history, and reconciliation state. Restored trees remain
+verified read-only until a separately authorized, fenced takeover.
+
+All current workspace data is disposable test evidence. The integrated
+qualification compares canonical-state bytes, Campaign state, the absence of
+any active dispatch-capable row or path, public-delivery counts, and proof-status
+projections before and after each run. There is no provider adapter whose
+effects could be measured independently in Cards 1-10. Final
+qualification remains pending; no Cards 11 or later live data root exists.
+
 The current RH state includes independently audited primary-source records for
 the raw de Bruijn--Newman PF5 counterexample, the externally audited
 Weyl/Volterra preprint, the KPS Bernstein--Pick implication, and the standard

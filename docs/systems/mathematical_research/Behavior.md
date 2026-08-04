@@ -113,6 +113,31 @@ Migration Gate B is now named the Workbench Activation Gate; it, the Admission
 Pilot Gate, Orchestration Cutover Gate, canonical admission, and mathematical
 promotion remain separately unauthorized.
 
+## Inactive Research Workspace behavior
+
+`research_core` now contains the package-only implementation for Research
+Workspace Cards 1-10. A caller must supply a disposable state root explicitly;
+the package does not select or open a live project root. Path validation rejects
+Git worktrees, synchronized or network-like locations, `artifacts/**`, path
+escape, symlink, and reparse-point attacks.
+
+[Private operational or separate-project material omitted.]
+
+Backup and recovery bind the database, CAS closure, canonical authority vector,
+schema and migration history, and external reconciliation state. Side-by-side
+restore is verified read-only and never auto-resumes a Mission. On Windows the
+read-only boundary uses a narrowly scoped current-principal `whoami`/`icacls`
+write denial, verifies the denial, and removes only its task-owned ACL during
+cleanup or an explicitly authorized takeover.
+
+[Private operational or separate-project material omitted.]
+
+The integrated three-repetition disposable-root scenario and focused fault,
+security, recovery, and non-mutation tests are registered under
+`WORKSPACE-INACTIVE`. The implementation is present, but final qualification
+remains pending until its exact-commit receipt is recorded. No Cards 11 or
+later activation behavior is authorized.
+
 ## Campaign behavior
 
 The coordinator updates the single slot only between waves, validates and

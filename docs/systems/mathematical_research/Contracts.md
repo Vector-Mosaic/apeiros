@@ -96,6 +96,65 @@ Campaign Contract v4, or the whole-document canonical admission transaction.
 The Workbench Activation, Admission Pilot, and Orchestration Cutover gates
 (historical Migration Gates B through D) remain deferred.
 
+## Inactive Research Workspace package contract
+
+Research Workspace Cards 1-10 extend the existing `research_core` package; they
+do not create another service, scheduler, writer, or source of mathematical
+truth. Every stateful API requires an explicit caller-supplied disposable
+`WorkspacePaths` root. No public CLI, default live root, provider adapter, or
+activation route is part of this contract.
+
+The SQLite contract permits one fenced writer epoch and snapshot readers.
+Immutable identity revisions, heads, project commits, transition journals,
+command results, reservations, settlements, alerts, holds, inactive inbox/
+outbox records, and Admission preparations pass through that writer boundary.
+Mission and operator layers submit typed values; they do not receive direct SQL
+authority. Duplicate commands replay only the same normalized result, and stale
+writers, revisions, views, controls, or authority vectors fail closed.
+
+Mission and Attempt transitions additionally bind one append-only, store-owned
+complete Mission-bundle snapshot. The initial topology and every accepted
+transition append the exact canonical bundle document and digest in the same
+transaction as its projected identities and auxiliary rows. A sealed command
+must name the exact current before snapshot and complete after snapshot; the
+store verifies row integrity, full-bundle validity, current Reservation parity,
+and project-root binding before accepting it. Six matching identity heads do
+not substitute for this check because they omit authorization and accounting
+source meaning.
+
+The Evidence contract separates physical installation from semantic
+availability. A content-addressed blob may be durably
+`installed_pending_metadata` before the metadata transaction completes. It is
+not ordinarily readable at that state. Availability requires one committed
+Evidence revision and verified closure loaded from the workspace store; only an
+exact store-issued `VerifiedEvidenceReadHandle`, revalidated by the store at
+read time with the same required nonempty authorization mapping, authorizes CAS
+bytes. Deduplication never merges provenance or independence records. The
+package seals and checks exact authorization replay; it does not authenticate a
+live external principal, which remains a later activation boundary.
+
+`research_session_execution_intent.schema.json` and
+`research_attempt_result_envelope.schema.json` are closed, versioned contracts
+for the inactive Workstation boundary. Workstation Control retains Attempt,
+transport, retry, cancellation, provider lifecycle, and raw telemetry
+ownership. The Mathematical Research package validates intent/result bindings,
+late and unknown effects, retry identity, and exactly-once semantic settlement;
+it cannot launch a provider attempt. Contract-valid envelope construction is
+not proof of Workstation origin; Cards 1-10 contain no native Attempt adapter or
+externally authenticated receipt lane.
+
+Mission/Campaign/Admission and operator contracts remain proof-neutral. Campaign
+v4 is observed and replayed one way and cannot be mutated. Admission preparation
+can preview an allowlisted delta in a disposable canonical copy and rebind an
+incumbent decision, but cannot decide or apply Admission. Commands use a closed
+kind/payload/role vocabulary and expose no `admit`, `promote`, `publish`, or
+mathematical `refute` capability. Alerts, holds, acknowledgement, handoff, and
+resolution remain distinct, and safe presentations contain typed allowlisted
+summaries or sensitive handles rather than proof bytes.
+
+Cards 1-10 carry no live activation or mathematical authority. Cards 11 and
+later require their separate human gates.
+
 ## Claim contract
 
 Every claim records:
