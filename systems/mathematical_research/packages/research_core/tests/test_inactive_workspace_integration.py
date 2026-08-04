@@ -9,6 +9,7 @@ import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -481,7 +482,20 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
         self.assertEqual(violations, [])
 
     def _run_disposable_scenario(self, ordinal: int) -> dict[str, object]:
-        source_commit, _ = resolve_verified_test_source_commit(REPO_ROOT)
+        source_commit, archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
+        if archive_bound:
+            with patch(
+                "research_core.workspace_recovery._git_head",
+                return_value=source_commit,
+            ):
+                return self._run_disposable_scenario_bound(ordinal, source_commit)
+        return self._run_disposable_scenario_bound(ordinal, source_commit)
+
+    def _run_disposable_scenario_bound(
+        self,
+        ordinal: int,
+        source_commit: str,
+    ) -> dict[str, object]:
         canonical_result = load_canonical_snapshot(
             REPO_ROOT,
             source_commit=source_commit,
@@ -1163,7 +1177,7 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
             self.assertEqual(persisted_release["outcome"], settled_record["outcome"])
             workspace_root_identity = store.paths.root_identity
             live_root_selected = not store.paths.root.is_relative_to(disposable_parent)
-            _remove_tree(store.paths.root)
+            _remove_tree(store.paths.root, owned_parent=disposable_parent)
 
         canonical_after = canonical.authorized_path.read_bytes()
         campaign_after = campaign.campaign_path.read_bytes()

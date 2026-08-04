@@ -414,23 +414,75 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _remove_tree(path: Path, *, ignore_errors: bool = False) -> None:
-    """Remove a task-owned tree, clearing Windows read-only CAS attributes."""
+def _remove_tree(
+    path: Path,
+    *,
+    owned_parent: Path,
+    ignore_errors: bool = False,
+) -> None:
+    """Remove one plain direct child of an explicitly named task-owned parent."""
 
-    if not path.exists():
+    target = Path(os.path.abspath(path))
+    parent = Path(os.path.abspath(owned_parent))
+    if _is_reparse_point(parent) or not parent.is_dir():
+        raise RecoveryError(
+            "recovery_cleanup_unsafe",
+            f"cleanup parent is not a plain directory: {owned_parent}",
+        )
+    try:
+        same_parent = os.path.samefile(target.parent, parent)
+    except OSError as exc:
+        raise RecoveryError(
+            "recovery_cleanup_unsafe",
+            "cleanup parent identity could not be verified",
+        ) from exc
+    if not same_parent:
+        raise RecoveryError(
+            "recovery_cleanup_unsafe",
+            "cleanup target must be a direct child of the task-owned parent",
+        )
+    if _is_reparse_point(target):
+        raise RecoveryError(
+            "recovery_cleanup_unsafe",
+            f"cleanup target is a reparse point: {path}",
+        )
+    if not target.exists():
         return
-    if os.name == "nt":
-        try:
-            _remove_windows_write_deny(path, recursive=True)
-        except RecoveryError:
-            if not ignore_errors:
-                raise
+    _assert_plain_tree(target, code="recovery_cleanup_unsafe")
 
-    def clear_read_only_and_retry(function: Any, name: str, _error: Any) -> None:
-        os.chmod(name, stat.S_IREAD | stat.S_IWRITE)
-        function(name)
-
-    shutil.rmtree(path, ignore_errors=ignore_errors, onerror=clear_read_only_and_retry)
+    try:
+        if os.name == "nt":
+            _remove_windows_write_deny(target, recursive=True)
+        entries = tuple(target.rglob("*"))
+        directories = (target, *(item for item in entries if item.is_dir()))
+        files = tuple(item for item in entries if item.is_file())
+        for item in (*directories, *files):
+            if _is_reparse_point(item):
+                raise RecoveryError(
+                    "recovery_cleanup_unsafe",
+                    f"cleanup tree changed to a reparse point: {item}",
+                )
+            mode = stat.S_IMODE(item.stat().st_mode) | stat.S_IWUSR
+            if item.is_dir():
+                mode |= stat.S_IRUSR | stat.S_IXUSR
+            os.chmod(item, mode)
+        # Python 3.12 rmtree retains fd-relative symlink-attack resistance where
+        # the platform exposes it.  The explicit boundary/plain-tree preflight
+        # guards other platforms.  Preconditioning avoids an unsafe generic
+        # retry callback while handling POSIX 0555 directories and Windows
+        # read-only files produced by the recovery seal.
+        shutil.rmtree(target)
+    except Exception:
+        if target.exists():
+            # Permission changes are disposal-only.  If disposal aborts, put
+            # every still-plain residue back behind the recovery protection.
+            # A reparse point introduced during cleanup is a security failure
+            # and is never hidden by ignore_errors.
+            _assert_plain_tree(target, code="recovery_cleanup_unsafe")
+            _force_owner_read_only_tree(target)
+        if ignore_errors:
+            return
+        raise
 
 
 def _sqlite_integrity(path: Path) -> None:
@@ -1855,6 +1907,7 @@ def _execute_restore_copy(
     *,
     source_root: Path,
     target_root: Path,
+    owned_parent: Path,
     sqlite_sha256: str,
     sqlite_length: int,
     inventory: Sequence[BlobRecord],
@@ -1906,7 +1959,11 @@ def _execute_restore_copy(
             verified_at=_now(),
         )
     except Exception:
-        _remove_tree(target_root, ignore_errors=True)
+        _remove_tree(
+            target_root,
+            owned_parent=owned_parent,
+            ignore_errors=True,
+        )
         raise
 
 
@@ -2032,6 +2089,7 @@ def create_bound_backup(
         restore_verification = _execute_restore_copy(
             source_root=stage,
             target_root=restore_test_root,
+            owned_parent=recovery_root,
             sqlite_sha256=sqlite_sha256,
             sqlite_length=sqlite_length,
             inventory=inventory,
@@ -2039,7 +2097,7 @@ def create_bound_backup(
             tombstones=tombstones,
         )
         restore_test = _restore_test_record(restore_verification)
-        _remove_tree(restore_test_root)
+        _remove_tree(restore_test_root, owned_parent=recovery_root)
         evidence_root = _digest(
             canonical_json_bytes([item.to_payload() for item in inventory])
         )
@@ -2086,8 +2144,12 @@ def create_bound_backup(
             fault_hook("after_publish", final, manifest)
         return result
     except Exception:
-        _remove_tree(stage, ignore_errors=True)
-        _remove_tree(restore_test_root, ignore_errors=True)
+        _remove_tree(stage, owned_parent=root, ignore_errors=True)
+        _remove_tree(
+            restore_test_root,
+            owned_parent=recovery_root,
+            ignore_errors=True,
+        )
         raise
 
 
@@ -2557,6 +2619,7 @@ def prepare_side_by_side_restore(
     verification = _execute_restore_copy(
         source_root=verified.path,
         target_root=restored_root,
+        owned_parent=parent,
         sqlite_sha256=verified.manifest.sqlite_sha256,
         sqlite_length=verified.manifest.sqlite_length,
         inventory=verified.manifest.evidence_inventory,

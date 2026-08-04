@@ -49,6 +49,7 @@ from research_core.workspace_recovery import (  # noqa: E402
     RecoveryLifecycle,
     TakeoverPermit,
     WriterFenceProof,
+    _protect_closed_tree,
     _remove_tree,
     _remove_windows_write_deny,
     begin_recovery,
@@ -245,7 +246,12 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.paths = WorkspacePaths.from_root(self.root / "workspace")
-        self.addCleanup(_remove_tree, self.paths.root, ignore_errors=True)
+        self.addCleanup(
+            _remove_tree,
+            self.paths.root,
+            owned_parent=self.root,
+            ignore_errors=True,
+        )
         source_commit, archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
         if archive_bound:
             git_head = patch(
@@ -880,6 +886,95 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         _remove_windows_write_deny(root)
         for directory in (root, *(item for item in root.rglob("*") if item.is_dir())):
             os.chmod(directory, stat.S_IMODE(directory.stat().st_mode) | stat.S_IWUSR)
+
+    def test_remove_tree_deletes_a_sealed_plain_child_without_changing_parent(self) -> None:
+        owner = self.root / "cleanup-owner"
+        target = owner / "sealed-child"
+        nested = target / "nested"
+        nested.mkdir(parents=True)
+        (nested / "read_only_seal.json").write_text("sealed", encoding="utf-8")
+        parent_mode = stat.S_IMODE(owner.stat().st_mode)
+        _protect_closed_tree(target)
+
+        _remove_tree(target, owned_parent=owner)
+
+        self.assertFalse(target.exists())
+        self.assertEqual(stat.S_IMODE(owner.stat().st_mode), parent_mode)
+
+    def test_remove_tree_rejects_root_and_nested_links_without_touching_target(self) -> None:
+        owner = self.root / "cleanup-link-owner"
+        target = owner / "plain-child"
+        external = self.root / "cleanup-external"
+        target.mkdir(parents=True)
+        external.mkdir()
+        external_file = external / "preserved.txt"
+        external_file.write_text("preserve me", encoding="utf-8")
+        nested_link = target / "external-link"
+        root_link = owner / "root-link"
+        try:
+            nested_link.symlink_to(external, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        self.addCleanup(nested_link.unlink, missing_ok=True)
+        try:
+            root_link.symlink_to(external, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"second symlink creation unavailable: {exc}")
+        self.addCleanup(root_link.unlink, missing_ok=True)
+
+        with self.assertRaises(RecoveryError) as nested_error:
+            _remove_tree(target, owned_parent=owner)
+        self.assertEqual(nested_error.exception.code, "recovery_cleanup_unsafe")
+        with self.assertRaises(RecoveryError) as root_error:
+            _remove_tree(root_link, owned_parent=owner, ignore_errors=True)
+        self.assertEqual(root_error.exception.code, "recovery_cleanup_unsafe")
+        self.assertEqual(external_file.read_text(encoding="utf-8"), "preserve me")
+        self.assertTrue(target.exists())
+
+        nested_link.unlink()
+        root_link.unlink()
+        _remove_tree(target, owned_parent=owner)
+
+    def test_remove_tree_reprotects_plain_residue_after_failed_disposal(self) -> None:
+        owner = self.root / "cleanup-failure-owner"
+        target = owner / "sealed-child"
+        target.mkdir(parents=True)
+        payload = target / "payload.txt"
+        payload.write_text("sealed", encoding="utf-8")
+        _protect_closed_tree(target)
+
+        failure = PermissionError("forced cleanup failure")
+        with patch(
+            "research_core.workspace_recovery.shutil.rmtree",
+            side_effect=failure,
+        ):
+            with self.assertRaises(PermissionError):
+                _remove_tree(target, owned_parent=owner)
+
+        self.assertTrue(target.exists())
+        self.assertFalse(stat.S_IMODE(target.stat().st_mode) & stat.S_IWUSR)
+        self.assertFalse(stat.S_IMODE(payload.stat().st_mode) & stat.S_IWUSR)
+        with patch(
+            "research_core.workspace_recovery.shutil.rmtree",
+            side_effect=failure,
+        ):
+            _remove_tree(target, owned_parent=owner, ignore_errors=True)
+        self.assertFalse(stat.S_IMODE(target.stat().st_mode) & stat.S_IWUSR)
+        self.assertFalse(stat.S_IMODE(payload.stat().st_mode) & stat.S_IWUSR)
+        _remove_tree(target, owned_parent=owner)
+
+    def test_remove_tree_requires_an_exact_direct_child_boundary(self) -> None:
+        owner = self.root / "cleanup-boundary-owner"
+        middle = owner / "middle"
+        target = middle / "nested-child"
+        target.mkdir(parents=True)
+
+        with self.assertRaises(RecoveryError) as captured:
+            _remove_tree(target, owned_parent=owner, ignore_errors=True)
+
+        self.assertEqual(captured.exception.code, "recovery_cleanup_unsafe")
+        self.assertTrue(target.exists())
+        _remove_tree(target, owned_parent=middle)
 
     def test_backup_is_bound_to_real_store_live_authority_exact_closure_and_actual_restore(self) -> None:
         before = self.canonical_path.read_bytes()
