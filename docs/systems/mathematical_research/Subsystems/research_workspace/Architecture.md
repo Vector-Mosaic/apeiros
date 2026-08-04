@@ -1,0 +1,698 @@
+[Private operational or separate-project material omitted.]
+
+# Research Workspace Implementation Blueprint
+
+## Navigation and authority
+
+[Private operational or separate-project material omitted.]
+
+## 1. Intended outcome
+
+Extend the existing `research_core` package into one crash-conservative,
+project-owned, non-authoritative RH research workspace that can eventually:
+
+1. persist the nine accepted identities without copying mathematical truth;
+2. run finite, human-authorized Missions composed of exact bounded Sessions;
+3. preserve and classify Evidence with immutable byte custody and provenance;
+4. integrate concrete execution through Workstation Control Attempts;
+5. expose one comprehensible Codex-task operator surface with typed controls;
+6. prepare, but never self-decide, exact Admission Cases;
+7. recover without auto-resuming work or losing holds, accounting, or Evidence;
+8. preserve Campaign-v4 history and behavior until exclusive cutover; and
+9. support day-long or multi-day research only after staged qualification.
+
+The immediate engineering horizon is inactive Tranches 2 and 3: persistence,
+Evidence, Mission semantics, operator semantics, compatibility, recovery, and
+tests against disposable state roots. Nothing in this blueprint authorizes a
+live workbench, Mission, provider dispatch, canonical write, or publication.
+
+## 2. Present truth and non-goals
+
+Present truth at blueprint acceptance:
+
+- the Reference Qualification Gate is implemented in `research_core`;
+- its workbench is synthetic, immutable, in-memory, and non-authoritative;
+- `research_state.json` is the sole mathematical authority;
+- Campaign Contract v4 is the sole live coordination slot and is idle;
+- no live workspace database, CAS, writer, Mission Controller, alert path,
+  Admission Case writer, or operator command path exists;
+- no Protocol Runner RH discovery fanout is authorized; and
+- RH, the theta/Fourier-to-Stieltjes bridge, `B0`, and `B1` remain open.
+
+This build must not create a new system, top-level directory, package, service,
+public CLI, generic scheduler, proof ledger, canonical writer, automatic
+context selector, distributed database, public-release workflow, or provider.
+It must not bulk-import `artifacts/**` or convert historical Campaigns into
+Branches by inference.
+
+## 3. Ownership and dependency trace
+
+[Private operational or separate-project material omitted.]
+
+### Do-not-drop inventory
+
+Preserve all current public package exports, stable validator commands,
+Campaign Contract v4 schema and idle/active union, canonical paths and schema,
+Gate-A fixtures and scenario results, exact remote profiles/selectors, proof
+strength vocabulary, historical receipts, counterexample non-exclusions,
+dormancy/revival semantics, and full distinction among false, invalid,
+unproved, dormant, superseded, duplicate, and no-result.
+
+## 4. Physical topology and configuration
+
+### State root
+
+Use one explicit `WorkspacePaths` configuration object. Its default root is:
+
+- Windows: `%LOCALAPPDATA%\VectorMosaic\mathematical_research\projects\riemann_hypothesis\`
+- Linux: `${XDG_STATE_HOME:-~/.local/state}/vector_mosaic/mathematical_research/projects/riemann_hypothesis/`
+
+Tests always provide a disposable temporary root. A future cataloged operator
+tool may supply an explicit override; no code infers a root from the current
+working directory. Startup rejects roots inside a Git worktree, OneDrive,
+Dropbox, known sync/network locations, or `artifacts/**`. Persisted records use
+logical relative paths and typed IDs, never host-specific absolute paths.
+
+The root contains:
+
+```text
+workspace.sqlite3
+cas/sha256/<first-two-hex>/<remaining-sixty-two-hex>
+staging/<ingestion-id>/
+backups/<backup-id>/
+recovery/<readback-id>/
+```
+
+SQLite, WAL, and SHM remain together. CAS staging and final installation must
+share the volume. No path is tracked in Git.
+
+### SQLite profile
+
+On every connection enforce `foreign_keys=ON`. Live writes use WAL,
+`synchronous=FULL`, a bounded busy timeout, short explicit `BEGIN IMMEDIATE`
+transactions, and snapshot readers. Application startup verifies schema,
+application version, foreign keys, integrity policy, writer epoch, head/journal
+consistency, and current canonical binding before offering any mutation.
+
+No transaction performs a model call, network action, operator wait, provider
+launch, file upload, notification delivery, or canonical write. Migrations use
+an exclusive offline boundary and never run opportunistically at startup.
+
+## 5. Schema and record families
+
+Use versioned SQL migrations owned by `research_core`. Exact DDL is produced in
+the schema build card, but the following logical tables and constraints are
+fixed now.
+
+### Store and authority
+
+- `schema_migration` - ordered applied migration and digest.
+- `workspace_metadata` - project identity, application/schema version, active
+  root identity, lifecycle, and exact current canonical authority vector.
+- `writer_epoch` - monotone fencing epoch, owner, lifecycle, creation basis,
+  predecessor, and takeover evidence.
+- `project_commit` - monotone workbench commit, ordered current-head root
+  digest, canonical baseline, transition head, and creation metadata.
+- `transition_journal` - digest-linked command, changed heads, authorization,
+  proof-neutral effect, and predecessor.
+- `command_result` - unique command ID, actor, normalized request digest,
+  epoch, result digest, and exact replay result.
+
+### Immutable workbench identities
+
+Use one revision table plus one current-head table per identity initially:
+
+- `mission_revision`, `mission_head`;
+- `branch_revision`, `branch_head`;
+- `strategy_revision`, `strategy_head`;
+- `context_revision`, `context_head`;
+- `session_revision`, `session_head`;
+- `candidate_revision`, `candidate_head`.
+
+Every revision has a stable typed ID, positive monotone revision, canonical
+serialized payload and digest, predecessor/successor provenance, creation
+actor/Session/Evidence where applicable, authorization binding, and immutable
+terminal history. Head changes occur only in the same project commit as their
+transition row.
+
+Retain every historical Mission, but enforce at most one effective active
+autonomous Mission for one project and coordination epoch. Draft, shadow,
+paused, closed, and historical Missions may coexist; none is another live
+coordinator. One Mission may authorize multiple proof programs, Branches, and
+Sessions within its exact scope. Each Strategy revision binds exactly one
+Branch revision, and each Branch has one current project Strategy head and
+disposition; competing current dispositions fail atomically.
+
+Every Context binds the exact project baseline, proof-program revision (or an
+explicitly authorized no-program value), Branch revision, Strategy revision,
+Mission revision, and planned-Session revision/digest. Its Session binds those
+same exact revisions, the Context revision, and either every frozen Candidate
+revision under review or an explicit no-Candidate value. The project baseline
+includes the canonical revision/digest. A
+head advance in any bound identity makes the old pair historical or stale
+according to its declared invalidation rule; it never silently retargets it.
+
+Mission may authorize Branch or Candidate creation but never owns or deletes
+those identities. They survive Mission closeout. Closing, expiring, revoking,
+or superseding a Mission cannot by itself refute, archive, make dormant, or
+supersede a Branch; only Strategy or Admission may perform its separately
+authorized disposition or mathematical transition.
+
+[Private operational or separate-project material omitted.]
+
+### Evidence
+
+- `blob` - SHA-256, length, media/encoding, integrity/availability, logical CAS
+  path, first/last verification, and quarantine state; no mathematical grade.
+- `evidence_item_revision`, `evidence_item_head` - one evidentiary act/package,
+  subtype, subject, exact scope, rigor, limitations, non-inferences, security,
+  retention, and canonical effect `none`.
+- `evidence_blob` - ordered role binding from Evidence revision to Blob.
+- `provenance_event` - origin/activity/agent/tool/input/transformation/custody.
+- `independence_disclosure` - model, prompt/Context exposure, method, sources,
+  implementation, environment, and shared-intermediate correlation.
+- `evidence_relation` - successor, correction, reproduction, review,
+  duplication, dispute, and consumer-owned use edges.
+- `closure_manifest` - typed root digest and exact transitive member set.
+- `deletion_directive` and `evidence_tombstone` - separately authorized
+  security/legal deletion; inactive in the initial build except validation.
+
+Distinct reviews or executions may be distinct Evidence items sharing one
+Blob. Copying the same bytes between Git and CAS does not create another item.
+
+### Session accounting and cross-boundary records
+
+- `reservation` - worst-case Mission resource reservation and lifecycle.
+- `session_settlement` - exactly-once semantic aggregate, Attempt references,
+  charge basis, release/conversion, and command binding.
+- `attempt_reference` - Workstation-owned Attempt ID, intent/result envelope
+  digests, observed lifecycle, and settlement state; not copied raw telemetry.
+- `outbox_intent` and `inbox_receipt` - inactive, typed, idempotent boundary
+  records that become effective only at Orchestration Cutover.
+
+### Alerts and Admission preparation
+
+- `alert_event`, `alert_scope`, `alert_delivery_intent`, `hold`, and
+  `hold_resolution` - append-only proof-neutral control state. Delivery Attempts
+  remain Workstation-owned.
+- `admission_case_preparation`, `admission_objection`,
+  `admission_review_binding`, and `admission_decision_binding` - procedural
+  preparation and exact Evidence/delta digests. A final binding is a projection
+  of the incumbent canonical decision, never another verdict.
+
+No mutable status field may overwrite the immutable history needed to
+reconstruct authorization, Evidence, accounting, correction, or Admission.
+
+## 6. Package and API design
+
+Extend `systems/mathematical_research/packages/research_core/research_core/`.
+Do not create another package or service. Target modules are:
+
+- `workspace_paths.py` - root validation and logical path containment;
+- `workspace_schema.py` - migrations, schema digest, and connection profile;
+- `workspace_store.py` - read models, writer epoch, transaction boundary,
+  project commits, idempotency, and integrity verification;
+- `workspace_commands.py` - closed typed commands and semantic validation;
+- `mission_model.py` - Mission authorization/control, subset proofs, Strategy,
+  Session, Context, Candidate, holds, and accounting domain rules;
+- `evidence_store.py` - staging, CAS installation, Evidence records, closure,
+  quarantine, scrub, and selected compatibility import;
+- `workspace_recovery.py` - backup, restore, reconciliation, takeover, and
+  verified-read-only recovery;
+- `admission_preparation.py` - exact case preparation and canonical decision
+  rebind with no canonical writer;
+- `campaign_compatibility.py` - one-way Campaign-v4 observation/replay and
+  post-cutover read-only projection; and
+- `operator_views.py` - deterministic Now, Attention, Digest, Closeout, and
+  drill-down projections.
+
+Existing pure Gate-A functions remain reusable and source-class aware. The
+live schema is versioned separately from the immutable synthetic fixture; the
+fixture is not silently upgraded in place.
+
+The first API is a Python package API used by tests and the coordinating Codex
+task. A public CLI, HTTP service, daemon, or GUI is not authorized. If an
+operator tool later becomes necessary, it must follow the repo tool handshake,
+reuse these APIs, and receive separate activation review.
+
+### Command envelope
+
+Every mutation includes:
+
+- stable command ID and authenticated actor/role;
+- exact command kind and normalized request digest;
+- project and writer epoch;
+- Mission and authorization/control revision where applicable;
+- expected object revisions and expected project commit/root digest;
+- exact canonical authority vector;
+- requested effect and explicit `canonical_effect = none`; and
+- for restrictive commands, monotone permission reduction data.
+
+Same ID, actor, and digest returns the original result. Same ID with changed
+content or actor is an integrity conflict. Stale expansive commands fail.
+Restrictive pause, stop, A1, A2, and B commands must win before any later launch
+permit can commit.
+
+## 7. Mission, Context, Session, and Attempt semantics
+
+### Context and Session creation
+
+Preallocate the Session ID and freeze its planned contract. In one transaction:
+
+1. validate Mission authorization and Strategy/Branch scope;
+2. reserve worst-case Mission budget;
+3. validate the exact project baseline and proof-program revision;
+4. create the exact Context revision bound to the planned Session digest and
+   the Mission/Strategy/Branch/project/program revisions;
+5. create the initial Session revision bound to that Context and the identical
+   revision tuple;
+6. advance Mission control and the project commit; and
+7. record the transition and idempotent result.
+
+Neither Context nor Session may become live with a dangling or floating peer.
+One Session has one role, one question, one Context, one output contract, one
+authorization, and one disposition. A pass, wave, or campaign display is a
+derived grouping of sibling Sessions. Synthesis or recombination is a successor
+Session when its role, question, Context, or output contract differs.
+
+### Execution envelope
+
+Before Mission cutover, live work remains Campaign-v4-coordinated and may only
+be observed or replayed in the workbench. Mission cannot create an effective
+execution intent.
+
+The cutover-capable interface is a typed, digest-bound
+`ResearchSessionExecutionIntent` containing Session/Context/Mission revisions,
+exact source/code baselines, role/question/output contract, allowed tools and
+network/provider scope, resource ceiling, cancellation semantics, and result
+schema. Workstation Control returns a typed `ResearchAttemptResultEnvelope`
+with Attempt identity, lifecycle, exact input/output/receipt digests, raw
+measurement references, and unknown-effect flags.
+
+Workstation Control is the sole owner of Attempt state. Mathematical Research
+records only references and semantic settlement. Multiple retries remain one
+Session only when the semantic contract is byte-identical. Unknown launch or
+cancellation state remains fully reserved and blocks blind retry. Late output
+may become Evidence but cannot advance Strategy.
+
+Native Codex subagents are the default future workers, but no current
+interactive call is fabricated as a recoverable Attempt. A Workstation-owned
+Attempt adapter must exist and pass recovery/cancellation/settlement tests
+before autonomous Mission cutover.
+
+## 8. Evidence ingestion, closure, and retention
+
+Evidence ingestion is a two-boundary protocol, not a distributed transaction:
+
+1. create an isolated same-volume staging directory;
+2. stream bytes while computing SHA-256 and byte length;
+3. validate size, path, media, provenance, security, and quarantine rules;
+4. flush and atomically install without overwrite under the digest path;
+5. verify any already-existing digest object byte-for-byte;
+6. commit Blob, Evidence, provenance, and relation metadata in SQLite; and
+7. make the Evidence revision `verified_available` only after closure checks.
+
+Crash before install leaves removable staging. Crash after install but before
+metadata may leave a safe orphan. A committed visible reference to an absent
+blob is forbidden. Same digest path with different bytes is an A2 integrity
+freeze.
+
+A frozen closure manifest binds exact Candidate, Mission, Session, Context,
+Evidence revisions and blobs, dependencies and composition, source/circularity
+audits, reviews and objections, correlation disclosures, code/environment,
+omissions, conflicts, and canonical pre-state. Completeness is only for the
+declared contract and never means correctness.
+
+Initial retention deletes no committed research Evidence automatically.
+Quarantined or secret-bearing material cannot enter ordinary CAS retrieval,
+Contexts, worker prompts, Admission, views, or normal backups. `artifacts/**`
+is never bulk imported. Historical sources/receipts are projected first and
+only explicitly selected, provenance-checked bytes may be sealed.
+
+## 9. Operator controls and alerts
+
+The primary Codex task is the sole normal semantic control surface. The writer
+accepts closed typed commands for read, preview, pause-after-checkpoint,
+drain-then-pause, stop-now, narrow-scope, resume, exact hold resolution, B-option
+selection, authorization revision, and closeout. `Okay`, `seen`, reactions, and
+generic `continue` are acknowledgement only.
+
+Derived operator views are:
+
+- **Now:** Mission, objective, current question, active Session functions,
+  meaningful change, alert state, consumption/ceiling, checkpoint, and exact RH
+  proof status;
+- **Attention:** open A1/A2/B before unbatched C;
+- **Digest:** daily and closeout survivor/falsifier/dormancy/no-inference and
+  resource summary with exactly one recommended next action;
+- **Drill-down:** Branch/Strategy, Candidate genealogy, Session/Attempt,
+  Evidence/independence, budget/provider, recovery, and mathematical audit.
+
+Every view declares `authority_class = derived_read_only`, exact source
+revisions, generated time, redaction class, and freshness. There is no RH proof
+probability or completion percentage.
+
+Alert types remain A1, A2, B, C, and D. For A1/A2/B, the source transaction
+persists the trigger, hold/fence, frozen closure, and immutable delivery intent
+before any notification Attempt. Notification failure leaves the scope safely
+held. A2 scope is dependency-based rather than automatically global. A1 shows
+safe identity/digest/scope/uncertainty first; full proof bytes require an exact
+sensitive Context authorization. The command is `resolve A1 hold`, never
+`release A1`.
+
+[Private operational or separate-project material omitted.]
+
+## 10. Admission preparation and canonical rebind
+
+The workspace may prepare a draft case containing exact Candidate/Evidence
+versions, statement/hypotheses/domain/normalization, dependency composition,
+circularity and prohibited-input audit, applicable counterexamples, source
+maps, independent reviews, objections, non-inferences, and an allowlisted
+canonical delta preview.
+
+The Admission decision owner is separately authorized and cannot be the sole
+author/reviewer. Mechanical validators, worker votes, Mission, Strategy,
+Session, Evidence volume, or publication status cannot decide truth. A full RH
+proof/disproof case always stops for the human discussion boundary before any
+canonical commit.
+
+The incumbent whole-document transaction commits independently. After success,
+the workspace verifies the exact post-state and appends a rebind transition.
+If rebind fails, canonical state wins and affected workspace objects remain
+stale and blocked. Admission is not rerun. If live bytes match neither expected
+pre-state nor post-state, recovery enters `reconciliation_required`.
+
+## 11. Recovery, backup, and migration
+
+Writer lifecycle is:
+
+```text
+offline -> recovering -> verified_read_only -> takeover_pending
+        -> active(writer_epoch) -> draining -> quiesced -> offline
+```
+
+Any integrity, capacity, or reconciliation failure enters
+`blocked_read_only`. Recovery never jumps directly to active and never resumes
+a Mission automatically.
+
+Startup verifies schema/migrations, SQLite integrity and foreign keys,
+revisions/heads/journal/root digest, canonical bindings, active/frozen Evidence
+closure, nonterminal Sessions, Attempts, reservations, spending, alerts, and
+inactive inbox/outbox records. It rebuilds views and requires explicit
+activation. Writer takeover requires proof that the old writer cannot still
+write and creates a new fencing epoch.
+
+One backup is a bound set: SQLite online-backup image, schema/application and
+writer epoch, project commit and transition head, canonical path/commit/digest,
+required Evidence inventory/root, verified blob copy, integrity result, and
+restore-test result. Restore is side-by-side, verified read-only, re-applies
+security deletion directives, reconciles external effects, and selects the new
+root atomically only after explicit takeover. Keep multiple generations and
+never prune the last complete restore-tested set.
+
+Migrations are versioned exclusive pre-start work with a verified backup,
+migration journal, fail-closed checks, empty-to-head and supported-old-to-head
+tests, and coherent rollback or forward fix. There is no startup auto-migration,
+dual write, or automatic downgrade.
+
+## 12. Observability and security
+
+Structured events include command accepted/rejected/replayed; project commit;
+writer epoch/lifecycle; SQLite busy/checkpoint/integrity; CAS stage/install/
+verify/quarantine/scrub; Evidence closure; reservation/settlement; Attempt
+reference/reconciliation; Context staleness; alert/hold/delivery intent;
+backup/restore/migration; and compatibility divergence.
+
+Metrics include transaction latency/conflict/busy counts, WAL size and oldest
+reader age, CAS bytes/orphans/corruption, Evidence closure failures, reservation
+utilization, unsettled/unknown Attempts, stale Context counts, open urgent
+holds, recovery duration, backup age/coverage, and projection freshness.
+
+Logs never contain proof bytes, prompts, worker outputs, credentials, secret
+values, restricted sources, or raw personal data. IDs, digests, safe reason
+codes, classifications, and logical paths provide correlation. Sensitive
+Evidence requires least-disclosure Context authorization and safe local
+readback. An unknown-visibility remote cannot receive sensitive canonical or
+Evidence material.
+
+## 13. Compatibility and cutover
+
+### Before Workbench Activation
+
+All work uses disposable roots and synthetic/historical fixtures. No live
+project state is created.
+
+### After Workbench Activation but before Orchestration Cutover
+
+Campaign v4 remains the sole coordinator. The workbench may record Branches,
+Strategy, Candidates, Evidence, operator state, and Campaign observation/replay.
+It cannot create effective Mission-authorized Sessions, write outbox launch
+intents, or dispatch. Campaign fields are not copied into the Mission ontology.
+
+### Admission Pilot
+
+Use one honest Candidate only. The pilot must prove frozen closure, independent
+review, objection disposition, allowlisted delta, explicit authorization,
+canonical transaction behavior, exact post-state, and rebind/stale handling.
+No candidate means the gate waits.
+
+### Orchestration Cutover
+
+Require Campaign idle/quiesced, restore-tested recovery, Campaign epoch fenced,
+one Mission writer epoch, native Attempt adapter, complete accounting and alert
+semantics, task-only operator usability, and explicit approval. Run one small
+Mission first. Failback is explicit: fence Mission, reconcile every Attempt,
+then reactivate Campaign under a new exclusive epoch.
+
+Historical Campaigns become immutable Evidence references and derived
+compatibility views, not automatic Branches. Protocol Runner remains optional
+until a later comparative qualification.
+
+## 14. Build cards
+
+Every card uses disposable state roots unless its gate explicitly says
+otherwise. Each card must update current-truth docs only for behavior that
+actually exists and must preserve unrelated worktree changes.
+
+### Card 0 - Promotion and trace baseline
+
+- **Outcome:** durable parent architecture, ADR, protocol/qualification names,
+  subsystem blueprint, dependency matrix, and exact present-truth boundary.
+- **Owned surfaces:** documentation only.
+- **Acceptance:** semantic-obligation forward/reverse review, docs validators,
+  no code/runtime/math/provider changes.
+- **Stop:** any conflict with the sole canonical state, Campaign incumbent, or
+  Reference Qualification evidence.
+
+### Card 1 - Paths, schemas, and immutable domain model
+
+- **Outcome:** `WorkspacePaths`, closed live schemas, typed IDs/revisions,
+  canonical serialization, schema digests, and disposable-root fixtures.
+- **Dependencies:** existing strict JSON, authority vectors, Gate-A domain
+  types, repo path/security standards.
+- **Acceptance:** Windows/Linux containment attacks, no sync/Git/artifact root,
+  schema parity, round-trip determinism, no public command or live root.
+- **Non-goal:** persistence mutations or identity migration.
+
+### Card 2 - SQLite writer, commits, fencing, and idempotency
+
+- **Outcome:** connection profile, migrations, sole writer API, immutable
+  revisions/heads, project commits/root digests, transition journal,
+  command-result replay, writer lifecycle/epochs.
+- **Acceptance:** duplicate/stale commands, two-writer fencing, crash before/
+  during/after commit, long-reader WAL pressure, disk-full, integrity mismatch,
+  and proof that canonical bytes never change.
+- **Stop:** any need for network DB, multiple semantic writers, or direct SQL
+  from controller/UI/worker.
+
+### Card 3 - Evidence CAS, provenance, closure, and quarantine
+
+- **Outcome:** staging/install/verify pipeline, Blob/Evidence/provenance/
+  independence/use records, closure manifests, scrub, quarantine, selected
+  compatibility projection.
+- **Acceptance:** pre/post-install crashes, same-digest conflict, orphan
+  recovery, missing/corrupt blobs, dedup without provenance collapse, secret/
+  traversal/archive attacks, no bulk artifact import, no canonical effect.
+- **Stop:** CAS cannot become durable before metadata reference or evidence
+  identity would duplicate canonical sources/receipts.
+
+### Card 4 - Mission, Strategy, Context, Session, Candidate, and accounting
+
+- **Outcome:** six workbench identity repositories, human root/expansion and
+  restrictive-descendant authorization, control revisions, atomic Context/
+  Session creation, reservations, settlement, holds, anti-loop dispositions.
+- **Acceptance:** one Session cardinality, subset proofs, no ceiling reset,
+  at most one effective autonomous Mission per project/epoch, exactly one
+  Branch per Strategy and one current project disposition per Branch, one
+  Mission spanning only its authorized programs/Branches/Sessions, exact
+  Context/Session Mission/Strategy/Branch/project/program/planned-Session and
+  frozen-Candidate-or-explicit-none topology, Branch/Candidate survival after closeout,
+  restrictive control wins, stale Context blocks, retry identity rules,
+  terminal immutability, exactly-once settlement, no provider/Attempt cloning.
+- **Non-goal:** live Mission dispatch.
+
+### Card 5 - Operator views, commands, alerts, and safe presentation
+
+- **Outcome:** deterministic Now/Attention/Digest/Closeout/drill-down views;
+  typed read/restrictive/expansive commands; A1/A2/B/C/D events and holds;
+  task-only presentation packets.
+- **Acceptance:** freeze-before-notify, acknowledgement is not resolution,
+  scoped A2, A1 safe summary and sensitive-handle behavior, stale views cannot
+  command, anti-spam/dedupe, no `admit`/`promote`/`publish`/math `refute` command.
+- **Non-goal:** external notification transport or publication.
+
+### Card 6 - Backup, restore, recovery, and migrations
+
+- **Outcome:** bound backup sets, side-by-side restore, CAS closure inventory,
+  verified-read-only recovery, Attempt/reservation reconciliation, explicit
+  takeover, versioned migrations.
+- **Acceptance:** unclean reboot, stale/corrupt/incomplete backup, newer
+  canonical state, old-writer ambiguity, late results, unknown cancellation,
+  no auto-resume, restore cannot change canonical truth.
+- **Stop:** no proven fencing or complete restore-tested Evidence set.
+
+### Card 7 - Campaign compatibility and shadow operation
+
+- **Outcome:** one-way Campaign-v4 observation/replay, exact identity mapping,
+  compatibility projections, divergence diagnostics, and read-only shadow
+  Mission rendering.
+- **Acceptance:** 100 percent mapped incumbent fields and meanings, no Campaign
+  mutation, no Mission launch, no inferred Branch creation, historical replay
+  parity, Reference Qualification remains inert.
+- **Stop:** unexplained semantic loss or any dual coordinator/write path.
+
+### Card 8 - Admission preparation and canonical rebind simulation
+
+- **Outcome:** procedural case preparation, Evidence/objection/review bindings,
+  allowlisted delta preview, incumbent transaction adapter in simulation, and
+  post-state rebind/stale behavior.
+- **Acceptance:** failed case changes zero canonical bytes; successful fixture
+  changes only the expected historical delta in a disposable copy; rebind
+  failure preserves canonical result and blocks workspace; Mission cannot own
+  the decision.
+- **Non-goal:** live Admission Pilot.
+
+### Card 9 - Workstation Attempt contract and inactive adapters
+
+- **Outcome:** `ResearchSessionExecutionIntent` and
+  `ResearchAttemptResultEnvelope` schemas, Workstation owner mapping,
+  cancellation/late/unknown/retry/settlement fixtures, and inactive inbox/
+  outbox persistence.
+- **Acceptance:** no provider launch, raw telemetry stays Workstation-owned,
+  retries preserve semantic identity, unknown effects block, late Evidence
+  cannot advance Strategy, existing remote profiles remain unchanged.
+- **Stop:** adapter would become a second scheduler or current native calls
+  would need fabricated Attempt state.
+
+### Card 10 - Inactive integrated qualification
+
+[Private operational or separate-project material omitted.]
+
+### Card 11 - Workbench Activation Gate, separately authorized
+
+- **Outcome:** create exactly one live project-owned workspace in verified
+  read-only mode, import only approved compatibility references, enable writer
+  under one epoch, and operate with Campaign v4 still sole coordinator.
+- **Acceptance:** explicit reviewed plan/readback, restore point, no Mission
+  dispatch, no outbox launch, operator comprehension, rollback proven.
+- **Stop:** any drift, unexplained import, competing writer, or authorization
+  ambiguity.
+
+### Card 12 - Admission Pilot Gate, separately authorized and candidate-driven
+
+- **Outcome:** one honest bounded case through independent review and the
+  incumbent canonical transaction.
+- **Acceptance:** exact closure/delta/authorization/post-state/rebind; every
+  objection resolved or blocking; full-proof cases stop for human discussion.
+- **Stop:** no honest Candidate, incomplete closure, conflict, stale baseline,
+  or non-allowlisted effect.
+
+### Card 13 - Orchestration Cutover qualification
+
+[Private operational or separate-project material omitted.]
+
+### Card 14 - One bounded Mission activation, separately authorized
+
+[Private operational or separate-project material omitted.]
+
+### Card 15 - Post-activation expansion gates, separately authorized
+
+- **Outcome:** permit only stepwise increases whose exact scope, concurrency,
+  duration, provider, and ceilings are each covered by a fresh or still-valid
+  human authorization and preceding readback.
+- **Acceptance:** the bounded Mission remains fully reconciled; every expansion
+  has a rollback/failback boundary, measured capacity evidence, and no weakening
+  of mathematical, Evidence, security, or alert invariants.
+- **Stop:** no automatic progression. Pause on any qualitative mechanism change,
+  cost/retention uncertainty, control failure, or need for a new provider.
+
+### Card 16 - Optional Protocol Runner qualification
+
+- **Outcome:** only if justified, compare native subagents with preregistered
+  materially different Runner search conditions and frozen output cards.
+- **Acceptance:** exact Session projection, sealed output ingestion, restart
+  fencing by Mission epoch, no mathematical authority, no duplicate scheduler,
+  demonstrated incremental discovery value rather than worker count.
+- **Non-goal:** required Mission path or same-prompt fanout.
+
+## 15. Coherence and acceptance matrix
+
+The integrated implementation must prove at least:
+
+[Private operational or separate-project material omitted.]
+
+## 16. Verification strategy
+
+Each implementation card adds focused unit/property/fault tests to the existing
+`research_core` test tree and registers appropriate Mathematical Research
+verification targets rather than creating an alternate runner. Required
+layers are:
+
+- schema and pure domain tests;
+- transactional/idempotency/concurrency/fencing tests;
+- filesystem/CAS/path/security fault tests;
+- recovery/backup/restore/migration tests;
+- Campaign compatibility and historical replay tests;
+- operator semantics and redaction tests;
+- Workstation contract tests with fake/inactive adapters;
+- integrated disposable-root scenario tests;
+- existing `SYS-CI` and `SYS-FULL` preservation; and
+- explicit canonical-byte, Campaign-state, provider-effect, and proof-status
+  non-mutation attestations.
+
+Finite tests qualify software behavior only. They cannot establish an all-order
+mathematical statement, move an RH dependency edge, or establish RH.
+
+## 17. Activation readback
+
+Before each named activation gate, return one concise human-readable packet:
+
+- exact gate and requested action;
+- implementation commit and source bindings;
+- current and proposed coordinator/writer epochs;
+- owned resources and cost/retention effects;
+- verification and independent-review results;
+- backup/restore/failback evidence;
+- unresolved risks and non-goals;
+- exact mathematical and public effect (`none` unless an independently
+  authorized Admission is the subject); and
+- safe no-action default.
+
+No gate is crossed by documentation acceptance, green tests, elapsed time,
+worker agreement, a generic `continue`, or the mere existence of an honest
+Candidate.
+
+## 18. Deferred decisions and reassessment triggers
+
+Deferred until their trigger: numeric busy/checkpoint/retention limits;
+encryption/key management; external notification transport; public operator
+CLI/UI/service; automatic context selection; distributed storage; PostgreSQL;
+bulk historical ingestion; automatic Evidence deletion; physical canonical
+state migration; publication machinery; and Protocol Runner fanout.
+
+Reassess the architecture if more than one semantic writer or independently
+deployed writer host is required, live state must use a sync/network root,
+SQLite bounds fail under measured load, an external effect must occur inside a
+database transaction, Campaign and Mission must overlap, Workstation Control
+cannot own concrete Attempts, or any feature needs a second mathematical or
+Evidence authority.

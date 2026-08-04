@@ -8,11 +8,15 @@
   canonical system docs and implementation.
 - `docs/north_star/Project_Charter_Mathematical_Research.md` - Defines the
   durable purpose, success conditions, non-goals, and epistemic invariants.
-- `docs/adr/20260803_mathematical_research_clean_room_reference_architecture.md`
-  - Preserves the decision rationale, rejected alternatives, and migration
-  consequences for this reference architecture.
+- `docs/adr/20260804_mathematical_research_mission_workspace_activation_architecture.md`
+  - Preserves the reconciled Mission/workspace decision, activation boundary,
+  ownership rules, and implementation consequences. It supersedes the initial
+  clean-room reference-architecture ADR without rejecting that architecture.
+- `docs/systems/mathematical_research/Subsystems/research_workspace/Architecture.md`
+  - Defines the complete implementation blueprint and build cards for the
+  accepted but unimplemented live research workspace.
 - `docs/systems/mathematical_research/Reference_Model_Qualification.md` -
-  Defines the promoted, executable Gate A blueprint for the read-only
+  Defines the promoted, executable Reference Qualification Gate blueprint for the read-only
   reference-model qualification slice and its Cards 0-7 acceptance boundary.
 - `docs/systems/mathematical_research/{Status,Behavior,Contracts,Data,Testing}.md`
   - Define current implementation truth. This target document does not claim
@@ -75,9 +79,10 @@ consumers are traced, its mathematical and evidentiary meaning is preserved,
 and rollback no longer requires it.
 
 Migration begins with read-only projections and adversarial historical replay.
-Authoritative writes through a successor admission membrane are considered
-only after semantic parity, scenario correctness, clerical minimality, and an
-explicit cutover decision.
+Admission procedures may prepare and authorize an exact canonical delta only
+through the incumbent whole-document canonical transaction. Replacing or
+splitting that canonical writer would be a separate future architecture
+decision; it is not part of workbench or orchestration cutover.
 
 ## Proof constitution
 
@@ -200,7 +205,7 @@ supersession, or refutation preserve the prior record. Automation may validate
 shape, integrity, reproducibility, and formal certificates; it cannot decide
 that an informal argument establishes its intended mathematical meaning.
 
-### Completion and public declaration
+### Completion, proof-candidate holds, and human-led disclosure
 
 An internally complete proof candidate requires the exact theorem, one
 complete architecture, every used dependency and equivalence discharged, no
@@ -208,7 +213,21 @@ circular premise, all analytic and computational obligations closed, exact
 composition to the theorem, independent adversarial review, and no unresolved
 contradiction.
 
+A purported complete RH proof or disproof creates an A1 research hold before
+it creates any Admission or disclosure status. The exact Candidate and
+Evidence are frozen, broad speculation pauses, and only bounded independent
+verification permitted by the active authorization may continue. A1 remains
+explicitly unverified and has no canonical or public effect. An integrity,
+authority, security, or safety problem creates a dependency-scoped A2 freeze
+and takes precedence over contaminated A1 material.
+
 [Private operational or separate-project material omitted.]
+
+Potential proof content defaults sensitive. Full bytes may enter only an
+explicitly authorized purpose-, provider-, and access-bound Context. Broad
+prompts, unapproved providers, web search, public logs, attention mirrors, and
+unknown-visibility remotes receive no unrestricted proof material. The
+operator action is `resolve A1 hold`, never public release.
 
 ### Constitution does not freeze implementation mechanics
 
@@ -437,9 +456,9 @@ strategy dispositions remain separate.
 
 ## State and authority model
 
-### Eight logical identities
+### Nine logical identities
 
-The minimum coherent model has eight logical identities:
+The minimum coherent model has nine logical identities:
 
 1. **Canonical mathematical item:** definitions, propositions, current audited
    verdicts, admitted dependency, implication, refutation, and applicability
@@ -455,19 +474,35 @@ The minimum coherent model has eight logical identities:
    non-claims.
 5. **Strategy item:** current allocation, primary cursor, active/dormant/
    superseded attention state, opportunity-cost judgment, and revival
-   decision. It references rather than redefines a branch.
+   decision. It references exactly one branch rather than redefining it; each
+   branch has one current project Strategy disposition.
 6. **Candidate:** normalized definite mathematical possibility, component
    evidence status, proposed composition, gaps, circularity risks, falsifiers,
    and genealogy.
 7. **Session:** one bounded execution with role, question, authorization,
-   actual consumption, context, disclosures, output, and outcome.
+   once-settled semantic consumption aggregate, context, disclosures, output,
+   and outcome. Workstation Attempt owns raw execution telemetry.
 8. **Context manifest:** non-derivable exposure and omission decisions,
    heuristic permissions, provenance, and invalidation basis.
+9. **Mission:** a finite cross-session objective, human-approved authorization
+   and ceilings, expiry, delegation, interruption policy, and closeout
+   conditions. Mission is a non-authoritative workbench identity, not a
+   scheduler, proof ledger, authority plane, or physical storage family.
 
 A proof program is a canonical mathematical subobject. Compute is an evidence
 subtype. Calibration is a session/evidence use. Packets, frontiers, first gaps,
 indexes, dashboards, status, campaign and wave groupings, and rendered receipts
 are derived views.
+
+Retain many Missions but permit at most one effective active autonomous Mission
+for the project and coordination epoch. One Mission may span several proof
+programs, Branches, and Sessions. Context binds exact
+project/program/Branch/Strategy/Mission/planned-Session revisions; Session binds
+exact Mission, Strategy, Context, and any frozen Candidate revisions under
+review. Mission may authorize Branch or Candidate creation but does not own or
+delete either. They survive closeout, and Mission completion, expiry,
+revocation, or supersession cannot by itself refute, archive, or supersede a
+Branch.
 
 ### Minimum physical model
 
@@ -477,8 +512,8 @@ generated layer:
 1. authoritative research state, including logically distinct admission
    decisions and materialized current projections;
 2. a content-addressed evidence archive;
-3. a non-authoritative workbench containing typed branch/strategy, candidate,
-   session, and context-manifest identities; and
+3. a non-authoritative workbench containing typed mission, branch/strategy,
+   candidate, session, and context-manifest identities; and
 4. wholly derived views.
 
 Physical co-location is allowed. Candidate and session, admission and evidence,
@@ -499,9 +534,14 @@ evidence scheduler, compute scheduler, or top-level system is justified.
 - Proof, witness, source, review, and computation bytes live as evidence.
 - Candidate mathematics lives in the candidate; sessions reference it.
 - Branch identity and leverage live in the branch; strategy owns attention.
+- Mission owns aggregate authorization, ceilings, expiry, and delegation. It
+  does not own raw runtime/provider measurements, provider state, queues,
+  candidate status, or mathematical truth.
 - Branch maturation envelope, portfolio allocation, and session authorization
-  are different scopes. Only the session records actual consumption; remaining
-  balances derive.
+  are different scopes. Workstation Attempt owns raw execution consumption;
+  Session owns the once-settled semantic aggregate attributed to its assignment;
+  remaining balances derive from Mission ceilings and reservations plus that
+  settlement.
 - Context selection and omission live in the manifest; packet payload derives.
 - Counts, status, indexes, frontiers, receipts, and campaign summaries are not
   manually synchronized.
@@ -528,10 +568,13 @@ canonical applicability relation.
 
 ### Allowed and forbidden authority flow
 
-Strategy selects a branch; a context manifest generates a packet; a session
-produces candidates and evidence; collision and construction refine them; an
-admission case consumes exact candidate/evidence versions; a final decision
-authorizes a canonical commit; derived views regenerate; strategy then reacts.
+A human-approved Mission authorizes a bounded scope; Strategy selects a branch;
+a context manifest generates a packet; one Session represents one exact role,
+question, Context, and output contract; one or more Workstation-Control-owned
+Attempts may execute that unchanged contract; the Session produces candidates
+and evidence; collision and construction refine them; an Admission Case
+consumes exact candidate/evidence versions; a final decision authorizes a
+canonical commit; derived views regenerate; Strategy then reacts.
 
 Forbidden flows include strategy priority, candidate survival, worker
 consensus, campaign completion, compute qualification, context summaries,
@@ -543,6 +586,27 @@ missing dependencies, disputed applicability, changed definitions, proofless
 exclusions, nonatomic transitions, or overwritten candidates. Discovery fails
 soft: incomplete ideas, analogies, failed computations, disagreement, and
 no-result remain non-authoritative without damaging truth.
+
+### Mission authorization, control, and execution
+
+[Private operational or separate-project material omitted.]
+
+Context and the initial Session are created atomically around a preallocated
+Session ID and exact planned contract. A Session is one bounded semantic
+assignment; a wave is a derived grouping of sibling Sessions. Workstation
+Control owns concrete Attempts and raw measurements. Session owns semantic
+attribution and once-settled aggregate consumption, while Mission owns ceilings
+and reservations. Current interactive subagent calls must not be represented
+as fictional recoverable Attempts.
+
+The primary Codex task is the sole normal semantic control surface. Alerts are
+append-only proof-neutral control events: A1 for a potential complete proof or
+disproof, A2 for integrity/authority/security/safety, B for a required human
+decision, C for a meaningful milestone, and D for a routine digest. A1, A2,
+and B persist their hold before any notification Attempt. Created, presented,
+delivered, acknowledged, decided, and resolved remain separate. No generic
+acknowledgement expands scope, resolves a hold, admits mathematics, or
+authorizes public release.
 
 ## Admission transaction and correction
 
@@ -870,7 +934,7 @@ Future contract tests must establish at minimum:
 
 ## Smallest viable vertical slice
 
-The separately accepted implementation blueprint is
+The separately accepted qualification blueprint is
 `Reference_Model_Qualification.md`. Its first coherent slice is:
 
 1. a read-only adapter over current canonical state producing the universal
@@ -885,10 +949,12 @@ The separately accepted implementation blueprint is
 6. a compact current view explaining RH status, programs, frontiers, cursor,
    branches, candidates, admissions, and next actions.
 
-Only after this slice passes may authoritative writes through a successor
-admission membrane be considered.
+Only after this slice passes may later workbench activation be considered. The
+accepted successor implementation blueprint is
+`Subsystems/research_workspace/Architecture.md`; it does not authorize live
+activation merely by existing.
 
-The blueprint authorizes Gate A qualification only. It fixes package ownership,
+The blueprint authorizes the Reference Qualification Gate only. It fixes package ownership,
 strict parsing and immutable snapshot mechanics, parity and projection
 contracts, a non-authoritative workbench, authored context rendering,
 byte-bound historical replay, shadow admission, and independent qualification.
@@ -909,22 +975,31 @@ applicability require review. There is zero unexplained loss.
 
 ### Sequence
 
-1. trace dependencies and do-not-drop contracts;
-2. build read-only projections;
-3. add the non-authoritative workbench;
-4. build admission cases through historical replay;
-5. run shadow operation, scenarios, invariants, context calibration, and
-   clerical/comprehension review;
-6. integrate one bounded admission through the existing canonical transaction
-   with independent audit and rollback;
-7. cut over orchestration only after explicit authorization while retaining
-   current state authority unless a physical migration is separately justified;
-8. treat any physical state split as a separate future decision.
+1. complete the **Reference Qualification Gate** through read-only projections,
+   a synthetic workbench, historical replay, shadow Admission, scenarios, and
+   preservation parity;
+2. build and qualify inactive persistence, Evidence, Mission, operator,
+   recovery, and compatibility behavior against disposable roots;
+3. cross the **Workbench Activation Gate** only by explicit decision, creating
+   one project-owned live workbench while Campaign Contract v4 remains the sole
+   coordinator and Mission cannot dispatch;
+4. cross the **Admission Pilot Gate** only with one honest Candidate, complete
+   Evidence, independent review, an allowlisted delta, explicit authorization,
+   and the incumbent whole-document canonical transaction;
+5. qualify the **Orchestration Cutover Gate** only after Campaign/Mission
+   parity, exclusive-epoch mechanics, recovery/failback qualification, and an
+   exact inactive cutover readback;
+6. cross that gate only by separate explicit approval, then run one bounded
+   native Mission and stop for closeout readback before any expansion; and
+7. treat any physical split of canonical mathematics as a separate future
+   decision.
 
 There is never dual proof authority. Before cutover, the incumbent promotion
-route alone may write canonical state. A future implementation must encode a
-single writable epoch so incumbent and successor writers cannot both authorize
-canonical changes.
+route alone may write canonical state, and Orchestration Cutover changes only
+the semantic research coordinator: the incumbent whole-document transaction
+remains the sole canonical writer afterward. Any physical successor or split
+canonical writer requires a separate future decision, migration, and exclusive
+writer epoch; it is not authorized here.
 
 ### Gates and rollback
 
@@ -933,8 +1008,10 @@ scenario correctness, contract verification, usability, human
 comprehensibility, operational reliability, clerical minimality, tested
 rollback, durable authority promotion, and explicit cutover approval.
 
-Before authoritative integration, rollback disables new non-authoritative
-orchestration and returns to unchanged canonical state. A later schema
+Before Workbench Activation, rollback discards or disables inactive workspace
+roots and returns to unchanged canonical state. After activation but before
+Orchestration Cutover, Campaign v4 remains the only coordinator, so rollback
+fences the workbench without transferring scheduling authority. A later schema
 migration must roll back schema, validators, tests, state, docs, tools,
 manifests, and projections together. No incumbent surface is deleted until its
 consumers migrate, evidence is preserved, rollback no longer requires it, and
@@ -942,19 +1019,35 @@ removal is separately authorized.
 
 ## System ownership boundaries
 
-Mathematical Research owns theorem state, candidates, admission semantics,
-strategy semantics, and research context. Workstation Control owns remote
-execution and transport. Providers supply compute only. Protocol Runner may
-execute an approved frozen sequence but owns no theorem, research, or admission
-meaning. Repo instruction owners govern agent behavior. Git and evidence
-receipts preserve reproducibility and change history. No new top-level system
-is implied.
+Mathematical Research owns theorem state, the non-authoritative workbench,
+Mission/Strategy/Candidate/Session/Context semantics, Admission semantics, and
+Evidence identity and closure. Its writer API is the sole physical workbench
+mutation path. After Orchestration Cutover, the Mission Controller is the sole
+semantic author of Mission-era research transitions and cannot write
+persistence directly. Before cutover, Campaign v4 remains the sole research
+coordinator; the writer may accept only closed Campaign-compatibility
+ingestion, Evidence-ingestion, recovery/administration, and Admission-rebind
+command families from their named owners. Those commands cannot create Mission
+authorization, effective Mission Sessions, worker dispatch, or independent
+Strategy decisions. The incumbent canonical transaction remains the only
+mathematical writer.
 
-## Current implementation delta (as-of 2026-08-03)
+Workstation Control owns concrete worker/provider Attempts, transport, retry,
+cancellation, provider state, raw telemetry, logs, and operational lifecycle.
+Providers supply compute only. Protocol Runner may later execute a frozen
+one-way projection of authorized Sessions but owns no Session creation,
+Strategy, successor selection, synthesis, theorem, or Admission meaning. Git
+owns canonical/code history and replication; the CAS owns Evidence-byte
+custody. External disclosure remains a separate human-led boundary. No new
+top-level system is implied.
 
-As of 2026-08-03, the target architecture and its Gate A qualification blueprint
-are durably accepted, and Cards 0-7 are implemented inside the existing
-`research_core` package. Gate A supplies read-only qualification behavior,
+## Current implementation delta (as-of 2026-08-04)
+
+As of 2026-08-04, the target architecture, its Reference Qualification
+blueprint, and the reconciled Mission/workspace activation architecture are
+durably accepted. Qualification Cards 0-7 are implemented inside the existing
+`research_core` package. The Reference Qualification Gate supplies read-only
+qualification behavior,
 immutable evidence fixtures, a synthetic non-authoritative workbench, and
 executable A-L scenario coverage. It does not activate a live workbench,
 replace current orchestration, or authorize an admission or canonical write.
@@ -979,7 +1072,7 @@ discovery. Campaigns, waves, lanes, cards, and receipts remain incumbent
 containers until consumer tracing and parity pass; only then may they become
 derived groupings, representations, or retired compatibility surfaces.
 
-The implemented Gate A surfaces are immutable snapshots, deterministic derived
+The implemented Reference Qualification surfaces are immutable snapshots, deterministic derived
 views, a closed synthetic workbench schema with pure in-memory transitions,
 authored context rendering, byte-bound historical replay, and qualification
 tests. Workbench aliases, candidates, construction eligibility, sessions,
@@ -987,17 +1080,25 @@ strategies, and contexts remain non-authoritative and qualification-only.
 Revoked contexts preserve their historical authority binding; only an explicit
 context revision regenerates that binding.
 
-The target proof-program and admission-case objects do not yet exist as
-authoritative implementation, and there is no live workbench or successor
-writer. Gate B activation, Gate C admission, and Gate D orchestration cutover
-remain separately deferred. Gate A changes no RH verdict, theorem-DAG edge,
-campaign state, provider resource, or public claim. RH remains unproved.
+The target Mission, live persistence, Evidence CAS, operator controls, alerts,
+and Admission Case lifecycle do not yet exist as live implementation. The
+Workbench Activation Gate, Admission Pilot Gate, and Orchestration Cutover Gate
+remain separately deferred. Reference qualification and this documentation
+promotion change no RH verdict, theorem-DAG edge, Campaign state, provider
+resource, public claim, or mathematical authority. RH remains unproved.
 
-## Intentionally unresolved implementation choices
+## Accepted implementation boundary
 
-This architecture does not decide physical schemas, file versus database
-storage, event sourcing, package names, commands, user interface, context token
-limits, filesystem isolation, agent count, provider topology, Protocol Runner
-use, calibration seed, build-card count, or whether canonical state ever
-physically splits. Those decisions belong to a later implementation blueprint
-and must satisfy the architecture rather than redefine it.
+`Subsystems/research_workspace/Architecture.md` resolves the implementation
+shape for the next inactive build: extend `research_core`; use one
+machine-local SQLite store and one filesystem SHA-256 CAS outside Git, sync
+folders, and disposable artifacts; expose one Mathematical Research writer
+API; preserve the incumbent whole-document canonical transaction; integrate
+execution only through Workstation Control Attempt envelopes; and activate
+nothing before its named gate and explicit readback.
+
+That blueprint does not decide that canonical mathematics will ever physically
+split, does not authorize a daemon or public CLI, and does not qualify a live
+Mission. Numerical ceilings, notification transports, public-release
+machinery, optional Protocol Runner fanout, and any distributed database remain
+deferred until their exact trigger is reached.

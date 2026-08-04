@@ -93,7 +93,8 @@ canonical state and protocol, and verifies the normalized snapshot digest.
 
 The reference-model package APIs do not replace the stable validator command,
 Campaign Contract v4, or the whole-document canonical admission transaction.
-Gate B through Gate D remain deferred.
+The Workbench Activation, Admission Pilot, and Orchestration Cutover gates
+(historical Migration Gates B through D) remain deferred.
 
 ## Claim contract
 

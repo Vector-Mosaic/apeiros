@@ -108,8 +108,9 @@ historical binding and cannot silently regenerate. Projection consumers also
 re-extract and revalidate the captured Campaign control against its exact
 Campaign, protocol, and canonical-state buffers before deriving a view.
 
-This behavior has no public CLI and creates no live workbench. Gate B
-activation, canonical admission, orchestration cutover, and mathematical
+This behavior has no public CLI and creates no live workbench. The historical
+Migration Gate B is now named the Workbench Activation Gate; it, the Admission
+Pilot Gate, Orchestration Cutover Gate, canonical admission, and mathematical
 promotion remain separately unauthorized.
 
 ## Campaign behavior

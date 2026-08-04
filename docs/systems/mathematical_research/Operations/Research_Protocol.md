@@ -11,6 +11,7 @@
 - `systems/mathematical_research/packages/research_core/research_core/validator.py` — The validator hard-gates deterministic parts of this protocol.
 - `docs/systems/mathematical_research/Status.md` — Status names the first gap and sole immediate target.
 - `docs/systems/mathematical_research/Operations/Receipts/RH_Audit_2026-07-10.md` — The initial audit demonstrates this protocol's required output shape.
+- `docs/systems/mathematical_research/Architecture.md`; `docs/systems/mathematical_research/Subsystems/research_workspace/Architecture.md` — Define the accepted nine-identity target and inactive Mission-workspace blueprint. They do not replace this current Campaign-v4 procedure before cutover.
 
 ## Read order
 
@@ -24,6 +25,22 @@ For RH work, read:
 6. the initial audit receipt when provenance or the reboot decision matters
 
 Raw artifact working notes are evidence to inspect, never starting authority.
+
+## Accepted coordination transition boundary
+
+Campaign Contract v4 remains the sole current research coordinator. The
+accepted Mission/workspace architecture is target authority but is not live:
+there is no effective Mission Session, Mission dispatch, live workspace writer,
+or Workstation Attempt adapter for Mission work. Before the separately approved
+Orchestration Cutover Gate, any bounded work described in workspace terms is
+still Campaign-v4-coordinated work represented or replayed by the workbench.
+
+The descriptive activation names are Reference Qualification Gate, Workbench
+Activation Gate, Admission Pilot Gate, and Orchestration Cutover Gate. The
+enduring mathematical membrane is Admission, not `Gate C admission`. Current
+claim promotion continues through the incumbent independently audited,
+whole-document canonical transaction. No documentation lock or implementation
+test crosses an activation gate.
 
 ## Claim admission
 
@@ -39,6 +56,32 @@ Every promoted mathematical claim must include:
 - unresolved conditions and proof-use restrictions
 
 Labels supplied by a model or prior note do not count as an audit.
+
+## Potential complete proof or disproof handling
+
+Any output that purports to prove RH, disprove RH, or close the current first
+gap receives immediate threshold review before routine continuation. A complete
+candidate must contain actual proof content for every edge: exact statements
+and quantifiers, hypotheses and domains, normalizations and signs,
+implication/equivalence directions, analytic legality, permitted inputs,
+circularity audit, every all-order obligation, and exact composition to RH or
+its negation. The current theta/Stieltjes route must include both `B0` and `B1`;
+an orthogonal route must supply its own complete bridge.
+
+A partial lemma, one channel, bounded computation, worker agreement, target
+restatement, or acknowledged open arrow is not a complete candidate. State the
+first missing or unjustified arrow and continue under its true status.
+
+For a structurally complete candidate, the current manual procedure is:
+
+[Private operational or separate-project material omitted.]
+
+Potential proof bytes default sensitive. Broad/default prompts, unapproved
+providers, web searches, logs, crash reports, attention mirrors, and public
+repo surfaces receive only safe identity/digest/scope information. Full content
+requires an explicitly authorized purpose-, provider-, and access-bound
+Context. A security or integrity problem takes precedence as an A2 incident.
+Acknowledgement, Admission, and `resolve A1 hold` are separate actions.
 
 ## Verdicts
 
@@ -126,6 +169,10 @@ canonical immediate target. The stable Campaign Contract v4 slot contains that
 campaign or an explicit idle variant. It is an operational overlay, not a
 second theorem ledger, runner, schema, or promotion authority.
 
+Campaign v4 remains the only live coordinator until an explicitly approved
+Orchestration Cutover Gate. A shadow Mission cannot dispatch, create effective
+Mission-authorized Sessions, or overlap Campaign coordination.
+
 Each wave follows this lifecycle:
 
 1. Validate and commit a frozen revision against byte-exact packet, state, and
@@ -146,8 +193,13 @@ Each wave follows this lifecycle:
 
 Frozen, running, and synthesis revisions are immutable inputs. Baseline drift
 makes affected outputs stale; it is not repaired silently during a wave.
-Protocol Runner may dispatch a lane by reference after its own approved setup,
-but it cannot own or translate the research packet.
+Native Codex subagents are the default adaptive workers. Protocol Runner is not
+an ordinary campaign lane dispatcher and is outside the required Mission path.
+Only after core Mission orchestration qualifies may a separate approved
+comparative qualification project a frozen set of Mission-authorized Sessions
+one way into Runner items. Runner may then own procedural cursor and leases
+only; it may not create Sessions, change Strategy, choose successors,
+synthesize, interpret truth, or admit claims.
 
 Campaign outcomes and evidence grades are separate. A result may be a surviving
 candidate, exact partial result, structural obstruction, counterexample,
@@ -370,7 +422,8 @@ propagation without the ordinary canonical promotion process.
 
 ## Choosing the next target
 
-There is exactly one immediate target. Replace it only after either:
+Within the incumbent theta/Stieltjes Campaign-v4 coordination path, there is
+exactly one immediate target. Replace it only after either:
 
 - it is proved and independently audited, advancing the first gap; or
 - a clean obstruction shows it cannot work, with a replacement target that
@@ -378,3 +431,6 @@ There is exactly one immediate target. Replace it only after either:
 
 Target selection should minimize new unproved machinery, expose a falsifiable
 intermediate statement, and state how both Hankel obligations are reached.
+This single cursor is not a universal restriction on future orthogonal RH proof
+programs, which may have their own admitted frontiers and composition rules
+after the accepted workspace architecture is implemented and activated.
