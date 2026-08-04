@@ -3,7 +3,6 @@ from __future__ import annotations
 import ast
 import copy
 import hashlib
-import subprocess
 import sys
 import tempfile
 import time
@@ -89,26 +88,18 @@ from research_core.workspace_store import (  # noqa: E402
     _issue_revision_command_authority,
 )
 from research_core_test_support import (  # noqa: E402
+    TestSourceBindingError,
     admission_canonical_before,
     admission_case_document as case_document,
     intent_document,
     mission_bundle_document,
+    resolve_verified_test_source_commit,
     result_document,
 )
 
 
 def _sha256(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
-
-
-def _current_commit() -> str:
-    result = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
 
 
 def _preconditions(store: WorkspaceStore) -> dict[str, object]:
@@ -406,6 +397,74 @@ def _persist_verified_evidence(
 
 
 class InactiveWorkspaceIntegrationTests(unittest.TestCase):
+    def test_exact_archive_source_identity_is_verified_without_git_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            attempt_root = Path(directory)
+            source_root = attempt_root / "source"
+            source_root.mkdir()
+            payload_path = source_root / "payload.txt"
+            payload_path.write_bytes(b"sealed source bytes")
+            commit = "1" * 40
+            manifest = {
+                "schema_version": "wc.remote_compute_source_manifest.v1",
+                "source_commit": commit,
+                "entries": [
+                    {
+                        "path": "payload.txt",
+                        "sha256": _sha256(payload_path.read_bytes()),
+                    }
+                ],
+            }
+            manifest_raw = canonical_json_bytes(manifest)
+            (attempt_root / "source-manifest.json").write_bytes(manifest_raw)
+            request = {
+                "source_commit": commit,
+                "source_delivery": "exact_pushed_commit_archive",
+                "source_tree_manifest_sha256": _sha256(manifest_raw),
+                "controller_worktree_included": False,
+            }
+            (attempt_root / "request.json").write_bytes(canonical_json_bytes(request))
+
+            resolved, archive_bound = resolve_verified_test_source_commit(source_root)
+
+            self.assertEqual(resolved, commit)
+            self.assertTrue(archive_bound)
+
+    def test_exact_archive_source_identity_rejects_tampering(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            attempt_root = Path(directory)
+            source_root = attempt_root / "source"
+            source_root.mkdir()
+            payload_path = source_root / "payload.txt"
+            payload_path.write_bytes(b"sealed source bytes")
+            commit = "2" * 40
+            manifest = {
+                "schema_version": "wc.remote_compute_source_manifest.v1",
+                "source_commit": commit,
+                "entries": [
+                    {
+                        "path": "payload.txt",
+                        "sha256": _sha256(payload_path.read_bytes()),
+                    }
+                ],
+            }
+            manifest_raw = canonical_json_bytes(manifest)
+            (attempt_root / "source-manifest.json").write_bytes(manifest_raw)
+            (attempt_root / "request.json").write_bytes(
+                canonical_json_bytes(
+                    {
+                        "source_commit": commit,
+                        "source_delivery": "exact_pushed_commit_archive",
+                        "source_tree_manifest_sha256": _sha256(manifest_raw),
+                        "controller_worktree_included": False,
+                    }
+                )
+            )
+            payload_path.write_bytes(b"tampered source bytes")
+
+            with self.assertRaises(TestSourceBindingError):
+                resolve_verified_test_source_commit(source_root)
+
     def test_test_modules_do_not_import_other_test_modules(self) -> None:
         violations = []
         for path in sorted(TESTS_ROOT.glob("test_*.py")):
@@ -422,7 +481,7 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
         self.assertEqual(violations, [])
 
     def _run_disposable_scenario(self, ordinal: int) -> dict[str, object]:
-        source_commit = _current_commit()
+        source_commit, _ = resolve_verified_test_source_commit(REPO_ROOT)
         canonical_result = load_canonical_snapshot(
             REPO_ROOT,
             source_commit=source_commit,

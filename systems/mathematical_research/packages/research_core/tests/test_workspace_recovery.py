@@ -6,7 +6,6 @@ import os
 import shutil
 import sqlite3
 import stat
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -75,6 +74,7 @@ from research_core.workspace_store import (  # noqa: E402
 from research_core_test_support import (  # noqa: E402
     intent_document,
     mission_bundle_document,
+    resolve_verified_test_source_commit,
     result_document,
 )
 
@@ -82,16 +82,6 @@ from research_core_test_support import (  # noqa: E402
 def digest(value: bytes | str) -> str:
     raw = value if isinstance(value, bytes) else value.encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
-
-
-def current_commit() -> str:
-    result = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
 
 
 def structured_digest(payload) -> str:
@@ -249,12 +239,25 @@ def build_retired_closure(
 
 class WorkspaceRecoveryTests(unittest.TestCase):
     def setUp(self) -> None:
-        test_parent = Path(os.environ.get("SystemDrive", "C:") + os.sep) / "codex-rh-workspace-tests"
-        test_parent.mkdir(parents=True, exist_ok=True)
-        self.temporary = tempfile.TemporaryDirectory(dir=test_parent)
+        self.temporary = tempfile.TemporaryDirectory(
+            prefix="codex-rh-workspace-tests-"
+        )
+        self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         self.paths = WorkspacePaths.from_root(self.root / "workspace")
-        loaded = load_canonical_snapshot(REPO_ROOT, source_commit=current_commit())
+        self.addCleanup(_remove_tree, self.paths.root, ignore_errors=True)
+        source_commit, archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
+        if archive_bound:
+            git_head = patch(
+                "research_core.workspace_recovery._git_head",
+                return_value=source_commit,
+            )
+            git_head.start()
+            self.addCleanup(git_head.stop)
+        loaded = load_canonical_snapshot(
+            REPO_ROOT,
+            source_commit=source_commit,
+        )
         self.assertTrue(loaded.ok, loaded.failure)
         self.snapshot = loaded.value
         assert self.snapshot is not None
@@ -852,10 +855,6 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.fence_reference = WriterFenceProof(
             "evidence.fence", 1, evidence_digests["evidence.fence"]
         )
-
-    def tearDown(self) -> None:
-        _remove_tree(self.paths.root, ignore_errors=True)
-        self.temporary.cleanup()
 
     def create_backup(self, backup_id: str = "backup-1"):
         return create_bound_backup(
