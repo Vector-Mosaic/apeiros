@@ -10,6 +10,8 @@ from pathlib import Path
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from research_core.mission_model import (  # noqa: E402
     MissionStateTransitionCertificate,
@@ -18,263 +20,19 @@ from research_core.mission_model import (  # noqa: E402
     close_mission,
     issue_mission_state_transition,
     restrictive_subset_failure,
-    session_plan_digest,
     validate_atomic_session_creation,
     validate_mission_bundle,
     validate_successor_session,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
-
-
-SHA = "a" * 64
-
-
-def root_authorization():
-    return {
-        "authorization_id": "auth.root.1",
-        "project_id": "project.rh",
-        "coordination_epoch": "epoch.1",
-        "authorization_revision": 1,
-        "control_revision": 1,
-        "mode": "human_root",
-        "parent_authorization_id": None,
-        "human_approval_ref": "approval.human.1",
-        "allowed_program_ids": ["program.theta"],
-        "allowed_branch_ids": ["branch.theta"],
-        "allowed_actions": ["prepare_session", "record_evidence", "execute_session"],
-        "allowed_tools": ["python"],
-        "allowed_providers": ["remote-host"],
-        "allowed_network_scopes": ["none"],
-        "resource_ceilings": {
-            "session_count": 3,
-            "vcpu_hours": 20,
-            "vcpu": 16,
-            "memory_mb": 32768,
-            "disk_mb": 81920,
-            "timeout_seconds": 14400,
-        },
-        "allow_no_program": True,
-        "expires_at": "2027-01-01T00:00:00+00:00",
-    }
-
-
-def child_authorization():
-    return {
-        **root_authorization(),
-        "authorization_id": "auth.child.2",
-        "authorization_revision": 2,
-        "control_revision": 2,
-        "mode": "restrictive_descendant",
-        "parent_authorization_id": "auth.root.1",
-        "human_approval_ref": None,
-        "allowed_actions": ["prepare_session", "execute_session"],
-        "resource_ceilings": {
-            "session_count": 1,
-            "vcpu_hours": 10,
-            "vcpu": 8,
-            "memory_mb": 16384,
-            "disk_mb": 40960,
-            "timeout_seconds": 7200,
-        },
-        "allow_no_program": False,
-        "expires_at": "2026-12-01T00:00:00+00:00",
-    }
-
-
-def session_and_context():
-    session = {
-        "session_id": "session.1",
-        "revision": 1,
-        "context_id": "context.1",
-        "project_id": "project.rh",
-        "coordination_epoch": "epoch.1",
-        "canonical_baseline_sha256": SHA,
-        "program_revision": "program.theta@1",
-        "explicit_no_program": False,
-        "branch_id": "branch.theta",
-        "branch_revision": 1,
-        "strategy_id": "strategy.theta.1",
-        "strategy_revision": 1,
-        "mission_id": "mission.1",
-        "mission_revision": 1,
-        "authorization_id": "auth.child.2",
-        "authorization_revision": 2,
-        "control_revision": 2,
-        "requested_action": "execute_session",
-        "role": "independent_derivation",
-        "question": "derive the frozen candidate identity",
-        "output_contract_sha256": "d" * 64,
-        "planned_session_digest": "0" * 64,
-        "candidate_revisions": [{"candidate_id": "candidate.1", "revision": 1}],
-        "explicit_no_candidate": False,
-        "lifecycle": "active",
-        "attempt_refs": [],
-    }
-    session["planned_session_digest"] = session_plan_digest(session)
-    context = {
-        "context_id": "context.1",
-        "revision": 1,
-        "project_id": "project.rh",
-        "coordination_epoch": "epoch.1",
-        "canonical_baseline_sha256": SHA,
-        "program_revision": "program.theta@1",
-        "explicit_no_program": False,
-        "branch_id": "branch.theta",
-        "branch_revision": 1,
-        "strategy_id": "strategy.theta.1",
-        "strategy_revision": 1,
-        "mission_id": "mission.1",
-        "mission_revision": 1,
-        "planned_session_digest": session["planned_session_digest"],
-    }
-    return session, context
-
-
-def mission_bundle_document():
-    session, context = session_and_context()
-    return {
-        "schema_version": 1,
-        "kind": "research_mission_bundle",
-        "authority_class": "non_authoritative",
-        "coordination_mode": "synthetic_qualification",
-        "project_id": "project.rh",
-        "coordination_epoch": "epoch.1",
-        "evaluated_at": "2026-08-04T12:00:00+00:00",
-        "effective_authorization_id": "auth.child.2",
-        "authorizations": [root_authorization(), child_authorization()],
-        "missions": [
-            {
-                "mission_id": "mission.1",
-                "revision": 1,
-                "project_id": "project.rh",
-                "coordination_epoch": "epoch.1",
-                "authorization_id": "auth.child.2",
-                "control_revision": 2,
-                "lifecycle": "active",
-                "autonomous": True,
-                "effective": True,
-                "strategy_ids": ["strategy.theta.1"],
-            }
-        ],
-        "branches": [
-            {
-                "branch_id": "branch.theta",
-                "revision": 1,
-                "project_id": "project.rh",
-                "coordination_epoch": "epoch.1",
-                "current_strategy_id": "strategy.theta.1",
-                "current_disposition": "continue",
-                "disposition_actor_kind": "human",
-                "lifecycle": "active",
-            }
-        ],
-        "strategies": [
-            {
-                "strategy_id": "strategy.theta.1",
-                "revision": 1,
-                "mission_id": "mission.1",
-                "branch_id": "branch.theta",
-                "is_current": True,
-                "lifecycle": "active",
-            }
-        ],
-        "contexts": [context],
-        "sessions": [session],
-        "candidates": [
-            {
-                "candidate_id": "candidate.1",
-                "branch_id": "branch.theta",
-                "revision": 1,
-                "lifecycle": "active",
-            }
-        ],
-        "reservations": [
-            {
-                "reservation_id": f"reservation.{resource_kind}",
-                "session_id": "session.1",
-                "resource_kind": resource_kind,
-                "amount": amount,
-                "status": "reserved",
-                "attempt_id": None,
-            }
-            for resource_kind, amount in (
-                ("vcpu", 4),
-                ("memory_mb", 8192),
-                ("disk_mb", 20480),
-                ("timeout_seconds", 3600),
-                ("vcpu_hours", 4),
-            )
-        ],
-        "holds": [],
-        "attempt_references": [],
-        "settlements": [],
-    }
-
-
-def settled_mission_bundle_document():
-    document = mission_bundle_document()
-    attempt_id = "attempt.1"
-    result_digest = "e" * 64
-    semantic_digest = "f" * 64
-    document["sessions"][0]["attempt_refs"] = [attempt_id]
-    document["attempt_references"] = [
-        {
-            "attempt_id": attempt_id,
-            "session_id": "session.1",
-            "session_revision": 1,
-            "execution_intent_id": "intent.1",
-            "intent_sha256": "c" * 64,
-            "result_envelope_sha256": result_digest,
-            "semantic_intent_sha256": semantic_digest,
-            "input_artifact_sha256": "b" * 64,
-            "attempt_owner": "workstation_control",
-            "observed_lifecycle": "succeeded",
-        }
-    ]
-    reservation_ids = []
-    for reservation in document["reservations"]:
-        reservation["status"] = "settled"
-        reservation["attempt_id"] = attempt_id
-        reservation_ids.append(reservation["reservation_id"])
-    document["settlements"] = [
-        {
-            "settlement_id": "settlement.1",
-            "session_id": "session.1",
-            "reservation_ids": reservation_ids,
-            "attempt_id": attempt_id,
-            "execution_intent_id": "intent.1",
-            "coordination_epoch": "epoch.1",
-            "authorization_revision": 2,
-            "control_revision": 2,
-            "mission_revision": 1,
-            "strategy_revision": 1,
-            "branch_revision": 1,
-            "session_revision": 1,
-            "result_envelope_sha256": result_digest,
-            "outcome": "succeeded",
-            "semantic_intent_sha256": semantic_digest,
-        }
-    ]
-    return document
-
-
-def refresh_pair(session, context):
-    session["planned_session_digest"] = session_plan_digest(session)
-    context["planned_session_digest"] = session["planned_session_digest"]
-    for key in (
-        "project_id",
-        "coordination_epoch",
-        "canonical_baseline_sha256",
-        "program_revision",
-        "explicit_no_program",
-        "branch_id",
-        "branch_revision",
-        "strategy_id",
-        "strategy_revision",
-        "mission_id",
-        "mission_revision",
-    ):
-        context[key] = session[key]
+from research_core_test_support import (  # noqa: E402
+    child_authorization,
+    mission_bundle_document,
+    refresh_pair,
+    root_authorization,
+    session_and_context,
+    settled_mission_bundle_document,
+)
 
 
 class MissionModelTests(unittest.TestCase):

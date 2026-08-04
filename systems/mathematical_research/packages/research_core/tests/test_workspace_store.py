@@ -77,18 +77,21 @@ from research_core.workspace_store import (  # noqa: E402
     _issue_revision_command_authority,
 )
 from research_core.workspace_recovery import TakeoverPermit  # noqa: E402
-from test_workspace_commands import (  # noqa: E402
+from research_core.workspace_commands import (  # noqa: E402
     AlertClass,
     AlertEvent,
     AlertSummaryCode,
     CommandKind,
-    command as operator_command_fixture,
     prepare_alert_bundle,
-    state as operator_state_fixture,
     validate_command_against_state,
 )
-from test_mission_model import mission_bundle_document  # noqa: E402
-from test_attempt_contract import intent_document, result_document  # noqa: E402
+from research_core_test_support import (  # noqa: E402
+    intent_document,
+    mission_bundle_document,
+    operator_command as operator_command_fixture,
+    operator_state as operator_state_fixture,
+    result_document,
+)
 
 
 class WorkspaceStoreTests(unittest.TestCase):

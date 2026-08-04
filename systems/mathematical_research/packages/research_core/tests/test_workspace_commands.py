@@ -10,6 +10,8 @@ from pathlib import Path
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from research_core.workspace_commands import (  # noqa: E402
     AlertClass,
@@ -17,14 +19,9 @@ from research_core.workspace_commands import (  # noqa: E402
     AlertEvent,
     AlertSummaryCode,
     AuthenticatedPrincipal,
-    CommandClass,
-    CommandEnvelope,
     CommandKind,
     CommandValidation,
-    CommandTarget,
-    OpenHold,
     OperatorRole,
-    OperatorStateSnapshot,
     SensitiveContextCapability,
     SensitiveRecordReference,
     prepare_alert_bundle,
@@ -32,122 +29,18 @@ from research_core.workspace_commands import (  # noqa: E402
     should_emit_alert,
     validate_command_against_state,
 )
-
-
-DIGEST_A = "a" * 64
-DIGEST_B = "b" * 64
-DIGEST_C = "c" * 64
-DIGEST_D = "d" * 64
-TARGET = CommandTarget("mission", "mission:M1", 4)
-
-
-def authorization(*, child: bool = False) -> dict:
-    return {
-        "authorization_id": "authorization:child" if child else "authorization:root",
-        "project_id": "project:riemann_hypothesis",
-        "coordination_epoch": "epoch:inactive",
-        "authorization_revision": 2 if child else 1,
-        "control_revision": 2 if child else 1,
-        "mode": "restrictive_descendant" if child else "human_root",
-        "parent_authorization_id": "authorization:root" if child else None,
-        "human_approval_ref": None if child else "approval:human",
-        "allowed_program_ids": ["program:rh"],
-        "allowed_branch_ids": ["branch:B1"],
-        "allowed_actions": ["derive"],
-        "allowed_tools": ["python"],
-        "allowed_providers": [] if child else ["provider:local"],
-        "allowed_network_scopes": [],
-        "resource_ceilings": {"tokens": 50 if child else 100},
-        "allow_no_program": False,
-        "expires_at": "2026-08-05T00:00:00+00:00",
-    }
-
-
-PRINCIPAL = AuthenticatedPrincipal(
-    principal_id="principal:research operator",
-    role=OperatorRole.HUMAN_OWNER,
-    authentication_context_digest=DIGEST_D,
-    permitted_kinds=tuple(CommandKind),
+from research_core_test_support import (  # noqa: E402
+    DIGEST_A,
+    DIGEST_B,
+    DIGEST_C,
+    DIGEST_D,
+    PRINCIPAL,
+    operator_authorization as authorization,
+    operator_command as command,
+    operator_hold as hold,
+    operator_payload as payload,
+    operator_state as state,
 )
-
-
-def payload(kind: CommandKind) -> dict:
-    return {
-        CommandKind.READ_NOW: {},
-        CommandKind.READ_ATTENTION: {},
-        CommandKind.READ_DIGEST: {},
-        CommandKind.READ_CLOSEOUT: {},
-        CommandKind.READ_DRILLDOWN: {"drilldown_kind": "candidate_genealogy", "target_id": "candidate:C1"},
-        CommandKind.ACKNOWLEDGE_ALERT: {"alert_id": "alert:A1:item"},
-        CommandKind.HANDOFF_ALERT: {"alert_id": "alert:A1:item", "target_context_id": "context:review", "closure_digest": DIGEST_A, "authorization_digest": DIGEST_B},
-        CommandKind.PAUSE_AFTER_CHECKPOINT: {"checkpoint_id": "checkpoint:one", "reason_code": "operator_request"},
-        CommandKind.DRAIN_THEN_PAUSE: {"reason_code": "operator_request"},
-        CommandKind.STOP_NOW: {"reason_code": "safety_review"},
-        CommandKind.NARROW_SCOPE: {"reason_code": "scope_reduction"},
-        CommandKind.RESOLVE_A1_HOLD: {"hold_id": "hold:alert:A1:item", "alert_id": "alert:A1:item", "target_scope": ["candidate:C1"], "closure_digest": DIGEST_A, "review_context_id": "context:review", "resolution_authorization_digest": DIGEST_B},
-        CommandKind.RESOLVE_A2_HOLD: {"hold_id": "hold:alert:A2:item", "alert_id": "alert:A2:item", "target_scope": ["evidence:E1"], "closure_digest": DIGEST_A, "integrity_reconciliation_digest": DIGEST_C, "resolution_authorization_digest": DIGEST_B},
-        CommandKind.RESOLVE_B_HOLD: {"hold_id": "hold:alert:B:item", "alert_id": "alert:B:item", "target_scope": ["mission:M1"], "closure_digest": DIGEST_A, "option_id": "option:one", "resolution_authorization_digest": DIGEST_B},
-        CommandKind.RESUME: {"reason_code": "operator_request"},
-        CommandKind.SELECT_B_OPTION: {"alert_id": "alert:B:item", "hold_id": "hold:alert:B:item", "option_id": "option:one", "closure_digest": DIGEST_A},
-        CommandKind.REVISE_AUTHORIZATION: {"new_authorization_id": "authorization:next", "authorization_digest": DIGEST_B},
-        CommandKind.CLOSEOUT: {"disposition": "closed_no_result", "reason_code": "closeout"},
-    }[kind]
-
-
-def command(kind: CommandKind, **overrides) -> CommandEnvelope:
-    mutating = kind.mutates_workspace
-    values = {
-        "command_id": f"command:{kind.value}",
-        "principal": PRINCIPAL,
-        "kind": kind,
-        "project_id": "project:riemann_hypothesis",
-        "writer_epoch": 3,
-        "expected_project_commit": 8,
-        "expected_root_digest": DIGEST_A,
-        "canonical_authority_digest": DIGEST_B,
-        "source_view_digest": DIGEST_C if mutating else None,
-        "requested_effect": kind.value,
-        "mission_id": "mission:M1" if mutating else None,
-        "mission_revision": 4 if mutating else None,
-        "authorization_revision": 1 if mutating else None,
-        "control_revision": 1 if mutating else None,
-        "target": TARGET if mutating else None,
-        "restrictive_authorization": authorization(child=True) if kind.command_class is CommandClass.RESTRICTIVE else None,
-        "payload": payload(kind),
-    }
-    values.update(overrides)
-    return CommandEnvelope(**values)
-
-
-def hold(alert_class: AlertClass, suffix: str, scope: tuple[str, ...]) -> OpenHold:
-    return OpenHold(
-        hold_id=f"hold:alert:{alert_class.value}:{suffix}",
-        alert_id=f"alert:{alert_class.value}:{suffix}",
-        alert_class=alert_class,
-        target=TARGET,
-        scope=scope,
-        closure_digest=DIGEST_A,
-    )
-
-
-def state(*, holds: tuple[OpenHold, ...] = (), **overrides) -> OperatorStateSnapshot:
-    values = {
-        "project_id": "project:riemann_hypothesis",
-        "writer_epoch": 3,
-        "project_commit": 8,
-        "root_digest": DIGEST_A,
-        "canonical_authority_digest": DIGEST_B,
-        "mission_id": "mission:M1",
-        "mission_revision": 4,
-        "authorization_revision": 1,
-        "control_revision": 1,
-        "current_views": (DIGEST_C,),
-        "current_targets": (TARGET,),
-        "open_holds": holds,
-        "current_authorization": authorization(),
-    }
-    values.update(overrides)
-    return OperatorStateSnapshot(**values)
 
 
 class WorkspaceCommandTests(unittest.TestCase):

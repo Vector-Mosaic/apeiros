@@ -13,6 +13,8 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[5]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from research_core.attempt_contract import (  # noqa: E402
     ATTEMPT_RESULT_ENVELOPE_SCHEMA_REPO_PATH,
@@ -39,111 +41,11 @@ from research_core.mission_model import (  # noqa: E402
     settle_session_once,
     validate_mission_bundle,
 )
-from systems.mathematical_research.packages.research_core.tests.test_mission_model import (  # noqa: E402
+from research_core_test_support import (  # noqa: E402
+    intent_document,
     mission_bundle_document,
+    result_document,
 )
-
-
-def intent_document():
-    document = {
-        "schema_version": 1,
-        "kind": "research_session_execution_intent",
-        "adapter_state": "inactive",
-        "dispatch_authorized": False,
-        "coordination_mode": "campaign_v4_incumbent",
-        "intent_id": "intent.1",
-        "project_id": "project.rh",
-        "coordination_epoch": "epoch.1",
-        "mission_id": "mission.1",
-        "mission_revision": 1,
-        "authorization_revision": 2,
-        "control_revision": 2,
-        "strategy_id": "strategy.theta.1",
-        "strategy_revision": 1,
-        "branch_id": "branch.theta",
-        "branch_revision": 1,
-        "context_id": "context.1",
-        "context_revision": 1,
-        "session_id": "session.1",
-        "session_revision": 1,
-        "candidate_revisions": [{"candidate_id": "candidate.1", "revision": 1}],
-        "explicit_no_candidate": False,
-        "source_commit": "a" * 40,
-        "source_tree_sha256": "b" * 64,
-        "semantic_intent_sha256": "0" * 64,
-        "requested_action": "execute_session",
-        "role": "independent_derivation",
-        "question": "derive the frozen candidate identity",
-        "output_contract_sha256": "d" * 64,
-        "allowed_tools": ["python"],
-        "network_policy": "denied",
-        "network_allowlist": [],
-        "provider_profile": "remote-host.rh.research",
-        "resource_request": {
-            "vcpu": 4,
-            "memory_mb": 8192,
-            "disk_mb": 20480,
-            "timeout_seconds": 3600,
-        },
-        "cancellation_policy": {
-            "authorization_epoch_bound": True,
-            "on_mission_pause": "request_cancel",
-            "on_authorization_revoke": "request_cancel",
-        },
-        "result_schema_version": 1,
-        "created_at": "2026-08-04T12:00:00Z",
-        "mathematical_effect": "none",
-    }
-    document["semantic_intent_sha256"] = session_semantic_intent_digest(document)
-    return document
-
-
-def result_document(
-    *,
-    lifecycle="succeeded",
-    late=False,
-    attempt_id="attempt.1",
-    retry_of=None,
-    attempt_chain_id=None,
-    attempt_sequence=None,
-):
-    terminal = lifecycle in {"succeeded", "failed", "cancelled"}
-    if attempt_chain_id is None:
-        attempt_chain_id = retry_of or attempt_id
-    if attempt_sequence is None:
-        attempt_sequence = 2 if retry_of is not None else 1
-    return {
-        "schema_version": 1,
-        "kind": "research_attempt_result_envelope",
-        "attempt_owner": "workstation_control",
-        "attempt_id": attempt_id,
-        "attempt_chain_id": attempt_chain_id,
-        "attempt_sequence": attempt_sequence,
-        "execution_intent_id": "intent.1",
-        "session_id": "session.1",
-        "provider_attempt_ref": f"provider/{attempt_id}",
-        "lifecycle": lifecycle,
-        "terminal": terminal,
-        "late": late,
-        "unknown_effect": lifecycle == "unknown",
-        "input_artifact_sha256": "b" * 64,
-        "output_artifact_sha256": "f" * 64 if terminal else None,
-        "receipt_sha256": "1" * 64 if terminal else None,
-        "raw_measurement_refs": [
-            {
-                "kind": "telemetry",
-                "uri": f"workstation://attempts/{attempt_id}/telemetry",
-                "sha256": "2" * 64,
-            }
-        ],
-        "semantic_intent_sha256": intent_document()["semantic_intent_sha256"],
-        "retry_of_attempt_id": retry_of,
-        "started_at": "2026-08-04T12:01:00Z",
-        "finished_at": "2026-08-04T12:02:00Z" if terminal else None,
-        "settlement_state": "evidence_only" if late else "eligible" if terminal else "reserved",
-        "mathematical_effect": "none",
-        "strategy_effect": "none",
-    }
 
 
 class AttemptContractTests(unittest.TestCase):

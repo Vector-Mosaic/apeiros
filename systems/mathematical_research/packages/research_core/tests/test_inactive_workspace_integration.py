@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
 import subprocess
@@ -13,8 +14,11 @@ from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[5]
+TESTS_ROOT = Path(__file__).resolve().parent
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
+if str(TESTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(TESTS_ROOT))
 
 from research_core.admission_preparation import (  # noqa: E402
     prepare_admission_case,
@@ -84,16 +88,12 @@ from research_core.workspace_store import (  # noqa: E402
     WorkspaceStore,
     _issue_revision_command_authority,
 )
-from systems.mathematical_research.packages.research_core.tests.test_admission_preparation import (  # noqa: E402
-    canonical_before as admission_canonical_before,
-    case_document,
-)
-from systems.mathematical_research.packages.research_core.tests.test_attempt_contract import (  # noqa: E402
+from research_core_test_support import (  # noqa: E402
+    admission_canonical_before,
+    admission_case_document as case_document,
     intent_document,
-    result_document,
-)
-from systems.mathematical_research.packages.research_core.tests.test_mission_model import (  # noqa: E402
     mission_bundle_document,
+    result_document,
 )
 
 
@@ -406,6 +406,21 @@ def _persist_verified_evidence(
 
 
 class InactiveWorkspaceIntegrationTests(unittest.TestCase):
+    def test_test_modules_do_not_import_other_test_modules(self) -> None:
+        violations = []
+        for path in sorted(TESTS_ROOT.glob("test_*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                modules = []
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    modules.append(node.module)
+                elif isinstance(node, ast.Import):
+                    modules.extend(alias.name for alias in node.names)
+                for module in modules:
+                    if module.startswith("test_") or ".tests.test_" in module:
+                        violations.append(f"{path.name}:{node.lineno}:{module}")
+        self.assertEqual(violations, [])
+
     def _run_disposable_scenario(self, ordinal: int) -> dict[str, object]:
         source_commit = _current_commit()
         canonical_result = load_canonical_snapshot(

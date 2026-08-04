@@ -19,6 +19,8 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[5]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.attempt_contract import (  # noqa: E402
@@ -70,12 +72,10 @@ from research_core.workspace_store import (  # noqa: E402
     WorkspaceStore,
     _issue_revision_command_authority,
 )
-from systems.mathematical_research.packages.research_core.tests.test_attempt_contract import (  # noqa: E402
+from research_core_test_support import (  # noqa: E402
     intent_document,
-    result_document,
-)
-from systems.mathematical_research.packages.research_core.tests.test_mission_model import (  # noqa: E402
     mission_bundle_document,
+    result_document,
 )
 
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import sys
 import unittest
 from collections import UserDict
@@ -12,6 +11,8 @@ from pathlib import Path
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from research_core.admission_preparation import (  # noqa: E402
     AdmissionSimulation,
@@ -28,75 +29,10 @@ from research_core.evidence_store import (  # noqa: E402
     ClosureMember,
     ClosureReference,
 )
-from research_core.json_support import canonical_json_bytes  # noqa: E402
-from research_core.historical_replay import compare_json_pointer_delta  # noqa: E402
-
-
-def digest(value):
-    return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
-
-
-def ref(kind, identity, revision=1):
-    return {"kind": kind, "id": identity, "revision": revision}
-
-
-def canonical_before():
-    return {
-        "claims": [{"id": "claim.1", "status": "unproved"}],
-        "metadata": {"version": 1},
-    }
-
-
-def case_document():
-    before = canonical_before()
-    after = copy.deepcopy(before)
-    after["claims"][0]["status"] = "verified"
-    proposed = [item.to_mapping() for item in compare_json_pointer_delta(before, after)]
-    return {
-        "case_id": "admission.case.1",
-        "candidate_ref": ref("candidate", "candidate.rh.1"),
-        "author_ref": ref("author", "person.author.1"),
-        "exact_statement": "The frozen candidate establishes both required Hankel ladders.",
-        "hypotheses": ["canonical theta normalization", "audited source domain"],
-        "domain": "real test polynomials on the named dense core",
-        "normalization": "h(x)=xi(1/2+sqrt(x))/xi(1/2)",
-        "composition_path": ["candidate", "B0 and B1", "Stieltjes bridge", "RH"],
-        "circularity_analysis": "No zero expansion, RH, or target-equivalent premise is used.",
-        "prohibited_inputs": ["RH", "zeta-zero expansion"],
-        "counterexample_refs": [ref("counterexample", "CE-001")],
-        "source_refs": [ref("source", "theta-source")],
-        "non_inferences": ["finite diagnostics do not prove all-order positivity"],
-        "canonical_baseline_sha256": digest(before),
-        "full_rh_case": True,
-        "human_boundary_ref": "human.approval.rh.1",
-        "decision_authority_kind": "human",
-        "decision_authority_ref": ref("human", "person.decision.1"),
-        "mission_observer_refs": [ref("mission", "mission.1")],
-        "evidence_refs": [ref("evidence", "evidence.derivation.1")],
-        "review_bindings": [
-            {
-                "reviewer_ref": ref("reviewer", "reviewer.independent.1"),
-                "role": "blind_rederivation",
-                "evidence_refs": [ref("evidence", "evidence.derivation.1")],
-                "status": "accepted",
-            }
-        ],
-        "objections": [
-            {
-                "objection_id": "objection.1",
-                "raised_by_ref": ref("reviewer", "reviewer.adversarial.1"),
-                "statement": "check normalization",
-                "status": "resolved",
-                "resolution_ref": "evidence.normalization.1",
-            }
-        ],
-        "allowlisted_delta_pointers": ["/claims/@id=claim.1/status"],
-        "proposed_delta": proposed,
-        "expected_post_state_sha256": digest(after),
-        "simulation_adapter_id": INCUMBENT_ADMISSION_ADAPTER_ID,
-        "simulation_adapter_version": INCUMBENT_ADMISSION_ADAPTER_VERSION,
-        "simulation_adapter_sha256": INCUMBENT_ADMISSION_ADAPTER_SHA256,
-    }
+from research_core_test_support import (  # noqa: E402
+    admission_canonical_before as canonical_before,
+    admission_case_document as case_document,
+)
 
 
 class AdmissionPreparationTests(unittest.TestCase):
