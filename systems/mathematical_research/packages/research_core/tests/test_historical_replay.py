@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -62,10 +63,27 @@ def _refresh_slice_digest(item: dict) -> None:
     item["slice_sha256"] = hashlib.sha256(raw).hexdigest()
 
 
+def _git_objects_are_available(root: Path) -> bool:
+    """Return whether this checkout can independently read bound Git objects."""
+
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == b"true"
+
+
 class HistoricalReplayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.manifest = _load_json(MANIFEST_PATH)
+        cls.git_objects_available = _git_objects_are_available(REPO_ROOT)
         cls.before_raw = (FIXTURE_DIR / "campaign_015_pre_state.json").read_bytes()
         cls.after_raw = (FIXTURE_DIR / "campaign_015_post_state.json").read_bytes()
         cls.before = json.loads(cls.before_raw.decode("utf-8"))
@@ -74,7 +92,7 @@ class HistoricalReplayTests(unittest.TestCase):
     def _run_mutated_case(self, filename: str, mutate) -> object:
         payload = _load_json(FIXTURE_DIR / filename)
         mutate(payload)
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT / "artifacts") as directory:
             path = Path(directory) / filename
             path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
@@ -107,11 +125,25 @@ class HistoricalReplayTests(unittest.TestCase):
         )
         self.assertEqual(first.metrics["case_count"], 6)
         self.assertEqual(first.metrics["slice_count"], 22)
-        self.assertEqual(first.metrics["git_objects_checked"], 11)
+        self.assertEqual(
+            first.metrics["git_objects_checked"],
+            11 if self.git_objects_available else 0,
+        )
         self.assertEqual(first.mathematical_effect, "none")
         for result in first.value.cases.values():
             self.assertEqual(result.source_class, SourceClass.HISTORICAL_FIXTURE)
             self.assertTrue(result.missing_metadata_disclosures)
+
+    def test_exact_source_archive_without_git_objects_uses_bound_fixture_bytes(
+        self,
+    ) -> None:
+        before_live = STATE_PATH.read_bytes()
+        with patch.object(historical_replay_module, "_git_blob", return_value=None):
+            operation = replay_historical_fixtures(REPO_ROOT)
+        self.assertTrue(operation.ok, operation.failure)
+        self.assertEqual(operation.metrics["git_objects_checked"], 0)
+        self.assertEqual(before_live, STATE_PATH.read_bytes())
+        self.assertEqual(operation.mathematical_effect, "none")
 
     def test_case_projections_preserve_exact_scopes_and_non_inferences(self) -> None:
         operation = replay_historical_fixtures(REPO_ROOT)
@@ -256,6 +288,10 @@ class HistoricalReplayTests(unittest.TestCase):
         self.assertEqual(schema.failure.code, "historical_source_schema_mismatch")
 
     def test_declared_git_objects_and_exact_provenance_are_enforced(self) -> None:
+        if not self.git_objects_available:
+            self.skipTest(
+                "exact-source archives use committed byte-bound fixtures without Git objects"
+            )
         nonexistent_commit = self._run_mutated_case(
             "replay_case_c05.json",
             lambda payload: payload["source_bindings"]["current_state"].update(
@@ -292,7 +328,7 @@ class HistoricalReplayTests(unittest.TestCase):
         manifest["schema_v1_source"]["source_commit"] = (
             "0000000000000000000000000000000000000000"
         )
-        with tempfile.TemporaryDirectory(dir=FIXTURE_DIR) as directory:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT / "artifacts") as directory:
             path = Path(directory) / "manifest.json"
             path.write_text(
                 json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
@@ -413,7 +449,9 @@ class HistoricalReplayTests(unittest.TestCase):
             with self.subTest(label=label):
                 mutated = copy.deepcopy(self.after)
                 mutate_after(mutated)
-                with tempfile.TemporaryDirectory(dir=REPO_ROOT) as directory:
+                with tempfile.TemporaryDirectory(
+                    dir=REPO_ROOT / "artifacts"
+                ) as directory:
                     root = Path(directory)
                     before_path = root / "before.json"
                     after_path = root / "after.json"
@@ -437,7 +475,7 @@ class HistoricalReplayTests(unittest.TestCase):
         # an unallowlisted DAG change.
         mutated = copy.deepcopy(self.after)
         mutated["dag"]["nodes"][0]["status"] = "closed"
-        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as directory:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT / "artifacts") as directory:
             root = Path(directory)
             before_path = root / "before.json"
             after_path = root / "after.json"
@@ -485,7 +523,7 @@ class HistoricalReplayTests(unittest.TestCase):
         self.assertFalse(direct.ok)
         self.assertEqual(direct.failure.code, "shadow_admission_incomplete_state")
 
-        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as directory:
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT / "artifacts") as directory:
             root = Path(directory)
             before_path = root / "before.json"
             after_path = root / "after.json"
