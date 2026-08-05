@@ -104,6 +104,42 @@ class WorkspaceCommandTests(unittest.TestCase):
         self.assertEqual(result.remaining_hold_ids, (open_hold.hold_id,))
         self.assertFalse(result.writer_authority_granted)
 
+    def test_acknowledgement_handoff_admission_and_hold_resolution_are_distinct(self) -> None:
+        open_hold = hold(AlertClass.A1, "item", ("candidate:C1",))
+        held_state = state(holds=(open_hold,))
+
+        acknowledgement = validate_command_against_state(
+            command(CommandKind.ACKNOWLEDGE_ALERT), state=held_state
+        )
+        self.assertTrue(acknowledgement.accepted)
+        self.assertIsNone(acknowledgement.resolved_hold_id)
+        self.assertEqual(acknowledgement.remaining_hold_ids, (open_hold.hold_id,))
+
+        handoff_while_held = validate_command_against_state(
+            command(CommandKind.HANDOFF_ALERT), state=held_state
+        )
+        self.assertFalse(handoff_while_held.accepted)
+        self.assertEqual(handoff_while_held.reason_code, "blocking_hold_open")
+        self.assertIsNone(handoff_while_held.resolved_hold_id)
+        self.assertEqual(handoff_while_held.remaining_hold_ids, (open_hold.hold_id,))
+
+        resolved = validate_command_against_state(
+            command(CommandKind.RESOLVE_A1_HOLD), state=held_state
+        )
+        self.assertTrue(resolved.accepted)
+        self.assertEqual(resolved.resolved_hold_id, open_hold.hold_id)
+        self.assertEqual(resolved.remaining_hold_ids, ())
+
+        handoff_after_resolution = validate_command_against_state(
+            command(CommandKind.HANDOFF_ALERT), state=state()
+        )
+        self.assertTrue(handoff_after_resolution.accepted)
+        self.assertIsNone(handoff_after_resolution.resolved_hold_id)
+        self.assertFalse(handoff_after_resolution.writer_authority_granted)
+        for forbidden in ("admission", "publish"):
+            with self.assertRaises(ValueError):
+                CommandKind(forbidden)
+
     def test_state_snapshot_blocks_every_stale_binding_and_never_authorizes(self) -> None:
         for field, value, reason in (
             ("writer_epoch", 9, "stale_writer_epoch"),
@@ -156,7 +192,14 @@ class WorkspaceCommandTests(unittest.TestCase):
         wrong_class["hold_id"] = a2.hold_id
         wrong_class["alert_id"] = a2.alert_id
         wrong_class["target_scope"] = list(a2.scope)
-        mismatch = validate_command_against_state(command(CommandKind.RESOLVE_A1_HOLD, payload=wrong_class), state=state(holds=(a2,)))
+        mismatch = validate_command_against_state(
+            command(
+                CommandKind.RESOLVE_A1_HOLD,
+                payload=wrong_class,
+                target=a2.target,
+            ),
+            state=state(holds=(a2,)),
+        )
         self.assertEqual(mismatch.reason_code, "hold_resolution_binding_mismatch")
 
         for alert_class, kind, command_payload in (
@@ -215,6 +258,20 @@ class WorkspaceCommandTests(unittest.TestCase):
             dependency_scope=("candidate:C1",),
         )
         self.assertIn(event.project_id, widened.event.scope)
+
+    def test_alert_class_requires_its_exact_summary_semantics(self) -> None:
+        with self.assertRaisesRegex(ValueError, "safe-summary code do not match"):
+            prepare_alert_bundle(
+                AlertEvent(
+                    alert_id="alert:A1:mislabeled",
+                    alert_class=AlertClass.A1,
+                    project_id="project:riemann_hypothesis",
+                    trigger_digest=DIGEST_A,
+                    scope=("candidate:C1",),
+                    summary_code=AlertSummaryCode.DIAGNOSTIC_RECORDED,
+                    closure_digest=DIGEST_B,
+                )
+            )
 
     def test_validation_and_alert_bundle_are_evaluator_issued_and_tamper_evident(self) -> None:
         issued = validate_command_against_state(

@@ -31,6 +31,7 @@ Canonical contracts and operating rules:
 - `docs/systems/mathematical_research/Operations/Research_Protocol.md`
 - `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md`
 - `docs/systems/mathematical_research/Reference_Model_Qualification.md`
+- `docs/systems/mathematical_research/Subsystems/research_workspace/INDEX.md`
 
 The reference-model APIs are package-only during Gate A qualification. They
 write no live workbench, canonical state, campaign slot, or proof receipt and
@@ -46,6 +47,25 @@ caller-supplied disposable roots. It has no configured live root, external
 principal authenticator, native Workstation Attempt adapter, Mission dispatch,
 provider action, Campaign mutation, canonical write, publication path, or
 mathematical effect.
+
+Mission authorization and operational control use separate monotone revision
+axes: an authorization carries its issuance floor, while atomic Session
+creation binds the pre-transition control head and advances the Mission head.
+Operator presentation consumes only an exact process-issued store snapshot
+bound to the project, commit, root, canonical authority, and writer epoch.
+Offline migrations execute side-by-side from a verified backup, reconcile hard
+crashes only from exact source or exact committed-target state, and never
+select a live root. Observability is an injected safe-metadata boundary with a
+no-op default; sink failure cannot influence workspace authority.
+
+Alert origination uses a separate exact-bundle transaction. Acknowledgement is
+an immutable non-resolving record, while hold resolution is rechecked against
+persisted class/event/scope/closure/target state and A2 precedence. Historical
+Campaign-v4 replay accepts only a strict corpus whose bytes match the caller's
+expected SHA-256; it has no live authority. Admission APIs only prepare,
+simulate on disposable bytes, and rebind an incumbent result. They do not
+implement the full semantic Admission gate, automatically classify A1
+mathematical strength, or issue a verdict.
 
 The `WORKSPACE-INACTIVE` verification target owns the integrated disposable-root
 qualification. Until its final exact-commit receipt is recorded, the

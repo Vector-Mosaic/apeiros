@@ -14,10 +14,13 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from research_core.mission_model import (  # noqa: E402
+    MissionFenceReason,
     MissionStateTransitionCertificate,
     MissionTransitionKind,
     activate_planned_session,
+    apply_atomic_session_creation,
     close_mission,
+    fence_mission,
     issue_mission_state_transition,
     restrictive_subset_failure,
     validate_atomic_session_creation,
@@ -28,10 +31,13 @@ from research_core.research_model import deep_thaw  # noqa: E402
 from research_core_test_support import (  # noqa: E402
     child_authorization,
     mission_bundle_document,
+    multi_scope_mission_bundle_document,
+    planned_session_creation_payload,
     refresh_pair,
     root_authorization,
     session_and_context,
     settled_mission_bundle_document,
+    successor_mission_control_document,
 )
 
 
@@ -62,6 +68,52 @@ class MissionModelTests(unittest.TestCase):
             "mission_authorization_expansion",
         )
 
+    def test_human_expansion_requires_exact_justin_approval_reference(self) -> None:
+        document = mission_bundle_document()
+        expansion = root_authorization()
+        expansion.update(
+            {
+                "authorization_id": "auth.expansion.2",
+                "authorization_revision": 2,
+                "control_revision": 2,
+                "mode": "human_expansion",
+                "parent_authorization_id": "auth.root.1",
+                "human_approval_ref": "approval.research operator.expansion.2",
+            }
+        )
+        child = copy.deepcopy(document["authorizations"][1])
+        child.update(
+            {
+                "authorization_id": "auth.child.3",
+                "authorization_revision": 3,
+                "control_revision": 3,
+                "parent_authorization_id": "auth.expansion.2",
+            }
+        )
+        document["authorizations"] = [document["authorizations"][0], expansion, child]
+        document["effective_authorization_id"] = "auth.child.3"
+        document["missions"][0].update(
+            {"authorization_id": "auth.child.3", "control_revision": 3}
+        )
+        document["sessions"][0].update(
+            {
+                "authorization_id": "auth.child.3",
+                "authorization_revision": 3,
+                "control_revision": 3,
+            }
+        )
+        refresh_pair(document["sessions"][0], document["contexts"][0])
+        accepted = validate_mission_bundle(document)
+        self.assertTrue(accepted.ok, accepted.failure)
+
+        missing_justin = copy.deepcopy(document)
+        missing_justin["authorizations"][1]["human_approval_ref"] = (
+            "approval.human.expansion.2"
+        )
+        rejected = validate_mission_bundle(missing_justin)
+        self.assertFalse(rejected.ok)
+        self.assertEqual(rejected.failure.code, "mission_authorization_invalid")
+
     def test_effective_mission_strategy_and_disposition_invariants(self) -> None:
         document = mission_bundle_document()
         duplicate = copy.deepcopy(document["missions"][0])
@@ -77,6 +129,52 @@ class MissionModelTests(unittest.TestCase):
         result = validate_mission_bundle(document)
         self.assertFalse(result.ok)
         self.assertEqual(result.failure.code, "mission_authority_violation")
+
+    def test_one_mission_spans_multiple_authorized_programs_branches_and_sessions(self) -> None:
+        result = validate_mission_bundle(multi_scope_mission_bundle_document())
+        self.assertTrue(result.ok, result.failure)
+        self.assertEqual(result.metrics["mission_count"], 1)
+        self.assertEqual(result.metrics["session_count"], 2)
+        bundle = result.value.document
+        self.assertEqual(
+            set(bundle["missions"][0]["strategy_ids"]),
+            {"strategy.theta.1", "strategy.spectral.1"},
+        )
+        self.assertEqual(
+            {item["program_revision"] for item in bundle["sessions"]},
+            {"program.theta@1", "program.spectral@1"},
+        )
+        self.assertEqual(
+            {item["branch_id"] for item in bundle["sessions"]},
+            {"branch.theta", "branch.spectral"},
+        )
+        self.assertTrue(all(item["mission_id"] == "mission.1" for item in bundle["sessions"]))
+
+    def test_strategy_currentness_and_cross_branch_adversaries_fail(self) -> None:
+        duplicate_current = multi_scope_mission_bundle_document()
+        duplicate = copy.deepcopy(duplicate_current["strategies"][0])
+        duplicate["strategy_id"] = "strategy.theta.duplicate"
+        duplicate_current["strategies"].append(duplicate)
+        duplicate_current["missions"][0]["strategy_ids"].append(
+            "strategy.theta.duplicate"
+        )
+        result = validate_mission_bundle(duplicate_current)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure.code, "mission_topology_invalid")
+        self.assertEqual(
+            result.failure.location,
+            "mission_bundle.branches[0].current_strategy_id",
+        )
+
+        cross_branch = multi_scope_mission_bundle_document()
+        cross_branch["branches"][1]["current_strategy_id"] = "strategy.theta.1"
+        result = validate_mission_bundle(cross_branch)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure.code, "mission_topology_invalid")
+        self.assertEqual(
+            result.failure.location,
+            "mission_bundle.branches[1].current_strategy_id",
+        )
 
     def test_effective_authorization_expiry_scope_and_aggregate_ceilings(self) -> None:
         document = mission_bundle_document()
@@ -153,6 +251,96 @@ class MissionModelTests(unittest.TestCase):
         broken["session"]["candidate_revisions"] = []
         result = validate_atomic_session_creation(broken)
         self.assertFalse(result.ok)
+
+    def test_authorization_control_revision_is_an_issuance_floor(self) -> None:
+        below_floor = mission_bundle_document()
+        below_floor["missions"][0]["control_revision"] = 1
+        rejected = validate_mission_bundle(below_floor)
+        self.assertFalse(rejected.ok)
+        self.assertEqual(rejected.failure.code, "mission_stale_control")
+        self.assertEqual(
+            rejected.failure.location,
+            "mission_bundle.missions[0].control_revision",
+        )
+
+        above_floor = mission_bundle_document()
+        above_floor["missions"][0]["control_revision"] = 3
+        accepted = validate_mission_bundle(above_floor)
+        self.assertTrue(accepted.ok, accepted.failure)
+        self.assertEqual(
+            accepted.value.document["authorizations"][1]["control_revision"], 2
+        )
+        self.assertEqual(
+            accepted.value.document["missions"][0]["control_revision"], 3
+        )
+        self.assertEqual(
+            accepted.value.document["sessions"][0]["control_revision"], 2
+        )
+
+    def test_atomic_reservations_compete_at_one_control_head_and_advance_once(self) -> None:
+        document = mission_bundle_document()
+        document["authorizations"][1]["resource_ceilings"]["session_count"] = 3
+        base = validate_mission_bundle(document).value
+        self.assertEqual(base.document["missions"][0]["control_revision"], 2)
+
+        payload_a = planned_session_creation_payload(
+            "control-a", control_revision=2
+        )
+        payload_b = planned_session_creation_payload(
+            "control-b", control_revision=2
+        )
+        creation_a = validate_atomic_session_creation(payload_a, existing=base)
+        creation_b = validate_atomic_session_creation(payload_b, existing=base)
+        self.assertTrue(creation_a.ok, creation_a.failure)
+        self.assertTrue(creation_b.ok, creation_b.failure)
+
+        winner = apply_atomic_session_creation(base, creation_a.value)
+        self.assertTrue(winner.ok, winner.failure)
+        self.assertEqual(
+            winner.value.document["missions"][0]["control_revision"], 3
+        )
+        winner_session = next(
+            item
+            for item in winner.value.document["sessions"]
+            if item["session_id"] == "session.control-a"
+        )
+        self.assertEqual(winner_session["control_revision"], 2)
+        self.assertEqual(
+            winner.metrics["mission_control_revision_before"], 2
+        )
+        self.assertEqual(
+            winner.metrics["mission_control_revision_after"], 3
+        )
+
+        replay = apply_atomic_session_creation(winner.value, creation_a.value)
+        self.assertFalse(replay.ok)
+        self.assertEqual(replay.failure.code, "mission_identity_collision")
+        stale_competitor = validate_atomic_session_creation(
+            payload_b, existing=winner.value
+        )
+        self.assertFalse(stale_competitor.ok)
+        self.assertEqual(stale_competitor.failure.code, "mission_stale_control")
+
+        payload_c = planned_session_creation_payload(
+            "control-c", control_revision=3
+        )
+        creation_c = validate_atomic_session_creation(
+            payload_c, existing=winner.value
+        )
+        self.assertTrue(creation_c.ok, creation_c.failure)
+        advanced = apply_atomic_session_creation(winner.value, creation_c.value)
+        self.assertTrue(advanced.ok, advanced.failure)
+        self.assertEqual(
+            advanced.value.document["missions"][0]["control_revision"], 4
+        )
+        session_controls = {
+            item["session_id"]: item["control_revision"]
+            for item in advanced.value.document["sessions"]
+        }
+        self.assertEqual(session_controls["session.1"], 2)
+        self.assertEqual(session_controls["session.control-a"], 2)
+        self.assertEqual(session_controls["session.control-c"], 3)
+        self.assertNotIn("control_revision", payload_c["context"])
 
     def test_planned_session_requires_explicit_activation_transition(self) -> None:
         document = mission_bundle_document()
@@ -263,6 +451,156 @@ class MissionModelTests(unittest.TestCase):
         self.assertEqual(
             revalidated.value.document["sessions"][0]["mission_revision"], 1
         )
+
+    def test_reasoned_mission_fences_are_terminal_and_preserve_research(self) -> None:
+        before = validate_mission_bundle(mission_bundle_document()).value
+        before_branches = deep_thaw(before.document["branches"])
+        before_candidates = deep_thaw(before.document["candidates"])
+        cases = {
+            MissionFenceReason.REVOKED: "2026-08-04T12:02:00+00:00",
+            MissionFenceReason.SUPERSEDED: "2026-08-04T12:02:00+00:00",
+            MissionFenceReason.EXPIRED: "2026-12-01T00:00:00+00:00",
+        }
+        for reason, effective_at in cases.items():
+            with self.subTest(reason=reason.value):
+                fenced = fence_mission(
+                    before,
+                    "mission.1",
+                    expected_mission_revision=1,
+                    reason=reason,
+                    effective_at=effective_at,
+                )
+                self.assertTrue(fenced.ok, fenced.failure)
+                after = fenced.value
+                mission = after.document["missions"][0]
+                self.assertEqual(mission["lifecycle"], "held")
+                self.assertEqual(mission["fence_reason"], reason.value)
+                self.assertEqual(mission["fenced_at"], effective_at)
+                self.assertFalse(mission["effective"])
+                self.assertEqual(mission["control_revision"], 3)
+                self.assertEqual(
+                    fenced.metrics["mission_control_revision_before"], 2
+                )
+                self.assertEqual(
+                    fenced.metrics["mission_control_revision_after"], 3
+                )
+                self.assertTrue(
+                    all(item["lifecycle"] == "held" for item in after.document["sessions"])
+                )
+                self.assertTrue(
+                    all(
+                        item["control_revision"] == 2
+                        for item in after.document["sessions"]
+                    )
+                )
+                self.assertTrue(
+                    all(item["status"] == "held" for item in after.document["reservations"])
+                )
+                self.assertTrue(
+                    all(item["status"] == "active" for item in after.document["holds"])
+                )
+                self.assertEqual(deep_thaw(after.document["branches"]), before_branches)
+                self.assertEqual(deep_thaw(after.document["candidates"]), before_candidates)
+
+                replay = fence_mission(
+                    after,
+                    "mission.1",
+                    expected_mission_revision=1,
+                    reason=reason,
+                    effective_at=effective_at,
+                )
+                self.assertFalse(replay.ok)
+                self.assertEqual(replay.failure.code, "mission_lifecycle_invalid")
+                stale = fence_mission(
+                    before,
+                    "mission.1",
+                    expected_mission_revision=2,
+                    reason=reason,
+                    effective_at=effective_at,
+                )
+                self.assertFalse(stale.ok)
+                self.assertEqual(stale.failure.code, "mission_stale_control")
+
+                issued = issue_mission_state_transition(
+                    before,
+                    after,
+                    transition_kind=MissionTransitionKind.FENCE_MISSION,
+                    parameters={
+                        "mission_id": "mission.1",
+                        "expected_mission_revision": 1,
+                        "reason": reason.value,
+                        "effective_at": effective_at,
+                    },
+                )
+                self.assertTrue(issued.ok, issued.failure)
+                issued.value.verify_issued()
+                self.assertEqual(issued.value.mathematical_effect, "none")
+
+    def test_expiry_fence_requires_the_actual_authorization_boundary(self) -> None:
+        before = validate_mission_bundle(mission_bundle_document()).value
+        early = fence_mission(
+            before,
+            "mission.1",
+            expected_mission_revision=1,
+            reason=MissionFenceReason.EXPIRED,
+            effective_at="2026-11-30T23:59:59+00:00",
+        )
+        self.assertFalse(early.ok)
+        self.assertEqual(early.failure.code, "mission_fence_invalid")
+
+    def test_held_history_can_coexist_with_one_effective_successor_mission(self) -> None:
+        active = validate_mission_bundle(mission_bundle_document()).value
+        fenced = fence_mission(
+            active,
+            "mission.1",
+            expected_mission_revision=1,
+            reason=MissionFenceReason.REVOKED,
+            effective_at="2026-08-04T12:03:00+00:00",
+        )
+        self.assertTrue(fenced.ok, fenced.failure)
+
+        successor_document = successor_mission_control_document(
+            deep_thaw(fenced.value.document)
+        )
+        accepted = validate_mission_bundle(successor_document)
+        self.assertTrue(accepted.ok, accepted.failure)
+        missions = {
+            item["mission_id"]: item for item in accepted.value.document["missions"]
+        }
+        self.assertEqual(missions["mission.1"]["lifecycle"], "held")
+        self.assertFalse(missions["mission.1"]["effective"])
+        self.assertEqual(missions["mission.1"]["control_revision"], 3)
+        self.assertEqual(missions["mission.2"]["lifecycle"], "active")
+        self.assertTrue(missions["mission.2"]["effective"])
+        self.assertEqual(missions["mission.2"]["control_revision"], 3)
+        self.assertEqual(
+            sum(
+                item["autonomous"] and item["effective"]
+                for item in accepted.value.document["missions"]
+            ),
+            1,
+        )
+        held_session = accepted.value.document["sessions"][0]
+        self.assertEqual(held_session["authorization_id"], "auth.child.2")
+        self.assertEqual(held_session["strategy_id"], "strategy.theta.1")
+        self.assertEqual(held_session["branch_revision"], 1)
+        self.assertEqual(held_session["control_revision"], 2)
+        self.assertEqual(accepted.value.document["branches"][0]["revision"], 2)
+
+    def test_fence_reason_and_timestamp_are_an_immutable_pair(self) -> None:
+        missing_time = mission_bundle_document()
+        missing_time["missions"][0]["lifecycle"] = "held"
+        missing_time["missions"][0]["effective"] = False
+        missing_time["missions"][0]["fence_reason"] = "revoked"
+        result = validate_mission_bundle(missing_time)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure.code, "mission_contract_invalid")
+
+        stray_time = mission_bundle_document()
+        stray_time["missions"][0]["fenced_at"] = "2026-08-04T12:00:30+00:00"
+        result = validate_mission_bundle(stray_time)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure.code, "mission_contract_invalid")
 
     def test_settled_reservation_requires_a_bound_settlement_record(self) -> None:
         document = mission_bundle_document()

@@ -36,15 +36,22 @@ from research_core.json_support import (  # noqa: E402
     loads_strict_json_object,
 )
 from research_core.mission_model import (  # noqa: E402
+    MissionFenceReason,
+    apply_atomic_session_creation,
     append_workstation_attempt_reference,
     close_mission,
+    fence_mission,
     settle_session_once,
+    validate_atomic_session_creation,
     validate_mission_bundle,
 )
+from research_core.research_model import deep_thaw  # noqa: E402
 from research_core_test_support import (  # noqa: E402
     intent_document,
     mission_bundle_document,
+    planned_session_creation_payload,
     result_document,
+    successor_mission_control_document,
 )
 
 
@@ -147,6 +154,34 @@ class AttemptContractTests(unittest.TestCase):
         self.assertFalse(blocked.ok)
         self.assertEqual(blocked.failure.code, "attempt_reservation_incomplete")
 
+    def test_later_unrelated_reservation_does_not_stale_frozen_intent(self) -> None:
+        intent = validate_session_execution_intent(
+            intent_document(), repo_root=REPO_ROOT
+        ).value
+        document = mission_bundle_document()
+        document["authorizations"][1]["resource_ceilings"]["session_count"] = 2
+        base = validate_mission_bundle(document).value
+        creation = validate_atomic_session_creation(
+            planned_session_creation_payload(
+                "unrelated-control", control_revision=2
+            ),
+            existing=base,
+        )
+        self.assertTrue(creation.ok, creation.failure)
+        advanced = apply_atomic_session_creation(base, creation.value)
+        self.assertTrue(advanced.ok, advanced.failure)
+        self.assertEqual(
+            advanced.value.document["missions"][0]["control_revision"], 3
+        )
+        original_session = next(
+            item
+            for item in advanced.value.document["sessions"]
+            if item["session_id"] == "session.1"
+        )
+        self.assertEqual(original_session["control_revision"], 2)
+        still_valid = validate_intent_against_mission(intent, advanced.value)
+        self.assertTrue(still_valid.ok, still_valid.failure)
+
     def test_authorization_expiry_is_derived_from_exact_timestamps(self) -> None:
         mission = validate_mission_bundle(mission_bundle_document()).value
         expired_intent_document = intent_document()
@@ -160,6 +195,55 @@ class AttemptContractTests(unittest.TestCase):
         blocked = validate_intent_against_mission(expired_intent, mission)
         self.assertFalse(blocked.ok)
         self.assertEqual(blocked.failure.code, "attempt_authorization_expired")
+
+    def test_old_coordination_epoch_result_cannot_advance_current_strategy(self) -> None:
+        old_document = intent_document()
+        old_document["coordination_epoch"] = "epoch.0"
+        old_document["semantic_intent_sha256"] = session_semantic_intent_digest(
+            old_document
+        )
+        old_intent = validate_session_execution_intent(
+            old_document, repo_root=REPO_ROOT
+        )
+        self.assertTrue(old_intent.ok, old_intent.failure)
+
+        old_result_document = result_document()
+        old_result_document["semantic_intent_sha256"] = old_document[
+            "semantic_intent_sha256"
+        ]
+        old_result = validate_attempt_result_envelope(
+            old_result_document,
+            repo_root=REPO_ROOT,
+            intent=old_intent.value,
+        )
+        self.assertTrue(old_result.ok, old_result.failure)
+        self.assertEqual(old_result.value.document["mathematical_effect"], "none")
+        self.assertEqual(old_result.value.document["strategy_effect"], "none")
+
+        mission = validate_mission_bundle(mission_bundle_document()).value
+        before_digest = mission.digest_sha256
+        timed = validate_attempt_timing_against_mission(
+            old_intent.value, old_result.value, mission
+        )
+        self.assertFalse(timed.ok)
+        self.assertEqual(timed.failure.code, "attempt_settlement_stale")
+        bound = append_workstation_attempt_reference(
+            mission, old_intent.value, old_result.value
+        )
+        self.assertFalse(bound.ok)
+        self.assertEqual(bound.failure.code, "attempt_mission_scope_invalid")
+        settled = settle_session_once(
+            mission,
+            old_intent.value,
+            old_result.value,
+            settlement_id="settlement.old.epoch",
+            reservation_ids=[
+                item["reservation_id"] for item in mission.document["reservations"]
+            ],
+        )
+        self.assertFalse(settled.ok)
+        self.assertEqual(settled.failure.code, "attempt_settlement_stale")
+        self.assertEqual(mission.digest_sha256, before_digest)
 
         intent = validate_session_execution_intent(
             intent_document(), repo_root=REPO_ROOT
@@ -281,6 +365,229 @@ class AttemptContractTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.failure.code, "attempt_late_result_invalid")
 
+    def test_post_revocation_result_is_evidence_only_and_cannot_restore_authority(self) -> None:
+        intent = validate_session_execution_intent(
+            intent_document(), repo_root=REPO_ROOT
+        ).value
+        active = validate_mission_bundle(mission_bundle_document()).value
+        revoked = fence_mission(
+            active,
+            "mission.1",
+            expected_mission_revision=1,
+            reason=MissionFenceReason.REVOKED,
+            effective_at="2026-08-04T12:00:30+00:00",
+        )
+        self.assertTrue(revoked.ok, revoked.failure)
+
+        forward = validate_intent_against_mission(intent, revoked.value)
+        self.assertFalse(forward.ok)
+        self.assertEqual(forward.failure.code, "attempt_mission_scope_invalid")
+
+        late_document = result_document(late=True)
+        late_document["started_at"] = "2026-08-04T12:00:00Z"
+        late_document["finished_at"] = "2026-08-04T12:01:00Z"
+        late = validate_attempt_result_envelope(
+            late_document, repo_root=REPO_ROOT, intent=intent
+        )
+        self.assertTrue(late.ok, late.failure)
+        timed = validate_attempt_timing_against_mission(
+            intent, late.value, revoked.value
+        )
+        self.assertTrue(timed.ok, timed.failure)
+        inbox = inactive_inbox_record(late.value)
+        self.assertEqual(inbox.semantic_settlement, "evidence_only")
+        self.assertEqual(late.value.document["strategy_effect"], "none")
+
+        bound = append_workstation_attempt_reference(
+            revoked.value, intent, late.value
+        )
+        self.assertTrue(bound.ok, bound.failure)
+        settlement = settle_session_once(
+            bound.value,
+            intent,
+            late.value,
+            settlement_id="settlement.late.revoked",
+            reservation_ids=[
+                item["reservation_id"] for item in bound.value.document["reservations"]
+            ],
+        )
+        self.assertFalse(settlement.ok)
+        self.assertEqual(settlement.failure.code, "attempt_settlement_invalid")
+
+    def test_on_time_attempt_can_be_ingested_and_settled_after_mission_fence(self) -> None:
+        intent = validate_session_execution_intent(
+            intent_document(), repo_root=REPO_ROOT
+        ).value
+        result = validate_attempt_result_envelope(
+            result_document(), repo_root=REPO_ROOT, intent=intent
+        ).value
+        active = validate_mission_bundle(mission_bundle_document()).value
+        fenced = fence_mission(
+            active,
+            "mission.1",
+            expected_mission_revision=1,
+            reason=MissionFenceReason.REVOKED,
+            effective_at="2026-08-04T12:03:00+00:00",
+        )
+        self.assertTrue(fenced.ok, fenced.failure)
+        self.assertEqual(fenced.value.document["missions"][0]["control_revision"], 3)
+        self.assertEqual(fenced.value.document["sessions"][0]["control_revision"], 2)
+        self.assertFalse(validate_intent_against_mission(intent, fenced.value).ok)
+
+        bound = append_workstation_attempt_reference(fenced.value, intent, result)
+        self.assertTrue(bound.ok, bound.failure)
+        reservation_ids = tuple(
+            item["reservation_id"] for item in bound.value.document["reservations"]
+        )
+        settled = settle_session_once(
+            bound.value,
+            intent,
+            result,
+            settlement_id="settlement.on-time.after-fence",
+            reservation_ids=reservation_ids,
+        )
+        self.assertTrue(settled.ok, settled.failure)
+        self.assertTrue(
+            all(
+                item["status"] == "settled"
+                for item in settled.value.document["reservations"]
+            )
+        )
+        self.assertEqual(settled.value.document["missions"][0]["lifecycle"], "held")
+        self.assertFalse(settled.value.document["missions"][0]["effective"])
+        self.assertEqual(settled.value.document["missions"][0]["control_revision"], 4)
+        self.assertEqual(settled.value.document["sessions"][0]["control_revision"], 2)
+        self.assertEqual(settled.metrics["mission_control_revision_before"], 3)
+        self.assertEqual(settled.metrics["mission_control_revision_after"], 4)
+        self.assertEqual(result.document["mathematical_effect"], "none")
+        self.assertEqual(result.document["strategy_effect"], "none")
+
+        issued = issue_attempt_settlement_transition(
+            fenced.value,
+            settled.value,
+            intent,
+            result,
+            settlement_id="settlement.on-time.after-fence",
+            reservation_ids=reservation_ids,
+        )
+        self.assertTrue(issued.ok, issued.failure)
+        self.assertEqual(issued.value.mathematical_effect, "none")
+
+    def test_held_attempt_settles_after_successor_mission_becomes_effective(self) -> None:
+        intent = validate_session_execution_intent(
+            intent_document(), repo_root=REPO_ROOT
+        ).value
+        result = validate_attempt_result_envelope(
+            result_document(), repo_root=REPO_ROOT, intent=intent
+        ).value
+        active = validate_mission_bundle(mission_bundle_document()).value
+        fenced = fence_mission(
+            active,
+            "mission.1",
+            expected_mission_revision=1,
+            reason=MissionFenceReason.REVOKED,
+            effective_at="2026-08-04T12:03:00+00:00",
+        )
+        self.assertTrue(fenced.ok, fenced.failure)
+        successor = validate_mission_bundle(
+            successor_mission_control_document(deep_thaw(fenced.value.document))
+        )
+        self.assertTrue(successor.ok, successor.failure)
+        successor_missions = {
+            item["mission_id"]: item
+            for item in successor.value.document["missions"]
+        }
+        self.assertEqual(successor_missions["mission.1"]["control_revision"], 3)
+        self.assertEqual(successor_missions["mission.2"]["control_revision"], 3)
+        self.assertEqual(
+            next(
+                item["control_revision"]
+                for item in successor.value.document["sessions"]
+                if item["session_id"] == "session.1"
+            ),
+            2,
+        )
+
+        forward = validate_intent_against_mission(intent, successor.value)
+        self.assertFalse(forward.ok)
+        self.assertEqual(forward.failure.code, "attempt_mission_scope_invalid")
+
+        bound = append_workstation_attempt_reference(successor.value, intent, result)
+        self.assertTrue(bound.ok, bound.failure)
+        reservation_ids = tuple(
+            item["reservation_id"]
+            for item in bound.value.document["reservations"]
+            if item["session_id"] == "session.1"
+        )
+        settled = settle_session_once(
+            bound.value,
+            intent,
+            result,
+            settlement_id="settlement.held.after-successor",
+            reservation_ids=reservation_ids,
+        )
+        self.assertTrue(settled.ok, settled.failure)
+        self.assertTrue(
+            all(
+                item["status"] == "settled"
+                for item in settled.value.document["reservations"]
+                if item["session_id"] == "session.1"
+            )
+        )
+        missions = {
+            item["mission_id"]: item
+            for item in settled.value.document["missions"]
+        }
+        self.assertFalse(missions["mission.1"]["effective"])
+        self.assertTrue(missions["mission.2"]["effective"])
+        self.assertEqual(missions["mission.1"]["control_revision"], 4)
+        self.assertEqual(missions["mission.2"]["control_revision"], 3)
+        self.assertEqual(
+            next(
+                item["control_revision"]
+                for item in settled.value.document["sessions"]
+                if item["session_id"] == "session.1"
+            ),
+            2,
+        )
+        self.assertEqual(settled.metrics["mission_control_revision_before"], 3)
+        self.assertEqual(settled.metrics["mission_control_revision_after"], 4)
+
+    def test_later_bundle_evaluation_cannot_move_the_revocation_boundary(self) -> None:
+        intent = validate_session_execution_intent(
+            intent_document(), repo_root=REPO_ROOT
+        ).value
+        active = validate_mission_bundle(mission_bundle_document()).value
+        fenced = fence_mission(
+            active,
+            "mission.1",
+            expected_mission_revision=1,
+            reason=MissionFenceReason.REVOKED,
+            effective_at="2026-08-04T12:00:30+00:00",
+        )
+        self.assertTrue(fenced.ok, fenced.failure)
+        advanced = deep_thaw(fenced.value.document)
+        advanced["evaluated_at"] = "2026-08-04T12:02:00+00:00"
+        revalidated = validate_mission_bundle(advanced)
+        self.assertTrue(revalidated.ok, revalidated.failure)
+        self.assertEqual(
+            revalidated.value.document["missions"][0]["fenced_at"],
+            "2026-08-04T12:00:30+00:00",
+        )
+
+        post_fence = result_document(late=True)
+        post_fence["started_at"] = "2026-08-04T12:00:45Z"
+        post_fence["finished_at"] = "2026-08-04T12:01:00Z"
+        result = validate_attempt_result_envelope(
+            post_fence, repo_root=REPO_ROOT, intent=intent
+        )
+        self.assertTrue(result.ok, result.failure)
+        timed = validate_attempt_timing_against_mission(
+            intent, result.value, revalidated.value
+        )
+        self.assertFalse(timed.ok)
+        self.assertEqual(timed.failure.code, "attempt_authorization_expired")
+
     def test_retry_gets_new_attempt_identity_but_identical_semantics(self) -> None:
         original = validate_attempt_result_envelope(
             result_document(lifecycle="failed"), repo_root=REPO_ROOT
@@ -351,6 +658,10 @@ class AttemptContractTests(unittest.TestCase):
             reservation_ids=reservation_ids,
         )
         self.assertTrue(settled.ok, settled.failure)
+        self.assertEqual(settled.value.document["missions"][0]["control_revision"], 3)
+        self.assertEqual(settled.value.document["sessions"][0]["control_revision"], 2)
+        self.assertEqual(settled.metrics["mission_control_revision_before"], 2)
+        self.assertEqual(settled.metrics["mission_control_revision_after"], 3)
         again = settle_session_once(
             settled.value,
             intent,
@@ -360,6 +671,7 @@ class AttemptContractTests(unittest.TestCase):
         )
         self.assertFalse(again.ok)
         self.assertEqual(again.failure.code, "mission_settlement_conflict")
+        self.assertEqual(settled.value.document["missions"][0]["control_revision"], 3)
 
         late = validate_attempt_result_envelope(
             result_document(late=True), repo_root=REPO_ROOT, intent=intent

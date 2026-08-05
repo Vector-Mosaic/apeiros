@@ -9,6 +9,7 @@ in a caller-supplied disposable/workspace root.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import os
@@ -22,6 +23,14 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Iterable, Mapping, Sequence
 
 from .json_support import canonical_json_bytes
+from .observability import (
+    NOOP_WORKSPACE_OBSERVER,
+    EventKind,
+    ObservationEnvironment,
+    ObservationLevel,
+    WorkspaceObserver,
+    emit_event_safely,
+)
 from .research_model import deep_freeze, deep_thaw
 from .workspace_paths import WorkspacePaths
 
@@ -149,6 +158,20 @@ class EvidenceStoreError(RuntimeError):
 
 class IntegrityFreeze(EvidenceStoreError):
     """An A2-class byte-integrity conflict requiring an external hold."""
+
+
+_CAPACITY_ERRNOS = frozenset(
+    value
+    for value in (
+        getattr(errno, "ENOSPC", None),
+        getattr(errno, "EDQUOT", None),
+    )
+    if value is not None
+)
+
+
+def _is_capacity_error(exc: OSError) -> bool:
+    return exc.errno in _CAPACITY_ERRNOS
 
 
 def _utc_now() -> str:
@@ -1489,6 +1512,8 @@ class EvidenceCAS:
         paths: WorkspacePaths,
         *,
         max_bytes: int = 128 * 1024 * 1024,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> None:
         if not isinstance(paths, WorkspacePaths):
             raise TypeError("EvidenceCAS requires an admitted WorkspacePaths binding")
@@ -1498,6 +1523,24 @@ class EvidenceCAS:
         self.cas_root = paths.cas_sha256
         self.staging_root = paths.staging
         self.max_bytes = max_bytes
+        self._observer = observer
+        self._observation_environment = ObservationEnvironment(observation_environment)
+
+    def _observe_event(
+        self,
+        kind: EventKind,
+        attributes: Mapping[str, Any],
+        *,
+        level: ObservationLevel = ObservationLevel.INFO,
+    ) -> bool:
+        return emit_event_safely(
+            self._observer,
+            kind=kind,
+            occurred_at=_utc_now(),
+            level=level,
+            environment=self._observation_environment,
+            attributes=attributes,
+        )
 
     def initialize(self) -> None:
         self.paths.revalidate_physical(require_root=True)
@@ -1510,6 +1553,25 @@ class EvidenceCAS:
     def path_for_digest(self, digest: str) -> Path:
         digest = _validate_digest(digest)
         return _contained(self.root, self.root / cas_relative_path(digest))
+
+    def _remove_failed_stage(self, stage_directory: Path) -> None:
+        """Remove non-authoritative staged bytes or freeze on ambiguity.
+
+        A caller may safely retry the original operation only after the failed
+        stage is proven absent.  Cleanup failure therefore cannot be hidden
+        behind the original validation or capacity error.
+        """
+
+        try:
+            shutil.rmtree(stage_directory)
+            if stage_directory.exists():
+                raise OSError("CAS staging cleanup left the stage directory present")
+            _fsync_directory(self.staging_root)
+        except BaseException as cleanup_error:
+            raise IntegrityFreeze(
+                "cas_staging_cleanup_failed",
+                "Failed CAS staging could not be proven absent; freeze Evidence ingestion",
+            ) from cleanup_error
 
     def stage_stream(
         self,
@@ -1572,7 +1634,7 @@ class EvidenceCAS:
             if has_secret and quarantine_reason is None:
                 raise EvidenceStoreError("secret_payload_requires_quarantine", "secret-like bytes require explicit quarantine")
             _fsync_directory(stage_directory)
-            return _issue_staged_blob(
+            staged = _issue_staged_blob(
                 ingestion_id=ingestion_id,
                 stage_directory=stage_directory,
                 payload_path=payload,
@@ -1583,10 +1645,30 @@ class EvidenceCAS:
                 original_name=logical_name,
                 quarantine_reason=quarantine_reason,
             )
+            self._observe_event(
+                EventKind.CAS_STAGED,
+                {
+                    "digest_sha256": staged.sha256,
+                    "byte_count": staged.length,
+                    "status": "staged",
+                },
+            )
+            return staged
+        except OSError as exc:
+            # Staging is not Evidence authority.  A capacity failure must leave
+            # no partial payload that a later scan could mistake for a complete
+            # staged object.
+            self._remove_failed_stage(stage_directory)
+            if _is_capacity_error(exc):
+                raise EvidenceStoreError(
+                    "cas_capacity_exhausted",
+                    "CAS staging capacity was exhausted before a complete blob existed",
+                ) from exc
+            raise
         except Exception:
             # A validation failure is not a simulated crash; restricted bytes must
             # not remain staged.  Fault-injection hooks run during install instead.
-            shutil.rmtree(stage_directory, ignore_errors=True)
+            self._remove_failed_stage(stage_directory)
             raise
 
     def stage_bytes(self, data: bytes, **kwargs: Any) -> StagedBlob:
@@ -1698,6 +1780,23 @@ class EvidenceCAS:
             self._verify_exact(destination, staged.sha256, staged.length)
             deduplicated = True
         except OSError as exc:
+            if _is_capacity_error(exc):
+                # A failed install is not visible Evidence.  Retain the exact
+                # staged payload for a deliberate retry, and remove any link
+                # that may have been created before a directory fsync failed.
+                if linked_from_stage and destination.exists():
+                    try:
+                        destination.unlink()
+                        _fsync_directory(destination.parent)
+                    except OSError as cleanup_exc:
+                        raise IntegrityFreeze(
+                            "cas_capacity_cleanup_failed",
+                            "capacity exhaustion left an ambiguous CAS destination",
+                        ) from cleanup_exc
+                raise EvidenceStoreError(
+                    "cas_capacity_exhausted",
+                    "CAS install capacity was exhausted; the verified staged blob remains retryable",
+                ) from exc
             raise EvidenceStoreError("atomic_install_failed", f"no-overwrite CAS install failed: {exc}") from exc
         self._verify_exact(destination, staged.sha256, staged.length)
         # On Windows chmod applies to every hard-link name for the inode.  Drop
@@ -1722,7 +1821,38 @@ class EvidenceCAS:
         )
         shutil.rmtree(stage_dir)
         _fsync_directory(self.staging_root)
-        return InstalledBlob(record=record, path=destination, deduplicated=deduplicated)
+        installed = InstalledBlob(
+            record=record,
+            path=destination,
+            deduplicated=deduplicated,
+        )
+        self._observe_event(
+            EventKind.CAS_INSTALLED,
+            {
+                "digest_sha256": record.sha256,
+                "byte_count": record.length,
+                "status": "deduplicated" if deduplicated else "installed",
+            },
+        )
+        self._observe_event(
+            EventKind.CAS_VERIFIED,
+            {
+                "digest_sha256": record.sha256,
+                "byte_count": record.length,
+                "status": "passed",
+            },
+        )
+        if quarantine_state == "quarantined":
+            self._observe_event(
+                EventKind.CAS_QUARANTINED,
+                {
+                    "digest_sha256": record.sha256,
+                    "byte_count": record.length,
+                    "status": "quarantined",
+                },
+                level=ObservationLevel.WARN,
+            )
+        return installed
 
     def ingest_bytes(self, data: bytes, **kwargs: Any) -> InstalledBlob:
         return self.install(self.stage_bytes(data, **kwargs))
@@ -1748,6 +1878,14 @@ class EvidenceCAS:
                 "secret_payload_requires_quarantine",
                 "secret-like CAS bytes cannot be treated as clear Evidence",
             )
+        self._observe_event(
+            EventKind.CAS_VERIFIED,
+            {
+                "digest_sha256": record.sha256,
+                "byte_count": record.length,
+                "status": "passed",
+            },
+        )
 
     def read_bytes(
         self,
@@ -1803,6 +1941,22 @@ class EvidenceCAS:
                 status = "failed"
                 detail = exc.code
             results.append({"sha256": record.sha256, "status": status, "detail": detail})
+        self._observe_event(
+            EventKind.CAS_SCRUBBED,
+            {
+                "count": len(results),
+                "status": (
+                    "failed"
+                    if any(item["status"] == "failed" for item in results)
+                    else "passed"
+                ),
+            },
+            level=(
+                ObservationLevel.WARN
+                if any(item["status"] == "failed" for item in results)
+                else ObservationLevel.INFO
+            ),
+        )
         return tuple(results)
 
     def discover_orphans(self, referenced_digests: Iterable[str]) -> tuple[str, ...]:

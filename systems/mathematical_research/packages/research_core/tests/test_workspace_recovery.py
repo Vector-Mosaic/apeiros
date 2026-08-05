@@ -37,6 +37,11 @@ from research_core.evidence_store import (  # noqa: E402
 )
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_model import validate_mission_bundle  # noqa: E402
+from research_core.observability import (  # noqa: E402
+    CaptureWorkspaceObserver,
+    EventKind,
+    ObservationEnvironment,
+)
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_schema import (  # noqa: E402
@@ -67,8 +72,6 @@ from research_core.workspace_store import (  # noqa: E402
     EvidenceHeadAdvance,
     RevisionCommandFamily,
     RevisionWrite,
-    StaleCommandError,
-    StaleWriterError,
     WorkspaceStore,
     _issue_revision_command_authority,
 )
@@ -87,6 +90,8 @@ def digest(value: bytes | str) -> str:
 
 def structured_digest(payload) -> str:
     return digest(canonical_json_bytes(payload))
+
+
 
 
 def build_valid_closure(
@@ -1026,6 +1031,152 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             )
         self.assertEqual(absent.exception.code, "persisted_closure_absent")
 
+    def test_backup_uses_copied_store_and_evidence_snapshot_under_concurrent_ingest(self) -> None:
+        snapshot_commit = int(self.store.read_metadata()["current_project_commit"])
+        claimed = []
+        unreferenced = []
+
+        def mutate_live_after_snapshot(stage, backup_report) -> None:
+            del stage
+            self.assertEqual(backup_report.project_commit, snapshot_commit)
+            metadata = self.store.read_metadata()
+            claimed.append(
+                self.store.claim_writer(
+                    owner="concurrent-writer",
+                    creation_basis="online backup concurrency test",
+                    expected_project_commit=int(metadata["current_project_commit"]),
+                    expected_root_digest=str(metadata["current_root_digest"]),
+                    expected_canonical_authority_digest=str(
+                        metadata["canonical_authority_digest"]
+                    ),
+                )
+            )
+            unreferenced.append(
+                self.cas.ingest_bytes(
+                    b"concurrent unreferenced Evidence",
+                    original_name="unreferenced.txt",
+                ).record
+            )
+
+        def hook(stage_name, stage, value) -> None:
+            if stage_name == "after_sqlite_snapshot":
+                mutate_live_after_snapshot(stage, value)
+
+        try:
+            backup = create_bound_backup(
+                store=self.store,
+                cas=self.cas,
+                backup_id="concurrent-snapshot",
+                authority_repo_root=REPO_ROOT,
+                closure_id=self.closure.closure_id,
+                fault_hook=hook,
+            )
+            self.assertEqual(backup.manifest.store.project_commit_id, snapshot_commit)
+            self.assertIsNone(backup.manifest.store.current_writer_epoch)
+            self.assertEqual(
+                tuple(item.sha256 for item in backup.manifest.evidence_inventory),
+                self.closure.blob_sha256s,
+            )
+            self.assertNotIn(
+                unreferenced[0].sha256,
+                {item.sha256 for item in backup.manifest.evidence_inventory},
+            )
+            self.assertFalse((backup.path / unreferenced[0].logical_path).exists())
+            self.assertTrue(self.cas.path_for_digest(unreferenced[0].sha256).exists())
+            self.assertEqual(
+                self.store.read_metadata()["current_writer_epoch"],
+                claimed[0].epoch,
+            )
+        finally:
+            if claimed and self.store.read_metadata()["current_writer_epoch"] == claimed[0].epoch:
+                metadata = self.store.read_metadata()
+                self.store.release_writer(
+                    claimed[0],
+                    expected_project_commit=int(metadata["current_project_commit"]),
+                    expected_root_digest=str(metadata["current_root_digest"]),
+                    expected_canonical_authority_digest=str(
+                        metadata["canonical_authority_digest"]
+                    ),
+                )
+
+    def test_bound_backup_captures_active_writer_without_auto_resume(self) -> None:
+        metadata = self.store.read_metadata()
+        lease = self.store.claim_writer(
+            owner="active-backup-writer",
+            creation_basis="online bound-backup test",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+        )
+        try:
+            backup = create_bound_backup(
+                store=self.store,
+                cas=self.cas,
+                backup_id="active-writer-snapshot",
+                authority_repo_root=REPO_ROOT,
+                closure_id=self.closure.closure_id,
+            )
+            self.assertEqual(backup.manifest.store.current_writer_epoch, lease.epoch)
+            self.assertEqual(backup.manifest.store.writer_lifecycle, "active")
+            self.assertEqual(
+                backup.manifest.takeover_classification,
+                "inspection_only_active_writer",
+            )
+            self.assertEqual(backup.manifest.restore_test.status, "passed")
+            observer = CaptureWorkspaceObserver()
+            restored = prepare_side_by_side_restore(
+                backup=backup,
+                authority_repo_root=REPO_ROOT,
+                observer=observer,
+                observation_environment=ObservationEnvironment.CI,
+            )
+            self.assertEqual(restored.lifecycle, RecoveryLifecycle.VERIFIED_READ_ONLY)
+            self.assertFalse(restored.mission_auto_resume)
+            self.assertFalse(restored.selected_live_root)
+            self.assertIn(EventKind.RESTORE_CHANGED, tuple(item.kind for item in observer.events))
+            with self.assertRaises(RecoveryError) as takeover:
+                prepare_takeover(restored, fence_proof=self.fence_reference)
+            self.assertEqual(takeover.exception.code, "backup_inspection_only")
+        finally:
+            metadata = self.store.read_metadata()
+            if metadata["current_writer_epoch"] == lease.epoch:
+                self.store.release_writer(
+                    lease,
+                    expected_project_commit=int(metadata["current_project_commit"]),
+                    expected_root_digest=str(metadata["current_root_digest"]),
+                    expected_canonical_authority_digest=str(
+                        metadata["canonical_authority_digest"]
+                    ),
+                )
+
+    def test_backup_fails_if_snapshot_referenced_blob_disappears_before_copy(self) -> None:
+        source = self.cas.path_for_digest(self.blob.sha256)
+        held = self.paths.staging / "temporarily-held-required-blob"
+
+        def hook(stage_name, _stage, _value) -> None:
+            if stage_name == "after_sqlite_snapshot":
+                source.rename(held)
+
+        try:
+            with self.assertRaises(RecoveryError) as captured:
+                create_bound_backup(
+                    store=self.store,
+                    cas=self.cas,
+                    backup_id="missing-required-during-copy",
+                    authority_repo_root=REPO_ROOT,
+                    closure_id=self.closure.closure_id,
+                    fault_hook=hook,
+                )
+            self.assertEqual(captured.exception.code, "backup_closure_invalid")
+        finally:
+            if held.exists():
+                held.rename(source)
+        self.assertFalse(
+            (self.paths.backups / "missing-required-during-copy").exists()
+        )
+
     def test_restore_reapplies_deletion_fence_without_deleting_source_bytes(self) -> None:
         backup = self.create_backup()
         restored = prepare_side_by_side_restore(
@@ -1180,7 +1331,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             transition_recovery(pending, RecoveryLifecycle.ACTIVE, reason="shortcut")
         self.assertEqual(captured.exception.code, "invalid_recovery_transition")
 
-    def test_takeover_requires_fence_reconciliation_restored_integrity_and_fresh_canonical(self) -> None:
+    def test_takeover_requires_fresh_internal_checks_and_external_fence(self) -> None:
         backup = self.create_backup()
         self.assertEqual(backup.manifest.store.writer_epoch_high_watermark, 1)
         restored = prepare_side_by_side_restore(
@@ -1217,139 +1368,38 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                 canonical_authority_root=REPO_ROOT,
             )
 
-        permit = confirm_explicit_takeover(
-            plan,
-            restored=restored,
-            command_id="command.takeover.1",
-            actor="research operator",
-            expected_manifest_sha256=plan.backup_manifest_sha256,
-            authority_repo_root=REPO_ROOT,
+        self.assertEqual(plan.prior_epoch, 1)
+        self.assertEqual(plan.prior_owner, "source-writer")
+        self.assertEqual(plan.proposed_epoch, 2)
+        with self.assertRaises(RecoveryError) as stale_manifest:
+            confirm_explicit_takeover(
+                plan,
+                restored=restored,
+                command_id="command.takeover.1",
+                actor="research operator",
+                expected_manifest_sha256="0" * 64,
+                authority_repo_root=REPO_ROOT,
+            )
+        self.assertEqual(stale_manifest.exception.code, "stale_takeover_plan")
+
+        with self.assertRaises(RecoveryError) as unavailable:
+            confirm_explicit_takeover(
+                plan,
+                restored=restored,
+                command_id="command.takeover.1",
+                actor="research operator",
+                expected_manifest_sha256=plan.backup_manifest_sha256,
+                authority_repo_root=REPO_ROOT,
+            )
+        self.assertEqual(
+            unavailable.exception.code,
+            "takeover_external_fence_unavailable",
         )
-        self.assertTrue(permit.explicit)
-        self.assertTrue(permit.requires_writer_transaction)
-        self.assertFalse(permit.mission_auto_resume)
-        self.assertEqual(permit.canonical_effect, "none")
-        self.assertEqual(permit.plan.prior_epoch, 1)
-        self.assertEqual(permit.plan.prior_owner, "source-writer")
-        self.assertEqual(permit.plan.proposed_epoch, 2)
-        self.assertEqual(permit.canonical_authority_root, REPO_ROOT.resolve())
-        target_paths = WorkspacePaths.from_root(restored.root)
-        target_store = WorkspaceStore.open_takeover_target(
-            target_paths,
-            permit,
-            expected_project_id=self.store.project_id,
-        )
-        original_connection = target_store._connection
-
-        with patch(
-            "research_core.workspace_recovery.verify_live_canonical_binding",
-            return_value="f" * 64,
-        ):
-            with self.assertRaisesRegex(
-                StaleWriterError,
-                "canonical freshness is stale",
-            ):
-                target_store.activate_takeover(
-                    permit,
-                    creation_basis="stale canonical recovery test",
-                    expected_project_commit=backup.manifest.store.project_commit_id,
-                    expected_root_digest=backup.manifest.store.project_root_digest,
-                    expected_canonical_authority_digest=(
-                        backup.manifest.store.canonical_authority_digest
-                    ),
-                )
-
-        def fail_only_after_read_only_preflight(*, read_only=False):
-            if read_only:
-                return original_connection(read_only=True)
-            raise RuntimeError("fault after permit-bound unseal")
-
-        with patch.object(
-            target_store,
-            "_connection",
-            side_effect=fail_only_after_read_only_preflight,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "fault after permit-bound unseal"):
-                target_store.activate_takeover(
-                    permit,
-                    creation_basis="fault-injected recovery test",
-                    expected_project_commit=backup.manifest.store.project_commit_id,
-                    expected_root_digest=backup.manifest.store.project_root_digest,
-                    expected_canonical_authority_digest=(
-                        backup.manifest.store.canonical_authority_digest
-                    ),
-                )
         self.assertTrue((restored.root / "read_only_seal.json").is_file())
         self.assertFalse((restored.root / ".takeover-unseal.json").exists())
-        self.assertFalse(
-            stat.S_IMODE((restored.root / "workspace.sqlite3").stat().st_mode)
-            & stat.S_IWUSR
-        )
-        target_lease = target_store.activate_takeover(
-            permit,
-            creation_basis="explicit verified recovery test",
-            expected_project_commit=backup.manifest.store.project_commit_id,
-            expected_root_digest=backup.manifest.store.project_root_digest,
-            expected_canonical_authority_digest=(
-                backup.manifest.store.canonical_authority_digest
-            ),
-        )
-        self.assertEqual(target_lease.epoch, 2)
-        target_integrity = target_store.verify_integrity()
-        self.assertEqual(target_integrity.current_writer_epoch, 2)
-        self.assertEqual(target_store.read_metadata()["root_identity"], target_paths.root_identity)
-        self.assertFalse((restored.root / "read_only_seal.json").exists())
-        target_cas = EvidenceCAS(WorkspacePaths.from_root(restored.root))
-        target_read_authorization = {
-            "actor": "recovery.target-reader",
-            "purpose": "verified takeover readback",
-            "scope": {
-                "closure_id": self.closure.closure_id,
-                "evidence_id": "evidence.1",
-                "evidence_revision": 1,
-                "role": "primary",
-            },
-        }
-        target_handle = target_store.issue_evidence_read_handle(
-            cas=target_cas,
-            closure_id=self.closure.closure_id,
-            evidence_id="evidence.1",
-            evidence_revision=1,
-            role="primary",
-            authorization=target_read_authorization,
-        )
-        self.assertEqual(
-            target_cas.read_bytes(
-                target_handle,
-                store=target_store,
-                authorization=target_read_authorization,
-            ),
-            b"sealed exact Evidence",
-        )
-        source_read_authorization = {
-            "actor": "recovery.source-reader",
-            "purpose": "source workspace binding check",
-            "scope": {
-                "closure_id": self.closure.closure_id,
-                "evidence_id": "evidence.1",
-                "evidence_revision": 1,
-                "role": "primary",
-            },
-        }
-        source_handle = self.store.issue_evidence_read_handle(
-            cas=self.cas,
-            closure_id=self.closure.closure_id,
-            evidence_id="evidence.1",
-            evidence_revision=1,
-            role="primary",
-            authorization=source_read_authorization,
-        )
-        with self.assertRaises(StaleCommandError):
-            target_cas.read_bytes(
-                source_handle,
-                store=target_store,
-                authorization=source_read_authorization,
-            )
+        source_metadata = self.store.read_metadata()
+        self.assertEqual(source_metadata["lifecycle"], "quiesced")
+        self.assertIsNone(source_metadata["current_writer_epoch"])
 
     def test_reconciliation_is_persisted_and_unknown_effects_cannot_be_hidden(self) -> None:
         metadata = self.store.read_metadata()

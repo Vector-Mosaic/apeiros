@@ -38,13 +38,20 @@ from .evidence_store import (
     verify_closure_manifest,
 )
 from .json_support import canonical_json_bytes, loads_strict_json_bytes, loads_strict_json_object
+from .observability import (
+    NOOP_WORKSPACE_OBSERVER,
+    EventKind,
+    ObservationEnvironment,
+    WorkspaceObserver,
+    emit_event_safely,
+)
 from .workspace_schema import (
     load_migrations,
     open_snapshot_connection,
     schema_object_digest,
 )
 from .workspace_paths import WorkspacePaths
-from .workspace_store import WorkspaceBackupReport, WorkspaceStore, WorkspaceStoreError
+from .workspace_store import WorkspaceBackupReport, WorkspaceStore
 
 
 _RECOVERY_ISSUER_TOKEN = object()
@@ -933,6 +940,25 @@ class BackupManifest:
     def to_payload(self) -> dict[str, Any]:
         return {**self.body_payload(), "manifest_sha256": self.manifest_sha256}
 
+    @property
+    def takeover_classification(self) -> str:
+        """Classify recovery use without changing the sealed manifest bytes.
+
+        An online backup taken while a writer epoch is active is a valid,
+        restore-tested inspection snapshot.  It is not a takeover generation:
+        the later fence proving that writer dead cannot already belong to this
+        backup's immutable Evidence closure.  A quiesced/offline generation is
+        therefore required before the existing persisted-fence takeover path
+        can be used.
+        """
+
+        if (
+            self.store.current_writer_epoch is not None
+            or self.store.writer_lifecycle == RecoveryLifecycle.ACTIVE.value
+        ):
+            return "inspection_only_active_writer"
+        return "takeover_candidate_requires_persisted_fence"
+
 
 @dataclass(frozen=True)
 class BackupSet:
@@ -1108,6 +1134,7 @@ class TakeoverPlan:
         }
 
 
+
 @dataclass(frozen=True)
 class TakeoverPermit:
     plan: TakeoverPlan
@@ -1182,6 +1209,7 @@ class TakeoverPermit:
         }
 
 
+
 @dataclass(frozen=True)
 class OfflineMigrationPlan:
     current_schema_version: int
@@ -1247,8 +1275,7 @@ def transition_recovery(
     )
 
 
-def _canonical_binding_from_store(store: WorkspaceStore) -> CanonicalBinding:
-    metadata = store.read_metadata()
+def _canonical_binding_from_metadata(metadata: Mapping[str, Any]) -> CanonicalBinding:
     try:
         authority = loads_strict_json_object(str(metadata["canonical_authority_json"]))
         binding = CanonicalBinding(
@@ -1268,6 +1295,26 @@ def _canonical_binding_from_store(store: WorkspaceStore) -> CanonicalBinding:
     ):
         raise RecoveryError("workspace_canonical_binding_invalid", "stored authority digest mismatch")
     return binding
+
+
+def _canonical_binding_from_store(store: WorkspaceStore) -> CanonicalBinding:
+    return _canonical_binding_from_metadata(store.read_metadata())
+
+
+def _canonical_binding_from_database(database: Path) -> CanonicalBinding:
+    connection = open_snapshot_connection(database)
+    try:
+        metadata = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is None:
+            raise RecoveryError(
+                "workspace_canonical_binding_invalid",
+                "copied WorkspaceStore metadata is absent",
+            )
+        return _canonical_binding_from_metadata(metadata)
+    finally:
+        connection.close()
 
 
 def verify_live_canonical_binding(binding: CanonicalBinding, repo_root: Path | str) -> str:
@@ -1786,8 +1833,20 @@ def _store_binding(
     backup_report: WorkspaceBackupReport,
     backup_database: Path,
 ) -> StoreBinding:
-    integrity = store.verify_integrity()
-    metadata = store.read_metadata()
+    connection = open_snapshot_connection(backup_database)
+    try:
+        integrity = store.verify_integrity(
+            _connection_override=connection,
+            _allow_sealed_delete=True,
+        )
+        metadata = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is None:
+            raise RecoveryError("workspace_store_changed", "backup metadata is absent")
+        history = _migration_history(connection)
+    finally:
+        connection.close()
     integrity_payload = {
         "project_id": integrity.project_id,
         "schema_version": integrity.schema_version,
@@ -1799,11 +1858,6 @@ def _store_binding(
         "command_count": integrity.command_count,
         "journal_count": integrity.journal_count,
     }
-    connection = open_snapshot_connection(backup_database)
-    try:
-        history = _migration_history(connection)
-    finally:
-        connection.close()
     history_sha256 = _digest(
         canonical_json_bytes([item.to_payload() for item in history])
     )
@@ -1851,7 +1905,7 @@ def _store_binding(
         backup_report.transition_head_digest,
         backup_report.schema_version,
     )
-    live_binding = (
+    snapshot_binding = (
         binding.project_id,
         binding.root_identity,
         binding.canonical_authority_digest,
@@ -1861,19 +1915,11 @@ def _store_binding(
         binding.transition_head,
         binding.schema_version,
     )
-    if report_binding != live_binding:
+    if report_binding != snapshot_binding:
         raise RecoveryError(
             "workspace_store_changed",
-            "verified backup report and live WorkspaceStore binding differ",
+            "verified backup report and copied WorkspaceStore binding differ",
         )
-    if binding.writer_lifecycle not in {
-        RecoveryLifecycle.OFFLINE.value,
-        RecoveryLifecycle.QUIESCED.value,
-        RecoveryLifecycle.VERIFIED_READ_ONLY.value,
-    }:
-        raise RecoveryError("backup_requires_quiescence", "backup requires a non-writing lifecycle")
-    if binding.current_writer_epoch is not None:
-        raise RecoveryError("backup_requires_quiescence", "backup cannot race an active writer epoch")
     return binding
 
 
@@ -2001,39 +2047,6 @@ def create_bound_backup(
     if not BACKUP_ID_RE.fullmatch(backup_id):
         raise RecoveryError("invalid_backup_id", "backup ID is not portable")
     store.paths.revalidate_physical(require_root=True, require_database=True)
-    canonical = _canonical_binding_from_store(store)
-    verify_live_canonical_binding(canonical, authority_repo_root)
-    persisted = _load_persisted_backup_evidence(
-        store.paths.database,
-        closure_id=closure_id,
-        cas=cas,
-    )
-    try:
-        verified_bundle = store.load_verified_closure_bundle(
-            cas=cas,
-            closure_id=closure_id,
-        )
-    except WorkspaceStoreError as exc:
-        raise RecoveryError("persisted_evidence_invalid", str(exc)) from exc
-    if (
-        verified_bundle.manifest != persisted.closure
-        or dict(verified_bundle.blob_records) != dict(persisted.blobs)
-    ):
-        raise RecoveryError(
-            "persisted_evidence_invalid",
-            "recovery derivation disagrees with the owning Store closure readback",
-        )
-    if canonical_json_bytes(persisted.closure.canonical_pre_state) != canonical_json_bytes(
-        canonical.authority_payload()
-    ):
-        raise RecoveryError(
-            "backup_closure_invalid",
-            "closure canonical pre-state is not the exact WorkspaceStore authority binding",
-        )
-    closure = persisted.closure
-    inventory = tuple(persisted.blobs[digest] for digest in closure.blob_sha256s)
-    deletion_directives = persisted.deletion_directives
-    tombstones = persisted.tombstones
     root = store.paths.backups
     recovery_root = store.paths.recovery
     store.paths.revalidate_physical(require_root=True, require_database=True)
@@ -2064,22 +2077,26 @@ def create_bound_backup(
                 "workspace_store_changed",
                 "WorkspaceStore backup report differs from exported bytes",
             )
-        exported = _load_persisted_backup_evidence(
+        if fault_hook is not None:
+            fault_hook("after_sqlite_snapshot", stage, backup_report)
+        canonical = _canonical_binding_from_database(db_target)
+        verify_live_canonical_binding(canonical, authority_repo_root)
+        persisted = _load_persisted_backup_evidence(
             db_target,
             closure_id=closure_id,
             cas=cas,
         )
-        if (
-            exported.closure != closure
-            or exported.metadata_sha256 != persisted.metadata_sha256
-            or tuple(exported.blobs) != tuple(persisted.blobs)
-            or exported.deletion_directives != deletion_directives
-            or exported.tombstones != tombstones
+        if canonical_json_bytes(persisted.closure.canonical_pre_state) != canonical_json_bytes(
+            canonical.authority_payload()
         ):
             raise RecoveryError(
-                "workspace_store_changed",
-                "persisted Evidence changed while the backup image was exported",
+                "backup_closure_invalid",
+                "closure canonical pre-state is not the copied WorkspaceStore authority binding",
             )
+        closure = persisted.closure
+        inventory = tuple(persisted.blobs[digest] for digest in closure.blob_sha256s)
+        deletion_directives = persisted.deletion_directives
+        tombstones = persisted.tombstones
         store_binding = _store_binding(store, backup_report, db_target)
         for record in inventory:
             source = cas.path_for_digest(record.sha256)
@@ -2589,6 +2606,8 @@ def prepare_side_by_side_restore(
     authority_repo_root: Path | str,
     expected_transition_head: str | None = None,
     minimum_project_commit_id: int | None = None,
+    observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+    observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
 ) -> RestoredWorkspace:
     if not isinstance(backup, BackupSet):
         raise RecoveryError("verified_backup_required", "restore requires a verified BackupSet")
@@ -2626,13 +2645,27 @@ def prepare_side_by_side_restore(
         directives=verified.manifest.deletion_directives,
         tombstones=verified.manifest.tombstones,
     )
-    return RestoredWorkspace(
+    restored = RestoredWorkspace(
         root=restored_root,
         backup=verified,
         lifecycle=RecoveryLifecycle.VERIFIED_READ_ONLY,
         reconciliation=reconciliation,
         verification=verification,
     )
+    emit_event_safely(
+        observer,
+        kind=EventKind.RESTORE_CHANGED,
+        occurred_at=_now(),
+        environment=ObservationEnvironment(observation_environment),
+        attributes={
+            "project_id": verified.manifest.store.project_id,
+            "backup_id": verified.manifest.backup_id,
+            "project_commit": verified.manifest.store.project_commit_id,
+            "root_digest": verified.manifest.store.project_root_digest,
+            "status": "verified_read_only",
+        },
+    )
+    return restored
 
 
 def verify_restored_workspace(restored: RestoredWorkspace) -> None:
@@ -2816,6 +2849,12 @@ def prepare_takeover(
     if restored.lifecycle is not RecoveryLifecycle.VERIFIED_READ_ONLY:
         raise RecoveryError("restore_not_verified_read_only", "takeover requires verified read-only restore")
     verify_restored_workspace(restored)
+    if restored.backup.manifest.takeover_classification == "inspection_only_active_writer":
+        raise RecoveryError(
+            "backup_inspection_only",
+            "active-writer online backup is read-only inspection evidence; "
+            "takeover requires a quiesced generation with persisted fence Evidence",
+        )
     if restored.reconciliation.blocks_takeover:
         raise RecoveryError("external_effects_unresolved", "external effects remain unresolved")
     high_watermark = restored.backup.manifest.store.writer_epoch_high_watermark
@@ -2852,6 +2891,8 @@ def confirm_explicit_takeover(
     expected_manifest_sha256: str,
     authority_repo_root: Path | str,
 ) -> TakeoverPermit:
+    """Revalidate a takeover plan, then stop at the deferred external fence."""
+
     plan.verify_issued()
     if plan.lifecycle is not RecoveryLifecycle.TAKEOVER_PENDING:
         raise RecoveryError("takeover_not_pending", "plan is not takeover_pending")
@@ -2883,15 +2924,11 @@ def confirm_explicit_takeover(
     ):
         raise RecoveryError("stale_takeover_plan", "takeover safety bindings changed")
     authority_root = Path(authority_repo_root).resolve(strict=True)
-    freshness = verify_live_canonical_binding(plan.canonical, authority_root)
-    return TakeoverPermit(
-        plan=plan,
-        command_id=command_id,
-        actor=actor,
-        explicit=True,
-        canonical_freshness_sha256=freshness,
-        canonical_authority_root=authority_root,
-        _issuer_token=_RECOVERY_ISSUER_TOKEN,
+    verify_live_canonical_binding(plan.canonical, authority_root)
+    raise RecoveryError(
+        "takeover_external_fence_unavailable",
+        "takeover activation requires a future independently verified external "
+        "writer fence; Cards 1-10 remain planning-only",
     )
 
 
@@ -3161,6 +3198,8 @@ def _complete_takeover_unseal(paths: WorkspacePaths, permit: TakeoverPermit) -> 
     _make_owner_writable(marker_path)
     marker_path.unlink()
     _fsync_directory(paths.root)
+
+
 
 
 def prepare_offline_migration(

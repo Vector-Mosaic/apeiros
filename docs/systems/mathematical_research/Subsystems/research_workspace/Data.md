@@ -1,0 +1,127 @@
+[Private operational or separate-project material omitted.]
+
+# Research Workspace Data
+
+## Authority boundary
+
+`systems/mathematical_research/projects/riemann_hypothesis/research_state.json`
+remains the sole mathematical authority. Campaign Contract v4 remains the sole
+live coordination slot. Research Workspace data is non-authoritative
+operational and evidentiary data and cannot change claims, verdicts, theorem-DAG
+edges, proof programs, the Campaign slot, or RH status.
+
+Cards 1-10 create data only below caller-supplied disposable roots. No live
+project root or provider-owned store exists.
+
+## Physical layout
+
+One validated workspace root contains:
+
+```text
+workspace.sqlite3
+cas/sha256/<two-hex>/<sixty-two-hex>
+staging/<ingestion-id>/
+backups/<backup-id>/
+recovery/<readback-or-migration-id>/
+```
+
+SQLite WAL and SHM files remain beside the database while it is open. CAS
+staging and final paths remain on the same volume. Persisted records use logical
+paths and typed IDs, not host-specific absolute paths.
+
+## SQLite ownership
+
+Schema migrations are digest-bound and recorded in `schema_migration`.
+`workspace_metadata`, `writer_epoch`, `project_commit`, `transition_journal`,
+and `command_result` bind one project, one physical writer epoch, the immutable
+head set, and idempotent command results.
+
+Each of Mission, Branch, Strategy, Context, Session, and Candidate uses
+append-only revision rows plus a current-head row. The complete Mission-source
+snapshot is separately append-only and participates in the project-root digest
+so authorization and auxiliary transition meaning cannot be reconstructed or
+substituted by a caller.
+
+The two Mission revision axes have different meanings:
+
+| Field | Meaning | Change rule |
+|---|---|---|
+| `authorization_revision` | Exact human authority or restrictive descendant | Changes only with an authority revision. |
+| authorization `control_revision` | Minimum control head at issuance | It is a floor; later operational changes do not rewrite it. |
+| Mission `control_revision` | Current monotone operational head | Advances on atomic Session creation, fencing, and settlement according to the closed transition model. |
+| Session `control_revision` | Frozen pre-transition head | Remains attached to the Session and is valid within the authorization-floor/current-head interval. |
+
+Context does not carry a control revision. Its stable identity, planned Session
+digest, Mission/Branch/Strategy revisions, program binding, canonical baseline,
+and Candidate bindings provide its frozen meaning.
+
+## Evidence and CAS data
+
+SQLite owns Blob metadata, Evidence revisions/heads, Blob roles, provenance,
+independence disclosures, relations, closure manifests, quarantine, deletion
+directives, and tombstones. The CAS owns verified bytes addressed by SHA-256.
+Shared bytes do not collapse distinct evidentiary acts or their provenance.
+
+An installed object without committed metadata is an unavailable orphan. A
+committed Evidence reference without its required Blob is an integrity failure.
+Ordinary reads use store-issued, authorization-bound closure handles and cannot
+bypass the store through the CAS path.
+
+## Accounting, Attempt, alert, and Admission data
+
+Reservations are worst-case Mission allocations. Session settlement is a
+single semantic aggregate and is exactly-once even when Workstation Control has
+multiple operational Attempts. `attempt_reference` retains only typed IDs,
+digests, observed lifecycle, and reconciliation/settlement state; raw provider
+telemetry remains Workstation-owned.
+
+Alerts, scopes, delivery intents, alert acknowledgements, holds, and hold
+resolutions are append-only proof-neutral control records. Alert origination,
+acknowledgement, and resolution have separate command identities and rows. An
+acknowledgement retains the alert, principal, and command-request digest and
+does not mutate or resolve a hold. Delivery intents are inert; no notification
+transport is configured. Admission preparation and decision bindings are
+procedural records or projections of the incumbent canonical decision, never a
+second truth verdict or mathematical-strength classifier.
+
+## Operator snapshot data
+
+`OperatorControlSnapshot` is an immutable, process-issued value derived from
+one pinned SQLite snapshot. It binds project ID, project commit, project-root
+digest, canonical-authority digest, writer epoch/high-water mark, and the exact
+safe control rows used for presentation. Its hidden issuance tag is not stored
+as authority and is not an external identity credential.
+
+Operator views are deterministic derived values. They declare their exact
+source revisions and freshness and are not persisted as another decision or
+proof store.
+
+## Backup, restore, and migration data
+
+A backup manifest binds the database image, schema/application versions and
+migration digest, project and transition heads, canonical binding, writer epoch
+and high-water mark, required Evidence closure, and integrity/restore evidence.
+Active-writer backups carry the immutable classification
+`inspection_only_active_writer`. Only a quiesced generation may proceed as far
+as takeover planning, and no Cards 1-10 path issues an activation permit.
+
+Restores and migrations are side-by-side recovery artifacts. They remain
+verified read-only and never become a selected live root. Migration artifacts
+contain durable attempt receipts plus the database-owned
+`migration_execution` record. Recovery accepts only exact source or exact
+committed-target classifications; ambiguous state remains blocked for human
+inspection.
+
+## Retention and replication
+
+Git remains the source/canonical history and replication mechanism. The CAS is
+byte custody for selected Evidence, not a Git replacement. Cards 1-10 perform
+no automatic Evidence deletion, backup pruning, external replication, or
+canonical-state migration.
+
+All current workspace data is disposable qualification evidence. Qualification
+is pending, and no data artifact can itself establish a mathematical claim.
+
+The tracked Campaign-v4 historical replay corpus is a strict, digest-bound test
+fixture captured from Git history. It is not workspace state, live coordination
+state, or compatibility authority.

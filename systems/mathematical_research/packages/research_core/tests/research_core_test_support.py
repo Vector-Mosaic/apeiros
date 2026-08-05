@@ -152,7 +152,7 @@ def root_authorization():
         "control_revision": 1,
         "mode": "human_root",
         "parent_authorization_id": None,
-        "human_approval_ref": "approval.human.1",
+        "human_approval_ref": "approval.research operator.1",
         "allowed_program_ids": ["program.theta"],
         "allowed_branch_ids": ["branch.theta"],
         "allowed_actions": ["prepare_session", "record_evidence", "execute_session"],
@@ -247,7 +247,7 @@ def session_and_context():
 def mission_bundle_document():
     session, context = session_and_context()
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "research_mission_bundle",
         "authority_class": "non_authoritative",
         "coordination_mode": "synthetic_qualification",
@@ -265,6 +265,8 @@ def mission_bundle_document():
                 "authorization_id": "auth.child.2",
                 "control_revision": 2,
                 "lifecycle": "active",
+                "fence_reason": None,
+                "fenced_at": None,
                 "autonomous": True,
                 "effective": True,
                 "strategy_ids": ["strategy.theta.1"],
@@ -325,6 +327,180 @@ def mission_bundle_document():
     }
 
 
+def successor_mission_control_document(fenced_document):
+    """Retain a fenced Mission while installing one effective successor."""
+
+    document = copy.deepcopy(fenced_document)
+    previous_authorization = next(
+        item
+        for item in document["authorizations"]
+        if item["authorization_id"] == "auth.child.2"
+    )
+    successor_authorization = copy.deepcopy(previous_authorization)
+    successor_authorization.update(
+        {
+            "authorization_id": "auth.child.3",
+            "authorization_revision": 3,
+            "control_revision": 3,
+            "parent_authorization_id": "auth.child.2",
+        }
+    )
+    document["authorizations"].append(successor_authorization)
+    document["effective_authorization_id"] = "auth.child.3"
+
+    previous_strategy = next(
+        item
+        for item in document["strategies"]
+        if item["strategy_id"] == "strategy.theta.1"
+    )
+    previous_strategy["is_current"] = False
+    previous_strategy["lifecycle"] = "dormant"
+    branch = next(
+        item
+        for item in document["branches"]
+        if item["branch_id"] == "branch.theta"
+    )
+    branch["revision"] = 2
+    branch["current_strategy_id"] = "strategy.theta.2"
+    document["strategies"].append(
+        {
+            "strategy_id": "strategy.theta.2",
+            "revision": 1,
+            "mission_id": "mission.2",
+            "branch_id": "branch.theta",
+            "is_current": True,
+            "lifecycle": "active",
+        }
+    )
+    document["missions"].append(
+        {
+            "mission_id": "mission.2",
+            "revision": 1,
+            "project_id": document["project_id"],
+            "coordination_epoch": document["coordination_epoch"],
+            "authorization_id": "auth.child.3",
+            "control_revision": 3,
+            "lifecycle": "active",
+            "fence_reason": None,
+            "fenced_at": None,
+            "autonomous": True,
+            "effective": True,
+            "strategy_ids": ["strategy.theta.2"],
+        }
+    )
+    return document
+
+
+def planned_session_creation_payload(
+    suffix: str,
+    *,
+    control_revision: int,
+    resource_kind: str = "memory_mb",
+    amount: int = 1024,
+):
+    """Build one planned Session/reservation at an expected Mission control head."""
+
+    session, context = session_and_context()
+    session.update(
+        {
+            "session_id": f"session.{suffix}",
+            "context_id": f"context.{suffix}",
+            "control_revision": control_revision,
+            "lifecycle": "planned",
+            "attempt_refs": [],
+        }
+    )
+    context["context_id"] = f"context.{suffix}"
+    refresh_pair(session, context)
+    return {
+        "context": context,
+        "session": session,
+        "reservation": {
+            "reservation_id": f"reservation.{resource_kind}.{suffix}",
+            "session_id": session["session_id"],
+            "resource_kind": resource_kind,
+            "amount": amount,
+            "status": "reserved",
+            "attempt_id": None,
+        },
+    }
+
+
+def multi_scope_mission_bundle_document():
+    """One Mission spanning two authorized programs, Branches, and Sessions."""
+
+    document = mission_bundle_document()
+    for authorization in document["authorizations"]:
+        authorization["allowed_program_ids"].append("program.spectral")
+        authorization["allowed_branch_ids"].append("branch.spectral")
+    document["authorizations"][1]["resource_ceilings"]["session_count"] = 2
+
+    document["missions"][0]["strategy_ids"].append("strategy.spectral.1")
+    document["branches"].append(
+        {
+            "branch_id": "branch.spectral",
+            "revision": 1,
+            "project_id": "project.rh",
+            "coordination_epoch": "epoch.1",
+            "current_strategy_id": "strategy.spectral.1",
+            "current_disposition": "continue",
+            "disposition_actor_kind": "human",
+            "lifecycle": "active",
+        }
+    )
+    document["strategies"].append(
+        {
+            "strategy_id": "strategy.spectral.1",
+            "revision": 1,
+            "mission_id": "mission.1",
+            "branch_id": "branch.spectral",
+            "is_current": True,
+            "lifecycle": "active",
+        }
+    )
+    document["candidates"].append(
+        {
+            "candidate_id": "candidate.spectral.1",
+            "branch_id": "branch.spectral",
+            "revision": 1,
+            "lifecycle": "active",
+        }
+    )
+    second_session = copy.deepcopy(document["sessions"][0])
+    second_context = copy.deepcopy(document["contexts"][0])
+    second_session.update(
+        {
+            "session_id": "session.2",
+            "context_id": "context.2",
+            "program_revision": "program.spectral@1",
+            "branch_id": "branch.spectral",
+            "strategy_id": "strategy.spectral.1",
+            "role": "adversarial_falsification",
+            "question": "attack the spectral candidate with its smallest falsifier",
+            "candidate_revisions": [
+                {"candidate_id": "candidate.spectral.1", "revision": 1}
+            ],
+        }
+    )
+    second_context.update(
+        {
+            "context_id": "context.2",
+            "program_revision": "program.spectral@1",
+            "branch_id": "branch.spectral",
+            "strategy_id": "strategy.spectral.1",
+        }
+    )
+    refresh_pair(second_session, second_context)
+    document["sessions"].append(second_session)
+    document["contexts"].append(second_context)
+    for reservation in copy.deepcopy(document["reservations"]):
+        reservation["reservation_id"] = f"{reservation['reservation_id']}.session2"
+        reservation["session_id"] = "session.2"
+        document["reservations"].append(reservation)
+    document["missions"][0]["control_revision"] = 3
+    return document
+
+
 def settled_mission_bundle_document():
     document = mission_bundle_document()
     attempt_id = "attempt.1"
@@ -369,6 +545,7 @@ def settled_mission_bundle_document():
             "semantic_intent_sha256": semantic_digest,
         }
     ]
+    document["missions"][0]["control_revision"] = 3
     return document
 
 
@@ -569,7 +746,7 @@ def operator_authorization(*, child: bool = False) -> dict:
         "control_revision": 2 if child else 1,
         "mode": "restrictive_descendant" if child else "human_root",
         "parent_authorization_id": "authorization:root" if child else None,
-        "human_approval_ref": None if child else "approval:human",
+        "human_approval_ref": None if child else "approval.research operator.operator.1",
         "allowed_program_ids": ["program:rh"],
         "allowed_branch_ids": ["branch:B1"],
         "allowed_actions": ["derive"],
@@ -615,6 +792,12 @@ def operator_payload(kind: CommandKind) -> dict:
 
 def operator_command(kind: CommandKind, **overrides) -> CommandEnvelope:
     mutating = kind.mutates_workspace
+    payload_value = operator_payload(kind)
+    target = TARGET
+    if kind in {CommandKind.ACKNOWLEDGE_ALERT, CommandKind.HANDOFF_ALERT}:
+        target = CommandTarget("alert", payload_value["alert_id"], 1)
+    elif kind.resolves_hold_class is not None:
+        target = CommandTarget("hold", payload_value["hold_id"], 1)
     values = {
         "command_id": f"command:{kind.value}",
         "principal": PRINCIPAL,
@@ -630,20 +813,21 @@ def operator_command(kind: CommandKind, **overrides) -> CommandEnvelope:
         "mission_revision": 4 if mutating else None,
         "authorization_revision": 1 if mutating else None,
         "control_revision": 1 if mutating else None,
-        "target": TARGET if mutating else None,
+        "target": target if mutating else None,
         "restrictive_authorization": operator_authorization(child=True) if kind.command_class is CommandClass.RESTRICTIVE else None,
-        "payload": operator_payload(kind),
+        "payload": payload_value,
     }
     values.update(overrides)
     return CommandEnvelope(**values)
 
 
 def operator_hold(alert_class: AlertClass, suffix: str, scope: tuple[str, ...]) -> OpenHold:
+    hold_id = f"hold:alert:{alert_class.value}:{suffix}"
     return OpenHold(
-        hold_id=f"hold:alert:{alert_class.value}:{suffix}",
+        hold_id=hold_id,
         alert_id=f"alert:{alert_class.value}:{suffix}",
         alert_class=alert_class,
-        target=TARGET,
+        target=CommandTarget("hold", hold_id, 1),
         scope=scope,
         closure_digest=DIGEST_A,
     )
@@ -661,7 +845,17 @@ def operator_state(*, holds: tuple[OpenHold, ...] = (), **overrides) -> Operator
         "authorization_revision": 1,
         "control_revision": 1,
         "current_views": (DIGEST_C,),
-        "current_targets": (TARGET,),
+        "current_targets": tuple(
+            dict.fromkeys(
+                (
+                    TARGET,
+                    CommandTarget("alert", "alert:A1:item", 1),
+                    CommandTarget("alert", "alert:A2:item", 1),
+                    CommandTarget("alert", "alert:B:item", 1),
+                    *(hold.target for hold in holds),
+                )
+            )
+        ),
         "open_holds": holds,
         "current_authorization": operator_authorization(),
     }

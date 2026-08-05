@@ -20,7 +20,7 @@ from .json_support import canonical_json_bytes, loads_strict_json_object
 
 
 APPLICATION_VERSION = "research-workspace-inactive-v1"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_BUSY_TIMEOUT_MS = 5_000
 
 
@@ -130,6 +130,21 @@ class _MigrationCapability:
     offline_proof: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _OfflineMigrationExecution:
+    """Closed values persisted by one verified side-by-side upgrade."""
+
+    execution_id: str
+    attempt_id: str
+    source_schema_version: int
+    target_schema_version: int
+    verified_backup_manifest_sha256: str
+    applied_history_sha256: str
+    plan_sha256: str
+    started_at: str
+    completed_at: str
+
+
 def _genesis_migration_capability(database: Path, *, root_identity: str) -> _MigrationCapability:
     if database.exists():
         raise WorkspaceSchemaError("genesis migration requires an absent database")
@@ -141,6 +156,26 @@ def _genesis_migration_capability(database: Path, *, root_identity: str) -> _Mig
     )
 
 
+def _offline_migration_capability(
+    database: Path,
+    *,
+    root_identity: str,
+) -> _MigrationCapability:
+    """Issue a package-private capability for an existing side-by-side image."""
+
+    resolved = database.resolve(strict=True)
+    if not resolved.is_file():
+        raise WorkspaceSchemaError("offline migration requires an existing database image")
+    if not root_identity:
+        raise WorkspaceSchemaError("offline migration requires its recovery-root identity")
+    return _MigrationCapability(
+        database=resolved,
+        root_identity=root_identity,
+        purpose="offline_upgrade",
+        offline_proof=True,
+    )
+
+
 MIGRATION_DIRECTORY = Path(__file__).with_name("migrations")
 _MIGRATION_NAME_RE = re.compile(r"^(?P<version>[0-9]{4})_(?P<name>[a-z0-9_]+)\.sql$")
 
@@ -148,6 +183,7 @@ _MIGRATION_NAME_RE = re.compile(r"^(?P<version>[0-9]{4})_(?P<name>[a-z0-9_]+)\.s
 REQUIRED_TABLES = frozenset(
     {
         "schema_migration",
+        "migration_execution",
         "workspace_metadata",
         "writer_epoch",
         "project_commit",
@@ -185,6 +221,7 @@ REQUIRED_TABLES = frozenset(
         "alert_event",
         "alert_scope",
         "alert_delivery_intent",
+        "alert_acknowledgement",
         "hold",
         "hold_resolution",
         "admission_case_preparation",
@@ -380,6 +417,119 @@ def _apply_migrations(
             )
             applied[migration.version] = expected
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+
+
+def _apply_offline_migration_plan(
+    connection: sqlite3.Connection,
+    *,
+    pending_migrations: tuple[tuple[int, str, str], ...],
+    execution: _OfflineMigrationExecution,
+    capability: _MigrationCapability,
+    fault_hook: Any | None = None,
+) -> None:
+    """Apply one exact registered suffix under a single exclusive transaction.
+
+    The executor intentionally accepts only the closed suffix already bound by
+    an ``OfflineMigrationPlan``.  Every DDL statement, the applied-history row,
+    workspace metadata, user version, and successful execution marker commit
+    together.  A raised fault therefore restores the exact pre-upgrade logical
+    schema and leaves retry to the recovery owner.
+    """
+
+    if not isinstance(capability, _MigrationCapability) or not capability.offline_proof:
+        raise WorkspaceSchemaError("migration requires an offline store capability")
+    if capability.purpose != "offline_upgrade":
+        raise WorkspaceSchemaError("offline migration requires an upgrade capability")
+    database_row = connection.execute("PRAGMA database_list").fetchone()
+    database = Path(str(database_row[2])).resolve(strict=False)
+    if database != capability.database:
+        raise WorkspaceSchemaError("migration capability is bound to another database")
+    if execution.target_schema_version > SCHEMA_VERSION:
+        raise WorkspaceSchemaError("offline migration target exceeds package schema authority")
+    if execution.target_schema_version <= execution.source_schema_version:
+        raise WorkspaceSchemaError("offline migration must advance the schema")
+
+    migrations = load_migrations()
+    registered = {
+        item.version: (item.name, item.digest_sha256, item)
+        for item in migrations
+    }
+    expected_versions = tuple(
+        range(execution.source_schema_version + 1, execution.target_schema_version + 1)
+    )
+    if tuple(item[0] for item in pending_migrations) != expected_versions:
+        raise WorkspaceSchemaError("offline migration suffix is not contiguous")
+    for version, name, digest_sha256 in pending_migrations:
+        registered_item = registered.get(version)
+        if registered_item is None or registered_item[:2] != (name, digest_sha256):
+            raise WorkspaceSchemaError("offline migration suffix differs from package authority")
+
+    connection.execute("BEGIN EXCLUSIVE")
+    try:
+        applied = _applied_migrations(connection)
+        if tuple(sorted(applied)) != tuple(range(1, execution.source_schema_version + 1)):
+            raise WorkspaceSchemaError("offline migration source history is not contiguous")
+        for version, name, digest_sha256 in pending_migrations:
+            migration = registered[version][2]
+            if version in applied:
+                raise WorkspaceSchemaError("offline migration suffix is already applied")
+            for statement_index, statement in enumerate(_iter_statements(migration.sql), start=1):
+                connection.execute(statement)
+                if fault_hook is not None:
+                    fault_hook(
+                        "after_migration_statement",
+                        {
+                            "version": version,
+                            "name": name,
+                            "statement_index": statement_index,
+                        },
+                    )
+            connection.execute(
+                "INSERT INTO schema_migration(version, name, digest_sha256, applied_at) "
+                "VALUES (?, ?, ?, ?)",
+                (version, name, digest_sha256, execution.completed_at),
+            )
+            applied[version] = (name, digest_sha256)
+
+        connection.execute(
+            "UPDATE workspace_metadata SET schema_version = ?, application_version = ? "
+            "WHERE singleton = 1",
+            (execution.target_schema_version, APPLICATION_VERSION),
+        )
+        if connection.execute("SELECT changes()").fetchone()[0] != 1:
+            raise WorkspaceSchemaError("offline migration workspace metadata is absent")
+        connection.execute(
+            "INSERT INTO migration_execution("
+            "execution_id, attempt_id, source_schema_version, target_schema_version, "
+            "verified_backup_manifest_sha256, applied_history_sha256, plan_sha256, "
+            "started_at, completed_at, status, canonical_effect"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'applied', 'none')",
+            (
+                execution.execution_id,
+                execution.attempt_id,
+                execution.source_schema_version,
+                execution.target_schema_version,
+                execution.verified_backup_manifest_sha256,
+                execution.applied_history_sha256,
+                execution.plan_sha256,
+                execution.started_at,
+                execution.completed_at,
+            ),
+        )
+        connection.execute(f"PRAGMA user_version = {execution.target_schema_version}")
+        if fault_hook is not None:
+            fault_hook(
+                "before_migration_commit",
+                {
+                    "source_schema_version": execution.source_schema_version,
+                    "target_schema_version": execution.target_schema_version,
+                },
+            )
         connection.execute("COMMIT")
     except BaseException:
         if connection.in_transaction:

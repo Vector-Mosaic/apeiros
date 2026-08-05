@@ -483,6 +483,8 @@ def validate_retry_result(
 def validate_intent_against_mission(
     intent: ResearchSessionExecutionIntent,
     mission_bundle: MissionBundle,
+    *,
+    _require_forward_authority: bool = True,
 ) -> OperationResult[ResearchSessionExecutionIntent]:
     """Prove that an inactive intent is a restrictive projection of Mission authority."""
 
@@ -498,15 +500,37 @@ def validate_intent_against_mission(
     mission, strategy, branch, context, session = (
         missions[0], strategies[0], branches[0], contexts[0], sessions[0]
     )
-    if (
-        not mission["effective"]
-        or mission["lifecycle"] != "active"
-        or not strategy["is_current"]
-        or strategy["lifecycle"] != "active"
-        or branch["current_strategy_id"] != strategy["strategy_id"]
-        or session["lifecycle"] != "active"
-    ):
-        return _failure("attempt_mission_scope_invalid", "execution_intent.session_id", "Session, Strategy, and Mission must all be current and active")
+    forward_binding_failed = (
+        _require_forward_authority
+        and (
+            not strategy["is_current"]
+            or strategy["lifecycle"] != "active"
+            or branch["current_strategy_id"] != strategy["strategy_id"]
+            or not mission["effective"]
+            or mission["lifecycle"] != "active"
+            or session["lifecycle"] != "active"
+        )
+    )
+    historical_binding_failed = (
+        not _require_forward_authority
+        and (
+            session["lifecycle"] not in {"active", "held"}
+            or (
+                mission["lifecycle"] == "active" and not mission["effective"]
+            )
+            or (
+                mission["lifecycle"] == "held"
+                and (mission["effective"] or mission["fence_reason"] is None)
+            )
+            or mission["lifecycle"] not in {"active", "held"}
+        )
+    )
+    if forward_binding_failed or historical_binding_failed:
+        return _failure(
+            "attempt_mission_scope_invalid",
+            "execution_intent.session_id",
+            "Session, Strategy, and Mission do not satisfy the required current or frozen binding",
+        )
     if (
         document["project_id"] != bundle["project_id"]
         or document["coordination_epoch"] != bundle["coordination_epoch"]
@@ -515,15 +539,15 @@ def validate_intent_against_mission(
     ):
         return _failure("attempt_mission_scope_invalid", "execution_intent.project_id", "does not bind the exact Session project and coordination epoch")
     revisions = {
-        "mission_revision": mission["revision"],
-        "strategy_revision": strategy["revision"],
-        "branch_revision": branch["revision"],
+        "mission_revision": session["mission_revision"],
+        "strategy_revision": session["strategy_revision"],
+        "branch_revision": session["branch_revision"],
         "context_revision": context["revision"],
         "session_revision": session["revision"],
     }
     for key, expected in revisions.items():
         if document[key] != expected:
-            return _failure("attempt_mission_scope_invalid", f"execution_intent.{key}", "does not bind the current Mission topology revision")
+            return _failure("attempt_mission_scope_invalid", f"execution_intent.{key}", "does not bind the frozen Session topology revision")
     if strategy["mission_id"] != mission["mission_id"] or strategy["branch_id"] != branch["branch_id"]:
         return _failure("attempt_mission_scope_invalid", "execution_intent.strategy_id", "crosses Mission topology")
     if session["context_id"] != context["context_id"] or session["mission_id"] != mission["mission_id"] or session["strategy_id"] != strategy["strategy_id"] or session["branch_id"] != branch["branch_id"]:
@@ -536,18 +560,26 @@ def validate_intent_against_mission(
     authorizations = [item for item in bundle["authorizations"] if item["authorization_id"] == mission["authorization_id"]]
     if (
         len(authorizations) != 1
-        or mission["authorization_id"] != bundle["effective_authorization_id"]
         or session["authorization_id"] != mission["authorization_id"]
+        or (
+            _require_forward_authority
+            and mission["authorization_id"] != bundle["effective_authorization_id"]
+        )
     ):
         return _failure("attempt_mission_scope_invalid", "execution_intent.mission_id", "Mission authorization is unresolved")
     authorization = authorizations[0]
     if (
-        document["authorization_revision"] != authorization["authorization_revision"]
-        or document["control_revision"] != authorization["control_revision"]
+        document["authorization_revision"] != session["authorization_revision"]
+        or document["control_revision"] != session["control_revision"]
         or session["authorization_revision"] != authorization["authorization_revision"]
-        or session["control_revision"] != authorization["control_revision"]
+        or session["control_revision"] < authorization["control_revision"]
+        or session["control_revision"] > mission["control_revision"]
     ):
-        return _failure("attempt_mission_scope_invalid", "execution_intent.authorization_revision", "does not bind current authorization and control revisions")
+        return _failure(
+            "attempt_mission_scope_invalid",
+            "execution_intent.authorization_revision",
+            "does not bind the frozen Session authorization and realized Mission control revision",
+        )
     if document["requested_action"] not in authorization["allowed_actions"]:
         return _failure("attempt_mission_scope_invalid", "execution_intent.requested_action", "exceeds Mission action authority")
     if not set(document["allowed_tools"]).issubset(set(authorization["allowed_tools"])):
@@ -619,6 +651,19 @@ def validate_intent_against_mission(
     return OperationResult(value=intent)
 
 
+def validate_frozen_intent_binding(
+    intent: ResearchSessionExecutionIntent,
+    mission_bundle: MissionBundle,
+) -> OperationResult[ResearchSessionExecutionIntent]:
+    """Validate an already-created intent without restoring forward authority."""
+
+    return validate_intent_against_mission(
+        intent,
+        mission_bundle,
+        _require_forward_authority=False,
+    )
+
+
 def validate_attempt_timing_against_mission(
     intent: ResearchSessionExecutionIntent,
     result: ResearchAttemptResultEnvelope,
@@ -634,22 +679,27 @@ def validate_attempt_timing_against_mission(
             "attempt_timing",
             "requires validated intent and result value objects",
         )
-    scoped = validate_intent_against_mission(intent, mission_bundle)
+    scoped = validate_frozen_intent_binding(intent, mission_bundle)
     if not scoped.ok:
         return _failure(
             "attempt_settlement_stale", scoped.failure.location, scoped.failure.message
         )
     bundle = mission_bundle.document
+    mission = next(
+        item
+        for item in bundle["missions"]
+        if item["mission_id"] == intent.document["mission_id"]
+    )
     authorizations = [
         item
         for item in bundle["authorizations"]
-        if item["authorization_id"] == bundle["effective_authorization_id"]
+        if item["authorization_id"] == mission["authorization_id"]
     ]
     if len(authorizations) != 1:
         return _failure(
             "attempt_settlement_stale",
-            "mission_bundle.effective_authorization_id",
-            "effective authorization is unresolved",
+            "execution_intent.mission_id",
+            "the frozen Mission authorization is unresolved",
         )
     expires, expires_failure = _timestamp(
         authorizations[0]["expires_at"],
@@ -676,11 +726,21 @@ def validate_attempt_timing_against_mission(
             "attempt_result.started_at",
             "precedes the exact execution intent",
         )
-    if expires is not None and started is not None and started >= expires:
+    terminal_at = None
+    if mission["fenced_at"] is not None:
+        terminal_at, terminal_failure = _timestamp(
+            mission["fenced_at"], "mission.fenced_at"
+        )
+        if terminal_failure is not None:
+            return terminal_failure
+    boundary = min(
+        value for value in (expires, terminal_at) if value is not None
+    ) if expires is not None or terminal_at is not None else None
+    if boundary is not None and started is not None and started >= boundary:
         return _failure(
             "attempt_authorization_expired",
             "attempt_result.started_at",
-            "Attempt did not start before effective authorization expiry",
+            "Attempt did not start before its authorization or Mission terminal boundary",
         )
     finished, finished_failure = _timestamp(
         result.document["finished_at"],
@@ -690,15 +750,15 @@ def validate_attempt_timing_against_mission(
     if finished_failure is not None:
         return finished_failure
     if (
-        expires is not None
+        boundary is not None
         and finished is not None
-        and finished >= expires
+        and finished >= boundary
         and not result.document["late"]
     ):
         return _failure(
             "attempt_late_result_invalid",
             "attempt_result.late",
-            "must mark output completed after authorization expiry as late evidence-only",
+            "must mark output completed after its authorization or Mission terminal boundary as late evidence-only",
         )
     return OperationResult(value=result)
 
@@ -714,7 +774,7 @@ def validate_settlement_eligibility(
         result, ResearchAttemptResultEnvelope
     ):
         return _failure("attempt_settlement_invalid", "settlement", "requires validated intent and result value objects")
-    scoped = validate_intent_against_mission(intent, mission_bundle)
+    scoped = validate_frozen_intent_binding(intent, mission_bundle)
     if not scoped.ok:
         return _failure("attempt_settlement_stale", scoped.failure.location, scoped.failure.message)
     timed = validate_attempt_timing_against_mission(intent, result, mission_bundle)
@@ -750,7 +810,7 @@ def validate_settlement_eligibility(
     ]
     if (
         len(sessions) != 1
-        or sessions[0]["lifecycle"] != "active"
+        or sessions[0]["lifecycle"] not in {"active", "held"}
         or result_document["attempt_id"] not in sessions[0]["attempt_refs"]
         or len(attempt_references) != 1
         or attempt_references[0]["result_envelope_sha256"]
@@ -869,7 +929,7 @@ def issue_attempt_settlement_transition(
                 "is not an exact validated Mission bundle",
             )
 
-    scoped = validate_intent_against_mission(intent, before_mission)
+    scoped = validate_frozen_intent_binding(intent, before_mission)
     if not scoped.ok:
         return OperationResult(value=None, failure=scoped.failure)
     timed = validate_attempt_timing_against_mission(intent, result, before_mission)

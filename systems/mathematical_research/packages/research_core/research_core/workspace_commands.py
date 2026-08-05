@@ -946,6 +946,17 @@ class AlertBundle:
 def prepare_alert_bundle(event: AlertEvent, *, dependency_scope: Iterable[str] = ()) -> AlertBundle:
     """Construct the frozen alert/hold/delivery bundle before any notification."""
 
+    expected_summary = {
+        AlertClass.A1: AlertSummaryCode.CANDIDATE_REVIEW_REQUIRED,
+        AlertClass.A2: AlertSummaryCode.INTEGRITY_RECONCILIATION_REQUIRED,
+        AlertClass.B: AlertSummaryCode.HUMAN_OPTION_REQUIRED,
+        AlertClass.C: AlertSummaryCode.RESEARCH_UPDATE_AVAILABLE,
+        AlertClass.D: AlertSummaryCode.DIAGNOSTIC_RECORDED,
+    }[event.alert_class]
+    if event.summary_code is not expected_summary:
+        raise ValueError(
+            "alert class and fixed safe-summary code do not match the closed presentation policy"
+        )
     scope = set(event.scope)
     if event.alert_class is AlertClass.A2:
         scope.update(item for item in dependency_scope if item)

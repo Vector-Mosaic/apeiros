@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
+import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from research_core.operator_views import (  # noqa: E402
     MissionDisposition,
@@ -29,13 +35,31 @@ from research_core.operator_views import (  # noqa: E402
     build_digest_view,
     build_drilldown_view,
     build_now_view,
+    build_task_presentation_from_control_snapshot,
     refresh_view_freshness,
+)
+from research_core.json_support import canonical_json_bytes  # noqa: E402
+from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.workspace_store import (  # noqa: E402
+    AuxiliaryTable,
+    AuxiliaryWrite,
+    RevisionCommandFamily,
+    WorkspaceIntegrityError,
+    WorkspaceStore,
+    _issue_revision_command_authority,
 )
 from research_core.workspace_commands import (  # noqa: E402
     AlertClass,
     AlertEvent,
     AlertSummaryCode,
+    CommandKind,
     prepare_alert_bundle,
+    validate_command_against_state,
+)
+from research_core_test_support import (  # noqa: E402
+    operator_command as operator_command_fixture,
+    operator_hold as operator_hold_fixture,
+    operator_state as operator_state_fixture,
 )
 
 
@@ -44,6 +68,9 @@ DIGEST_B = "b" * 64
 SOURCE = SourceRevisionBinding("project:rh", 9, 2, DIGEST_A, DIGEST_B)
 NOW = "2026-08-04T18:00:00Z"
 EMPTY_RESOURCES = ResourceSummary(())
+GOLDEN_FIRST_SCREEN = (
+    PACKAGE_ROOT / "tests" / "fixtures" / "research_workspace" / "operator_first_screen_golden.json"
+)
 
 
 def record(record_id: str, kind: SafeRecordKind, status: SafeRecordStatus, digest: str = DIGEST_A) -> SafeViewRecord:
@@ -72,6 +99,268 @@ def alert(alert_class: AlertClass, suffix: str, scope: tuple[str, ...] | None = 
 
 
 class OperatorViewTests(unittest.TestCase):
+    def test_golden_first_screen_answers_all_locked_operator_questions(self) -> None:
+        expected = json.loads(GOLDEN_FIRST_SCREEN.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = WorkspacePaths.from_root(Path(temporary) / "workspace")
+            authority = {
+                "source_class": "synthetic_fixture",
+                "canonical_state_sha256": DIGEST_A,
+                "canonical_schema_version": 2,
+            }
+            store = WorkspaceStore.initialize(
+                paths,
+                project_id="riemann_hypothesis",
+                canonical_authority=authority,
+                actor="fixture-author",
+            )
+            metadata = store.read_metadata()
+            lease = store.claim_writer(
+                owner="coordinator",
+                creation_basis="operator-view-fixture",
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+            )
+            command = operator_command_fixture(
+                CommandKind.ACKNOWLEDGE_ALERT,
+                writer_epoch=lease.epoch,
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+                payload={"alert_id": "alert:A1:claimed-chain"},
+            )
+            open_hold = operator_hold_fixture(
+                AlertClass.A1,
+                "claimed-chain",
+                ("mission:M1",),
+            )
+            validation = validate_command_against_state(
+                command,
+                state=operator_state_fixture(
+                    holds=(open_hold,),
+                    writer_epoch=lease.epoch,
+                    project_commit=int(metadata["current_project_commit"]),
+                    root_digest=str(metadata["current_root_digest"]),
+                    canonical_authority_digest=str(
+                        metadata["canonical_authority_digest"]
+                    ),
+                ),
+            )
+            self.assertTrue(validation.accepted)
+            claimed_chain_alert = prepare_alert_bundle(
+                AlertEvent(
+                    alert_id=command.payload["alert_id"],
+                    alert_class=AlertClass.A1,
+                    project_id=store.project_id,
+                    trigger_digest=DIGEST_A,
+                    scope=("mission:M1",),
+                    summary_code=AlertSummaryCode.CANDIDATE_REVIEW_REQUIRED,
+                    closure_digest=DIGEST_B,
+                )
+            )
+            source = claimed_chain_alert
+            auxiliary_writes = (
+                AuxiliaryWrite(
+                    AuxiliaryTable.ALERT_EVENT,
+                    {
+                        "alert_id": claimed_chain_alert.event.alert_id,
+                        "severity": claimed_chain_alert.event.alert_class.value,
+                        "summary_json": {
+                            "summary_code": claimed_chain_alert.event.summary_code.value,
+                            "trigger_digest": claimed_chain_alert.event.trigger_digest,
+                            "closure_digest": claimed_chain_alert.event.closure_digest,
+                        },
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.ALERT_SCOPE,
+                    {
+                        "alert_id": claimed_chain_alert.event.alert_id,
+                        "ordinal": 0,
+                        "scope_kind": "typed_reference",
+                        "scope_id": "mission:M1",
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.ALERT_DELIVERY_INTENT,
+                    {
+                        "delivery_intent_id": (
+                            claimed_chain_alert.delivery_intent.delivery_intent_id
+                        ),
+                        "alert_id": claimed_chain_alert.event.alert_id,
+                        "transport_kind": "task_only",
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.HOLD,
+                    {
+                        "hold_id": claimed_chain_alert.hold.hold_id,
+                        "alert_id": claimed_chain_alert.event.alert_id,
+                        "exact_scope_json": ["mission:M1"],
+                        "lifecycle": "open",
+                    },
+                ),
+            )
+            command_id = "command:persist-alert:claimed-chain"
+            command_kind = "persist_alert_bundle"
+            request = {
+                "alert_bundle_digest": hashlib.sha256(
+                    canonical_json_bytes(claimed_chain_alert.to_mapping())
+                ).hexdigest()
+            }
+            authority_token = _issue_revision_command_authority(
+                family=RevisionCommandFamily.OPERATOR,
+                source=source,
+                project_id=store.project_id,
+                root_identity=store.paths.root_identity,
+                command_id=command_id,
+                actor="coordinator",
+                command_kind=command_kind,
+                request=request,
+                writes=(),
+                auxiliary_writes=auxiliary_writes,
+                result={"accepted": True, "canonical_effect": "none"},
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+            )
+            store.apply_revision_command(
+                lease=lease,
+                command_authority=authority_token,
+                command_id=command_id,
+                actor="coordinator",
+                command_kind=command_kind,
+                request=request,
+                writes=(),
+                auxiliary_writes=auxiliary_writes,
+                result={"accepted": True, "canonical_effect": "none"},
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+            )
+            snapshot = store.read_operator_control_snapshot()
+            after = store.read_metadata()
+            source_revisions = SourceRevisionBinding(
+                store.project_id,
+                snapshot.project_commit,
+                lease.epoch,
+                snapshot.root_digest,
+                str(after["canonical_authority_digest"]),
+            )
+            before_adapter = store.read_metadata()
+            packet = build_task_presentation_from_control_snapshot(
+                snapshot=snapshot,
+                source_revisions=source_revisions,
+                generated_at=NOW,
+                proof_status=ProofStatusBinding(
+                    RHProofStatus.INCOMPLETE,
+                    str(after["canonical_authority_digest"]),
+                ),
+            ).to_mapping()
+            self.assertEqual(store.read_metadata(), before_adapter)
+            self.assertEqual(
+                packet,
+                build_task_presentation_from_control_snapshot(
+                    snapshot=snapshot,
+                    source_revisions=source_revisions,
+                    generated_at=NOW,
+                    proof_status=ProofStatusBinding(
+                        RHProofStatus.INCOMPLETE,
+                        str(after["canonical_authority_digest"]),
+                    ),
+                ).to_mapping(),
+            )
+            with self.assertRaisesRegex(ValueError, "not bound"):
+                build_task_presentation_from_control_snapshot(
+                    snapshot=snapshot,
+                    source_revisions=replace(
+                        source_revisions,
+                        project_commit=source_revisions.project_commit + 1,
+                    ),
+                    generated_at=NOW,
+                    proof_status=ProofStatusBinding(
+                        RHProofStatus.INCOMPLETE,
+                        str(after["canonical_authority_digest"]),
+                    ),
+                )
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "not issued by this store process",
+            ):
+                build_task_presentation_from_control_snapshot(
+                    snapshot=replace(
+                        snapshot,
+                        delivery_intents=(
+                            {
+                                **dict(snapshot.delivery_intents[0]),
+                                "transport_kind": "email",
+                            },
+                        ),
+                    ),
+                    source_revisions=source_revisions,
+                    generated_at=NOW,
+                    proof_status=ProofStatusBinding(
+                        RHProofStatus.INCOMPLETE,
+                        str(after["canonical_authority_digest"]),
+                    ),
+                )
+            for stale_binding in (
+                replace(source_revisions, project_id="riemann_hypothesis.other"),
+                replace(
+                    source_revisions,
+                    canonical_authority_digest="0" * 64,
+                ),
+                replace(source_revisions, writer_epoch=source_revisions.writer_epoch + 1),
+            ):
+                with self.assertRaisesRegex(ValueError, "not bound|writer epoch"):
+                    build_task_presentation_from_control_snapshot(
+                        snapshot=snapshot,
+                        source_revisions=stale_binding,
+                        generated_at=NOW,
+                        proof_status=ProofStatusBinding(
+                            RHProofStatus.INCOMPLETE,
+                            str(after["canonical_authority_digest"]),
+                        ),
+                    )
+            with self.assertRaisesRegex(ValueError, "authority differ"):
+                build_task_presentation_from_control_snapshot(
+                    snapshot=snapshot,
+                    source_revisions=source_revisions,
+                    generated_at=NOW,
+                    proof_status=ProofStatusBinding(
+                        RHProofStatus.INCOMPLETE,
+                        "0" * 64,
+                    ),
+                )
+        views = {item["kind"]: item for item in packet["views"]}
+
+        def resolve(path):
+            value = views[path[0]]
+            for part in path[1:]:
+                value = value[part] if isinstance(part, str) else value[part]
+            return value
+
+        observed = {
+            item["question_id"]: resolve(item["answer_path"])
+            for item in expected["questions"]
+        }
+        self.assertEqual(
+            observed,
+            {item["question_id"]: item["expected"] for item in expected["questions"]},
+        )
+        self.assertEqual(tuple(views), ("now", "attention"))
+        self.assertEqual(packet["channel"], "task_only")
+        self.assertFalse(packet["external_delivery_authorized"])
+
     def test_now_view_is_deterministic_typed_and_proof_status_source_bound(self) -> None:
         kwargs = dict(
             source_revisions=SOURCE,

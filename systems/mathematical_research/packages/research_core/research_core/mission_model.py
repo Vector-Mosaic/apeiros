@@ -20,7 +20,7 @@ from .json_support import canonical_json_bytes
 from .research_model import OperationFailure, OperationResult, deep_freeze, deep_thaw
 
 
-MISSION_MODEL_SCHEMA_VERSION = 1
+MISSION_MODEL_SCHEMA_VERSION = 2
 _MISSION_TRANSITION_ISSUER_TOKEN = object()
 _MISSION_TRANSITION_ISSUER_SECRET = os.urandom(32)
 
@@ -72,6 +72,8 @@ _MISSION_KEYS = {
     "authorization_id",
     "control_revision",
     "lifecycle",
+    "fence_reason",
+    "fenced_at",
     "autonomous",
     "effective",
     "strategy_ids",
@@ -203,8 +205,18 @@ class MissionBundle:
 
 
 class MissionTransitionKind(str, Enum):
+    CREATE_PLANNED_SESSION = "create_planned_session"
     ACTIVATE_PLANNED_SESSION = "activate_planned_session"
+    FENCE_MISSION = "fence_mission"
     CLOSE_MISSION = "close_mission"
+
+
+class MissionFenceReason(str, Enum):
+    """Closed reasons that make an inactive Mission permanently ineffective."""
+
+    EXPIRED = "expired"
+    REVOKED = "revoked"
+    SUPERSEDED = "superseded"
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,12 +451,25 @@ def _authorization(record: Mapping[str, Any], location: str) -> None:
         raise _error("mission_authorization_invalid", f"{location}.mode", "unsupported authorization mode")
     parent = record["parent_authorization_id"]
     approval = record["human_approval_ref"]
+    names_justin = (
+        isinstance(approval, str)
+        and approval.startswith("approval.research operator.")
+        and len(approval) > len("approval.research operator.")
+    )
     if mode == "human_root":
-        if parent is not None or not isinstance(approval, str) or not approval:
-            raise _error("mission_authorization_invalid", location, "human_root requires approval and no parent")
+        if parent is not None or not names_justin:
+            raise _error(
+                "mission_authorization_invalid",
+                location,
+                "human_root requires an exact research operator approval reference and no parent",
+            )
     elif mode == "human_expansion":
-        if not isinstance(parent, str) or not parent or not isinstance(approval, str) or not approval:
-            raise _error("mission_authorization_invalid", location, "human_expansion requires parent and approval")
+        if not isinstance(parent, str) or not parent or not names_justin:
+            raise _error(
+                "mission_authorization_invalid",
+                location,
+                "human_expansion requires a parent and exact research operator approval reference",
+            )
     elif not isinstance(parent, str) or not parent or approval is not None:
         raise _error("mission_authorization_invalid", location, "restrictive_descendant requires parent and no human approval")
     for key in (
@@ -727,9 +752,14 @@ def validate_atomic_session_creation(
                 or session["authorization_id"] != mission["authorization_id"]
                 or session["authorization_revision"]
                 != authorization["authorization_revision"]
-                or session["control_revision"] != authorization["control_revision"]
+                or session["control_revision"] != mission["control_revision"]
+                or session["control_revision"] < authorization["control_revision"]
             ):
-                raise _error("mission_stale_control", "atomic_session_creation.session", "does not bind exact project, epoch, and effective authorization revisions")
+                raise _error(
+                    "mission_stale_control",
+                    "atomic_session_creation.session",
+                    "does not bind the exact project, epoch, authorization floor, and current Mission control revision",
+                )
             if session["requested_action"] not in authorization["allowed_actions"]:
                 raise _error("mission_authority_violation", "atomic_session_creation.session.requested_action", "is outside Mission authorization")
             if session["program_revision"] is not None:
@@ -743,6 +773,73 @@ def validate_atomic_session_creation(
     except _MissionContractError as exc:
         return _failure(exc)
     return OperationResult(value=value, metrics={"atomic_records": 3})
+
+
+def apply_atomic_session_creation(
+    bundle: MissionBundle,
+    creation: AtomicSessionCreation,
+) -> OperationResult[MissionBundle]:
+    """Append one validated Context/Session/Reservation unit atomically."""
+
+    try:
+        if type(bundle) is not MissionBundle or type(creation) is not AtomicSessionCreation:
+            raise _error(
+                "mission_transition_invalid",
+                "atomic_session_creation",
+                "requires exact MissionBundle and AtomicSessionCreation values",
+            )
+        material = {
+            "context": deep_thaw(creation.context),
+            "session": deep_thaw(creation.session),
+            "reservation": deep_thaw(creation.reservation),
+        }
+        validated_creation = validate_atomic_session_creation(
+            material, existing=bundle
+        )
+        if (
+            not validated_creation.ok
+            or validated_creation.value is None
+            or validated_creation.value.digest_sha256 != creation.digest_sha256
+        ):
+            return OperationResult(
+                value=None, failure=validated_creation.failure
+            )
+        document = deep_thaw(bundle.document)
+        document["contexts"].append(deep_thaw(creation.context))
+        document["sessions"].append(deep_thaw(creation.session))
+        document["reservations"].append(deep_thaw(creation.reservation))
+        missions = [
+            item
+            for item in document["missions"]
+            if item["mission_id"] == creation.session["mission_id"]
+        ]
+        if len(missions) != 1:
+            raise _error(
+                "mission_topology_invalid",
+                "atomic_session_creation.session.mission_id",
+                "does not identify one Mission control head",
+            )
+        before_control = missions[0]["control_revision"]
+        if creation.session["control_revision"] != before_control:
+            raise _error(
+                "mission_stale_control",
+                "atomic_session_creation.session.control_revision",
+                "does not match the current Mission control revision",
+            )
+        missions[0]["control_revision"] = before_control + 1
+        validated = validate_mission_bundle(document)
+        if not validated.ok:
+            return validated
+        return OperationResult(
+            value=validated.value,
+            metrics={
+                "atomic_records_appended": 3,
+                "mission_control_revision_before": before_control,
+                "mission_control_revision_after": before_control + 1,
+            },
+        )
+    except _MissionContractError as exc:
+        return _failure(exc)
 
 
 def validate_mission_bundle(document: Mapping[str, Any]) -> OperationResult[MissionBundle]:
@@ -822,7 +919,7 @@ def validate_mission_bundle(document: Mapping[str, Any]) -> OperationResult[Miss
         has_live_control = any(
             mission["lifecycle"] == "active" and mission["effective"]
             for mission in missions
-        ) or any(session["lifecycle"] != "closed" for session in sessions)
+        ) or any(session["lifecycle"] in {"planned", "active"} for session in sessions)
         if (
             has_live_control
             and effective_expiry is not None
@@ -841,12 +938,63 @@ def validate_mission_bundle(document: Mapping[str, Any]) -> OperationResult[Miss
                 raise _error("mission_topology_invalid", f"mission_bundle.missions[{index}].authorization_id", "is unresolved")
             _positive_int(mission["control_revision"], f"mission_bundle.missions[{index}].control_revision")
             _positive_int(mission["revision"], f"mission_bundle.missions[{index}].revision")
-            if mission["control_revision"] != auth_by_id[mission["authorization_id"]]["control_revision"]:
-                raise _error("mission_stale_control", f"mission_bundle.missions[{index}].control_revision", "does not match its authorization control revision")
+            if mission["control_revision"] < auth_by_id[mission["authorization_id"]]["control_revision"]:
+                raise _error(
+                    "mission_stale_control",
+                    f"mission_bundle.missions[{index}].control_revision",
+                    "precedes its authorization issuance floor",
+                )
             if mission["lifecycle"] not in {"planned", "active", "held", "closed"}:
                 raise _error("mission_contract_invalid", f"mission_bundle.missions[{index}].lifecycle", "unsupported lifecycle")
+            fence_reason = mission["fence_reason"]
+            fenced_at = _iso(
+                mission["fenced_at"],
+                f"mission_bundle.missions[{index}].fenced_at",
+            )
+            if (fence_reason is None) != (fenced_at is None):
+                raise _error(
+                    "mission_contract_invalid",
+                    f"mission_bundle.missions[{index}]",
+                    "fence reason and immutable fence timestamp must appear together",
+                )
+            if fenced_at is not None and fenced_at > evaluated_at:
+                raise _error(
+                    "mission_contract_invalid",
+                    f"mission_bundle.missions[{index}].fenced_at",
+                    "cannot be later than bundle evaluated_at",
+                )
+            if mission["lifecycle"] == "held":
+                try:
+                    MissionFenceReason(fence_reason)
+                except (TypeError, ValueError):
+                    raise _error(
+                        "mission_contract_invalid",
+                        f"mission_bundle.missions[{index}].fence_reason",
+                        "held Mission requires an allowed fence reason",
+                    ) from None
+            elif mission["lifecycle"] in {"planned", "active"} and fence_reason is not None:
+                raise _error(
+                    "mission_contract_invalid",
+                    f"mission_bundle.missions[{index}].fence_reason",
+                    "actionable Mission cannot carry a terminal fence reason",
+                )
+            elif mission["lifecycle"] == "closed" and fence_reason is not None:
+                try:
+                    MissionFenceReason(fence_reason)
+                except (TypeError, ValueError):
+                    raise _error(
+                        "mission_contract_invalid",
+                        f"mission_bundle.missions[{index}].fence_reason",
+                        "closed Mission carries an unsupported historical fence reason",
+                    ) from None
             if not isinstance(mission["autonomous"], bool) or not isinstance(mission["effective"], bool):
                 raise _error("mission_contract_invalid", f"mission_bundle.missions[{index}]", "autonomous and effective must be boolean")
+            if mission["lifecycle"] == "held" and mission["effective"]:
+                raise _error(
+                    "mission_topology_invalid",
+                    f"mission_bundle.missions[{index}].effective",
+                    "held Mission must be ineffective",
+                )
             if mission["effective"] and mission["autonomous"]:
                 effective.append(mission["mission_id"])
                 if mission["lifecycle"] != "active":
@@ -933,7 +1081,7 @@ def validate_mission_bundle(document: Mapping[str, Any]) -> OperationResult[Miss
                     f"mission_bundle.sessions[{index}].authorization_id",
                     "does not resolve its immutable authorization binding",
                 )
-            if session["lifecycle"] != "closed":
+            if session["lifecycle"] in {"planned", "active"}:
                 if (
                     session["strategy_revision"] != strategy["revision"]
                     or session["mission_revision"] != mission["revision"]
@@ -944,27 +1092,69 @@ def validate_mission_bundle(document: Mapping[str, Any]) -> OperationResult[Miss
                     session["authorization_id"] != mission["authorization_id"]
                     or session["authorization_revision"]
                     != authorization["authorization_revision"]
-                    or session["control_revision"] != authorization["control_revision"]
+                    or session["control_revision"] < authorization["control_revision"]
+                    or session["control_revision"] > mission["control_revision"]
                 ):
-                    raise _error("mission_stale_control", f"mission_bundle.sessions[{index}]", "does not bind the effective authorization and control revisions")
-                if (
+                    raise _error(
+                        "mission_stale_control",
+                        f"mission_bundle.sessions[{index}]",
+                        "does not bind its authorization floor and a realized Mission control revision",
+                    )
+                common_current_binding_failed = (
                     session["authorization_id"] != effective_authorization_id
                     or not strategy["is_current"]
                     or strategy["lifecycle"] != "active"
                     or branch["current_strategy_id"] != strategy["strategy_id"]
-                    or mission["lifecycle"] != "active"
+                )
+                actionable_binding_failed = (
+                    mission["lifecycle"] != "active"
                     or not mission["effective"]
+                )
+                if (
+                    common_current_binding_failed
+                    or actionable_binding_failed
                 ):
-                    raise _error("mission_stale_control", f"mission_bundle.sessions[{index}].strategy_id", "live Session must bind the current active Strategy and effective Mission")
+                    raise _error(
+                        "mission_stale_control",
+                        f"mission_bundle.sessions[{index}].strategy_id",
+                        "actionable Session must bind the current effective Mission and Strategy",
+                    )
+            elif session["lifecycle"] == "held":
+                historical_revision_invalid = (
+                    session["strategy_revision"] > strategy["revision"]
+                    or session["mission_revision"] > mission["revision"]
+                    or session["branch_revision"] > branch["revision"]
+                    or session["authorization_revision"]
+                    > authorization["authorization_revision"]
+                    or session["control_revision"] < authorization["control_revision"]
+                    or session["control_revision"] > mission["control_revision"]
+                )
+                historical_binding_failed = (
+                    mission["lifecycle"] != "held"
+                    or mission["effective"]
+                    or mission["fence_reason"] is None
+                    or mission["fenced_at"] is None
+                    or session["authorization_id"] != mission["authorization_id"]
+                    or session["authorization_revision"]
+                    != authorization["authorization_revision"]
+                )
+                if historical_revision_invalid or historical_binding_failed:
+                    raise _error(
+                        "mission_stale_control",
+                        f"mission_bundle.sessions[{index}]",
+                        "held Session does not preserve its exact historical fenced binding",
+                    )
             elif (
                 session["authorization_revision"]
-                > authorization["authorization_revision"]
-                or session["control_revision"] > authorization["control_revision"]
+                != authorization["authorization_revision"]
+                or session["authorization_id"] != mission["authorization_id"]
+                or session["control_revision"] < authorization["control_revision"]
+                or session["control_revision"] > mission["control_revision"]
             ):
                 raise _error(
                     "mission_topology_invalid",
                     f"mission_bundle.sessions[{index}].authorization_revision",
-                    "historical Session claims an authorization revision that never existed",
+                    "historical Session claims an unrealized authorization or Mission control revision",
                 )
             if session["requested_action"] not in authorization["allowed_actions"]:
                 raise _error("mission_authority_violation", f"mission_bundle.sessions[{index}].requested_action", "is outside Mission authorization")
@@ -1241,7 +1431,7 @@ def append_workstation_attempt_reference(
             ResearchAttemptResultEnvelope,
             ResearchSessionExecutionIntent,
             validate_attempt_timing_against_mission,
-            validate_intent_against_mission,
+            validate_frozen_intent_binding,
         )
 
         if not isinstance(intent, ResearchSessionExecutionIntent) or not isinstance(
@@ -1252,7 +1442,7 @@ def append_workstation_attempt_reference(
                 "attempt_reference",
                 "requires validated intent and Workstation result value objects",
             )
-        scoped = validate_intent_against_mission(intent, bundle)
+        scoped = validate_frozen_intent_binding(intent, bundle)
         if not scoped.ok:
             return OperationResult(value=None, failure=scoped.failure)
         timed = validate_attempt_timing_against_mission(intent, result_envelope, bundle)
@@ -1315,11 +1505,11 @@ def append_workstation_attempt_reference(
             for item in document["sessions"]
             if item["session_id"] == intent_document["session_id"]
         ]
-        if len(sessions) != 1 or sessions[0]["lifecycle"] != "active":
+        if len(sessions) != 1 or sessions[0]["lifecycle"] not in {"active", "held"}:
             raise _error(
                 "mission_lifecycle_invalid",
                 "attempt_reference.session_id",
-                "only the exact active Session can record an Attempt reference",
+                "only the exact active or terminal-held Session can record an Attempt reference",
             )
         sessions[0]["attempt_refs"].append(reference["attempt_id"])
         document["attempt_references"].append(reference)
@@ -1407,11 +1597,202 @@ def settle_session_once(
         for reservation in session_reservations:
             reservation["status"] = "settled"
             reservation["attempt_id"] = result_document["attempt_id"]
+        for hold in document["holds"]:
+            if (
+                hold["session_id"] == intent_document["session_id"]
+                and hold["status"] == "active"
+            ):
+                hold["status"] = "released"
         document["settlements"].append(deep_thaw(record))
+        missions = [
+            item
+            for item in document["missions"]
+            if item["mission_id"] == intent_document["mission_id"]
+        ]
+        if len(missions) != 1:
+            raise _error(
+                "mission_topology_invalid",
+                "settlement.mission_id",
+                "does not identify one Mission control head",
+            )
+        before_control = missions[0]["control_revision"]
+        missions[0]["control_revision"] = before_control + 1
         result = validate_mission_bundle(document)
         if not result.ok:
             return result
-        return result
+        return OperationResult(
+            value=result.value,
+            metrics={
+                "mission_control_revision_before": before_control,
+                "mission_control_revision_after": before_control + 1,
+                "settlement_recorded": True,
+            },
+        )
+    except _MissionContractError as exc:
+        return _failure(exc)
+
+
+def fence_mission(
+    bundle: MissionBundle,
+    mission_id: str,
+    *,
+    expected_mission_revision: int,
+    reason: MissionFenceReason | str,
+    effective_at: str,
+) -> OperationResult[MissionBundle]:
+    """Make one inactive Mission ineffective while preserving research identity.
+
+    Fencing is the proof-neutral response to expiry, revocation, or
+    supersession.  It blocks new action immediately, holds every nonterminal
+    owned Session and open reservation, and leaves Branches and Candidates
+    byte-for-byte unchanged so accounting and Evidence reconciliation can
+    continue before ordinary closeout.
+    """
+
+    try:
+        wanted = _string(mission_id, "mission_id")
+        expected_revision = _positive_int(
+            expected_mission_revision, "expected_mission_revision"
+        )
+        try:
+            fence_reason = MissionFenceReason(reason)
+        except (TypeError, ValueError):
+            raise _error(
+                "mission_fence_invalid",
+                "reason",
+                "is not an allowed Mission fence reason",
+            ) from None
+        transition_time = _iso(effective_at, "effective_at")
+        if transition_time is None:
+            raise _error(
+                "mission_fence_invalid", "effective_at", "must not be null"
+            )
+
+        document = deep_thaw(bundle.document)
+        current_time = _iso(document["evaluated_at"], "mission_bundle.evaluated_at")
+        if current_time is None or transition_time < current_time:
+            raise _error(
+                "mission_fence_invalid",
+                "effective_at",
+                "cannot move Mission evaluation time backward",
+            )
+        matches = [item for item in document["missions"] if item["mission_id"] == wanted]
+        if len(matches) != 1:
+            raise _error(
+                "mission_topology_invalid",
+                "mission_id",
+                "does not identify one Mission",
+            )
+        mission = matches[0]
+        if mission["revision"] != expected_revision:
+            raise _error(
+                "mission_stale_control",
+                "expected_mission_revision",
+                "does not match the current Mission revision",
+            )
+        if mission["lifecycle"] != "active" or not mission["effective"]:
+            raise _error(
+                "mission_lifecycle_invalid",
+                "mission_id",
+                "only the current effective Mission may be fenced",
+            )
+        if fence_reason is MissionFenceReason.EXPIRED:
+            authorizations = [
+                item
+                for item in document["authorizations"]
+                if item["authorization_id"] == mission["authorization_id"]
+            ]
+            if len(authorizations) != 1:
+                raise _error(
+                    "mission_authorization_invalid",
+                    "mission_id",
+                    "Mission authorization is unresolved",
+                )
+            expiry = _iso(
+                authorizations[0]["expires_at"],
+                "mission_authorization.expires_at",
+            )
+            if expiry is None or transition_time < expiry:
+                raise _error(
+                    "mission_fence_invalid",
+                    "effective_at",
+                    "expiry fence requires time at or after authorization expiry",
+                )
+
+        branches_before = canonical_json_bytes(document["branches"])
+        candidates_before = canonical_json_bytes(document["candidates"])
+        before_control = mission["control_revision"]
+        document["evaluated_at"] = effective_at
+        mission["lifecycle"] = "held"
+        mission["effective"] = False
+        mission["fence_reason"] = fence_reason.value
+        mission["fenced_at"] = effective_at
+        mission["control_revision"] = before_control + 1
+
+        owned_sessions = [
+            item for item in document["sessions"] if item["mission_id"] == wanted
+        ]
+        owned_session_ids = {item["session_id"] for item in owned_sessions}
+        for session in owned_sessions:
+            if session["lifecycle"] != "closed":
+                session["lifecycle"] = "held"
+        for reservation in document["reservations"]:
+            if (
+                reservation["session_id"] in owned_session_ids
+                and reservation["status"] == "reserved"
+            ):
+                reservation["status"] = "held"
+        existing_hold_ids = {item["hold_id"] for item in document["holds"]}
+        for session in owned_sessions:
+            if session["lifecycle"] != "held" or not any(
+                reservation["session_id"] == session["session_id"]
+                and reservation["status"] == "held"
+                for reservation in document["reservations"]
+            ):
+                continue
+            hold_id = (
+                f"hold.mission_fence.{wanted}.{fence_reason.value}."
+                f"{session['session_id']}"
+            )
+            if hold_id not in existing_hold_ids:
+                document["holds"].append(
+                    {
+                        "hold_id": hold_id,
+                        "session_id": session["session_id"],
+                        "reason": f"mission_{fence_reason.value}",
+                        "status": "active",
+                    }
+                )
+                existing_hold_ids.add(hold_id)
+
+        if canonical_json_bytes(document["branches"]) != branches_before:
+            raise _error(
+                "mission_authority_violation",
+                "mission_bundle.branches",
+                "Mission fence cannot alter Branch state",
+            )
+        if canonical_json_bytes(document["candidates"]) != candidates_before:
+            raise _error(
+                "mission_authority_violation",
+                "mission_bundle.candidates",
+                "Mission fence cannot alter Candidate state",
+            )
+        validated = validate_mission_bundle(document)
+        if not validated.ok:
+            return validated
+        return OperationResult(
+            value=validated.value,
+            metrics={
+                "mission_fenced": True,
+                "mission_control_revision_before": before_control,
+                "mission_control_revision_after": before_control + 1,
+                "held_sessions": sum(
+                    item["lifecycle"] == "held" for item in owned_sessions
+                ),
+                "branches_preserved": len(bundle.document["branches"]),
+                "candidates_preserved": len(bundle.document["candidates"]),
+            },
+        )
     except _MissionContractError as exc:
         return _failure(exc)
 
@@ -1444,6 +1825,9 @@ def close_mission(bundle: MissionBundle, mission_id: str) -> OperationResult[Mis
         for session in document["sessions"]:
             if session["mission_id"] == wanted:
                 session["lifecycle"] = "closed"
+        for hold in document["holds"]:
+            if hold["session_id"] in owned_session_ids and hold["status"] == "active":
+                hold["status"] = "released"
         validated = validate_mission_bundle(document)
         if not validated.ok:
             return validated
@@ -1501,7 +1885,27 @@ def issue_mission_state_transition(
                 "is not an allowed incumbent Mission transition",
             ) from None
         values = _mapping(parameters, "mission_transition.parameters")
-        if kind is MissionTransitionKind.ACTIVATE_PLANNED_SESSION:
+        if kind is MissionTransitionKind.CREATE_PLANNED_SESSION:
+            _exact(
+                values,
+                {"creation"},
+                "mission_transition.parameters",
+            )
+            creation_result = validate_atomic_session_creation(
+                _mapping(
+                    values["creation"],
+                    "mission_transition.parameters.creation",
+                ),
+                existing=before_mission,
+            )
+            if not creation_result.ok or creation_result.value is None:
+                return OperationResult(
+                    value=None, failure=creation_result.failure
+                )
+            result = apply_atomic_session_creation(
+                before_mission, creation_result.value
+            )
+        elif kind is MissionTransitionKind.ACTIVATE_PLANNED_SESSION:
             _exact(
                 values,
                 {"session_id", "expected_session_revision"},
@@ -1513,6 +1917,33 @@ def issue_mission_state_transition(
                 expected_session_revision=_positive_int(
                     values["expected_session_revision"],
                     "mission_transition.parameters.expected_session_revision",
+                ),
+            )
+        elif kind is MissionTransitionKind.FENCE_MISSION:
+            _exact(
+                values,
+                {
+                    "mission_id",
+                    "expected_mission_revision",
+                    "reason",
+                    "effective_at",
+                },
+                "mission_transition.parameters",
+            )
+            result = fence_mission(
+                before_mission,
+                _string(
+                    values["mission_id"],
+                    "mission_transition.parameters.mission_id",
+                ),
+                expected_mission_revision=_positive_int(
+                    values["expected_mission_revision"],
+                    "mission_transition.parameters.expected_mission_revision",
+                ),
+                reason=values["reason"],
+                effective_at=_string(
+                    values["effective_at"],
+                    "mission_transition.parameters.effective_at",
                 ),
             )
         else:
@@ -1659,10 +2090,15 @@ def validate_successor_session(
         authorization = authorizations[0]
         if (
             successor["authorization_revision"] != authorization["authorization_revision"]
-            or successor["control_revision"] != authorization["control_revision"]
+            or successor["control_revision"] != mission["control_revision"]
+            or successor["control_revision"] < authorization["control_revision"]
             or successor["requested_action"] not in authorization["allowed_actions"]
         ):
-            raise _error("mission_stale_control", "successor_session.authorization_revision", "does not bind current allowed control")
+            raise _error(
+                "mission_stale_control",
+                "successor_session.authorization_revision",
+                "does not bind the current Mission control under its authorization floor",
+            )
         if successor["program_revision"] is None:
             if not authorization["allow_no_program"]:
                 raise _error("mission_authority_violation", "successor_session.explicit_no_program", "no-program Session is not authorized")

@@ -53,8 +53,11 @@ from research_core.mission_model import (  # noqa: E402
     validate_mission_bundle,
 )
 from research_core.operator_views import (  # noqa: E402
+    ProofStatusBinding,
+    RHProofStatus,
     SourceRevisionBinding,
     build_attention_view,
+    build_task_presentation_from_control_snapshot,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_commands import (  # noqa: E402
@@ -871,7 +874,7 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
                 AlertEvent(
                     alert_id="alert.card10.a2",
                     alert_class=AlertClass.A2,
-                    project_id="project.rh",
+                    project_id=store.project_id,
                     trigger_digest=closure.manifest_sha256,
                     scope=("evidence.card10",),
                     summary_code=AlertSummaryCode.INTEGRITY_RECONCILIATION_REQUIRED,
@@ -912,77 +915,18 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
             )
             self.assertNotIn("D", str(attention.payload))
 
-            target = CommandTarget("alert", a2_bundle.event.alert_id, 1)
-            current_authorization = deep_thaw(
-                mission.document["authorizations"][1]
-            )
-            principal = AuthenticatedPrincipal(
-                principal_id="principal.research operator",
-                role=OperatorRole.HUMAN_OWNER,
-                authentication_context_digest="f" * 64,
-                permitted_kinds=(CommandKind.ACKNOWLEDGE_ALERT,),
-            )
-            open_hold = OpenHold(
-                hold_id=a2_bundle.hold.hold_id,
-                alert_id=a2_bundle.event.alert_id,
-                alert_class=a2_bundle.event.alert_class,
-                target=target,
-                scope=a2_bundle.hold.scope,
-                closure_digest=a2_bundle.hold.closure_digest,
-            )
-            operator_state = OperatorStateSnapshot(
-                project_id="project.rh",
-                writer_epoch=lease.epoch,
-                project_commit=source_binding.project_commit,
-                root_digest=source_binding.root_digest,
-                canonical_authority_digest=source_binding.canonical_authority_digest,
-                mission_id="mission.1",
-                mission_revision=1,
-                authorization_revision=2,
-                control_revision=2,
-                current_views=(attention.digest_sha256,),
-                current_targets=(target,),
-                open_holds=(open_hold,),
-                current_authorization=current_authorization,
-            )
-            operator_command = CommandEnvelope(
-                command_id="command.card10.operator",
-                principal=principal,
-                kind=CommandKind.ACKNOWLEDGE_ALERT,
-                project_id="project.rh",
-                writer_epoch=lease.epoch,
-                expected_project_commit=source_binding.project_commit,
-                expected_root_digest=source_binding.root_digest,
-                canonical_authority_digest=source_binding.canonical_authority_digest,
-                requested_effect=CommandKind.ACKNOWLEDGE_ALERT.value,
-                payload={"alert_id": a2_bundle.event.alert_id},
-                mission_id="mission.1",
-                mission_revision=1,
-                authorization_revision=2,
-                control_revision=2,
-                target=target,
-                source_view_digest=attention.digest_sha256,
-            )
-            operator_validation = validate_command_against_state(
-                operator_command,
-                state=operator_state,
-            )
-            self.assertTrue(operator_validation.accepted)
-            self.assertFalse(operator_validation.writer_authority_granted)
-            self.assertIsNone(operator_validation.resolved_hold_id)
-            self.assertEqual(
-                operator_validation.remaining_hold_ids,
-                (a2_bundle.hold.hold_id,),
+            alert_bundle_digest = _sha256(
+                canonical_json_bytes(a2_bundle.to_mapping())
             )
             _apply_authorized_revision(
                 store=store,
                 family=RevisionCommandFamily.OPERATOR,
-                source=(operator_command, operator_validation, a2_bundle),
+                source=a2_bundle,
                 lease=lease,
-                command_id=operator_command.command_id,
-                actor=principal.principal_id,
-                command_kind=operator_command.kind.value,
-                request=operator_command.to_mapping(),
+                command_id="command.card10.alert-origin",
+                actor="qualification.writer",
+                command_kind="persist_alert_bundle",
+                request={"alert_bundle_digest": alert_bundle_digest},
                 writes=(),
                 auxiliary_writes=(
                     AuxiliaryWrite(
@@ -1030,9 +974,140 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
                     ),
                 ),
                 result={
+                    "alert_originated": True,
+                    "hold_id": a2_bundle.hold.hold_id,
+                    "delivery_status": "inactive_not_dispatched",
+                    "canonical_effect": "none",
+                    "mathematical_effect": "none",
+                },
+                authorization={"scope": "inactive-operator-qualification"},
+                **_preconditions(store),
+            )
+
+            persisted_control = store.read_operator_control_snapshot()
+            self.assertEqual(len(persisted_control.alerts), 1)
+            self.assertEqual(len(persisted_control.delivery_intents), 1)
+            self.assertEqual(len(persisted_control.holds), 1)
+            self.assertEqual(persisted_control.acknowledgements, ())
+            self.assertEqual(persisted_control.resolutions, ())
+            self.assertFalse(persisted_control.holds[0]["resolved"])
+
+            source_binding = SourceRevisionBinding(
+                project_id=persisted_control.project_id,
+                project_commit=persisted_control.project_commit,
+                writer_epoch=lease.epoch,
+                root_digest=persisted_control.root_digest,
+                canonical_authority_digest=(
+                    persisted_control.canonical_authority_digest
+                ),
+            )
+            persisted_presentation = build_task_presentation_from_control_snapshot(
+                snapshot=persisted_control,
+                source_revisions=source_binding,
+                generated_at="2026-08-04T18:00:01Z",
+                proof_status=ProofStatusBinding(
+                    RHProofStatus.INCOMPLETE,
+                    persisted_control.canonical_authority_digest,
+                ),
+            )
+            persisted_alert = persisted_presentation.views[1].payload["urgent"][0]
+            self.assertEqual(persisted_alert["alert_class"], "A2")
+            self.assertFalse(persisted_alert["acknowledged"])
+            self.assertEqual(persisted_alert["hold_status"], "held")
+
+            target = CommandTarget("alert", a2_bundle.event.alert_id, 1)
+            current_authorization = deep_thaw(
+                mission.document["authorizations"][1]
+            )
+            principal = AuthenticatedPrincipal(
+                principal_id="principal.research operator",
+                role=OperatorRole.HUMAN_OWNER,
+                authentication_context_digest="f" * 64,
+                permitted_kinds=(CommandKind.ACKNOWLEDGE_ALERT,),
+            )
+            persisted_alert_row = persisted_control.alerts[0]
+            persisted_hold_row = persisted_control.holds[0]
+            open_hold = OpenHold(
+                hold_id=str(persisted_hold_row["hold_id"]),
+                alert_id=str(persisted_alert_row["alert_id"]),
+                alert_class=AlertClass(str(persisted_alert_row["severity"])),
+                target=target,
+                scope=tuple(str(item) for item in persisted_hold_row["exact_scope"]),
+                closure_digest=str(
+                    persisted_alert_row["summary"]["closure_digest"]
+                ),
+            )
+            operator_state = OperatorStateSnapshot(
+                project_id="project.rh",
+                writer_epoch=lease.epoch,
+                project_commit=source_binding.project_commit,
+                root_digest=source_binding.root_digest,
+                canonical_authority_digest=source_binding.canonical_authority_digest,
+                mission_id="mission.1",
+                mission_revision=1,
+                authorization_revision=2,
+                control_revision=2,
+                current_views=(persisted_presentation.digest_sha256,),
+                current_targets=(target,),
+                open_holds=(open_hold,),
+                current_authorization=current_authorization,
+            )
+            operator_command = CommandEnvelope(
+                command_id="command.card10.operator",
+                principal=principal,
+                kind=CommandKind.ACKNOWLEDGE_ALERT,
+                project_id="project.rh",
+                writer_epoch=lease.epoch,
+                expected_project_commit=source_binding.project_commit,
+                expected_root_digest=source_binding.root_digest,
+                canonical_authority_digest=source_binding.canonical_authority_digest,
+                requested_effect=CommandKind.ACKNOWLEDGE_ALERT.value,
+                payload={"alert_id": a2_bundle.event.alert_id},
+                mission_id="mission.1",
+                mission_revision=1,
+                authorization_revision=2,
+                control_revision=2,
+                target=target,
+                source_view_digest=persisted_presentation.digest_sha256,
+            )
+            operator_validation = validate_command_against_state(
+                operator_command,
+                state=operator_state,
+            )
+            self.assertTrue(operator_validation.accepted)
+            self.assertFalse(operator_validation.writer_authority_granted)
+            self.assertIsNone(operator_validation.resolved_hold_id)
+            self.assertEqual(
+                operator_validation.remaining_hold_ids,
+                (a2_bundle.hold.hold_id,),
+            )
+            _apply_authorized_revision(
+                store=store,
+                family=RevisionCommandFamily.OPERATOR,
+                source=(operator_command, operator_validation),
+                lease=lease,
+                command_id=operator_command.command_id,
+                actor=principal.principal_id,
+                command_kind=operator_command.kind.value,
+                request=operator_command.to_mapping(),
+                writes=(),
+                auxiliary_writes=(
+                    AuxiliaryWrite(
+                        AuxiliaryTable.ALERT_ACKNOWLEDGEMENT,
+                        {
+                            "acknowledgement_id": (
+                                f"ack:{operator_command.command_id}"
+                            ),
+                            "alert_id": a2_bundle.event.alert_id,
+                            "principal_id": principal.principal_id,
+                            "command_request_digest": operator_command.request_digest,
+                        },
+                    ),
+                ),
+                result={
                     "accepted_for_pre_writer_evaluation": True,
                     "writer_authority_granted": False,
-                    "view_digest": attention.digest_sha256,
+                    "view_digest": persisted_presentation.digest_sha256,
                     "remaining_hold_ids": operator_validation.remaining_hold_ids,
                     "canonical_effect": "none",
                     "mathematical_effect": "none",
@@ -1040,6 +1115,39 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
                 authorization={"scope": "inactive-operator-qualification"},
                 **_preconditions(store),
             )
+
+            acknowledged_control = store.read_operator_control_snapshot()
+            self.assertEqual(len(acknowledged_control.acknowledgements), 1)
+            self.assertEqual(
+                acknowledged_control.acknowledgements[0]["alert_id"],
+                a2_bundle.event.alert_id,
+            )
+            self.assertEqual(len(acknowledged_control.holds), 1)
+            self.assertFalse(acknowledged_control.holds[0]["resolved"])
+            self.assertEqual(acknowledged_control.resolutions, ())
+            acknowledged_binding = SourceRevisionBinding(
+                project_id=acknowledged_control.project_id,
+                project_commit=acknowledged_control.project_commit,
+                writer_epoch=lease.epoch,
+                root_digest=acknowledged_control.root_digest,
+                canonical_authority_digest=(
+                    acknowledged_control.canonical_authority_digest
+                ),
+            )
+            acknowledged_presentation = build_task_presentation_from_control_snapshot(
+                snapshot=acknowledged_control,
+                source_revisions=acknowledged_binding,
+                generated_at="2026-08-04T18:00:02Z",
+                proof_status=ProofStatusBinding(
+                    RHProofStatus.INCOMPLETE,
+                    acknowledged_control.canonical_authority_digest,
+                ),
+            )
+            acknowledged_alert = acknowledged_presentation.views[1].payload["urgent"][0]
+            self.assertTrue(acknowledged_alert["acknowledged"])
+            self.assertEqual(acknowledged_alert["acknowledgement_count"], 1)
+            self.assertFalse(acknowledged_alert["acknowledgement_is_resolution"])
+            self.assertEqual(acknowledged_alert["hold_status"], "held")
 
             integrity = store.verify_integrity()
             self.assertGreaterEqual(integrity.revision_count, 6)

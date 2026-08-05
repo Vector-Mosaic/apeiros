@@ -1,0 +1,155 @@
+[Private operational or separate-project material omitted.]
+
+# Research Workspace Behavior
+
+## Scope
+
+This document describes only the package behavior implemented for inactive
+Research Workspace Cards 1-10. The implementation is exercised against
+caller-supplied disposable roots. It does not select a live root, activate a
+Mission, dispatch an Attempt, contact a provider, mutate Campaign v4 or
+`research_state.json`, decide Admission, publish, or change mathematical
+status.
+
+The exact implementation remains qualification-pending until an exact-commit
+`WORKSPACE-INACTIVE` receipt is recorded. Cards 11 and later are not authorized.
+
+## State and writer behavior
+
+`WorkspacePaths` validates an explicit root and rejects Git worktrees,
+synchronized or network-like locations, `artifacts/**`, path escape, symlinks,
+and reparse points. Tests create disposable roots; no default RH workspace is
+opened.
+
+`WorkspaceStore` is the sole SQLite mutation boundary. It owns writer epochs,
+immutable identity revisions and heads, project commits and root digests,
+transition-journal rows, auxiliary rows, and command-result replay. A command
+ID with the same actor and normalized request replays its original result; the
+same ID with different content is an integrity conflict. Expected project
+commit, root, revision, authority, and writer-epoch bindings reject stale work.
+
+Every initial topology and accepted Mission or Attempt transition appends a
+complete Mission-source snapshot. That store-owned snapshot retains
+authorization and accounting meaning that identity heads alone cannot
+reconstruct. Its digest participates in project-root and recovery validation.
+
+## Mission revision behavior
+
+Mission authority has two distinct revision axes:
+
+- `authorization_revision` identifies the human root or expansion, or a
+  machine-checked restrictive descendant. It changes only when authority
+  changes.
+- `control_revision` is the Mission's monotone operational head. The
+  authorization's `control_revision` is an issuance floor, not a permanently
+  equal value.
+
+Atomic Context/Session/Reservation creation binds the Session to the
+pre-transition Mission control head `N`, commits the three records together,
+and advances the Mission control head to `N + 1`. Context does not duplicate a
+control revision. A Session remains valid when its bound control revision is at
+least the authorization floor and no greater than the current Mission control
+head. Unrelated later control advances therefore do not silently retarget or
+invalidate its frozen intent.
+
+Fencing and settlement each advance the affected Mission control head once.
+An Attempt already held by a pre-fence Session may be settled against that
+original Mission after a successor Mission exists; settlement advances the
+original held Mission, not the successor. Activation and closeout do not invent
+extra control increments.
+
+Mission expiration, revocation, and supersession create reasoned inactive
+fences. They do not refute, archive, make dormant, or supersede a Branch or
+Candidate; those dispositions remain separately owned.
+
+## Evidence behavior
+
+Evidence ingestion stages bytes on the same volume, hashes and validates them,
+and installs them atomically in a SHA-256 CAS. A physical install that loses
+its metadata commit is classified `installed_pending_metadata` and remains
+unavailable to ordinary readers until store-derived reconciliation succeeds.
+
+[Private operational or separate-project material omitted.]
+
+## Operator behavior
+
+The store reads operator state inside one explicit SQLite snapshot transaction
+and issues an exact typed snapshot sealed by the process. The snapshot binds:
+
+- project identity;
+- project commit and project-root digest;
+- canonical-authority digest;
+- current writer epoch and writer-epoch high-water mark; and
+- alert, delivery-intent, acknowledgement, hold, and resolution rows.
+
+The presentation adapter accepts only the exact store-issued type, verifies its
+seal, and requires its project, commit, root, authority, writer epoch, and proof
+status to match the supplied source binding. It then produces deterministic,
+redacted task-only views. These bindings prevent a structurally similar or
+stale object from being presented as current authority. They do not authenticate
+an external operator and cannot authorize a mutation.
+
+Typed commands distinguish acknowledgement from control. Alert origination is
+one `persist_alert_bundle` transaction bound to the exact issued bundle. A1,
+A2, and B alerts persist their event, scoped hold, closure binding, and delivery
+intent before any later notification attempt. A later acknowledgement appends
+one immutable `alert_acknowledgement` row and does not resolve the hold. Hold
+resolution is a separate transaction whose writer rechecks persisted
+class/event/scope/closure/target, open lifecycle, remaining holds, and A2-over-A1
+precedence rather than trusting a caller-supplied state snapshot. No external
+delivery transport exists in this slice.
+
+The alert constructor enforces the exact accepted alert-class/summary-code
+pair. It does not inspect a Candidate or proof and decide its mathematical
+strength. Automatic A1 strength classification remains deferred.
+
+## Recovery and migration behavior
+
+Backups bind the SQLite image, schema/migration history, project commit and
+root, canonical authority, writer history, required CAS closure, and external
+reconciliation state. A backup captured while a writer is active is classified
+`inspection_only_active_writer`; it can support inspection but cannot enter a
+takeover path.
+
+A quiesced backup may be restored side-by-side and verified read-only. Recovery
+never selects a live root or resumes a Mission. It may prepare a takeover plan
+only after internal verification, external-effect reconciliation, and a
+persisted writer-fence Evidence binding. Cards 1-10 still cannot prove that the
+old root is externally unable to write, so explicit confirmation always fails
+with `takeover_external_fence_unavailable` and no activation permit is issued.
+
+Offline migration executes only from an explicit verified backup and plan. A
+stable process/kernel lease excludes concurrent migration attempts. Each
+attempt writes durable start/outcome state around a side-by-side database copy
+and records a `migration_execution` marker in the migrated database. Restart
+reconciliation accepts only an exact source state or exact committed target
+state; it rolls forward a uniquely determined completion and refuses ambiguous
+artifacts. It never migrates at startup, selects a live root, downgrades, or
+auto-resumes work.
+
+## Observability behavior
+
+Workspace operations may receive an injected `WorkspaceObserver`. The default
+is no-op and tests may use an in-memory capture sink. Events and metrics use
+closed catalogs and an allowlist of opaque IDs, digests, codes, bounded numbers,
+and normalized logical paths. Arbitrary prose, proof bytes, prompts, worker
+outputs, credentials, and nested payloads are rejected.
+
+Observer failures cannot change the authoritative operation's result. This
+slice has no persistent log sink, exporter, daemon, alert transport, or remote
+runtime.
+
+## Compatibility and proof boundary
+
+Campaign-v4 compatibility is one-way observation/replay. Historical replay
+accepts strict UTF-8 v4 fixtures only through a caller-supplied whole-corpus
+SHA-256 binding; it rejects raw historical input through the synthetic or live
+entrypoints. The fixture corpus has no live compatibility or coordination
+authority.
+
+Admission preparation validates and simulates a source-bound incumbent delta
+on a disposable copy and can rebind the resulting expected digest. It is not a
+verdict, does not implement the full semantic Admission gate, and does not
+classify mathematical completeness. Attempt envelopes are typed but are not
+authenticated Workstation Control receipts. Every workspace, Evidence,
+migration, recovery, view, and test result has `mathematical_effect = none`.

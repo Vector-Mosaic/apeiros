@@ -6,11 +6,16 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Protocol, Sequence
 
 from .json_support import canonical_json_bytes
 from .research_model import deep_freeze, deep_thaw
-from .workspace_commands import AlertBundle, AlertClass, safe_alert_presentation
+from .workspace_commands import (
+    AlertBundle,
+    AlertClass,
+    AlertSummaryCode,
+    safe_alert_presentation,
+)
 
 
 _ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._:-]{2,159}$")
@@ -363,13 +368,39 @@ def build_now_view(
 _ATTENTION_ORDER = {AlertClass.A2.value: 0, AlertClass.A1.value: 1, AlertClass.B.value: 2, AlertClass.C.value: 3}
 
 
-def build_attention_view(*, source_revisions: SourceRevisionBinding, generated_at: str, open_alerts: Iterable[AlertBundle]) -> OperatorView:
-    """A2 contamination has precedence, then A1, B, and unbatched C; D is excluded."""
+class OperatorControlSnapshotSource(Protocol):
+    """Narrow read-only boundary implemented by WorkspaceStore's snapshot.
 
-    visible = [item for item in open_alerts if item.event.alert_class is not AlertClass.D]
-    packets = [deep_thaw(safe_alert_presentation(item)) for item in visible]
+    Keeping this structural avoids importing ``workspace_store`` back into the
+    presentation layer.  The adapter below still validates every persisted
+    field it consumes before producing a typed view.
+    """
+
+    project_id: str
+    project_commit: int
+    root_digest: str
+    canonical_authority_digest: str
+    current_writer_epoch: int | None
+    writer_epoch_high_watermark: int
+    alerts: Sequence[Mapping[str, Any]]
+    delivery_intents: Sequence[Mapping[str, Any]]
+    acknowledgements: Sequence[Mapping[str, Any]]
+    holds: Sequence[Mapping[str, Any]]
+    resolutions: Sequence[Mapping[str, Any]]
+
+    def verify_issued(self) -> None: ...
+
+
+def _attention_from_packets(
+    *,
+    source_revisions: SourceRevisionBinding,
+    generated_at: str,
+    packets: Sequence[Mapping[str, Any]],
+) -> OperatorView:
     a2 = [item for item in packets if item["alert_class"] == AlertClass.A2.value]
-    for item in packets:
+    prepared: list[dict[str, Any]] = []
+    for packet in packets:
+        item = deep_thaw(packet)
         if item["alert_class"] == AlertClass.A1.value:
             contaminated_by = [
                 other["alert_id"]
@@ -378,18 +409,38 @@ def build_attention_view(*, source_revisions: SourceRevisionBinding, generated_a
             ]
             if contaminated_by:
                 item["blocked_by_a2_alert_ids"] = sorted(contaminated_by)
+        prepared.append(item)
     ordered = sorted(
-        packets,
-        key=lambda item: (_ATTENTION_ORDER.get(str(item["alert_class"]), 99), str(item["alert_id"])),
+        prepared,
+        key=lambda item: (
+            _ATTENTION_ORDER.get(str(item["alert_class"]), 99),
+            str(item["alert_id"]),
+        ),
     )
     urgent = [item for item in ordered if item["alert_class"] in {"A2", "A1", "B"}]
     unbatched = [item for item in ordered if item["alert_class"] == "C"]
     return _view(
         ViewKind.ATTENTION,
-        {"urgent": urgent, "unbatched": unbatched, "acknowledgement_is_resolution": False},
+        {
+            "urgent": urgent,
+            "unbatched": unbatched,
+            "acknowledgement_is_resolution": False,
+        },
         source_revisions=source_revisions,
         generated_at=generated_at,
         redaction_class="sensitive_reference_only",
+    )
+
+
+def build_attention_view(*, source_revisions: SourceRevisionBinding, generated_at: str, open_alerts: Iterable[AlertBundle]) -> OperatorView:
+    """A2 contamination has precedence, then A1, B, and unbatched C; D is excluded."""
+
+    visible = [item for item in open_alerts if item.event.alert_class is not AlertClass.D]
+    packets = [deep_thaw(safe_alert_presentation(item)) for item in visible]
+    return _attention_from_packets(
+        source_revisions=source_revisions,
+        generated_at=generated_at,
+        packets=packets,
     )
 
 
@@ -499,6 +550,159 @@ def refresh_view_freshness(view: OperatorView, current_source_revisions: SourceR
     )
 
 
+def _persisted_alert_packets(
+    snapshot: OperatorControlSnapshotSource,
+) -> tuple[Mapping[str, Any], ...]:
+    """Validate and project the persisted alert boundary into safe packets."""
+
+    acknowledgement_counts: dict[str, int] = {}
+    acknowledgement_ids: set[str] = set()
+    for acknowledgement in snapshot.acknowledgements:
+        if not isinstance(acknowledgement, Mapping):
+            raise TypeError("persisted alert acknowledgements must be mappings")
+        acknowledgement_id = str(acknowledgement.get("acknowledgement_id", ""))
+        alert_id = str(acknowledgement.get("alert_id", ""))
+        principal_id = str(acknowledgement.get("principal_id", ""))
+        request_digest = str(acknowledgement.get("command_request_digest", ""))
+        _id(acknowledgement_id, "persisted acknowledgement_id")
+        _id(alert_id, "persisted acknowledgement alert_id")
+        _id(principal_id, "persisted acknowledgement principal_id")
+        _digest(request_digest, "persisted acknowledgement request digest")
+        if acknowledgement_id in acknowledgement_ids:
+            raise ValueError("persisted acknowledgement identities are duplicated")
+        acknowledgement_ids.add(acknowledgement_id)
+        acknowledgement_counts[alert_id] = acknowledgement_counts.get(alert_id, 0) + 1
+
+    holds_by_alert: dict[str, Mapping[str, Any]] = {}
+    for hold in snapshot.holds:
+        if not isinstance(hold, Mapping):
+            raise TypeError("persisted holds must be mappings")
+        hold_id = str(hold.get("hold_id", ""))
+        alert_id = str(hold.get("alert_id", ""))
+        _id(hold_id, "persisted hold_id")
+        _id(alert_id, "persisted hold alert_id")
+        if alert_id in holds_by_alert:
+            raise ValueError("persisted snapshot has duplicate holds for one alert")
+        lifecycle = hold.get("lifecycle")
+        resolved = hold.get("resolved")
+        if lifecycle not in {"open", "closed"} or type(resolved) is not bool:
+            raise ValueError("persisted hold lifecycle/resolution is not closed and typed")
+        exact_scope = hold.get("exact_scope")
+        if not isinstance(exact_scope, (list, tuple)) or not exact_scope:
+            raise ValueError("persisted hold exact scope must be a nonempty array")
+        for value in exact_scope:
+            _id(str(value), "persisted hold scope")
+        holds_by_alert[alert_id] = hold
+
+    delivery_by_alert: dict[str, Mapping[str, Any]] = {}
+    for delivery in snapshot.delivery_intents:
+        if not isinstance(delivery, Mapping):
+            raise TypeError("persisted delivery intents must be mappings")
+        delivery_id = str(delivery.get("delivery_intent_id", ""))
+        alert_id = str(delivery.get("alert_id", ""))
+        _id(delivery_id, "persisted delivery_intent_id")
+        _id(alert_id, "persisted delivery alert_id")
+        if alert_id in delivery_by_alert:
+            raise ValueError("persisted snapshot has duplicate delivery intents for one alert")
+        if delivery.get("transport_kind") != "task_only" or delivery.get("lifecycle") != "inactive":
+            raise ValueError("persisted alert delivery is not the inactive task-only route")
+        delivery_by_alert[alert_id] = delivery
+
+    resolved_hold_ids: set[str] = set()
+    for resolution in snapshot.resolutions:
+        if not isinstance(resolution, Mapping):
+            raise TypeError("persisted hold resolutions must be mappings")
+        resolution_id = str(resolution.get("resolution_id", ""))
+        hold_id = str(resolution.get("hold_id", ""))
+        _id(resolution_id, "persisted resolution_id")
+        _id(hold_id, "persisted resolution hold_id")
+        resolved_hold_ids.add(hold_id)
+    packets: list[Mapping[str, Any]] = []
+    for alert in snapshot.alerts:
+        if not isinstance(alert, Mapping):
+            raise TypeError("persisted alerts must be mappings")
+        alert_id = str(alert.get("alert_id", ""))
+        _id(alert_id, "persisted alert_id")
+        try:
+            alert_class = AlertClass(str(alert.get("severity", "")))
+        except ValueError as exc:
+            raise ValueError("persisted alert severity is not closed") from exc
+        if alert_class is AlertClass.D:
+            continue
+        if alert.get("proof_neutral") is not True:
+            raise ValueError("persisted operator alert is not proof-neutral")
+        summary = alert.get("summary")
+        if not isinstance(summary, Mapping):
+            raise ValueError("persisted alert summary must be an object")
+        try:
+            summary_code = AlertSummaryCode(str(summary.get("summary_code", "")))
+        except ValueError as exc:
+            raise ValueError("persisted alert summary code is not closed") from exc
+        trigger_digest = str(summary.get("trigger_digest", ""))
+        _digest(trigger_digest, "persisted alert trigger_digest")
+        closure_value = summary.get("closure_digest")
+        closure_digest = None if closure_value is None else str(closure_value)
+        if closure_digest is not None:
+            _digest(closure_digest, "persisted alert closure_digest")
+        scopes = alert.get("scopes")
+        if not isinstance(scopes, (list, tuple)) or not scopes:
+            raise ValueError("persisted alert scopes must be a nonempty array")
+        ordered_scopes: list[tuple[int, str]] = []
+        for scope in scopes:
+            if not isinstance(scope, Mapping):
+                raise TypeError("persisted alert scopes must be mappings")
+            ordinal = scope.get("ordinal")
+            if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+                raise ValueError("persisted alert scope ordinal is invalid")
+            scope_id = str(scope.get("scope_id", ""))
+            _id(scope_id, "persisted alert scope_id")
+            ordered_scopes.append((ordinal, scope_id))
+        if len({ordinal for ordinal, _ in ordered_scopes}) != len(ordered_scopes):
+            raise ValueError("persisted alert scope ordinals are duplicated")
+        scope_values = tuple(value for _, value in sorted(ordered_scopes))
+
+        delivery = delivery_by_alert.get(alert_id)
+        if delivery is None:
+            raise ValueError("persisted alert is missing its task-only delivery intent")
+        hold = holds_by_alert.get(alert_id)
+        urgent = alert_class in {AlertClass.A1, AlertClass.A2, AlertClass.B}
+        if urgent and hold is None:
+            raise ValueError("persisted urgent alert is missing its blocking hold")
+        if not urgent and hold is not None:
+            raise ValueError("persisted nonblocking alert cannot own a hold")
+        if hold is not None:
+            hold_scope = tuple(str(value) for value in hold["exact_scope"])
+            if tuple(sorted(hold_scope)) != tuple(sorted(scope_values)):
+                raise ValueError("persisted alert and hold scopes disagree")
+            hold_id = str(hold["hold_id"])
+            is_resolved = bool(hold["resolved"]) or hold_id in resolved_hold_ids
+            if urgent and is_resolved:
+                continue
+            if urgent and hold["lifecycle"] != "open":
+                raise ValueError("persisted unresolved urgent hold is not open")
+        else:
+            hold_id = None
+
+        packets.append(
+            {
+                "alert_id": alert_id,
+                "alert_class": alert_class.value,
+                "scope": scope_values,
+                "summary_code": summary_code.value,
+                "trigger_digest": trigger_digest,
+                "closure_digest": closure_digest,
+                "hold_id": hold_id,
+                "hold_status": "held" if hold_id is not None else None,
+                "acknowledged": acknowledgement_counts.get(alert_id, 0) > 0,
+                "acknowledgement_count": acknowledgement_counts.get(alert_id, 0),
+                "acknowledgement_is_resolution": False,
+                "delivery_channel": "task_only",
+                "mathematical_effect": "none",
+            }
+        )
+    return tuple(packets)
+
+
 @dataclass(frozen=True, slots=True)
 class TaskPresentationPacket:
     views: tuple[OperatorView, ...]
@@ -515,3 +719,118 @@ class TaskPresentationPacket:
     @property
     def digest_sha256(self) -> str:
         return hashlib.sha256(canonical_json_bytes([view.to_mapping() for view in self.views])).hexdigest()
+
+    def to_mapping(self) -> dict[str, Any]:
+        """Return the exact task-only first-screen payload in display order."""
+
+        return {
+            "channel": self.channel,
+            "external_delivery_authorized": self.external_delivery_authorized,
+            "views": [view.to_mapping() for view in self.views],
+            "digest_sha256": self.digest_sha256,
+        }
+
+
+def build_task_presentation_from_control_snapshot(
+    *,
+    snapshot: OperatorControlSnapshotSource,
+    source_revisions: SourceRevisionBinding,
+    generated_at: str,
+    proof_status: ProofStatusBinding,
+) -> TaskPresentationPacket:
+    """Build the deterministic first screen from one persisted store snapshot.
+
+    The store snapshot supplies all event, hold, and exact-evidence answers.
+    ``source_revisions`` supplies metadata that the intentionally narrow alert
+    snapshot does not duplicate, and is rejected unless its commit/root match.
+    This adapter reads values only; it cannot mutate workspace or proof state.
+    """
+
+    from .workspace_store import OperatorControlSnapshot
+
+    if type(snapshot) is not OperatorControlSnapshot:
+        raise TypeError("operator control snapshot must be an exact store-issued snapshot")
+    snapshot.verify_issued()
+    if isinstance(snapshot.project_commit, bool) or not isinstance(snapshot.project_commit, int):
+        raise TypeError("operator control snapshot project_commit must be an integer")
+    if snapshot.project_commit < 0:
+        raise ValueError("operator control snapshot project_commit must be nonnegative")
+    _digest(snapshot.root_digest, "operator control snapshot root_digest")
+    if (
+        source_revisions.project_id != snapshot.project_id
+        or source_revisions.canonical_authority_digest
+        != snapshot.canonical_authority_digest
+        or
+        source_revisions.project_commit != snapshot.project_commit
+        or source_revisions.root_digest != snapshot.root_digest
+    ):
+        raise ValueError("operator control snapshot is not bound to the supplied source revision")
+    expected_writer_epoch = (
+        snapshot.current_writer_epoch
+        if snapshot.current_writer_epoch is not None
+        else snapshot.writer_epoch_high_watermark
+    )
+    if expected_writer_epoch < 1 or source_revisions.writer_epoch != expected_writer_epoch:
+        raise ValueError("operator control snapshot writer epoch is not exact")
+    if not isinstance(proof_status, ProofStatusBinding):
+        raise TypeError("proof status must be a typed source binding")
+    if proof_status.canonical_authority_digest != snapshot.canonical_authority_digest:
+        raise ValueError("proof status and operator snapshot authority differ")
+
+    packets = _persisted_alert_packets(snapshot)
+    ordered_packets = tuple(
+        sorted(
+            packets,
+            key=lambda item: (
+                _ATTENTION_ORDER.get(str(item["alert_class"]), 99),
+                str(item["alert_id"]),
+            ),
+        )
+    )
+    primary = ordered_packets[0] if ordered_packets else None
+    mission: SafeViewRecord | None = None
+    meaningful_change: SafeViewRecord | None = None
+    alert_state: AlertClass | None = None
+    if primary is not None:
+        alert_state = AlertClass(str(primary["alert_class"]))
+        meaningful_change = SafeViewRecord(
+            record_id=f"change:{primary['alert_id']}",
+            record_kind=SafeRecordKind.CHANGE,
+            status=SafeRecordStatus.CHANGED,
+            source_digest=str(primary["trigger_digest"]),
+        )
+        mission_scope = sorted(
+            value for value in primary["scope"] if str(value).startswith("mission:")
+        )
+        if mission_scope and primary["hold_status"] == "held":
+            mission = SafeViewRecord(
+                record_id=str(mission_scope[0]),
+                record_kind=SafeRecordKind.MISSION,
+                status=SafeRecordStatus.HELD,
+                source_digest=str(primary["trigger_digest"]),
+            )
+
+    now = build_now_view(
+        source_revisions=source_revisions,
+        generated_at=generated_at,
+        mission=mission,
+        current_question=None,
+        active_session_functions=(),
+        meaningful_change=meaningful_change,
+        alert_state=alert_state,
+        consumption=ResourceSummary(()),
+        ceiling=ResourceSummary(()),
+        checkpoint=SafeViewRecord(
+            record_id=f"checkpoint:commit:{snapshot.project_commit}",
+            record_kind=SafeRecordKind.CHECKPOINT,
+            status=SafeRecordStatus.CURRENT,
+            source_digest=snapshot.root_digest,
+        ),
+        proof_status=proof_status,
+    )
+    attention = _attention_from_packets(
+        source_revisions=source_revisions,
+        generated_at=generated_at,
+        packets=ordered_packets,
+    )
+    return TaskPresentationPacket((now, attention))

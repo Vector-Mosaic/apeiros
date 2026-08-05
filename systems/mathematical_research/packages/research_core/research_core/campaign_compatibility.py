@@ -9,13 +9,23 @@ Branch, authorize a Mission, or launch work.
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from .campaign_contract import ALLOWED_STATUSES, CAMPAIGN_KIND, CAMPAIGN_SCHEMA_VERSION
 from .historical_replay import compare_json_pointer_delta
-from .json_support import canonical_json_bytes
+from .json_support import canonical_json_bytes, loads_strict_json_object
+from .observability import (
+    NOOP_WORKSPACE_OBSERVER,
+    EventKind,
+    ObservationEnvironment,
+    ObservationLevel,
+    WorkspaceObserver,
+    emit_event_safely,
+)
 from .research_model import (
     LegacyCampaignSnapshot,
     OperationFailure,
@@ -26,6 +36,9 @@ from .research_model import (
 
 
 CAMPAIGN_COMPATIBILITY_VERSION = 1
+HISTORICAL_CAMPAIGN_CORPUS_VERSION = 1
+_HISTORICAL_FIXTURE_CONSTRUCTION_TOKEN = object()
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +98,150 @@ class CampaignDivergence:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "details", tuple(deep_freeze(item) for item in self.details))
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalCampaignFixture:
+    """One immutable, proof-neutral Campaign-v4 control captured from Git history."""
+
+    fixture_id: str
+    source_commit: str
+    campaign_sha256: str
+    protocol_sha256: str
+    canonical_state_sha256: str
+    control_canonical_sha256: str
+    control: Mapping[str, Any]
+    _construction_token: object | None = None
+
+    def __post_init__(self) -> None:
+        if self._construction_token is not _HISTORICAL_FIXTURE_CONSTRUCTION_TOKEN:
+            raise ValueError("historical Campaign fixtures must be loaded from bound corpus bytes")
+        if not isinstance(self.fixture_id, str) or not self.fixture_id.startswith(
+            "campaign.v4."
+        ):
+            raise ValueError("historical Campaign fixture_id is not in the closed namespace")
+        if not _COMMIT_RE.fullmatch(self.source_commit):
+            raise ValueError("historical Campaign source_commit must be a full Git object ID")
+        for label, digest in (
+            ("campaign_sha256", self.campaign_sha256),
+            ("protocol_sha256", self.protocol_sha256),
+            ("canonical_state_sha256", self.canonical_state_sha256),
+            ("control_canonical_sha256", self.control_canonical_sha256),
+        ):
+            if not _valid_sha(digest):
+                raise ValueError(f"historical Campaign {label} must be a lowercase SHA-256")
+        if self.control_canonical_sha256 != _sha256(canonical_json_bytes(self.control)):
+            raise ValueError("historical Campaign control digest does not match its bytes")
+        object.__setattr__(self, "control", deep_freeze(deep_thaw(self.control)))
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalCampaignCorpus:
+    """Digest-bound collection used only for deterministic compatibility replay."""
+
+    corpus_version: int
+    source_class: str
+    fixtures: tuple[HistoricalCampaignFixture, ...]
+    corpus_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.corpus_version != HISTORICAL_CAMPAIGN_CORPUS_VERSION:
+            raise ValueError("unsupported historical Campaign corpus version")
+        if self.source_class != "historical_fixture":
+            raise ValueError("historical Campaign corpus cannot claim live authority")
+        if len(self.fixtures) < 2:
+            raise ValueError("historical Campaign corpus requires materially distinct controls")
+        fixture_ids = tuple(item.fixture_id for item in self.fixtures)
+        if len(set(fixture_ids)) != len(fixture_ids):
+            raise ValueError("historical Campaign fixture identities cannot repeat")
+        if len({item.control_canonical_sha256 for item in self.fixtures}) != len(
+            self.fixtures
+        ):
+            raise ValueError("historical Campaign controls must be materially distinct")
+        if not _valid_sha(self.corpus_sha256):
+            raise ValueError("historical Campaign corpus digest is invalid")
+
+
+def load_historical_campaign_corpus(
+    raw: bytes, *, expected_corpus_sha256: str
+) -> HistoricalCampaignCorpus:
+    """Strictly load one caller-byte-bound historical corpus without live authority."""
+
+    if not isinstance(raw, bytes):
+        raise TypeError("historical Campaign corpus must be exact bytes")
+    if not _valid_sha(expected_corpus_sha256):
+        raise ValueError("expected historical Campaign corpus digest is invalid")
+    actual_sha256 = _sha256(raw)
+    if actual_sha256 != expected_corpus_sha256:
+        raise ValueError("historical Campaign corpus bytes do not match the expected digest")
+    try:
+        document = loads_strict_json_object(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("historical Campaign corpus is not strict UTF-8 JSON") from exc
+    if set(document) != {"corpus_version", "source_class", "fixtures"}:
+        raise ValueError("historical Campaign corpus contains unknown or missing fields")
+    if document["source_class"] != "historical_fixture":
+        raise ValueError("historical Campaign corpus cannot enter through a live source class")
+    fixture_documents = document["fixtures"]
+    if not isinstance(fixture_documents, list):
+        raise ValueError("historical Campaign fixtures must be an array")
+    expected_fixture_fields = {
+        "fixture_id",
+        "source_commit",
+        "campaign_sha256",
+        "protocol_sha256",
+        "canonical_state_sha256",
+        "control_canonical_sha256",
+        "control",
+    }
+    fixtures: list[HistoricalCampaignFixture] = []
+    for fixture_document in fixture_documents:
+        if not isinstance(fixture_document, Mapping) or set(fixture_document) != (
+            expected_fixture_fields
+        ):
+            raise ValueError("historical Campaign fixture fields are not exact")
+        if not isinstance(fixture_document["control"], Mapping):
+            raise ValueError("historical Campaign fixture control must be an object")
+        fixtures.append(
+            HistoricalCampaignFixture(
+                fixture_id=fixture_document["fixture_id"],
+                source_commit=fixture_document["source_commit"],
+                campaign_sha256=fixture_document["campaign_sha256"],
+                protocol_sha256=fixture_document["protocol_sha256"],
+                canonical_state_sha256=fixture_document["canonical_state_sha256"],
+                control_canonical_sha256=fixture_document[
+                    "control_canonical_sha256"
+                ],
+                control=fixture_document["control"],
+                _construction_token=_HISTORICAL_FIXTURE_CONSTRUCTION_TOKEN,
+            )
+        )
+    return HistoricalCampaignCorpus(
+        corpus_version=document["corpus_version"],
+        source_class=document["source_class"],
+        fixtures=tuple(fixtures),
+        corpus_sha256=actual_sha256,
+    )
+
+
+def replay_historical_campaign_fixture(
+    fixture: HistoricalCampaignFixture,
+) -> OperationResult[CampaignObservation]:
+    """Replay a loaded historical control while preserving its inert authority class."""
+
+    if type(fixture) is not HistoricalCampaignFixture:
+        return _failure(
+            "campaign_compatibility_authority",
+            "historical_fixture",
+            "requires an exact digest-bound historical Campaign fixture",
+        )
+    return _observe_campaign_control(
+        fixture.control,
+        source_class="historical_fixture",
+        campaign_sha256=fixture.campaign_sha256,
+        protocol_sha256=fixture.protocol_sha256,
+        canonical_state_sha256=fixture.canonical_state_sha256,
+    )
 
 
 def _sha256(raw: bytes) -> str:
@@ -295,7 +452,11 @@ def replay_campaign_observation(
 
 
 def compare_campaign_observations(
-    left: CampaignObservation, right: CampaignObservation
+    left: CampaignObservation,
+    right: CampaignObservation,
+    *,
+    observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+    observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
 ) -> CampaignDivergence:
     """Report exact control divergence without interpreting mathematical meaning."""
 
@@ -321,8 +482,22 @@ def compare_campaign_observations(
             )
     details = tuple(binding_deltas) + tuple(item.to_mapping() for item in deltas)
     changed_pointers = tuple(item["pointer"] for item in details)
-    return CampaignDivergence(
+    divergence = CampaignDivergence(
         equal=not details,
         changed_pointers=changed_pointers,
         details=details,
     )
+    if not divergence.equal:
+        emit_event_safely(
+            observer,
+            kind=EventKind.COMPATIBILITY_DIVERGENCE_DETECTED,
+            occurred_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            level=ObservationLevel.WARN,
+            environment=ObservationEnvironment(observation_environment),
+            attributes={
+                "authority_digest": left.canonical_state_sha256,
+                "count": len(details),
+                "status": "diverged",
+            },
+        )
+    return divergence

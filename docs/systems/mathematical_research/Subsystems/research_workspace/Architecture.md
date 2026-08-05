@@ -21,10 +21,12 @@ project-owned, non-authoritative RH research workspace that can eventually:
 8. preserve Campaign-v4 history and behavior until exclusive cutover; and
 9. support day-long or multi-day research only after staged qualification.
 
-The immediate engineering horizon is inactive Tranches 2 and 3: persistence,
+Inactive Tranches 2 and 3 now have a package implementation: persistence,
 Evidence, Mission semantics, operator semantics, compatibility, recovery, and
-tests against disposable state roots. Nothing in this blueprint authorizes a
-live workbench, Mission, provider dispatch, canonical write, or publication.
+tests against disposable state roots. The immediate engineering horizon is
+their exact-commit qualification. Nothing in this blueprint or implementation
+authorizes a live workbench, Mission, provider dispatch, canonical write, or
+publication.
 
 ## 2. Present truth and non-goals
 
@@ -100,9 +102,8 @@ an exclusive offline boundary and never run opportunistically at startup.
 
 ## 5. Schema and record families
 
-Use versioned SQL migrations owned by `research_core`. Exact DDL is produced in
-the schema build card, but the following logical tables and constraints are
-fixed now.
+The implementation uses versioned SQL migrations owned by `research_core`.
+The following logical tables and constraints remain the accepted model.
 
 ### Store and authority
 
@@ -192,9 +193,9 @@ Blob. Copying the same bytes between Git and CAS does not create another item.
 
 ### Alerts and Admission preparation
 
-- `alert_event`, `alert_scope`, `alert_delivery_intent`, `hold`, and
-  `hold_resolution` - append-only proof-neutral control state. Delivery Attempts
-  remain Workstation-owned.
+- `alert_event`, `alert_scope`, `alert_delivery_intent`,
+  `alert_acknowledgement`, `hold`, and `hold_resolution` - append-only
+  proof-neutral control state. Delivery Attempts remain Workstation-owned.
 - `admission_case_preparation`, `admission_objection`,
   `admission_review_binding`, and `admission_decision_binding` - procedural
   preparation and exact Evidence/delta digests. A final binding is a projection
@@ -205,8 +206,9 @@ reconstruct authorization, Evidence, accounting, correction, or Admission.
 
 ## 6. Package and API design
 
-Extend `systems/mathematical_research/packages/research_core/research_core/`.
-Do not create another package or service. Target modules are:
+Cards 1-10 extend
+`systems/mathematical_research/packages/research_core/research_core/` without
+creating another package or service. Implemented inactive modules are:
 
 - `workspace_paths.py` - root validation and logical path containment;
 - `workspace_schema.py` - migrations, schema digest, and connection profile;
@@ -219,6 +221,9 @@ Do not create another package or service. Target modules are:
   quarantine, scrub, and selected compatibility import;
 - `workspace_recovery.py` - backup, restore, reconciliation, takeover, and
   verified-read-only recovery;
+- `migration_executor.py` - exclusive side-by-side offline migration,
+  durable attempt receipts, and exact-source/exact-commit crash
+  reconciliation;
 - `admission_preparation.py` - exact case preparation and canonical decision
   rebind with no canonical writer;
 - `campaign_compatibility.py` - one-way Campaign-v4 observation/replay and
@@ -226,7 +231,9 @@ Do not create another package or service. Target modules are:
 - `attempt_contract.py` - inactive Workstation intent/result envelopes, retry,
   late/unknown-effect, and semantic-settlement validation; and
 - `operator_views.py` - deterministic Now, Attention, Digest, Closeout, and
-  drill-down projections.
+  drill-down projections; and
+- `observability.py` - closed safe event/metric catalogs and an injected
+  observer boundary whose failure cannot influence workspace authority.
 
 Existing pure Gate-A functions remain reusable and source-class aware. The
 live schema is versioned separately from the immutable synthetic fixture; the
@@ -339,6 +346,8 @@ drain-then-pause, stop-now, narrow-scope, resume, exact hold resolution, B-optio
 selection, authorization revision, and closeout. `Okay`, `seen`, reactions, and
 generic `continue` are acknowledgement only.
 
+[Private operational or separate-project material omitted.]
+
 Derived operator views are:
 
 - **Now:** Mission, objective, current question, active Session functions,
@@ -361,6 +370,16 @@ held. A2 scope is dependency-based rather than automatically global. A1 shows
 safe identity/digest/scope/uncertainty first; full proof bytes require an exact
 sensitive Context authorization. The command is `resolve A1 hold`, never
 `release A1`.
+
+Alert origination is its own `persist_alert_bundle` transaction bound to the
+exact issued bundle. A later acknowledgement writes one immutable
+`alert_acknowledgement` row and does not resolve the hold. A hold resolution is
+a different transaction: inside the writer transaction the store rechecks the
+persisted alert class, event, scope, closure, target, open lifecycle, remaining
+hold set, and A2-over-A1 precedence. A caller-supplied control snapshot cannot
+substitute for that persisted state. The package enforces exact class/summary
+pairing, but Cards 1-10 do not derive A1 mathematical strength automatically
+from Candidate or proof content.
 
 [Private operational or separate-project material omitted.]
 
@@ -402,7 +421,12 @@ revisions/heads/journal/root digest, canonical bindings, active/frozen Evidence
 closure, nonterminal Sessions, Attempts, reservations, spending, alerts, and
 inactive inbox/outbox records. It rebuilds views and requires explicit
 activation. Writer takeover requires proof that the old writer cannot still
-write and creates a new fencing epoch.
+write and creates a new fencing epoch. An online backup taken while a writer is
+active is permanently classified inspection-only. A quiesced restore may
+prepare a takeover plan after internal checks and persisted fence Evidence, but
+Cards 1-10 have no independently verified external fence. Their confirmation
+path therefore fails with `takeover_external_fence_unavailable` and cannot mint
+an activation permit.
 
 One backup is a bound set: SQLite online-backup image, schema/application and
 writer epoch, project commit and transition head, canonical path/commit/digest,
@@ -413,9 +437,12 @@ root atomically only after explicit takeover. Keep multiple generations and
 never prune the last complete restore-tested set.
 
 Migrations are versioned exclusive pre-start work with a verified backup,
-migration journal, fail-closed checks, empty-to-head and supported-old-to-head
-tests, and coherent rollback or forward fix. There is no startup auto-migration,
-dual write, or automatic downgrade.
+stable cross-process lease, durable attempt receipts, database-owned
+`migration_execution` marker, fail-closed checks, empty-to-head and
+supported-old-to-head tests, and coherent rollback or forward fix. Restart
+reconciliation accepts only exact source or exact committed-target state,
+finishes a uniquely determined commit, and refuses ambiguity. There is no
+startup auto-migration, live-root selection, dual write, or automatic downgrade.
 
 ## 12. Observability and security
 
@@ -429,6 +456,13 @@ Metrics include transaction latency/conflict/busy counts, WAL size and oldest
 reader age, CAS bytes/orphans/corruption, Evidence closure failures, reservation
 utilization, unsettled/unknown Attempts, stale Context counts, open urgent
 holds, recovery duration, backup age/coverage, and projection freshness.
+
+The inactive implementation supplies these through an injected observer. Its
+default sink is no-op and qualification may use an in-memory capture sink.
+Attributes use a closed safe allowlist; arbitrary prose, proof bytes, prompts,
+worker outputs, credentials, and nested payloads are rejected. Observer failure
+cannot change the owning operation. No persistent sink, exporter, daemon, or
+external alert transport is configured in Cards 1-10.
 
 Logs never contain proof bytes, prompts, worker outputs, credentials, secret
 values, restricted sources, or raw personal data. IDs, digests, safe reason
@@ -544,13 +578,15 @@ actually exists and must preserve unrelated worktree changes.
 - **Acceptance:** freeze-before-notify, acknowledgement is not resolution,
   scoped A2, A1 safe summary and sensitive-handle behavior, stale views cannot
   command, anti-spam/dedupe, no `admit`/`promote`/`publish`/math `refute` command.
-- **Non-goal:** external notification transport or publication.
+- **Non-goal:** external notification transport, publication, or automatic
+  mathematical-strength classification of A1 Candidates.
 
 ### Card 6 - Backup, restore, recovery, and migrations
 
 - **Outcome:** bound backup sets, side-by-side restore, CAS closure inventory,
   verified-read-only recovery, Attempt/reservation reconciliation, explicit
-  takeover, versioned migrations.
+  writer-fence planning, fail-closed takeover confirmation pending a future
+  external fence, and crash-reconcilable offline migrations.
 - **Acceptance:** unclean reboot, stale/corrupt/incomplete backup, newer
   canonical state, old-writer ambiguity, late results, unknown cancellation,
   no auto-resume, restore cannot change canonical truth.
@@ -559,8 +595,8 @@ actually exists and must preserve unrelated worktree changes.
 ### Card 7 - Campaign compatibility and shadow operation
 
 - **Outcome:** one-way Campaign-v4 observation/replay, exact identity mapping,
-  compatibility projections, divergence diagnostics, and read-only shadow
-  Mission rendering.
+  compatibility projections, digest-bound historical-v4 fixture replay,
+  divergence diagnostics, and read-only shadow Mission rendering.
 - **Acceptance:** 100 percent mapped incumbent fields and meanings, no Campaign
   mutation, no Mission launch, no inferred Branch creation, historical replay
   parity, Reference Qualification remains inert.
@@ -575,7 +611,9 @@ actually exists and must preserve unrelated worktree changes.
   changes only the expected historical delta in a disposable copy; rebind
   failure preserves canonical result and blocks workspace; Mission cannot own
   the decision.
-- **Non-goal:** live Admission Pilot.
+- **Non-goal:** live Admission Pilot or the full Lock-8 semantic Admission gate;
+  this card prepares and simulates a case but does not classify mathematical
+  completeness or decide a verdict.
 
 ### Card 9 - Workstation Attempt contract and inactive adapters
 
@@ -596,12 +634,21 @@ actually exists and must preserve unrelated worktree changes.
 ### Cards 1-10 implementation status
 
 The inactive package implementation now exists inside `research_core`, including
-`attempt_contract.py` and `test_inactive_workspace_integration.py`, whose
-disposable-root scenario repeats three times. The sole writer retains a
+`attempt_contract.py`, `migration_executor.py`, `observability.py`, and
+`test_inactive_workspace_integration.py`, whose disposable-root scenario
+repeats three times. The sole writer retains a
 digest-bound complete Mission source snapshot so authorization and auxiliary
 transition inputs remain store-owned rather than caller-reconstructed. It has
 no configured live root or public command and cannot launch a Mission, mutate
 Campaign v4 or canonical mathematics, contact a provider, or publish.
+Operator presentation requires a store-issued, source-bound snapshot; active
+writer backups are inspection-only; and the recovery seam cannot issue a
+takeover permit until a later gate supplies independent external fencing.
+Alert origination, acknowledgement, and resolution are separate transactions;
+historical Campaign replay accepts only strict digest-bound v4 fixtures; and
+Card 8 remains procedural preparation rather than semantic Admission authority.
+Automatic A1 mathematical-strength classification is deferred, so this package
+must not be described as making Locks 1-9 fully operational.
 `WORKSPACE-INACTIVE` is the
 registered qualification boundary, but no qualification pass is asserted here
 until the final exact-commit receipt is recorded. Cards 11 and later remain

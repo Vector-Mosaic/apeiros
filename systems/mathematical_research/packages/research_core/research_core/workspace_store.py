@@ -9,12 +9,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+from time import perf_counter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
@@ -34,6 +36,16 @@ from .evidence_store import (
     verify_closure_manifest,
 )
 from .json_support import canonical_json_bytes, loads_strict_json, loads_strict_json_object
+from .observability import (
+    NOOP_WORKSPACE_OBSERVER,
+    EventKind,
+    MetricKind,
+    ObservationEnvironment,
+    ObservationLevel,
+    WorkspaceObserver,
+    emit_event_safely,
+    observe_metric_safely,
+)
 from .research_model import deep_freeze, deep_thaw
 from .workspace_paths import WorkspacePaths, normalize_logical_path
 from .workspace_schema import (
@@ -120,6 +132,7 @@ class AuxiliaryTable(str, Enum):
     ALERT_EVENT = "alert_event"
     ALERT_SCOPE = "alert_scope"
     ALERT_DELIVERY_INTENT = "alert_delivery_intent"
+    ALERT_ACKNOWLEDGEMENT = "alert_acknowledgement"
     HOLD = "hold"
     HOLD_RESOLUTION = "hold_resolution"
     ADMISSION_CASE_PREPARATION = "admission_case_preparation"
@@ -381,6 +394,99 @@ class WorkspaceBackupReport:
 
 
 @dataclass(frozen=True, slots=True)
+class OperatorControlSnapshot:
+    """Safe read-only alert/hold state derived from one SQLite snapshot."""
+
+    project_id: str
+    project_commit: int
+    root_digest: str
+    canonical_authority_digest: str
+    current_writer_epoch: int | None
+    writer_epoch_high_watermark: int
+    alerts: tuple[Mapping[str, Any], ...]
+    delivery_intents: tuple[Mapping[str, Any], ...]
+    acknowledgements: tuple[Mapping[str, Any], ...]
+    holds: tuple[Mapping[str, Any], ...]
+    resolutions: tuple[Mapping[str, Any], ...]
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        _require_text(self.project_id, "operator control snapshot project_id")
+        if self.project_commit < 0 or self.writer_epoch_high_watermark < 0:
+            raise ValueError("operator control snapshot commit must be nonnegative")
+        if self.current_writer_epoch is not None and (
+            self.current_writer_epoch < 1
+            or self.current_writer_epoch > self.writer_epoch_high_watermark
+        ):
+            raise ValueError("operator control snapshot writer epoch is invalid")
+        for digest, label in (
+            (self.root_digest, "operator control snapshot root digest"),
+            (
+                self.canonical_authority_digest,
+                "operator control snapshot canonical authority digest",
+            ),
+        ):
+            if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"{label} must be a lowercase SHA-256 digest")
+        for field_name in (
+            "alerts",
+            "delivery_intents",
+            "acknowledgements",
+            "holds",
+            "resolutions",
+        ):
+            values = getattr(self, field_name)
+            object.__setattr__(
+                self,
+                field_name,
+                tuple(deep_freeze(deep_thaw(item)) for item in values),
+            )
+
+    def verify_issued(self) -> None:
+        if type(self) is not OperatorControlSnapshot:
+            raise WorkspaceIntegrityError("operator control snapshot subclasses are not issued")
+        expected = _operator_control_snapshot_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "operator control snapshot was not issued by this store process"
+            )
+
+
+_OPERATOR_CONTROL_SNAPSHOT_KEY = os.urandom(32)
+
+
+def _operator_control_snapshot_tag(snapshot: OperatorControlSnapshot) -> bytes:
+    material = {
+        "project_id": snapshot.project_id,
+        "project_commit": snapshot.project_commit,
+        "root_digest": snapshot.root_digest,
+        "canonical_authority_digest": snapshot.canonical_authority_digest,
+        "current_writer_epoch": snapshot.current_writer_epoch,
+        "writer_epoch_high_watermark": snapshot.writer_epoch_high_watermark,
+        "alerts": deep_thaw(snapshot.alerts),
+        "delivery_intents": deep_thaw(snapshot.delivery_intents),
+        "acknowledgements": deep_thaw(snapshot.acknowledgements),
+        "holds": deep_thaw(snapshot.holds),
+        "resolutions": deep_thaw(snapshot.resolutions),
+    }
+    return hmac.new(
+        _OPERATOR_CONTROL_SNAPSHOT_KEY,
+        canonical_json_bytes(material),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_operator_control_snapshot(**values: Any) -> OperatorControlSnapshot:
+    snapshot = OperatorControlSnapshot(**values)
+    object.__setattr__(snapshot, "_issuance_tag", _operator_control_snapshot_tag(snapshot))
+    return snapshot
+
+
+@dataclass(frozen=True, slots=True)
 class VerifiedEvidenceClosureBundle:
     """Immutable, store-derived closure plus its exact committed Blob records."""
 
@@ -494,6 +600,7 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
             ),
             RevisionCommandFamily.OPERATOR: frozenset(
                 {
+                    "persist_alert_bundle",
                     "acknowledge_alert",
                     "handoff_alert",
                     "pause_after_checkpoint",
@@ -567,6 +674,7 @@ _OPERATOR_AUXILIARY_TABLES = frozenset(
         AuxiliaryTable.ALERT_EVENT,
         AuxiliaryTable.ALERT_SCOPE,
         AuxiliaryTable.ALERT_DELIVERY_INTENT,
+        AuxiliaryTable.ALERT_ACKNOWLEDGEMENT,
         AuxiliaryTable.HOLD,
         AuxiliaryTable.HOLD_RESOLUTION,
     }
@@ -758,6 +866,12 @@ _AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyType(
             "delivery_intent_id alert_id transport_kind",
             "delivery_intent_id",
             constants={"lifecycle": "inactive"},
+            auto_created_at=True,
+        ),
+        AuxiliaryTable.ALERT_ACKNOWLEDGEMENT: _spec(
+            "acknowledgement_id alert_id principal_id command_request_digest created_at",
+            "acknowledgement_id alert_id principal_id command_request_digest",
+            "acknowledgement_id",
             auto_created_at=True,
         ),
         AuxiliaryTable.HOLD: _spec(
@@ -1237,15 +1351,17 @@ def _typed_command_source_binding(
     if family is RevisionCommandFamily.OPERATOR:
         from .workspace_commands import AlertBundle, CommandEnvelope, CommandValidation
 
+        if type(source) is AlertBundle:
+            source.verify_issued()
+            return "alert_bundle", _digest(canonical_json_bytes(source.to_mapping()))
         if (
             not isinstance(source, tuple)
-            or len(source) not in {2, 3}
+            or len(source) != 2
             or type(source[0]) is not CommandEnvelope
             or type(source[1]) is not CommandValidation
-            or (len(source) == 3 and type(source[2]) is not AlertBundle)
         ):
             raise TypeError(
-                "Operator commands require an exact command/validation tuple, optionally with AlertBundle"
+                "Operator persistence requires an issued AlertBundle or exact command/validation tuple"
             )
         command, validation = source[:2]
         validation.verify_issued()
@@ -1259,27 +1375,7 @@ def _typed_command_source_binding(
             "command": command.to_mapping(),
             "validation": validation.to_mapping(),
         }
-        if len(source) == 3:
-            bundle = source[2]
-            bundle.verify_issued()
-            command_alert_id = command.payload.get("alert_id")
-            if (
-                command_alert_id != bundle.event.alert_id
-                or bundle.event.project_id != command.project_id
-                or (
-                    bundle.hold is not None
-                    and bundle.hold.hold_id not in validation.remaining_hold_ids
-                )
-            ):
-                raise ValueError(
-                    "Operator command, validation, and AlertBundle do not bind one event"
-                )
-            material["alert_bundle"] = bundle.to_mapping()
-        return (
-            "operator_command_validation_with_alert"
-            if len(source) == 3
-            else "operator_command_validation"
-        ), _digest(canonical_json_bytes(material))
+        return "operator_command_validation", _digest(canonical_json_bytes(material))
 
     if family is RevisionCommandFamily.RECOVERY:
         from .workspace_recovery import ExternalReconciliation
@@ -1355,15 +1451,32 @@ def _validate_family_scope(
         raise ValueError(
             "Evidence security disposition requires its exact typed source tuple"
         )
-    if (
-        family is RevisionCommandFamily.OPERATOR
-        and auxiliary_writes
-        and any(write.table is not AuxiliaryTable.HOLD_RESOLUTION for write in auxiliary_writes)
-        and source_kind != "operator_command_validation_with_alert"
-    ):
-        raise ValueError(
-            "operator alert persistence requires its exact typed AlertBundle source"
-        )
+    if family is RevisionCommandFamily.OPERATOR:
+        if command_kind == "persist_alert_bundle":
+            if source_kind != "alert_bundle":
+                raise ValueError(
+                    "alert origination requires its exact issued AlertBundle source"
+                )
+        elif source_kind != "operator_command_validation":
+            raise ValueError(
+                "operator controls require an exact accepted command validation"
+            )
+        allowed_operator_rows = {
+            "persist_alert_bundle": {
+                AuxiliaryTable.ALERT_EVENT,
+                AuxiliaryTable.ALERT_SCOPE,
+                AuxiliaryTable.ALERT_DELIVERY_INTENT,
+                AuxiliaryTable.HOLD,
+            },
+            "acknowledge_alert": {AuxiliaryTable.ALERT_ACKNOWLEDGEMENT},
+            "resolve_a1_hold": {AuxiliaryTable.HOLD_RESOLUTION},
+            "resolve_a2_hold": {AuxiliaryTable.HOLD_RESOLUTION},
+            "resolve_b_hold": {AuxiliaryTable.HOLD_RESOLUTION},
+        }.get(command_kind, set())
+        if any(write.table not in allowed_operator_rows for write in auxiliary_writes):
+            raise ValueError(
+                "operator persistence rows exceed the exact command lifecycle boundary"
+            )
     if (
         family is RevisionCommandFamily.ADMISSION
         and command_kind == "persist_admission_preparation_only"
@@ -1484,14 +1597,26 @@ def _validate_typed_source_command_binding(
                     "Admission closure bundle is stale or belongs to another workspace"
                 )
     elif family is RevisionCommandFamily.OPERATOR:
-        command = source[0]
-        if (
-            command_id != command.command_id
-            or command_kind != command.kind.value
-            or canonical_payload(request).sha256
-            != canonical_payload(command.to_mapping()).sha256
-        ):
-            raise ValueError("Operator persistence does not bind its exact typed command")
+        from .workspace_commands import AlertBundle
+
+        if type(source) is AlertBundle:
+            if (
+                command_kind != "persist_alert_bundle"
+                or request != {"alert_bundle_digest": source_digest}
+                or source.event.project_id != project_id
+            ):
+                raise ValueError(
+                    "alert origination does not bind its exact issued AlertBundle"
+                )
+        else:
+            command = source[0]
+            if (
+                command_id != command.command_id
+                or command_kind != command.kind.value
+                or canonical_payload(request).sha256
+                != canonical_payload(command.to_mapping()).sha256
+            ):
+                raise ValueError("Operator persistence does not bind its exact typed command")
     elif family is RevisionCommandFamily.RECOVERY:
         if request.get("reconciliation_digest") != source.persisted_state_sha256:
             raise ValueError("Recovery command request does not bind reconciliation state")
@@ -2209,16 +2334,58 @@ def _validate_source_to_writes(
             after_reservations = _mission_reservation_state_projection(
                 source.after_mission.document
             )
-            if canonical_payload(before_reservations).sha256 != canonical_payload(
-                after_reservations
-            ).sha256:
-                raise ValueError(
-                    "current Mission state transitions cannot mutate Reservations"
+            changed_reservation_ids = {
+                reservation_id
+                for reservation_id in set(before_reservations) | set(after_reservations)
+                if before_reservations.get(reservation_id)
+                != after_reservations.get(reservation_id)
+            }
+            if source.transition_kind.value == "fence_mission":
+                if any(
+                    before_reservations.get(reservation_id, {}).get("lifecycle")
+                    != "reserved"
+                    or after_reservations.get(reservation_id, {}).get("lifecycle")
+                    != "held"
+                    for reservation_id in changed_reservation_ids
+                ):
+                    raise ValueError(
+                        "Mission fence may only change Reservations from reserved to held"
+                    )
+                _require_exact_auxiliary_rows(
+                    actual=auxiliary_writes,
+                    expected={
+                        (AuxiliaryTable.RESERVATION, reservation_id):
+                        projected_reservations[reservation_id]
+                        for reservation_id in changed_reservation_ids
+                    },
                 )
-            if auxiliary_writes:
-                raise ValueError(
-                    "current Mission state transitions do not mutate auxiliary rows"
+            elif source.transition_kind.value == "create_planned_session":
+                if any(
+                    reservation_id in before_reservations
+                    or after_reservations.get(reservation_id, {}).get("lifecycle")
+                    != "reserved"
+                    for reservation_id in changed_reservation_ids
+                ):
+                    raise ValueError(
+                        "planned Session creation may only append reserved allocations"
+                    )
+                _require_exact_auxiliary_rows(
+                    actual=auxiliary_writes,
+                    expected={
+                        (AuxiliaryTable.RESERVATION, reservation_id):
+                        projected_reservations[reservation_id]
+                        for reservation_id in changed_reservation_ids
+                    },
                 )
+            else:
+                if changed_reservation_ids:
+                    raise ValueError(
+                        "current Mission state transition cannot mutate Reservations"
+                    )
+                if auxiliary_writes:
+                    raise ValueError(
+                        "current Mission state transition does not mutate auxiliary rows"
+                    )
     elif family is RevisionCommandFamily.EVIDENCE:
         _validate_evidence_source_writes(
             source, auxiliary_writes, evidence_head_advances
@@ -2288,12 +2455,15 @@ def _validate_source_to_writes(
         }
         _require_exact_auxiliary_rows(actual=auxiliary_writes, expected=expected)
     elif family is RevisionCommandFamily.OPERATOR:
-        command, validation = source[:2]
-        bundle = source[2] if len(source) == 3 else None
+        from .workspace_commands import AlertBundle, CommandKind
+
         expected_rows: dict[
             tuple[AuxiliaryTable, tuple[str, ...]], Mapping[str, Any]
         ] = {}
-        if bundle is not None:
+        command = None
+        validation = None
+        if type(source) is AlertBundle:
+            bundle = source
             expected_rows[(AuxiliaryTable.ALERT_EVENT, (bundle.event.alert_id,))] = {
                 "alert_id": bundle.event.alert_id,
                 "severity": bundle.event.alert_class.value,
@@ -2329,20 +2499,35 @@ def _validate_source_to_writes(
                     "exact_scope_json": list(bundle.hold.scope),
                     "lifecycle": "open",
                 }
-        if validation.resolved_hold_id is not None:
-            resolution_id = f"resolution:{command.command_id}"
-            expected_rows[(AuxiliaryTable.HOLD_RESOLUTION, (resolution_id,))] = {
-                "resolution_id": resolution_id,
-                "hold_id": validation.resolved_hold_id,
-                "authorization_json": {
-                    "command_request_digest": command.request_digest,
+        else:
+            command, validation = source
+            if command.kind is CommandKind.ACKNOWLEDGE_ALERT:
+                acknowledgement_id = f"ack:{command.command_id}"
+                expected_rows[
+                    (
+                        AuxiliaryTable.ALERT_ACKNOWLEDGEMENT,
+                        (acknowledgement_id,),
+                    )
+                ] = {
+                    "acknowledgement_id": acknowledgement_id,
+                    "alert_id": command.payload["alert_id"],
                     "principal_id": command.principal.principal_id,
-                },
-                "resolution_json": {
-                    "reason_code": validation.reason_code,
-                    "remaining_hold_ids": list(validation.remaining_hold_ids),
-                },
-            }
+                    "command_request_digest": command.request_digest,
+                }
+            if validation.resolved_hold_id is not None:
+                resolution_id = f"resolution:{command.command_id}"
+                expected_rows[(AuxiliaryTable.HOLD_RESOLUTION, (resolution_id,))] = {
+                    "resolution_id": resolution_id,
+                    "hold_id": validation.resolved_hold_id,
+                    "authorization_json": {
+                        "command_request_digest": command.request_digest,
+                        "principal_id": command.principal.principal_id,
+                    },
+                    "resolution_json": {
+                        "reason_code": validation.reason_code,
+                        "remaining_hold_ids": list(validation.remaining_hold_ids),
+                    },
+                }
         actual_rows: dict[
             tuple[AuxiliaryTable, tuple[str, ...]], Mapping[str, Any]
         ] = {}
@@ -2362,7 +2547,7 @@ def _validate_source_to_writes(
                 expected
             ).sha256:
                 raise ValueError("Operator row is not the exact typed-source projection")
-        if command.kind.value != command_kind:
+        if command is not None and command.kind.value != command_kind:
             raise ValueError("Operator source command kind changed before persistence")
     elif family is RevisionCommandFamily.RECOVERY:
         if writes or auxiliary_writes or evidence_head_advances:
@@ -2371,6 +2556,150 @@ def _validate_source_to_writes(
             )
     elif writes or auxiliary_writes or evidence_head_advances:
         raise ValueError("compatibility observation has no persistence projection")
+
+
+def _validate_persisted_operator_control(
+    connection: sqlite3.Connection,
+    *,
+    command_kind: str,
+    request: Mapping[str, Any],
+    auxiliary_writes: Sequence[AuxiliaryWrite],
+) -> None:
+    """Recheck operator actions against persisted state inside the writer transaction."""
+
+    if command_kind == "persist_alert_bundle":
+        return
+    payload = request.get("payload")
+    target = request.get("target")
+    if not isinstance(payload, Mapping) or not isinstance(target, Mapping):
+        raise StaleCommandError("operator command lacks its exact persisted target binding")
+
+    if command_kind == "acknowledge_alert":
+        alert_id = payload.get("alert_id")
+        alert = connection.execute(
+            "SELECT alert_id FROM alert_event WHERE alert_id = ?",
+            (alert_id,),
+        ).fetchone()
+        if alert is None:
+            raise StaleCommandError(
+                "an alert must be durably originated before it can be acknowledged"
+            )
+        if target != {
+            "target_kind": "alert",
+            "target_id": alert_id,
+            "target_revision": 1,
+        }:
+            raise StaleCommandError("alert acknowledgement target is not the stored event")
+        if any(
+            write.table is not AuxiliaryTable.ALERT_ACKNOWLEDGEMENT
+            for write in auxiliary_writes
+        ):
+            raise WorkspaceIntegrityError(
+                "alert acknowledgement attempted another operator lifecycle write"
+            )
+        return
+
+    expected_class = {
+        "resolve_a1_hold": "A1",
+        "resolve_a2_hold": "A2",
+        "resolve_b_hold": "B",
+    }.get(command_kind)
+    if expected_class is None:
+        return
+    hold_id = payload.get("hold_id")
+    hold = connection.execute(
+        "SELECT h.hold_id, h.alert_id, h.exact_scope_json, h.lifecycle, "
+        "a.severity, a.summary_json FROM hold h "
+        "JOIN alert_event a ON a.alert_id = h.alert_id "
+        "WHERE h.hold_id = ? AND NOT EXISTS("
+        "SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id)",
+        (hold_id,),
+    ).fetchone()
+    if hold is None or str(hold["lifecycle"]) != "open":
+        raise StaleCommandError("operator hold is absent, closed, or already resolved")
+    try:
+        hold_scope_value = loads_strict_json(str(hold["exact_scope_json"]))
+        alert_summary = loads_strict_json_object(str(hold["summary_json"]))
+    except ValueError as exc:
+        raise WorkspaceIntegrityError("persisted operator hold is not strict JSON") from exc
+    if not isinstance(hold_scope_value, list) or any(
+        not isinstance(item, str) for item in hold_scope_value
+    ):
+        raise WorkspaceIntegrityError("persisted operator hold scope is invalid")
+    hold_scope = tuple(sorted(hold_scope_value))
+    alert_scope = tuple(
+        str(row["scope_id"])
+        for row in connection.execute(
+            "SELECT scope_id FROM alert_scope WHERE alert_id = ? ORDER BY ordinal",
+            (hold["alert_id"],),
+        )
+    )
+    requested_scope_value = payload.get("target_scope")
+    requested_scope = (
+        tuple(sorted(requested_scope_value))
+        if isinstance(requested_scope_value, (list, tuple))
+        and all(isinstance(item, str) for item in requested_scope_value)
+        else ()
+    )
+    if (
+        str(hold["severity"]) != expected_class
+        or payload.get("alert_id") != str(hold["alert_id"])
+        or requested_scope != hold_scope
+        or alert_scope != hold_scope
+        or payload.get("closure_digest") != alert_summary.get("closure_digest")
+        or target
+        != {
+            "target_kind": "hold",
+            "target_id": hold_id,
+            "target_revision": 1,
+        }
+    ):
+        raise StaleCommandError(
+            "operator hold resolution does not match persisted class/event/scope/closure/target"
+        )
+
+    unresolved: list[tuple[str, str, frozenset[str]]] = []
+    for row in connection.execute(
+        "SELECT h.hold_id, a.severity, h.exact_scope_json FROM hold h "
+        "JOIN alert_event a ON a.alert_id = h.alert_id "
+        "WHERE h.lifecycle = 'open' AND NOT EXISTS("
+        "SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id) "
+        "ORDER BY h.hold_id"
+    ):
+        scope_value = loads_strict_json(str(row["exact_scope_json"]))
+        if not isinstance(scope_value, list) or any(
+            not isinstance(item, str) for item in scope_value
+        ):
+            raise WorkspaceIntegrityError("persisted unresolved hold scope is invalid")
+        unresolved.append(
+            (
+                str(row["hold_id"]),
+                str(row["severity"]),
+                frozenset(scope_value),
+            )
+        )
+    if expected_class == "A1" and any(
+        severity == "A2" and scope.intersection(hold_scope)
+        for other_id, severity, scope in unresolved
+        if other_id != hold_id
+    ):
+        raise StaleCommandError("A2 contamination has precedence over A1 resolution")
+    remaining_ids = tuple(
+        other_id for other_id, _severity, _scope in unresolved if other_id != hold_id
+    )
+    resolution_rows = tuple(
+        write for write in auxiliary_writes if write.table is AuxiliaryTable.HOLD_RESOLUTION
+    )
+    if len(resolution_rows) != 1:
+        raise WorkspaceIntegrityError("operator resolution requires one exact resolution row")
+    resolution_json = resolution_rows[0].values.get("resolution_json")
+    if (
+        not isinstance(resolution_json, Mapping)
+        or tuple(resolution_json.get("remaining_hold_ids", ())) != remaining_ids
+    ):
+        raise StaleCommandError(
+            "operator resolution remaining-hold set is stale or caller-constructed"
+        )
 
 
 def _revision_command_envelope_digest(
@@ -2644,10 +2973,45 @@ class WorkspaceStore:
         project_id: str,
         *,
         clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> None:
         self.paths = paths
         self.project_id = _require_text(project_id, "project_id")
         self._clock = clock
+        self._observer = observer
+        self._observation_environment = ObservationEnvironment(observation_environment)
+
+    def _observe_event(
+        self,
+        kind: EventKind,
+        attributes: Mapping[str, Any],
+        *,
+        level: ObservationLevel = ObservationLevel.INFO,
+    ) -> bool:
+        return emit_event_safely(
+            self._observer,
+            kind=kind,
+            occurred_at=_utc_now(),
+            level=level,
+            environment=self._observation_environment,
+            attributes=attributes,
+        )
+
+    def _observe_metric(
+        self,
+        kind: MetricKind,
+        value: float | int,
+        attributes: Mapping[str, Any],
+    ) -> bool:
+        return observe_metric_safely(
+            self._observer,
+            kind=kind,
+            value=value,
+            occurred_at=_utc_now(),
+            environment=self._observation_environment,
+            attributes=attributes,
+        )
 
     @classmethod
     def initialize(
@@ -2658,6 +3022,8 @@ class WorkspaceStore:
         canonical_authority: Mapping[str, Any],
         actor: str,
         clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> "WorkspaceStore":
         """Explicitly initialize one offline workspace at a validated root."""
 
@@ -2675,7 +3041,13 @@ class WorkspaceStore:
         paths = WorkspacePaths.from_root(paths.root)
         paths.revalidate_physical(require_root=True)
 
-        store = cls(paths, project_id, clock=clock)
+        store = cls(
+            paths,
+            project_id,
+            clock=clock,
+            observer=observer,
+            observation_environment=observation_environment,
+        )
         now = clock()
         authority = canonical_payload(canonical_authority)
         capability = _genesis_migration_capability(
@@ -2730,6 +3102,15 @@ class WorkspaceStore:
         connection.close()
         paths.revalidate_physical(require_root=True, require_database=True)
         store.verify_integrity()
+        store._observe_event(
+            EventKind.PROJECT_COMMITTED,
+            {
+                "project_id": store.project_id,
+                "project_commit": 0,
+                "root_digest": root_digest,
+                "status": "initialized",
+            },
+        )
         return store
 
     @classmethod
@@ -2740,6 +3121,8 @@ class WorkspaceStore:
         expected_project_id: str | None = None,
         expected_canonical_authority: Mapping[str, Any] | None = None,
         clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> "WorkspaceStore":
         """Open and verify an existing workspace without migrating it."""
 
@@ -2771,7 +3154,13 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError("workspace canonical authority binding mismatch")
         finally:
             connection.close()
-        store = cls(paths, project_id, clock=clock)
+        store = cls(
+            paths,
+            project_id,
+            clock=clock,
+            observer=observer,
+            observation_environment=observation_environment,
+        )
         store.verify_integrity()
         return store
 
@@ -2783,6 +3172,8 @@ class WorkspaceStore:
         *,
         expected_project_id: str,
         clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> "WorkspaceStore":
         """Open only a verified restored copy awaiting typed root rebinding."""
 
@@ -2791,6 +3182,7 @@ class WorkspaceStore:
             and permit.__class__.__module__.endswith(".workspace_recovery")
         ):
             raise TypeError("open_takeover_target requires workspace_recovery.TakeoverPermit")
+        permit.verify_issued()
         paths.revalidate_physical(require_root=True, require_database=True)
         plan = permit.plan
         if paths.root_identity != plan.target_root_identity:
@@ -2809,7 +3201,13 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError("takeover source-root binding mismatch")
         finally:
             connection.close()
-        return cls(paths, expected_project_id, clock=clock)
+        return cls(
+            paths,
+            expected_project_id,
+            clock=clock,
+            observer=observer,
+            observation_environment=observation_environment,
+        )
 
     @contextmanager
     def _connection(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
@@ -2898,6 +3296,22 @@ class WorkspaceStore:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
                 raise
+        self._observe_event(
+            EventKind.WRITER_EPOCH_CHANGED,
+            {
+                "project_id": self.project_id,
+                "writer_epoch": next_epoch,
+                "status": "active",
+            },
+        )
+        self._observe_event(
+            EventKind.WRITER_LIFECYCLE_CHANGED,
+            {
+                "project_id": self.project_id,
+                "writer_epoch": next_epoch,
+                "status": "active",
+            },
+        )
         return WriterLease(self.project_id, next_epoch, owner)
 
     def activate_takeover(
@@ -2909,7 +3323,7 @@ class WorkspaceStore:
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
     ) -> WriterLease:
-        """Activate only the closed Card-6 recovery ``TakeoverPermit``."""
+        """Fail closed until an independently verified external fence exists."""
 
         if not (
             permit.__class__.__name__ == "TakeoverPermit"
@@ -2917,173 +3331,19 @@ class WorkspaceStore:
         ):
             raise TypeError("activate_takeover requires workspace_recovery.TakeoverPermit")
         permit.verify_issued()
-        plan = permit.plan
-        lifecycle = getattr(plan.lifecycle, "value", plan.lifecycle)
-        proposed_lifecycle = getattr(permit.proposed_lifecycle, "value", permit.proposed_lifecycle)
-        reconciliation = plan.reconciliation
-        if not (
-            permit.explicit
-            and permit.requires_writer_transaction
-            and not permit.mission_auto_resume
-            and permit.canonical_effect == "none"
-            and lifecycle == "takeover_pending"
-            and proposed_lifecycle == "active"
-            and not getattr(reconciliation, "blocks_takeover", True)
-        ):
-            raise StaleWriterError("TakeoverPermit is not explicitly activation-safe")
-        restored_root = Path(plan.restored_root).resolve(strict=True)
-        if restored_root != self.paths.root:
-            raise StaleWriterError("TakeoverPermit is bound to another restored root")
-        if self.paths.root_identity != plan.target_root_identity:
-            raise StaleWriterError("TakeoverPermit target root identity is stale")
-        from .workspace_recovery import verify_live_canonical_binding
-
-        live_freshness = verify_live_canonical_binding(
-            plan.canonical,
-            permit.canonical_authority_root,
+        del (
+            creation_basis,
+            expected_project_commit,
+            expected_root_digest,
+            expected_canonical_authority_digest,
         )
-        if live_freshness != permit.canonical_freshness_sha256:
-            raise StaleWriterError("TakeoverPermit canonical freshness is stale")
-        evidence = canonical_payload(
-            {
-                "type": "workspace_recovery.TakeoverPermit",
-                "command_id": permit.command_id,
-                "actor": permit.actor,
-                "explicit": permit.explicit,
-                "canonical_freshness_sha256": permit.canonical_freshness_sha256,
-                "plan": plan.to_payload(),
-                "proposed_lifecycle": proposed_lifecycle,
-                "requires_writer_transaction": permit.requires_writer_transaction,
-                "mission_auto_resume": permit.mission_auto_resume,
-                "canonical_effect": permit.canonical_effect,
-            }
-        )
-        creation_basis = _require_text(creation_basis, "creation_basis")
-        actor = _require_text(permit.actor, "TakeoverPermit actor")
-        now = self._clock()
-        with self._connection(read_only=True) as connection:
-            metadata = self._metadata(connection)
-            if str(metadata["root_identity"]) != plan.source_root_identity:
-                raise StaleWriterError("TakeoverPermit source root identity is stale")
-            _expected_state(
-                metadata,
-                expected_project_commit=expected_project_commit,
-                expected_root_digest=expected_root_digest,
-                expected_canonical_authority_digest=expected_canonical_authority_digest,
-            )
-            high_watermark = int(
-                connection.execute(
-                    "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
-                ).fetchone()[0]
-            )
-            if plan.prior_epoch != (high_watermark or None):
-                raise StaleWriterError("TakeoverPermit prior epoch is stale")
-            if int(plan.proposed_epoch) != high_watermark + 1:
-                raise StaleWriterError("TakeoverPermit proposed epoch is not the next epoch")
-            current = metadata["current_writer_epoch"]
-            current_epoch = int(current) if current is not None else None
-            if current_epoch is not None and current_epoch != plan.prior_epoch:
-                raise StaleWriterError("TakeoverPermit does not fence the active writer")
+        from .workspace_recovery import RecoveryError
 
-        from .workspace_recovery import (
-            _complete_takeover_unseal,
-            _reseal_restored_after_failed_takeover,
-            _unseal_restored_for_takeover,
+        raise RecoveryError(
+            "takeover_external_fence_unavailable",
+            "takeover activation requires a future independently verified external "
+            "writer fence; Cards 1-10 remain planning-only",
         )
-
-        _unseal_restored_for_takeover(self.paths, permit)
-        committed = False
-        try:
-            with self._connection() as connection:
-                self.paths.revalidate_physical(require_root=True, require_database=True)
-                connection.execute("BEGIN IMMEDIATE")
-                try:
-                    metadata = self._metadata(connection)
-                    if str(metadata["root_identity"]) != plan.source_root_identity:
-                        raise StaleWriterError("TakeoverPermit source root identity is stale")
-                    _expected_state(
-                        metadata,
-                        expected_project_commit=expected_project_commit,
-                        expected_root_digest=expected_root_digest,
-                        expected_canonical_authority_digest=expected_canonical_authority_digest,
-                    )
-                    high_watermark = int(
-                        connection.execute(
-                            "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
-                        ).fetchone()[0]
-                    )
-                    if plan.prior_epoch != (high_watermark or None):
-                        raise StaleWriterError("TakeoverPermit prior epoch is stale")
-                    if int(plan.proposed_epoch) != high_watermark + 1:
-                        raise StaleWriterError(
-                            "TakeoverPermit proposed epoch is not the next epoch"
-                        )
-                    current = metadata["current_writer_epoch"]
-                    current_epoch = int(current) if current is not None else None
-                    if current_epoch is not None:
-                        if current_epoch != plan.prior_epoch:
-                            raise StaleWriterError(
-                                "TakeoverPermit does not fence the active writer"
-                            )
-                        prior = connection.execute(
-                            "SELECT * FROM writer_epoch WHERE epoch = ?", (current_epoch,)
-                        ).fetchone()
-                        prior_values = {
-                            column: prior[column] for column in _WRITER_DIGEST_COLUMNS
-                        }
-                        prior_values.update({"lifecycle": "superseded", "closed_at": now})
-                        connection.execute(
-                            "UPDATE writer_epoch SET lifecycle = 'superseded', closed_at = ?, "
-                            "row_digest = ? WHERE epoch = ? AND lifecycle = 'active'",
-                            (now, _writer_digest(prior_values), current_epoch),
-                        )
-                    values = {
-                        "epoch": int(plan.proposed_epoch),
-                        "project_id": self.project_id,
-                        "owner": actor,
-                        "lifecycle": "active",
-                        "creation_basis": creation_basis,
-                        "predecessor_epoch": plan.prior_epoch,
-                        "takeover_evidence_json": evidence.text,
-                        "created_at": now,
-                        "closed_at": None,
-                    }
-                    connection.execute(
-                        "INSERT INTO writer_epoch("
-                        "epoch, project_id, owner, lifecycle, creation_basis, predecessor_epoch, "
-                        "takeover_evidence_json, created_at, closed_at, row_digest"
-                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            *(values[column] for column in _WRITER_DIGEST_COLUMNS),
-                            _writer_digest(values),
-                        ),
-                    )
-                    connection.execute(
-                        "UPDATE workspace_metadata SET current_writer_epoch = ?, "
-                        "lifecycle = 'active', root_identity = ?, updated_at = ? "
-                        "WHERE singleton = 1",
-                        (int(plan.proposed_epoch), plan.target_root_identity, now),
-                    )
-                    connection.execute("COMMIT")
-                    committed = True
-                except BaseException:
-                    if connection.in_transaction:
-                        connection.execute("ROLLBACK")
-                    raise
-        except BaseException as activation_error:
-            if not committed:
-                try:
-                    _reseal_restored_after_failed_takeover(self.paths, permit)
-                except BaseException as reseal_error:
-                    raise reseal_error from activation_error
-            else:
-                try:
-                    _complete_takeover_unseal(self.paths, permit)
-                except BaseException as completion_error:
-                    raise completion_error from activation_error
-            raise
-        _complete_takeover_unseal(self.paths, permit)
-        return WriterLease(self.project_id, int(plan.proposed_epoch), actor)
 
     def release_writer(
         self,
@@ -3130,8 +3390,116 @@ class WorkspaceStore:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
                 raise
+        self._observe_event(
+            EventKind.WRITER_LIFECYCLE_CHANGED,
+            {
+                "project_id": self.project_id,
+                "writer_epoch": lease.epoch,
+                "status": lifecycle,
+            },
+            level=(
+                ObservationLevel.WARN
+                if lifecycle == "revoked"
+                else ObservationLevel.INFO
+            ),
+        )
 
     def apply_revision_command(
+        self,
+        *,
+        lease: WriterLease,
+        command_authority: RevisionCommandAuthority,
+        command_id: str,
+        actor: str,
+        command_kind: str,
+        request: Mapping[str, Any],
+        writes: Sequence[RevisionWrite],
+        result: Mapping[str, Any],
+        auxiliary_writes: Sequence[AuxiliaryWrite] = (),
+        evidence_head_advances: Sequence[EvidenceHeadAdvance] = (),
+        authorization: Mapping[str, Any] | None = None,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Apply one command while keeping observation downstream of authority."""
+
+        try:
+            return self._apply_revision_command_authoritative(
+                lease=lease,
+                command_authority=command_authority,
+                command_id=command_id,
+                actor=actor,
+                command_kind=command_kind,
+                request=request,
+                writes=writes,
+                result=result,
+                auxiliary_writes=auxiliary_writes,
+                evidence_head_advances=evidence_head_advances,
+                authorization=authorization,
+                expected_project_commit=expected_project_commit,
+                expected_root_digest=expected_root_digest,
+                expected_canonical_authority_digest=expected_canonical_authority_digest,
+            )
+        except Exception as exc:
+            commit_disposition: bool | None = None
+            if isinstance(exc, (StaleCommandError, CommandConflictError)):
+                # These are definitive rejections of the attempted envelope,
+                # even if another envelope already owns the same command ID.
+                commit_disposition = False
+            else:
+                try:
+                    with self._connection(read_only=True) as connection:
+                        commit_disposition = (
+                            connection.execute(
+                                "SELECT 1 FROM command_result WHERE command_id = ?",
+                                (command_id,),
+                            ).fetchone()
+                            is not None
+                        )
+                except Exception:
+                    # Failure to read the durable result makes the outcome
+                    # ambiguous.  An ambiguous command must never be called
+                    # rejected because the commit may already be durable.
+                    commit_disposition = None
+            if isinstance(exc, (StaleCommandError, CommandConflictError)):
+                self._observe_metric(
+                    MetricKind.TRANSACTION_CONFLICT_TOTAL,
+                    1,
+                    {"project_id": self.project_id, "command_id": command_id},
+                )
+            if isinstance(exc, sqlite3.OperationalError) and any(
+                marker in str(exc).casefold() for marker in ("busy", "locked")
+            ):
+                self._observe_event(
+                    EventKind.SQLITE_BUSY,
+                    {
+                        "project_id": self.project_id,
+                        "command_id": command_id,
+                        "status": "busy",
+                        "reason_code": "sqlite_busy",
+                    },
+                    level=ObservationLevel.WARN,
+                )
+                self._observe_metric(
+                    MetricKind.TRANSACTION_BUSY_TOTAL,
+                    1,
+                    {"project_id": self.project_id, "command_id": command_id},
+                )
+            if commit_disposition is False:
+                self._observe_event(
+                    EventKind.COMMAND_REJECTED,
+                    {
+                        "project_id": self.project_id,
+                        "command_id": command_id,
+                        "status": "rejected",
+                        "reason_code": "command_rejected",
+                    },
+                    level=ObservationLevel.WARN,
+                )
+            raise
+
+    def _apply_revision_command_authoritative(
         self,
         *,
         lease: WriterLease,
@@ -3154,6 +3522,7 @@ class WorkspaceStore:
         command_id = _require_text(command_id, "command_id")
         actor = _require_text(actor, "actor")
         command_kind = _require_text(command_kind, "command_kind")
+        observation_started = perf_counter()
         if type(command_authority) is not RevisionCommandAuthority:
             raise WorkspaceIntegrityError(
                 "revision command requires an exact module-issued authority"
@@ -3274,6 +3643,24 @@ class WorkspaceStore:
                 )
                 if replay is not None:
                     connection.execute("ROLLBACK")
+                    self._observe_event(
+                        EventKind.COMMAND_REPLAYED,
+                        {
+                            "project_id": self.project_id,
+                            "command_id": command_id,
+                            "writer_epoch": replay.writer_epoch,
+                            "project_commit": replay.project_commit,
+                            "status": "replayed",
+                        },
+                    )
+                    self._observe_metric(
+                        MetricKind.TRANSACTION_LATENCY_SECONDS,
+                        perf_counter() - observation_started,
+                        {
+                            "project_id": self.project_id,
+                            "command_id": command_id,
+                        },
+                    )
                     return replay
 
                 self._assert_writer(connection, lease)
@@ -3284,6 +3671,13 @@ class WorkspaceStore:
                     expected_root_digest=expected_root_digest,
                     expected_canonical_authority_digest=expected_canonical_authority_digest,
                 )
+                if command_authority.family is RevisionCommandFamily.OPERATOR:
+                    _validate_persisted_operator_control(
+                        connection,
+                        command_kind=command_kind,
+                        request=request,
+                        auxiliary_writes=frozen_auxiliary,
+                    )
                 _require_current_mission_bundle_snapshot(
                     connection,
                     project_id=self.project_id,
@@ -3552,14 +3946,24 @@ class WorkspaceStore:
                                 values_tuple,
                             )
                         else:
-                            if (
+                            attempt_settlement = (
                                 command_authority.family
-                                is not RevisionCommandFamily.ATTEMPT
-                                or str(existing["lifecycle"]) not in {"reserved", "held"}
-                                or auxiliary.values["lifecycle"] != "settled"
-                            ):
+                                is RevisionCommandFamily.ATTEMPT
+                                and str(existing["lifecycle"])
+                                in {"reserved", "held"}
+                                and auxiliary.values["lifecycle"] == "settled"
+                            )
+                            mission_fence = (
+                                command_authority.family
+                                is RevisionCommandFamily.MISSION
+                                and command_authority.source_kind
+                                == "mission_state_transition_certificate"
+                                and str(existing["lifecycle"]) == "reserved"
+                                and auxiliary.values["lifecycle"] == "held"
+                            )
+                            if not (attempt_settlement or mission_fence):
                                 raise StaleCommandError(
-                                    "Reservation transition is not reserved/held to settled"
+                                    "Reservation transition is not an authorized settle or Mission fence"
                                 )
                             for column in (
                                 "reservation_id",
@@ -3708,8 +4112,7 @@ class WorkspaceStore:
                     connection.execute("ROLLBACK")
                 raise
 
-        self._after_commit(command_id)
-        return CommandOutcome(
+        outcome = CommandOutcome(
             command_id=command_id,
             writer_epoch=lease.epoch,
             replayed=False,
@@ -3719,6 +4122,47 @@ class WorkspaceStore:
             changed_heads=changed_heads,
             result=_object_from_json(result_payload.text),
         )
+        self._observe_event(
+            EventKind.COMMAND_ACCEPTED,
+            {
+                "project_id": self.project_id,
+                "command_id": command_id,
+                "writer_epoch": lease.epoch,
+                "project_commit": commit_no,
+                "status": "accepted",
+            },
+        )
+        self._observe_event(
+            EventKind.PROJECT_COMMITTED,
+            {
+                "project_id": self.project_id,
+                "command_id": command_id,
+                "writer_epoch": lease.epoch,
+                "project_commit": commit_no,
+                "root_digest": root_digest,
+                "status": "committed",
+            },
+        )
+        self._observe_committed_effects(
+            command_id=command_id,
+            project_commit=commit_no,
+            changed_heads=changed_heads,
+            auxiliary_writes=prepared_auxiliary,
+        )
+        self._observe_metric(
+            MetricKind.TRANSACTION_LATENCY_SECONDS,
+            perf_counter() - observation_started,
+            {
+                "project_id": self.project_id,
+                "command_id": command_id,
+            },
+        )
+        # Preserve the crash/acknowledgement seam only after the durable
+        # command has been truthfully observed as accepted.  If this hook
+        # raises, the outer boundary sees the persisted command result and
+        # therefore does not mislabel the durable commit as rejected.
+        self._after_commit(command_id)
+        return outcome
 
     def _validate_evidence_commit_boundary(
         self,
@@ -3813,6 +4257,78 @@ class WorkspaceStore:
 
         del command_id
 
+    def _observe_committed_effects(
+        self,
+        *,
+        command_id: str,
+        project_commit: int,
+        changed_heads: Sequence[RevisionRef],
+        auxiliary_writes: Sequence[_PreparedAuxiliary],
+    ) -> None:
+        """Emit proof-neutral owner events after one authoritative commit.
+
+        Auxiliary rows and revision heads remain the authority.  This adapter
+        only translates already-committed effects into the closed observation
+        vocabulary; observer failure is deliberately ignored by the safe
+        emission boundary.
+        """
+
+        base = {
+            "project_id": self.project_id,
+            "command_id": command_id,
+            "project_commit": project_commit,
+        }
+        for reference in changed_heads:
+            if reference.object_id.kind is IdentityKind.CONTEXT:
+                self._observe_event(
+                    EventKind.CONTEXT_STALENESS_CHANGED,
+                    {
+                        **base,
+                        "context_id": reference.object_id.value,
+                        "status": "head_advanced",
+                    },
+                )
+
+        emitted: set[tuple[EventKind, str]] = set()
+        for item in auxiliary_writes:
+            values = item.values
+            event: EventKind | None = None
+            identity = item.table.value
+            attributes: dict[str, Any] = {**base}
+            if item.table is AuxiliaryTable.CLOSURE_MANIFEST:
+                event, attributes["status"] = EventKind.EVIDENCE_CLOSURE_CHECKED, "verified"
+            elif item.table is AuxiliaryTable.RESERVATION:
+                event, attributes["status"] = EventKind.RESERVATION_CHANGED, "committed"
+                attributes["session_id"] = str(values["session_id"])
+                identity = str(values["reservation_id"])
+            elif item.table is AuxiliaryTable.SESSION_SETTLEMENT:
+                event, attributes["status"] = EventKind.SETTLEMENT_CHANGED, "settled"
+                attributes["session_id"] = str(values["session_id"])
+                identity = str(values["settlement_id"])
+            elif item.table is AuxiliaryTable.ATTEMPT_REFERENCE:
+                event, attributes["status"] = EventKind.ATTEMPT_REFERENCE_CHANGED, "committed"
+                attributes["attempt_id"] = str(values["attempt_id"])
+                identity = str(values["attempt_id"])
+            elif item.table is AuxiliaryTable.INBOX_RECEIPT:
+                event, attributes["status"] = EventKind.ATTEMPT_RECONCILED, "receipt_persisted"
+                attributes["attempt_id"] = str(values["attempt_id"])
+                identity = str(values["attempt_id"])
+            elif item.table in {AuxiliaryTable.ALERT_EVENT, AuxiliaryTable.ALERT_SCOPE}:
+                event, attributes["status"] = EventKind.ALERT_CHANGED, "committed"
+                attributes["alert_id"] = str(values["alert_id"])
+                identity = str(values["alert_id"])
+            elif item.table in {AuxiliaryTable.HOLD, AuxiliaryTable.HOLD_RESOLUTION}:
+                event, attributes["status"] = EventKind.HOLD_CHANGED, "committed"
+                attributes["hold_id"] = str(values["hold_id"])
+                identity = str(values["hold_id"])
+            elif item.table is AuxiliaryTable.ALERT_DELIVERY_INTENT:
+                event, attributes["status"] = EventKind.DELIVERY_INTENT_CHANGED, "inactive"
+                attributes["alert_id"] = str(values["alert_id"])
+                identity = str(values["delivery_intent_id"])
+            if event is not None and (event, identity) not in emitted:
+                emitted.add((event, identity))
+                self._observe_event(event, attributes)
+
     @contextmanager
     def snapshot_connection(self) -> Iterator[sqlite3.Connection]:
         """Expose a read-only, profiled snapshot connection for bounded queries."""
@@ -3841,29 +4357,46 @@ class WorkspaceStore:
                 expected_canonical_authority_digest=expected_canonical_authority_digest,
             )
             row = connection.execute(f"PRAGMA wal_checkpoint({normalized})").fetchone()
-        return tuple(int(value) for value in row)
+        result = tuple(int(value) for value in row)
+        busy, log_frames, checkpointed_frames = result
+        checkpoint_complete = busy == 0 and checkpointed_frames >= log_frames
+        if checkpoint_complete:
+            self._observe_event(
+                EventKind.SQLITE_CHECKPOINTED,
+                {
+                    "project_id": self.project_id,
+                    "project_commit": expected_project_commit,
+                    "status": "checkpointed",
+                    "count": checkpointed_frames,
+                },
+            )
+        else:
+            self._observe_event(
+                EventKind.SQLITE_BUSY,
+                {
+                    "project_id": self.project_id,
+                    "project_commit": expected_project_commit,
+                    "status": "partial",
+                    "reason_code": "wal_checkpoint_busy",
+                    "count": checkpointed_frames,
+                },
+                level=ObservationLevel.WARN,
+            )
+            self._observe_metric(
+                MetricKind.TRANSACTION_BUSY_TOTAL,
+                1,
+                {"project_id": self.project_id},
+            )
+        return result
 
     def export_verified_backup(self, target: Path) -> WorkspaceBackupReport:
-        """Create one exclusive, source-stable SQLite backup through store ownership."""
+        """Create one integrity-verified online SQLite snapshot through store ownership."""
 
         target = Path(target).expanduser().absolute()
         if target.exists() or target.is_symlink():
             raise FileExistsError(f"backup target already exists: {target}")
         if not target.parent.is_dir() or target.parent.is_symlink():
             raise WorkspaceStoreError("backup target parent must be an existing plain directory")
-        before_report = self.verify_integrity()
-        metadata = self.read_metadata()
-        lifecycle = str(metadata["lifecycle"])
-        if lifecycle not in {"offline", "quiesced", "verified_read_only"}:
-            raise WorkspaceStoreError("verified backup requires an offline or quiesced store")
-        if metadata["current_writer_epoch"] is not None:
-            raise WorkspaceStoreError("verified backup requires no current writer")
-        binding = (
-            before_report.current_project_commit,
-            before_report.current_root_digest,
-            before_report.transition_head_digest,
-            str(metadata["canonical_authority_digest"]),
-        )
         created = False
         try:
             descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -3878,6 +4411,13 @@ class WorkspaceStore:
             copied = _connect_workspace(target)
             try:
                 copied_schema = verify_schema(copied)
+                copied_report = self.verify_integrity(_connection_override=copied)
+                copied_metadata = self._metadata(copied)
+                high_watermark = int(
+                    copied.execute(
+                        "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                    ).fetchone()[0]
+                )
                 copied.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 mode = str(copied.execute("PRAGMA journal_mode = DELETE").fetchone()[0]).casefold()
                 if mode != "delete":
@@ -3896,33 +4436,17 @@ class WorkspaceStore:
                             "verified backup retained a non-empty SQLite sidecar"
                         )
                     sidecar.unlink()
-            after_report = self.verify_integrity()
-            after_metadata = self.read_metadata()
-            after_binding = (
-                after_report.current_project_commit,
-                after_report.current_root_digest,
-                after_report.transition_head_digest,
-                str(after_metadata["canonical_authority_digest"]),
-            )
-            if after_binding != binding:
-                raise WorkspaceIntegrityError("workspace changed during verified backup")
             raw = target.read_bytes()
-            with self._connection(read_only=True) as connection:
-                high_watermark = int(
-                    connection.execute(
-                        "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
-                    ).fetchone()[0]
-                )
-            return WorkspaceBackupReport(
+            report = WorkspaceBackupReport(
                 target=target,
                 project_id=self.project_id,
-                root_identity=str(after_metadata["root_identity"]),
-                canonical_authority_digest=str(after_metadata["canonical_authority_digest"]),
-                current_writer_epoch=None,
+                root_identity=str(copied_metadata["root_identity"]),
+                canonical_authority_digest=str(copied_metadata["canonical_authority_digest"]),
+                current_writer_epoch=copied_report.current_writer_epoch,
                 writer_epoch_high_watermark=high_watermark,
-                project_commit=after_report.current_project_commit,
-                root_digest=after_report.current_root_digest,
-                transition_head_digest=after_report.transition_head_digest,
+                project_commit=copied_report.current_project_commit,
+                root_digest=copied_report.current_root_digest,
+                transition_head_digest=copied_report.transition_head_digest,
                 schema_version=copied_schema.schema_version,
                 migration_digest=copied_schema.migration_digest,
                 schema_object_digest=copied_schema.schema_object_digest,
@@ -3930,6 +4454,17 @@ class WorkspaceStore:
                 byte_length=len(raw),
                 created_at=self._clock(),
             )
+            self._observe_event(
+                EventKind.BACKUP_CHANGED,
+                {
+                    "project_id": self.project_id,
+                    "project_commit": report.project_commit,
+                    "root_digest": report.root_digest,
+                    "byte_count": report.byte_length,
+                    "status": "sqlite_snapshot_verified",
+                },
+            )
+            return report
         except BaseException:
             if created and target.exists():
                 target.unlink()
@@ -3964,6 +4499,129 @@ class WorkspaceStore:
         with self._connection(read_only=True) as connection:
             row = self._metadata(connection)
         return MappingProxyType(dict(row))
+
+    def read_operator_control_snapshot(self) -> OperatorControlSnapshot:
+        """Read the persisted safe alert boundary without granting mutation."""
+
+        with self._connection(read_only=True) as connection:
+            # Read-only connections use SQLite autocommit.  Pin an explicit
+            # transaction before the first SELECT so the commit/root binding
+            # and every alert/hold row come from one WAL snapshot.
+            connection.execute("BEGIN")
+            try:
+                metadata = self._metadata(connection)
+                writer_epoch_high_watermark = int(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                    ).fetchone()[0]
+                )
+                scopes_by_alert: dict[str, list[Mapping[str, Any]]] = {}
+                for row in connection.execute(
+                    "SELECT alert_id, ordinal, scope_kind, scope_id, scope_revision "
+                    "FROM alert_scope ORDER BY alert_id, ordinal"
+                ):
+                    scopes_by_alert.setdefault(str(row["alert_id"]), []).append(
+                        {
+                            "ordinal": int(row["ordinal"]),
+                            "scope_kind": str(row["scope_kind"]),
+                            "scope_id": str(row["scope_id"]),
+                            "scope_revision": (
+                                int(row["scope_revision"])
+                                if row["scope_revision"] is not None
+                                else None
+                            ),
+                        }
+                    )
+                alerts = tuple(
+                    {
+                        "alert_id": str(row["alert_id"]),
+                        "severity": str(row["severity"]),
+                        "summary": loads_strict_json_object(str(row["summary_json"])),
+                        "proof_neutral": bool(row["proof_neutral"]),
+                        "scopes": scopes_by_alert.get(str(row["alert_id"]), []),
+                    }
+                    for row in connection.execute(
+                        "SELECT alert_id, severity, summary_json, proof_neutral "
+                        "FROM alert_event ORDER BY alert_id"
+                    )
+                )
+                delivery_intents = tuple(
+                    {
+                        "delivery_intent_id": str(row["delivery_intent_id"]),
+                        "alert_id": str(row["alert_id"]),
+                        "transport_kind": str(row["transport_kind"]),
+                        "lifecycle": str(row["lifecycle"]),
+                    }
+                    for row in connection.execute(
+                        "SELECT delivery_intent_id, alert_id, transport_kind, lifecycle "
+                        "FROM alert_delivery_intent ORDER BY delivery_intent_id"
+                    )
+                )
+                acknowledgements = tuple(
+                    {
+                        "acknowledgement_id": str(row["acknowledgement_id"]),
+                        "alert_id": str(row["alert_id"]),
+                        "principal_id": str(row["principal_id"]),
+                        "command_request_digest": str(
+                            row["command_request_digest"]
+                        ),
+                    }
+                    for row in connection.execute(
+                        "SELECT acknowledgement_id, alert_id, principal_id, "
+                        "command_request_digest FROM alert_acknowledgement "
+                        "ORDER BY acknowledgement_id"
+                    )
+                )
+                holds = tuple(
+                    {
+                        "hold_id": str(row["hold_id"]),
+                        "alert_id": str(row["alert_id"]),
+                        "exact_scope": loads_strict_json(str(row["exact_scope_json"])),
+                        "lifecycle": str(row["lifecycle"]),
+                        "resolved": bool(row["resolved"]),
+                    }
+                    for row in connection.execute(
+                        "SELECT h.hold_id, h.alert_id, h.exact_scope_json, h.lifecycle, "
+                        "EXISTS(SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id) "
+                        "AS resolved FROM hold h ORDER BY h.hold_id"
+                    )
+                )
+                resolutions = tuple(
+                    {
+                        "resolution_id": str(row["resolution_id"]),
+                        "hold_id": str(row["hold_id"]),
+                        "authorization": loads_strict_json_object(
+                            str(row["authorization_json"])
+                        ),
+                        "resolution": loads_strict_json_object(
+                            str(row["resolution_json"])
+                        ),
+                    }
+                    for row in connection.execute(
+                        "SELECT resolution_id, hold_id, authorization_json, resolution_json "
+                        "FROM hold_resolution ORDER BY resolution_id"
+                    )
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+        return _issue_operator_control_snapshot(
+            project_id=str(metadata["project_id"]),
+            project_commit=int(metadata["current_project_commit"]),
+            root_digest=str(metadata["current_root_digest"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            current_writer_epoch=(
+                int(metadata["current_writer_epoch"])
+                if metadata["current_writer_epoch"] is not None
+                else None
+            ),
+            writer_epoch_high_watermark=writer_epoch_high_watermark,
+            alerts=alerts,
+            delivery_intents=delivery_intents,
+            acknowledgements=acknowledgements,
+            holds=holds,
+            resolutions=resolutions,
+        )
 
     def _load_verified_closure_bundle_from_connection(
         self,
@@ -4374,10 +5032,30 @@ class WorkspaceStore:
             next_boundary=next_boundary,
         )
 
-    def verify_integrity(self) -> WorkspaceIntegrityReport:
+    def verify_integrity(
+        self,
+        *,
+        _connection_override: sqlite3.Connection | None = None,
+        _allow_sealed_delete: bool = False,
+    ) -> WorkspaceIntegrityReport:
+        """Verify the live store or one caller-owned immutable SQLite snapshot.
+
+        The private override exists so online-backup reporting can be derived
+        entirely from the copied image.  It never exposes a mutation route and
+        does not relax the project, root, schema, or authority bindings.
+        """
+
         try:
-            with self._connection(read_only=True) as connection:
-                schema = verify_schema(connection)
+            connection_context = (
+                self._connection(read_only=True)
+                if _connection_override is None
+                else nullcontext(_connection_override)
+            )
+            with connection_context as connection:
+                schema = verify_schema(
+                    connection,
+                    allow_sealed_delete=_allow_sealed_delete,
+                )
                 metadata = self._metadata(connection)
                 if str(metadata["project_id"]) != self.project_id:
                     raise WorkspaceIntegrityError("workspace project identity changed")
@@ -4783,7 +5461,7 @@ class WorkspaceStore:
         except WorkspaceSchemaError as exc:
             raise WorkspaceIntegrityError(str(exc)) from exc
 
-        return WorkspaceIntegrityReport(
+        report = WorkspaceIntegrityReport(
             project_id=self.project_id,
             schema_version=schema.schema_version,
             current_writer_epoch=int(current_epoch) if current_epoch is not None else None,
@@ -4798,6 +5476,16 @@ class WorkspaceStore:
             command_count=command_count,
             journal_count=journal_count,
         )
+        attributes: dict[str, Any] = {
+            "project_id": self.project_id,
+            "project_commit": report.current_project_commit,
+            "count": report.revision_count,
+            "status": "passed",
+        }
+        if report.current_writer_epoch is not None:
+            attributes["writer_epoch"] = report.current_writer_epoch
+        self._observe_event(EventKind.SQLITE_INTEGRITY_CHECKED, attributes)
+        return report
 
     def _metadata(self, connection: sqlite3.Connection) -> sqlite3.Row:
         row = connection.execute(
