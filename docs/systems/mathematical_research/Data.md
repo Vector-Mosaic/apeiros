@@ -87,8 +87,10 @@ All current workspace data is disposable test evidence. The integrated
 qualification compares canonical-state bytes, Campaign state, the absence of
 any active dispatch-capable row or path, public-delivery counts, and proof-status
 projections before and after each run. There is no provider adapter whose
-effects could be measured independently in Cards 1-10. Final
-qualification remains pending; no Cards 11 or later live data root exists.
+effects could be measured independently in Cards 1-10. The
+[exact-commit qualification receipt](Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md)
+qualifies only this inactive disposable-data scope; no Cards 11 or later live
+data root exists.
 
 The current RH state includes independently audited primary-source records for
 the raw de Bruijn--Newman PF5 counterexample, the externally audited

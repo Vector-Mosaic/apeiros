@@ -68,9 +68,11 @@ implement the full semantic Admission gate, automatically classify A1
 mathematical strength, or issue a verdict.
 
 The `WORKSPACE-INACTIVE` verification target owns the integrated disposable-root
-qualification. Until its final exact-commit receipt is recorded, the
-implementation is present but qualification remains pending. Cards 11 and
-later activation gates remain separately unauthorized.
+qualification. Cards 1-10 are qualified only at exact pushed commit
+`0000000000000000000000000000000000000000`, as recorded in
+`docs/systems/mathematical_research/Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md`.
+They remain inactive, and Cards 11 and later activation gates remain separately
+unauthorized.
 
 Use the stable repo entrypoint:
 

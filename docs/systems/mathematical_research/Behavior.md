@@ -134,9 +134,10 @@ cleanup or an explicitly authorized takeover.
 
 The integrated three-repetition disposable-root scenario and focused fault,
 security, recovery, and non-mutation tests are registered under
-`WORKSPACE-INACTIVE`. The implementation is present, but final qualification
-remains pending until its exact-commit receipt is recorded. No Cards 11 or
-later activation behavior is authorized.
+`WORKSPACE-INACTIVE`. Cards 1-10 are
+[qualified only at the inactive disposable-root scope](Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md)
+and exact pushed commit `0000000000000000000000000000000000000000`.
+No Cards 11 or later activation behavior is authorized.
 
 ## Campaign behavior
 

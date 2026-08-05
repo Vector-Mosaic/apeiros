@@ -23,10 +23,12 @@ project-owned, non-authoritative RH research workspace that can eventually:
 
 Inactive Tranches 2 and 3 now have a package implementation: persistence,
 Evidence, Mission semantics, operator semantics, compatibility, recovery, and
-tests against disposable state roots. The immediate engineering horizon is
-their exact-commit qualification. Nothing in this blueprint or implementation
-authorizes a live workbench, Mission, provider dispatch, canonical write, or
-publication.
+tests against disposable state roots. Cards 1-10 are qualified only for
+caller-supplied disposable roots at exact pushed implementation commit
+`0000000000000000000000000000000000000000`. Nothing in this blueprint,
+implementation, or qualification authorizes a live workbench, Mission,
+provider dispatch, canonical write, or publication. Cards 11 and later remain
+separate human authorization gates.
 
 ## 2. Present truth and non-goals
 
@@ -664,10 +666,10 @@ historical Campaign replay accepts only strict digest-bound v4 fixtures; and
 Card 8 remains procedural preparation rather than semantic Admission authority.
 Automatic A1 mathematical-strength classification is deferred, so this package
 must not be described as making Locks 1-9 fully operational.
-`WORKSPACE-INACTIVE` is the
-registered qualification boundary, but no qualification pass is asserted here
-until the final exact-commit receipt is recorded. Cards 11 and later remain
-separate human authorization gates.
+`WORKSPACE-INACTIVE` remains the repeatable qualification boundary. Its
+[recorded pass](../../Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md)
+applies only to the executable inactive scope at commit `0000000…`; deferred
+live clauses and Cards 11 and later are not qualified.
 
 ### Card 11 - Workbench Activation Gate, separately authorized
 

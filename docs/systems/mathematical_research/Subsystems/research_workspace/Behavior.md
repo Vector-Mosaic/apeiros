@@ -11,8 +11,10 @@ Mission, dispatch an Attempt, contact a provider, mutate Campaign v4 or
 `research_state.json`, decide Admission, publish, or change mathematical
 status.
 
-The exact implementation remains qualification-pending until an exact-commit
-`WORKSPACE-INACTIVE` receipt is recorded. Cards 11 and later are not authorized.
+The exact implementation is
+[qualified only at the inactive, disposable-root scope](../../Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md)
+and exact pushed commit `0000000000000000000000000000000000000000`.
+Cards 11 and later are not authorized.
 
 ## State and writer behavior
 
