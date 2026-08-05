@@ -251,11 +251,14 @@ Every mutation includes:
 - stable command ID and authenticated actor/role;
 - exact command kind and normalized request digest;
 - project and writer epoch;
+- exact physical workspace-root identity;
 - Mission and authorization/control revision where applicable;
 - expected object revisions and expected project commit/root digest;
 - exact canonical authority vector;
 - requested effect and explicit `canonical_effect = none`; and
 - for restrictive commands, monotone permission reduction data.
+
+[Private operational or separate-project material omitted.]
 
 Same ID, actor, and digest returns the original result. Same ID with changed
 content or actor is an integrity conflict. Stale expansive commands fail.
@@ -347,6 +350,18 @@ selection, authorization revision, and closeout. `Okay`, `seen`, reactions, and
 generic `continue` are acknowledgement only.
 
 [Private operational or separate-project material omitted.]
+
+For a mutation, the store also reconstructs the exact deterministic first-screen
+task presentation and current Mission snapshot and issues a sealed
+`OperatorCommandCapability`. The capability carries the authorization
+`control_revision` as its issuance floor and the Mission `control_revision` as
+the current head; the floor may be lower but never higher. A pure command
+validation made from caller-created state cannot cross the persistence
+boundary. The writer accepts only a capability-bound validation and rechecks
+its project, actor, root, writer epoch, commit/root/canonical preconditions,
+Mission and revisions, exact current authorization, target, task-view digest,
+and complete open-hold state. Any intervening non-replay commit makes the
+capability stale.
 
 Derived operator views are:
 

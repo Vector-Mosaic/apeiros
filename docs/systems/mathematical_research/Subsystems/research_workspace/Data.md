@@ -36,6 +36,11 @@ Schema migrations are digest-bound and recorded in `schema_migration`.
 and `command_result` bind one project, one physical writer epoch, the immutable
 head set, and idempotent command results.
 
+Every process-issued `RevisionCommandAuthority` also seals the exact physical
+workspace-root identity. The store checks that identity before replay or
+mutation, so two disposable roots with otherwise identical logical state
+cannot exchange command authority.
+
 Each of Mission, Branch, Strategy, Context, Session, and Candidate uses
 append-only revision rows plus a current-head row. The complete Mission-source
 snapshot is separately append-only and participates in the project-root digest
@@ -91,6 +96,16 @@ one pinned SQLite snapshot. It binds project ID, project commit, project-root
 digest, canonical-authority digest, writer epoch/high-water mark, and the exact
 safe control rows used for presentation. Its hidden issuance tag is not stored
 as authority and is not an external identity credential.
+
+`OperatorCommandCapability` is a second immutable, process-issued value used
+only at the pre-writer mutation boundary. It binds the exact control snapshot,
+current complete Mission snapshot, deterministic task-presentation digest,
+project/root/canonical vector, writer epoch, current target universe, complete
+open-hold set, one exact requested target, exact current authorization,
+authorization control floor, and Mission control head. Its digest is sealed into the accepted validation and
+the writer authority envelope. It is not persisted as a reusable credential,
+does not authenticate a person, and becomes stale after any non-replay project
+commit or writer-epoch change.
 
 Operator views are deterministic derived values. They declare their exact
 source revisions and freshness and are not persisted as another decision or

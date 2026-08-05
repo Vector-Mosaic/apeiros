@@ -1080,25 +1080,28 @@ strategies, and contexts remain non-authoritative and qualification-only.
 Revoked contexts preserve their historical authority binding; only an explicit
 context revision regenerates that binding.
 
-The target Mission, live persistence, Evidence CAS, operator controls, alerts,
-and Admission Case lifecycle do not yet exist as live implementation. The
-Workbench Activation Gate, Admission Pilot Gate, and Orchestration Cutover Gate
-remain separately deferred. Reference qualification and this documentation
-promotion change no RH verdict, theorem-DAG edge, Campaign state, provider
-resource, public claim, or mathematical authority. RH remains unproved.
+Inactive Cards 1-10 now implement disposable-root Mission persistence,
+Evidence CAS, operator controls and alerts, recovery, Campaign compatibility,
+Admission preparation, and Attempt envelopes inside `research_core`. They are
+package-only qualification surfaces, not live implementations. The Workbench
+Activation Gate, Admission Pilot Gate, and Orchestration Cutover Gate remain
+separately deferred. Reference qualification, Cards 1-10 implementation, and
+this documentation correction change no RH verdict, theorem-DAG edge,
+Campaign state, provider resource, public claim, or mathematical authority.
+RH remains unproved.
 
 ## Accepted implementation boundary
 
-`Subsystems/research_workspace/Architecture.md` resolves the implementation
-shape for the next inactive build: extend `research_core`; use one
+`Subsystems/research_workspace/Architecture.md` resolves the implemented
+inactive Cards 1-10 shape: extend `research_core`; use one
 machine-local SQLite store and one filesystem SHA-256 CAS outside Git, sync
 folders, and disposable artifacts; expose one Mathematical Research writer
 API; preserve the incumbent whole-document canonical transaction; integrate
 execution only through Workstation Control Attempt envelopes; and activate
 nothing before its named gate and explicit readback.
 
-That blueprint does not decide that canonical mathematics will ever physically
-split, does not authorize a daemon or public CLI, and does not qualify a live
-Mission. Numerical ceilings, notification transports, public-release
-machinery, optional Protocol Runner fanout, and any distributed database remain
-deferred until their exact trigger is reached.
+That implementation and blueprint do not decide that canonical mathematics
+will ever physically split, do not authorize a daemon or public CLI, and do
+not qualify a live Mission. Numerical ceilings, notification transports,
+public-release machinery, optional Protocol Runner fanout, and any distributed
+database remain deferred until their exact trigger is reached.

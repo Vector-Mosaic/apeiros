@@ -233,6 +233,9 @@ class RevisionCommandAuthority:
     mission_snapshot_before_json: str | None
     mission_snapshot_after_digest: str | None
     mission_snapshot_after_json: str | None
+    bound_root_identity: str
+    bound_writer_epoch: int | None
+    operator_capability_digest: str | None
     _seal: object = field(repr=False, compare=False)
     _issuance_tag: bytes | None = field(
         default=None, init=False, repr=False, compare=False
@@ -245,6 +248,7 @@ class RevisionCommandAuthority:
                 "RevisionCommandAuthority is issued only by a validating domain path"
             )
         _require_text(self.source_kind, "authority source_kind")
+        _require_text(self.bound_root_identity, "authority bound_root_identity")
         for label, value in (
             ("authority source_digest", self.source_digest),
             ("authority envelope_digest", self.envelope_digest),
@@ -264,6 +268,30 @@ class RevisionCommandAuthority:
         if len(normalized) != len(set(normalized)):
             raise ValueError("required head bindings cannot contain duplicates")
         object.__setattr__(self, "required_head_digests", tuple(sorted(normalized)))
+        if (self.bound_writer_epoch is None) != (
+            self.operator_capability_digest is None
+        ):
+            raise ValueError(
+                "operator capability digest and bound writer epoch must be supplied together"
+            )
+        if self.bound_writer_epoch is not None:
+            if self.bound_writer_epoch < 1:
+                raise ValueError("operator bound writer epoch must be positive")
+            if not re.fullmatch(
+                r"[0-9a-f]{64}", self.operator_capability_digest or ""
+            ):
+                raise ValueError(
+                    "operator capability digest must be a lowercase SHA-256 digest"
+                )
+        if self.source_kind == "operator_command_capability":
+            if self.bound_writer_epoch is None:
+                raise ValueError(
+                    "operator command capability authority lacks its writer binding"
+                )
+        elif self.bound_writer_epoch is not None:
+            raise ValueError(
+                "only operator command capabilities bind a writer epoch"
+            )
         for label, digest, payload in (
             (
                 "before",
@@ -333,6 +361,9 @@ def _revision_command_authority_tag(
                     authority.mission_snapshot_after_digest
                 ),
                 "mission_snapshot_after_json": authority.mission_snapshot_after_json,
+                "bound_root_identity": authority.bound_root_identity,
+                "bound_writer_epoch": authority.bound_writer_epoch,
+                "operator_capability_digest": authority.operator_capability_digest,
             }
         ),
         hashlib.sha256,
@@ -455,6 +486,25 @@ class OperatorControlSnapshot:
                 "operator control snapshot was not issued by this store process"
             )
 
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "current_writer_epoch": self.current_writer_epoch,
+            "writer_epoch_high_watermark": self.writer_epoch_high_watermark,
+            "alerts": [deep_thaw(item) for item in self.alerts],
+            "delivery_intents": [deep_thaw(item) for item in self.delivery_intents],
+            "acknowledgements": [deep_thaw(item) for item in self.acknowledgements],
+            "holds": [deep_thaw(item) for item in self.holds],
+            "resolutions": [deep_thaw(item) for item in self.resolutions],
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_mapping()))
+
 
 _OPERATOR_CONTROL_SNAPSHOT_KEY = os.urandom(32)
 
@@ -478,6 +528,110 @@ def _operator_control_snapshot_tag(snapshot: OperatorControlSnapshot) -> bytes:
         canonical_json_bytes(material),
         hashlib.sha256,
     ).digest()
+
+
+_OPERATOR_COMMAND_CAPABILITY_KEY = os.urandom(32)
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorCommandCapability:
+    """Store-issued current-state authority for pre-writer operator evaluation.
+
+    This process-local seal is an integrity boundary, not external principal
+    authentication.  It prevents caller-constructed state from qualifying as
+    a persistence source.
+    """
+
+    root_identity: str
+    state: object
+    control_snapshot_digest: str
+    source_view_digest: str
+    source_view_kind: str
+    mission_snapshot_digest: str
+    requested_target: object
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        from .workspace_commands import CommandTarget, OperatorStateSnapshot
+
+        _require_text(self.root_identity, "operator capability root_identity")
+        if type(self.state) is not OperatorStateSnapshot:
+            raise TypeError(
+                "operator capability state must be an exact OperatorStateSnapshot"
+            )
+        if type(self.requested_target) is not CommandTarget:
+            raise TypeError(
+                "operator capability requested target must be an exact CommandTarget"
+            )
+        if self.requested_target not in self.state.current_targets:
+            raise ValueError(
+                "operator capability requested target is not in current state"
+            )
+        for label, value in (
+            ("operator capability control snapshot", self.control_snapshot_digest),
+            ("operator capability source view", self.source_view_digest),
+            ("operator capability Mission snapshot", self.mission_snapshot_digest),
+        ):
+            if not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError(f"{label} must be a lowercase SHA-256 digest")
+        if self.source_view_kind != "task_presentation":
+            raise ValueError("operator capability source view kind is unsupported")
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(
+            canonical_json_bytes(
+                {
+                    "root_identity": self.root_identity,
+                    "state": self.state.to_mapping(),
+                    "control_snapshot_digest": self.control_snapshot_digest,
+                    "source_view_digest": self.source_view_digest,
+                    "source_view_kind": self.source_view_kind,
+                    "mission_snapshot_digest": self.mission_snapshot_digest,
+                    "requested_target": {
+                        "target_kind": self.requested_target.target_kind,
+                        "target_id": self.requested_target.target_id,
+                        "target_revision": self.requested_target.target_revision,
+                    },
+                }
+            )
+        )
+
+    def verify_issued(self) -> None:
+        if type(self) is not OperatorCommandCapability:
+            raise WorkspaceIntegrityError(
+                "operator command capability subclasses are not issued"
+            )
+        expected = hmac.new(
+            _OPERATOR_COMMAND_CAPABILITY_KEY,
+            self.digest_sha256.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "operator command capability was not issued by this store process"
+            )
+
+
+def _issue_operator_command_capability(
+    **values: Any,
+) -> OperatorCommandCapability:
+    capability = OperatorCommandCapability(**values)
+    object.__setattr__(
+        capability,
+        "_issuance_tag",
+        hmac.new(
+            _OPERATOR_COMMAND_CAPABILITY_KEY,
+            capability.digest_sha256.encode("ascii"),
+            hashlib.sha256,
+        ).digest(),
+    )
+    capability.verify_issued()
+    return capability
 
 
 def _issue_operator_control_snapshot(**values: Any) -> OperatorControlSnapshot:
@@ -1349,33 +1503,53 @@ def _typed_command_source_binding(
         )
 
     if family is RevisionCommandFamily.OPERATOR:
-        from .workspace_commands import AlertBundle, CommandEnvelope, CommandValidation
+        from .workspace_commands import (
+            AlertBundle,
+            CommandEnvelope,
+            CommandValidation,
+            validate_operator_command,
+        )
 
         if type(source) is AlertBundle:
             source.verify_issued()
             return "alert_bundle", _digest(canonical_json_bytes(source.to_mapping()))
         if (
             not isinstance(source, tuple)
-            or len(source) != 2
+            or len(source) != 3
             or type(source[0]) is not CommandEnvelope
             or type(source[1]) is not CommandValidation
+            or type(source[2]) is not OperatorCommandCapability
         ):
             raise TypeError(
-                "Operator persistence requires an issued AlertBundle or exact command/validation tuple"
+                "Operator persistence requires an issued AlertBundle or exact "
+                "command/validation/capability tuple"
             )
-        command, validation = source[:2]
+        command, validation, capability = source
+        capability.verify_issued()
         validation.verify_issued()
         if not validation.accepted or validation.writer_authority_granted:
             raise ValueError(
                 "Operator source must be accepted for pre-writer evaluation only"
             )
-        if validation.request_digest != command.request_digest:
-            raise ValueError("Operator validation does not bind the exact command")
+        expected_validation = validate_operator_command(
+            command,
+            capability=capability,
+        )
+        if (
+            validation.request_digest != command.request_digest
+            or validation.operator_capability_digest != capability.digest_sha256
+            or canonical_payload(validation.to_mapping()).sha256
+            != canonical_payload(expected_validation.to_mapping()).sha256
+        ):
+            raise ValueError(
+                "Operator validation does not bind the exact command and capability"
+            )
         material: dict[str, Any] = {
             "command": command.to_mapping(),
             "validation": validation.to_mapping(),
+            "operator_capability_digest": capability.digest_sha256,
         }
-        return "operator_command_validation", _digest(canonical_json_bytes(material))
+        return "operator_command_capability", _digest(canonical_json_bytes(material))
 
     if family is RevisionCommandFamily.RECOVERY:
         from .workspace_recovery import ExternalReconciliation
@@ -1457,9 +1631,9 @@ def _validate_family_scope(
                 raise ValueError(
                     "alert origination requires its exact issued AlertBundle source"
                 )
-        elif source_kind != "operator_command_validation":
+        elif source_kind != "operator_command_capability":
             raise ValueError(
-                "operator controls require an exact accepted command validation"
+                "operator controls require an exact accepted store-issued capability"
             )
         allowed_operator_rows = {
             "persist_alert_bundle": {
@@ -1512,8 +1686,10 @@ def _validate_typed_source_command_binding(
     source_digest: str,
     project_id: str,
     root_identity: str,
+    actor: str,
     expected_project_commit: int,
     expected_root_digest: str,
+    expected_canonical_authority_digest: str,
     command_id: str,
     command_kind: str,
     request: Mapping[str, Any],
@@ -1609,7 +1785,10 @@ def _validate_typed_source_command_binding(
                     "alert origination does not bind its exact issued AlertBundle"
                 )
         else:
-            command = source[0]
+            command, validation, capability = source
+            capability.verify_issued()
+            validation.verify_issued()
+            state = capability.state
             if (
                 command_id != command.command_id
                 or command_kind != command.kind.value
@@ -1617,6 +1796,47 @@ def _validate_typed_source_command_binding(
                 != canonical_payload(command.to_mapping()).sha256
             ):
                 raise ValueError("Operator persistence does not bind its exact typed command")
+            if (
+                command.project_id != project_id
+                or state.project_id != project_id
+                or command.principal.principal_id != actor
+                or capability.root_identity != root_identity
+                or command.writer_epoch != state.writer_epoch
+                or command.expected_project_commit != expected_project_commit
+                or state.project_commit != expected_project_commit
+                or command.expected_root_digest != expected_root_digest
+                or state.root_digest != expected_root_digest
+                or command.canonical_authority_digest
+                != expected_canonical_authority_digest
+                or state.canonical_authority_digest
+                != expected_canonical_authority_digest
+            ):
+                raise ValueError(
+                    "Operator persistence source is cross-project, cross-actor, "
+                    "cross-root, or stale"
+                )
+            if (
+                command.mission_id != state.mission_id
+                or command.mission_revision != state.mission_revision
+                or command.authorization_revision != state.authorization_revision
+                or command.control_revision != state.control_revision
+                or command.target not in state.current_targets
+                or command.target != capability.requested_target
+                or command.source_view_digest != capability.source_view_digest
+                or command.source_view_digest not in state.current_views
+                or validation.operator_capability_digest
+                != capability.digest_sha256
+            ):
+                raise ValueError(
+                    "Operator persistence source does not bind its current "
+                    "Mission/control/target/view capability"
+                )
+            if canonical_payload(authorization or {}).sha256 != canonical_payload(
+                deep_thaw(state.current_authorization)
+            ).sha256:
+                raise ValueError(
+                    "Operator persistence authorization does not bind the current Mission authority"
+                )
     elif family is RevisionCommandFamily.RECOVERY:
         if request.get("reconciliation_digest") != source.persisted_state_sha256:
             raise ValueError("Recovery command request does not bind reconciliation state")
@@ -1660,6 +1880,49 @@ def _mission_bundle_snapshot_material(source: object) -> tuple[str, str]:
     if payload.sha256 != source.digest_sha256:
         raise ValueError("MissionBundle snapshot digest is stale")
     return payload.sha256, payload.text
+
+
+def _load_current_mission_bundle_snapshot(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+) -> tuple[object, str]:
+    """Load and validate the one current complete Mission snapshot."""
+
+    row = connection.execute(
+        "SELECT project_commit_no, project_id, bundle_digest, bundle_json, "
+        "source_kind, created_at, row_digest FROM mission_bundle_snapshot "
+        "ORDER BY project_commit_no DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        raise StaleCommandError(
+            "operator command capability requires a current Mission snapshot"
+        )
+    values = {column: row[column] for column in _MISSION_SNAPSHOT_DIGEST_COLUMNS}
+    if _row_digest("mission_bundle_snapshot", values) != str(row["row_digest"]):
+        raise WorkspaceIntegrityError("Mission snapshot full-row digest mismatch")
+    document = loads_strict_json_object(str(row["bundle_json"]))
+    payload = canonical_payload(document)
+    if (
+        payload.text != str(row["bundle_json"])
+        or payload.sha256 != str(row["bundle_digest"])
+        or str(row["project_id"]) != project_id
+    ):
+        raise WorkspaceIntegrityError(
+            "current Mission snapshot payload/project binding is invalid"
+        )
+    from .mission_model import validate_mission_bundle
+
+    validated = validate_mission_bundle(document)
+    if (
+        not validated.ok
+        or validated.value is None
+        or validated.value.digest_sha256 != payload.sha256
+    ):
+        raise WorkspaceIntegrityError(
+            "current Mission snapshot is not a validated MissionBundle"
+        )
+    return validated.value, payload.sha256
 
 
 def _mission_reservation_projection(
@@ -2500,7 +2763,7 @@ def _validate_source_to_writes(
                     "lifecycle": "open",
                 }
         else:
-            command, validation = source
+            command, validation, _capability = source
             if command.kind is CommandKind.ACKNOWLEDGE_ALERT:
                 acknowledgement_id = f"ack:{command.command_id}"
                 expected_rows[
@@ -2705,6 +2968,7 @@ def _validate_persisted_operator_control(
 def _revision_command_envelope_digest(
     *,
     project_id: str,
+    root_identity: str,
     command_id: str,
     actor: str,
     command_kind: str,
@@ -2720,6 +2984,7 @@ def _revision_command_envelope_digest(
 ) -> str:
     material = {
         "project_id": project_id,
+        "root_identity": root_identity,
         "command_id": command_id,
         "actor": actor,
         "command_kind": command_kind,
@@ -2800,8 +3065,10 @@ def _issue_revision_command_authority(
         source_digest=source_digest,
         project_id=project_id,
         root_identity=root_identity,
+        actor=actor,
         expected_project_commit=expected_project_commit,
         expected_root_digest=expected_root_digest,
+        expected_canonical_authority_digest=expected_canonical_authority_digest,
         command_id=command_id,
         command_kind=command_kind,
         request=request,
@@ -2818,6 +3085,7 @@ def _issue_revision_command_authority(
     )
     envelope_digest = _revision_command_envelope_digest(
         project_id=project_id,
+        root_identity=root_identity,
         command_id=command_id,
         actor=actor,
         command_kind=command_kind,
@@ -2839,6 +3107,8 @@ def _issue_revision_command_authority(
     mission_snapshot_before_json: str | None = None
     mission_snapshot_after_digest: str | None = None
     mission_snapshot_after_json: str | None = None
+    bound_writer_epoch: int | None = None
+    operator_capability_digest: str | None = None
 
     if type(source) is MissionStateTransitionCertificate:
         before_records = _mission_source_records(source.before_mission)
@@ -2879,6 +3149,11 @@ def _issue_revision_command_authority(
             mission_snapshot_after_digest,
             mission_snapshot_after_json,
         ) = _mission_bundle_snapshot_material(source)
+    elif source_kind == "operator_command_capability":
+        capability = source[2]
+        capability.verify_issued()
+        bound_writer_epoch = capability.state.writer_epoch
+        operator_capability_digest = capability.digest_sha256
     authority = RevisionCommandAuthority(
         family=family,
         source_kind=source_kind,
@@ -2889,6 +3164,9 @@ def _issue_revision_command_authority(
         mission_snapshot_before_json=mission_snapshot_before_json,
         mission_snapshot_after_digest=mission_snapshot_after_digest,
         mission_snapshot_after_json=mission_snapshot_after_json,
+        bound_root_identity=root_identity,
+        bound_writer_epoch=bound_writer_epoch,
+        operator_capability_digest=operator_capability_digest,
         _seal=_REVISION_COMMAND_AUTHORITY_SEAL,
     )
     object.__setattr__(
@@ -3528,6 +3806,10 @@ class WorkspaceStore:
                 "revision command requires an exact module-issued authority"
             )
         command_authority.verify_issued()
+        if command_authority.bound_root_identity != self.paths.root_identity:
+            raise WorkspaceIntegrityError(
+                "revision command authority belongs to another physical workspace root"
+            )
         if not writes and not auxiliary_writes and not evidence_head_advances:
             raise ValueError("a workspace command must contain a revision or auxiliary write")
         if len({write.object_id.key for write in writes}) != len(writes):
@@ -3546,6 +3828,7 @@ class WorkspaceStore:
         )
         actual_envelope_digest = _revision_command_envelope_digest(
             project_id=self.project_id,
+            root_identity=self.paths.root_identity,
             command_id=command_id,
             actor=actor,
             command_kind=command_kind,
@@ -3585,6 +3868,7 @@ class WorkspaceStore:
         bound_request = canonical_payload(
             {
                 "project_id": self.project_id,
+                "root_identity": self.paths.root_identity,
                 "command_id": command_id,
                 "command_kind": command_kind,
                 "actor": actor,
@@ -3622,6 +3906,9 @@ class WorkspaceStore:
                     "source_kind": command_authority.source_kind,
                     "source_digest": command_authority.source_digest,
                     "envelope_digest": command_authority.envelope_digest,
+                    "bound_root_identity": (
+                        command_authority.bound_root_identity
+                    ),
                 },
                 "expected_project_commit": expected_project_commit,
                 "expected_root_digest": expected_root_digest,
@@ -3664,6 +3951,13 @@ class WorkspaceStore:
                     return replay
 
                 self._assert_writer(connection, lease)
+                if (
+                    command_authority.bound_writer_epoch is not None
+                    and command_authority.bound_writer_epoch != lease.epoch
+                ):
+                    raise StaleWriterError(
+                        "operator capability writer epoch does not match the active lease"
+                    )
                 metadata = self._metadata(connection)
                 _expected_state(
                     metadata,
@@ -4621,6 +4915,288 @@ class WorkspaceStore:
             acknowledgements=acknowledgements,
             holds=holds,
             resolutions=resolutions,
+        )
+
+    def issue_operator_command_capability(
+        self,
+        *,
+        control_snapshot: OperatorControlSnapshot,
+        presentation: object,
+        mission_id: str,
+        target: object,
+    ) -> OperatorCommandCapability:
+        """Bind one current task-only view to store-owned operator state.
+
+        The capability is process-local and proof-neutral.  It does not
+        authenticate an external principal or grant writer authority.
+        """
+
+        from .operator_views import (
+            ProofStatusBinding,
+            RHProofStatus,
+            TaskPresentationPacket,
+            ViewKind,
+            build_task_presentation_from_control_snapshot,
+        )
+        from .workspace_commands import (
+            AlertClass,
+            CommandClass,
+            CommandKind,
+            CommandTarget,
+            OpenHold,
+            OperatorStateSnapshot,
+        )
+
+        if type(control_snapshot) is not OperatorControlSnapshot:
+            raise TypeError(
+                "operator capability requires an exact store-issued control snapshot"
+            )
+        control_snapshot.verify_issued()
+        if type(presentation) is not TaskPresentationPacket:
+            raise TypeError(
+                "operator capability requires an exact task presentation packet"
+            )
+        if type(target) is not CommandTarget:
+            raise TypeError("operator capability target must be a typed CommandTarget")
+        _require_text(mission_id, "operator capability mission_id")
+        if (
+            len(presentation.views) != 2
+            or presentation.views[0].kind is not ViewKind.NOW
+            or presentation.views[1].kind is not ViewKind.ATTENTION
+            or presentation.views[0].generated_at
+            != presentation.views[1].generated_at
+            or any(view.freshness != "current" for view in presentation.views)
+            or any(
+                view.source_revisions != presentation.views[0].source_revisions
+                for view in presentation.views
+            )
+        ):
+            raise ValueError(
+                "operator capability requires the exact current first-screen packet"
+            )
+        proof_mapping = presentation.views[0].payload.get("proof_status")
+        if not isinstance(proof_mapping, Mapping):
+            raise ValueError("operator capability packet lacks proof status")
+        rebuilt = build_task_presentation_from_control_snapshot(
+            snapshot=control_snapshot,
+            source_revisions=presentation.views[0].source_revisions,
+            generated_at=presentation.views[0].generated_at,
+            proof_status=ProofStatusBinding(
+                RHProofStatus(str(proof_mapping.get("status_literal", ""))),
+                str(proof_mapping.get("canonical_authority_digest", "")),
+                str(proof_mapping.get("canonical_source_id", "")),
+            ),
+        )
+        if rebuilt.digest_sha256 != presentation.digest_sha256:
+            raise ValueError(
+                "operator capability packet is not the exact persisted-state presentation"
+            )
+
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                metadata = self._metadata(connection)
+                writer_high_water = int(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                    ).fetchone()[0]
+                )
+                if (
+                    str(metadata["project_id"]) != control_snapshot.project_id
+                    or str(metadata["root_identity"]) != self.paths.root_identity
+                    or int(metadata["current_project_commit"])
+                    != control_snapshot.project_commit
+                    or str(metadata["current_root_digest"])
+                    != control_snapshot.root_digest
+                    or str(metadata["canonical_authority_digest"])
+                    != control_snapshot.canonical_authority_digest
+                    or (
+                        int(metadata["current_writer_epoch"])
+                        if metadata["current_writer_epoch"] is not None
+                        else None
+                    )
+                    != control_snapshot.current_writer_epoch
+                    or writer_high_water
+                    != control_snapshot.writer_epoch_high_watermark
+                ):
+                    raise StaleCommandError(
+                        "operator control snapshot is stale or belongs to another workspace"
+                    )
+                if control_snapshot.current_writer_epoch is None:
+                    raise StaleWriterError(
+                        "operator command capability requires an active writer epoch"
+                    )
+
+                mission_bundle, mission_snapshot_digest = (
+                    _load_current_mission_bundle_snapshot(
+                        connection,
+                        project_id=self.project_id,
+                    )
+                )
+                document = mission_bundle.document
+                if document.get("project_id") != self.project_id:
+                    raise WorkspaceIntegrityError(
+                        "Mission snapshot project identity differs from the workspace"
+                    )
+                matching_missions = [
+                    item
+                    for item in document.get("missions", ())
+                    if item.get("mission_id") == mission_id
+                ]
+                if len(matching_missions) != 1:
+                    raise StaleCommandError(
+                        "operator capability Mission is absent or ambiguous"
+                    )
+                mission = matching_missions[0]
+                if mission.get("project_id") != self.project_id:
+                    raise WorkspaceIntegrityError(
+                        "operator capability Mission project binding is invalid"
+                    )
+                matching_authorizations = [
+                    item
+                    for item in document.get("authorizations", ())
+                    if item.get("authorization_id")
+                    == mission.get("authorization_id")
+                ]
+                if len(matching_authorizations) != 1:
+                    raise WorkspaceIntegrityError(
+                        "operator capability Mission authorization is absent or ambiguous"
+                    )
+                current_authorization = matching_authorizations[0]
+                if current_authorization.get("project_id") != self.project_id:
+                    raise WorkspaceIntegrityError(
+                        "operator capability authorization project binding is invalid"
+                    )
+                authorization_floor = current_authorization.get("control_revision")
+                mission_control = mission.get("control_revision")
+                if (
+                    isinstance(authorization_floor, bool)
+                    or not isinstance(authorization_floor, int)
+                    or isinstance(mission_control, bool)
+                    or not isinstance(mission_control, int)
+                    or authorization_floor > mission_control
+                ):
+                    raise WorkspaceIntegrityError(
+                        "operator capability authorization floor exceeds the Mission head"
+                    )
+
+                targets: list[CommandTarget] = [
+                    CommandTarget(
+                        "project",
+                        self.project_id,
+                        max(1, int(metadata["current_project_commit"])),
+                    )
+                ]
+                for collection, kind, identity_key in (
+                    ("missions", "mission", "mission_id"),
+                    ("branches", "branch", "branch_id"),
+                    ("strategies", "strategy", "strategy_id"),
+                    ("sessions", "session", "session_id"),
+                ):
+                    for record in document.get(collection, ()):
+                        targets.append(
+                            CommandTarget(
+                                kind,
+                                str(record[identity_key]),
+                                int(record["revision"]),
+                            )
+                        )
+                alerts_by_id = {
+                    str(item["alert_id"]): item for item in control_snapshot.alerts
+                }
+                targets.extend(
+                    CommandTarget("alert", alert_id, 1)
+                    for alert_id in alerts_by_id
+                )
+                targets.extend(
+                    CommandTarget("hold", str(item["hold_id"]), 1)
+                    for item in control_snapshot.holds
+                )
+                if target not in targets:
+                    raise StaleCommandError(
+                        "operator capability target is not current persisted state"
+                    )
+
+                open_holds: list[OpenHold] = []
+                for hold in control_snapshot.holds:
+                    if hold["lifecycle"] != "open" or bool(hold["resolved"]):
+                        continue
+                    alert_id = str(hold["alert_id"])
+                    alert = alerts_by_id.get(alert_id)
+                    if alert is None:
+                        raise WorkspaceIntegrityError(
+                            "operator hold references an absent alert"
+                        )
+                    summary = alert["summary"]
+                    closure_digest = summary.get("closure_digest")
+                    if not isinstance(closure_digest, str):
+                        raise WorkspaceIntegrityError(
+                            "blocking operator hold lacks its closure digest"
+                        )
+                    open_holds.append(
+                        OpenHold(
+                            hold_id=str(hold["hold_id"]),
+                            alert_id=alert_id,
+                            alert_class=AlertClass(str(alert["severity"])),
+                            target=CommandTarget(
+                                "hold", str(hold["hold_id"]), 1
+                            ),
+                            scope=tuple(str(item) for item in hold["exact_scope"]),
+                            closure_digest=closure_digest,
+                        )
+                    )
+
+                sequence = int(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(sequence_no), 0) FROM transition_journal"
+                    ).fetchone()[0]
+                )
+                restrictive_kinds = {
+                    kind.value
+                    for kind in CommandKind
+                    if kind.command_class is CommandClass.RESTRICTIVE
+                }
+                restrictive_sequence = max(
+                    (
+                        int(row["sequence_no"])
+                        for row in connection.execute(
+                            "SELECT sequence_no, command_kind FROM transition_journal"
+                        )
+                        if str(row["command_kind"]) in restrictive_kinds
+                    ),
+                    default=None,
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+        state = OperatorStateSnapshot(
+            project_id=self.project_id,
+            writer_epoch=control_snapshot.current_writer_epoch,
+            project_commit=control_snapshot.project_commit,
+            root_digest=control_snapshot.root_digest,
+            canonical_authority_digest=control_snapshot.canonical_authority_digest,
+            mission_id=str(mission["mission_id"]),
+            mission_revision=int(mission["revision"]),
+            authorization_revision=int(
+                current_authorization["authorization_revision"]
+            ),
+            control_revision=int(mission["control_revision"]),
+            current_views=(presentation.digest_sha256,),
+            current_targets=tuple(targets),
+            open_holds=tuple(open_holds),
+            current_authorization=deep_thaw(current_authorization),
+            restrictive_fence_sequence=restrictive_sequence,
+            next_command_sequence=sequence + 1,
+        )
+        return _issue_operator_command_capability(
+            root_identity=self.paths.root_identity,
+            state=state,
+            control_snapshot_digest=control_snapshot.digest_sha256,
+            source_view_digest=presentation.digest_sha256,
+            source_view_kind="task_presentation",
+            mission_snapshot_digest=mission_snapshot_digest,
+            requested_target=target,
         )
 
     def _load_verified_closure_bundle_from_connection(

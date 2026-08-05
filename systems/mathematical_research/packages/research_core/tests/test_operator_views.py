@@ -53,6 +53,7 @@ from research_core.workspace_commands import (  # noqa: E402
     AlertEvent,
     AlertSummaryCode,
     CommandKind,
+    CommandTarget,
     prepare_alert_bundle,
     validate_command_against_state,
 )
@@ -133,6 +134,7 @@ class OperatorViewTests(unittest.TestCase):
                     metadata["canonical_authority_digest"]
                 ),
                 payload={"alert_id": "alert:A1:claimed-chain"},
+                target=CommandTarget("alert", "alert:A1:claimed-chain", 1),
             )
             open_hold = operator_hold_fixture(
                 AlertClass.A1,
@@ -143,6 +145,7 @@ class OperatorViewTests(unittest.TestCase):
                 command,
                 state=operator_state_fixture(
                     holds=(open_hold,),
+                    current_targets=(command.target, open_hold.target),
                     writer_epoch=lease.epoch,
                     project_commit=int(metadata["current_project_commit"]),
                     root_digest=str(metadata["current_root_digest"]),

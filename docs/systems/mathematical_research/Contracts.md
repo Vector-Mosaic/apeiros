@@ -111,6 +111,8 @@ outbox records, and Admission preparations pass through that writer boundary.
 Mission and operator layers submit typed values; they do not receive direct SQL
 authority. Duplicate commands replay only the same normalized result, and stale
 writers, revisions, views, controls, or authority vectors fail closed.
+Every issued revision-command authority additionally seals one exact physical
+workspace-root identity, which the store verifies before replay or mutation.
 
 Mission and Attempt transitions additionally bind one append-only, store-owned
 complete Mission-bundle snapshot. The initial topology and every accepted
@@ -151,6 +153,8 @@ kind/payload/role vocabulary and expose no `admit`, `promote`, `publish`, or
 mathematical `refute` capability. Alerts, holds, acknowledgement, handoff, and
 resolution remain distinct, and safe presentations contain typed allowlisted
 summaries or sensitive handles rather than proof bytes.
+
+[Private operational or separate-project material omitted.]
 
 Cards 1-10 carry no live activation or mathematical authority. Cards 11 and
 later require their separate human gates.

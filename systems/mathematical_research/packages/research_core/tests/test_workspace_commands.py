@@ -20,6 +20,7 @@ from research_core.workspace_commands import (  # noqa: E402
     AlertSummaryCode,
     AuthenticatedPrincipal,
     CommandKind,
+    CommandTarget,
     CommandValidation,
     OperatorRole,
     SensitiveContextCapability,
@@ -86,6 +87,23 @@ class WorkspaceCommandTests(unittest.TestCase):
                 (CommandKind.RESUME,),
             )
 
+    def test_alert_and_hold_payloads_bind_the_exact_command_target(self) -> None:
+        with self.assertRaisesRegex(ValueError, "exact alert target"):
+            command(
+                CommandKind.ACKNOWLEDGE_ALERT,
+                target=CommandTarget("alert", "alert:A1:other", 1),
+            )
+        with self.assertRaisesRegex(ValueError, "exact alert target"):
+            command(
+                CommandKind.HANDOFF_ALERT,
+                target=CommandTarget("alert", "alert:A1:other", 1),
+            )
+        with self.assertRaisesRegex(ValueError, "exact hold target"):
+            command(
+                CommandKind.RESOLVE_A1_HOLD,
+                target=CommandTarget("hold", "hold:alert:A1:other", 1),
+            )
+
     def test_state_snapshot_rejects_untyped_or_mismatched_authority(self) -> None:
         with self.assertRaisesRegex(TypeError, "typed CommandTarget"):
             state(current_targets=("mission:M1",))
@@ -93,6 +111,25 @@ class WorkspaceCommandTests(unittest.TestCase):
         mismatched["control_revision"] = 7
         with self.assertRaisesRegex(ValueError, "does not match"):
             state(current_authorization=mismatched)
+
+    def test_authorization_control_revision_is_an_issuance_floor(self) -> None:
+        advanced = state(
+            control_revision=3,
+            current_authorization=authorization(),
+        )
+        accepted = validate_command_against_state(
+            command(CommandKind.ACKNOWLEDGE_ALERT, control_revision=3),
+            state=advanced,
+        )
+        self.assertTrue(accepted.accepted)
+
+        above_head = authorization()
+        above_head["control_revision"] = 4
+        with self.assertRaisesRegex(ValueError, "control-floor"):
+            state(
+                control_revision=3,
+                current_authorization=above_head,
+            )
 
     def test_acknowledgement_is_a_mutation_but_never_resolution(self) -> None:
         open_hold = hold(AlertClass.A1, "item", ("candidate:C1",))

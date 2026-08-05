@@ -327,9 +327,11 @@ class OperatorStateSnapshot:
             self.current_authorization["project_id"] != self.project_id
             or self.current_authorization["authorization_revision"]
             != self.authorization_revision
-            or self.current_authorization["control_revision"] != self.control_revision
+            or self.current_authorization["control_revision"] > self.control_revision
         ):
-            raise ValueError("state authorization does not match its project/control binding")
+            raise ValueError(
+                "state authorization does not match its project/revision/control-floor binding"
+            )
         if self.restrictive_fence_sequence is not None and self.restrictive_fence_sequence < 0:
             raise ValueError("restrictive fence sequence cannot be negative")
         if self.next_command_sequence is not None and self.next_command_sequence < 0:
@@ -338,6 +340,46 @@ class OperatorStateSnapshot:
         object.__setattr__(self, "current_targets", tuple(self.current_targets))
         object.__setattr__(self, "open_holds", tuple(self.open_holds))
         object.__setattr__(self, "current_authorization", deep_freeze(dict(self.current_authorization)))
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "writer_epoch": self.writer_epoch,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "mission_id": self.mission_id,
+            "mission_revision": self.mission_revision,
+            "authorization_revision": self.authorization_revision,
+            "control_revision": self.control_revision,
+            "current_views": list(self.current_views),
+            "current_targets": [
+                {
+                    "target_kind": target.target_kind,
+                    "target_id": target.target_id,
+                    "target_revision": target.target_revision,
+                }
+                for target in self.current_targets
+            ],
+            "open_holds": [
+                {
+                    "hold_id": hold.hold_id,
+                    "alert_id": hold.alert_id,
+                    "alert_class": hold.alert_class.value,
+                    "target": {
+                        "target_kind": hold.target.target_kind,
+                        "target_id": hold.target.target_id,
+                        "target_revision": hold.target.target_revision,
+                    },
+                    "scope": list(hold.scope),
+                    "closure_digest": hold.closure_digest,
+                }
+                for hold in self.open_holds
+            ],
+            "current_authorization": deep_thaw(self.current_authorization),
+            "restrictive_fence_sequence": self.restrictive_fence_sequence,
+            "next_command_sequence": self.next_command_sequence,
+        }
 
 
 _REASON_CODES = frozenset(
@@ -499,6 +541,23 @@ class CommandEnvelope:
                 if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                     raise ValueError(f"{label} must be positive")
             _digest(self.source_view_digest or "", "source_view_digest")
+            if self.kind in {
+                CommandKind.ACKNOWLEDGE_ALERT,
+                CommandKind.HANDOFF_ALERT,
+            } and (
+                self.target.target_kind != "alert"
+                or self.target.target_id != self.payload["alert_id"]
+            ):
+                raise ValueError(
+                    "alert command payload must bind the exact alert target"
+                )
+            if self.kind.resolves_hold_class is not None and (
+                self.target.target_kind != "hold"
+                or self.target.target_id != self.payload["hold_id"]
+            ):
+                raise ValueError(
+                    "hold-resolution payload must bind the exact hold target"
+                )
         elif any(
             value is not None
             for value in (
@@ -577,6 +636,7 @@ class CommandValidation:
     request_digest: str
     resolved_hold_id: str | None = None
     remaining_hold_ids: tuple[str, ...] = ()
+    operator_capability_digest: str | None = None
     writer_authority_granted: bool = False
     mathematical_effect: str = "none"
     _issuer_token: object = field(default=None, repr=False, compare=False)
@@ -587,6 +647,11 @@ class CommandValidation:
             raise ValueError("pre-writer evaluation cannot grant writer authority")
         if self.mathematical_effect != "none":
             raise ValueError("command evaluation is proof-neutral")
+        if self.operator_capability_digest is not None:
+            _digest(
+                self.operator_capability_digest,
+                "operator_capability_digest",
+            )
         if self._issuer_token is not _COMMAND_VALIDATION_ISSUER_TOKEN:
             raise ValueError(
                 "command validations are issued only by the state evaluator"
@@ -607,6 +672,7 @@ class CommandValidation:
             "request_digest": self.request_digest,
             "resolved_hold_id": self.resolved_hold_id,
             "remaining_hold_ids": list(self.remaining_hold_ids),
+            "operator_capability_digest": self.operator_capability_digest,
             "writer_authority_granted": self.writer_authority_granted,
             "mathematical_effect": self.mathematical_effect,
         }
@@ -624,13 +690,22 @@ class CommandValidation:
             raise ValueError("command validation was not issued by the state evaluator")
 
 
-def _result(command: CommandEnvelope, accepted: bool, reason: str, *, resolved: str | None = None, remaining: Iterable[str] = ()) -> CommandValidation:
+def _result(
+    command: CommandEnvelope,
+    accepted: bool,
+    reason: str,
+    *,
+    resolved: str | None = None,
+    remaining: Iterable[str] = (),
+    operator_capability_digest: str | None = None,
+) -> CommandValidation:
     return CommandValidation(
         accepted=accepted,
         reason_code=reason,
         request_digest=command.request_digest,
         resolved_hold_id=resolved,
         remaining_hold_ids=tuple(sorted(remaining)),
+        operator_capability_digest=operator_capability_digest,
         _issuer_token=_COMMAND_VALIDATION_ISSUER_TOKEN,
     )
 
@@ -734,6 +809,43 @@ def validate_command_against_state(
         True,
         "accepted_for_pre_writer_evaluation",
         remaining=hold_ids,
+    )
+
+
+def validate_operator_command(
+    command: CommandEnvelope,
+    *,
+    capability: object,
+) -> CommandValidation:
+    """Evaluate one command against an exact store-issued mutation capability.
+
+    ``validate_command_against_state`` remains a pure evaluator for diagnostics
+    and unit derivations.  Only this capability-bound result may cross the
+    persistence boundary.
+    """
+
+    from .workspace_store import OperatorCommandCapability
+
+    if type(capability) is not OperatorCommandCapability:
+        raise TypeError(
+            "operator persistence evaluation requires an exact store-issued capability"
+        )
+    capability.verify_issued()
+    if command.target != capability.requested_target:
+        return _result(
+            command,
+            False,
+            "capability_target_mismatch",
+            operator_capability_digest=capability.digest_sha256,
+        )
+    unbound = validate_command_against_state(command, state=capability.state)
+    return _result(
+        command,
+        unbound.accepted,
+        unbound.reason_code,
+        resolved=unbound.resolved_hold_id,
+        remaining=unbound.remaining_hold_ids,
+        operator_capability_digest=capability.digest_sha256,
     )
 
 

@@ -68,11 +68,9 @@ from research_core.workspace_commands import (  # noqa: E402
     CommandEnvelope,
     CommandKind,
     CommandTarget,
-    OpenHold,
     OperatorRole,
-    OperatorStateSnapshot,
     prepare_alert_bundle,
-    validate_command_against_state,
+    validate_operator_command,
 )
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_recovery import (  # noqa: E402
@@ -527,7 +525,7 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
             paths = WorkspacePaths.from_root(disposable_parent / "workspace")
             store = WorkspaceStore.initialize(
                 paths,
-                project_id="riemann_hypothesis",
+                project_id="project.rh",
                 canonical_authority=canonical.authority_vector.to_mapping(),
                 actor="qualification.fixture",
             )
@@ -1016,8 +1014,14 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
             self.assertEqual(persisted_alert["hold_status"], "held")
 
             target = CommandTarget("alert", a2_bundle.event.alert_id, 1)
+            operator_capability = store.issue_operator_command_capability(
+                control_snapshot=persisted_control,
+                presentation=persisted_presentation,
+                mission_id="mission.1",
+                target=target,
+            )
             current_authorization = deep_thaw(
-                mission.document["authorizations"][1]
+                operator_capability.state.current_authorization
             )
             principal = AuthenticatedPrincipal(
                 principal_id="principal.research operator",
@@ -1025,54 +1029,31 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
                 authentication_context_digest="f" * 64,
                 permitted_kinds=(CommandKind.ACKNOWLEDGE_ALERT,),
             )
-            persisted_alert_row = persisted_control.alerts[0]
-            persisted_hold_row = persisted_control.holds[0]
-            open_hold = OpenHold(
-                hold_id=str(persisted_hold_row["hold_id"]),
-                alert_id=str(persisted_alert_row["alert_id"]),
-                alert_class=AlertClass(str(persisted_alert_row["severity"])),
-                target=target,
-                scope=tuple(str(item) for item in persisted_hold_row["exact_scope"]),
-                closure_digest=str(
-                    persisted_alert_row["summary"]["closure_digest"]
-                ),
-            )
-            operator_state = OperatorStateSnapshot(
-                project_id="project.rh",
-                writer_epoch=lease.epoch,
-                project_commit=source_binding.project_commit,
-                root_digest=source_binding.root_digest,
-                canonical_authority_digest=source_binding.canonical_authority_digest,
-                mission_id="mission.1",
-                mission_revision=1,
-                authorization_revision=2,
-                control_revision=2,
-                current_views=(persisted_presentation.digest_sha256,),
-                current_targets=(target,),
-                open_holds=(open_hold,),
-                current_authorization=current_authorization,
-            )
             operator_command = CommandEnvelope(
                 command_id="command.card10.operator",
                 principal=principal,
                 kind=CommandKind.ACKNOWLEDGE_ALERT,
-                project_id="project.rh",
-                writer_epoch=lease.epoch,
-                expected_project_commit=source_binding.project_commit,
-                expected_root_digest=source_binding.root_digest,
-                canonical_authority_digest=source_binding.canonical_authority_digest,
+                project_id=operator_capability.state.project_id,
+                writer_epoch=operator_capability.state.writer_epoch,
+                expected_project_commit=operator_capability.state.project_commit,
+                expected_root_digest=operator_capability.state.root_digest,
+                canonical_authority_digest=(
+                    operator_capability.state.canonical_authority_digest
+                ),
                 requested_effect=CommandKind.ACKNOWLEDGE_ALERT.value,
                 payload={"alert_id": a2_bundle.event.alert_id},
-                mission_id="mission.1",
-                mission_revision=1,
-                authorization_revision=2,
-                control_revision=2,
+                mission_id=operator_capability.state.mission_id,
+                mission_revision=operator_capability.state.mission_revision,
+                authorization_revision=(
+                    operator_capability.state.authorization_revision
+                ),
+                control_revision=operator_capability.state.control_revision,
                 target=target,
                 source_view_digest=persisted_presentation.digest_sha256,
             )
-            operator_validation = validate_command_against_state(
+            operator_validation = validate_operator_command(
                 operator_command,
-                state=operator_state,
+                capability=operator_capability,
             )
             self.assertTrue(operator_validation.accepted)
             self.assertFalse(operator_validation.writer_authority_granted)
@@ -1084,7 +1065,11 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
             _apply_authorized_revision(
                 store=store,
                 family=RevisionCommandFamily.OPERATOR,
-                source=(operator_command, operator_validation),
+                source=(
+                    operator_command,
+                    operator_validation,
+                    operator_capability,
+                ),
                 lease=lease,
                 command_id=operator_command.command_id,
                 actor=principal.principal_id,
@@ -1112,7 +1097,7 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
                     "canonical_effect": "none",
                     "mathematical_effect": "none",
                 },
-                authorization={"scope": "inactive-operator-qualification"},
+                authorization=current_authorization,
                 **_preconditions(store),
             )
 

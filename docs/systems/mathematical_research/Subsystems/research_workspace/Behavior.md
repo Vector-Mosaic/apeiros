@@ -26,7 +26,10 @@ immutable identity revisions and heads, project commits and root digests,
 transition-journal rows, auxiliary rows, and command-result replay. A command
 ID with the same actor and normalized request replays its original result; the
 same ID with different content is an integrity conflict. Expected project
-commit, root, revision, authority, and writer-epoch bindings reject stale work.
+commit, physical workspace-root identity, root digest, revision, authority,
+and writer-epoch bindings reject stale or cross-root work. The physical-root
+binding is sealed into every issued writer authority and checked before replay
+or mutation.
 
 Every initial topology and accepted Mission or Attempt transition appends a
 complete Mission-source snapshot. That store-owned snapshot retains
@@ -88,6 +91,20 @@ status to match the supplied source binding. It then produces deterministic,
 redacted task-only views. These bindings prevent a structurally similar or
 stale object from being presented as current authority. They do not authenticate
 an external operator and cannot authorize a mutation.
+
+Mutation authorization is deliberately a separate step. From the exact
+current control snapshot, Mission snapshot, and deterministic first-screen
+presentation, the store issues a process-sealed `OperatorCommandCapability`
+for one current target. It carries the complete current target and hold set,
+the authorization issuance floor, current Mission control head, writer epoch,
+project/commit/root/canonical bindings, and task-view digest. A command may be
+evaluated purely against caller-supplied state for diagnostics, but that result
+has no capability digest and is rejected by persistence. The writer accepts
+only the exact command, capability-bound validation, and capability triple,
+binds it to the outer project and actor, and rechecks current preconditions and
+writer lease before committing. Exact replay remains idempotent; any changed
+request or later non-replay commit fails closed. This process seal still does
+not authenticate an external operator or itself grant writer authority.
 
 Typed commands distinguish acknowledgement from control. Alert origination is
 one `persist_alert_bundle` transaction bound to the exact issued bundle. A1,
