@@ -5,6 +5,8 @@
 ## Navigation
 
 - `docs/systems/mathematical_research/Operations/INDEX.md` — Routes this operating doctrine through system operations.
+- `docs/systems/mathematical_research/Vocabulary.md` — Owns the canonical
+  meanings and proof/non-claim boundaries applied by this current procedure.
 - `docs/north_star/Project_Charter_Mathematical_Research.md` — The charter defines the enduring epistemic invariants.
 - `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — State records the protocol's current claim, DAG, and counterexample decisions.
 - `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — The stable slot freezes one run-specific campaign or records an explicit no-campaign boundary under this doctrine.
@@ -17,12 +19,13 @@
 
 For RH work, read:
 
-1. this protocol
-2. `Status.md`
-3. the canonical `research_state.json`
-4. the campaign slot when participating in a campaign or deciding whether one exists
-5. the exact claims, literature, or check files needed for the proposed step
-6. the initial audit receipt when provenance or the reboot decision matters
+1. `docs/systems/mathematical_research/Vocabulary.md`
+2. this protocol
+3. `Status.md`
+4. the canonical `research_state.json`
+5. the campaign slot when participating in a campaign or deciding whether one exists
+6. the exact claims, literature, or check files needed for the proposed step
+7. the initial audit receipt when provenance or the reboot decision matters
 
 Raw artifact working notes are evidence to inspect, never starting authority.
 

@@ -6,6 +6,9 @@
 
 - `docs/systems/mathematical_research/INDEX.md` - Routes readers to the
   canonical system docs and implementation.
+- `docs/systems/mathematical_research/Vocabulary.md` - Owns accepted
+  system-wide term meaning and truth/non-claim distinctions applied by this
+  target architecture.
 - `docs/north_star/Project_Charter_Mathematical_Research.md` - Defines the
   durable purpose, success conditions, non-goals, and epistemic invariants.
 - `docs/adr/20260804_mathematical_research_mission_workspace_activation_architecture.md`

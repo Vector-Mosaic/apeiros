@@ -5,6 +5,9 @@
 ## Navigation
 
 - `docs/systems/mathematical_research/INDEX.md` — Routes contract truth through the system entrypoint.
+- `docs/systems/mathematical_research/Vocabulary.md` — Owns the canonical
+  system meanings specialized by these state, Admission, Evidence, Campaign,
+  and research-workspace contracts.
 - `systems/mathematical_research/contracts/schemas/research_state.schema.json` — JSON Schema defines the portable structural contract.
 - `systems/mathematical_research/packages/research_core/research_core/validator.py` — Code enforces cross-record and epistemic invariants.
 - `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — The RH state is the first contract-conforming instance.
