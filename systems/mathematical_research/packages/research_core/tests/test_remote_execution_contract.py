@@ -1096,6 +1096,78 @@ class RhRemoteExecutionContractTests(unittest.TestCase):
         self.assertIsInstance(aggregate["state_integrity"], dict)
         self.assertEqual(aggregate["failure"]["category"], "infrastructure_error")
 
+    def test_partial_failure_preserves_completed_direct_exact_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            operational_path, operational, _ = _partial_operational_bundle(
+                root,
+                status="infrastructure_error",
+                preserve_available_evidence=True,
+            )
+            completed = _qualified_receipt()["steps"][:3]
+            operational["steps"] = completed
+            operational["semantic_comparison"]["first_sha256"] = completed[2][
+                "semantic_output_sha256"
+            ]
+            _write_json(root, operational_path, operational)
+            aggregate, _ = build_aggregate_receipt(
+                repo_root=root,
+                profile=self.profile,
+                operational_receipt_path=operational_path,
+            )
+            result = validate_receipt_bundle(
+                aggregate,
+                self.profile,
+                repo_root=root,
+            )
+        self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
+        self.assertFalse(aggregate["semantic_comparison"]["performed"])
+        self.assertEqual(
+            aggregate["semantic_comparison"]["first_sha256"],
+            completed[2]["semantic_output_sha256"],
+        )
+        self.assertIsNone(aggregate["semantic_comparison"]["second_sha256"])
+
+    def test_partial_failure_rejects_unbound_first_semantic_digest(self) -> None:
+        receipt = _qualified_receipt()
+        receipt["outcome"] = "infrastructure_error"
+        receipt["execution"]["qualification_complete"] = False
+        receipt["steps"] = receipt["steps"][:2]
+        receipt["semantic_comparison"] = {
+            "performed": False,
+            "normalization": "ordered_exact_checker_outcomes_v1",
+            "first_step_id": "direct_exact",
+            "second_step_id": "sys_full",
+            "first_sha256": EXACT_SEMANTIC_DIGEST,
+            "second_sha256": None,
+            "matched": False,
+        }
+        receipt["failure"] = _failure_evidence("infrastructure_error")
+        messages = self.messages(receipt)
+        self.assertTrue(
+            any("available direct_exact" in message for message in messages)
+        )
+
+    def test_partial_failure_rejects_mismatched_first_semantic_digest(self) -> None:
+        receipt = _qualified_receipt()
+        receipt["outcome"] = "infrastructure_error"
+        receipt["execution"]["qualification_complete"] = False
+        receipt["steps"] = receipt["steps"][:3]
+        receipt["semantic_comparison"] = {
+            "performed": False,
+            "normalization": "ordered_exact_checker_outcomes_v1",
+            "first_step_id": "direct_exact",
+            "second_step_id": "sys_full",
+            "first_sha256": "f" * 64,
+            "second_sha256": None,
+            "matched": False,
+        }
+        receipt["failure"] = _failure_evidence("infrastructure_error")
+        messages = self.messages(receipt)
+        self.assertTrue(
+            any("available direct_exact" in message for message in messages)
+        )
+
     def test_operational_environment_integrity_evidence_is_tamper_detected(
         self,
     ) -> None:

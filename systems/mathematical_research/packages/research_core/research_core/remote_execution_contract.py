@@ -1456,6 +1456,27 @@ def _validate_semantic_comparison(
         )
     first = comparison.get("first_sha256")
     second = comparison.get("second_sha256")
+    by_id = {step.get("step_id"): step for step in steps}
+    first_step = by_id.get(EXPECTED_COMPARISON["first_step_id"])
+    second_step = by_id.get(EXPECTED_COMPARISON["second_step_id"])
+    expected_first = (
+        first_step.get("semantic_output_sha256") if first_step is not None else None
+    )
+    expected_second = (
+        second_step.get("semantic_output_sha256") if second_step is not None else None
+    )
+    if first != expected_first:
+        _error(
+            findings,
+            "receipt.semantic_comparison.first_sha256",
+            "must equal the available direct_exact semantic output digest",
+        )
+    if second != expected_second:
+        _error(
+            findings,
+            "receipt.semantic_comparison.second_sha256",
+            "must equal the available sys_full semantic output digest",
+        )
     if performed is True:
         first_digest = _sha256(
             first, "receipt.semantic_comparison.first_sha256", findings
@@ -1474,11 +1495,14 @@ def _validate_semantic_comparison(
                 "must report whether the two semantic digests are equal",
             )
     else:
-        if first is not None or second is not None or matched is not False:
+        if second is not None or matched is not False:
             _error(
                 findings,
                 "receipt.semantic_comparison",
-                "unperformed comparison requires null digests and matched=false",
+                (
+                    "unperformed comparison permits only an available direct_exact "
+                    "digest and requires a null sys_full digest and matched=false"
+                ),
             )
     if qualified:
         if performed is not True or matched is not True:
@@ -1486,23 +1510,6 @@ def _validate_semantic_comparison(
                 findings,
                 "receipt.semantic_comparison",
                 "qualified receipt requires a matching repeated exact comparison",
-            )
-        by_id = {step.get("step_id"): step for step in steps}
-        first_step = by_id.get(EXPECTED_COMPARISON["first_step_id"])
-        second_step = by_id.get(EXPECTED_COMPARISON["second_step_id"])
-        if first_step is not None and first != first_step.get("semantic_output_sha256"):
-            _error(
-                findings,
-                "receipt.semantic_comparison.first_sha256",
-                "must equal direct_exact semantic output digest",
-            )
-        if second_step is not None and second != second_step.get(
-            "semantic_output_sha256"
-        ):
-            _error(
-                findings,
-                "receipt.semantic_comparison.second_sha256",
-                "must equal sys_full semantic output digest",
             )
 
 
