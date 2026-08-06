@@ -83,7 +83,15 @@ the existing inactive task-only A1 alert/hold. Mission v2 remains readable and
 SQLite migration 0003 preserves prior rows. The separate
 `WORKSPACE-PRE-CARD11-INACTIVE` target exercises these contracts on three fresh
 disposable roots. It has no benchmark, provider, dispatch, public, canonical,
-Admission, or mathematical effect and does not authorize Card 11.
+Admission, or mathematical effect. P11-A through P11-G are qualified inactive
+only at exact pushed commit
+`0000000000000000000000000000000000000000`, as recorded in
+`docs/systems/mathematical_research/Operations/Receipts/Research_Workspace_Pre_Card_11_Inactive_Qualification_2026-08-06.md`.
+That receipt leaves Cards 1-10 frozen, does not establish a live workspace,
+Mission or Strategy coordination, provider/dispatch or Attempt-adapter
+authority, Campaign/canonical mutation, semantic Admission, benchmark result,
+authenticated external custody, public delivery, publication, proof, or
+mathematical effect, and does not authorize Cards 11 through 16.
 
 Use the stable repo entrypoint:
 

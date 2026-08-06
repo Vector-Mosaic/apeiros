@@ -15,8 +15,16 @@ Cards 1-10 are
 [qualified only at the inactive, disposable-root scope](../../Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md)
 at exact pushed commit `0000000000000000000000000000000000000000`.
 That receipt remains limited to Cards 1-10. P11 is implemented separately and
-has its own registered verification target, but its exact checkpoint receipt
-is pending. Cards 11 and later remain unauthorized.
+is
+[qualified only at the inactive, disposable-root scope](../../Operations/Receipts/Research_Workspace_Pre_Card_11_Inactive_Qualification_2026-08-06.md)
+at exact pushed commit `0000000000000000000000000000000000000000`.
+This does not extend the Cards 1-10 receipt or create a live root, Mission,
+Strategy transition, provider or dispatch effect, active Attempt adapter,
+Campaign or canonical mutation, Admission decision, benchmark corpus/master or
+result, authenticated external custody, public or publication path, or
+mathematical effect. Cards 11-16 remain unauthorized; `B0`, `B1`, `T-001`, the
+theta/Fourier-to-Stieltjes bridge, and RH remain open, with no theorem-DAG edge
+moved.
 
 ## State and writer behavior
 

@@ -30,6 +30,18 @@ implementation, or qualification authorizes a live workbench, Mission,
 provider dispatch, canonical write, or publication. Cards 11 and later remain
 separate human authorization gates.
 
+The separate pre-Card-11 prerequisites P11-A through P11-G are
+[qualified only as inactive package contracts](../../Operations/Receipts/Research_Workspace_Pre_Card_11_Inactive_Qualification_2026-08-06.md)
+on caller-supplied disposable roots at exact pushed implementation commit
+`0000000000000000000000000000000000000000`. This does not extend the frozen
+Cards 1-10 receipt, activate any Card 11-16 capability, or create a live root,
+Mission or Strategy transition, provider action or dispatch, active Attempt
+adapter, Campaign or canonical mutation, Admission decision, benchmark
+corpus/master or result, authenticated external custody, public or publication
+path, or mathematical effect. `B0`, `B1`, `T-001`, the
+theta/Fourier-to-Stieltjes bridge, and RH remain open; no RH-facing theorem-DAG
+edge moved.
+
 ## 2. Present truth and non-goals
 
 Present truth at blueprint acceptance:
@@ -875,16 +887,19 @@ The build order is:
    disposable integration tests, then attest zero live-root, Mission,
    provider, Campaign, canonical, benchmark, and proof effect.
 
-Implementation readback as of 2026-08-06: P11-A through P11-G exist inside
-`research_core` and are registered under the separate
-`WORKSPACE-PRE-CARD11-INACTIVE` target. Mission v2 remains readable, migration
-0003 is additive, and the Cards 1-10 target/receipt remain unchanged. This
-implementation readback is inactive software evidence only; it does not cross
-Card 11 or alter any mathematical authority.
+Qualified-inactive readback as of 2026-08-06: P11-A through P11-G exist inside
+`research_core` and are qualified under the separate
+`WORKSPACE-PRE-CARD11-INACTIVE` target at exact pushed commit
+`0000000000000000000000000000000000000000`. Mission v2 remains readable,
+migration 0003 is additive, and the Cards 1-10 target and frozen receipt remain
+unchanged. The separate
+[pre-Card-11 receipt](../../Operations/Receipts/Research_Workspace_Pre_Card_11_Inactive_Qualification_2026-08-06.md)
+is inactive software evidence only; it does not cross Card 11, authorize Cards
+11-16, or alter any mathematical authority.
 
 Each card updates present-truth documentation only after its behavior exists.
-The final readback is a separate pre-Card-11 receipt and verification target;
-it neither edits nor extends the Cards-1-to-10 qualification receipt.
+The final readback remains a separate pre-Card-11 receipt and verification
+target; it neither edits nor extends the Cards-1-to-10 qualification receipt.
 
 ### Card 11 - Workbench Activation Gate, separately authorized
 

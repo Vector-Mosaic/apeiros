@@ -149,9 +149,15 @@ purported-complete-route intake composed with the existing task-only A1
 alert/hold. Mission v2 remains readable; the Cards 1-10 target and receipt do
 not change. `WORKSPACE-PRE-CARD11-INACTIVE` exercises only disposable roots and
 cannot reveal a restricted master, run a benchmark, dispatch, or authorize
-Card 11. This P11 implementation has a registered qualification target, but its
-exact checkpoint receipt remains pending; the Cards 1-10 qualification above
-does not qualify P11.
+Card 11. P11-A through P11-G are
+[qualified inactive at exact commit `0000000000000000000000000000000000000000`](Operations/Receipts/Research_Workspace_Pre_Card_11_Inactive_Qualification_2026-08-06.md).
+That separate qualification does not extend Cards 1-10 and establishes no live
+workspace, Mission or Strategy coordination, provider action, dispatch,
+Attempt adapter, Campaign or canonical mutation, semantic Admission, benchmark
+result, authenticated external custody, public delivery, publication, proof,
+or mathematical effect. Cards 11 through 16 remain unauthorized; `B0`, `B1`,
+`T-001`, the source-to-Stieltjes bridge, and RH remain open, and no RH-facing
+theorem-DAG edge moved.
 
 ## Campaign behavior
 
