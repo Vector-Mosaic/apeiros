@@ -22,6 +22,7 @@ from .json_support import canonical_json_bytes
 from .research_model import deep_freeze, deep_thaw
 from .workspace_paths import (
     PrincipalAttestation,
+    TrustedLiveWorkspacePaths,
     verify_principal_attestation,
 )
 
@@ -31,6 +32,8 @@ _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$")
 _PERMIT_SEAL = object()
 _PERMIT_KEY = os.urandom(32)
+_DESCENDANT_PROOF_SEAL = object()
+_DESCENDANT_PROOF_KEY = os.urandom(32)
 _PROVISIONING_SEAL = object()
 _PROVISIONING_KEY = os.urandom(32)
 _STORE_CAPABILITY_SEAL = object()
@@ -167,6 +170,178 @@ _PROCESS_FINDING_KEYS = frozenset(
     }
 )
 
+_STABLE_PRINCIPAL_KEYS = frozenset(
+    {
+        "platform_family",
+        "host_name",
+        "principal_name",
+        "principal_sid",
+        "session_id",
+    }
+)
+
+_PREAUTHORIZATION_ENVELOPE_KEYS = frozenset(
+    {
+        "schema_version",
+        "authorization_id",
+        "gate",
+        "purpose",
+        "approval_mode",
+        "project_id",
+        "source_bindings",
+        "principal_identity",
+        "principal_ref",
+        "path_scope",
+        "allowed_effect",
+        "retention_policy",
+        "capacity_policy",
+        "child_contract",
+        "interruption_policy",
+        "closeout_conditions",
+        "created_at",
+        "expires_at",
+        "authorization_revision",
+        "revocation_epoch",
+        "live_activation_authorized",
+        "c11_h_authorized",
+        "provider_effect",
+        "public_effect",
+        "canonical_effect",
+        "coordination_effect",
+        "mathematical_effect",
+        "safe_default",
+    }
+)
+
+_SOURCE_BINDING_KEYS = frozenset(
+    {
+        "source_commit",
+        "campaign_path",
+        "campaign_sha256",
+        "campaign_schema_version",
+        "campaign_status",
+        "protocol_path",
+        "protocol_sha256",
+        "canonical_state_sha256",
+        "canonical_authority_digest",
+        "canonical_project_ref",
+        "import_manifest",
+        "import_manifest_digest",
+        "source_update_policy",
+    }
+)
+
+_PATH_SCOPE_KEYS = frozenset(
+    {
+        "resource_scope",
+        "host_identity",
+        "disposable_base_path",
+        "trusted_base_identity",
+        "relative_parent_suffix",
+        "relative_root_suffix",
+        "direct_parent_identity",
+        "direct_parent_expected_absent",
+        "root_expected_absent",
+    }
+)
+
+_ALLOWED_EFFECT_KEYS = frozenset(
+    {
+        "operator_commands",
+        "store_commands",
+        "operation_scope",
+        "maximum_child_operations",
+        "maximum_retry_count",
+        "network_access",
+    }
+)
+
+_CHILD_CONTRACT_KEYS = frozenset(
+    {
+        "activation_plan_schema_version",
+        "review_packet_schema_version",
+        "leaf_subject_schema_version",
+        "leaf_subject_kind",
+        "strict_descendant_required",
+        "one_use_capability_required",
+        "fresh_owner_revocation_check_required",
+    }
+)
+
+_INTERRUPTION_POLICY_KEYS = frozenset(
+    {
+        "on_expiry",
+        "on_revocation",
+        "on_source_or_identity_drift",
+        "on_integrity_failure",
+    }
+)
+
+_DESCENDANT_PROOF_KEYS = frozenset(
+    {
+        "schema_version",
+        "parent_authorization_id",
+        "parent_envelope_sha256",
+        "parent_authorization_revision",
+        "expected_parent_revocation_epoch",
+        "child_plan_sha256",
+        "child_review_packet_sha256",
+        "child_leaf_subject",
+        "child_leaf_subject_sha256",
+        "child_operation_id",
+        "stable_principal_ref",
+        "fresh_principal_attestation_digest",
+        "source_commit",
+        "trusted_base_identity",
+        "relative_root_suffix",
+        "child_created_at",
+        "child_expires_at",
+        "parent_expires_at",
+        "narrowed_dimensions",
+        "child_operation_count",
+        "retry_count",
+        "one_use_capability_required",
+        "live_activation_authorized",
+        "c11_h_authorized",
+        "provider_effect",
+        "public_effect",
+        "canonical_effect",
+        "coordination_effect",
+        "mathematical_effect",
+    }
+)
+
+_LEAF_SUBJECT_KEYS = frozenset(
+    {
+        "schemaVersion",
+        "kind",
+        "packetSha256",
+        "sourceCommit",
+        "hostPrincipalRef",
+        "command",
+        "expiresAt",
+        "nonce",
+    }
+)
+
+_CLOSEOUT_CONDITIONS = (
+    "one_disposable_generation_completed",
+    "writer_epoch_one_quiesced",
+    "bound_backup_verified",
+    "side_by_side_restore_verified_read_only",
+    "two_fresh_process_snapshots_agree",
+    "all_external_and_mathematical_effects_none",
+)
+
+_NARROWED_DIMENSIONS = (
+    "operation_id",
+    "fresh_process_principal_attestation",
+    "activation_plan_digest",
+    "review_packet_digest",
+    "leaf_subject_nonce",
+    "child_expiry",
+)
+
 _EXPECTED_PROCESS_FINDINGS_BASE = {
     "protocol_validity": {
         "status": "source_digest_bound_only",
@@ -217,6 +392,230 @@ def _expected_process_findings(execution_role: str) -> dict[str, Any]:
     else:
         raise ValueError("Card11 execution role is unsupported")
     return findings
+
+
+def stable_card11_principal_identity(
+    principal_attestation: PrincipalAttestation,
+) -> dict[str, Any]:
+    """Project one fresh process attestation onto its stable OS-session identity."""
+
+    verify_principal_attestation(principal_attestation)
+    return {
+        "platform_family": principal_attestation.platform_family,
+        "host_name": principal_attestation.host_name,
+        "principal_name": principal_attestation.principal_name,
+        "principal_sid": principal_attestation.principal_sid,
+        "session_id": principal_attestation.session_id,
+    }
+
+
+def stable_card11_principal_ref(principal_identity: Mapping[str, Any]) -> str:
+    """Return the closed stable principal reference used by parent authority."""
+
+    if not isinstance(principal_identity, Mapping) or set(principal_identity) != _STABLE_PRINCIPAL_KEYS:
+        raise ValueError("Card11 stable principal identity fields are not exact")
+    for key in ("platform_family", "host_name", "principal_name", "principal_sid"):
+        _require_text(principal_identity[key], f"principal_identity.{key}")
+    if principal_identity["platform_family"] != "windows":
+        raise ValueError("Card11 stable principal identity must remain Windows-bound")
+    session_id = principal_identity["session_id"]
+    if isinstance(session_id, bool) or not isinstance(session_id, int) or session_id < 0:
+        raise ValueError("principal_identity.session_id must be a non-negative integer")
+    return f"card11-principal:{_digest(dict(principal_identity))}"
+
+
+@dataclass(frozen=True, slots=True)
+class Card11QualificationAuthorizationEnvelope:
+    """Finite non-executable C11-G parent authority approved before work."""
+
+    document: Mapping[str, Any]
+    digest_sha256: str
+
+    def __post_init__(self) -> None:
+        frozen = deep_freeze(deep_thaw(self.document))
+        object.__setattr__(self, "document", frozen)
+        if set(frozen) != _PREAUTHORIZATION_ENVELOPE_KEYS:
+            raise ValueError("Card11 preauthorization-envelope fields are not exact")
+        if (
+            frozen["schema_version"]
+            != "mathematical_research.card11_qualification_authorization_envelope.v1"
+            or frozen["gate"] != "c11_g_inactive_disposable_qualification"
+            or frozen["purpose"] != "disposable_qualification"
+            or frozen["approval_mode"] != "planned_upfront_once"
+        ):
+            raise ValueError("Card11 preauthorization envelope has the wrong purpose")
+        for key in ("authorization_id", "project_id"):
+            value = _require_text(frozen[key], key)
+            if not _ID_RE.fullmatch(value):
+                raise ValueError(f"{key} is not a safe typed identifier")
+
+        source = frozen["source_bindings"]
+        if not isinstance(source, Mapping) or set(source) != _SOURCE_BINDING_KEYS:
+            raise ValueError("Card11 preauthorization source bindings are not exact")
+        for key in (
+            "campaign_path",
+            "campaign_status",
+            "protocol_path",
+            "canonical_project_ref",
+        ):
+            _require_text(source[key], f"source_bindings.{key}")
+        if not _COMMIT_RE.fullmatch(str(source["source_commit"])):
+            raise ValueError("Card11 preauthorization source commit is invalid")
+        if source["campaign_schema_version"] != 4:
+            raise ValueError("Card11 preauthorization requires Campaign schema v4")
+        for key in (
+            "campaign_sha256",
+            "protocol_sha256",
+            "canonical_state_sha256",
+            "canonical_authority_digest",
+            "import_manifest_digest",
+        ):
+            _require_digest(source[key], f"source_bindings.{key}")
+        manifest = source["import_manifest"]
+        if not isinstance(manifest, tuple) or tuple(manifest) != (source["campaign_path"],):
+            raise ValueError("Card11 preauthorization import manifest is not exact")
+        if _digest(list(manifest)) != source["import_manifest_digest"]:
+            raise ValueError("Card11 preauthorization import-manifest digest is stale")
+        if source["source_update_policy"] != "exact_current_pushed_commit_only":
+            raise ValueError("Card11 preauthorization cannot admit source evolution")
+
+        principal = frozen["principal_identity"]
+        expected_principal_ref = stable_card11_principal_ref(principal)
+        if frozen["principal_ref"] != expected_principal_ref:
+            raise ValueError("Card11 preauthorization principal reference is stale")
+
+        path_scope = frozen["path_scope"]
+        if not isinstance(path_scope, Mapping) or set(path_scope) != _PATH_SCOPE_KEYS:
+            raise ValueError("Card11 preauthorization path scope is not exact")
+        if principal["host_name"] != path_scope["host_identity"]:
+            raise ValueError("Card11 preauthorization host and path scope differ")
+        if path_scope["resource_scope"] != "one_caller_owned_disposable_base":
+            raise ValueError("Card11 preauthorization resource scope is not disposable-only")
+        for key in (
+            "host_identity",
+            "disposable_base_path",
+            "relative_parent_suffix",
+            "relative_root_suffix",
+        ):
+            _require_text(path_scope[key], f"path_scope.{key}")
+        _require_digest(path_scope["trusted_base_identity"], "path_scope.trusted_base_identity")
+        parent_identity = path_scope["direct_parent_identity"]
+        parent_absent = path_scope["direct_parent_expected_absent"]
+        if not isinstance(parent_absent, bool) or not isinstance(
+            path_scope["root_expected_absent"], bool
+        ):
+            raise ValueError("Card11 preauthorization absence bindings must be booleans")
+        if parent_absent != (parent_identity is None):
+            raise ValueError("Card11 preauthorization parent identity and absence disagree")
+        if parent_identity is not None:
+            _require_digest(parent_identity, "path_scope.direct_parent_identity")
+        if path_scope["root_expected_absent"] is not True:
+            raise ValueError("Card11 preauthorization requires one absent disposable root")
+
+        effect = frozen["allowed_effect"]
+        if not isinstance(effect, Mapping) or set(effect) != _ALLOWED_EFFECT_KEYS:
+            raise ValueError("Card11 preauthorization effect boundary is not exact")
+        if dict(effect) != {
+            "operator_commands": ("qualify",),
+            "store_commands": ("activate_campaign_observer",),
+            "operation_scope": "one_disposable_generation",
+            "maximum_child_operations": 1,
+            "maximum_retry_count": 0,
+            "network_access": "loopback_approval_broker_only",
+        }:
+            raise ValueError("Card11 preauthorization effect boundary is wider than C11-G")
+
+        retention = frozen["retention_policy"]
+        if not isinstance(retention, Mapping) or dict(retention) != {
+            "automatic_delete": False,
+            "policy": "retain_complete_restore_tested_generation",
+        }:
+            raise ValueError("Card11 preauthorization retention policy is not exact")
+        capacity = frozen["capacity_policy"]
+        if not isinstance(capacity, Mapping) or set(capacity) != {
+            "maximum_root_bytes",
+            "minimum_free_bytes",
+            "worst_case_staging_backup_bytes",
+        }:
+            raise ValueError("Card11 preauthorization capacity policy is incomplete")
+        if any(
+            isinstance(capacity[name], bool)
+            or not isinstance(capacity[name], int)
+            or capacity[name] <= 0
+            for name in capacity
+        ):
+            raise ValueError("Card11 preauthorization capacity bounds must be positive integers")
+
+        child = frozen["child_contract"]
+        if not isinstance(child, Mapping) or set(child) != _CHILD_CONTRACT_KEYS:
+            raise ValueError("Card11 preauthorization child contract is not exact")
+        if dict(child) != {
+            "activation_plan_schema_version": "mathematical_research.card11_activation_plan.v1",
+            "review_packet_schema_version": "mathematical_research.card11_pre_activation_packet.v1",
+            "leaf_subject_schema_version": 1,
+            "leaf_subject_kind": "card11_disposable_qualification_packet",
+            "strict_descendant_required": True,
+            "one_use_capability_required": True,
+            "fresh_owner_revocation_check_required": True,
+        }:
+            raise ValueError("Card11 preauthorization child contract is unsupported")
+        interruption = frozen["interruption_policy"]
+        if not isinstance(interruption, Mapping) or set(interruption) != _INTERRUPTION_POLICY_KEYS:
+            raise ValueError("Card11 preauthorization interruption policy is not exact")
+        if dict(interruption) != {
+            "on_expiry": "deny_child_issue_or_consume",
+            "on_revocation": "deny_child_issue_or_consume",
+            "on_source_or_identity_drift": "stop_before_child_issue",
+            "on_integrity_failure": "stop_before_effect",
+        }:
+            raise ValueError("Card11 preauthorization interruption policy is unsafe")
+        if tuple(frozen["closeout_conditions"]) != _CLOSEOUT_CONDITIONS:
+            raise ValueError("Card11 preauthorization closeout conditions are incomplete")
+
+        created = _parse_time(str(frozen["created_at"]), "created_at")
+        expires = _parse_time(str(frozen["expires_at"]), "expires_at")
+        validity_seconds = (expires - created).total_seconds()
+        if validity_seconds < 300 or validity_seconds > 7200:
+            raise ValueError("Card11 preauthorization validity must be from 5 through 120 minutes")
+        if frozen["authorization_revision"] != 1 or frozen["revocation_epoch"] != 0:
+            raise ValueError("Card11 preauthorization must begin at revision 1 and revocation epoch 0")
+        for key in ("live_activation_authorized", "c11_h_authorized"):
+            if frozen[key] is not False:
+                raise ValueError("Card11 C11-G preauthorization cannot authorize C11-H")
+        for key in (
+            "provider_effect",
+            "public_effect",
+            "canonical_effect",
+            "coordination_effect",
+            "mathematical_effect",
+        ):
+            if frozen[key] != "none":
+                raise ValueError("Card11 preauthorization must remain effect-neutral")
+        if frozen["safe_default"] != "no_child_on_missing_rejected_expired_revoked_or_mismatched_parent":
+            raise ValueError("Card11 preauthorization safe default is unsupported")
+        if self.digest_sha256 != _digest(deep_thaw(frozen)):
+            raise ValueError("Card11 preauthorization-envelope digest is stale")
+
+    @classmethod
+    def from_document(
+        cls, document: Mapping[str, Any]
+    ) -> "Card11QualificationAuthorizationEnvelope":
+        copied = deep_thaw(deep_freeze(document))
+        return cls(copied, _digest(copied))
+
+    def to_mapping(self, *, include_digest: bool = True) -> dict[str, Any]:
+        value = deep_thaw(self.document)
+        if include_digest:
+            value["digest_sha256"] = self.digest_sha256
+        return value
+
+    def verify_current(self, *, now: datetime | None = None) -> None:
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        if current >= _parse_time(str(self.document["expires_at"]), "expires_at"):
+            raise Card11ActivationError(
+                "card11_preauthorization_expired",
+                "Card11 preauthorization envelope has expired",
+            )
 
 
 def _validate_review_packet(
@@ -494,6 +893,348 @@ class Card11ActivationPlan:
         if include_digest:
             result["digest_sha256"] = self.digest_sha256
         return result
+
+
+@dataclass(frozen=True, slots=True)
+class Card11QualificationDescendantProof:
+    """Closed proof that one exact v1 leaf is strictly below one C11-G parent."""
+
+    document: Mapping[str, Any]
+    digest_sha256: str
+    _seal: object | None = field(default=None, repr=False, compare=False)
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        frozen = deep_freeze(deep_thaw(self.document))
+        object.__setattr__(self, "document", frozen)
+        if set(frozen) != _DESCENDANT_PROOF_KEYS:
+            raise ValueError("Card11 descendant-proof fields are not exact")
+        if (
+            frozen["schema_version"]
+            != "mathematical_research.card11_qualification_descendant_proof.v1"
+        ):
+            raise ValueError("unsupported Card11 descendant-proof schema")
+        for key in (
+            "parent_envelope_sha256",
+            "child_plan_sha256",
+            "child_review_packet_sha256",
+            "child_leaf_subject_sha256",
+            "fresh_principal_attestation_digest",
+            "trusted_base_identity",
+        ):
+            _require_digest(frozen[key], key)
+        for key in (
+            "parent_authorization_id",
+            "child_operation_id",
+            "stable_principal_ref",
+            "relative_root_suffix",
+        ):
+            _require_text(frozen[key], key)
+        if not _COMMIT_RE.fullmatch(str(frozen["source_commit"])):
+            raise ValueError("Card11 descendant source commit is invalid")
+        if (
+            frozen["parent_authorization_revision"] != 1
+            or frozen["expected_parent_revocation_epoch"] != 0
+            or frozen["child_operation_count"] != 1
+            or frozen["retry_count"] != 0
+            or frozen["one_use_capability_required"] is not True
+        ):
+            raise ValueError("Card11 descendant exceeds the finite parent accounting")
+        if tuple(frozen["narrowed_dimensions"]) != _NARROWED_DIMENSIONS:
+            raise ValueError("Card11 descendant is not genuinely narrower than its parent")
+        if frozen["child_plan_sha256"] == frozen["parent_envelope_sha256"]:
+            raise ValueError("Card11 descendant cannot equal its parent")
+        child_created = _parse_time(str(frozen["child_created_at"]), "child_created_at")
+        child_expires = _parse_time(str(frozen["child_expires_at"]), "child_expires_at")
+        parent_expires = _parse_time(str(frozen["parent_expires_at"]), "parent_expires_at")
+        if child_created >= child_expires or child_expires > parent_expires:
+            raise ValueError("Card11 descendant expiry widens or invalidates its parent")
+        subject = frozen["child_leaf_subject"]
+        if not isinstance(subject, Mapping) or set(subject) != _LEAF_SUBJECT_KEYS:
+            raise ValueError("Card11 descendant leaf subject is not exact")
+        if (
+            subject["schemaVersion"] != 1
+            or subject["kind"] != "card11_disposable_qualification_packet"
+            or subject["command"] != "qualify"
+            or subject["sourceCommit"] != frozen["source_commit"]
+            or subject["packetSha256"] != frozen["child_review_packet_sha256"]
+            or subject["hostPrincipalRef"]
+            != f"principal-attestation:{frozen['fresh_principal_attestation_digest']}"
+            or subject["expiresAt"] != frozen["child_expires_at"]
+        ):
+            raise ValueError("Card11 descendant leaf subject differs from its exact child")
+        _require_digest(subject["packetSha256"], "child_leaf_subject.packetSha256")
+        _require_text(subject["nonce"], "child_leaf_subject.nonce")
+        if _digest(deep_thaw(subject)) != frozen["child_leaf_subject_sha256"]:
+            raise ValueError("Card11 descendant leaf-subject digest is stale")
+        for key in ("live_activation_authorized", "c11_h_authorized"):
+            if frozen[key] is not False:
+                raise ValueError("Card11 descendant cannot cross C11-H")
+        for key in (
+            "provider_effect",
+            "public_effect",
+            "canonical_effect",
+            "coordination_effect",
+            "mathematical_effect",
+        ):
+            if frozen[key] != "none":
+                raise ValueError("Card11 descendant must remain effect-neutral")
+        if self.digest_sha256 != _digest(deep_thaw(frozen)):
+            raise ValueError("Card11 descendant-proof digest is stale")
+
+    @classmethod
+    def from_document(
+        cls, document: Mapping[str, Any]
+    ) -> "Card11QualificationDescendantProof":
+        copied = deep_thaw(deep_freeze(document))
+        return cls(copied, _digest(copied))
+
+    def to_mapping(self, *, include_digest: bool = True) -> dict[str, Any]:
+        value = deep_thaw(self.document)
+        if include_digest:
+            value["digest_sha256"] = self.digest_sha256
+        return value
+
+    def verify_issued(self) -> None:
+        """Require a proof issued by the live strict-descendant builder.
+
+        ``from_document`` deliberately remains available for evidence parsing,
+        but reconstructed evidence is not an authorization credential.
+        """
+
+        if (
+            type(self) is not Card11QualificationDescendantProof
+            or self._seal is not _DESCENDANT_PROOF_SEAL
+            or self._issuance_tag is None
+        ):
+            raise Card11ActivationError(
+                "card11_descendant_proof_unissued",
+                "Card11 descendant proof was not issued by the live Math builder",
+            )
+        expected = hmac.new(
+            _DESCENDANT_PROOF_KEY,
+            self.digest_sha256.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        if not hmac.compare_digest(self._issuance_tag, expected):
+            raise Card11ActivationError(
+                "card11_descendant_proof_unissued",
+                "Card11 descendant proof issuance authentication is invalid",
+            )
+
+
+def _issue_card11_qualification_descendant_proof(
+    document: Mapping[str, Any],
+) -> Card11QualificationDescendantProof:
+    copied = deep_thaw(deep_freeze(document))
+    proof = Card11QualificationDescendantProof(
+        copied,
+        _digest(copied),
+        _seal=_DESCENDANT_PROOF_SEAL,
+    )
+    tag = hmac.new(
+        _DESCENDANT_PROOF_KEY,
+        proof.digest_sha256.encode("ascii"),
+        hashlib.sha256,
+    ).digest()
+    object.__setattr__(proof, "_issuance_tag", tag)
+    return proof
+
+
+def build_card11_qualification_descendant_proof(
+    *,
+    parent: Card11QualificationAuthorizationEnvelope,
+    plan: Card11ActivationPlan,
+    principal_attestation: PrincipalAttestation,
+    paths: TrustedLiveWorkspacePaths,
+    child_leaf_subject: Mapping[str, Any],
+    now: datetime | None = None,
+) -> Card11QualificationDescendantProof:
+    """Validate all live bindings and project one exact strict child proof."""
+
+    if type(parent) is not Card11QualificationAuthorizationEnvelope:
+        raise TypeError("Card11 descendants require an exact parent envelope")
+    if type(plan) is not Card11ActivationPlan:
+        raise TypeError("Card11 descendants require an exact activation plan")
+    if type(paths) is not TrustedLiveWorkspacePaths:
+        raise TypeError("Card11 descendants require exact trusted disposable paths")
+    parent.verify_current(now=now)
+    verify_principal_attestation(principal_attestation)
+    child = plan.document
+    if (
+        child["purpose"] != "disposable_qualification"
+        or child["execution_role"] != "human_boundary_dry_run"
+        or child["actor_role"] != "local_human_operator"
+        or child["approved_command"] != "activate_campaign_observer"
+        or child["review_packet"]["requested_action"]["operator_command"]
+        != "qualify"
+        or child["review_packet"]["requested_action"]["scope"]
+        != "one_disposable_generation"
+        or child["review_packet"]["requested_action"]["retry_count"] != 0
+    ):
+        raise Card11ActivationError(
+            "card11_descendant_scope_widened",
+            "Card11 child plan is outside the disposable qualify scope",
+        )
+
+    parent_document = parent.document
+    source = parent_document["source_bindings"]
+    source_pairs = {
+        "source_commit": "source_commit",
+        "campaign_path": "campaign_path",
+        "campaign_sha256": "campaign_sha256",
+        "campaign_schema_version": "campaign_schema_version",
+        "campaign_status": "campaign_status",
+        "protocol_path": "protocol_path",
+        "protocol_sha256": "protocol_sha256",
+        "canonical_state_sha256": "canonical_state_sha256",
+        "canonical_authority_digest": "canonical_authority_digest",
+        "canonical_project_ref": "canonical_project_ref",
+        "import_manifest": "import_manifest",
+        "import_manifest_digest": "import_manifest_digest",
+    }
+    if any(child[child_key] != source[parent_key] for child_key, parent_key in source_pairs.items()):
+        raise Card11ActivationError(
+            "card11_descendant_source_drift",
+            "Card11 child source differs from its preauthorized parent",
+        )
+    if child["project_id"] != parent_document["project_id"]:
+        raise Card11ActivationError(
+            "card11_descendant_project_mismatch",
+            "Card11 child project differs from its preauthorized parent",
+        )
+
+    stable_identity = stable_card11_principal_identity(principal_attestation)
+    stable_ref = stable_card11_principal_ref(stable_identity)
+    if (
+        deep_thaw(parent_document["principal_identity"]) != stable_identity
+        or parent_document["principal_ref"] != stable_ref
+        or child["host_identity"] != principal_attestation.host_name
+        or child["actor"] != principal_attestation.principal_name
+        or child["principal_id"] != principal_attestation.principal_sid
+        or child["principal_attestation_digest"] != principal_attestation.sha256
+    ):
+        raise Card11ActivationError(
+            "card11_descendant_principal_mismatch",
+            "Card11 child principal differs from its preauthorized OS identity",
+        )
+
+    path_scope = parent_document["path_scope"]
+    current_path_binding = {
+        "host_identity": principal_attestation.host_name,
+        "disposable_base_path": str(paths.known_folder_base),
+        "trusted_base_identity": paths.known_folder_base_identity,
+        "relative_parent_suffix": paths.parent_relative_suffix,
+        "relative_root_suffix": paths.root_relative_suffix,
+        "direct_parent_identity": paths.direct_parent_identity,
+        "direct_parent_expected_absent": paths.direct_parent_identity is None,
+        "root_expected_absent": paths.root_observed_absent,
+    }
+    if any(path_scope[key] != value for key, value in current_path_binding.items()):
+        raise Card11ActivationError(
+            "card11_descendant_path_mismatch",
+            "Card11 child path or physical identity differs from its parent",
+        )
+    if any(
+        child[key] != value
+        for key, value in (
+            ("trusted_base_identity", paths.known_folder_base_identity),
+            ("relative_parent_suffix", paths.parent_relative_suffix),
+            ("relative_root_suffix", paths.root_relative_suffix),
+            ("direct_parent_identity", paths.direct_parent_identity),
+            ("direct_parent_expected_absent", paths.direct_parent_identity is None),
+            ("root_expected_absent", paths.root_observed_absent),
+        )
+    ):
+        raise Card11ActivationError(
+            "card11_descendant_path_mismatch",
+            "Card11 child plan does not bind the freshly resolved path",
+        )
+    if child["retention_policy"] != parent_document["retention_policy"]:
+        raise Card11ActivationError(
+            "card11_descendant_retention_widened",
+            "Card11 child retention differs from its parent",
+        )
+    child_capacity = child["capacity_policy"]
+    parent_capacity = parent_document["capacity_policy"]
+    if (
+        child_capacity["maximum_root_bytes"] > parent_capacity["maximum_root_bytes"]
+        or child_capacity["worst_case_staging_backup_bytes"]
+        > parent_capacity["worst_case_staging_backup_bytes"]
+        or child_capacity["minimum_free_bytes"] < parent_capacity["minimum_free_bytes"]
+    ):
+        raise Card11ActivationError(
+            "card11_descendant_capacity_widened",
+            "Card11 child capacity ceilings widen its parent",
+        )
+
+    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    parent_created = _parse_time(str(parent_document["created_at"]), "parent created_at")
+    parent_expires = _parse_time(str(parent_document["expires_at"]), "parent expires_at")
+    child_created = _parse_time(str(child["created_at"]), "child created_at")
+    child_expires = _parse_time(str(child["expires_at"]), "child expires_at")
+    if child_created < parent_created or child_expires > parent_expires or current >= child_expires:
+        raise Card11ActivationError(
+            "card11_descendant_expiry_widened",
+            "Card11 child time window is stale or outside its parent",
+        )
+
+    subject = deep_thaw(deep_freeze(child_leaf_subject))
+    if not isinstance(subject, dict) or set(subject) != _LEAF_SUBJECT_KEYS:
+        raise Card11ActivationError(
+            "card11_descendant_subject_mismatch",
+            "Card11 child leaf subject has unknown or missing fields",
+        )
+    expected_subject = {
+        "schemaVersion": 1,
+        "kind": "card11_disposable_qualification_packet",
+        "packetSha256": child["approval_packet_digest"],
+        "sourceCommit": child["source_commit"],
+        "hostPrincipalRef": f"principal-attestation:{principal_attestation.sha256}",
+        "command": "qualify",
+        "expiresAt": child["expires_at"],
+        "nonce": subject["nonce"],
+    }
+    if subject != expected_subject:
+        raise Card11ActivationError(
+            "card11_descendant_subject_mismatch",
+            "Card11 child leaf subject does not bind the exact child plan",
+        )
+
+    proof_document = {
+        "schema_version": "mathematical_research.card11_qualification_descendant_proof.v1",
+        "parent_authorization_id": parent_document["authorization_id"],
+        "parent_envelope_sha256": parent.digest_sha256,
+        "parent_authorization_revision": parent_document["authorization_revision"],
+        "expected_parent_revocation_epoch": parent_document["revocation_epoch"],
+        "child_plan_sha256": plan.digest_sha256,
+        "child_review_packet_sha256": child["approval_packet_digest"],
+        "child_leaf_subject": subject,
+        "child_leaf_subject_sha256": _digest(subject),
+        "child_operation_id": child["operation_id"],
+        "stable_principal_ref": stable_ref,
+        "fresh_principal_attestation_digest": principal_attestation.sha256,
+        "source_commit": child["source_commit"],
+        "trusted_base_identity": paths.known_folder_base_identity,
+        "relative_root_suffix": paths.root_relative_suffix,
+        "child_created_at": child["created_at"],
+        "child_expires_at": child["expires_at"],
+        "parent_expires_at": parent_document["expires_at"],
+        "narrowed_dimensions": list(_NARROWED_DIMENSIONS),
+        "child_operation_count": 1,
+        "retry_count": 0,
+        "one_use_capability_required": True,
+        "live_activation_authorized": False,
+        "c11_h_authorized": False,
+        "provider_effect": "none",
+        "public_effect": "none",
+        "canonical_effect": "none",
+        "coordination_effect": "none",
+        "mathematical_effect": "none",
+    }
+    return _issue_card11_qualification_descendant_proof(proof_document)
 
 
 @dataclass(frozen=True, slots=True)
@@ -782,6 +1523,279 @@ def authorize_card11_disposable_qualification(
     )
 
 
+def authorize_card11_preauthorized_disposable_qualification(
+    *,
+    parent: Card11QualificationAuthorizationEnvelope,
+    plan: Card11ActivationPlan,
+    principal_attestation: PrincipalAttestation,
+    approval_client: object,
+    approval_capability: object,
+    parent_subject: object,
+    approval_subject: object,
+    math_descendant_proof: Card11QualificationDescendantProof,
+    workstation_descendant_proof: object,
+    permit_id: str,
+) -> Card11ActivationPermit:
+    """Consume one strict wcap2 descendant without changing the v1 lane."""
+
+    try:
+        from workstation_approval_checkpoint import (
+            ApprovalBrokerClient,
+            ApprovalPacketSubject,
+            Card11DescendantCapability,
+            Card11DescendantProof,
+            Card11PreauthorizationSubject,
+        )
+    except ImportError as exc:  # pragma: no cover - deployment dependency guard
+        raise Card11ActivationError(
+            "card11_approval_client_unavailable",
+            "the Workstation-owned descendant approval client is unavailable",
+        ) from exc
+
+    if (
+        plan.document["purpose"] != "disposable_qualification"
+        or plan.document["execution_role"] != "human_boundary_dry_run"
+    ):
+        raise Card11ActivationError(
+            "card11_live_authority_forbidden",
+            "the preauthorized Card11 lane cannot approve a live or software-replica plan",
+        )
+    if type(parent) is not Card11QualificationAuthorizationEnvelope:
+        raise TypeError("Card11 authorization requires the exact parent envelope")
+    parent.verify_current()
+    if type(principal_attestation) is not PrincipalAttestation:
+        raise TypeError("Card11 authorization requires an exact principal attestation")
+    verify_principal_attestation(principal_attestation)
+    if (
+        principal_attestation.sha256 != plan.document["principal_attestation_digest"]
+        or principal_attestation.host_name != plan.document["host_identity"]
+    ):
+        raise Card11ActivationError(
+            "card11_principal_mismatch",
+            "the fresh principal attestation differs from the exact child plan",
+        )
+    if type(approval_client) is not ApprovalBrokerClient:
+        raise TypeError("Card11 authorization requires the Workstation approval client")
+    if type(approval_capability) is not Card11DescendantCapability:
+        raise TypeError("Card11 authorization requires a module-issued wcap2 descendant")
+    if type(parent_subject) is not Card11PreauthorizationSubject:
+        raise TypeError("Card11 authorization requires the exact parent subject")
+    if type(approval_subject) is not ApprovalPacketSubject:
+        raise TypeError("Card11 authorization requires the exact v1 descendant subject")
+    if type(math_descendant_proof) is not Card11QualificationDescendantProof:
+        raise TypeError("Card11 authorization requires the Math-owned descendant proof")
+    math_descendant_proof.verify_issued()
+    if type(workstation_descendant_proof) is not Card11DescendantProof:
+        raise TypeError("Card11 authorization requires the Workstation descendant projection")
+
+    parent_document = parent.document
+    parent_source = parent_document["source_bindings"]
+    stable_identity = stable_card11_principal_identity(principal_attestation)
+    stable_ref = stable_card11_principal_ref(stable_identity)
+    if (
+        parent_subject.envelope_sha256 != parent.digest_sha256
+        or parent_subject.source_commit != parent_source["source_commit"]
+        or parent_subject.host_principal_ref != parent_document["principal_ref"]
+        or parent_subject.expires_at != parent_document["expires_at"]
+    ):
+        raise Card11ActivationError(
+            "card11_parent_subject_mismatch",
+            "the Workstation parent subject does not bind the exact Math parent envelope",
+        )
+    if (
+        deep_thaw(parent_document["principal_identity"]) != stable_identity
+        or parent_document["principal_ref"] != stable_ref
+    ):
+        raise Card11ActivationError(
+            "card11_parent_principal_mismatch",
+            "the current OS identity differs from the exact Math parent envelope",
+        )
+
+    child = plan.document
+    source_pairs = {
+        "source_commit": "source_commit",
+        "campaign_path": "campaign_path",
+        "campaign_sha256": "campaign_sha256",
+        "campaign_schema_version": "campaign_schema_version",
+        "campaign_status": "campaign_status",
+        "protocol_path": "protocol_path",
+        "protocol_sha256": "protocol_sha256",
+        "canonical_state_sha256": "canonical_state_sha256",
+        "canonical_authority_digest": "canonical_authority_digest",
+        "canonical_project_ref": "canonical_project_ref",
+        "import_manifest": "import_manifest",
+        "import_manifest_digest": "import_manifest_digest",
+    }
+    if (
+        child["project_id"] != parent_document["project_id"]
+        or any(
+            child[child_key] != parent_source[parent_key]
+            for child_key, parent_key in source_pairs.items()
+        )
+    ):
+        raise Card11ActivationError(
+            "card11_parent_source_mismatch",
+            "the child plan source differs from the exact Math parent envelope",
+        )
+    parent_path = parent_document["path_scope"]
+    if any(
+        child[child_key] != parent_path[parent_key]
+        for child_key, parent_key in (
+            ("host_identity", "host_identity"),
+            ("trusted_base_identity", "trusted_base_identity"),
+            ("relative_parent_suffix", "relative_parent_suffix"),
+            ("relative_root_suffix", "relative_root_suffix"),
+            ("direct_parent_identity", "direct_parent_identity"),
+            ("direct_parent_expected_absent", "direct_parent_expected_absent"),
+            ("root_expected_absent", "root_expected_absent"),
+        )
+    ):
+        raise Card11ActivationError(
+            "card11_parent_path_mismatch",
+            "the child plan path differs from the exact Math parent envelope",
+        )
+    if child["retention_policy"] != parent_document["retention_policy"]:
+        raise Card11ActivationError(
+            "card11_parent_retention_mismatch",
+            "the child retention policy differs from the exact Math parent envelope",
+        )
+    child_capacity = child["capacity_policy"]
+    parent_capacity = parent_document["capacity_policy"]
+    if (
+        child_capacity["maximum_root_bytes"] > parent_capacity["maximum_root_bytes"]
+        or child_capacity["worst_case_staging_backup_bytes"]
+        > parent_capacity["worst_case_staging_backup_bytes"]
+        or child_capacity["minimum_free_bytes"] < parent_capacity["minimum_free_bytes"]
+    ):
+        raise Card11ActivationError(
+            "card11_parent_capacity_mismatch",
+            "the child capacity policy widens the exact Math parent envelope",
+        )
+
+    expected_principal_ref = f"principal-attestation:{principal_attestation.sha256}"
+    if (
+        approval_subject.kind != "card11_disposable_qualification_packet"
+        or approval_subject.command != "qualify"
+        or approval_subject.packet_sha256 != plan.document["approval_packet_digest"]
+        or approval_subject.source_commit != plan.document["source_commit"]
+        or approval_subject.host_principal_ref != expected_principal_ref
+        or approval_subject.expires_at != plan.document["expires_at"]
+    ):
+        raise Card11ActivationError(
+            "card11_approval_subject_mismatch",
+            "the Workstation descendant subject does not bind the child plan",
+        )
+
+    proof = math_descendant_proof.document
+    if (
+        proof["parent_authorization_id"]
+        != parent_document["authorization_id"]
+        or proof["parent_authorization_revision"]
+        != parent_document["authorization_revision"]
+        or proof["expected_parent_revocation_epoch"]
+        != parent_document["revocation_epoch"]
+        or deep_thaw(proof["child_leaf_subject"])
+        != approval_subject.to_api_dict()
+        or proof["child_plan_sha256"] != plan.digest_sha256
+        or proof["child_review_packet_sha256"]
+        != plan.document["approval_packet_digest"]
+        or proof["fresh_principal_attestation_digest"]
+        != principal_attestation.sha256
+        or proof["stable_principal_ref"] != parent_subject.host_principal_ref
+        or proof["parent_envelope_sha256"] != parent_subject.envelope_sha256
+        or proof["parent_expires_at"] != parent_subject.expires_at
+        or proof["source_commit"] != parent_subject.source_commit
+        or proof["live_activation_authorized"] is not False
+        or proof["c11_h_authorized"] is not False
+    ):
+        raise Card11ActivationError(
+            "card11_descendant_proof_mismatch",
+            "the Math-owned descendant proof does not bind the parent and child subjects",
+        )
+    projected = workstation_descendant_proof
+    if (
+        projected.parent_envelope_sha256 != proof["parent_envelope_sha256"]
+        or projected.descendant_packet_sha256
+        != proof["child_review_packet_sha256"]
+        or projected.descendant_plan_sha256 != proof["child_plan_sha256"]
+        or projected.source_commit != proof["source_commit"]
+        or projected.parent_host_principal_ref != proof["stable_principal_ref"]
+        or projected.descendant_host_principal_ref != expected_principal_ref
+        or projected.operation_id != proof["child_operation_id"]
+        or projected.retry_count != 0
+        or projected.descendant_count != 1
+        or projected.strictly_narrower is not True
+        or projected.live_activation_authorized is not False
+        or any(
+            getattr(projected, effect) != "none"
+            for effect in (
+                "provider_effect",
+                "public_effect",
+                "canonical_effect",
+                "coordination_effect",
+                "mathematical_effect",
+            )
+        )
+    ):
+        raise Card11ActivationError(
+            "card11_descendant_projection_mismatch",
+            "the Workstation descendant projection differs from the Math proof",
+        )
+
+    issued = approval_client.verify_card11_descendant_capability(
+        approval_capability,
+        parent_subject,
+        approval_subject,
+        workstation_descendant_proof,
+    )
+    consumed = approval_client.consume_card11_descendant_capability(
+        approval_capability,
+        parent_subject,
+        approval_subject,
+        workstation_descendant_proof,
+    )
+    if issued.capability_id != consumed.capability_id:
+        raise Card11ActivationError(
+            "card11_approval_capability_changed",
+            "the descendant capability changed while it was consumed",
+        )
+    immutable_descriptor = {
+        "capability_id": consumed.capability_id,
+        "request_id": consumed.request_id,
+        "parent_request_id": consumed.parent_request_id,
+        "subject": approval_subject.to_api_dict(),
+        "parent_subject": parent_subject.to_api_dict(),
+        "terminal_checkpoint_sha256": consumed.terminal_checkpoint_sha256,
+        "parent_terminal_checkpoint_sha256": consumed.parent_terminal_checkpoint_sha256,
+        "descendant_proof_sha256": consumed.descendant_proof_sha256,
+        "issued_at": consumed.issued_at,
+        "expires_at": consumed.expires_at,
+    }
+    approval_capability_digest = _digest(immutable_descriptor)
+    checkpoint_ref = (
+        f"approval-checkpoint:{consumed.parent_request_id}:{consumed.capability_id}"
+    )
+    if checkpoint_ref.startswith("approval-checkpoint:software-test:"):
+        raise Card11ActivationError(
+            "card11_human_authority_name_invalid",
+            "the Workstation checkpoint cannot use the software-test namespace",
+        )
+    if not permit_id.startswith("permit.") or permit_id.startswith(
+        "permit.software-test."
+    ):
+        raise Card11ActivationError(
+            "card11_human_authority_name_invalid",
+            "the human-bound permit identifier must remain outside software-test scope",
+        )
+    return _mint_card11_activation_permit(
+        plan=plan,
+        principal_attestation_digest=principal_attestation.sha256,
+        approval_capability_digest=approval_capability_digest,
+        approval_checkpoint_ref=checkpoint_ref,
+        permit_id=permit_id,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ProvisioningCapability:
     operation_id: str
@@ -1048,10 +2062,16 @@ class Card11ActivationCommandSource:
 
 __all__ = [
     "authorize_card11_disposable_qualification",
+    "authorize_card11_preauthorized_disposable_qualification",
+    "build_card11_qualification_descendant_proof",
     "Card11ActivationCommandSource",
     "Card11ActivationError",
     "Card11ActivationPermit",
     "Card11ActivationPlan",
+    "Card11QualificationAuthorizationEnvelope",
+    "Card11QualificationDescendantProof",
     "Card11StoreCapability",
     "ProvisioningCapability",
+    "stable_card11_principal_identity",
+    "stable_card11_principal_ref",
 ]

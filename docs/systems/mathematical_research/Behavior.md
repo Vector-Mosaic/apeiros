@@ -170,22 +170,7 @@ and administrative closure, derive a Campaign-owned zero-Mission projection,
 quiesce, create and verify a bound backup and side-by-side read-only restore,
 and seal two agreeing fresh-process snapshots into a terminal closeout.
 
-The cataloged `rh_workspace_card11.py` tool exposes zero-risk `usage`, read-only
-`preview` and `inspect`, and one approval-bound disposable `qualify` route. It
-has no `activate` route. The noninteractive
-`WORKSPACE-CARD11-DISPOSABLE` target checks the implementation and its
-Workstation-owned approval machinery but does not itself perform the later
-real-human approval run. The approval interface preserves the Math envelope's
-complete `reviewPacket`: it verifies the canonical packet SHA-256 before
-transmission, and Workstation Control persists, rereads, reverifies, and shows
-that same complete canonical body to the human instead of a summary. Partial
-approval-request artifacts are removed if setup fails. C11-A through C11-F are
-implemented only at this disposable scope. C11-G remains pending one frozen
-qualification template instantiated as three distinct retained root-specific
-plans at one exact clean pushed commit, plus a separate real local-human
-qualification run. C11-H/live effect remains unimplemented and unauthorized.
-The Card 11 code creates no Mission, Strategy, provider, dispatch, Admission,
-Campaign, canonical, public, publication, proof, or mathematical effect.
+[Private operational or separate-project material omitted.]
 
 ## Campaign behavior
 

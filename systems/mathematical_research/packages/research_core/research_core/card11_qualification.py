@@ -27,6 +27,9 @@ from .card11_activation import (
     Card11ActivationCommandSource,
     Card11ActivationPermit,
     Card11ActivationPlan,
+    Card11QualificationAuthorizationEnvelope,
+    stable_card11_principal_identity,
+    stable_card11_principal_ref,
 )
 from .card11_lifecycle import (
     Card11ActivationReadbackBody,
@@ -273,25 +276,44 @@ def _read_card11_snapshot_in_fresh_process(
         ) from exc
 
 
-def build_card11_disposable_plan(
+@dataclass(frozen=True, slots=True)
+class _Card11BoundSource:
+    root: Path
+    snapshot: Any
+    paths: TrustedLiveWorkspacePaths
+    vector: Any
+    authority_digest: str
+    import_manifest: tuple[str, ...]
+    import_manifest_digest: str
+
+
+def _retention_policy() -> dict[str, Any]:
+    return {
+        "automatic_delete": False,
+        "policy": "retain_complete_restore_tested_generation",
+    }
+
+
+def _capacity_policy() -> dict[str, int]:
+    return {
+        "maximum_root_bytes": 512 * 1024 * 1024,
+        "minimum_free_bytes": 512 * 1024 * 1024,
+        "worst_case_staging_backup_bytes": 512 * 1024 * 1024,
+    }
+
+
+def _resolve_card11_bound_source(
     *,
     repo_root: Path | str,
     source_commit: str,
     disposable_base: Path | str,
     principal_attestation: PrincipalAttestation,
-    operation_id: str | None = None,
-    validity_minutes: int = 30,
-    execution_role: str = "human_boundary_dry_run",
-) -> tuple[Card11ActivationPlan, TrustedLiveWorkspacePaths, Mapping[str, Any]]:
-    """Build one no-action preview and its exact disposable activation plan."""
+) -> _Card11BoundSource:
+    """Resolve the sole exact source, principal, and disposable-path mechanism."""
 
     root = Path(repo_root).resolve(strict=True)
     verify_principal_attestation(principal_attestation)
     _verify_clean_worktree(root)
-    if execution_role not in {"software_replica", "human_boundary_dry_run"}:
-        raise ValueError("Card11 execution role is unsupported")
-    if validity_minutes < 5 or validity_minutes > 120:
-        raise ValueError("Card11 plan validity must be between 5 and 120 minutes")
     disposable_root = Path(disposable_base).resolve(strict=True)
     try:
         disposable_root.relative_to(root)
@@ -307,10 +329,7 @@ def build_card11_disposable_plan(
         "live Campaign snapshot",
     )
     paths = resolve_disposable_card11_workspace_paths(disposable_base)
-    for candidate in (
-        paths.workspace.root,
-        paths.control.root,
-    ):
+    for candidate in (paths.workspace.root, paths.control.root):
         try:
             candidate.resolve(strict=False).relative_to(root)
         except ValueError:
@@ -340,21 +359,178 @@ def build_card11_disposable_plan(
         raise Card11QualificationError(
             "card11_source_drift", "Card11 source bytes changed after validation"
         )
-    authority_digest = _digest(vector.to_mapping())
-    import_manifest = [vector.campaign_path]
-    import_manifest_digest = _digest(import_manifest)
+    import_manifest = (str(vector.campaign_path),)
+    return _Card11BoundSource(
+        root=root,
+        snapshot=snapshot,
+        paths=paths,
+        vector=vector,
+        authority_digest=_digest(vector.to_mapping()),
+        import_manifest=import_manifest,
+        import_manifest_digest=_digest(list(import_manifest)),
+    )
+
+
+def build_card11_qualification_authorization_envelope(
+    *,
+    repo_root: Path | str,
+    source_commit: str,
+    disposable_base: Path | str,
+    principal_attestation: PrincipalAttestation,
+    authorization_id: str | None = None,
+    validity_minutes: int = 120,
+) -> tuple[
+    Card11QualificationAuthorizationEnvelope,
+    TrustedLiveWorkspacePaths,
+    Mapping[str, Any],
+]:
+    """Build one finite, non-executable C11-G authority envelope for approval."""
+
+    if validity_minutes < 5 or validity_minutes > 120:
+        raise ValueError("Card11 preauthorization validity must be between 5 and 120 minutes")
+    bound = _resolve_card11_bound_source(
+        repo_root=repo_root,
+        source_commit=source_commit,
+        disposable_base=disposable_base,
+        principal_attestation=principal_attestation,
+    )
+    snapshot = bound.snapshot
+    paths = bound.paths
+    vector = bound.vector
+    created = datetime.now(timezone.utc)
+    expires = created + timedelta(minutes=validity_minutes)
+    principal_identity = stable_card11_principal_identity(principal_attestation)
+    principal_ref = stable_card11_principal_ref(principal_identity)
+    envelope_document = {
+        "schema_version": "mathematical_research.card11_qualification_authorization_envelope.v1",
+        "authorization_id": authorization_id
+        or f"card11-preauthorization-{uuid.uuid4().hex}",
+        "gate": "c11_g_inactive_disposable_qualification",
+        "purpose": "disposable_qualification",
+        "approval_mode": "planned_upfront_once",
+        "project_id": snapshot.canonical_snapshot.state["project"]["id"],
+        "source_bindings": {
+            "source_commit": source_commit,
+            "campaign_path": str(vector.campaign_path),
+            "campaign_sha256": snapshot.campaign_sha256,
+            "campaign_schema_version": 4,
+            "campaign_status": snapshot.control["campaign_status"],
+            "protocol_path": str(vector.protocol_path),
+            "protocol_sha256": snapshot.protocol_sha256,
+            "canonical_state_sha256": snapshot.canonical_snapshot.raw_sha256,
+            "canonical_authority_digest": bound.authority_digest,
+            "canonical_project_ref": snapshot.canonical_snapshot.state["project"]["id"],
+            "import_manifest": list(bound.import_manifest),
+            "import_manifest_digest": bound.import_manifest_digest,
+            "source_update_policy": "exact_current_pushed_commit_only",
+        },
+        "principal_identity": principal_identity,
+        "principal_ref": principal_ref,
+        "path_scope": {
+            "resource_scope": "one_caller_owned_disposable_base",
+            "host_identity": principal_attestation.host_name,
+            "disposable_base_path": str(paths.known_folder_base),
+            "trusted_base_identity": paths.known_folder_base_identity,
+            "relative_parent_suffix": paths.parent_relative_suffix,
+            "relative_root_suffix": paths.root_relative_suffix,
+            "direct_parent_identity": paths.direct_parent_identity,
+            "direct_parent_expected_absent": paths.direct_parent_identity is None,
+            "root_expected_absent": paths.root_observed_absent,
+        },
+        "allowed_effect": {
+            "operator_commands": ["qualify"],
+            "store_commands": ["activate_campaign_observer"],
+            "operation_scope": "one_disposable_generation",
+            "maximum_child_operations": 1,
+            "maximum_retry_count": 0,
+            "network_access": "loopback_approval_broker_only",
+        },
+        "retention_policy": _retention_policy(),
+        "capacity_policy": _capacity_policy(),
+        "child_contract": {
+            "activation_plan_schema_version": "mathematical_research.card11_activation_plan.v1",
+            "review_packet_schema_version": "mathematical_research.card11_pre_activation_packet.v1",
+            "leaf_subject_schema_version": 1,
+            "leaf_subject_kind": "card11_disposable_qualification_packet",
+            "strict_descendant_required": True,
+            "one_use_capability_required": True,
+            "fresh_owner_revocation_check_required": True,
+        },
+        "interruption_policy": {
+            "on_expiry": "deny_child_issue_or_consume",
+            "on_revocation": "deny_child_issue_or_consume",
+            "on_source_or_identity_drift": "stop_before_child_issue",
+            "on_integrity_failure": "stop_before_effect",
+        },
+        "closeout_conditions": [
+            "one_disposable_generation_completed",
+            "writer_epoch_one_quiesced",
+            "bound_backup_verified",
+            "side_by_side_restore_verified_read_only",
+            "two_fresh_process_snapshots_agree",
+            "all_external_and_mathematical_effects_none",
+        ],
+        "created_at": _utc_milliseconds(created),
+        "expires_at": _utc_milliseconds(expires),
+        "authorization_revision": 1,
+        "revocation_epoch": 0,
+        "live_activation_authorized": False,
+        "c11_h_authorized": False,
+        "provider_effect": "none",
+        "public_effect": "none",
+        "canonical_effect": "none",
+        "coordination_effect": "none",
+        "mathematical_effect": "none",
+        "safe_default": "no_child_on_missing_rejected_expired_revoked_or_mismatched_parent",
+    }
+    envelope = Card11QualificationAuthorizationEnvelope.from_document(
+        envelope_document
+    )
+    preview = MappingProxyType(
+        {
+            "schema_version": "mathematical_research.card11_qualification_authorization_preview.v1",
+            "authorization_envelope": MappingProxyType(deep_thaw(envelope.document)),
+            "envelope_sha256": envelope.digest_sha256,
+            "mathematical_effect": "none",
+        }
+    )
+    return envelope, paths, preview
+
+
+def build_card11_disposable_plan(
+    *,
+    repo_root: Path | str,
+    source_commit: str,
+    disposable_base: Path | str,
+    principal_attestation: PrincipalAttestation,
+    operation_id: str | None = None,
+    validity_minutes: int = 30,
+    execution_role: str = "human_boundary_dry_run",
+) -> tuple[Card11ActivationPlan, TrustedLiveWorkspacePaths, Mapping[str, Any]]:
+    """Build one no-action preview and its exact disposable activation plan."""
+
+    if execution_role not in {"software_replica", "human_boundary_dry_run"}:
+        raise ValueError("Card11 execution role is unsupported")
+    if validity_minutes < 5 or validity_minutes > 120:
+        raise ValueError("Card11 plan validity must be between 5 and 120 minutes")
+    bound = _resolve_card11_bound_source(
+        repo_root=repo_root,
+        source_commit=source_commit,
+        disposable_base=disposable_base,
+        principal_attestation=principal_attestation,
+    )
+    root = bound.root
+    snapshot = bound.snapshot
+    paths = bound.paths
+    vector = bound.vector
+    authority_digest = bound.authority_digest
+    import_manifest = list(bound.import_manifest)
+    import_manifest_digest = bound.import_manifest_digest
     operation = operation_id or f"card11-qualification-{uuid.uuid4().hex}"
     created = datetime.now(timezone.utc)
     expires = created + timedelta(minutes=validity_minutes)
-    retention_policy = {
-        "automatic_delete": False,
-        "policy": "retain_complete_restore_tested_generation",
-    }
-    capacity_policy = {
-        "maximum_root_bytes": 512 * 1024 * 1024,
-        "minimum_free_bytes": 512 * 1024 * 1024,
-        "worst_case_staging_backup_bytes": 512 * 1024 * 1024,
-    }
+    retention_policy = _retention_policy()
+    capacity_policy = _capacity_policy()
     custody_and_exposure = (
         {
             "status": "local_human_disposable_only",
@@ -1288,6 +1464,7 @@ __all__ = [
     "Card11QualificationError",
     "Card11QualificationResult",
     "build_card11_disposable_plan",
+    "build_card11_qualification_authorization_envelope",
     "execute_card11_disposable_qualification",
     "inspect_card11_snapshot",
 ]

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +22,11 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
 
 from research_core.card11_activation import (  # noqa: E402
     Card11ActivationPlan,
+    Card11QualificationAuthorizationEnvelope,
     _issue_card11_activation_permit,
+    build_card11_qualification_descendant_proof,
+    stable_card11_principal_identity,
+    stable_card11_principal_ref,
 )
 from research_core.canonical_snapshot import CANONICAL_STATE_REPO_PATH  # noqa: E402
 from research_core.card11_lifecycle import classify_card11_bootstrap  # noqa: E402
@@ -30,6 +35,7 @@ from research_core.card11_qualification import (  # noqa: E402
     _verify_clean_worktree,
     _verify_executing_checkout,
     build_card11_disposable_plan,
+    build_card11_qualification_authorization_envelope,
 )
 from research_core.card11_replica_qualification import (  # noqa: E402
     execute_next_card11_replica,
@@ -129,6 +135,208 @@ class Card11QualificationTests(unittest.TestCase):
             permit_id=f"permit.software-test.{operation_id}",
         )
         return plan, paths, preview, permit, preregistration
+
+    def _parent_and_human_child(self):
+        parent_issued_at = datetime.fromisoformat(
+            self.principal.issued_at.replace("Z", "+00:00")
+        )
+        child_issued_at = (parent_issued_at + timedelta(microseconds=1)).isoformat(
+            timespec="microseconds"
+        ).replace("+00:00", "Z")
+        with patch(
+            "research_core.workspace_paths._utc_now", return_value=child_issued_at
+        ):
+            child_principal = _issue_principal_attestation(
+                {
+                    "host_name": self.principal.host_name,
+                    "principal_name": self.principal.principal_name,
+                    "principal_sid": self.principal.principal_sid,
+                    "session_id": self.principal.session_id,
+                    "process_id": os.getpid(),
+                }
+            )
+        with patch("research_core.card11_qualification._verify_clean_worktree"):
+            parent, parent_paths, _parent_preview = (
+                build_card11_qualification_authorization_envelope(
+                    repo_root=REPO_ROOT,
+                    source_commit=self.source_commit,
+                    disposable_base=self.base,
+                    principal_attestation=self.principal,
+                    authorization_id="card11-preauthorization-test",
+                    validity_minutes=120,
+                )
+            )
+            plan, paths, _preview = build_card11_disposable_plan(
+                repo_root=REPO_ROOT,
+                source_commit=self.source_commit,
+                disposable_base=self.base,
+                principal_attestation=child_principal,
+                operation_id="card11-qualification-preauthorized-test",
+                validity_minutes=30,
+                execution_role="human_boundary_dry_run",
+            )
+        self.assertEqual(parent_paths, paths)
+        subject = {
+            "schemaVersion": 1,
+            "kind": "card11_disposable_qualification_packet",
+            "packetSha256": plan.document["approval_packet_digest"],
+            "sourceCommit": plan.document["source_commit"],
+            "hostPrincipalRef": f"principal-attestation:{child_principal.sha256}",
+            "command": "qualify",
+            "expiresAt": plan.document["expires_at"],
+            "nonce": "card11.0123456789abcdef",
+        }
+        return parent, plan, paths, subject, child_principal
+
+    def test_upfront_parent_is_finite_stable_identity_bound_and_non_executable(
+        self,
+    ) -> None:
+        parent, plan, paths, subject, child_principal = self._parent_and_human_child()
+        document = parent.document
+        self.assertEqual(document["approval_mode"], "planned_upfront_once")
+        self.assertEqual(document["allowed_effect"]["maximum_child_operations"], 1)
+        self.assertEqual(document["allowed_effect"]["maximum_retry_count"], 0)
+        self.assertFalse(document["live_activation_authorized"])
+        self.assertFalse(document["c11_h_authorized"])
+        self.assertEqual(document["mathematical_effect"], "none")
+
+        self.assertNotEqual(self.principal.sha256, child_principal.sha256)
+        self.assertEqual(
+            stable_card11_principal_ref(
+                stable_card11_principal_identity(self.principal)
+            ),
+            stable_card11_principal_ref(
+                stable_card11_principal_identity(child_principal)
+            ),
+        )
+
+        proof = build_card11_qualification_descendant_proof(
+            parent=parent,
+            plan=plan,
+            principal_attestation=child_principal,
+            paths=paths,
+            child_leaf_subject=subject,
+        )
+        self.assertEqual(proof.document["parent_envelope_sha256"], parent.digest_sha256)
+        self.assertEqual(proof.document["child_operation_count"], 1)
+        self.assertEqual(proof.document["retry_count"], 0)
+        self.assertFalse(proof.document["c11_h_authorized"])
+
+    def test_descendant_rejects_equality_widening_and_stale_source(self) -> None:
+        parent, plan, paths, subject, child_principal = self._parent_and_human_child()
+        proof = build_card11_qualification_descendant_proof(
+            parent=parent,
+            plan=plan,
+            principal_attestation=child_principal,
+            paths=paths,
+            child_leaf_subject=subject,
+        )
+        equal = deep_thaw(proof.document)
+        equal["child_plan_sha256"] = parent.digest_sha256
+        with self.assertRaisesRegex(ValueError, "cannot equal"):
+            type(proof).from_document(equal)
+
+        narrower_capacity = deep_thaw(parent.document)
+        narrower_capacity["capacity_policy"]["maximum_root_bytes"] = 1
+        capacity_parent = Card11QualificationAuthorizationEnvelope.from_document(
+            narrower_capacity
+        )
+        with self.assertRaisesRegex(Exception, "capacity ceilings widen"):
+            build_card11_qualification_descendant_proof(
+                parent=capacity_parent,
+                plan=plan,
+                principal_attestation=child_principal,
+                paths=paths,
+                child_leaf_subject=subject,
+            )
+
+        stale = deep_thaw(parent.document)
+        stale["source_bindings"]["source_commit"] = "f" * 40
+        stale_parent = Card11QualificationAuthorizationEnvelope.from_document(stale)
+        with self.assertRaisesRegex(Exception, "source differs"):
+            build_card11_qualification_descendant_proof(
+                parent=stale_parent,
+                plan=plan,
+                principal_attestation=child_principal,
+                paths=paths,
+                child_leaf_subject=subject,
+            )
+
+    def test_descendant_rejects_wrong_principal_actor_root_expiry_and_c11_h(
+        self,
+    ) -> None:
+        parent, plan, paths, subject, child_principal = self._parent_and_human_child()
+        wrong_principal = _issue_principal_attestation(
+            {
+                "host_name": self.principal.host_name,
+                "principal_name": self.principal.principal_name,
+                "principal_sid": "S-1-5-21-wrong-card11-test",
+                "session_id": self.principal.session_id,
+                "process_id": os.getpid(),
+            }
+        )
+        with self.assertRaisesRegex(Exception, "principal differs"):
+            build_card11_qualification_descendant_proof(
+                parent=parent,
+                plan=plan,
+                principal_attestation=wrong_principal,
+                paths=paths,
+                child_leaf_subject=subject,
+            )
+
+        forged_actor_document = deep_thaw(plan.document)
+        forged_actor_document["actor"] = "forged-card11-actor"
+        forged_actor = Card11ActivationPlan.from_document(forged_actor_document)
+        with self.assertRaisesRegex(Exception, "principal differs"):
+            build_card11_qualification_descendant_proof(
+                parent=parent,
+                plan=forged_actor,
+                principal_attestation=child_principal,
+                paths=paths,
+                child_leaf_subject=subject,
+            )
+
+        with patch("research_core.card11_qualification._verify_clean_worktree"):
+            _other_plan, other_paths, _preview = build_card11_disposable_plan(
+                repo_root=REPO_ROOT,
+                source_commit=self.source_commit,
+                disposable_base=self.bases[1],
+                principal_attestation=child_principal,
+                operation_id="card11-qualification-wrong-root",
+                validity_minutes=30,
+                execution_role="human_boundary_dry_run",
+            )
+        with self.assertRaisesRegex(Exception, "path or physical identity differs"):
+            build_card11_qualification_descendant_proof(
+                parent=parent,
+                plan=plan,
+                principal_attestation=child_principal,
+                paths=other_paths,
+                child_leaf_subject=subject,
+            )
+
+        expired = deep_thaw(parent.document)
+        old_created = datetime.now(timezone.utc) - timedelta(hours=2)
+        expired["created_at"] = old_created.isoformat(timespec="milliseconds").replace(
+            "+00:00", "Z"
+        )
+        expired["expires_at"] = (old_created + timedelta(hours=1)).isoformat(
+            timespec="milliseconds"
+        ).replace("+00:00", "Z")
+        expired_parent = Card11QualificationAuthorizationEnvelope.from_document(expired)
+        with self.assertRaisesRegex(Exception, "has expired"):
+            build_card11_qualification_descendant_proof(
+                parent=expired_parent,
+                plan=plan,
+                principal_attestation=child_principal,
+                paths=paths,
+                child_leaf_subject=subject,
+            )
+
+        c11_h = deep_thaw(parent.document)
+        c11_h["c11_h_authorized"] = True
+        with self.assertRaisesRegex(ValueError, "cannot authorize C11-H"):
+            Card11QualificationAuthorizationEnvelope.from_document(c11_h)
 
     def test_complete_disposable_qualification_is_exact_and_proof_neutral(self) -> None:
         operation_id = "card11.qualification.complete"

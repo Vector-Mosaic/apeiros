@@ -26,9 +26,9 @@ result, authenticated external custody, public or publication path, or
 mathematical effect. Card 11 live effect and Cards 12-16 remain unauthorized;
 `B0`, `B1`, `T-001`, the
 theta/Fourier-to-Stieltjes bridge, and RH remain open, with no theorem-DAG edge
-moved. C11-G's exact clean-commit replicas and real local-human approval run
-remain pending; C11-H and all live-root effect remain unimplemented and
-unauthorized.
+moved. C11-G's exact clean-commit replicas, real native parent approval,
+strict-descendant fourth run, and independent closeout remain pending; C11-H
+and all live-root effect remain unimplemented and unauthorized.
 
 ## State and writer behavior
 
@@ -240,20 +240,23 @@ missing or mismatched seals, lost leases, stale source, and incomplete or
 tampered closeout remain blocked or ambiguous and never retry automatically.
 
 `scripts/tools/rh_workspace_card11.py` is the single internal operator surface.
-It exposes `usage`, read-only `preview` and `inspect`, and approval-bound
-disposable `qualify`; it has no `activate` verb. The noninteractive
+It exposes `usage`, read-only `preview` and `inspect`, planned interactive
+`authorize`, bounded owner-backed `revoke`, and preauthorization-bound
+noninteractive disposable `qualify`; it has no `activate` verb. The noninteractive
 `WORKSPACE-CARD11-DISPOSABLE` target validates this machinery but does not
 provide C11-G's frozen-template cohort evidence or its separate later real-
 human approval evidence.
 
-For the Section 17 human boundary, the operator preserves the complete
-Math-owned `reviewPacket` and verifies its canonical SHA-256 binding before it
-is sent. Workstation Control verifies that same canonical digest before
-persistence, stores the exact canonical body, rereads and reverifies it before
-prompting, and displays the complete body rather than a flattened summary. A
-failed setup removes its partial request artifacts. The eventual real-human dry
-run must exercise this exact-body path and cannot count as one of the three
-root-specific replicas; owner tests alone do not qualify C11-G.
+For the C11-G human boundary, Mathematical Research preserves the complete
+finite parent envelope and verifies its canonical SHA-256 before sending it.
+Workstation Control verifies that digest, persists and rereads the exact body,
+and displays the complete body in the native Approve/Reject surface rather than
+a flattened summary. The later `qualify` call fresh-checks the parent and proves
+one exact Section-17 plan is its genuinely narrower child; Workstation Control
+binds that proof and parent checkpoint into one revocable, short-lived,
+single-use leaf. A failed setup removes partial request artifacts. The eventual
+real-human run must exercise this parent/child path and cannot count as one of
+the three root-specific replicas; owner tests alone do not qualify C11-G.
 
 Software replicas and the human-bound dry run are non-substitutable execution
 roles. Software plans name only the internal package harness and can receive

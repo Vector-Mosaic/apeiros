@@ -137,13 +137,22 @@ These are disposable operational records, not a live-root registry or a second
 mathematical source of truth. C11-G qualification evidence is not yet accepted,
 and C11-H cannot select, resume, publish, or delete any retained generation.
 
-The Section 17 local-human boundary carries the complete Math-owned
-`reviewPacket`, not a derived summary. Its canonical JSON SHA-256 must equal the
-packet-subject digest before Workstation Control writes the exact canonical body
-as the outbound approval artifact. The broker rereads and byte-verifies that
-artifact before the body can be displayed in full. Failed request setup removes
-the partial request directory, so no partial approval artifact becomes accepted
-qualification evidence.
+The planned local-human boundary persists one complete Math-owned C11-G parent
+envelope, not a derived summary or executable leaf. Its canonical JSON SHA-256
+must equal the v2 parent subject before Workstation Control writes the exact
+canonical body as the approval artifact. The broker rereads and byte-verifies
+that artifact before native display. An immutable terminal checkpoint and
+separate monotone revocation record remain Workstation-owned.
+
+The later strict descendant is a distinct closed record binding the parent
+request and envelope, exact v1 plan packet, plan digest, source, stable parent
+identity, fresh process-attestation identity, operation, expiry, one-child and
+zero-retry ceilings, and every no-effect assertion. Capability issuance and
+consumption evidence additionally bind that proof digest and the parent
+terminal checkpoint. A rejected, expired, revoked, consumed, widened, equal,
+or mismatched parent cannot mint or validate a leaf. Failed setup removes
+partial request artifacts, while authenticated terminal, revocation, issuance,
+consumption, and failed-operation evidence remain retained.
 
 The current RH state includes independently audited primary-source records for
 the raw de Bruijn--Newman PF5 counterexample, the externally audited

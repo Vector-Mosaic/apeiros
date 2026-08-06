@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -32,9 +33,12 @@ from research_core.card11_activation import (  # noqa: E402
     Card11ActivationPlan,
     _issue_card11_activation_permit,
     authorize_card11_disposable_qualification,
+    authorize_card11_preauthorized_disposable_qualification,
+    build_card11_qualification_descendant_proof,
 )
 from research_core.card11_qualification import (  # noqa: E402
     build_card11_disposable_plan,
+    build_card11_qualification_authorization_envelope,
     execute_card11_disposable_qualification,
 )
 from research_core.card11_lifecycle import (  # noqa: E402
@@ -56,6 +60,8 @@ from research_core_test_support import bind_verified_card11_test_source  # noqa:
 from workstation_approval_checkpoint import (  # noqa: E402
     ApprovalBrokerClient,
     ApprovalPacketSubject,
+    Card11DescendantProof,
+    Card11PreauthorizationSubject,
 )
 
 
@@ -458,6 +464,312 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
         self.assertTrue(capability.consumed)
         self.assertEqual(permit.actor_role, "local_human_operator")
         self.assertFalse(permit.permit_id.startswith("permit.software-test."))
+
+    def test_preauthorized_human_authorizer_consumes_one_strict_descendant(
+        self,
+    ) -> None:
+        base = self.parent / "human-preauthorized-authorizer-success"
+        base.mkdir()
+        self.bases = (*self.bases, base)
+        with patch("research_core.card11_qualification._verify_clean_worktree"):
+            parent, parent_paths, _parent_preview = (
+                build_card11_qualification_authorization_envelope(
+                    repo_root=REPO_ROOT,
+                    source_commit=self.source_binding.source_commit,
+                    disposable_base=base,
+                    principal_attestation=self.principal,
+                    authorization_id="card11-preauthorization-human-test",
+                    validity_minutes=120,
+                )
+            )
+            plan, paths, _preview = build_card11_disposable_plan(
+                repo_root=REPO_ROOT,
+                source_commit=self.source_binding.source_commit,
+                disposable_base=base,
+                principal_attestation=self.principal,
+                operation_id="card11.human.preauthorized-authorizer-success",
+                execution_role="human_boundary_dry_run",
+            )
+        self.assertEqual(parent_paths, paths)
+        parent_subject = Card11PreauthorizationSubject(
+            envelope_sha256=parent.digest_sha256,
+            source_commit=plan.document["source_commit"],
+            host_principal_ref=parent.document["principal_ref"],
+            expires_at=parent.document["expires_at"],
+            nonce="card11-parent-human-auth-nonce",
+        )
+        subject = ApprovalPacketSubject(
+            packet_sha256=plan.document["approval_packet_digest"],
+            source_commit=plan.document["source_commit"],
+            host_principal_ref=f"principal-attestation:{self.principal.sha256}",
+            expires_at=plan.document["expires_at"],
+            nonce="card11-human-descendant-auth-nonce",
+        )
+        math_proof = build_card11_qualification_descendant_proof(
+            parent=parent,
+            plan=plan,
+            principal_attestation=self.principal,
+            paths=paths,
+            child_leaf_subject=subject.to_api_dict(),
+        )
+        reconstructed_math_proof = type(math_proof).from_document(
+            math_proof.document
+        )
+        self.assertEqual(
+            reconstructed_math_proof.to_mapping(), math_proof.to_mapping()
+        )
+        with self.assertRaisesRegex(
+            Card11ActivationError, "not issued by the live Math builder"
+        ):
+            reconstructed_math_proof.verify_issued()
+        request_id = "approval.card11-human-preauthorization-test"
+        workstation_proof = Card11DescendantProof(
+            parent_request_id=request_id,
+            parent_envelope_sha256=parent.digest_sha256,
+            descendant_packet_sha256=plan.document["approval_packet_digest"],
+            descendant_plan_sha256=plan.digest_sha256,
+            source_commit=plan.document["source_commit"],
+            parent_host_principal_ref=parent.document["principal_ref"],
+            descendant_host_principal_ref=(
+                f"principal-attestation:{self.principal.sha256}"
+            ),
+            operation_id=plan.document["operation_id"],
+        )
+        proof_sha256 = _sha256(
+            json.dumps(
+                workstation_proof.to_api_dict(),
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("utf-8")
+        )
+        client = ApprovalBrokerClient("http://127.0.0.1:4010", "test-secret")
+        capability_id = "feedface-f366-186b-1476-39a2fe9e0d6c"
+        token = f"wcap2.{capability_id}.{'B' * 43}"
+
+        def descriptor(state: str, consumed_at: str | None) -> dict[str, object]:
+            return {
+                "capabilityId": capability_id,
+                "requestId": request_id,
+                "parentRequestId": request_id,
+                "subject": subject.to_api_dict(),
+                "parentSubject": parent_subject.to_api_dict(),
+                "terminalCheckpointSha256": "8" * 64,
+                "parentTerminalCheckpointSha256": "8" * 64,
+                "descendantProofSha256": proof_sha256,
+                "issuedAt": plan.document["created_at"],
+                "expiresAt": subject.expires_at,
+                "state": state,
+                "consumedAt": consumed_at,
+            }
+
+        responses = (
+            {"capability": {**descriptor("issued", None), "capabilityToken": token}},
+            {"capability": descriptor("issued", None)},
+            {
+                "capability": descriptor(
+                    "consumed",
+                    plan.document["created_at"],
+                )
+            },
+        )
+        with patch.object(client, "_post_json", side_effect=responses) as post:
+            capability = client.issue_card11_descendant_capability(
+                request_id,
+                parent_subject,
+                subject,
+                workstation_proof,
+            )
+            with self.assertRaisesRegex(
+                Card11ActivationError, "not issued by the live Math builder"
+            ):
+                authorize_card11_preauthorized_disposable_qualification(
+                    parent=parent,
+                    plan=plan,
+                    principal_attestation=self.principal,
+                    approval_client=client,
+                    approval_capability=capability,
+                    parent_subject=parent_subject,
+                    approval_subject=subject,
+                    math_descendant_proof=reconstructed_math_proof,
+                    workstation_descendant_proof=workstation_proof,
+                    permit_id="permit.card11-human-reconstructed-proof",
+                )
+            self.assertFalse(capability.consumed)
+            self.assertFalse(paths.workspace.root.exists())
+            self.assertEqual(post.call_count, 1)
+            wrong_parent_document = parent.to_mapping(include_digest=False)
+            wrong_parent_document["authorization_id"] = (
+                "card11-preauthorization-wrong-parent"
+            )
+            wrong_parent = type(parent).from_document(wrong_parent_document)
+            with self.assertRaisesRegex(
+                Card11ActivationError, "does not bind the exact Math parent envelope"
+            ):
+                authorize_card11_preauthorized_disposable_qualification(
+                    parent=wrong_parent,
+                    plan=plan,
+                    principal_attestation=self.principal,
+                    approval_client=client,
+                    approval_capability=capability,
+                    parent_subject=parent_subject,
+                    approval_subject=subject,
+                    math_descendant_proof=math_proof,
+                    workstation_descendant_proof=workstation_proof,
+                    permit_id="permit.card11-human-wrong-parent",
+                )
+            self.assertFalse(capability.consumed)
+            self.assertFalse(paths.workspace.root.exists())
+            self.assertEqual(post.call_count, 1)
+
+            source_parent_document = parent.to_mapping(include_digest=False)
+            source_parent_document["source_bindings"]["source_commit"] = "f" * 40
+            source_parent = type(parent).from_document(source_parent_document)
+            source_parent_subject = Card11PreauthorizationSubject(
+                envelope_sha256=source_parent.digest_sha256,
+                source_commit=source_parent.document["source_bindings"]["source_commit"],
+                host_principal_ref=source_parent.document["principal_ref"],
+                expires_at=source_parent.document["expires_at"],
+                nonce=parent_subject.nonce,
+            )
+
+            path_parent_document = parent.to_mapping(include_digest=False)
+            path_parent_document["path_scope"]["relative_root_suffix"] += "/tampered"
+            path_parent = type(parent).from_document(path_parent_document)
+            path_parent_subject = Card11PreauthorizationSubject(
+                envelope_sha256=path_parent.digest_sha256,
+                source_commit=path_parent.document["source_bindings"]["source_commit"],
+                host_principal_ref=path_parent.document["principal_ref"],
+                expires_at=path_parent.document["expires_at"],
+                nonce=parent_subject.nonce,
+            )
+
+            def plan_with_resource_tamper(
+                resource: str,
+                field: str,
+                value: object,
+            ) -> Card11ActivationPlan:
+                changed = plan.to_mapping(include_digest=False)
+                changed[resource][field] = value
+                changed["review_packet"]["owned_resources_cost_and_retention"][
+                    resource
+                ] = changed[resource]
+                changed["approval_packet_digest"] = _sha256(
+                    canonical_json_bytes(changed["review_packet"])
+                )
+                return Card11ActivationPlan.from_document(changed)
+
+            retention_plan = plan_with_resource_tamper(
+                "retention_policy",
+                "policy",
+                "retain_complete_restore_tested_generation_tampered",
+            )
+            capacity_plan = plan_with_resource_tamper(
+                "capacity_policy",
+                "maximum_root_bytes",
+                plan.document["capacity_policy"]["maximum_root_bytes"] + 1,
+            )
+            projection = replace(
+                workstation_proof,
+                operation_id=f"{workstation_proof.operation_id}.tampered",
+            )
+            tamper_cases = (
+                (
+                    "source",
+                    source_parent,
+                    plan,
+                    source_parent_subject,
+                    workstation_proof,
+                    "child plan source differs",
+                ),
+                (
+                    "path",
+                    path_parent,
+                    plan,
+                    path_parent_subject,
+                    workstation_proof,
+                    "child plan path differs",
+                ),
+                (
+                    "retention",
+                    parent,
+                    retention_plan,
+                    parent_subject,
+                    workstation_proof,
+                    "child retention policy differs",
+                ),
+                (
+                    "capacity",
+                    parent,
+                    capacity_plan,
+                    parent_subject,
+                    workstation_proof,
+                    "child capacity policy widens",
+                ),
+                (
+                    "projection",
+                    parent,
+                    plan,
+                    parent_subject,
+                    projection,
+                    "projection differs",
+                ),
+            )
+            for (
+                label,
+                case_parent,
+                case_plan,
+                case_parent_subject,
+                case_projection,
+                message,
+            ) in tamper_cases:
+                with self.subTest(tamper=label), self.assertRaisesRegex(
+                    Card11ActivationError,
+                    message,
+                ):
+                    authorize_card11_preauthorized_disposable_qualification(
+                        parent=case_parent,
+                        plan=case_plan,
+                        principal_attestation=self.principal,
+                        approval_client=client,
+                        approval_capability=capability,
+                        parent_subject=case_parent_subject,
+                        approval_subject=subject,
+                        math_descendant_proof=math_proof,
+                        workstation_descendant_proof=case_projection,
+                        permit_id=f"permit.card11-human-{label}-tamper",
+                    )
+                self.assertFalse(capability.consumed)
+                self.assertFalse(paths.workspace.root.exists())
+                self.assertEqual(post.call_count, 1)
+
+            permit = authorize_card11_preauthorized_disposable_qualification(
+                parent=parent,
+                plan=plan,
+                principal_attestation=self.principal,
+                approval_client=client,
+                approval_capability=capability,
+                parent_subject=parent_subject,
+                approval_subject=subject,
+                math_descendant_proof=math_proof,
+                workstation_descendant_proof=workstation_proof,
+                permit_id="permit.card11-human-preauthorized-authorizer-success",
+            )
+        permit.verify_issued()
+        self.assertTrue(capability.consumed)
+        self.assertEqual(permit.actor_role, "local_human_operator")
+        with self.assertRaisesRegex(Exception, "already consumed"):
+            authorize_card11_preauthorized_disposable_qualification(
+                parent=parent,
+                plan=plan,
+                principal_attestation=self.principal,
+                approval_client=client,
+                approval_capability=capability,
+                parent_subject=parent_subject,
+                approval_subject=subject,
+                math_descendant_proof=math_proof,
+                workstation_descendant_proof=workstation_proof,
+                permit_id="permit.card11-human-preauthorized-replay",
+            )
 
     def test_preregistration_persists_external_journal_before_effect(self) -> None:
         bases, _built, preregistration, _permits = self._fresh_unexecuted_cohort(

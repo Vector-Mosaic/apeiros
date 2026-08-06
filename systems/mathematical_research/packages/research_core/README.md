@@ -99,23 +99,45 @@ disposable roots. Additive migration 0004 introduces
 the incumbent canonical or Campaign owners. The package binds a module-issued
 current-principal attestation and Workstation-issued approval capability into a
 single-use Mathematical Research permit, parent-scope grant, shared kernel
-lease, provisioning capability, and one-command store capabilities. One writer
+lease, provisioning capability, and one-command store capabilities. For the
+human C11-G lane, one finite upfront parent envelope binds the exact pushed
+source, stable OS-session identity, disposable path and physical identity,
+capacity/retention ceilings, one-child/no-retry accounting, expiry, revocation,
+and no-effect boundary. A later fresh-process `qualify` plan must receive a
+builder-issued Math strict-descendant proof before Workstation can issue and
+atomically consume its one-use child capability. Serialized or reconstructed
+proof evidence cannot mint a permit. The original v1 packet capability remains readable
+and independently covered; it is not widened into the parent lane. One writer
 epoch may persist only the exact eight-row Campaign observation and
 administrative closure, derive a Campaign-owned zero-Mission control, quiesce,
 create and verify one bound backup plus side-by-side read-only restore, and seal
 two agreeing fresh-process snapshots into a terminal closeout. Incomplete,
 ambiguous, stale, replayed, cross-root, or cross-lease states fail closed.
 
-The internal cataloged operator exposes `usage`, `preview`, `inspect`, and
-disposable `qualify`; it exposes no live `activate` route. The separate
+The internal cataloged operator exposes `usage`, `preview`, upfront `authorize`,
+bounded `revoke`, `inspect`, and later noninteractive disposable `qualify`; it
+exposes no live `activate` route. `authorize` is the sole native-human
+interruption and persists only a token-free reference directly beneath the
+selected disposable base. `revoke` rereads that reference, rechecks the exact
+source commit, stable principal, disposable path, envelope, and parent subject, and
+uses the Workstation-owned immutable revocation route without deleting the
+reference or exposing a token. Owner revocation remains available after parent
+expiry but fails after prior revocation or descendant consumption.
+The parent schema remains readable from five through 120 minutes, while the
+operator-facing `authorize` command requires six through 120 so a later child
+can still retain its five-minute minimum after approval.
+`qualify` reloads that reference, freshly rechecks source, host, OS principal,
+physical root, capacity, expiry, and Workstation-owned revocation/replay state,
+then derives one strictly narrower child. The Math authorizer requires the
+exact current parent envelope and a live builder-issued proof; deserialized
+proof evidence cannot authorize. The separate
 `WORKSPACE-CARD11-DISPOSABLE` target implements C11-G's noninteractive software
-checks, including Workstation approval-owner tests for the complete Section 17
-`reviewPacket`: canonical SHA-256 binding, exact-body persistence and
-reread/reverification, full-body display, and partial-artifact cleanup on setup
-failure. C11-G still requires one frozen qualification template instantiated
+checks, including Workstation approval-owner coverage for legacy v1 readback and
+the additive parent/child authorization lineage. C11-G still requires one frozen
+qualification template instantiated
 as three distinct retained fresh-root plans, executed sequentially without
-retry at one exact clean pushed commit, plus a separate real local OS and
-local-human exercise of that exact-body approval path. C11-H is unimplemented,
+retry at one exact clean pushed commit, plus a separate real local OS exercise
+of the planned upfront approval and later unattended child path. C11-H is unimplemented,
 unauthorized, and excluded. No Card 11 package or target result establishes a
 live root, coordination, provider/public/canonical effect, mathematical result,
 or RH.

@@ -1138,22 +1138,42 @@ permit, grant, lease, provisioning, and store-capability identities.
 
 Run those three plans sequentially at the same commit with no retry, retain all
 three roots and their control, backup, restore, inspection, readback, and
-closeout evidence, and obtain independent review. A failed plan remains retained
-failure evidence and fails that cohort; it is not replaced by rerunning the same
-root or relabeling another target pass. The real local-OS/local-human approval
-dry run is a separate fourth root-specific disposable plan and is not one of the
-three replicas. Only after that complete C11-G evidence exists may it contribute
-to the Section-17 pre-activation authorization packet. That packet contains the
-safe no-action preview and all evidence available before live effect. Only a
-separately approved exact pre-activation packet may cross the C11-H live gate.
-The post-activation readback is a distinct artifact produced only after live
-closeout.
+closeout evidence, and obtain independent review. A failed plan remains
+retained failure evidence and fails that cohort; it is not replaced by
+rerunning the same root or relabeling another target pass.
+
+The real local-OS/local-human boundary uses a separate fourth disposable base
+and one Card-11-specific parent preauthorization. Mathematical Research freezes
+the complete finite, non-executable parent envelope before work. Workstation
+Control displays that canonical body in one scheduled native Approve/Reject
+surface and persists the authenticated decision. The later `qualify` call
+cannot prompt, infer consent, or carry a reusable root token: it fresh-attests
+the current process, module-issues the proof that one exact root-specific plan
+is a genuinely narrower use of the sole parent slot, rechecks the exact current
+parent/subject/proof/plan lineage, and consumes one short-lived capability bound
+to the parent checkpoint and descendant proof. Reconstructed proof evidence is
+not authority. Any equality, widening, revocation, expiry, replay,
+source/principal/path drift, or cross-C11-H use fails before root effect. The
+separate cataloged `revoke` command authenticates the token-free parent
+reference and asks Workstation Control to write its immutable revocation
+checkpoint without a root effect; the broker permits this after expiry but not
+after prior revocation or child consumption. This human-bound run is not one of
+the three software replicas.
+
+Only after that complete C11-G evidence exists may it contribute to the
+Section-17 pre-activation authorization packet. The C11-G parent and descendant
+cannot authorize C11-H. Only a separately approved exact C11-H pre-activation
+packet may cross the live gate. The post-activation readback is a distinct
+artifact produced only after live closeout.
 
 The software cohort and fourth human-bound run are closed, non-substitutable
 roles. Software plans name only an internal one-shot package harness and use a
-package-private issuer fenced to visibly software-test permits. Human-bound
-plans name the cataloged `qualify` operator and the Workstation-backed approval
-authorizer is their sole permit issuer. One module-issued preregistration
+package-private issuer fenced to visibly software-test permits. The human-bound
+parent names only planned `authorize`; its sole strict descendant names the
+cataloged `qualify` operator, and the Workstation-backed approval authorizer is
+the sole checkpoint/capability/revocation owner for that path. `revoke` is an
+owner lifecycle transition, not a second descendant operation or local
+revocation assertion. One module-issued preregistration
 freezes the manifest's three ordered software slots before execution and
 create-exclusive writes an external, fsynced, module-authenticated hash-chain
 journal outside every disposable root. The internal execute-next wrapper derives the next slot from
