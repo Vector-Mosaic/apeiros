@@ -112,12 +112,25 @@ disposable `qualify`; it exposes no live `activate` route. The separate
 checks, including Workstation approval-owner tests for the complete Section 17
 `reviewPacket`: canonical SHA-256 binding, exact-body persistence and
 reread/reverification, full-body display, and partial-artifact cleanup on setup
-failure. C11-G still requires three fresh no-retry replicas at one exact clean
-pushed commit plus one real local OS and local-human exercise of that exact-body
-approval path before qualification. C11-H is unimplemented,
+failure. C11-G still requires one frozen qualification template instantiated
+as three distinct retained fresh-root plans, executed sequentially without
+retry at one exact clean pushed commit, plus a separate real local OS and
+local-human exercise of that exact-body approval path. C11-H is unimplemented,
 unauthorized, and excluded. No Card 11 package or target result establishes a
 live root, coordination, provider/public/canonical effect, mathematical result,
 or RH.
+
+`card11_replica_qualification.py` owns the software-only C11-G cohort contract.
+It module-issues one three-slot manifest before execution, projects the exact
+plans onto one versioned invariant template, and create-exclusive writes an
+external, fsynced, authenticated attempt journal outside the disposable roots.
+Its internal execute-next wrapper derives the next slot without a caller attempt
+selector and supplies the one-use start capability required at the software
+effect boundary. It later reconstructs the journal and three retained root-
+specific plan/permit/store/control/backup/restore/readback/closeout chains from
+their physical paths. It reports retention only at validation time, issues no
+human or live capability, cannot complete C11-G by itself, and explicitly cannot
+authorize C11-H.
 
 Use the stable repo entrypoint:
 

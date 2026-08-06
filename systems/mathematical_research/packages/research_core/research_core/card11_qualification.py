@@ -281,12 +281,15 @@ def build_card11_disposable_plan(
     principal_attestation: PrincipalAttestation,
     operation_id: str | None = None,
     validity_minutes: int = 30,
+    execution_role: str = "human_boundary_dry_run",
 ) -> tuple[Card11ActivationPlan, TrustedLiveWorkspacePaths, Mapping[str, Any]]:
     """Build one no-action preview and its exact disposable activation plan."""
 
     root = Path(repo_root).resolve(strict=True)
     verify_principal_attestation(principal_attestation)
     _verify_clean_worktree(root)
+    if execution_role not in {"software_replica", "human_boundary_dry_run"}:
+        raise ValueError("Card11 execution role is unsupported")
     if validity_minutes < 5 or validity_minutes > 120:
         raise ValueError("Card11 plan validity must be between 5 and 120 minutes")
     disposable_root = Path(disposable_base).resolve(strict=True)
@@ -352,15 +355,26 @@ def build_card11_disposable_plan(
         "minimum_free_bytes": 512 * 1024 * 1024,
         "worst_case_staging_backup_bytes": 512 * 1024 * 1024,
     }
+    custody_and_exposure = (
+        {
+            "status": "local_human_disposable_only",
+            "finding": "no restricted corpus, provider, or public exposure",
+        }
+        if execution_role == "human_boundary_dry_run"
+        else {
+            "status": "software_replica_disposable_only",
+            "finding": (
+                "test-attested software evidence cannot satisfy the separate "
+                "local-human boundary"
+            ),
+        }
+    )
     process_findings = {
         "protocol_validity": {
             "status": "source_digest_bound_only",
             "finding": "qualification imports no mathematical validity conclusion",
         },
-        "custody_and_exposure": {
-            "status": "local_human_disposable_only",
-            "finding": "no restricted corpus, provider, or public exposure",
-        },
+        "custody_and_exposure": custody_and_exposure,
         "historical_regression": {
             "status": "pending_c11_g_closeout",
             "finding": "parent preservation suites must pass before qualification closeout",
@@ -396,8 +410,13 @@ def build_card11_disposable_plan(
         "schema_version": "mathematical_research.card11_pre_activation_packet.v1",
         "gate": "c11_g_inactive_disposable_qualification",
         "purpose": "disposable_qualification",
+        "execution_role": execution_role,
         "requested_action": {
-            "operator_command": "qualify",
+            "operator_command": (
+                "qualify"
+                if execution_role == "human_boundary_dry_run"
+                else "internal_package_harness"
+            ),
             "store_command": "activate_campaign_observer",
             "scope": "one_disposable_generation",
             "retry_count": 0,
@@ -439,7 +458,11 @@ def build_card11_disposable_plan(
             "focused_and_parent_preservation": "pending_c11_g_closeout",
             "three_fresh_replicas": "pending_c11_g_closeout",
             "independent_adversarial_review": "pending_c11_g_closeout",
-            "real_local_human_dry_run": "this_requested_action",
+            "real_local_human_dry_run": (
+                "this_requested_action"
+                if execution_role == "human_boundary_dry_run"
+                else "separate_required_not_satisfied"
+            ),
         },
         "backup_restore_and_failback": {
             "bound_backup": "required_during_action",
@@ -480,8 +503,13 @@ def build_card11_disposable_plan(
         "operation_id": operation,
         "project_id": review_packet["project_id"],
         "purpose": "disposable_qualification",
+        "execution_role": execution_role,
         "actor": principal_attestation.principal_name,
-        "actor_role": "local_human_operator",
+        "actor_role": (
+            "local_human_operator"
+            if execution_role == "human_boundary_dry_run"
+            else "software_replica_attestor"
+        ),
         "approved_command": "activate_campaign_observer",
         "host_identity": principal_attestation.host_name,
         "principal_id": principal_attestation.principal_sid,
@@ -909,6 +937,7 @@ def execute_card11_disposable_qualification(
     plan: Card11ActivationPlan,
     permit: Card11ActivationPermit,
     principal_attestation: PrincipalAttestation,
+    software_replica_start_capability: object | None = None,
 ) -> Card11QualificationResult:
     """Execute one no-retry, disposable, exact-plan Card-11 qualification."""
 
@@ -926,6 +955,22 @@ def execute_card11_disposable_qualification(
         raise Card11QualificationError(
             "card11_qualification_precondition",
             "Card11 disposable plan, permit, principal, or absent root differs",
+        )
+    if plan.document["execution_role"] == "software_replica":
+        from .card11_replica_qualification import (
+            _consume_card11_replica_start_capability,
+        )
+
+        _consume_card11_replica_start_capability(
+            software_replica_start_capability,
+            plan=plan,
+            permit=permit,
+            paths=paths,
+        )
+    elif software_replica_start_capability is not None:
+        raise Card11QualificationError(
+            "card11_replica_start_forbidden",
+            "human-bound qualification cannot consume a software-replica start",
         )
     _verify_clean_worktree(root)
     snapshot = _require_loaded(

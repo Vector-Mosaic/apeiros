@@ -1124,13 +1124,47 @@ bundle, or queue.
 
 #### Activation, restart, backup, and rollback choreography
 
-Before any live mutation, the identical activation plan runs on three fresh
-disposable roots with no retry, receives independent review, and produces the
-Section-17 pre-activation authorization packet. That packet contains the safe
-no-action preview and all evidence available before live effect. Only a
-separately approved exact pre-activation packet may cross the live gate. The
-post-activation readback is a distinct artifact produced only after live
+Before any live mutation, freeze one qualification template at one exact clean
+pushed commit. The template fixes the plan schema and purpose, approved command,
+project and source commit, Campaign/Research-Protocol/canonical-authority/import
+bindings, relative suffixes, retention and capacity policies, and every
+no-effect/no-live-authority assertion. Instantiate that template as three
+distinct exact root-specific activation plans for three distinct fresh
+disposable bases. Whole activation plans are not expected to be byte-identical:
+each plan and its execution chain have their own operation ID, physical
+base/root binding, current principal attestation, creation/expiry times,
+review-packet and plan digests, approval subject/request/nonce, and one-use
+permit, grant, lease, provisioning, and store-capability identities.
+
+Run those three plans sequentially at the same commit with no retry, retain all
+three roots and their control, backup, restore, inspection, readback, and
+closeout evidence, and obtain independent review. A failed plan remains retained
+failure evidence and fails that cohort; it is not replaced by rerunning the same
+root or relabeling another target pass. The real local-OS/local-human approval
+dry run is a separate fourth root-specific disposable plan and is not one of the
+three replicas. Only after that complete C11-G evidence exists may it contribute
+to the Section-17 pre-activation authorization packet. That packet contains the
+safe no-action preview and all evidence available before live effect. Only a
+separately approved exact pre-activation packet may cross the C11-H live gate.
+The post-activation readback is a distinct artifact produced only after live
 closeout.
+
+The software cohort and fourth human-bound run are closed, non-substitutable
+roles. Software plans name only an internal one-shot package harness and use a
+package-private issuer fenced to visibly software-test permits. Human-bound
+plans name the cataloged `qualify` operator and the Workstation-backed approval
+authorizer is their sole permit issuer. One module-issued preregistration
+freezes the manifest's three ordered software slots before execution and
+create-exclusive writes an external, fsynced, module-authenticated hash-chain
+journal outside every disposable root. The internal execute-next wrapper derives the next slot from
+that journal; it accepts no caller attempt or slot selector. Before any software
+root effect, the qualification boundary consumes a one-use start capability
+bound to the exact journal event, plan, permit, operation, and root. A dangling
+start, failure, or terminal cohort blocks every later start in that cohort. The
+retained validator reopens the journal and physical roots and their existing
+operation, store, control, backup, restore, readback, and closeout owners. Its
+retention conclusion is point-in-time evidence, not a permanent filesystem
+claim, and its output leaves both C11-G qualification and C11-H authority false.
 
 The live operation is one bounded activation operation containing exactly one
 writer epoch:

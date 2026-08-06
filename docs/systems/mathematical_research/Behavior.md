@@ -180,12 +180,12 @@ complete `reviewPacket`: it verifies the canonical packet SHA-256 before
 transmission, and Workstation Control persists, rereads, reverifies, and shows
 that same complete canonical body to the human instead of a summary. Partial
 approval-request artifacts are removed if setup fails. C11-A through C11-F are
-implemented only at this
-disposable scope; C11-G remains pending its exact clean-pushed-commit three-
-replica and real local-human qualification evidence; C11-H/live effect remains
-unimplemented and unauthorized. The Card 11 code creates no Mission, Strategy,
-provider, dispatch, Admission, Campaign, canonical, public, publication, proof,
-or mathematical effect.
+implemented only at this disposable scope. C11-G remains pending one frozen
+qualification template instantiated as three distinct retained root-specific
+plans at one exact clean pushed commit, plus a separate real local-human
+qualification run. C11-H/live effect remains unimplemented and unauthorized.
+The Card 11 code creates no Mission, Strategy, provider, dispatch, Admission,
+Campaign, canonical, public, publication, proof, or mathematical effect.
 
 ## Campaign behavior
 

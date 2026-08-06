@@ -30,7 +30,10 @@ from research_core.card11_qualification import (  # noqa: E402
     _verify_clean_worktree,
     _verify_executing_checkout,
     build_card11_disposable_plan,
-    execute_card11_disposable_qualification,
+)
+from research_core.card11_replica_qualification import (  # noqa: E402
+    execute_next_card11_replica,
+    preregister_card11_replica_cohort,
 )
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
@@ -67,7 +70,13 @@ class Card11QualificationTests(unittest.TestCase):
         cls.source_commit = cls.source_binding.source_commit
 
     def setUp(self) -> None:
-        self.base = Path(tempfile.mkdtemp(prefix="codex-card11-qualification-")).resolve()
+        self.parent = Path(
+            tempfile.mkdtemp(prefix="codex-card11-qualification-")
+        ).resolve()
+        self.bases = tuple(self.parent / f"replica-{index}" for index in (1, 2, 3))
+        for base in self.bases:
+            base.mkdir()
+        self.base = self.bases[0]
         self.addCleanup(self._cleanup_base)
         self.principal = _issue_principal_attestation(
             {
@@ -80,35 +89,52 @@ class Card11QualificationTests(unittest.TestCase):
         )
 
     def _cleanup_base(self) -> None:
-        vector_root = self.base / "VectorMosaic"
-        if vector_root.exists() or vector_root.is_symlink():
-            _remove_tree(vector_root, owned_parent=self.base, ignore_errors=False)
-        if self.base.exists():
-            shutil.rmtree(self.base)
+        for base in self.bases:
+            vector_root = base / "VectorMosaic"
+            if vector_root.exists() or vector_root.is_symlink():
+                _remove_tree(vector_root, owned_parent=base, ignore_errors=False)
+        if self.parent.exists():
+            shutil.rmtree(self.parent)
 
     def _plan_and_permit(self, operation_id: str):
         with patch(
             "research_core.card11_qualification._verify_clean_worktree"
         ):
-            plan, paths, preview = build_card11_disposable_plan(
-                repo_root=REPO_ROOT,
-                source_commit=self.source_commit,
-                disposable_base=self.base,
-                principal_attestation=self.principal,
-                operation_id=operation_id,
+            built = tuple(
+                build_card11_disposable_plan(
+                    repo_root=REPO_ROOT,
+                    source_commit=self.source_commit,
+                    disposable_base=base,
+                    principal_attestation=self.principal,
+                    operation_id=(
+                        operation_id
+                        if index == 1
+                        else f"{operation_id}.replica-{index}"
+                    ),
+                    execution_role="software_replica",
+                )
+                for index, base in enumerate(self.bases, start=1)
             )
+        plan, paths, preview = built[0]
+        preregistration = preregister_card11_replica_cohort(
+            cohort_id=f"test-{operation_id}",
+            plans_and_paths=tuple((item[0], item[1]) for item in built),
+            attempt_journal_path=self.parent / f"{operation_id}-attempts.jsonl",
+        )
         permit = _issue_card11_activation_permit(
             plan=plan,
             principal_attestation_digest=self.principal.sha256,
             approval_capability_digest=_sha256(b"test approval capability"),
-            approval_checkpoint_ref="approval-checkpoint:test:card11",
-            permit_id=f"permit.{operation_id}",
+            approval_checkpoint_ref="approval-checkpoint:software-test:card11",
+            permit_id=f"permit.software-test.{operation_id}",
         )
-        return plan, paths, preview, permit
+        return plan, paths, preview, permit, preregistration
 
     def test_complete_disposable_qualification_is_exact_and_proof_neutral(self) -> None:
         operation_id = "card11.qualification.complete"
-        plan, paths, preview, permit = self._plan_and_permit(operation_id)
+        plan, paths, preview, permit, preregistration = self._plan_and_permit(
+            operation_id
+        )
         canonical_path = REPO_ROOT / CANONICAL_STATE_REPO_PATH
         campaign_path = REPO_ROOT / Path(*str(plan.document["campaign_path"]).split("/"))
         protocol_path = REPO_ROOT / Path(*str(plan.document["protocol_path"]).split("/"))
@@ -124,13 +150,13 @@ class Card11QualificationTests(unittest.TestCase):
         with patch(
             "research_core.card11_qualification._verify_clean_worktree"
         ) as clean_gate:
-            result = execute_card11_disposable_qualification(
+            evidence = execute_next_card11_replica(
                 repo_root=REPO_ROOT,
-                paths=paths,
-                plan=plan,
+                preregistration=preregistration,
                 permit=permit,
                 principal_attestation=self.principal,
             )
+            result = evidence.result
         self.assertEqual(clean_gate.call_count, 2)
 
         self.assertEqual(result.bootstrap_classification, "completed")
@@ -372,7 +398,7 @@ class Card11QualificationTests(unittest.TestCase):
         )
 
     def test_review_packet_is_semantically_bound_even_after_digest_recalculation(self) -> None:
-        plan, _paths, preview, _permit = self._plan_and_permit(
+        plan, _paths, preview, _permit, _preregistration = self._plan_and_permit(
             "card11.qualification.review-packet-binding"
         )
         self.assertEqual(

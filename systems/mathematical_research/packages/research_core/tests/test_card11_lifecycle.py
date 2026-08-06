@@ -85,13 +85,14 @@ class Card11LifecycleTests(unittest.TestCase):
                 disposable_base=self.base,
                 principal_attestation=self.principal,
                 operation_id=operation_id,
+                execution_role="software_replica",
             )
         permit = _issue_card11_activation_permit(
             plan=plan,
             principal_attestation_digest=self.principal.sha256,
             approval_capability_digest=_sha256(b"lifecycle approval capability"),
-            approval_checkpoint_ref="approval-checkpoint:test:lifecycle",
-            permit_id=f"permit.{operation_id}",
+            approval_checkpoint_ref="approval-checkpoint:software-test:lifecycle",
+            permit_id=f"permit.software-test.{operation_id}",
         )
         return plan, paths, permit
 

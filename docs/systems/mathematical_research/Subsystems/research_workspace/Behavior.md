@@ -243,7 +243,8 @@ tampered closeout remain blocked or ambiguous and never retry automatically.
 It exposes `usage`, read-only `preview` and `inspect`, and approval-bound
 disposable `qualify`; it has no `activate` verb. The noninteractive
 `WORKSPACE-CARD11-DISPOSABLE` target validates this machinery but does not
-provide C11-G's later real-human approval evidence.
+provide C11-G's frozen-template cohort evidence or its separate later real-
+human approval evidence.
 
 For the Section 17 human boundary, the operator preserves the complete
 Math-owned `reviewPacket` and verifies its canonical SHA-256 binding before it
@@ -251,7 +252,23 @@ is sent. Workstation Control verifies that same canonical digest before
 persistence, stores the exact canonical body, rereads and reverifies it before
 prompting, and displays the complete body rather than a flattened summary. A
 failed setup removes its partial request artifacts. The eventual real-human dry
-run must exercise this exact-body path; owner tests alone do not qualify C11-G.
+run must exercise this exact-body path and cannot count as one of the three
+root-specific replicas; owner tests alone do not qualify C11-G.
+
+Software replicas and the human-bound dry run are non-substitutable execution
+roles. Software plans name only the internal package harness and can receive
+only visibly software-test permits from the package-private issuer. Human-bound
+plans name `qualify` and can receive a permit only through the Workstation
+approval client. Module-issued preregistration freezes the cohort manifest's
+three ordered slots and one-attempt budget before execution and
+create-exclusive writes an external, fsynced, authenticated event journal
+outside the disposable roots.
+Only the internal execute-next wrapper can derive the next slot and issue the
+one-use start capability required by the software effect boundary. A failed or
+dangling start prevents another start in the same cohort. Closeout validation
+reconstructs that exact journal plus the actual retained roots and operation
+files; it does not trust caller-written attempt, receipt, snapshot, or retention
+claims.
 
 ## Observability behavior
 

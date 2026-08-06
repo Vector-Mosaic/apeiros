@@ -124,6 +124,15 @@ store snapshot and terminal readback bind the permit/grant/lease/source chain,
 physical base/parent/root identities, exact pushed commit and source digests,
 schema/mode/lifecycle, all record counts, and zero-effect attestations.
 
+The software-only Card 11 cohort additionally uses one external JSONL attempt
+journal outside every disposable root. Preregistration create-exclusive writes
+the first record, then every start and terminal event is flushed and fsynced as
+a module-authenticated hash chain binding the exact cohort, slot, plan, permit,
+operation, and root. Failure, interruption, or completion seals the cohort
+against another start. Later validation rereads the journal and retained roots
+only as point-in-time qualification evidence. The journal supplies no human,
+C11-G, C11-H, canonical, coordination, or mathematical-proof authority.
+
 These are disposable operational records, not a live-root registry or a second
 mathematical source of truth. C11-G qualification evidence is not yet accepted,
 and C11-H cannot select, resume, publish, or delete any retained generation.

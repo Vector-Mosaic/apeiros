@@ -155,6 +155,16 @@ contain durable attempt receipts plus the database-owned
 committed-target classifications; ambiguous state remains blocked for human
 inspection.
 
+Card 11's software-only qualification cohort has one external JSONL attempt
+journal outside every disposable base, workspace root, control root, and
+operation root. Module-issued preregistration create-exclusive writes its first
+record before effect. Each later record is flushed and fsynced into an
+authenticated hash chain binding the cohort, ordered slot, plan, permit,
+operation, root, and terminal result. Failure, interruption, or completion
+seals that exact cohort against another start. Validation reopens the journal
+and retained roots only for a point-in-time conclusion; the journal has no
+human-boundary, C11-G, C11-H, canonical, coordination, or proof authority.
+
 ## Retention and replication
 
 Git remains the source/canonical history and replication mechanism. The CAS is

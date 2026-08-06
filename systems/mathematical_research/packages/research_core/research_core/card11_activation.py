@@ -75,6 +75,7 @@ _PLAN_KEYS = frozenset(
         "operation_id",
         "project_id",
         "purpose",
+        "execution_role",
         "actor",
         "actor_role",
         "approved_command",
@@ -116,6 +117,7 @@ _REVIEW_PACKET_KEYS = frozenset(
         "schema_version",
         "gate",
         "purpose",
+        "execution_role",
         "requested_action",
         "operation_id",
         "project_id",
@@ -165,14 +167,10 @@ _PROCESS_FINDING_KEYS = frozenset(
     }
 )
 
-_EXPECTED_PROCESS_FINDINGS = {
+_EXPECTED_PROCESS_FINDINGS_BASE = {
     "protocol_validity": {
         "status": "source_digest_bound_only",
         "finding": "qualification imports no mathematical validity conclusion",
-    },
-    "custody_and_exposure": {
-        "status": "local_human_disposable_only",
-        "finding": "no restricted corpus, provider, or public exposure",
     },
     "historical_regression": {
         "status": "pending_c11_g_closeout",
@@ -201,6 +199,26 @@ _EXPECTED_PROCESS_FINDINGS = {
 }
 
 
+def _expected_process_findings(execution_role: str) -> dict[str, Any]:
+    findings = deep_thaw(deep_freeze(_EXPECTED_PROCESS_FINDINGS_BASE))
+    if execution_role == "human_boundary_dry_run":
+        findings["custody_and_exposure"] = {
+            "status": "local_human_disposable_only",
+            "finding": "no restricted corpus, provider, or public exposure",
+        }
+    elif execution_role == "software_replica":
+        findings["custody_and_exposure"] = {
+            "status": "software_replica_disposable_only",
+            "finding": (
+                "test-attested software evidence cannot satisfy the separate "
+                "local-human boundary"
+            ),
+        }
+    else:
+        raise ValueError("Card11 execution role is unsupported")
+    return findings
+
+
 def _validate_review_packet(
     review: Any,
     plan: Mapping[str, Any],
@@ -212,14 +230,20 @@ def _validate_review_packet(
         != "mathematical_research.card11_pre_activation_packet.v1"
         or review["gate"] != "c11_g_inactive_disposable_qualification"
         or review["purpose"] != "disposable_qualification"
+        or review["execution_role"] != plan["execution_role"]
         or review["live_activation_authorized"] is not False
         or review["safe_default"]
         != "no_action_on_missing_rejected_expired_or_mismatched_approval"
     ):
         raise ValueError("Card11 review packet is not the disposable no-action gate")
     action = review["requested_action"]
+    expected_operator_command = (
+        "qualify"
+        if plan["execution_role"] == "human_boundary_dry_run"
+        else "internal_package_harness"
+    )
     if not isinstance(action, Mapping) or dict(action) != {
-        "operator_command": "qualify",
+        "operator_command": expected_operator_command,
         "store_command": "activate_campaign_observer",
         "scope": "one_disposable_generation",
         "retry_count": 0,
@@ -274,12 +298,17 @@ def _validate_review_packet(
     ):
         raise ValueError("Card11 review resources differ from the plan")
     verification = review["verification_and_independent_review"]
+    expected_human_boundary = (
+        "this_requested_action"
+        if plan["execution_role"] == "human_boundary_dry_run"
+        else "separate_required_not_satisfied"
+    )
     if not isinstance(verification, Mapping) or dict(verification) != {
         "exact_source_precheck": "required_before_prompt",
         "focused_and_parent_preservation": "pending_c11_g_closeout",
         "three_fresh_replicas": "pending_c11_g_closeout",
         "independent_adversarial_review": "pending_c11_g_closeout",
-        "real_local_human_dry_run": "this_requested_action",
+        "real_local_human_dry_run": expected_human_boundary,
     }:
         raise ValueError("Card11 review verification fields are not exact")
     backup = review["backup_restore_and_failback"]
@@ -318,7 +347,8 @@ def _validate_review_packet(
         process["scalar_rollup"] is not None
         or not isinstance(findings, Mapping)
         or set(findings) != _PROCESS_FINDING_KEYS
-        or deep_thaw(findings) != _EXPECTED_PROCESS_FINDINGS
+        or deep_thaw(findings)
+        != _expected_process_findings(str(plan["execution_role"]))
         or process["sha256"]
         != _digest(
             {
@@ -376,6 +406,18 @@ class Card11ActivationPlan:
             raise ValueError("operation_id is not a safe typed identifier")
         if frozen["purpose"] not in {"disposable_qualification", "live_activation"}:
             raise ValueError("Card11 plan purpose is unsupported")
+        if frozen["execution_role"] not in {
+            "software_replica",
+            "human_boundary_dry_run",
+        }:
+            raise ValueError("Card11 execution role is unsupported")
+        expected_actor_role = (
+            "software_replica_attestor"
+            if frozen["execution_role"] == "software_replica"
+            else "local_human_operator"
+        )
+        if frozen["actor_role"] != expected_actor_role:
+            raise ValueError("Card11 actor role differs from its execution role")
         if frozen["approved_command"] != "activate_campaign_observer":
             raise ValueError("Card11 plan authorizes exactly activate_campaign_observer")
         if frozen["campaign_schema_version"] != 4:
@@ -540,7 +582,7 @@ class Card11ActivationPermit:
             raise Card11ActivationError("card11_permit_expired", "permit has expired")
 
 
-def _issue_card11_activation_permit(
+def _mint_card11_activation_permit(
     *,
     plan: Card11ActivationPlan,
     principal_attestation_digest: str,
@@ -548,7 +590,7 @@ def _issue_card11_activation_permit(
     approval_checkpoint_ref: str,
     permit_id: str,
 ) -> Card11ActivationPermit:
-    """Package-private issuer called only after external proof verification."""
+    """Mint one already-authorized, exact-plan Card11 permit."""
 
     if principal_attestation_digest != plan.document["principal_attestation_digest"]:
         raise Card11ActivationError(
@@ -586,6 +628,45 @@ def _issue_card11_activation_permit(
     return permit
 
 
+def _issue_card11_activation_permit(
+    *,
+    plan: Card11ActivationPlan,
+    principal_attestation_digest: str,
+    approval_capability_digest: str,
+    approval_checkpoint_ref: str,
+    permit_id: str,
+) -> Card11ActivationPermit:
+    """Issue a software-test permit for one explicit internal replica plan."""
+
+    requested_action = plan.document["review_packet"]["requested_action"]
+    if (
+        plan.document["purpose"] != "disposable_qualification"
+        or plan.document["execution_role"] != "software_replica"
+        or requested_action["operator_command"] != "internal_package_harness"
+    ):
+        raise Card11ActivationError(
+            "card11_software_permit_role_forbidden",
+            "the package-private issuer accepts only disposable software-replica plans",
+        )
+    if not approval_checkpoint_ref.startswith("approval-checkpoint:software-test:"):
+        raise Card11ActivationError(
+            "card11_software_authority_name_invalid",
+            "software-replica approval references must be visibly software-test scoped",
+        )
+    if not permit_id.startswith("permit.software-test."):
+        raise Card11ActivationError(
+            "card11_software_authority_name_invalid",
+            "software-replica permit identifiers must be visibly software-test scoped",
+        )
+    return _mint_card11_activation_permit(
+        plan=plan,
+        principal_attestation_digest=principal_attestation_digest,
+        approval_capability_digest=approval_capability_digest,
+        approval_checkpoint_ref=approval_checkpoint_ref,
+        permit_id=permit_id,
+    )
+
+
 def authorize_card11_disposable_qualification(
     *,
     plan: Card11ActivationPlan,
@@ -614,10 +695,13 @@ def authorize_card11_disposable_qualification(
             "the Workstation-owned approval checkpoint client is unavailable",
         ) from exc
 
-    if plan.document["purpose"] != "disposable_qualification":
+    if (
+        plan.document["purpose"] != "disposable_qualification"
+        or plan.document["execution_role"] != "human_boundary_dry_run"
+    ):
         raise Card11ActivationError(
             "card11_live_authority_forbidden",
-            "the Card-11 qualification authorizer cannot approve a live activation",
+            "the human Card-11 authorizer cannot approve a live or software-replica plan",
         )
     if type(principal_attestation) is not PrincipalAttestation:
         raise TypeError("Card11 authorization requires an exact principal attestation")
@@ -677,7 +761,19 @@ def authorize_card11_disposable_qualification(
     checkpoint_ref = (
         f"approval-checkpoint:{consumed.request_id}:{consumed.capability_id}"
     )
-    return _issue_card11_activation_permit(
+    if checkpoint_ref.startswith("approval-checkpoint:software-test:"):
+        raise Card11ActivationError(
+            "card11_human_authority_name_invalid",
+            "the Workstation checkpoint cannot use the software-test namespace",
+        )
+    if not permit_id.startswith("permit.") or permit_id.startswith(
+        "permit.software-test."
+    ):
+        raise Card11ActivationError(
+            "card11_human_authority_name_invalid",
+            "the human-bound permit identifier must remain outside software-test scope",
+        )
+    return _mint_card11_activation_permit(
         plan=plan,
         principal_attestation_digest=principal_attestation.sha256,
         approval_capability_digest=approval_capability_digest,
