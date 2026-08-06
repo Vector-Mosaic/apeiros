@@ -39,7 +39,7 @@ from research_core.workspace_store import (  # noqa: E402
     WorkspaceIntegrityError,
     WorkspaceStore,
 )
-from research_core_test_support import resolve_verified_test_source_commit  # noqa: E402
+from research_core_test_support import bind_verified_card11_test_source  # noqa: E402
 
 
 def _sha256(raw: bytes) -> str:
@@ -47,11 +47,17 @@ def _sha256(raw: bytes) -> str:
 
 
 class Card11LifecycleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.source_binding = cls.enterClassContext(
+            bind_verified_card11_test_source(REPO_ROOT)
+        )
+        cls.source_commit = cls.source_binding.source_commit
+
     def setUp(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="codex-card11-lifecycle-")).resolve()
         self.addCleanup(self._cleanup_base)
-        self.source_commit, archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
-        self.assertFalse(archive_bound, "Card11 lifecycle requires current source bytes")
         self.principal = _issue_principal_attestation(
             {
                 "host_name": "CARD11-LIFECYCLE-HOST",

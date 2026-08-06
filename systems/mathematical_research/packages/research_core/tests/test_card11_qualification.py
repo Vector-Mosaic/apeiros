@@ -47,7 +47,10 @@ from research_core.workspace_recovery import (  # noqa: E402
 )
 from research_core.workspace_schema import open_snapshot_connection  # noqa: E402
 from research_core.workspace_store import WorkspaceIntegrityError, WorkspaceStore  # noqa: E402
-from research_core_test_support import resolve_verified_test_source_commit  # noqa: E402
+from research_core_test_support import (  # noqa: E402
+    TestSourceBindingError,
+    bind_verified_card11_test_source,
+)
 
 
 def _sha256(raw: bytes) -> str:
@@ -55,11 +58,17 @@ def _sha256(raw: bytes) -> str:
 
 
 class Card11QualificationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.source_binding = cls.enterClassContext(
+            bind_verified_card11_test_source(REPO_ROOT)
+        )
+        cls.source_commit = cls.source_binding.source_commit
+
     def setUp(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="codex-card11-qualification-")).resolve()
         self.addCleanup(self._cleanup_base)
-        self.source_commit, archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
-        self.assertFalse(archive_bound, "Card11 qualification requires current source bytes")
         self.principal = _issue_principal_attestation(
             {
                 "host_name": "CARD11-TEST-HOST",
@@ -298,10 +307,42 @@ class Card11QualificationTests(unittest.TestCase):
         self.assertFalse(self.base.exists())
 
     def test_source_execution_requires_same_checkout_and_clean_worktree(self) -> None:
-        _verify_executing_checkout(REPO_ROOT)
-        with self.assertRaises(Card11QualificationError) as mismatch:
-            _verify_executing_checkout(self.base)
-        self.assertEqual(mismatch.exception.code, "card11_executing_checkout_mismatch")
+        if self.source_binding.archive_bound:
+            with self.assertRaises(Card11QualificationError) as unbound:
+                _verify_executing_checkout(REPO_ROOT)
+            self.assertEqual(
+                unbound.exception.code, "card11_executing_checkout_unbound"
+            )
+            self.source_binding.verify_card11_source(
+                REPO_ROOT,
+                source_commit=self.source_commit,
+                relative_paths=(CANONICAL_STATE_REPO_PATH,),
+            )
+            with self.assertRaises(TestSourceBindingError):
+                self.source_binding.verify_card11_source(
+                    self.base,
+                    source_commit=self.source_commit,
+                    relative_paths=(CANONICAL_STATE_REPO_PATH,),
+                )
+            with self.assertRaises(TestSourceBindingError):
+                self.source_binding.verify_card11_source(
+                    REPO_ROOT,
+                    source_commit="0" * 40,
+                    relative_paths=(CANONICAL_STATE_REPO_PATH,),
+                )
+            with self.assertRaises(TestSourceBindingError):
+                self.source_binding.verify_card11_source(
+                    REPO_ROOT,
+                    source_commit=self.source_commit,
+                    relative_paths=("missing-card11-source",),
+                )
+        else:
+            _verify_executing_checkout(REPO_ROOT)
+            with self.assertRaises(Card11QualificationError) as mismatch:
+                _verify_executing_checkout(self.base)
+            self.assertEqual(
+                mismatch.exception.code, "card11_executing_checkout_mismatch"
+            )
 
         git_root = self.base / "dirty-git-root"
         git_root.mkdir()

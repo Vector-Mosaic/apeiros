@@ -6,8 +6,13 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import contextmanager
+from dataclasses import dataclass
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
+from typing import Iterator
+from unittest.mock import patch
 
 from research_core.admission_preparation import (
     INCUMBENT_ADMISSION_ADAPTER_ID,
@@ -141,6 +146,189 @@ def resolve_verified_test_source_commit(repo_root: Path | str) -> tuple[str, boo
     ):
         raise TestSourceBindingError("worker source tree identity does not match its request")
     return commit, True
+
+
+@dataclass(frozen=True)
+class VerifiedTestSourceBinding:
+    """One exact test-source identity without granting Card-11 runtime authority."""
+
+    repo_root: Path
+    source_commit: str
+    provenance_kind: str
+    request_sha256: str | None = None
+    manifest_sha256: str | None = None
+    manifest_entries: Mapping[str, str] = MappingProxyType({})
+
+    @property
+    def archive_bound(self) -> bool:
+        return self.provenance_kind == "sealed_worker_archive"
+
+    def _verify_selected_archive(
+        self,
+        selected_root: Path | str,
+        *,
+        source_commit: str,
+        relative_paths: tuple[str, ...],
+    ) -> None:
+        if not self.archive_bound:
+            raise TestSourceBindingError("test source is not a sealed worker archive")
+        selected = Path(selected_root).resolve()
+        try:
+            same_root = os.path.samefile(selected, self.repo_root)
+        except OSError as exc:
+            raise TestSourceBindingError(
+                "Card11 test source root could not be compared"
+            ) from exc
+        if not same_root or source_commit != self.source_commit:
+            raise TestSourceBindingError(
+                "Card11 test source does not match the verified worker archive"
+            )
+
+        request_path = self.repo_root.parent / "request.json"
+        manifest_path = self.repo_root.parent / "source-manifest.json"
+        try:
+            request_raw = request_path.read_bytes()
+            manifest_raw = manifest_path.read_bytes()
+            request = loads_strict_json_bytes(request_raw)
+            manifest = loads_strict_json_bytes(manifest_raw)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise TestSourceBindingError(
+                "Card11 worker source metadata is unavailable"
+            ) from exc
+        if (
+            not isinstance(request, Mapping)
+            or not isinstance(manifest, Mapping)
+            or hashlib.sha256(request_raw).hexdigest() != self.request_sha256
+            or hashlib.sha256(manifest_raw).hexdigest() != self.manifest_sha256
+            or request.get("source_commit") != self.source_commit
+            or manifest.get("source_commit") != self.source_commit
+            or request.get("source_delivery") != "exact_pushed_commit_archive"
+            or request.get("controller_worktree_included") is not False
+            or request.get("source_tree_manifest_sha256") != self.manifest_sha256
+        ):
+            raise TestSourceBindingError(
+                "Card11 worker source metadata changed after verification"
+            )
+
+        for relative in relative_paths:
+            if not isinstance(relative, str) or not relative:
+                raise TestSourceBindingError("Card11 source path is invalid")
+            normalized = Path(*relative.replace("\\", "/").split("/"))
+            path = (self.repo_root / normalized).resolve()
+            try:
+                path.relative_to(self.repo_root)
+            except ValueError as exc:
+                raise TestSourceBindingError("Card11 source path escaped the archive") from exc
+            expected_sha256 = self.manifest_entries.get(normalized.as_posix())
+            if (
+                expected_sha256 is None
+                or not path.is_file()
+                or path.is_symlink()
+                or hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha256
+            ):
+                raise TestSourceBindingError(
+                    f"Card11 source path is not exact archive content: {relative}"
+                )
+
+    def verify_card11_source(
+        self,
+        selected_root: Path | str,
+        *,
+        source_commit: str,
+        relative_paths: tuple[str, ...],
+    ) -> None:
+        """Test-only side effect replacing the checkout-specific production gate."""
+
+        self._verify_selected_archive(
+            selected_root,
+            source_commit=source_commit,
+            relative_paths=relative_paths,
+        )
+
+    def verified_archive_head(self, selected_root: Path | str) -> str:
+        """Supply recovery tests the commit already bound by the sealed archive."""
+
+        self._verify_selected_archive(
+            selected_root,
+            source_commit=self.source_commit,
+            relative_paths=(),
+        )
+        return self.source_commit
+
+
+def resolve_verified_test_source_binding(
+    repo_root: Path | str,
+) -> VerifiedTestSourceBinding:
+    """Resolve a typed Git-checkout or sealed-worker test-source binding."""
+
+    root = Path(repo_root).resolve()
+    commit, archive_bound = resolve_verified_test_source_commit(root)
+    if not archive_bound:
+        return VerifiedTestSourceBinding(
+            repo_root=root,
+            source_commit=commit,
+            provenance_kind="git_checkout",
+        )
+
+    executing_root = Path(__file__).resolve().parents[5]
+    try:
+        same_root = os.path.samefile(root, executing_root)
+    except OSError as exc:
+        raise TestSourceBindingError(
+            "sealed Card11 tests are not executing from their selected source root"
+        ) from exc
+    if not same_root:
+        raise TestSourceBindingError(
+            "sealed Card11 tests selected a different executing source root"
+        )
+
+    request_raw = (root.parent / "request.json").read_bytes()
+    manifest_raw = (root.parent / "source-manifest.json").read_bytes()
+    manifest = loads_strict_json_bytes(manifest_raw)
+    if not isinstance(manifest, Mapping) or not isinstance(
+        manifest.get("entries"), list
+    ):
+        raise TestSourceBindingError("worker source manifest has no entry inventory")
+    entries: dict[str, str] = {}
+    for raw_entry in manifest["entries"]:
+        if not isinstance(raw_entry, Mapping):
+            raise TestSourceBindingError("worker source manifest entry is malformed")
+        relative = raw_entry.get("path")
+        digest = raw_entry.get("sha256")
+        if not isinstance(relative, str) or not isinstance(digest, str):
+            raise TestSourceBindingError("worker source manifest entry is malformed")
+        entries[relative] = digest
+    return VerifiedTestSourceBinding(
+        repo_root=root,
+        source_commit=commit,
+        provenance_kind="sealed_worker_archive",
+        request_sha256=hashlib.sha256(request_raw).hexdigest(),
+        manifest_sha256=hashlib.sha256(manifest_raw).hexdigest(),
+        manifest_entries=MappingProxyType(entries),
+    )
+
+
+@contextmanager
+def bind_verified_card11_test_source(
+    repo_root: Path | str,
+) -> Iterator[VerifiedTestSourceBinding]:
+    """Adapt only Card-11 tests to an already verified exact worker archive."""
+
+    binding = resolve_verified_test_source_binding(repo_root)
+    if not binding.archive_bound:
+        yield binding
+        return
+    with (
+        patch(
+            "research_core.card11_qualification._verify_exact_pushed_source",
+            side_effect=binding.verify_card11_source,
+        ),
+        patch(
+            "research_core.workspace_recovery._git_head",
+            side_effect=binding.verified_archive_head,
+        ),
+    ):
+        yield binding
 
 
 def root_authorization():
