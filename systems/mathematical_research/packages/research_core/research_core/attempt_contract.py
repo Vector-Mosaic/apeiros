@@ -31,6 +31,7 @@ ATTEMPT_RESULT_ENVELOPE_SCHEMA_REPO_PATH = (
 )
 _SETTLEMENT_TRANSITION_ISSUER_TOKEN = object()
 _SETTLEMENT_TRANSITION_ISSUER_SECRET = os.urandom(32)
+_CONTROL_ADMISSION_ISSUER_TOKEN = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +54,95 @@ class ResearchAttemptResultEnvelope:
         object.__setattr__(self, "document", deep_freeze(self.document))
         if self.digest_sha256 != _sha256(canonical_json_bytes(self.document)):
             raise ValueError("Attempt result digest does not match its document")
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchControlAttemptAdmission:
+    """Proof-neutral P11-D validation of one v3 Session against shared control.
+
+    This is not a provider launch permit.  It exists so both ``branch_work``
+    and non-owning ``mission_support`` Sessions can be checked before a later
+    Workstation intent schema is designed, without changing the historical v1
+    transport contract.
+    """
+
+    project_id: str
+    mission_id: str
+    session_id: str
+    topology: str
+    session_function: str
+    mission_bundle_sha256: str
+    research_control_source_sha256: str
+    research_control_projection_sha256: str
+    zero_launch_reasons: tuple[str, ...]
+    dispatch_authorized: bool = False
+    adapter_state: str = "inactive"
+    mathematical_effect: str = "none"
+    _issuer_token: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._issuer_token is not _CONTROL_ADMISSION_ISSUER_TOKEN:
+            raise ValueError(
+                "research-control Attempt admission must be issued by its validator"
+            )
+        if any(
+            not isinstance(value, str) or not value
+            for value in (
+                self.project_id,
+                self.mission_id,
+                self.session_id,
+                self.topology,
+                self.session_function,
+            )
+        ):
+            raise ValueError("research-control Attempt admission identity is invalid")
+        for digest in (
+            self.mission_bundle_sha256,
+            self.research_control_source_sha256,
+            self.research_control_projection_sha256,
+        ):
+            if len(digest) != 64 or any(
+                character not in "0123456789abcdef" for character in digest
+            ):
+                raise ValueError("research-control Attempt admission digest is invalid")
+        if (
+            self.dispatch_authorized
+            or self.adapter_state != "inactive"
+            or self.mathematical_effect != "none"
+        ):
+            raise ValueError(
+                "pre-Card-11 Attempt admission remains inactive and proof-neutral"
+            )
+        if (
+            not self.zero_launch_reasons
+            or any(not isinstance(item, str) or not item for item in self.zero_launch_reasons)
+            or len(set(self.zero_launch_reasons)) != len(self.zero_launch_reasons)
+        ):
+            raise ValueError("inactive Attempt admission requires exact zero-launch reasons")
+        object.__setattr__(self, "zero_launch_reasons", tuple(sorted(self.zero_launch_reasons)))
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "kind": "research_control_attempt_admission",
+            "project_id": self.project_id,
+            "mission_id": self.mission_id,
+            "session_id": self.session_id,
+            "topology": self.topology,
+            "session_function": self.session_function,
+            "mission_bundle_sha256": self.mission_bundle_sha256,
+            "research_control_source_sha256": self.research_control_source_sha256,
+            "research_control_projection_sha256": (
+                self.research_control_projection_sha256
+            ),
+            "zero_launch_reasons": list(self.zero_launch_reasons),
+            "dispatch_authorized": self.dispatch_authorized,
+            "adapter_state": self.adapter_state,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _sha256(canonical_json_bytes(self.to_mapping()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +429,154 @@ def validate_session_execution_intent(
     digest = _sha256(canonical_json_bytes(material))
     value = ResearchSessionExecutionIntent(material, digest)
     return OperationResult(value=value, metrics={"dispatch_authorized": False})
+
+
+def validate_inactive_attempt_admission(
+    *,
+    session_id: str,
+    mission_bundle: MissionBundle,
+    control_snapshot: object,
+) -> OperationResult[ResearchControlAttemptAdmission]:
+    """Bind one Mission-v3 Session to the sole shared store projection.
+
+    ``adapter_not_active`` and the Cards-1-to-10 active-Session lifecycle are
+    expected inactive boundary reasons.  Every mathematical/control reason
+    (stale Context, ceiling debt mismatch, hold, A1 gap, or ambiguity) remains
+    blocking.
+    """
+
+    from .workspace_store import (
+        ResearchControlStoreSnapshot,
+        WorkspaceIntegrityError,
+    )
+
+    if not isinstance(session_id, str) or not session_id:
+        return _failure(
+            "attempt_control_invalid",
+            "attempt_admission.session_id",
+            "must be a non-empty Session identity",
+        )
+    if type(mission_bundle) is not MissionBundle:
+        return _failure(
+            "attempt_control_invalid",
+            "attempt_admission.mission_bundle",
+            "requires an exact MissionBundle",
+        )
+    if type(control_snapshot) is not ResearchControlStoreSnapshot:
+        return _failure(
+            "attempt_control_invalid",
+            "attempt_admission.control_snapshot",
+            "requires an exact store-issued research-control snapshot",
+        )
+    try:
+        control_snapshot.verify_issued()
+    except (TypeError, ValueError, WorkspaceIntegrityError) as exc:
+        return _failure(
+            "attempt_control_invalid",
+            "attempt_admission.control_snapshot",
+            str(exc),
+        )
+    bundle = mission_bundle.document
+    if (
+        bundle.get("schema_version") != 3
+        or mission_bundle.digest_sha256 != control_snapshot.mission_bundle_sha256
+        or bundle.get("project_id") != control_snapshot.project_id
+    ):
+        return _failure(
+            "attempt_control_stale",
+            "attempt_admission.mission_bundle",
+            "does not bind the snapshot's exact Mission-v3 source",
+        )
+    sessions = [
+        item for item in bundle["sessions"] if item["session_id"] == session_id
+    ]
+    eligibility = [
+        item
+        for item in control_snapshot.projection.payload["session_eligibility"]
+        if item["session_id"] == session_id
+    ]
+    if len(sessions) != 1 or len(eligibility) != 1:
+        return _failure(
+            "attempt_control_invalid",
+            "attempt_admission.session_id",
+            "does not identify one projection-bound Session",
+        )
+    session = sessions[0]
+    item = eligibility[0]
+    permitted_inactive_reasons = {"adapter_not_active", "session_not_planned"}
+    blocking_reasons = sorted(
+        set(item["ineligibility_reasons"]) - permitted_inactive_reasons
+    )
+    if control_snapshot.projection.payload["ambiguity"]["present"]:
+        blocking_reasons = sorted(
+            set(blocking_reasons) | {"research_control_ambiguity"}
+        )
+    if blocking_reasons:
+        return _failure(
+            "attempt_control_blocked",
+            "attempt_admission.control_snapshot",
+            "Session is blocked by shared control: " + ",".join(blocking_reasons),
+        )
+    zero_launch_reasons = tuple(
+        sorted(
+            set(control_snapshot.projection.payload["zero_launch_reasons"])
+            | {"adapter_not_active"}
+        )
+    )
+    value = ResearchControlAttemptAdmission(
+        project_id=control_snapshot.project_id,
+        mission_id=str(session["mission_id"]),
+        session_id=session_id,
+        topology=str(session["topology"]),
+        session_function=str(session["session_function"]),
+        mission_bundle_sha256=mission_bundle.digest_sha256,
+        research_control_source_sha256=(
+            control_snapshot.source_snapshot.digest_sha256
+        ),
+        research_control_projection_sha256=(
+            control_snapshot.projection.digest_sha256
+        ),
+        zero_launch_reasons=zero_launch_reasons,
+        _issuer_token=_CONTROL_ADMISSION_ISSUER_TOKEN,
+    )
+    return OperationResult(
+        value=value,
+        metrics={
+            "dispatch_authorized": False,
+            "research_control_projection_sha256": (
+                control_snapshot.projection.digest_sha256
+            ),
+        },
+    )
+
+
+def validate_intent_against_research_control(
+    intent: ResearchSessionExecutionIntent,
+    mission_bundle: MissionBundle,
+    *,
+    control_snapshot: object,
+) -> OperationResult[ResearchSessionExecutionIntent]:
+    """Add the P11-D control binding to the unchanged legacy branch intent."""
+
+    scoped = validate_intent_against_mission(intent, mission_bundle)
+    if not scoped.ok or scoped.value is None:
+        return scoped
+    admitted = validate_inactive_attempt_admission(
+        session_id=str(intent.document["session_id"]),
+        mission_bundle=mission_bundle,
+        control_snapshot=control_snapshot,
+    )
+    if not admitted.ok:
+        return OperationResult(value=None, failure=admitted.failure)
+    return OperationResult(
+        value=intent,
+        metrics={
+            "dispatch_authorized": False,
+            "research_control_projection_sha256": (
+                admitted.value.research_control_projection_sha256
+            ),
+        },
+    )
 
 
 def validate_attempt_result_envelope(

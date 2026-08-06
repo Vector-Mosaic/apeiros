@@ -92,6 +92,19 @@ effects could be measured independently in Cards 1-10. The
 qualifies only this inactive disposable-data scope; no Cards 11 or later live
 data root exists.
 
+P11-A through P11-G retain that same data boundary. Mission v3 uses the
+existing append-only revision rows; SQLite schema v3 adds only the typed
+`resolution_requirement` relation through migration 0003. Requirement
+satisfaction, Mission occupancy, and backpressure are derived rather than
+stored as a mutable flag or queue. The pinned research-control snapshot is a
+store-issued projection, not a second store. Immutable qualification-custody
+values carry only digests, opaque attestation references, role/exposure
+bindings, excluded horizons, arm seals, and case-barrier metadata; the
+qualification controller owns no storage and does not authenticate external or
+human custody. Restricted masters remain outside the workspace and CAS.
+Complete-route intake reuses ordinary Evidence/CAS plus existing inert task-only
+delivery-intent and hold rows.
+
 The current RH state includes independently audited primary-source records for
 the raw de Bruijn--Newman PF5 counterexample, the externally audited
 Weyl/Volterra preprint, the KPS Bernstein--Pick implication, and the standard

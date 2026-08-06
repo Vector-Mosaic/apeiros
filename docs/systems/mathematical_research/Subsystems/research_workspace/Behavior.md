@@ -4,17 +4,19 @@
 
 ## Scope
 
-This document describes only the package behavior implemented for inactive
-Research Workspace Cards 1-10. The implementation is exercised against
-caller-supplied disposable roots. It does not select a live root, activate a
-Mission, dispatch an Attempt, contact a provider, mutate Campaign v4 or
-`research_state.json`, decide Admission, publish, or change mathematical
-status.
+This document describes the package behavior implemented for inactive Research
+Workspace Cards 1-10 and the separately versioned pre-Card-11 prerequisites
+P11-A through P11-G. Both slices are exercised only against caller-supplied
+disposable roots. They do not select a live root, activate a Mission, dispatch
+an Attempt, contact a provider, mutate Campaign v4 or `research_state.json`,
+run a benchmark, decide Admission, publish, or change mathematical status.
 
-The exact implementation is
+Cards 1-10 are
 [qualified only at the inactive, disposable-root scope](../../Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md)
-and exact pushed commit `0000000000000000000000000000000000000000`.
-Cards 11 and later are not authorized.
+at exact pushed commit `0000000000000000000000000000000000000000`.
+That receipt remains limited to Cards 1-10. P11 is implemented separately and
+has its own registered verification target, but its exact checkpoint receipt
+is pending. Cards 11 and later remain unauthorized.
 
 ## State and writer behavior
 
@@ -145,6 +147,48 @@ reconciliation accepts only an exact source state or exact committed target
 state; it rolls forward a uniquely determined completion and refuses ambiguous
 artifacts. It never migrates at startup, selects a live root, downgrades, or
 auto-resumes work.
+
+## Pre-Card-11 research-control behavior
+
+Mission schema v2 remains readable unchanged. Schema v3 adds one progressive
+Strategy capsule, an exact ready-unit digest, a positive unresolved-bundle
+ceiling, and closed `branch_work` and `mission_support` Session topologies.
+Mission-support Sessions own no Branch, Strategy, or ready unit; their closed
+function must match any exact `resolution_requirement` they are assigned.
+
+Resolution requirements are immutable Evidence relations from one settled
+Session-output Evidence item to one typed requirement Evidence item. A later
+distinct resolver may satisfy the requirement only through an exact use edge
+to that target and relation ID. Resolution, occupancy, and backpressure are
+derived; there is no mutable resolved flag, decision queue, or bundle object.
+At the positive Mission ceiling, unbound work is ineligible.
+
+`WorkspaceStore.read_research_control_snapshot()` is the sole pinned source for
+the shared research-control projection. Atomic v3 Context/Session creation,
+inactive Attempt admission, operator presentation, and recovery consume that
+same store-issued snapshot. Stale Contexts, active holds, incomplete A1
+intake, ambiguity, and recovery without explicit resume remain zero-launch.
+
+Collision Evidence keeps literal duplication separate from suspected
+equivalence and target restatement. Only a literal duplicate can issue a merge
+permit. Immutable qualification-custody values carry only digests, opaque
+attestation references, role/exposure bindings, and excluded horizons; the
+qualification controller owns no storage and validates no external
+authenticity. Actual authenticated-external or human custody is established
+outside the package. Arm stages are monotone, all arms must close before the
+case barrier closes, and the resulting permit exposes metadata only; it never
+reveals a restricted master.
+
+Purported-complete-route intake is preservation first. One command commits an
+exact Evidence closure; only a store-issued closure read handle can produce the
+typed A1 plan. The plan composes with the existing task-only A1 alert, delivery
+intent, and hold owner. Its Evidence subject retains the exact candidate and
+claimed scope; the writer reconstructs the complete task-only A1 scope from
+that subject and rejects any missing, extra, or substituted scope member. If
+the Evidence commit exists without its matching hold, the projection derives
+`a1_intake_incomplete` and blocks launch so a restart can finish the second
+command deterministically. Quarantined bytes cannot enter this ordinary route,
+and no component classifies proof strength.
 
 ## Observability behavior
 

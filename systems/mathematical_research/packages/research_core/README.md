@@ -74,6 +74,17 @@ qualification. Cards 1-10 are qualified only at exact pushed commit
 They remain inactive, and Cards 11 and later activation gates remain separately
 unauthorized.
 
+The separately versioned pre-Card-11 package slice P11-A through P11-G adds
+Mission-v3 progressive Strategy/ready-unit and topology contracts, immutable
+resolution requirements with derived backpressure, one shared store-issued
+research-control projection, proof-neutral collision/qualification-custody
+barriers, and preservation-first purported-complete-route intake composed with
+the existing inactive task-only A1 alert/hold. Mission v2 remains readable and
+SQLite migration 0003 preserves prior rows. The separate
+`WORKSPACE-PRE-CARD11-INACTIVE` target exercises these contracts on three fresh
+disposable roots. It has no benchmark, provider, dispatch, public, canonical,
+Admission, or mathematical effect and does not authorize Card 11.
+
 Use the stable repo entrypoint:
 
 ```text

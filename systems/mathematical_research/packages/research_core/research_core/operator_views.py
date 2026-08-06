@@ -143,6 +143,8 @@ class SafeViewRecord:
 
 
 class SessionFunction(str, Enum):
+    """Historical Cards-1-to-10 operator vocabulary; preserved unchanged."""
+
     GENERATE = "generate"
     DERIVE = "derive"
     ATTACK = "attack"
@@ -834,3 +836,80 @@ def build_task_presentation_from_control_snapshot(
         packets=ordered_packets,
     )
     return TaskPresentationPacket((now, attention))
+
+
+def build_task_presentation_from_research_control_snapshot(
+    *,
+    snapshot: object,
+    source_revisions: SourceRevisionBinding,
+    generated_at: str,
+    proof_status: ProofStatusBinding,
+) -> TaskPresentationPacket:
+    """Render Strategy/debt/zero-launch state from the one shared projection."""
+
+    from .workspace_store import ResearchControlStoreSnapshot
+
+    if type(snapshot) is not ResearchControlStoreSnapshot:
+        raise TypeError(
+            "research-control presentation requires an exact store-issued snapshot"
+        )
+    snapshot.verify_issued()
+    expected_writer_epoch = (
+        snapshot.current_writer_epoch
+        if snapshot.current_writer_epoch is not None
+        else snapshot.writer_epoch_high_watermark
+    )
+    if (
+        source_revisions.project_id != snapshot.project_id
+        or source_revisions.project_commit != snapshot.project_commit
+        or source_revisions.root_digest != snapshot.root_digest
+        or source_revisions.canonical_authority_digest
+        != snapshot.canonical_authority_digest
+        or expected_writer_epoch < 1
+        or source_revisions.writer_epoch != expected_writer_epoch
+    ):
+        raise ValueError(
+            "research-control snapshot is not bound to the supplied source revision"
+        )
+    if not isinstance(proof_status, ProofStatusBinding):
+        raise TypeError("proof status must be a typed source binding")
+    if proof_status.canonical_authority_digest != snapshot.canonical_authority_digest:
+        raise ValueError("proof status and research-control authority differ")
+    control = snapshot.projection.payload
+    view = _view(
+        ViewKind.NOW,
+        {
+            "research_control_projection_sha256": snapshot.projection.digest_sha256,
+            "mission": deep_thaw(control["mission"]),
+            "selected_ready_units": deep_thaw(control["selected_ready_units"]),
+            "strategy_rationales": [
+                {
+                    "strategy_id": item["strategy_id"],
+                    "attention_state": item["attention_state"],
+                    "selected_action": item["selected_action"],
+                    "rationale": item["rationale"],
+                    "no_unit_reason": item["no_unit_reason"],
+                }
+                for item in control["strategies"]
+                if item["is_current"]
+            ],
+            "unresolved_decision_bundles": deep_thaw(
+                control["unresolved_decision_bundles"]
+            ),
+            "context_freshness": deep_thaw(control["context_freshness"]),
+            "session_eligibility": deep_thaw(control["session_eligibility"]),
+            "a1_intake_incomplete": deep_thaw(control["a1_intake_incomplete"]),
+            "ambiguity": deep_thaw(control["ambiguity"]),
+            "zero_launch_reasons": deep_thaw(control["zero_launch_reasons"]),
+            "proof_status": {
+                "status_literal": proof_status.status_literal.value,
+                "canonical_source_id": proof_status.canonical_source_id,
+                "canonical_authority_digest": proof_status.canonical_authority_digest,
+            },
+            "adapter_state": snapshot.adapter_state,
+            "mathematical_effect": "none",
+        },
+        source_revisions=source_revisions,
+        generated_at=generated_at,
+    )
+    return TaskPresentationPacket((view,))

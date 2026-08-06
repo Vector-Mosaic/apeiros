@@ -159,8 +159,28 @@ summaries or sensitive handles rather than proof bytes.
 
 [Private operational or separate-project material omitted.]
 
+P11-A through P11-G are an additive package-contract version, not a new owner.
+Mission schema v2 remains readable and schema v3 adds the progressive Strategy
+capsule, ready-unit digest, positive unresolved-bundle ceiling, closed Session
+topology/function vocabulary, and exact requirement binding. The closed
+requirement kinds are normalization, collision, source, review, synthesis, and
+strategy, each mapped to its allowed mission-support function.
+
+`resolution_requirement` is a typed Evidence relation with structured scope;
+only a later distinct Evidence resolver using the exact relation and target can
+satisfy it. The sole `WorkspaceStore` issues the pinned shared research-control
+snapshot consumed by v3 Session creation, inactive Attempt admission, operator
+presentation, and recovery. Custody modes, collision identities, arm seals,
+case barriers, and metadata-only reveal permits are closed proof-neutral
+contracts. Strict-external custody requires external attestation. Complete-
+route intake derives canonical Evidence/closure/alert/hold/delivery IDs,
+requires verified Evidence preservation before A1 planning, preserves the
+candidate and exact claimed scope in the Evidence subject, and requires the
+writer to rederive the exact complete task-only A1 scope before composing with
+the existing inactive alert owner.
+
 Cards 1-10 carry no live activation or mathematical authority. Cards 11 and
-later require their separate human gates.
+later require their separate human gates; P11 does not weaken that boundary.
 
 ## Claim contract
 

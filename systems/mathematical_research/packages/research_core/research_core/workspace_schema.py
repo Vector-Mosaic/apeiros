@@ -19,8 +19,8 @@ from typing import Any, Iterable, Mapping
 from .json_support import canonical_json_bytes, loads_strict_json_object
 
 
-APPLICATION_VERSION = "research-workspace-inactive-v1"
-SCHEMA_VERSION = 2
+APPLICATION_VERSION = "research-workspace-inactive-v2"
+SCHEMA_VERSION = 3
 DEFAULT_BUSY_TIMEOUT_MS = 5_000
 
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import hmac
+import math
 import os
 import re
 import shutil
@@ -32,6 +33,7 @@ from .observability import (
     emit_event_safely,
 )
 from .research_model import deep_freeze, deep_thaw
+from .research_semantics import ResolutionRequirementKind
 from .workspace_paths import WorkspacePaths
 
 if TYPE_CHECKING:
@@ -705,13 +707,162 @@ class IndependenceDisclosure:
         }
 
 
+_RESOLUTION_REQUIREMENT_SCOPE_KEYS = frozenset(
+    {
+        "session_id",
+        "requirement_kind",
+        "authored_trigger_basis",
+        "subject_scope",
+    }
+)
+_RESOLUTION_SATISFACTION_SCOPE_KEYS = frozenset(
+    {"scope_kind", "consumer_use", "requirement_relation_id"}
+)
+RESOLUTION_SATISFACTION_SCOPE_KIND = "resolution_requirement_satisfaction"
+RESOLUTION_SATISFACTION_CONSUMER_USE = "satisfies_resolution_requirement"
+
+
+def _freeze_canonical_json_object(
+    value: Mapping[str, Any],
+    *,
+    label: str,
+) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or not value:
+        raise ValueError(f"{label} must be a non-empty JSON object")
+
+    def validate(item: Any, *, location: str) -> None:
+        if isinstance(item, Mapping):
+            for key, child in item.items():
+                if not isinstance(key, str) or not key:
+                    raise ValueError(f"{location} keys must be non-empty strings")
+                validate(child, location=f"{location}.{key}")
+            return
+        if isinstance(item, (list, tuple)):
+            for index, child in enumerate(item):
+                validate(child, location=f"{location}[{index}]")
+            return
+        if item is None or isinstance(item, (str, bool, int)):
+            return
+        if isinstance(item, float) and math.isfinite(item):
+            return
+        raise ValueError(f"{location} must contain only finite JSON values")
+
+    validate(value, location=label)
+    canonical_json_bytes(value)
+    return deep_freeze(value)
+
+
+@dataclass(frozen=True)
+class ResolutionRequirementScope:
+    """Canonical authored scope for one proof-neutral resolution requirement."""
+
+    session_id: str
+    requirement_kind: ResolutionRequirementKind | str
+    authored_trigger_basis: Mapping[str, Any]
+    subject_scope: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.session_id, str) or not self.session_id.strip():
+            raise ValueError("resolution requirement session_id must be non-empty")
+        try:
+            kind = ResolutionRequirementKind(self.requirement_kind)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("unsupported resolution requirement kind") from exc
+        object.__setattr__(self, "requirement_kind", kind)
+        object.__setattr__(
+            self,
+            "authored_trigger_basis",
+            _freeze_canonical_json_object(
+                self.authored_trigger_basis,
+                label="authored_trigger_basis",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "subject_scope",
+            _freeze_canonical_json_object(
+                self.subject_scope,
+                label="subject_scope",
+            ),
+        )
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any]) -> "ResolutionRequirementScope":
+        if (
+            not isinstance(payload, Mapping)
+            or set(payload) != _RESOLUTION_REQUIREMENT_SCOPE_KEYS
+        ):
+            raise ValueError("resolution requirement scope has an invalid shape")
+        return cls(
+            session_id=payload["session_id"],
+            requirement_kind=payload["requirement_kind"],
+            authored_trigger_basis=payload["authored_trigger_basis"],
+            subject_scope=payload["subject_scope"],
+        )
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "requirement_kind": self.requirement_kind.value,
+            "authored_trigger_basis": deep_thaw(self.authored_trigger_basis),
+            "subject_scope": deep_thaw(self.subject_scope),
+        }
+
+
+@dataclass(frozen=True)
+class ResolutionRequirementSatisfactionScope:
+    """Exact consumer-owned use edge that satisfies one named requirement."""
+
+    requirement_relation_id: str
+    scope_kind: str = RESOLUTION_SATISFACTION_SCOPE_KIND
+    consumer_use: str = RESOLUTION_SATISFACTION_CONSUMER_USE
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.requirement_relation_id, str)
+            or not self.requirement_relation_id.strip()
+        ):
+            raise ValueError("requirement_relation_id must be non-empty")
+        if self.scope_kind != RESOLUTION_SATISFACTION_SCOPE_KIND:
+            raise ValueError("unsupported resolution satisfaction scope kind")
+        if self.consumer_use != RESOLUTION_SATISFACTION_CONSUMER_USE:
+            raise ValueError("unsupported resolution satisfaction consumer use")
+
+    @classmethod
+    def from_payload(
+        cls, payload: Mapping[str, Any]
+    ) -> "ResolutionRequirementSatisfactionScope":
+        if (
+            not isinstance(payload, Mapping)
+            or set(payload) != _RESOLUTION_SATISFACTION_SCOPE_KEYS
+        ):
+            raise ValueError("resolution satisfaction scope has an invalid shape")
+        return cls(
+            requirement_relation_id=payload["requirement_relation_id"],
+            scope_kind=payload["scope_kind"],
+            consumer_use=payload["consumer_use"],
+        )
+
+    def to_payload(self) -> dict[str, str]:
+        return {
+            "scope_kind": self.scope_kind,
+            "consumer_use": self.consumer_use,
+            "requirement_relation_id": self.requirement_relation_id,
+        }
+
+
 @dataclass(frozen=True)
 class EvidenceRelation:
     relation_id: str
     relation_kind: str
     source_evidence: tuple[str, int]
     target_evidence: tuple[str, int]
-    exact_scope: str
+    exact_scope: (
+        str
+        | Mapping[str, Any]
+        | ResolutionRequirementScope
+        | ResolutionRequirementSatisfactionScope
+    )
     consumer_use: str | None = None
 
     def __post_init__(self) -> None:
@@ -723,8 +874,32 @@ class EvidenceRelation:
             "duplicate",
             "dispute",
             "consumer_use",
+            "resolution_requirement",
         }:
             raise ValueError("unsupported Evidence relation")
+        if self.relation_kind == "resolution_requirement":
+            scope = (
+                self.exact_scope
+                if isinstance(self.exact_scope, ResolutionRequirementScope)
+                else ResolutionRequirementScope.from_payload(self.exact_scope)
+            )
+            object.__setattr__(self, "exact_scope", deep_freeze(scope.to_payload()))
+        elif self.relation_kind == "consumer_use" and not isinstance(
+            self.exact_scope, str
+        ):
+            scope = (
+                self.exact_scope
+                if isinstance(
+                    self.exact_scope, ResolutionRequirementSatisfactionScope
+                )
+                else ResolutionRequirementSatisfactionScope.from_payload(
+                    self.exact_scope
+                )
+            )
+            object.__setattr__(self, "exact_scope", deep_freeze(scope.to_payload()))
+            object.__setattr__(self, "consumer_use", scope.consumer_use)
+        elif not isinstance(self.exact_scope, str):
+            raise ValueError("existing Evidence relation scopes remain strings")
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -732,9 +907,99 @@ class EvidenceRelation:
             "relation_kind": self.relation_kind,
             "source_evidence": list(self.source_evidence),
             "target_evidence": list(self.target_evidence),
-            "exact_scope": self.exact_scope,
+            "exact_scope": (
+                deep_thaw(self.exact_scope)
+                if isinstance(self.exact_scope, Mapping)
+                else self.exact_scope
+            ),
             "consumer_use": self.consumer_use,
         }
+
+
+def build_resolution_requirement_relation(
+    *,
+    relation_id: str,
+    source_settled_session_output_evidence: tuple[str, int],
+    target_requirement_evidence: tuple[str, int],
+    session_id: str,
+    requirement_kind: ResolutionRequirementKind | str,
+    authored_trigger_basis: Mapping[str, Any],
+    subject_scope: Mapping[str, Any],
+) -> EvidenceRelation:
+    """Build the immutable relation; settlement/type checks remain source-bound."""
+
+    if source_settled_session_output_evidence == target_requirement_evidence:
+        raise ValueError("resolution requirement source and target must be distinct")
+    return EvidenceRelation(
+        relation_id=relation_id,
+        relation_kind="resolution_requirement",
+        source_evidence=source_settled_session_output_evidence,
+        target_evidence=target_requirement_evidence,
+        exact_scope=ResolutionRequirementScope(
+            session_id=session_id,
+            requirement_kind=requirement_kind,
+            authored_trigger_basis=authored_trigger_basis,
+            subject_scope=subject_scope,
+        ),
+    )
+
+
+def resolution_requirement_is_satisfied(
+    requirement: EvidenceRelation,
+    relations: Iterable[EvidenceRelation],
+) -> bool:
+    """Derive satisfaction from a later consumer-use edge, never mutable state."""
+
+    if requirement.relation_kind != "resolution_requirement":
+        raise ValueError("satisfaction requires a resolution_requirement relation")
+    for relation in relations:
+        if (
+            relation.relation_kind != "consumer_use"
+            or relation.target_evidence != requirement.target_evidence
+            or relation.source_evidence
+            in {requirement.source_evidence, requirement.target_evidence}
+            or not isinstance(relation.exact_scope, Mapping)
+        ):
+            continue
+        try:
+            scope = ResolutionRequirementSatisfactionScope.from_payload(
+                relation.exact_scope
+            )
+        except ValueError:
+            continue
+        if scope.requirement_relation_id == requirement.relation_id:
+            return True
+    return False
+
+
+def build_resolution_requirement_satisfaction_relation(
+    *,
+    relation_id: str,
+    source_resolving_evidence: tuple[str, int],
+    requirement: EvidenceRelation,
+) -> EvidenceRelation:
+    """Build the exact immutable consumer-use edge targeting a requirement."""
+
+    if requirement.relation_kind != "resolution_requirement":
+        raise ValueError("satisfaction target must be a resolution requirement")
+    if source_resolving_evidence in {
+        requirement.source_evidence,
+        requirement.target_evidence,
+    }:
+        raise ValueError(
+            "resolution satisfaction must use distinct later resolving Evidence"
+        )
+    scope = ResolutionRequirementSatisfactionScope(
+        requirement_relation_id=requirement.relation_id
+    )
+    return EvidenceRelation(
+        relation_id=relation_id,
+        relation_kind="consumer_use",
+        source_evidence=source_resolving_evidence,
+        target_evidence=requirement.target_evidence,
+        exact_scope=scope,
+        consumer_use=scope.consumer_use,
+    )
 
 
 @dataclass(frozen=True, order=True)

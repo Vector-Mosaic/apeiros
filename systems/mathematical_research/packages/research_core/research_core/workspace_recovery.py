@@ -51,7 +51,12 @@ from .workspace_schema import (
     schema_object_digest,
 )
 from .workspace_paths import WorkspacePaths
-from .workspace_store import WorkspaceBackupReport, WorkspaceStore
+from .workspace_store import (
+    ResearchControlStoreSnapshot,
+    WorkspaceBackupReport,
+    WorkspaceIntegrityError,
+    WorkspaceStore,
+)
 
 
 _RECOVERY_ISSUER_TOKEN = object()
@@ -80,6 +85,180 @@ class RecoveryLifecycle(str, Enum):
     DRAINING = "draining"
     QUIESCED = "quiesced"
     BLOCKED_READ_ONLY = "blocked_read_only"
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchControlRecoveryReadback:
+    """Exact recovery view of the shared P11-D control projection.
+
+    It does not derive a second scheduler or resume policy.  The value merely
+    preserves the store projection's zero-launch boundary for recovery-facing
+    inspection.
+    """
+
+    project_id: str
+    project_commit: int
+    research_control_snapshot_sha256: str
+    research_control_source_sha256: str
+    research_control_projection_sha256: str
+    zero_launch_reasons: tuple[str, ...]
+    ambiguity_present: bool
+    a1_intake_incomplete: bool
+    mission_auto_resume: bool = False
+    dispatch_authorized: bool = False
+    adapter_state: str = "inactive"
+    mathematical_effect: str = "none"
+    _issuer_token: object = field(default=None, repr=False, compare=False)
+    _issuer_seal: str = field(default="", repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._issuer_token is not _RECOVERY_ISSUER_TOKEN:
+            raise ValueError(
+                "research-control recovery readback must be issued by recovery"
+            )
+        if not isinstance(self.project_id, str) or not self.project_id:
+            raise ValueError("recovery control project identity is required")
+        if self.project_commit < 0:
+            raise ValueError("recovery control project commit must be nonnegative")
+        for value, label in (
+            (self.research_control_snapshot_sha256, "control snapshot"),
+            (self.research_control_source_sha256, "control source"),
+            (self.research_control_projection_sha256, "control projection"),
+        ):
+            _require_digest(value, label)
+        if (
+            not self.zero_launch_reasons
+            or "adapter_not_active" not in self.zero_launch_reasons
+            or len(set(self.zero_launch_reasons)) != len(self.zero_launch_reasons)
+        ):
+            raise ValueError(
+                "recovery control readback requires exact inactive zero-launch reasons"
+            )
+        object.__setattr__(
+            self,
+            "zero_launch_reasons",
+            tuple(sorted(self.zero_launch_reasons)),
+        )
+        if (
+            self.mission_auto_resume
+            or self.dispatch_authorized
+            or self.adapter_state != "inactive"
+            or self.mathematical_effect != "none"
+        ):
+            raise ValueError(
+                "pre-Card-11 recovery control remains zero-launch and proof-neutral"
+            )
+        if not hmac.compare_digest(
+            self._issuer_seal,
+            _research_control_recovery_seal(self.to_payload()),
+        ):
+            raise ValueError("research-control recovery issuer binding is stale")
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "kind": "research_control_recovery_readback",
+            "project_id": self.project_id,
+            "project_commit": self.project_commit,
+            "research_control_snapshot_sha256": (
+                self.research_control_snapshot_sha256
+            ),
+            "research_control_source_sha256": self.research_control_source_sha256,
+            "research_control_projection_sha256": (
+                self.research_control_projection_sha256
+            ),
+            "zero_launch_reasons": list(self.zero_launch_reasons),
+            "ambiguity_present": self.ambiguity_present,
+            "a1_intake_incomplete": self.a1_intake_incomplete,
+            "mission_auto_resume": self.mission_auto_resume,
+            "dispatch_authorized": self.dispatch_authorized,
+            "adapter_state": self.adapter_state,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_payload()))
+
+    def verify_issued(self) -> None:
+        if type(self) is not ResearchControlRecoveryReadback:
+            raise ValueError("recovery readback subclasses have no authority")
+        if self._issuer_token is not _RECOVERY_ISSUER_TOKEN or not hmac.compare_digest(
+            self._issuer_seal,
+            _research_control_recovery_seal(self.to_payload()),
+        ):
+            raise ValueError("research-control recovery readback was not issued")
+
+
+def _research_control_recovery_seal(payload: Mapping[str, Any]) -> str:
+    return hmac.new(
+        _RECOVERY_ISSUER_SECRET,
+        canonical_json_bytes(
+            {
+                "domain": "research_control_recovery_readback",
+                "payload": payload,
+            }
+        ),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def derive_research_control_recovery_readback(
+    control_snapshot: ResearchControlStoreSnapshot,
+) -> ResearchControlRecoveryReadback:
+    """Consume the exact store projection without authorizing auto-resume."""
+
+    if type(control_snapshot) is not ResearchControlStoreSnapshot:
+        raise RecoveryError(
+            "research_control_snapshot_invalid",
+            "recovery requires an exact store-issued research-control snapshot",
+        )
+    try:
+        control_snapshot.verify_issued()
+    except (TypeError, ValueError, WorkspaceIntegrityError) as exc:
+        raise RecoveryError(
+            "research_control_snapshot_invalid",
+            str(exc),
+        ) from exc
+    projection = control_snapshot.projection.payload
+    zero_launch_reasons = tuple(projection["zero_launch_reasons"])
+    if (
+        "adapter_not_active" not in zero_launch_reasons
+        or any(item["launch_eligible"] for item in projection["session_eligibility"])
+    ):
+        raise RecoveryError(
+            "research_control_launch_boundary_invalid",
+            "pre-Card-11 recovery requires the shared projection's zero-launch state",
+        )
+    values = {
+        "project_id": control_snapshot.project_id,
+        "project_commit": control_snapshot.project_commit,
+        "research_control_snapshot_sha256": control_snapshot.digest_sha256,
+        "research_control_source_sha256": (
+            control_snapshot.source_snapshot.digest_sha256
+        ),
+        "research_control_projection_sha256": (
+            control_snapshot.projection.digest_sha256
+        ),
+        "zero_launch_reasons": zero_launch_reasons,
+        "ambiguity_present": bool(projection["ambiguity"]["present"]),
+        "a1_intake_incomplete": bool(
+            projection["a1_intake_incomplete"]["present"]
+        ),
+    }
+    payload = {
+        "kind": "research_control_recovery_readback",
+        **values,
+        "zero_launch_reasons": list(zero_launch_reasons),
+        "mission_auto_resume": False,
+        "dispatch_authorized": False,
+        "adapter_state": "inactive",
+        "mathematical_effect": "none",
+    }
+    return ResearchControlRecoveryReadback(
+        **values,
+        _issuer_token=_RECOVERY_ISSUER_TOKEN,
+        _issuer_seal=_research_control_recovery_seal(payload),
+    )
 
 
 @dataclass(frozen=True)

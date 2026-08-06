@@ -31,11 +31,14 @@ from .evidence_store import (
     EvidenceSecurityDisposition,
     EvidenceTombstone,
     VerifiedEvidenceReadHandle,
+    ResolutionRequirementScope,
+    ResolutionRequirementSatisfactionScope,
     _issue_verified_evidence_read_handle,
     closure_manifest_from_payload,
     verify_closure_manifest,
 )
 from .json_support import canonical_json_bytes, loads_strict_json, loads_strict_json_object
+from .qualification_controller import purported_complete_route_ids
 from .observability import (
     NOOP_WORKSPACE_OBSERVER,
     EventKind,
@@ -46,7 +49,13 @@ from .observability import (
     emit_event_safely,
     observe_metric_safely,
 )
-from .research_model import deep_freeze, deep_thaw
+from .research_model import OperationFailure, OperationResult, deep_freeze, deep_thaw
+from .research_control import (
+    ResearchControlProjection,
+    ResearchControlSourceSnapshot,
+    bind_research_control_source_snapshot,
+    derive_research_control,
+)
 from .workspace_paths import WorkspacePaths, normalize_logical_path
 from .workspace_schema import (
     APPLICATION_VERSION,
@@ -506,7 +515,374 @@ class OperatorControlSnapshot:
         return _digest(canonical_json_bytes(self.to_mapping()))
 
 
+@dataclass(frozen=True, slots=True)
+class ResearchControlStoreSnapshot:
+    """One store-issued pinned Mission/control read for every P11-D consumer.
+
+    The source snapshot and its pure projection are derived inside one SQLite
+    read transaction.  This process seal is an integrity boundary only: it
+    grants no writer, launch, provider, Campaign, canonical, or mathematical
+    authority.
+    """
+
+    project_id: str
+    project_commit: int
+    root_digest: str
+    canonical_authority_digest: str
+    current_writer_epoch: int | None
+    writer_epoch_high_watermark: int
+    mission_bundle_sha256: str
+    source_snapshot: ResearchControlSourceSnapshot
+    projection: ResearchControlProjection
+    adapter_state: str = "inactive"
+    mathematical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        _require_text(self.project_id, "research-control project_id")
+        if self.project_commit < 0 or self.writer_epoch_high_watermark < 0:
+            raise ValueError("research-control commit/epoch must be nonnegative")
+        if self.current_writer_epoch is not None and (
+            self.current_writer_epoch < 1
+            or self.current_writer_epoch > self.writer_epoch_high_watermark
+        ):
+            raise ValueError("research-control current writer epoch is invalid")
+        for value, label in (
+            (self.root_digest, "research-control root digest"),
+            (
+                self.canonical_authority_digest,
+                "research-control canonical authority digest",
+            ),
+            (self.mission_bundle_sha256, "research-control Mission bundle digest"),
+        ):
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError(f"{label} must be a lowercase SHA-256 digest")
+        if type(self.source_snapshot) is not ResearchControlSourceSnapshot or type(
+            self.projection
+        ) is not ResearchControlProjection:
+            raise TypeError(
+                "research-control store snapshot requires exact shared value objects"
+            )
+        source = self.source_snapshot.document
+        binding = self.projection.payload["source_binding"]
+        if (
+            self.projection.source_snapshot_sha256
+            != self.source_snapshot.digest_sha256
+            or self.projection.project_id != self.project_id
+            or source["project_id"] != self.project_id
+            or source["project_commit"] != self.project_commit
+            or source["root_digest"] != self.root_digest
+            or source["canonical_authority_digest"]
+            != self.canonical_authority_digest
+            or binding["project_commit"] != self.project_commit
+            or binding["root_digest"] != self.root_digest
+            or binding["canonical_authority_digest"]
+            != self.canonical_authority_digest
+        ):
+            raise ValueError("research-control store/source/projection binding is stale")
+        if self.adapter_state != "inactive" or self.mathematical_effect != "none":
+            raise ValueError("pre-Card-11 research control remains inactive and inert")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "current_writer_epoch": self.current_writer_epoch,
+            "writer_epoch_high_watermark": self.writer_epoch_high_watermark,
+            "mission_bundle_sha256": self.mission_bundle_sha256,
+            "source_snapshot_sha256": self.source_snapshot.digest_sha256,
+            "projection_sha256": self.projection.digest_sha256,
+            "adapter_state": self.adapter_state,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_mapping()))
+
+    def verify_issued(self) -> None:
+        if type(self) is not ResearchControlStoreSnapshot:
+            raise WorkspaceIntegrityError(
+                "research-control snapshot subclasses are not store-issued"
+            )
+        expected = _research_control_store_snapshot_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "research-control snapshot was not issued by this store process"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class ResearchControlBoundSessionCreation:
+    """Process-sealed atomic creation admitted by the shared control projection.
+
+    The value is deliberately not a launch permit.  Its only authority is to
+    let the Mission model prove that one schema-v3 planned-Session transition
+    consumed the exact store-issued source/projection snapshot it names.
+    """
+
+    creation: object
+    mission_bundle_sha256: str
+    research_control_snapshot_sha256: str
+    research_control_source_sha256: str
+    research_control_projection_sha256: str
+    adapter_state: str = "inactive"
+    mathematical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        from .mission_model import AtomicSessionCreation
+
+        if type(self.creation) is not AtomicSessionCreation:
+            raise TypeError(
+                "research-control binding requires an exact atomic Session creation"
+            )
+        for value, label in (
+            (self.mission_bundle_sha256, "Mission bundle"),
+            (self.research_control_snapshot_sha256, "control snapshot"),
+            (self.research_control_source_sha256, "control source"),
+            (self.research_control_projection_sha256, "control projection"),
+        ):
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError(f"{label} digest must be a lowercase SHA-256")
+        if self.adapter_state != "inactive" or self.mathematical_effect != "none":
+            raise ValueError(
+                "pre-Card-11 control-bound Session creation remains inactive and inert"
+            )
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "creation_sha256": self.creation.digest_sha256,
+            "mission_bundle_sha256": self.mission_bundle_sha256,
+            "research_control_snapshot_sha256": (
+                self.research_control_snapshot_sha256
+            ),
+            "research_control_source_sha256": self.research_control_source_sha256,
+            "research_control_projection_sha256": (
+                self.research_control_projection_sha256
+            ),
+            "adapter_state": self.adapter_state,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_mapping()))
+
+    def verify_issued(self) -> None:
+        if type(self) is not ResearchControlBoundSessionCreation:
+            raise WorkspaceIntegrityError(
+                "control-bound Session creation subclasses are not store-issued"
+            )
+        expected = _research_control_bound_session_creation_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "control-bound Session creation was not issued by this store process"
+            )
+
+
 _OPERATOR_CONTROL_SNAPSHOT_KEY = os.urandom(32)
+_RESEARCH_CONTROL_STORE_SNAPSHOT_KEY = os.urandom(32)
+_RESEARCH_CONTROL_SESSION_CREATION_KEY = os.urandom(32)
+
+
+def _research_control_store_snapshot_tag(
+    snapshot: ResearchControlStoreSnapshot,
+) -> bytes:
+    return hmac.new(
+        _RESEARCH_CONTROL_STORE_SNAPSHOT_KEY,
+        canonical_json_bytes(snapshot.to_mapping()),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_research_control_store_snapshot(
+    **values: Any,
+) -> ResearchControlStoreSnapshot:
+    snapshot = ResearchControlStoreSnapshot(**values)
+    object.__setattr__(
+        snapshot,
+        "_issuance_tag",
+        _research_control_store_snapshot_tag(snapshot),
+    )
+    snapshot.verify_issued()
+    return snapshot
+
+
+def _research_control_bound_session_creation_tag(
+    value: ResearchControlBoundSessionCreation,
+) -> bytes:
+    return hmac.new(
+        _RESEARCH_CONTROL_SESSION_CREATION_KEY,
+        canonical_json_bytes(value.to_mapping()),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_research_control_bound_session_creation(
+    **values: Any,
+) -> ResearchControlBoundSessionCreation:
+    admitted = ResearchControlBoundSessionCreation(**values)
+    object.__setattr__(
+        admitted,
+        "_issuance_tag",
+        _research_control_bound_session_creation_tag(admitted),
+    )
+    admitted.verify_issued()
+    return admitted
+
+
+def _research_control_failure(
+    code: str,
+    location: str,
+    message: str,
+) -> OperationResult[Any]:
+    return OperationResult(
+        value=None,
+        failure=OperationFailure(code, location, message),
+    )
+
+
+def validate_atomic_session_creation_against_research_control(
+    payload: Mapping[str, Any],
+    *,
+    existing: object,
+    control_snapshot: ResearchControlStoreSnapshot,
+) -> OperationResult[ResearchControlBoundSessionCreation]:
+    """Apply the existing atomic validator plus the shared P11-D control gate.
+
+    This remains a pure pre-writer validation.  The store's existing command
+    compare-and-swap still owns any later persistence transaction.
+    """
+
+    from .mission_model import MissionBundle, validate_atomic_session_creation
+
+    if type(control_snapshot) is not ResearchControlStoreSnapshot:
+        return _research_control_failure(
+            "research_control_binding_invalid",
+            "atomic_session_creation.control_snapshot",
+            "requires an exact store-issued research-control snapshot",
+        )
+    try:
+        control_snapshot.verify_issued()
+    except (TypeError, ValueError, WorkspaceIntegrityError) as exc:
+        return _research_control_failure(
+            "research_control_binding_invalid",
+            "atomic_session_creation.control_snapshot",
+            str(exc),
+        )
+    if type(existing) is not MissionBundle:
+        return _research_control_failure(
+            "research_control_binding_invalid",
+            "atomic_session_creation.existing",
+            "requires an exact MissionBundle",
+        )
+    if (
+        existing.document.get("schema_version") != 3
+        or existing.digest_sha256 != control_snapshot.mission_bundle_sha256
+        or existing.document.get("project_id") != control_snapshot.project_id
+    ):
+        return _research_control_failure(
+            "research_control_binding_stale",
+            "atomic_session_creation.existing",
+            "Mission bundle is not the snapshot-bound schema-v3 source",
+        )
+    validated = validate_atomic_session_creation(payload, existing=existing)
+    if not validated.ok or validated.value is None:
+        return validated
+    session = validated.value.session
+    projection = control_snapshot.projection.payload
+    if projection["ambiguity"]["present"]:
+        return _research_control_failure(
+            "research_control_ambiguous",
+            "atomic_session_creation.control_snapshot",
+            "ambiguous research control cannot authorize another Session",
+        )
+    if projection["a1_intake_incomplete"]["present"]:
+        return _research_control_failure(
+            "research_control_a1_incomplete",
+            "atomic_session_creation.control_snapshot",
+            "purported-complete-route Evidence has no persisted A1 hold",
+        )
+    if any(item["status"] == "active" for item in projection["holds"]):
+        return _research_control_failure(
+            "research_control_hold_active",
+            "atomic_session_creation.control_snapshot",
+            "an active Mission/Session/A1 hold blocks Session creation",
+        )
+    requirement = session.get("resolution_requirement_ref")
+    requirement_id = _requirement_relation_id(requirement)
+    if projection["mission"]["ceiling_saturated"] and requirement_id is None:
+        return _research_control_failure(
+            "research_control_backpressure",
+            "atomic_session_creation.session.resolution_requirement_ref",
+            "the unresolved-bundle ceiling permits only exact debt-clearing work",
+        )
+    if requirement_id is not None:
+        eligible = next(
+            (
+                item
+                for item in projection["debt_clearing_eligibility"]
+                if item["requirement_id"] == requirement_id
+            ),
+            None,
+        )
+        if eligible is None or session["session_function"] not in eligible[
+            "eligible_session_functions"
+        ]:
+            return _research_control_failure(
+                "research_control_debt_ineligible",
+                "atomic_session_creation.session.resolution_requirement_ref",
+                "Session does not bind a current requirement it may clear",
+            )
+    if session["topology"] == "branch_work":
+        selected = next(
+            (
+                item
+                for item in projection["selected_ready_units"]
+                if item["strategy_id"] == session["strategy_id"]
+                and item["digest_sha256"] == session["ready_unit_digest"]
+            ),
+            None,
+        )
+        if selected is None or not selected["selection_eligible"]:
+            return _research_control_failure(
+                "research_control_ready_unit_ineligible",
+                "atomic_session_creation.session.ready_unit_digest",
+                "Session does not bind the current eligible Strategy capsule",
+            )
+    admitted = _issue_research_control_bound_session_creation(
+        creation=validated.value,
+        mission_bundle_sha256=existing.digest_sha256,
+        research_control_snapshot_sha256=control_snapshot.digest_sha256,
+        research_control_source_sha256=(
+            control_snapshot.source_snapshot.digest_sha256
+        ),
+        research_control_projection_sha256=(
+            control_snapshot.projection.digest_sha256
+        ),
+    )
+    return OperationResult(
+        value=admitted,
+        metrics={
+            **dict(validated.metrics),
+            "research_control_snapshot_sha256": control_snapshot.digest_sha256,
+            "research_control_projection_sha256": (
+                control_snapshot.projection.digest_sha256
+            ),
+            "dispatch_authorized": False,
+        },
+    )
 
 
 def _operator_control_snapshot_tag(snapshot: OperatorControlSnapshot) -> bytes:
@@ -1176,6 +1552,223 @@ def _prepare_auxiliary_write(
         values=MappingProxyType(values),
         row_digest=_digest(canonical_json_bytes(row_payload)),
     )
+
+
+def _relation_json_object(value: Any, label: str) -> Mapping[str, Any]:
+    if isinstance(value, Mapping):
+        return value
+    if isinstance(value, str):
+        try:
+            return loads_strict_json_object(value)
+        except ValueError as exc:
+            raise ValueError(f"{label} is not a canonical JSON object") from exc
+    raise ValueError(f"{label} is not a JSON object")
+
+
+def _evidence_endpoint_record(
+    connection: sqlite3.Connection,
+    prepared_evidence: Mapping[tuple[str, int], Mapping[str, Any]],
+    key: tuple[str, int],
+    *,
+    persisted_only: bool = False,
+) -> Mapping[str, Any]:
+    values = None if persisted_only else prepared_evidence.get(key)
+    if values is None:
+        row = connection.execute(
+            "SELECT subtype, subject_json FROM evidence_item_revision "
+            "WHERE evidence_id = ? AND revision = ?",
+            key,
+        ).fetchone()
+        if row is None:
+            raise StaleCommandError(
+                f"Evidence relation endpoint is absent: {key[0]}@{key[1]}"
+            )
+        subtype = str(row["subtype"])
+        subject = _relation_json_object(
+            row["subject_json"],
+            f"Evidence {key[0]}@{key[1]} subject",
+        )
+    else:
+        subtype = str(values["subtype"])
+        subject = _relation_json_object(
+            values["subject_json"],
+            f"Evidence {key[0]}@{key[1]} subject",
+        )
+    return MappingProxyType({"subtype": subtype, "subject": subject})
+
+
+def _validate_requirement_relation_endpoints(
+    connection: sqlite3.Connection,
+    values: Mapping[str, Any],
+    *,
+    prepared_evidence: Mapping[tuple[str, int], Mapping[str, Any]],
+    persisted_only: bool,
+) -> ResolutionRequirementScope:
+    scope = ResolutionRequirementScope.from_payload(
+        _relation_json_object(
+            values["scope_json"],
+            f"resolution requirement {values['relation_id']} scope",
+        )
+    )
+    source_key = (
+        str(values["source_evidence_id"]),
+        int(values["source_revision"]),
+    )
+    target_key = (
+        str(values["target_evidence_id"]),
+        int(values["target_revision"]),
+    )
+    if source_key == target_key:
+        raise ValueError(
+            "resolution requirement source and target Evidence must be distinct"
+        )
+    source = _evidence_endpoint_record(
+        connection,
+        prepared_evidence,
+        source_key,
+        persisted_only=persisted_only,
+    )
+    target = _evidence_endpoint_record(
+        connection,
+        prepared_evidence,
+        target_key,
+        persisted_only=persisted_only,
+    )
+    if (
+        source["subtype"] != "session_output"
+        or source["subject"].get("session_id") != scope.session_id
+    ):
+        raise ValueError(
+            "resolution requirement source must be its exact Session output Evidence"
+        )
+    if connection.execute(
+        "SELECT 1 FROM session_settlement WHERE session_id = ? LIMIT 1",
+        (scope.session_id,),
+    ).fetchone() is None:
+        raise StaleCommandError(
+            "resolution requirement source Session has no persisted settlement"
+        )
+    target_subject = target["subject"]
+    if (
+        target["subtype"] != "resolution_requirement"
+        or target_subject.get("relation_id") != values["relation_id"]
+        or target_subject.get("session_id") != scope.session_id
+        or target_subject.get("requirement_kind")
+        != scope.requirement_kind.value
+    ):
+        raise ValueError(
+            "resolution requirement target Evidence subject does not bind the relation"
+        )
+    return scope
+
+
+def _validate_resolution_relation_endpoints(
+    connection: sqlite3.Connection,
+    prepared_auxiliary: Sequence[_PreparedAuxiliary],
+) -> None:
+    """Enforce typed requirement/resolver roles against exact writer state."""
+
+    prepared_evidence: dict[tuple[str, int], Mapping[str, Any]] = {}
+    relation_rows: list[Mapping[str, Any]] = []
+    for item in prepared_auxiliary:
+        if item.table is AuxiliaryTable.EVIDENCE_ITEM_REVISION:
+            key = (
+                str(item.values["evidence_id"]),
+                int(item.values["revision"]),
+            )
+            if key in prepared_evidence:
+                raise ValueError("Evidence command repeats one Evidence revision")
+            prepared_evidence[key] = item.values
+        elif item.table is AuxiliaryTable.EVIDENCE_RELATION:
+            relation_rows.append(item.values)
+
+    pending_requirement_ids = {
+        str(values["relation_id"])
+        for values in relation_rows
+        if values["relation_kind"] == "resolution_requirement"
+    }
+    for values in relation_rows:
+        relation_kind = str(values["relation_kind"])
+        if relation_kind == "resolution_requirement":
+            _validate_requirement_relation_endpoints(
+                connection,
+                values,
+                prepared_evidence=prepared_evidence,
+                persisted_only=False,
+            )
+            continue
+        if relation_kind != "consumer_use":
+            continue
+        raw_scope = _relation_json_object(
+            values["scope_json"],
+            f"consumer use {values['relation_id']} scope",
+        )
+        try:
+            satisfaction = ResolutionRequirementSatisfactionScope.from_payload(
+                raw_scope
+            )
+        except ValueError:
+            # Historical ordinary consumer-use scopes are not resolution
+            # satisfactions and retain their prior behavior.
+            continue
+        requirement_id = satisfaction.requirement_relation_id
+        if requirement_id in pending_requirement_ids:
+            raise StaleCommandError(
+                "resolution satisfaction must follow its requirement in a later commit"
+            )
+        requirement = connection.execute(
+            "SELECT relation_id, source_evidence_id, source_revision, "
+            "target_evidence_id, target_revision, relation_kind, scope_json "
+            "FROM evidence_relation WHERE relation_id = ?",
+            (requirement_id,),
+        ).fetchone()
+        if requirement is None or str(requirement["relation_kind"]) != (
+            "resolution_requirement"
+        ):
+            raise StaleCommandError(
+                "resolution satisfaction has no persisted requirement relation"
+            )
+        _validate_requirement_relation_endpoints(
+            connection,
+            requirement,
+            prepared_evidence={},
+            persisted_only=True,
+        )
+        relation_target = (
+            str(values["target_evidence_id"]),
+            int(values["target_revision"]),
+        )
+        requirement_source = (
+            str(requirement["source_evidence_id"]),
+            int(requirement["source_revision"]),
+        )
+        requirement_target = (
+            str(requirement["target_evidence_id"]),
+            int(requirement["target_revision"]),
+        )
+        resolver_source = (
+            str(values["source_evidence_id"]),
+            int(values["source_revision"]),
+        )
+        if relation_target != requirement_target:
+            raise ValueError(
+                "resolution satisfaction must target the exact requirement Evidence"
+            )
+        _evidence_endpoint_record(
+            connection,
+            prepared_evidence,
+            requirement_target,
+            persisted_only=True,
+        )
+        _evidence_endpoint_record(
+            connection,
+            prepared_evidence,
+            resolver_source,
+        )
+        if resolver_source in {requirement_source, requirement_target}:
+            raise ValueError(
+                "resolution satisfaction resolver must differ from original and target Evidence"
+            )
 
 
 def _resolve_attempt_ingress_replays(
@@ -1923,6 +2516,629 @@ def _load_current_mission_bundle_snapshot(
             "current Mission snapshot is not a validated MissionBundle"
         )
     return validated.value, payload.sha256
+
+
+def _requirement_relation_id(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise WorkspaceIntegrityError("resolution-requirement reference is not an object")
+    relation_id = value.get("relation_id")
+    if not isinstance(relation_id, str) or not relation_id:
+        raise WorkspaceIntegrityError("resolution-requirement reference has no relation ID")
+    return relation_id
+
+
+def _select_research_control_mission(
+    document: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    missions = tuple(document.get("missions", ()))
+    effective = tuple(item for item in missions if item["effective"])
+    if len(effective) == 1:
+        return effective[0]
+    if len(missions) == 1:
+        return missions[0]
+    if not missions:
+        raise StaleCommandError("research control requires one Mission")
+    raise WorkspaceIntegrityError(
+        "research-control Mission selection is ambiguous without one effective Mission"
+    )
+
+
+def _research_control_context_record(
+    *,
+    context: Mapping[str, Any],
+    session: Mapping[str, Any],
+    mission: Mapping[str, Any],
+    current_canonical_baseline_sha256: str,
+    branch_by_id: Mapping[str, Mapping[str, Any]],
+    strategy_by_id: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    bound_heads: dict[str, Any] = {
+        "canonical_baseline_sha256": context["canonical_baseline_sha256"],
+        "mission_revision": context["mission_revision"],
+    }
+    current_heads: dict[str, Any] = {
+        "canonical_baseline_sha256": current_canonical_baseline_sha256,
+        "mission_revision": mission["revision"],
+    }
+    if session["topology"] == "branch_work":
+        branch = branch_by_id.get(str(session["branch_id"]))
+        strategy = strategy_by_id.get(str(session["strategy_id"]))
+        bound_heads.update(
+            {
+                "branch_revision": context["branch_revision"],
+                "strategy_revision": context["strategy_revision"],
+                "ready_unit_digest": context["ready_unit_digest"],
+            }
+        )
+        if branch is not None:
+            current_heads["branch_revision"] = branch["revision"]
+        if strategy is not None:
+            current_heads.update(
+                {
+                    "strategy_revision": strategy["revision"],
+                    "ready_unit_digest": strategy["decision_capsule_sha256"],
+                }
+            )
+    requirement_id = _requirement_relation_id(
+        context.get("resolution_requirement_ref")
+    )
+    if requirement_id is not None:
+        bound_heads["resolution_requirement_relation"] = requirement_id
+        current_heads["resolution_requirement_relation"] = requirement_id
+    return {
+        "context_id": context["context_id"],
+        "session_id": session["session_id"],
+        "topology": session["topology"],
+        "bound_heads": bound_heads,
+        "current_heads": current_heads,
+        "invalidation_keys": sorted(bound_heads),
+    }
+
+
+def _research_control_relation_records(
+    connection: sqlite3.Connection,
+    *,
+    session_ids: set[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    requirements: list[dict[str, Any]] = []
+    satisfactions: list[dict[str, Any]] = []
+    for row in connection.execute(
+        "SELECT relation_id, source_evidence_id, source_revision, "
+        "target_evidence_id, target_revision, relation_kind, scope_json "
+        "FROM evidence_relation ORDER BY relation_id"
+    ):
+        relation_kind = str(row["relation_kind"])
+        if relation_kind == "resolution_requirement":
+            try:
+                scope = ResolutionRequirementScope.from_payload(
+                    loads_strict_json_object(str(row["scope_json"]))
+                )
+            except (TypeError, ValueError) as exc:
+                raise WorkspaceIntegrityError(
+                    "persisted resolution-requirement scope is invalid"
+                ) from exc
+            if scope.session_id not in session_ids:
+                continue
+            requirements.append(
+                {
+                    "requirement_id": str(row["relation_id"]),
+                    "session_id": scope.session_id,
+                    "requirement_kind": scope.requirement_kind.value,
+                    "source_evidence_ref": (
+                        f"{row['source_evidence_id']}@{int(row['source_revision'])}"
+                    ),
+                    "target_evidence_ref": (
+                        f"{row['target_evidence_id']}@{int(row['target_revision'])}"
+                    ),
+                    "authored_trigger_basis": deep_thaw(scope.authored_trigger_basis),
+                    "subject_scope": deep_thaw(scope.subject_scope),
+                }
+            )
+        elif relation_kind == "consumer_use":
+            raw_scope = loads_strict_json(str(row["scope_json"]))
+            if not isinstance(raw_scope, Mapping):
+                continue
+            try:
+                scope = ResolutionRequirementSatisfactionScope.from_payload(
+                    raw_scope
+                )
+            except ValueError:
+                continue
+            satisfactions.append(
+                {
+                    "satisfaction_id": str(row["relation_id"]),
+                    "requirement_id": scope.requirement_relation_id,
+                    "consumer_evidence_ref": (
+                        f"{row['source_evidence_id']}@{int(row['source_revision'])}"
+                    ),
+                    "target_evidence_ref": (
+                        f"{row['target_evidence_id']}@{int(row['target_revision'])}"
+                    ),
+                    "satisfaction_scope": scope.to_payload(),
+                }
+            )
+    retained_requirement_ids = {item["requirement_id"] for item in requirements}
+    satisfactions = [
+        item
+        for item in satisfactions
+        if item["requirement_id"] in retained_requirement_ids
+    ]
+    return requirements, satisfactions
+
+
+_PURPORTED_COMPLETE_EVIDENCE_PREFIX = "evidence:purported-complete:"
+_PURPORTED_COMPLETE_ALERT_PREFIX = "alert:purported-complete:"
+_PURPORTED_COMPLETE_ARTIFACT_ROLE = "purported_complete_route_artifact"
+_PURPORTED_COMPLETE_SUBJECT_KEYS = frozenset(
+    {
+        "kind",
+        "package_digest",
+        "intake_id",
+        "candidate_id",
+        "claimed_scope",
+        "artifact_digest",
+        "expected_alert_id",
+        "expected_hold_id",
+        "expected_delivery_intent_id",
+    }
+)
+
+
+def _validated_purported_complete_evidence(
+    connection: sqlite3.Connection,
+    *,
+    evidence_id: str,
+) -> dict[str, Any]:
+    """Reconstruct one exact verified purported-complete Evidence binding.
+
+    This read-side check deliberately derives the package, artifact, closure,
+    and later A1 identities from persisted rows.  A subtype or ID prefix alone
+    is never a valid control-plane intake.
+    """
+
+    if not evidence_id.startswith(_PURPORTED_COMPLETE_EVIDENCE_PREFIX):
+        raise WorkspaceIntegrityError(
+            "purported-complete-route Evidence ID does not bind its safe package"
+        )
+    package_sha256 = evidence_id.removeprefix(_PURPORTED_COMPLETE_EVIDENCE_PREFIX)
+    if not re.fullmatch(r"[0-9a-f]{64}", package_sha256):
+        raise WorkspaceIntegrityError(
+            "purported-complete-route Evidence ID has no package SHA-256"
+        )
+    route_ids = purported_complete_route_ids(package_sha256)
+    if evidence_id != route_ids.evidence_id:
+        raise WorkspaceIntegrityError(
+            "purported-complete-route Evidence ID is not canonical"
+        )
+
+    row = connection.execute(
+        "SELECT h.revision AS head_revision, h.payload_digest AS head_payload_digest, "
+        "r.subtype, r.subject_json, r.availability_state, r.canonical_effect, "
+        "r.payload_digest FROM evidence_item_head h "
+        "JOIN evidence_item_revision r ON r.evidence_id = h.evidence_id "
+        "AND r.revision = h.revision WHERE h.evidence_id = ?",
+        (evidence_id,),
+    ).fetchone()
+    if row is None:
+        raise WorkspaceIntegrityError(
+            "purported-complete-route Evidence head is absent"
+        )
+    if (
+        int(row["head_revision"]) != 1
+        or str(row["subtype"]) != "purported_complete_route"
+        or str(row["availability_state"]) != "verified_available"
+        or str(row["canonical_effect"]) != "none"
+        or str(row["head_payload_digest"]) != str(row["payload_digest"])
+    ):
+        raise WorkspaceIntegrityError(
+            "purported-complete-route Evidence is not one verified proof-neutral revision"
+        )
+    try:
+        subject = loads_strict_json_object(str(row["subject_json"]))
+    except ValueError as exc:
+        raise WorkspaceIntegrityError(
+            "purported-complete-route Evidence subject is not strict JSON"
+        ) from exc
+    candidate_id = subject.get("candidate_id")
+    claimed_scope = subject.get("claimed_scope")
+    artifact_digest = subject.get("artifact_digest")
+    if (
+        set(subject) != _PURPORTED_COMPLETE_SUBJECT_KEYS
+        or (
+            candidate_id is not None
+            and (not isinstance(candidate_id, str) or not candidate_id)
+        )
+        or not isinstance(claimed_scope, list)
+        or not claimed_scope
+        or any(not isinstance(item, str) or not item for item in claimed_scope)
+        or len(set(claimed_scope)) != len(claimed_scope)
+        or not isinstance(artifact_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", artifact_digest) is None
+    ):
+        raise WorkspaceIntegrityError(
+            "purported-complete-route Evidence subject is not the closed route contract"
+        )
+    expected_subject = {
+        "kind": "purported_complete_route",
+        "package_digest": package_sha256,
+        "intake_id": route_ids.intake_id,
+        "candidate_id": candidate_id,
+        "claimed_scope": claimed_scope,
+        "artifact_digest": artifact_digest,
+        "expected_alert_id": route_ids.alert_id,
+        "expected_hold_id": route_ids.hold_id,
+        "expected_delivery_intent_id": route_ids.delivery_intent_id,
+    }
+    if subject != expected_subject:
+        raise WorkspaceIntegrityError(
+            "purported-complete-route Evidence subject does not bind canonical route IDs"
+        )
+
+    blob_rows = list(
+        connection.execute(
+            "SELECT ordinal, role, blob_sha256 FROM evidence_blob "
+            "WHERE evidence_id = ? AND evidence_revision = 1 ORDER BY ordinal",
+            (evidence_id,),
+        )
+    )
+    if len(blob_rows) != 1 or (
+        int(blob_rows[0]["ordinal"]),
+        str(blob_rows[0]["role"]),
+        str(blob_rows[0]["blob_sha256"]),
+    ) != (0, _PURPORTED_COMPLETE_ARTIFACT_ROLE, artifact_digest):
+        raise WorkspaceIntegrityError(
+            "purported-complete-route Evidence does not bind one exact artifact role"
+        )
+    blob_row = connection.execute(
+        "SELECT integrity_state, availability_state, quarantine_state FROM blob "
+        "WHERE sha256 = ?",
+        (artifact_digest,),
+    ).fetchone()
+    if blob_row is None or (
+        str(blob_row["integrity_state"]),
+        str(blob_row["availability_state"]),
+        str(blob_row["quarantine_state"]),
+    ) != ("verified", "verified_available", "clear"):
+        raise WorkspaceIntegrityError(
+            "purported-complete-route artifact is not verified ordinary Evidence"
+        )
+
+    closure_row = connection.execute(
+        "SELECT root_kind, root_digest, members_json, contract_json "
+        "FROM closure_manifest WHERE closure_id = ?",
+        (route_ids.closure_id,),
+    ).fetchone()
+    if closure_row is None:
+        raise WorkspaceIntegrityError(
+            "purported-complete-route Evidence has no canonical closure"
+        )
+    try:
+        manifest = closure_manifest_from_payload(
+            loads_strict_json_object(str(closure_row["contract_json"]))
+        )
+        persisted_members = loads_strict_json(str(closure_row["members_json"]))
+    except ValueError as exc:
+        raise WorkspaceIntegrityError(
+            "purported-complete-route closure is not one strict manifest"
+        ) from exc
+    if (
+        manifest.closure_id != route_ids.closure_id
+        or manifest.root.target_kind != "evidence"
+        or manifest.root.target_id != evidence_id
+        or manifest.root.target_revision != 1
+        or str(closure_row["root_kind"]) != manifest.root.target_kind
+        or str(closure_row["root_digest"]) != manifest.manifest_sha256
+        or canonical_json_bytes(persisted_members)
+        != canonical_json_bytes(
+            [member.to_payload() for member in manifest.members]
+        )
+    ):
+        raise WorkspaceIntegrityError(
+            "purported-complete-route closure does not bind the canonical Evidence root"
+        )
+    evidence_member = next(
+        (
+            member
+            for member in manifest.members
+            if member.kind == "evidence"
+            and member.member_id == evidence_id
+            and member.revision == 1
+        ),
+        None,
+    )
+    if evidence_member is None or (
+        evidence_member.payload_sha256 != str(row["payload_digest"])
+        or {
+            reference.target_id
+            for reference in evidence_member.references
+            if reference.relation == "blob" and reference.target_kind == "blob"
+        }
+        != {artifact_digest}
+    ):
+        raise WorkspaceIntegrityError(
+            "purported-complete-route closure differs from Evidence or artifact"
+        )
+    metadata = connection.execute(
+        "SELECT canonical_authority_digest FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None or (
+        canonical_payload(manifest.canonical_pre_state).sha256
+        != str(metadata["canonical_authority_digest"])
+    ):
+        raise WorkspaceIntegrityError(
+            "purported-complete-route closure has stale canonical pre-state"
+        )
+    return {
+        "package_sha256": package_sha256,
+        "route_ids": route_ids,
+        "evidence_payload_sha256": str(row["payload_digest"]),
+        "artifact_sha256": artifact_digest,
+        "candidate_id": candidate_id,
+        "claimed_scope": tuple(claimed_scope),
+        "closure_manifest_sha256": manifest.manifest_sha256,
+    }
+
+
+def _research_control_a1_intakes(
+    connection: sqlite3.Connection,
+) -> list[dict[str, Any]]:
+    intakes: list[dict[str, Any]] = []
+    for row in connection.execute(
+        "SELECT h.evidence_id "
+        "FROM evidence_item_head h JOIN evidence_item_revision r "
+        "ON r.evidence_id = h.evidence_id AND r.revision = h.revision "
+        "WHERE r.subtype = 'purported_complete_route' ORDER BY h.evidence_id"
+    ):
+        evidence_id = str(row["evidence_id"])
+        validated = _validated_purported_complete_evidence(
+            connection,
+            evidence_id=evidence_id,
+        )
+        route_ids = validated["route_ids"]
+        intakes.append(
+            {
+                "intake_id": route_ids.intake_id,
+                "evidence_commit_sha256": validated[
+                    "evidence_payload_sha256"
+                ],
+                "expected_hold_id": route_ids.hold_id,
+            }
+        )
+    package_digests = {
+        str(item["intake_id"]).removeprefix("intake:purported-complete:")
+        for item in intakes
+    }
+    for row in connection.execute(
+        "SELECT alert_id FROM alert_event "
+        "WHERE alert_id LIKE 'alert:purported-complete:%' ORDER BY alert_id"
+    ):
+        alert_id = str(row["alert_id"])
+        package_sha256 = alert_id.removeprefix(_PURPORTED_COMPLETE_ALERT_PREFIX)
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", package_sha256) is None
+            or purported_complete_route_ids(package_sha256).alert_id != alert_id
+            or package_sha256 not in package_digests
+        ):
+            raise WorkspaceIntegrityError(
+                "purported-complete-route A1 alert is orphaned from verified Evidence"
+            )
+    return intakes
+
+
+def _research_control_source_document(
+    connection: sqlite3.Connection,
+    *,
+    metadata: sqlite3.Row,
+    mission_bundle: object,
+) -> dict[str, Any]:
+    document = mission_bundle.document
+    if document.get("schema_version") != 3:
+        raise StaleCommandError(
+            "research-control projection requires a current Mission schema-v3 snapshot"
+        )
+    mission = _select_research_control_mission(document)
+    mission_id = str(mission["mission_id"])
+    strategies = tuple(
+        item for item in document["strategies"] if item["mission_id"] == mission_id
+    )
+    strategy_by_id = {str(item["strategy_id"]): item for item in strategies}
+    branch_by_id = {
+        str(item["branch_id"]): item for item in document["branches"]
+    }
+    sessions = tuple(
+        item for item in document["sessions"] if item["mission_id"] == mission_id
+    )
+    context_by_id = {
+        str(item["context_id"]): item for item in document["contexts"]
+    }
+    authority = loads_strict_json_object(str(metadata["canonical_authority_json"]))
+    current_canonical_baseline_sha256 = authority.get("canonical_state_sha256")
+    if not isinstance(current_canonical_baseline_sha256, str) or not re.fullmatch(
+        r"[0-9a-f]{64}", current_canonical_baseline_sha256
+    ):
+        raise WorkspaceIntegrityError(
+            "canonical authority has no current canonical-state SHA-256"
+        )
+    projected_contexts: list[dict[str, Any]] = []
+    for session in sessions:
+        context = context_by_id.get(str(session["context_id"]))
+        if context is None:
+            raise WorkspaceIntegrityError(
+                "research-control Session has no current Context"
+            )
+        projected_contexts.append(
+            _research_control_context_record(
+                context=context,
+                session=session,
+                mission=mission,
+                current_canonical_baseline_sha256=current_canonical_baseline_sha256,
+                branch_by_id=branch_by_id,
+                strategy_by_id=strategy_by_id,
+            )
+        )
+
+    session_ids = {str(item["session_id"]) for item in sessions}
+    requirements, satisfactions = _research_control_relation_records(
+        connection,
+        session_ids=session_ids,
+    )
+    projected_holds: dict[str, dict[str, Any]] = {}
+    for hold in document["holds"]:
+        if str(hold["session_id"]) not in session_ids:
+            continue
+        projected_holds[str(hold["hold_id"])] = {
+            "hold_id": str(hold["hold_id"]),
+            "mission_id": mission_id,
+            "session_id": str(hold["session_id"]),
+            "status": str(hold["status"]),
+            "reason": str(hold["reason"]),
+        }
+    for row in connection.execute(
+        "SELECT h.hold_id, h.lifecycle, e.severity, "
+        "EXISTS(SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id) AS resolved "
+        "FROM hold h JOIN alert_event e ON e.alert_id = h.alert_id "
+        "ORDER BY h.hold_id"
+    ):
+        hold_id = str(row["hold_id"])
+        persisted = {
+            "hold_id": hold_id,
+            "mission_id": mission_id,
+            "session_id": None,
+            "status": (
+                "released"
+                if bool(row["resolved"]) or str(row["lifecycle"]) != "open"
+                else "active"
+            ),
+            "reason": f"alert:{row['severity']}",
+        }
+        previous = projected_holds.get(hold_id)
+        if previous is not None and canonical_json_bytes(previous) != canonical_json_bytes(
+            persisted
+        ):
+            raise WorkspaceIntegrityError(
+                "Mission and alert-control holds disagree in research-control projection"
+            )
+        projected_holds[hold_id] = persisted
+
+    lifecycle = str(metadata["lifecycle"])
+    recovery_mode = lifecycle in {
+        "recovering",
+        "verified_read_only",
+        "takeover_pending",
+        "blocked_read_only",
+    }
+    return {
+        "schema_version": 1,
+        "kind": "research_control_source_snapshot",
+        "authority_class": "non_authoritative",
+        "mathematical_effect": "none",
+        "project_id": str(metadata["project_id"]),
+        "project_commit": int(metadata["current_project_commit"]),
+        "root_digest": str(metadata["current_root_digest"]),
+        "canonical_authority_digest": str(metadata["canonical_authority_digest"]),
+        "mission": {
+            "mission_id": mission_id,
+            "lifecycle": str(mission["lifecycle"]),
+            "effective": bool(mission["effective"]),
+            "unresolved_decision_bundle_ceiling": int(
+                mission["unresolved_decision_bundle_ceiling"]
+            ),
+        },
+        "strategies": [
+            {
+                "strategy_id": str(strategy["strategy_id"]),
+                "mission_id": mission_id,
+                "branch_id": str(strategy["branch_id"]),
+                "lifecycle": str(strategy["lifecycle"]),
+                "is_current": bool(strategy["is_current"]),
+                "attention_state": str(strategy["attention_state"]),
+                "selected_action": str(
+                    strategy["decision_capsule"]["selected_action"]
+                ),
+                "rationale": str(
+                    strategy["decision_capsule"]["concise_rationale"]
+                ),
+                "ready_unit": (
+                    {
+                        "ready_unit_ref": str(
+                            strategy["decision_capsule"]["selected_ready_unit"][
+                                "exact_reference"
+                            ]
+                        ),
+                        "digest_sha256": str(strategy["decision_capsule_sha256"]),
+                        "session_function": str(
+                            strategy["decision_capsule"]["selected_ready_unit"][
+                                "unit_kind"
+                            ]
+                        ),
+                        "bound_requirement_id": _requirement_relation_id(
+                            strategy["decision_capsule"]["selected_ready_unit"].get(
+                                "resolution_requirement_ref"
+                            )
+                        ),
+                    }
+                    if strategy["decision_capsule"]["selected_ready_unit"] is not None
+                    else None
+                ),
+                "no_unit_reason": strategy["decision_capsule"][
+                    "exact_no_unit_reason"
+                ],
+            }
+            for strategy in sorted(strategies, key=lambda item: item["strategy_id"])
+        ],
+        "contexts": projected_contexts,
+        "sessions": [
+            {
+                "session_id": str(session["session_id"]),
+                "mission_id": mission_id,
+                "context_id": str(session["context_id"]),
+                "topology": str(session["topology"]),
+                "session_function": str(session["session_function"]),
+                "branch_id": session["branch_id"],
+                "strategy_id": session["strategy_id"],
+                "ready_unit_digest": session["ready_unit_digest"],
+                "bound_requirement_id": _requirement_relation_id(
+                    session.get("resolution_requirement_ref")
+                ),
+                "lifecycle": str(session["lifecycle"]),
+            }
+            for session in sorted(sessions, key=lambda item: item["session_id"])
+        ],
+        "settlements": [
+            {
+                "settlement_id": str(item["settlement_id"]),
+                "session_id": str(item["session_id"]),
+            }
+            for item in sorted(
+                document["settlements"], key=lambda item: item["settlement_id"]
+            )
+            if str(item["session_id"]) in session_ids
+        ],
+        "resolution_requirements": requirements,
+        "satisfaction_uses": satisfactions,
+        "holds": [projected_holds[key] for key in sorted(projected_holds)],
+        "reservations": [
+            {
+                "reservation_id": str(item["reservation_id"]),
+                "session_id": str(item["session_id"]),
+                "resource_kind": str(item["resource_kind"]),
+                "amount": item["amount"],
+                "status": str(item["status"]),
+            }
+            for item in sorted(
+                document["reservations"], key=lambda item: item["reservation_id"]
+            )
+            if str(item["session_id"]) in session_ids
+        ],
+        "a1_intakes": _research_control_a1_intakes(connection),
+        "launch_control": {
+            "adapter_state": "inactive",
+            "recovery_mode": recovery_mode,
+            "explicit_resume_authorized": False,
+        },
+    }
 
 
 def _mission_reservation_projection(
@@ -3972,6 +5188,11 @@ class WorkspaceStore:
                         request=request,
                         auxiliary_writes=frozen_auxiliary,
                     )
+                    self._validate_purported_complete_a1_persistence(
+                        connection,
+                        command_kind=command_kind,
+                        auxiliary_writes=frozen_auxiliary,
+                    )
                 _require_current_mission_bundle_snapshot(
                     connection,
                     project_id=self.project_id,
@@ -4054,6 +5275,10 @@ class WorkspaceStore:
                         family=command_authority.family,
                         command_kind=command_kind,
                     )
+                )
+                _validate_resolution_relation_endpoints(
+                    connection,
+                    prepared_auxiliary,
                 )
                 new_evidence_revisions = {
                     (str(item.values["evidence_id"]), int(item.values["revision"])): str(
@@ -4458,6 +5683,130 @@ class WorkspaceStore:
         self._after_commit(command_id)
         return outcome
 
+    def _validate_purported_complete_a1_persistence(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        command_kind: str,
+        auxiliary_writes: Sequence[AuxiliaryWrite],
+    ) -> None:
+        """Require verified Evidence/CAS before one canonical complete-route A1."""
+
+        if command_kind != "persist_alert_bundle":
+            return
+        route_events = [
+            item
+            for item in auxiliary_writes
+            if item.table is AuxiliaryTable.ALERT_EVENT
+            and str(item.values["alert_id"]).startswith(
+                _PURPORTED_COMPLETE_ALERT_PREFIX
+            )
+        ]
+        if not route_events:
+            return
+        if len(route_events) != 1:
+            raise WorkspaceIntegrityError(
+                "one purported-complete-route command must persist exactly one A1 event"
+            )
+        event = route_events[0]
+        alert_id = str(event.values["alert_id"])
+        package_sha256 = alert_id.removeprefix(_PURPORTED_COMPLETE_ALERT_PREFIX)
+        if re.fullmatch(r"[0-9a-f]{64}", package_sha256) is None:
+            raise WorkspaceIntegrityError(
+                "purported-complete-route A1 alert has no package SHA-256"
+            )
+        route_ids = purported_complete_route_ids(package_sha256)
+        summary = event.values.get("summary_json")
+        if (
+            alert_id != route_ids.alert_id
+            or event.values.get("severity") != "A1"
+            or not isinstance(summary, Mapping)
+            or set(summary)
+            != {"summary_code", "trigger_digest", "closure_digest"}
+            or summary.get("summary_code") != "candidate_review_required"
+            or summary.get("trigger_digest") != package_sha256
+            or not isinstance(summary.get("closure_digest"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", str(summary["closure_digest"]))
+            is None
+        ):
+            raise WorkspaceIntegrityError(
+                "purported-complete-route alert is not the exact inactive A1 contract"
+            )
+
+        scopes = sorted(
+            (
+                int(item.values["ordinal"]),
+                str(item.values["scope_id"]),
+            )
+            for item in auxiliary_writes
+            if item.table is AuxiliaryTable.ALERT_SCOPE
+            and item.values["alert_id"] == alert_id
+        )
+        delivery_rows = [
+            item
+            for item in auxiliary_writes
+            if item.table is AuxiliaryTable.ALERT_DELIVERY_INTENT
+            and item.values["alert_id"] == alert_id
+        ]
+        hold_rows = [
+            item
+            for item in auxiliary_writes
+            if item.table is AuxiliaryTable.HOLD
+            and item.values["alert_id"] == alert_id
+        ]
+        scope_ids = tuple(scope_id for _ordinal, scope_id in scopes)
+        validated = _validated_purported_complete_evidence(
+            connection,
+            evidence_id=route_ids.evidence_id,
+        )
+        expected_scope_ids = tuple(
+            sorted(
+                {
+                    route_ids.intake_id,
+                    route_ids.evidence_id,
+                    *validated["claimed_scope"],
+                    *(
+                        ()
+                        if validated["candidate_id"] is None
+                        else (validated["candidate_id"],)
+                    ),
+                }
+            )
+        )
+        if (
+            not scopes
+            or tuple(ordinal for ordinal, _scope_id in scopes)
+            != tuple(range(len(scopes)))
+            or scope_ids != expected_scope_ids
+            or len(delivery_rows) != 1
+            or delivery_rows[0].values["delivery_intent_id"]
+            != route_ids.delivery_intent_id
+            or delivery_rows[0].values["transport_kind"] != "task_only"
+            or len(hold_rows) != 1
+            or hold_rows[0].values["hold_id"] != route_ids.hold_id
+            or hold_rows[0].values["lifecycle"] != "open"
+            or tuple(hold_rows[0].values["exact_scope_json"]) != scope_ids
+        ):
+            raise WorkspaceIntegrityError(
+                "purported-complete-route A1 lacks its exact scope, hold, or task-only delivery"
+            )
+
+        closure_digest = str(summary["closure_digest"])
+        if validated["closure_manifest_sha256"] != closure_digest:
+            raise WorkspaceIntegrityError(
+                "purported-complete-route A1 closure differs from verified Evidence"
+            )
+        bundle = self._load_verified_closure_bundle_from_connection(
+            connection,
+            cas=EvidenceCAS(self.paths),
+            closure_id=route_ids.closure_id,
+            metadata=self._metadata(connection),
+        )
+        if bundle.manifest.manifest_sha256 != closure_digest:
+            raise WorkspaceIntegrityError(
+                "purported-complete-route A1 cannot reverify its physical Evidence closure"
+            )
+
     def _validate_evidence_commit_boundary(
         self,
         connection: sqlite3.Connection,
@@ -4793,6 +6142,73 @@ class WorkspaceStore:
         with self._connection(read_only=True) as connection:
             row = self._metadata(connection)
         return MappingProxyType(dict(row))
+
+    def read_research_control_snapshot(self) -> ResearchControlStoreSnapshot:
+        """Issue the sole pinned P11-D research-control readback.
+
+        Mission, Evidence-relation, hold, reservation, A1-intake, recovery,
+        commit/root, canonical, and writer facts are captured under one
+        explicit SQLite read transaction.  The shared pure projection is then
+        derived from those immutable captured bytes.  Nothing is launched or
+        mutated.
+        """
+
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                metadata = self._metadata(connection)
+                writer_epoch_high_watermark = int(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                    ).fetchone()[0]
+                )
+                mission_bundle, mission_bundle_sha256 = (
+                    _load_current_mission_bundle_snapshot(
+                        connection,
+                        project_id=self.project_id,
+                    )
+                )
+                source_document = _research_control_source_document(
+                    connection,
+                    metadata=metadata,
+                    mission_bundle=mission_bundle,
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+        source_sha256 = _digest(canonical_json_bytes(source_document))
+        bound = bind_research_control_source_snapshot(
+            source_document,
+            expected_digest_sha256=source_sha256,
+        )
+        if not bound.ok or bound.value is None:
+            assert bound.failure is not None
+            raise WorkspaceIntegrityError(
+                "research-control source validation failed: "
+                f"{bound.failure.location}: {bound.failure.message}"
+            )
+        derived = derive_research_control(bound.value)
+        if not derived.ok or derived.value is None:
+            assert derived.failure is not None
+            raise WorkspaceIntegrityError(
+                "research-control projection failed: "
+                f"{derived.failure.location}: {derived.failure.message}"
+            )
+        return _issue_research_control_store_snapshot(
+            project_id=str(metadata["project_id"]),
+            project_commit=int(metadata["current_project_commit"]),
+            root_digest=str(metadata["current_root_digest"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            current_writer_epoch=(
+                int(metadata["current_writer_epoch"])
+                if metadata["current_writer_epoch"] is not None
+                else None
+            ),
+            writer_epoch_high_watermark=writer_epoch_high_watermark,
+            mission_bundle_sha256=mission_bundle_sha256,
+            source_snapshot=bound.value,
+            projection=derived.value,
+        )
 
     def read_operator_control_snapshot(self) -> OperatorControlSnapshot:
         """Read the persisted safe alert boundary without granting mutation."""

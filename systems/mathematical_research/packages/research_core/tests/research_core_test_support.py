@@ -327,6 +327,109 @@ def mission_bundle_document():
     }
 
 
+def mission_bundle_v3_document():
+    """Return one progressive branch-work bundle without rewriting v2 fixtures."""
+
+    document = copy.deepcopy(mission_bundle_document())
+    document["schema_version"] = 3
+    mission = document["missions"][0]
+    mission["unresolved_decision_bundle_ceiling"] = 2
+    ready_unit = {
+        "unit_kind": "construction",
+        "exact_reference": "candidate.1@1:derive",
+        "question": "derive the frozen candidate identity",
+        "decisive_discriminator": "the exact identity either closes or leaves a named residual",
+        "expected_decision_consequence": "continue construction or create a scoped falsification unit",
+        "stop_or_reconsideration_condition": "stop at the first unjustified interchange",
+        "output_contract_sha256": "d" * 64,
+        "resolution_requirement_ref": None,
+    }
+    capsule = {
+        "decision_class": "ordinary_continuation",
+        "attention_transition": "continue",
+        "selected_action": "execute the selected construction unit",
+        "selected_ready_unit": ready_unit,
+        "exact_no_unit_reason": None,
+        "concise_rationale": "one exact derivation is the smallest current discriminator",
+        "evidence_basis": ["evidence.baseline@1"],
+        "branch_fingerprint_sha256": "e" * 64,
+        "eligibility_frontier": [],
+        "successor_mapping": None,
+    }
+    strategy = document["strategies"][0]
+    strategy.update(
+        {
+            "branch_revision": 1,
+            "attention_state": "active",
+            "decision_capsule": capsule,
+            "decision_capsule_sha256": hashlib.sha256(
+                canonical_json_bytes(capsule)
+            ).hexdigest(),
+        }
+    )
+    session = document["sessions"][0]
+    session.update(
+        {
+            "topology": "branch_work",
+            "session_function": "construction",
+            "ready_unit_digest": strategy["decision_capsule_sha256"],
+            "support_function": None,
+            "input_references": [],
+            "resolution_requirement_ref": None,
+        }
+    )
+    session["planned_session_digest"] = session_plan_digest(session)
+    context = document["contexts"][0]
+    context.update(
+        {
+            "topology": "branch_work",
+            "session_function": "construction",
+            "ready_unit_digest": strategy["decision_capsule_sha256"],
+            "support_function": None,
+            "input_references": [],
+            "resolution_requirement_ref": None,
+            "planned_session_digest": session["planned_session_digest"],
+        }
+    )
+    return document
+
+
+def mission_support_bundle_v3_document():
+    """Return a non-owning qualification Session under the same Mission."""
+
+    document = mission_bundle_v3_document()
+    session = document["sessions"][0]
+    context = document["contexts"][0]
+    document["authorizations"][0]["allow_no_program"] = True
+    document["authorizations"][1]["allow_no_program"] = True
+    for record in (session, context):
+        record.update(
+            {
+                "topology": "mission_support",
+                "session_function": "qualification",
+                "program_revision": None,
+                "explicit_no_program": True,
+                "branch_id": None,
+                "branch_revision": None,
+                "strategy_id": None,
+                "strategy_revision": None,
+                "ready_unit_digest": None,
+                "support_function": "qualification",
+                "input_references": [
+                    {"kind": "branch", "identity": "branch.theta", "revision": 1}
+                ],
+                "resolution_requirement_ref": None,
+            }
+        )
+    session["role"] = "qualification_worker"
+    session["question"] = "evaluate the frozen discovery-fitness case"
+    session["candidate_revisions"] = []
+    session["explicit_no_candidate"] = True
+    session["planned_session_digest"] = session_plan_digest(session)
+    context["planned_session_digest"] = session["planned_session_digest"]
+    return document
+
+
 def successor_mission_control_document(fenced_document):
     """Retain a fenced Mission while installing one effective successor."""
 

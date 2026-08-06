@@ -139,6 +139,20 @@ security, recovery, and non-mutation tests are registered under
 and exact pushed commit `0000000000000000000000000000000000000000`.
 No Cards 11 or later activation behavior is authorized.
 
+The separate pre-Card-11 inactive slice P11-A through P11-G adds Mission-v3
+progressive Strategy/ready-unit and topology contracts, typed immutable
+resolution requirements with derived backpressure, and one pinned
+research-control projection shared by Session creation, inactive Attempt,
+operator presentation, and recovery. It also adds literal-only collision
+merging, metadata-only qualification custody/case barriers, and Evidence-first
+purported-complete-route intake composed with the existing task-only A1
+alert/hold. Mission v2 remains readable; the Cards 1-10 target and receipt do
+not change. `WORKSPACE-PRE-CARD11-INACTIVE` exercises only disposable roots and
+cannot reveal a restricted master, run a benchmark, dispatch, or authorize
+Card 11. This P11 implementation has a registered qualification target, but its
+exact checkpoint receipt remains pending; the Cards 1-10 qualification above
+does not qualify P11.
+
 ## Campaign behavior
 
 The coordinator updates the single slot only between waves, validates and

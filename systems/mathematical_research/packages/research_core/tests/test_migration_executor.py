@@ -78,7 +78,7 @@ def _run_crash_worker() -> None:
         backup = verify_backup_set(Path(configuration["backup_path"]))
         plan = prepare_offline_migration(
             backup=backup,
-            target_schema_version=2,
+            target_schema_version=3,
             lifecycle=RecoveryLifecycle.OFFLINE,
         )
 
@@ -130,7 +130,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         self.paths = self.store.paths
         self.cas = EvidenceCAS(self.paths)
 
-    def _create_v2_backup(self):
+    def _create_current_backup(self):
         installed = self.cas.ingest_bytes(
             b"migration fixture Evidence",
             original_name="migration-evidence.txt",
@@ -329,6 +329,18 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                     },
                 ),
                 AuxiliaryWrite(
+                    AuxiliaryTable.EVIDENCE_RELATION,
+                    {
+                        "relation_id": "relation.migration.legacy-review",
+                        "source_evidence_id": evidence.evidence_id,
+                        "source_revision": evidence.revision,
+                        "target_evidence_id": evidence.evidence_id,
+                        "target_revision": evidence.revision,
+                        "relation_kind": "review",
+                        "scope_json": {"scope": "existing v2 relation"},
+                    },
+                ),
+                AuxiliaryWrite(
                     AuxiliaryTable.CLOSURE_MANIFEST,
                     {
                         "closure_id": closure.closure_id,
@@ -380,13 +392,15 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         return create_bound_backup(
             store=self.store,
             cas=self.cas,
-            backup_id="migration-source-v2",
+            backup_id="migration-source-current",
             authority_repo_root=REPO_ROOT,
             closure_id=closure.closure_id,
         )
 
-    def _downgrade_backup_to_v1(self):
-        backup = self._create_v2_backup()
+    def _downgrade_current_backup(self, target_schema_version: int):
+        if target_schema_version not in {1, 2}:
+            raise ValueError("test downgrade target must be schema v1 or v2")
+        backup = self._create_current_backup()
         if os.name == "nt":
             from research_core.workspace_recovery import _remove_windows_write_deny
 
@@ -411,13 +425,42 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         try:
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("BEGIN EXCLUSIVE")
-            connection.execute("DROP TABLE alert_acknowledgement")
-            connection.execute("DROP TABLE migration_execution")
-            connection.execute("DELETE FROM schema_migration WHERE version = 2")
             connection.execute(
-                "UPDATE workspace_metadata SET schema_version = 1 WHERE singleton = 1"
+                "CREATE TABLE evidence_relation_v2 ("
+                "relation_id TEXT PRIMARY KEY, "
+                "source_evidence_id TEXT NOT NULL, "
+                "source_revision INTEGER NOT NULL, "
+                "target_evidence_id TEXT NOT NULL, "
+                "target_revision INTEGER NOT NULL, "
+                "relation_kind TEXT NOT NULL CHECK (relation_kind IN ("
+                "'successor', 'correction', 'reproduction', 'review', "
+                "'duplicate', 'dispute', 'consumer_use')), "
+                "scope_json TEXT NOT NULL, "
+                "FOREIGN KEY (source_evidence_id, source_revision) "
+                "REFERENCES evidence_item_revision(evidence_id, revision), "
+                "FOREIGN KEY (target_evidence_id, target_revision) "
+                "REFERENCES evidence_item_revision(evidence_id, revision))"
             )
-            connection.execute("PRAGMA user_version = 1")
+            connection.execute(
+                "INSERT INTO evidence_relation_v2 SELECT * FROM evidence_relation"
+            )
+            connection.execute("DROP TABLE evidence_relation")
+            connection.execute(
+                "ALTER TABLE evidence_relation_v2 RENAME TO evidence_relation"
+            )
+            if target_schema_version == 1:
+                connection.execute("DROP TABLE alert_acknowledgement")
+                connection.execute("DROP TABLE migration_execution")
+            connection.execute(
+                "DELETE FROM schema_migration WHERE version > ?",
+                (target_schema_version,),
+            )
+            connection.execute(
+                "UPDATE workspace_metadata "
+                "SET schema_version = ?, application_version = ? WHERE singleton = 1",
+                (target_schema_version, "research-workspace-inactive-v1"),
+            )
+            connection.execute(f"PRAGMA user_version = {target_schema_version}")
             connection.execute("COMMIT")
             object_sha256 = schema_object_digest(connection)
             metadata = connection.execute(
@@ -450,8 +493,9 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             connection.close()
 
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-        history = payload["store"]["migration_history"][:1]
-        payload["store"]["schema_version"] = 1
+        history = payload["store"]["migration_history"][:target_schema_version]
+        payload["store"]["application_version"] = "research-workspace-inactive-v1"
+        payload["store"]["schema_version"] = target_schema_version
         payload["store"]["migration_history"] = history
         payload["store"]["migration_history_sha256"] = digest(
             canonical_json_bytes(history)
@@ -471,7 +515,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         payload["store"]["schema_object_digest"] = object_sha256
         integrity_payload = {
             "project_id": str(metadata["project_id"]),
-            "schema_version": 1,
+            "schema_version": target_schema_version,
             "current_writer_epoch": metadata["current_writer_epoch"],
             "current_project_commit": int(metadata["current_project_commit"]),
             "current_root_digest": str(metadata["current_root_digest"]),
@@ -556,10 +600,16 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         _protect_closed_tree(backup.path)
         return verify_backup_set(backup.path)
 
+    def _create_v2_backup(self):
+        return self._downgrade_current_backup(2)
+
+    def _downgrade_backup_to_v1(self):
+        return self._downgrade_current_backup(1)
+
     def _plan(self, backup):
         return prepare_offline_migration(
             backup=backup,
-            target_schema_version=2,
+            target_schema_version=3,
             lifecycle=RecoveryLifecycle.OFFLINE,
         )
 
@@ -608,12 +658,68 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         self.assertEqual(state["canonical_effect"], "none")
         return state
 
+    def test_v2_to_v3_preserves_existing_relations_and_expands_only_the_closed_kind(self) -> None:
+        backup = self._create_v2_backup()
+        source_before = (backup.path / "workspace.sqlite3").read_bytes()
+        self.assertEqual(backup.manifest.store.schema_version, 2)
+        query = (
+            "SELECT relation_id, source_evidence_id, source_revision, "
+            "target_evidence_id, target_revision, relation_kind, scope_json "
+            "FROM evidence_relation ORDER BY relation_id"
+        )
+        with closing(sqlite3.connect(backup.path / "workspace.sqlite3")) as connection:
+            before_rows = tuple(connection.execute(query))
+            before_sql = str(
+                connection.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type='table' AND name='evidence_relation'"
+                ).fetchone()[0]
+            )
+        self.assertEqual(len(before_rows), 1)
+        self.assertNotIn("resolution_requirement", before_sql)
+
+        plan = prepare_offline_migration(
+            backup=backup,
+            target_schema_version=3,
+            lifecycle=RecoveryLifecycle.OFFLINE,
+        )
+        result = execute_offline_migration(
+            plan=plan,
+            backup=backup,
+            migration_id="v2-to-v3-resolution-requirement",
+            actor="test.migration",
+        )
+
+        self.assertEqual(result.target_schema_version, 3)
+        self.assertEqual(result.migration_history_count, 3)
+        self.assertFalse(result.selected_live_root)
+        self.assertFalse(result.mission_auto_resume)
+        self.assertEqual(result.canonical_effect, "none")
+        with closing(sqlite3.connect(result.database)) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
+            after_rows = tuple(connection.execute(query))
+            after_sql = str(
+                connection.execute(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type='table' AND name='evidence_relation'"
+                ).fetchone()[0]
+            )
+            metadata = connection.execute(
+                "SELECT schema_version, application_version "
+                "FROM workspace_metadata WHERE singleton=1"
+            ).fetchone()
+        self.assertEqual(after_rows, before_rows)
+        self.assertIn("resolution_requirement", after_sql)
+        self.assertEqual(tuple(metadata), (3, "research-workspace-inactive-v2"))
+        self.assertEqual((backup.path / "workspace.sqlite3").read_bytes(), source_before)
+        self._assert_no_effect_state(result.artifact)
+
     def test_fault_rolls_back_exact_v1_and_successful_retry_advances_once(self) -> None:
         backup = self._downgrade_backup_to_v1()
         source_before = (backup.path / "workspace.sqlite3").read_bytes()
         plan = prepare_offline_migration(
             backup=backup,
-            target_schema_version=2,
+            target_schema_version=3,
             lifecycle=RecoveryLifecycle.OFFLINE,
         )
         fault_seen: list[tuple[str, dict]] = []
@@ -628,7 +734,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             execute_offline_migration(
                 plan=plan,
                 backup=backup,
-                migration_id="v1-to-v2",
+                migration_id="v1-to-v3",
                 actor="test.migration",
                 fault_hook=fail_after_initial_ddl,
                 observer=observer,
@@ -672,18 +778,18 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         result = execute_offline_migration(
             plan=plan,
             backup=backup,
-            migration_id="v1-to-v2",
+            migration_id="v1-to-v3",
             actor="test.migration",
             observer=observer,
             observation_environment=ObservationEnvironment.CI,
         )
-        self.assertEqual(result.attempt_id, "v1-to-v2.attempt.0002")
+        self.assertEqual(result.attempt_id, "v1-to-v3.attempt.0002")
         self.assertEqual(result.lifecycle, RecoveryLifecycle.VERIFIED_READ_ONLY)
         self.assertFalse(result.selected_live_root)
         self.assertFalse(result.mission_auto_resume)
         self.assertEqual(result.canonical_effect, "none")
         self.assertNotEqual(result.pre_logical_sha256, result.post_logical_sha256)
-        self.assertEqual(result.migration_history_count, 2)
+        self.assertEqual(result.migration_history_count, 3)
         state = json.loads(
             (artifact / "migration_state.json").read_text(encoding="utf-8")
         )
@@ -701,12 +807,12 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         )
         uri = f"{result.database.resolve().as_uri()}?mode=ro"
         with closing(sqlite3.connect(uri, uri=True)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(
                 connection.execute("SELECT COUNT(*) FROM schema_migration").fetchone()[
                     0
                 ],
-                2,
+                3,
             )
             self.assertEqual(
                 connection.execute(
@@ -721,13 +827,13 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 connection.execute(
                     "SELECT schema_version FROM workspace_metadata WHERE singleton=1"
                 ).fetchone()[0],
-                2,
+                3,
             )
         with self.assertRaises(MigrationExecutionError) as replay:
             execute_offline_migration(
                 plan=plan,
                 backup=backup,
-                migration_id="v1-to-v2",
+                migration_id="v1-to-v3",
                 actor="test.migration",
             )
         self.assertEqual(replay.exception.code, "migration_already_succeeded")
@@ -864,7 +970,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 connection.execute("SELECT COUNT(*) FROM schema_migration").fetchone()[
                     0
                 ],
-                2,
+                3,
             )
             self.assertEqual(
                 connection.execute(
@@ -932,12 +1038,12 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         self.assertEqual(state["attempt_count"], 1)
         self.assertFalse((artifact / "attempt-0002.started.json").exists())
         with closing(sqlite3.connect(database)) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(
                 connection.execute("SELECT COUNT(*) FROM schema_migration").fetchone()[
                     0
                 ],
-                2,
+                3,
             )
             self.assertEqual(
                 connection.execute(
@@ -957,17 +1063,17 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         backup = self._downgrade_backup_to_v1()
         plan = prepare_offline_migration(
             backup=backup,
-            target_schema_version=2,
+            target_schema_version=3,
             lifecycle=RecoveryLifecycle.OFFLINE,
         )
         result = execute_offline_migration(
             plan=plan,
             backup=backup,
-            migration_id="observer-failure-v1-to-v2",
+            migration_id="observer-failure-v1-to-v3",
             actor="test.migration",
             observer=FailingObserver(),
         )
-        self.assertEqual(result.target_schema_version, 2)
+        self.assertEqual(result.target_schema_version, 3)
         self.assertEqual(result.lifecycle, RecoveryLifecycle.VERIFIED_READ_ONLY)
         self.assertTrue(result.database.is_file())
 

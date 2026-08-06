@@ -793,6 +793,99 @@ Cards 1-10 or their receipt.
 - **Decision:** return a separate inactive qualification readback. Do not cross
   Card 11 automatically.
 
+#### Implementation blueprint
+
+The checkpoint is one versioned extension of the existing `research_core`
+package and its sole `WorkspaceStore` writer. It does not create another
+service, scheduler, queue, validator entrypoint, truth store, Evidence store,
+or WorkUnit identity.
+
+Compatibility is explicit. Mission documents using schema v2 remain readable
+under their exact Cards-1-to-10 contract. The discovery-fitness model uses
+Mission schema v3. The immutable Gate-A synthetic workbench fixture remains a
+separate schema-v1 artifact and is not rewritten. SQLite advances to schema v3
+only because the existing `evidence_relation` constraint must admit the typed
+`resolution_requirement` relation; Strategy, Context, and Session continue to
+use the existing immutable JSON revision tables.
+
+Resolution-requirement scope is structured canonical JSON. The relation runs
+from exact settled-Session output Evidence to exact typed requirement Evidence
+and records the Session identity, one closed requirement kind, the authored
+trigger basis, and exact subject scope. A later exact satisfaction use-edge
+targets that requirement. Resolution status is derived from those immutable
+relations; no mutable `resolved` flag, decision-bundle object, or debt queue is
+stored. The closed requirement-to-Session-function map is:
+
+- normalization -> `normalization`;
+- collision -> `collision`;
+- source -> `source_work`;
+- review -> `review`;
+- synthesis -> `recombination` or `synthesis`; and
+- strategy -> `strategy_work`.
+
+At the Mission unresolved-bundle ceiling, `branch_generation` and every other
+unbound assignment are ineligible. Only a Session that binds an exact current
+unresolved requirement and matches this map may clear debt. This is a
+mechanical dispatch constraint, not a mathematical prioritization judgment.
+
+Qualification custody is metadata-only in this checkpoint. Closed custody
+modes are `strict_external`, `prompt_withheld`, and `unblinded`.
+`strict_external` requires a separately authenticated or human external
+attestation; package-local process seals cannot establish it. Stored material
+is limited to digests, opaque attestation references, role/exposure bindings,
+and excluded worker horizons. Restricted masters, answer keys, decryption
+material, credentials, paths, URLs, and secret-bearing free text remain
+outside the repository, workspace, CAS, inherited transcript, and worker tool
+horizon. Pre-Card-11 validates the stage and case barrier but never reveals a
+master.
+
+Typed `purported_complete_route` intake reuses the existing two-owner path. It
+first installs and commits a minimal exact Evidence closure, then derives and
+persists the existing A1 alert, task-only delivery intent, and hold. The shared
+research-control projection derives `a1_intake_incomplete` and zero-launch when
+the Evidence commit exists without its matching hold, allowing deterministic
+recovery without pretending the two command families are one transaction.
+Quarantined bytes remain quarantined and cannot be described as ordinary
+committed Evidence.
+
+The build order is:
+
+1. **P11-A - versioned domain contract.** Add Mission schema v3, the progressive
+   Strategy decision capsule and digest, the explicit Mission unresolved-bundle
+   ceiling, the two Session topologies, the accepted closed Session functions,
+   and exact ready-unit binding while preserving explicit v2 reads.
+2. **P11-B - resolution Evidence and migration.** Add the typed relation and
+   structured scope constructors, SQLite migration 0003, exact preservation of
+   existing rows, and derived satisfaction semantics.
+3. **P11-C - shared research control.** Build one immutable projection over a
+   pinned source snapshot, deriving Strategy/ready state, Context freshness,
+   unresolved bundles, ceiling/backpressure, exact debt eligibility, holds,
+   reservations, A1 completeness, and ambiguity.
+4. **P11-D - control consumers.** Bind atomic Context/Session creation and
+   inactive Attempt validation to the projection; make operator presentation
+   and recovery consume the same projection and retain zero-launch recovery.
+5. **P11-E - collision and qualification.** Add the typed collision Evidence
+   constructor/merge gate and the proof-neutral qualification manifest,
+   custody, arm-seal, stage, and case-barrier contracts.
+6. **P11-F - complete-route intake.** Compose existing CAS/Evidence and A1
+   mechanisms with deterministic replay and crash-window reconciliation; do
+   not invoke Admission or classify mathematical strength.
+7. **P11-G - inactive qualification.** Run focused migration, writer, CAS,
+   projection, operator, recovery, custody, collision, intake, and three-replica
+   disposable integration tests, then attest zero live-root, Mission,
+   provider, Campaign, canonical, benchmark, and proof effect.
+
+Implementation readback as of 2026-08-06: P11-A through P11-G exist inside
+`research_core` and are registered under the separate
+`WORKSPACE-PRE-CARD11-INACTIVE` target. Mission v2 remains readable, migration
+0003 is additive, and the Cards 1-10 target/receipt remain unchanged. This
+implementation readback is inactive software evidence only; it does not cross
+Card 11 or alter any mathematical authority.
+
+Each card updates present-truth documentation only after its behavior exists.
+The final readback is a separate pre-Card-11 receipt and verification target;
+it neither edits nor extends the Cards-1-to-10 qualification receipt.
+
 ### Card 11 - Workbench Activation Gate, separately authorized
 
 - **Outcome:** create exactly one live project-owned workspace in verified

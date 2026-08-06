@@ -531,14 +531,18 @@ alone is not strict blinding.
 **Applying owners.** [Architecture](Architecture.md) owns constitutional
 meaning, evidence-family limits, external-leverage triggers, and anti-gaming.
 The [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-owns the unimplemented controller, custody, binding, and staged-activation
-target. [Status](Status.md) and the
+owns the controller, custody, binding, and staged-activation target. The
+inactive `research_core` P11 package implements only the proof-neutral,
+metadata-only controller and binding contracts on caller-supplied disposable
+roots; it neither establishes external custody nor authenticates an
+attestation. [Status](Status.md) and the
 [workspace Status](Subsystems/research_workspace/Status.md) own current
 implementation and authorization truth.
 
-**Intentionally deferred.** No qualification controller, corpus, restricted
-master, live Mission, provider dispatch, Cards 11-15 gate, or expansion is made
-current by this term.
+**Intentionally deferred.** No actual corpus, restricted master, live
+qualification controller/runtime, authenticated external or human custody,
+live Mission, provider dispatch, Cards 11-15 gate, or expansion is made current
+by this term or the inactive package.
 
 ### Native Research Campaign
 

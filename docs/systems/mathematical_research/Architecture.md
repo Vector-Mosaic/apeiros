@@ -1353,9 +1353,9 @@ owns canonical/code history and replication; the CAS owns Evidence-byte
 custody. External disclosure remains a separate human-led boundary. No new
 top-level system is implied.
 
-## Current implementation delta (as-of 2026-08-05)
+## Current implementation delta (as-of 2026-08-06)
 
-As of 2026-08-05, the target architecture, its Reference Qualification
+As of 2026-08-06, the target architecture, its Reference Qualification
 blueprint, and the reconciled Mission/workspace activation architecture are
 durably accepted. Qualification Cards 0-7 are implemented inside the existing
 `research_core` package. The Reference Qualification Gate supplies read-only
@@ -1403,13 +1403,12 @@ Campaign state, provider resource, public claim, or mathematical authority.
 RH remains unproved.
 
 The Discovery-Fitness Qualification and External-Leverage target described
-above is durably accepted but unimplemented. It changes the prerequisites and
-acceptance meaning of Cards 11-15; it does not retroactively qualify Cards
-1-10, create a corpus or holdout master, activate a controller, or authorize a
-live Mission. Its minimum inactive implementation seams and revised card order
-are owned by the Research Workspace architecture. Until those seams are built
-and separately qualified, no discovery-fitness claim or Cards 15 expansion may
-be made.
+above is durably accepted. Its pre-Card-11 package seams P11-A through P11-G are
+implemented inactive and have a separate disposable-root verification target.
+This does not retroactively qualify Cards 1-10, create a corpus or holdout
+master, run a benchmark, activate a controller, or authorize a live Mission.
+Cards 11-15 retain their separate gates, and no discovery-fitness claim or
+Cards-15 expansion follows from finite software qualification alone.
 
 ## Accepted implementation boundary
 

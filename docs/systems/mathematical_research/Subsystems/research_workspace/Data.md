@@ -10,8 +10,8 @@ live coordination slot. Research Workspace data is non-authoritative
 operational and evidentiary data and cannot change claims, verdicts, theorem-DAG
 edges, proof programs, the Campaign slot, or RH status.
 
-Cards 1-10 create data only below caller-supplied disposable roots. No live
-project root or provider-owned store exists.
+Cards 1-10 and P11-A through P11-G create data only below caller-supplied
+disposable roots. No live project root or provider-owned store exists.
 
 ## Physical layout
 
@@ -60,6 +60,13 @@ Context does not carry a control revision. Its stable identity, planned Session
 digest, Mission/Branch/Strategy revisions, program binding, canonical baseline,
 and Candidate bindings provide its frozen meaning.
 
+Mission v2 rows remain readable under their prior contract. Mission v3 stores
+the progressive Strategy capsule, ready-unit digest, positive unresolved-bundle
+ceiling, Session topology/function, and exact requirement binding in the
+existing append-only JSON revision rows. SQLite schema v3 adds only migration
+`0003_resolution_requirement.sql`, which admits the typed relation while
+preserving every existing v2 row exactly.
+
 ## Evidence and CAS data
 
 SQLite owns Blob metadata, Evidence revisions/heads, Blob roles, provenance,
@@ -71,6 +78,13 @@ An installed object without committed metadata is an unavailable orphan. A
 committed Evidence reference without its required Blob is an integrity failure.
 Ordinary reads use store-issued, authorization-bound closure handles and cannot
 bypass the store through the CAS path.
+
+`resolution_requirement` relations store structured canonical scope: Session,
+closed requirement kind, authored trigger basis, and exact subject. A later
+distinct consumer-use edge targets the same requirement Evidence and relation
+ID. Resolved state, Mission occupancy, and backpressure are projections of
+those immutable rows; no resolved flag, decision-bundle row, or debt queue is
+stored.
 
 ## Accounting, Attempt, alert, and Admission data
 
@@ -91,13 +105,13 @@ second truth verdict or mathematical-strength classifier.
 
 ## Operator snapshot data
 
-`OperatorControlSnapshot` is an immutable, process-issued value derived from
+`OperatorControlSnapshot` is an immutable, store-issued value derived from
 one pinned SQLite snapshot. It binds project ID, project commit, project-root
 digest, canonical-authority digest, writer epoch/high-water mark, and the exact
 safe control rows used for presentation. Its hidden issuance tag is not stored
 as authority and is not an external identity credential.
 
-`OperatorCommandCapability` is a second immutable, process-issued value used
+`OperatorCommandCapability` is a second immutable, store-issued value used
 only at the pre-writer mutation boundary. It binds the exact control snapshot,
 current complete Mission snapshot, deterministic task-presentation digest,
 project/root/canonical vector, writer epoch, current target universe, complete
@@ -110,6 +124,20 @@ commit or writer-epoch change.
 Operator views are deterministic derived values. They declare their exact
 source revisions and freshness and are not persisted as another decision or
 proof store.
+
+`ResearchControlStoreSnapshot` adds no second truth store. It is a store-issued
+readback over one SQLite transaction, current complete Mission snapshot,
+relation rows, holds, reservations, A1 intake, canonical binding, and writer
+state. Consumers retain only its exact snapshot/projection digests.
+
+Qualification-custody package values carry metadata-only digests, opaque
+attestation references, role/exposure bindings, excluded horizons, arm seals,
+case barriers, and reveal-permit readback. The qualification controller owns no
+store or persistence, authenticates no attestation, and establishes no external
+or human custody; actual restricted masters and answer keys remain outside it.
+Complete-route intake stores the ordinary CAS/Evidence closure plus the existing
+alert, inert task-only delivery intent, and hold rows; the incomplete crash
+window is derived rather than stored separately.
 
 ## Backup, restore, and migration data
 
@@ -134,8 +162,9 @@ byte custody for selected Evidence, not a Git replacement. Cards 1-10 perform
 no automatic Evidence deletion, backup pruning, external replication, or
 canonical-state migration.
 
-All current workspace data is disposable qualification evidence. Qualification
-is pending, and no data artifact can itself establish a mathematical claim.
+All current workspace data is disposable qualification evidence. Finite
+qualification can establish only the declared software behavior; no data
+artifact can itself establish a mathematical claim.
 
 The tracked Campaign-v4 historical replay corpus is a strict, digest-bound test
 fixture captured from Git history. It is not workspace state, live coordination
