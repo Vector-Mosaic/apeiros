@@ -57,6 +57,7 @@ from research_core.workspace_recovery import (  # noqa: E402
     _protect_closed_tree,
     _remove_tree,
     _remove_windows_write_deny,
+    _store_mode_binding_from_metadata,
     begin_recovery,
     confirm_explicit_takeover,
     create_bound_backup,
@@ -875,6 +876,81 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             authority_repo_root=REPO_ROOT,
             closure_id=self.closure.closure_id,
         )
+
+    def test_backup_binds_inactive_operating_mode_and_root_digest_version(self) -> None:
+        backup = self.create_backup("mode-binding")
+
+        self.assertEqual(backup.manifest.store.operating_mode, "inactive_foundation")
+        self.assertEqual(backup.manifest.store.root_digest_version, 1)
+        verified = verify_backup_set(backup.path)
+        self.assertEqual(verified.manifest.store.operating_mode, "inactive_foundation")
+        self.assertEqual(verified.manifest.store.root_digest_version, 1)
+
+    def test_historical_mode_binding_is_version_gated_and_never_infers_card11(self) -> None:
+        self.assertEqual(
+            _store_mode_binding_from_metadata({}, schema_version=2),
+            ("inactive_foundation", 1),
+        )
+        with self.assertRaises(RecoveryError) as historical_columns:
+            _store_mode_binding_from_metadata(
+                {
+                    "operating_mode": "pre_cutover_observer",
+                    "root_digest_version": 2,
+                },
+                schema_version=2,
+            )
+        self.assertEqual(
+            historical_columns.exception.code,
+            "backup_store_binding_invalid",
+        )
+        with self.assertRaises(RecoveryError) as missing_current_binding:
+            _store_mode_binding_from_metadata({}, schema_version=4)
+        self.assertEqual(
+            missing_current_binding.exception.code,
+            "backup_store_binding_invalid",
+        )
+
+    def test_backup_rejects_an_unauthorized_mode_version_pair(self) -> None:
+        backup = self.create_backup("mode-version-mismatch")
+        self.rewrite_manifest(
+            backup.path,
+            lambda value: value["store"].__setitem__(
+                "operating_mode", "pre_cutover_observer"
+            ),
+        )
+
+        with self.assertRaises(RecoveryError) as captured:
+            verify_backup_set(backup.path)
+        self.assertEqual(captured.exception.code, "backup_manifest_invalid")
+
+    def test_card11_backup_is_inspection_only_and_cannot_prepare_takeover(self) -> None:
+        backup = self.create_backup("card11-inspection-classification")
+        restored = prepare_side_by_side_restore(
+            backup=backup,
+            authority_repo_root=REPO_ROOT,
+        )
+        card11_store = replace(
+            backup.manifest.store,
+            operating_mode="pre_cutover_observer",
+            root_digest_version=2,
+        )
+        card11_manifest = replace(backup.manifest, store=card11_store)
+        card11_restored = replace(
+            restored,
+            backup=replace(backup, manifest=card11_manifest),
+        )
+
+        self.assertEqual(
+            card11_manifest.takeover_classification,
+            "inspection_only_card11_observer",
+        )
+        with patch(
+            "research_core.workspace_recovery.verify_restored_workspace",
+            return_value=None,
+        ):
+            with self.assertRaises(RecoveryError) as captured:
+                prepare_takeover(card11_restored, fence_proof=self.fence_reference)
+        self.assertEqual(captured.exception.code, "backup_inspection_only")
 
     def rewrite_manifest(self, backup_path: Path, mutate) -> dict:
         self.unlock_fixture_tree(backup_path)

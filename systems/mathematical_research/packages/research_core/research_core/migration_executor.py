@@ -8,17 +8,16 @@ owning workspace's recovery directory, applies only the suffix named by the
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import os
 import re
 import shutil
 import sqlite3
 import stat
-import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
@@ -32,6 +31,11 @@ from .observability import (
     emit_event_safely,
 )
 from .workspace_paths import WorkspacePathError, WorkspacePaths
+from .workspace_operation_lease import (
+    HeldKernelLease,
+    KernelLeaseError,
+    acquire_kernel_lease,
+)
 from .workspace_recovery import (
     BackupSet,
     OfflineMigrationPlan,
@@ -41,13 +45,18 @@ from .workspace_recovery import (
 )
 from .workspace_schema import (
     SCHEMA_VERSION,
+    SchemaVerification,
+    WorkspaceSchemaError,
     _OfflineMigrationExecution,
     _applied_migrations,
     _apply_offline_migration_plan,
     _connect_workspace,
+    _iter_statements,
     _offline_migration_capability,
     load_migrations,
+    migration_set_digest,
     schema_object_digest,
+    verify_connection_profile,
     verify_schema,
 )
 
@@ -176,45 +185,6 @@ def _read_object(path: Path, *, code: str) -> dict[str, Any]:
     return value
 
 
-@dataclass(frozen=True, slots=True)
-class _MigrationLease:
-    path: Path
-    lease_id: str
-    prior_abandoned: bool
-
-
-def _lock_descriptor(descriptor: int) -> None:
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    if os.name == "nt":
-        import msvcrt
-
-        msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def _unlock_descriptor(descriptor: int) -> None:
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    if os.name == "nt":
-        import msvcrt
-
-        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-    else:
-        import fcntl
-
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
-
-
-def _write_lock_metadata(descriptor: int, payload: Mapping[str, Any]) -> None:
-    raw = canonical_json_bytes(payload)
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    os.write(descriptor, raw)
-    os.ftruncate(descriptor, len(raw))
-    os.fsync(descriptor)
-
-
 @contextmanager
 def _acquire_migration_lease(
     paths: WorkspacePaths,
@@ -222,82 +192,33 @@ def _acquire_migration_lease(
     migration_id: str,
     actor: str,
     fault_hook: Callable[[str, Mapping[str, Any]], None] | None,
-) -> Iterator[_MigrationLease]:
+) -> Iterator[HeldKernelLease]:
     """Hold one kernel-released lease without treating file existence as authority."""
 
     lock_path = paths.recovery / f".migration-{migration_id}.executor.lock"
-    if lock_path.is_symlink():
-        raise MigrationExecutionError(
-            "migration_lock_unsafe",
-            "migration lease path is a symlink",
-            artifact=lock_path,
-        )
-    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    locked = False
     try:
-        if os.fstat(descriptor).st_size == 0:
-            os.write(descriptor, b"\0")
-            os.fsync(descriptor)
-            _fsync_directory(paths.recovery)
-        try:
-            _lock_descriptor(descriptor)
-            locked = True
-        except OSError as exc:
-            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                raise MigrationExecutionError(
-                    "migration_executor_busy",
-                    "migration artifact is already owned by another executor",
-                    artifact=paths.recovery / f"migration-{migration_id}",
-                ) from exc
-            raise
-        prior_abandoned = False
-        prior_lease_id: str | None = None
-        try:
-            os.lseek(descriptor, 0, os.SEEK_SET)
-            prior_raw = os.read(descriptor, max(os.fstat(descriptor).st_size, 1))
-            prior = loads_strict_json_bytes(prior_raw)
-            if isinstance(prior, dict):
-                prior_lease_id = prior.get("lease_id")
-                prior_abandoned = prior.get("lifecycle") == "held"
-        except Exception:
-            prior_abandoned = prior_raw not in {b"", b"\0"}
-        lease_id = f"lease-{uuid.uuid4().hex}"
-        acquired_at = _now()
-        held = {
-            "format": "research-workspace-migration-lock-v1",
-            "migration_id": migration_id,
-            "lease_id": lease_id,
-            "actor": actor,
-            "acquired_at": acquired_at,
-            "released_at": None,
-            "lifecycle": "held",
-            "predecessor_lease_id": prior_lease_id,
-            "predecessor_abandoned": prior_abandoned,
-        }
-        _write_lock_metadata(descriptor, held)
-        if fault_hook is not None:
-            fault_hook("after_lock_acquired", {"lease_id": lease_id})
-        lease = _MigrationLease(lock_path, lease_id, prior_abandoned)
-        try:
+        with acquire_kernel_lease(
+            lock_path,
+            format_name="research-workspace-migration-lock-v1",
+            scope={"migration_id": migration_id, "actor": actor},
+        ) as lease:
+            if fault_hook is not None:
+                fault_hook("after_lock_acquired", {"lease_id": lease.lease_id})
             yield lease
-        finally:
-            released = {
-                **held,
-                "released_at": _now(),
-                "lifecycle": "released",
-            }
-            try:
-                _write_lock_metadata(descriptor, released)
-            finally:
-                _unlock_descriptor(descriptor)
-                locked = False
-    finally:
-        if locked:
-            try:
-                _unlock_descriptor(descriptor)
-            except OSError:
-                pass
-        os.close(descriptor)
+    except KernelLeaseError as exc:
+        if exc.code == "kernel_lease_unsafe":
+            raise MigrationExecutionError(
+                "migration_lock_unsafe",
+                "migration lease path is a symlink",
+                artifact=lock_path,
+            ) from exc
+        if exc.code == "kernel_lease_busy":
+            raise MigrationExecutionError(
+                "migration_executor_busy",
+                "migration artifact is already owned by another executor",
+                artifact=paths.recovery / f"migration-{migration_id}",
+            ) from exc
+        raise
 
 
 def _logical_database_digest(connection: sqlite3.Connection) -> str:
@@ -703,6 +624,75 @@ class _DatabaseReconciliation:
     execution: Mapping[str, Any] | None = None
 
 
+@lru_cache(maxsize=None)
+def _expected_target_schema_object_digest(target_schema_version: int) -> str:
+    """Build the exact registered schema prefix for one historical target."""
+
+    migrations = tuple(
+        item for item in load_migrations() if item.version <= target_schema_version
+    )
+    if not migrations or migrations[-1].version != target_schema_version:
+        raise WorkspaceSchemaError("migration target is not registered")
+    connection = sqlite3.connect(":memory:", isolation_level=None)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        for migration in migrations:
+            for statement in _iter_statements(migration.sql):
+                connection.execute(statement)
+        return schema_object_digest(connection)
+    finally:
+        connection.close()
+
+
+def _verify_target_schema(
+    connection: sqlite3.Connection,
+    *,
+    target_schema_version: int,
+) -> SchemaVerification:
+    """Verify an exact registered migration target, including historical ones."""
+
+    if target_schema_version == SCHEMA_VERSION:
+        return verify_schema(connection)
+    migrations = tuple(
+        item for item in load_migrations() if item.version <= target_schema_version
+    )
+    if not migrations or migrations[-1].version != target_schema_version:
+        raise WorkspaceSchemaError("migration target is not registered")
+    expected_history = {
+        item.version: (item.name, item.digest_sha256) for item in migrations
+    }
+    if _applied_migrations(connection) != expected_history:
+        raise WorkspaceSchemaError(
+            "applied migration set does not match target package authority"
+        )
+    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    if version != target_schema_version:
+        raise WorkspaceSchemaError("workspace user_version does not match migration target")
+    profile = verify_connection_profile(connection)
+    actual_object_digest = schema_object_digest(connection)
+    if actual_object_digest != _expected_target_schema_object_digest(
+        target_schema_version
+    ):
+        raise WorkspaceSchemaError("workspace target schema object digest mismatch")
+    integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
+    if integrity != "ok":
+        raise WorkspaceSchemaError(f"SQLite integrity_check failed: {integrity}")
+    violations = tuple(
+        tuple(row) for row in connection.execute("PRAGMA foreign_key_check")
+    )
+    if violations:
+        raise WorkspaceSchemaError("workspace contains foreign key violations")
+    return SchemaVerification(
+        schema_version=version,
+        migration_digest=migration_set_digest(migrations),
+        schema_object_digest=actual_object_digest,
+        integrity_check=integrity,
+        foreign_key_violations=violations,
+        connection_profile=profile,
+    )
+
+
 def _inspect_database(
     connection: sqlite3.Connection,
     *,
@@ -762,7 +752,10 @@ def _inspect_database(
         if any(row.get(key) != value for key, value in expected.items()):
             return _DatabaseReconciliation("ambiguous", logical_sha256, len(history))
         try:
-            verification = verify_schema(connection)
+            verification = _verify_target_schema(
+                connection,
+                target_schema_version=plan.target_schema_version,
+            )
         except Exception:
             return _DatabaseReconciliation("ambiguous", logical_sha256, len(history))
         return _DatabaseReconciliation(

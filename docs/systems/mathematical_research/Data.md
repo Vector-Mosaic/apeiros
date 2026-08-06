@@ -105,6 +105,37 @@ human custody. Restricted masters remain outside the workspace and CAS.
 Complete-route intake reuses ordinary Evidence/CAS plus existing inert task-only
 delivery-intent and hold rows.
 
+Card 11's disposable implementation extends that same store through additive
+migration 0004. `workspace_metadata.operating_mode` distinguishes the existing
+`inactive_foundation` data from the new `pre_cutover_observer` mode, and the
+root-digest version records the stronger Card 11 integrity chain. New immutable
+tables own genesis/source-quiesced/failure records, the exact activation and
+Campaign-observation bindings, and one-use capability consumption. The sole
+research mutation is the closed eight-row auxiliary package: one Blob, one
+Evidence revision and Blob relation, provenance, independence disclosure,
+closure manifest, activation binding, and Campaign observation.
+
+The parent-scope activation-control directory stores append-only `started` and
+terminal closeout receipts outside the workspace root so absent, partial,
+incomplete, ambiguous, and completed bootstrap states can be distinguished.
+One successful disposable generation retains the quiesced source, the complete
+bound backup, and the side-by-side `verified_read_only` restore. The atomic
+store snapshot and terminal readback bind the permit/grant/lease/source chain,
+physical base/parent/root identities, exact pushed commit and source digests,
+schema/mode/lifecycle, all record counts, and zero-effect attestations.
+
+These are disposable operational records, not a live-root registry or a second
+mathematical source of truth. C11-G qualification evidence is not yet accepted,
+and C11-H cannot select, resume, publish, or delete any retained generation.
+
+The Section 17 local-human boundary carries the complete Math-owned
+`reviewPacket`, not a derived summary. Its canonical JSON SHA-256 must equal the
+packet-subject digest before Workstation Control writes the exact canonical body
+as the outbound approval artifact. The broker rereads and byte-verifies that
+artifact before the body can be displayed in full. Failed request setup removes
+the partial request directory, so no partial approval artifact becomes accepted
+qualification evidence.
+
 The current RH state includes independently audited primary-source records for
 the raw de Bruijn--Newman PF5 counterexample, the externally audited
 Weyl/Volterra preprint, the KPS Bernstein--Pick implication, and the standard

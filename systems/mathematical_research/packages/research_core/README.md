@@ -93,6 +93,32 @@ authority, Campaign/canonical mutation, semantic Admission, benchmark result,
 authenticated external custody, public delivery, publication, proof, or
 mathematical effect, and does not authorize Cards 11 through 16.
 
+Card 11 C11-A through C11-F are now implemented only for caller-owned
+disposable roots. Additive migration 0004 introduces
+`pre_cutover_observer` mode and immutable activation records without changing
+the incumbent canonical or Campaign owners. The package binds a module-issued
+current-principal attestation and Workstation-issued approval capability into a
+single-use Mathematical Research permit, parent-scope grant, shared kernel
+lease, provisioning capability, and one-command store capabilities. One writer
+epoch may persist only the exact eight-row Campaign observation and
+administrative closure, derive a Campaign-owned zero-Mission control, quiesce,
+create and verify one bound backup plus side-by-side read-only restore, and seal
+two agreeing fresh-process snapshots into a terminal closeout. Incomplete,
+ambiguous, stale, replayed, cross-root, or cross-lease states fail closed.
+
+The internal cataloged operator exposes `usage`, `preview`, `inspect`, and
+disposable `qualify`; it exposes no live `activate` route. The separate
+`WORKSPACE-CARD11-DISPOSABLE` target implements C11-G's noninteractive software
+checks, including Workstation approval-owner tests for the complete Section 17
+`reviewPacket`: canonical SHA-256 binding, exact-body persistence and
+reread/reverification, full-body display, and partial-artifact cleanup on setup
+failure. C11-G still requires three fresh no-retry replicas at one exact clean
+pushed commit plus one real local OS and local-human exercise of that exact-body
+approval path before qualification. C11-H is unimplemented,
+unauthorized, and excluded. No Card 11 package or target result establishes a
+live root, coordination, provider/public/canonical effect, mathematical result,
+or RH.
+
 Use the stable repo entrypoint:
 
 ```text

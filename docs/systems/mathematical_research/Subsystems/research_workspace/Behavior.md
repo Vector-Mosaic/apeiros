@@ -5,11 +5,12 @@
 ## Scope
 
 This document describes the package behavior implemented for inactive Research
-Workspace Cards 1-10 and the separately versioned pre-Card-11 prerequisites
-P11-A through P11-G. Both slices are exercised only against caller-supplied
-disposable roots. They do not select a live root, activate a Mission, dispatch
-an Attempt, contact a provider, mutate Campaign v4 or `research_state.json`,
-run a benchmark, decide Admission, publish, or change mathematical status.
+Workspace Cards 1-10, the separately versioned pre-Card-11 prerequisites
+P11-A through P11-G, and Card 11's C11-A-through-C11-F disposable-root path.
+Every implemented slice is exercised only against caller-supplied disposable
+roots. They do not select a live root, activate a Mission, dispatch an Attempt,
+contact a provider, mutate Campaign v4 or `research_state.json`, run a
+benchmark, decide Admission, publish, or change mathematical status.
 
 Cards 1-10 are
 [qualified only at the inactive, disposable-root scope](../../Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md)
@@ -22,9 +23,12 @@ This does not extend the Cards 1-10 receipt or create a live root, Mission,
 Strategy transition, provider or dispatch effect, active Attempt adapter,
 Campaign or canonical mutation, Admission decision, benchmark corpus/master or
 result, authenticated external custody, public or publication path, or
-mathematical effect. Cards 11-16 remain unauthorized; `B0`, `B1`, `T-001`, the
+mathematical effect. Card 11 live effect and Cards 12-16 remain unauthorized;
+`B0`, `B1`, `T-001`, the
 theta/Fourier-to-Stieltjes bridge, and RH remain open, with no theorem-DAG edge
-moved.
+moved. C11-G's exact clean-commit replicas and real local-human approval run
+remain pending; C11-H and all live-root effect remain unimplemented and
+unauthorized.
 
 ## State and writer behavior
 
@@ -197,6 +201,57 @@ the Evidence commit exists without its matching hold, the projection derives
 `a1_intake_incomplete` and blocks launch so a restart can finish the second
 command deterministically. Quarantined bytes cannot enter this ordinary route,
 and no component classifies proof strength.
+
+## Disposable Card 11 behavior
+
+`resolve_disposable_card11_workspace_paths()` retains the caller-owned
+disposable-base requirement while binding the trusted base, direct parent,
+workspace root, and parent-scope activation-control directory by physical and
+logical identity. The live default-root resolver has no override, but this
+implementation never calls it for a disposable operation.
+
+Migration 0004 adds `pre_cutover_observer` mode, stronger root-digest binding,
+immutable Card 11 activation records, exact Campaign observation/binding rows,
+and capability-consumption rows. The same generalized kernel-lease owner used
+by migration serializes the complete Card 11 operation. A module-issued current
+OS principal attestation and Workstation-issued approval-checkpoint capability
+must bind the exact safe plan before Mathematical Research can issue one finite,
+single-use permit. That permit can create one append-only parent `started`
+receipt, one grant, one provisioning capability, and one genesis transaction
+only under the same held lease. Store-issued one-command capabilities are
+one-use and lease-, root-, mode-, epoch-, source-, and operation-bound.
+
+The closed Card 11 mutation family permits one writer claim, one
+`activate_campaign_observer` command, constrained quiesced release, and exact
+fail-closed transition. The observer command accepts exactly eight auxiliary
+rows through the existing Blob, Evidence, provenance, independence, closure,
+and Campaign-compatibility owners. It creates no Mission, Strategy, Branch,
+Context, Session, Candidate, Attempt, reservation, inbox, or outbox. The one
+shared research-control projection uses `coordination_owner = campaign_v4`, no
+Mission, empty eligibility/topology, and mandatory zero-launch reasons.
+
+Successful disposable qualification quiesces writer epoch 1, creates and
+verifies one bound backup and side-by-side `verified_read_only` restore, obtains
+two agreeing source snapshots from fixed fresh-process code, recaptures every
+external/proof boundary, and writes one terminal parent closeout receipt. The
+classifier accepts only the exact started/genesis/source-quiesced/snapshot/
+backup/restore/readback chain. Orphan operation directories, partial roots,
+missing or mismatched seals, lost leases, stale source, and incomplete or
+tampered closeout remain blocked or ambiguous and never retry automatically.
+
+`scripts/tools/rh_workspace_card11.py` is the single internal operator surface.
+It exposes `usage`, read-only `preview` and `inspect`, and approval-bound
+disposable `qualify`; it has no `activate` verb. The noninteractive
+`WORKSPACE-CARD11-DISPOSABLE` target validates this machinery but does not
+provide C11-G's later real-human approval evidence.
+
+For the Section 17 human boundary, the operator preserves the complete
+Math-owned `reviewPacket` and verifies its canonical SHA-256 binding before it
+is sent. Workstation Control verifies that same canonical digest before
+persistence, stores the exact canonical body, rereads and reverifies it before
+prompting, and displays the complete body rather than a flattened summary. A
+failed setup removes its partial request artifacts. The eventual real-human dry
+run must exercise this exact-body path; owner tests alone do not qualify C11-G.
 
 ## Observability behavior
 

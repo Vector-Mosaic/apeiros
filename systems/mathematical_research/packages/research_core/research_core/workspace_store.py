@@ -51,12 +51,14 @@ from .observability import (
 )
 from .research_model import OperationFailure, OperationResult, deep_freeze, deep_thaw
 from .research_control import (
+    CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION,
     ResearchControlProjection,
     ResearchControlSourceSnapshot,
     bind_research_control_source_snapshot,
     derive_research_control,
 )
 from .workspace_paths import WorkspacePaths, normalize_logical_path
+from .workspace_operation_lease import HeldKernelLease
 from .workspace_schema import (
     APPLICATION_VERSION,
     SCHEMA_VERSION,
@@ -120,6 +122,7 @@ class RevisionCommandFamily(str, Enum):
     OPERATOR = "operator"
     RECOVERY = "recovery"
     COMPATIBILITY = "campaign_compatibility"
+    CARD11 = "card11_activation"
 
 
 class AuxiliaryTable(str, Enum):
@@ -148,6 +151,8 @@ class AuxiliaryTable(str, Enum):
     ADMISSION_OBJECTION = "admission_objection"
     ADMISSION_REVIEW_BINDING = "admission_review_binding"
     ADMISSION_DECISION_BINDING = "admission_decision_binding"
+    CARD11_ACTIVATION_BINDING = "card11_activation_binding"
+    CARD11_CAMPAIGN_OBSERVATION = "card11_campaign_observation"
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +227,7 @@ class EvidenceHeadAdvance:
 
 _REVISION_COMMAND_AUTHORITY_SEAL = object()
 _REVISION_COMMAND_AUTHORITY_KEY = os.urandom(32)
+_CARD11_SNAPSHOT_KEY = os.urandom(32)
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,6 +251,8 @@ class RevisionCommandAuthority:
     bound_root_identity: str
     bound_writer_epoch: int | None
     operator_capability_digest: str | None
+    card11_capability_digest: str | None
+    card11_capability_nonce: str | None
     _seal: object = field(repr=False, compare=False)
     _issuance_tag: bytes | None = field(
         default=None, init=False, repr=False, compare=False
@@ -277,29 +285,41 @@ class RevisionCommandAuthority:
         if len(normalized) != len(set(normalized)):
             raise ValueError("required head bindings cannot contain duplicates")
         object.__setattr__(self, "required_head_digests", tuple(sorted(normalized)))
-        if (self.bound_writer_epoch is None) != (
-            self.operator_capability_digest is None
-        ):
-            raise ValueError(
-                "operator capability digest and bound writer epoch must be supplied together"
-            )
-        if self.bound_writer_epoch is not None:
-            if self.bound_writer_epoch < 1:
-                raise ValueError("operator bound writer epoch must be positive")
-            if not re.fullmatch(
-                r"[0-9a-f]{64}", self.operator_capability_digest or ""
+        if self.source_kind == "operator_command_capability":
+            if (
+                self.bound_writer_epoch is None
+                or self.bound_writer_epoch < 1
+                or not re.fullmatch(
+                    r"[0-9a-f]{64}", self.operator_capability_digest or ""
+                )
+                or self.card11_capability_digest is not None
+                or self.card11_capability_nonce is not None
             ):
                 raise ValueError(
-                    "operator capability digest must be a lowercase SHA-256 digest"
+                    "operator command capability authority lacks its exact writer binding"
                 )
-        if self.source_kind == "operator_command_capability":
-            if self.bound_writer_epoch is None:
+        elif self.family is RevisionCommandFamily.CARD11:
+            if (
+                self.source_kind != "card11_activation_command_source"
+                or self.bound_writer_epoch is None
+                or self.bound_writer_epoch < 1
+                or self.operator_capability_digest is not None
+                or not re.fullmatch(
+                    r"[0-9a-f]{64}", self.card11_capability_digest or ""
+                )
+                or not self.card11_capability_nonce
+            ):
                 raise ValueError(
-                    "operator command capability authority lacks its writer binding"
+                    "Card11 command authority lacks its exact store-capability binding"
                 )
-        elif self.bound_writer_epoch is not None:
+        elif (
+            self.bound_writer_epoch is not None
+            or self.operator_capability_digest is not None
+            or self.card11_capability_digest is not None
+            or self.card11_capability_nonce is not None
+        ):
             raise ValueError(
-                "only operator command capabilities bind a writer epoch"
+                "only operator or Card11 command capabilities bind a writer epoch"
             )
         for label, digest, payload in (
             (
@@ -373,6 +393,8 @@ def _revision_command_authority_tag(
                 "bound_root_identity": authority.bound_root_identity,
                 "bound_writer_epoch": authority.bound_writer_epoch,
                 "operator_capability_digest": authority.operator_capability_digest,
+                "card11_capability_digest": authority.card11_capability_digest,
+                "card11_capability_nonce": authority.card11_capability_nonce,
             }
         ),
         hashlib.sha256,
@@ -426,11 +448,168 @@ class WorkspaceBackupReport:
     root_digest: str
     transition_head_digest: str | None
     schema_version: int
+    operating_mode: str
+    root_digest_version: int
     migration_digest: str
     schema_object_digest: str
     backup_sha256: str
     byte_length: int
     created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class Card11WorkspaceSnapshot:
+    """One atomic, safe-metadata-only Card-11 store readback."""
+
+    project_id: str
+    schema_version: int
+    operating_mode: str
+    lifecycle: str
+    root_identity: str
+    current_writer_epoch: int | None
+    writer_epoch_high_watermark: int
+    project_commit: int
+    root_digest: str
+    transition_head_digest: str | None
+    canonical_authority_digest: str
+    operation_id: str
+    activation_plan_digest: str
+    genesis_digest: str
+    permit_digest: str
+    grant_digest: str
+    provisioning_capability_digest: str
+    lease_scope_digest: str
+    lease_id: str
+    trusted_base_identity: str
+    direct_parent_identity: str
+    source_commit: str
+    campaign_sha256: str
+    protocol_sha256: str
+    import_manifest_digest: str
+    source_quiesced_digest: str | None
+    campaign_observation_digest: str | None
+    administrative_closure_digest: str | None
+    strategy_record_count: int
+    launch_capable_record_counts: Mapping[str, int]
+    alert_count: int
+    open_hold_count: int
+    zero_launch_reasons: tuple[str, ...]
+    snapshot_sha256: str
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        if self.schema_version != SCHEMA_VERSION:
+            raise ValueError("Card11 snapshot schema version is stale")
+        if self.operating_mode != "pre_cutover_observer":
+            raise ValueError("Card11 snapshot belongs to another operating mode")
+        if self.lifecycle not in {
+            "offline",
+            "active",
+            "quiesced",
+            "blocked_read_only",
+        }:
+            raise ValueError("Card11 snapshot lifecycle is unsupported")
+        for name in (
+            "root_identity",
+            "root_digest",
+            "canonical_authority_digest",
+            "activation_plan_digest",
+            "genesis_digest",
+            "permit_digest",
+            "grant_digest",
+            "provisioning_capability_digest",
+            "lease_scope_digest",
+            "trusted_base_identity",
+            "direct_parent_identity",
+            "campaign_sha256",
+            "protocol_sha256",
+            "import_manifest_digest",
+        ):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError(f"Card11 snapshot {name} is not a SHA-256 digest")
+        if not re.fullmatch(r"[0-9a-f]{40}", self.source_commit):
+            raise ValueError("Card11 snapshot source_commit is not a Git object ID")
+        if not isinstance(self.lease_id, str) or not self.lease_id.startswith("lease-"):
+            raise ValueError("Card11 snapshot lease_id is invalid")
+        for name in (
+            "transition_head_digest",
+            "source_quiesced_digest",
+            "campaign_observation_digest",
+            "administrative_closure_digest",
+        ):
+            value = getattr(self, name)
+            if value is not None and not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError(f"Card11 snapshot {name} is not a SHA-256 digest")
+        if any(
+            value < 0
+            for value in (
+                self.writer_epoch_high_watermark,
+                self.project_commit,
+                self.strategy_record_count,
+                self.alert_count,
+                self.open_hold_count,
+            )
+        ):
+            raise ValueError("Card11 snapshot counts cannot be negative")
+        object.__setattr__(
+            self,
+            "launch_capable_record_counts",
+            MappingProxyType(dict(sorted(self.launch_capable_record_counts.items()))),
+        )
+        object.__setattr__(self, "zero_launch_reasons", tuple(sorted(self.zero_launch_reasons)))
+        if self.snapshot_sha256 != _digest(canonical_json_bytes(self.to_mapping())):
+            raise ValueError("Card11 snapshot digest does not match its body")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "schema_version": self.schema_version,
+            "operating_mode": self.operating_mode,
+            "lifecycle": self.lifecycle,
+            "root_identity": self.root_identity,
+            "current_writer_epoch": self.current_writer_epoch,
+            "writer_epoch_high_watermark": self.writer_epoch_high_watermark,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "transition_head_digest": self.transition_head_digest,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "operation_id": self.operation_id,
+            "activation_plan_digest": self.activation_plan_digest,
+            "genesis_digest": self.genesis_digest,
+            "permit_digest": self.permit_digest,
+            "grant_digest": self.grant_digest,
+            "provisioning_capability_digest": self.provisioning_capability_digest,
+            "lease_scope_digest": self.lease_scope_digest,
+            "lease_id": self.lease_id,
+            "trusted_base_identity": self.trusted_base_identity,
+            "direct_parent_identity": self.direct_parent_identity,
+            "source_commit": self.source_commit,
+            "campaign_sha256": self.campaign_sha256,
+            "protocol_sha256": self.protocol_sha256,
+            "import_manifest_digest": self.import_manifest_digest,
+            "source_quiesced_digest": self.source_quiesced_digest,
+            "campaign_observation_digest": self.campaign_observation_digest,
+            "administrative_closure_digest": self.administrative_closure_digest,
+            "strategy_record_count": self.strategy_record_count,
+            "launch_capable_record_counts": dict(self.launch_capable_record_counts),
+            "alert_count": self.alert_count,
+            "open_hold_count": self.open_hold_count,
+            "zero_launch_reasons": list(self.zero_launch_reasons),
+        }
+
+    def verify_issued(self) -> None:
+        expected = hmac.new(
+            _CARD11_SNAPSHOT_KEY,
+            self.snapshot_sha256.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        if type(self) is not Card11WorkspaceSnapshot or self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError("Card11 workspace snapshot is not store-issued")
 
 
 @dataclass(frozen=True, slots=True)
@@ -531,7 +710,7 @@ class ResearchControlStoreSnapshot:
     canonical_authority_digest: str
     current_writer_epoch: int | None
     writer_epoch_high_watermark: int
-    mission_bundle_sha256: str
+    mission_bundle_sha256: str | None
     source_snapshot: ResearchControlSourceSnapshot
     projection: ResearchControlProjection
     adapter_state: str = "inactive"
@@ -555,7 +734,6 @@ class ResearchControlStoreSnapshot:
                 self.canonical_authority_digest,
                 "research-control canonical authority digest",
             ),
-            (self.mission_bundle_sha256, "research-control Mission bundle digest"),
         ):
             if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
                 raise ValueError(f"{label} must be a lowercase SHA-256 digest")
@@ -567,6 +745,18 @@ class ResearchControlStoreSnapshot:
             )
         source = self.source_snapshot.document
         binding = self.projection.payload["source_binding"]
+        campaign_owned = source.get("coordination_owner") == "campaign_v4"
+        if campaign_owned:
+            if self.mission_bundle_sha256 is not None or source.get("mission") is not None:
+                raise ValueError(
+                    "Campaign-owned research control cannot bind an inert Mission digest"
+                )
+        elif not isinstance(self.mission_bundle_sha256, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", self.mission_bundle_sha256
+        ):
+            raise ValueError(
+                "Mission-owned research control requires a Mission bundle digest"
+            )
         if (
             self.projection.source_snapshot_sha256
             != self.source_snapshot.digest_sha256
@@ -1157,6 +1347,11 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
                     "persist_campaign_observation",
                 }
             ),
+            RevisionCommandFamily.CARD11: frozenset(
+                {
+                    "activate_campaign_observer",
+                }
+            ),
         }
     )
 )
@@ -1174,6 +1369,7 @@ _FAMILY_IDENTITY_KINDS: Mapping[
         RevisionCommandFamily.OPERATOR: frozenset(),
         RevisionCommandFamily.RECOVERY: frozenset(),
         RevisionCommandFamily.COMPATIBILITY: frozenset(),
+        RevisionCommandFamily.CARD11: frozenset(),
     }
 )
 
@@ -1237,6 +1433,18 @@ _FAMILY_AUXILIARY_TABLES: Mapping[
             }
         ),
         RevisionCommandFamily.COMPATIBILITY: frozenset(),
+        RevisionCommandFamily.CARD11: frozenset(
+            {
+                AuxiliaryTable.BLOB,
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                AuxiliaryTable.EVIDENCE_BLOB,
+                AuxiliaryTable.PROVENANCE_EVENT,
+                AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
+                AuxiliaryTable.CLOSURE_MANIFEST,
+                AuxiliaryTable.CARD11_ACTIVATION_BINDING,
+                AuxiliaryTable.CARD11_CAMPAIGN_OBSERVATION,
+            }
+        ),
     }
 )
 
@@ -1446,6 +1654,33 @@ _AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyType(
             "decision_binding_id",
             constants={"projection_only": 1},
             auto_created_at=True,
+        ),
+        AuxiliaryTable.CARD11_ACTIVATION_BINDING: _spec(
+            "operation_id project_commit_no activation_plan_digest observation_digest closure_id closure_digest import_manifest_digest source_blob_sha256 canonical_effect coordination_effect mathematical_effect created_at",
+            "operation_id activation_plan_digest observation_digest closure_id closure_digest import_manifest_digest source_blob_sha256",
+            "operation_id",
+            constants={
+                "canonical_effect": "none",
+                "coordination_effect": "none",
+                "mathematical_effect": "none",
+            },
+            auto_created_at=True,
+            auto_project_commit=True,
+        ),
+        AuxiliaryTable.CARD11_CAMPAIGN_OBSERVATION: _spec(
+            "operation_id compatibility_version source_path source_commit campaign_sha256 campaign_schema_version campaign_status protocol_path protocol_sha256 canonical_authority_digest project_ref observation_json observation_digest closure_id source_blob_sha256 canonical_effect coordination_effect mathematical_effect created_at",
+            "operation_id compatibility_version source_path source_commit campaign_sha256 campaign_schema_version campaign_status protocol_path protocol_sha256 canonical_authority_digest project_ref observation_json observation_digest closure_id source_blob_sha256",
+            "operation_id",
+            json_columns="observation_json",
+            constants={
+                "compatibility_version": 2,
+                "campaign_schema_version": 4,
+                "canonical_effect": "none",
+                "coordination_effect": "none",
+                "mathematical_effect": "none",
+            },
+            auto_created_at=True,
+            logical_path_columns="source_path protocol_path",
         ),
     }
 )
@@ -2164,6 +2399,16 @@ def _typed_command_source_binding(
             )
         return "campaign_observation", source.digest_sha256
 
+    if family is RevisionCommandFamily.CARD11:
+        from .card11_activation import Card11ActivationCommandSource
+
+        if type(source) is not Card11ActivationCommandSource:
+            raise TypeError(
+                "Card11 commands require an exact Card11ActivationCommandSource"
+            )
+        source.capability.verify_issued()
+        return "card11_activation_command_source", source.digest_sha256
+
     raise TypeError("unsupported revision command family")
 
 
@@ -2202,8 +2447,11 @@ def _validate_family_scope(
         raise ValueError(
             f"{family.value} cannot write auxiliary tables: {', '.join(forbidden_tables)}"
         )
-    if evidence_head_advances and family is not RevisionCommandFamily.EVIDENCE:
-        raise ValueError("only the Evidence command family may advance Evidence heads")
+    if evidence_head_advances and family not in {
+        RevisionCommandFamily.EVIDENCE,
+        RevisionCommandFamily.CARD11,
+    }:
+        raise ValueError("only Evidence-owning commands may advance Evidence heads")
     if (
         family is RevisionCommandFamily.EVIDENCE
         and command_kind == "commit_verified_evidence_bundle"
@@ -2270,6 +2518,25 @@ def _validate_family_scope(
             raise ValueError(
                 f"{command_kind} requires source kind {required_source_kind}"
             )
+    if family is RevisionCommandFamily.CARD11:
+        required_tables = {
+            AuxiliaryTable.BLOB,
+            AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+            AuxiliaryTable.EVIDENCE_BLOB,
+            AuxiliaryTable.PROVENANCE_EVENT,
+            AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
+            AuxiliaryTable.CLOSURE_MANIFEST,
+            AuxiliaryTable.CARD11_ACTIVATION_BINDING,
+            AuxiliaryTable.CARD11_CAMPAIGN_OBSERVATION,
+        }
+        if source_kind != "card11_activation_command_source":
+            raise ValueError("Card11 activation requires its exact composite source")
+        if writes or len(auxiliary_writes) != len(required_tables):
+            raise ValueError("Card11 activation has an exact eight-row ceiling")
+        if {item.table for item in auxiliary_writes} != required_tables:
+            raise ValueError("Card11 activation rows are incomplete or out of scope")
+        if len(evidence_head_advances) != 1:
+            raise ValueError("Card11 activation requires one Evidence head advance")
 
 
 def _validate_typed_source_command_binding(
@@ -2436,6 +2703,57 @@ def _validate_typed_source_command_binding(
     elif family is RevisionCommandFamily.COMPATIBILITY:
         if request.get("observation_digest") != source.digest_sha256:
             raise ValueError("Compatibility command request does not bind its observation")
+    elif family is RevisionCommandFamily.CARD11:
+        capability = source.capability
+        capability.verify_issued()
+        expected_request = {
+            "operation_id": source.operation_id,
+            "activation_plan_digest": source.activation_plan_digest,
+            "observation_digest": source.observation.digest_sha256,
+            "closure_id": source.closure.closure_id,
+            "closure_digest": source.closure.manifest_sha256,
+            "evidence_id": source.evidence.evidence_id,
+            "evidence_revision": source.evidence.revision,
+            "source_blob_sha256": source.blob.sha256,
+            "import_manifest_digest": source.import_manifest_digest,
+            "canonical_effect": "none",
+            "coordination_effect": "none",
+            "mathematical_effect": "none",
+        }
+        if canonical_payload(request).sha256 != canonical_payload(
+            expected_request
+        ).sha256:
+            raise ValueError(
+                "Card11 command request does not bind its exact activation source"
+            )
+        if (
+            command_id != capability.command_id
+            or command_kind != "activate_campaign_observer"
+            or capability.project_id != project_id
+            or capability.root_identity != root_identity
+            or capability.expected_project_commit != expected_project_commit
+            or capability.expected_root_digest != expected_root_digest
+            or capability.canonical_authority_digest
+            != expected_canonical_authority_digest
+            or capability.operation_id != source.operation_id
+            or source.observation.card11_binding["source_blob_sha256"]
+            != source.blob.sha256
+            or source.observation.card11_binding[
+                "administrative_evidence_ref"
+            ]
+            != f"{source.evidence.evidence_id}@{source.evidence.revision}"
+            or source.observation.card11_binding[
+                "administrative_closure_ref"
+            ]
+            != source.closure.closure_id
+            or source.observation.card11_binding[
+                "administrative_closure_sha256"
+            ]
+            != source.closure.manifest_sha256
+        ):
+            raise ValueError(
+                "Card11 activation source is stale, cross-root, or cross-operation"
+            )
 
 
 def _mission_source_records(source: object) -> Mapping[str, Any]:
@@ -3136,6 +3454,112 @@ def _research_control_source_document(
         "launch_control": {
             "adapter_state": "inactive",
             "recovery_mode": recovery_mode,
+            "explicit_resume_authorized": False,
+        },
+    }
+
+
+def _card11_research_control_source_document(
+    connection: sqlite3.Connection,
+    *,
+    metadata: sqlite3.Row,
+) -> dict[str, Any]:
+    """Derive the one Campaign-owned, zero-Mission control source."""
+
+    bindings = tuple(
+        connection.execute(
+            "SELECT * FROM card11_activation_binding ORDER BY operation_id"
+        )
+    )
+    observations = tuple(
+        connection.execute(
+            "SELECT * FROM card11_campaign_observation ORDER BY operation_id"
+        )
+    )
+    if len(bindings) != 1 or len(observations) != 1:
+        raise WorkspaceIntegrityError(
+            "Card11 research control requires one exact activation observation"
+        )
+    binding, observation = bindings[0], observations[0]
+    if (
+        str(binding["operation_id"]) != str(observation["operation_id"])
+        or str(binding["observation_digest"])
+        != str(observation["observation_digest"])
+        or str(binding["closure_id"]) != str(observation["closure_id"])
+        or str(binding["source_blob_sha256"])
+        != str(observation["source_blob_sha256"])
+        or str(binding["canonical_effect"]) != "none"
+        or str(binding["coordination_effect"]) != "none"
+        or str(binding["mathematical_effect"]) != "none"
+    ):
+        raise WorkspaceIntegrityError(
+            "Card11 activation binding and Campaign observation disagree"
+        )
+    observation_document = loads_strict_json_object(
+        str(observation["observation_json"])
+    )
+    observation_payload = canonical_payload(observation_document)
+    if (
+        observation_payload.text != str(observation["observation_json"])
+        or observation_payload.sha256 != str(observation["observation_digest"])
+    ):
+        raise WorkspaceIntegrityError(
+            "Card11 Campaign observation payload digest mismatch"
+        )
+    authority = loads_strict_json_object(
+        str(metadata["canonical_authority_json"])
+    )
+    canonical_state_sha256 = authority.get("canonical_state_sha256")
+    if not isinstance(canonical_state_sha256, str) or not re.fullmatch(
+        r"[0-9a-f]{64}", canonical_state_sha256
+    ):
+        raise WorkspaceIntegrityError(
+            "Card11 canonical authority has no canonical-state SHA-256"
+        )
+    lifecycle = str(metadata["lifecycle"])
+    if lifecycle not in {"active", "quiesced", "blocked_read_only"}:
+        raise WorkspaceIntegrityError(
+            "Card11 research control is unavailable in this lifecycle"
+        )
+    return {
+        "schema_version": CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION,
+        "kind": "research_control_source_snapshot",
+        "authority_class": "non_authoritative",
+        "mathematical_effect": "none",
+        "coordination_owner": "campaign_v4",
+        "operating_mode": "pre_cutover_observer",
+        "workspace_lifecycle": lifecycle,
+        "project_id": str(metadata["project_id"]),
+        "project_commit": int(metadata["current_project_commit"]),
+        "root_digest": str(metadata["current_root_digest"]),
+        "canonical_authority_digest": str(
+            metadata["canonical_authority_digest"]
+        ),
+        "campaign_observation_sha256": str(
+            observation["observation_digest"]
+        ),
+        "administrative_closure_sha256": str(binding["closure_digest"]),
+        "mission": None,
+        "strategies": [],
+        "contexts": [],
+        "sessions": [],
+        "settlements": [],
+        "resolution_requirements": [],
+        "satisfaction_uses": [],
+        "holds": [],
+        "reservations": [],
+        "a1_intakes": [],
+        "program_portfolio_source": {
+            "program_id": "compatibility.theta_stieltjes",
+            "program_kind": "incumbent_compatibility_projection",
+            "first_dependency_gap_ref": "T-001",
+            "active_target_ref": "T-001",
+            "proof_status": "incomplete",
+            "source_sha256": canonical_state_sha256,
+        },
+        "launch_control": {
+            "adapter_state": "inactive",
+            "recovery_mode": lifecycle == "blocked_read_only",
             "explicit_resume_authorized": False,
         },
     }
@@ -4028,6 +4452,144 @@ def _validate_source_to_writes(
                 raise ValueError("Operator row is not the exact typed-source projection")
         if command is not None and command.kind.value != command_kind:
             raise ValueError("Operator source command kind changed before persistence")
+    elif family is RevisionCommandFamily.CARD11:
+        source.capability.verify_issued()
+        evidence_tables = frozenset(
+            {
+                AuxiliaryTable.BLOB,
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                AuxiliaryTable.EVIDENCE_BLOB,
+                AuxiliaryTable.PROVENANCE_EVENT,
+                AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
+                AuxiliaryTable.CLOSURE_MANIFEST,
+            }
+        )
+        evidence_rows = tuple(
+            item for item in auxiliary_writes if item.table in evidence_tables
+        )
+        _validate_evidence_source_writes(
+            source.closure,
+            evidence_rows,
+            evidence_head_advances,
+        )
+
+        evidence_payload_digest = _digest(
+            canonical_json_bytes(source.evidence.to_payload())
+        )
+        binding = source.observation.card11_binding
+        expected_rows: dict[
+            tuple[AuxiliaryTable, tuple[str, ...]], Mapping[str, Any]
+        ] = {
+            (AuxiliaryTable.BLOB, (source.blob.sha256,)): {
+                "sha256": source.blob.sha256,
+                "byte_length": source.blob.length,
+                "media_type": source.blob.media_type,
+                "encoding": source.blob.encoding,
+                "integrity_state": "verified",
+                "availability_state": "verified_available",
+                "logical_cas_path": source.blob.logical_path,
+                "first_verified_at": source.blob.first_verified_at,
+                "last_verified_at": source.blob.last_verified_at,
+                "quarantine_state": "clear",
+            },
+            (
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                (source.evidence.evidence_id, str(source.evidence.revision)),
+            ): {
+                "evidence_id": source.evidence.evidence_id,
+                "revision": source.evidence.revision,
+                "subtype": source.evidence.subtype,
+                "subject_json": deep_thaw(source.evidence.subject),
+                "exact_scope_json": {"scope": source.evidence.exact_scope},
+                "rigor": source.evidence.rigor,
+                "limitations_json": list(source.evidence.limitations),
+                "non_inferences_json": list(source.evidence.non_inferences),
+                "security_json": {
+                    "classification": source.evidence.security_classification
+                },
+                "retention_json": {"policy": source.evidence.retention},
+                "availability_state": "verified_available",
+                "payload_digest": evidence_payload_digest,
+            },
+            (
+                AuxiliaryTable.EVIDENCE_BLOB,
+                (source.evidence.evidence_id, str(source.evidence.revision), "0"),
+            ): {
+                "evidence_id": source.evidence.evidence_id,
+                "evidence_revision": source.evidence.revision,
+                "ordinal": 0,
+                "role": "primary",
+                "blob_sha256": source.blob.sha256,
+            },
+            (
+                AuxiliaryTable.PROVENANCE_EVENT,
+                (str(source.provenance["provenance_id"]),),
+            ): deep_thaw(source.provenance),
+            (
+                AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
+                (str(source.independence["disclosure_id"]),),
+            ): deep_thaw(source.independence),
+            (AuxiliaryTable.CLOSURE_MANIFEST, (source.closure.closure_id,)): {
+                "closure_id": source.closure.closure_id,
+                "root_kind": source.closure.root.target_kind,
+                "root_digest": source.closure.manifest_sha256,
+                "members_json": [
+                    member.to_payload() for member in source.closure.members
+                ],
+                "contract_json": source.closure.to_payload(),
+            },
+            (AuxiliaryTable.CARD11_ACTIVATION_BINDING, (source.operation_id,)): {
+                "operation_id": source.operation_id,
+                "activation_plan_digest": source.activation_plan_digest,
+                "observation_digest": source.observation.digest_sha256,
+                "closure_id": source.closure.closure_id,
+                "closure_digest": source.closure.manifest_sha256,
+                "import_manifest_digest": source.import_manifest_digest,
+                "source_blob_sha256": source.blob.sha256,
+            },
+            (AuxiliaryTable.CARD11_CAMPAIGN_OBSERVATION, (source.operation_id,)): {
+                "operation_id": source.operation_id,
+                "compatibility_version": source.observation.compatibility_version,
+                "source_path": binding["campaign_source_path"],
+                "source_commit": binding["pushed_commit"],
+                "campaign_sha256": source.observation.campaign_sha256,
+                "campaign_schema_version": binding["campaign_schema_version"],
+                "campaign_status": binding["campaign_status"],
+                "protocol_path": binding["protocol_source_path"],
+                "protocol_sha256": source.observation.protocol_sha256,
+                "canonical_authority_digest": binding[
+                    "canonical_authority_digest"
+                ],
+                "project_ref": binding["canonical_project_ref"],
+                "observation_json": source.observation.to_mapping(),
+                "observation_digest": source.observation.digest_sha256,
+                "closure_id": source.closure.closure_id,
+                "source_blob_sha256": source.blob.sha256,
+            },
+        }
+        actual_rows: dict[
+            tuple[AuxiliaryTable, tuple[str, ...]], Mapping[str, Any]
+        ] = {}
+        for item in auxiliary_writes:
+            spec = _AUXILIARY_SPECS[item.table]
+            key = (
+                item.table,
+                tuple(str(item.values[column]) for column in spec.primary_key),
+            )
+            if key in actual_rows:
+                raise ValueError("Card11 activation contains a duplicate row")
+            actual_rows[key] = item.values
+        if set(actual_rows) != set(expected_rows):
+            raise ValueError(
+                "Card11 activation rows are not the complete typed-source projection"
+            )
+        for key, expected in expected_rows.items():
+            if canonical_payload(actual_rows[key]).sha256 != canonical_payload(
+                expected
+            ).sha256:
+                raise ValueError(
+                    f"{key[0].value} row is not the exact Card11 source projection"
+                )
     elif family is RevisionCommandFamily.RECOVERY:
         if writes or auxiliary_writes or evidence_head_advances:
             raise ValueError(
@@ -4325,6 +4887,8 @@ def _issue_revision_command_authority(
     mission_snapshot_after_json: str | None = None
     bound_writer_epoch: int | None = None
     operator_capability_digest: str | None = None
+    card11_capability_digest: str | None = None
+    card11_capability_nonce: str | None = None
 
     if type(source) is MissionStateTransitionCertificate:
         before_records = _mission_source_records(source.before_mission)
@@ -4370,6 +4934,12 @@ def _issue_revision_command_authority(
         capability.verify_issued()
         bound_writer_epoch = capability.state.writer_epoch
         operator_capability_digest = capability.digest_sha256
+    elif family is RevisionCommandFamily.CARD11:
+        capability = source.capability
+        capability.verify_issued()
+        bound_writer_epoch = capability.writer_epoch
+        card11_capability_digest = capability.digest_sha256
+        card11_capability_nonce = capability.nonce
     authority = RevisionCommandAuthority(
         family=family,
         source_kind=source_kind,
@@ -4383,6 +4953,8 @@ def _issue_revision_command_authority(
         bound_root_identity=root_identity,
         bound_writer_epoch=bound_writer_epoch,
         operator_capability_digest=operator_capability_digest,
+        card11_capability_digest=card11_capability_digest,
+        card11_capability_nonce=card11_capability_nonce,
         _seal=_REVISION_COMMAND_AUTHORITY_SEAL,
     )
     object.__setattr__(
@@ -4608,6 +5180,213 @@ class WorkspaceStore:
         return store
 
     @classmethod
+    def initialize_card11(
+        cls,
+        paths: WorkspacePaths,
+        *,
+        project_id: str,
+        canonical_authority: Mapping[str, Any],
+        actor: str,
+        activation_plan: object,
+        provisioning_capability: object,
+        held_lease: HeldKernelLease,
+        clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
+    ) -> "WorkspaceStore":
+        """Initialize one Card-11 observer root through its exact one-use grant."""
+
+        from .card11_activation import (
+            Card11ActivationPlan,
+            ProvisioningCapability,
+        )
+
+        if type(activation_plan) is not Card11ActivationPlan:
+            raise TypeError("Card11 initialization requires an exact activation plan")
+        if type(provisioning_capability) is not ProvisioningCapability:
+            raise TypeError("Card11 initialization requires its provisioning capability")
+        provisioning_capability.verify_issued()
+        if type(held_lease) is not HeldKernelLease:
+            raise TypeError("Card11 initialization requires a held kernel lease")
+        held_lease.assert_held()
+        actor = _require_text(actor, "actor")
+        authority = canonical_payload(canonical_authority)
+        plan = activation_plan.document
+        if (
+            provisioning_capability.operation_id != plan["operation_id"]
+            or provisioning_capability.project_id != project_id
+            or provisioning_capability.plan_digest != activation_plan.digest_sha256
+            or provisioning_capability.lease_digest != held_lease.scope_sha256
+            or provisioning_capability.lease_id != held_lease.lease_id
+            or provisioning_capability.trusted_base_identity
+            != plan["trusted_base_identity"]
+            or provisioning_capability.relative_root_suffix
+            != plan["relative_root_suffix"]
+            or authority.sha256 != plan["canonical_authority_digest"]
+            or actor != plan["actor"]
+            or plan["root_expected_absent"] is not True
+        ):
+            raise WorkspaceIntegrityError(
+                "Card11 provisioning capability, plan, lease, actor, or authority is misbound"
+            )
+        paths.revalidate_physical()
+        if paths.root.exists() or paths.root.is_symlink() or paths.database.exists():
+            raise WorkspaceAlreadyInitializedError(
+                "Card11 initialization requires its exact absent root"
+            )
+        if not paths.root.parent.is_dir():
+            raise WorkspaceIntegrityError(
+                "Card11 direct parent must exist before root provisioning"
+            )
+        parent_identity = WorkspacePaths.from_root(paths.root.parent).root_identity
+        if (
+            parent_identity != provisioning_capability.parent_identity
+            or (
+                plan["direct_parent_identity"] is not None
+                and plan["direct_parent_identity"] != parent_identity
+            )
+            or paths.root.name
+            != Path(str(plan["relative_root_suffix"])).name
+        ):
+            raise WorkspaceIntegrityError(
+                "Card11 provisioning root or direct-parent physical identity changed"
+            )
+
+        paths.root.mkdir(parents=False, exist_ok=False)
+        for directory in (paths.cas_sha256, paths.staging, paths.backups, paths.recovery):
+            directory.mkdir(parents=True, exist_ok=False)
+        paths = WorkspacePaths.from_root(paths.root)
+        paths.revalidate_physical(require_root=True)
+        store = cls(
+            paths,
+            project_id,
+            clock=clock,
+            observer=observer,
+            observation_environment=observation_environment,
+        )
+        now = clock()
+        capability = _genesis_migration_capability(
+            paths.database,
+            root_identity=paths.root_identity,
+        )
+        connection = _connect_workspace(paths.database)
+        try:
+            _apply_migrations(connection, applied_at=now, capability=capability)
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                genesis = {
+                    "schema_version": "mathematical_research.card11_genesis.v1",
+                    "operation_id": provisioning_capability.operation_id,
+                    "project_id": project_id,
+                    "activation_plan_digest": activation_plan.digest_sha256,
+                    "permit_digest": provisioning_capability.permit_digest,
+                    "grant_digest": provisioning_capability.grant_digest,
+                    "provisioning_capability_digest": (
+                        provisioning_capability.digest_sha256
+                    ),
+                    "lease_scope_digest": held_lease.scope_sha256,
+                    "lease_id": held_lease.lease_id,
+                    "trusted_base_identity": plan["trusted_base_identity"],
+                    "direct_parent_identity": parent_identity,
+                    "root_identity": paths.root_identity,
+                    "source_commit": plan["source_commit"],
+                    "campaign_sha256": plan["campaign_sha256"],
+                    "protocol_sha256": plan["protocol_sha256"],
+                    "canonical_authority_digest": authority.sha256,
+                    "import_manifest_digest": plan["import_manifest_digest"],
+                    "activation_expires_at": plan["expires_at"],
+                    "operating_mode": "pre_cutover_observer",
+                    "created_at": now,
+                    "canonical_effect": "none",
+                    "coordination_effect": "none",
+                    "mathematical_effect": "none",
+                }
+                genesis_payload = canonical_payload(genesis)
+                genesis_values = {
+                    "operation_id": provisioning_capability.operation_id,
+                    "record_kind": "genesis",
+                    "payload_json": genesis_payload.text,
+                    "payload_digest": genesis_payload.sha256,
+                    "created_at": now,
+                }
+                connection.execute(
+                    "INSERT INTO card11_activation_record("
+                    "operation_id, record_kind, payload_json, payload_digest, "
+                    "created_at, row_digest) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        *genesis_values.values(),
+                        _row_digest("card11_activation_record", genesis_values),
+                    ),
+                )
+                consumption_values = {
+                    "nonce": provisioning_capability.nonce,
+                    "operation_id": provisioning_capability.operation_id,
+                    "capability_kind": "provisioning",
+                    "capability_digest": provisioning_capability.digest_sha256,
+                    "command_id": None,
+                    "writer_epoch": None,
+                    "consumed_at": now,
+                }
+                connection.execute(
+                    "INSERT INTO card11_capability_consumption("
+                    "nonce, operation_id, capability_kind, capability_digest, "
+                    "command_id, writer_epoch, consumed_at, row_digest) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        *consumption_values.values(),
+                        _row_digest("card11_capability_consumption", consumption_values),
+                    ),
+                )
+                root_digest = store._head_root_digest(
+                    connection,
+                    canonical_authority_digest=authority.sha256,
+                    root_digest_version=2,
+                    operating_mode="pre_cutover_observer",
+                )
+                connection.execute(
+                    "INSERT INTO workspace_metadata("
+                    "singleton, project_id, application_version, schema_version, "
+                    "root_identity, lifecycle, canonical_authority_json, "
+                    "canonical_authority_digest, current_writer_epoch, "
+                    "current_project_commit, current_root_digest, "
+                    "transition_head_digest, created_at, updated_at, operating_mode, "
+                    "root_digest_version) VALUES "
+                    "(1, ?, ?, ?, ?, 'offline', ?, ?, NULL, 0, ?, NULL, ?, ?, "
+                    "'pre_cutover_observer', 2)",
+                    (
+                        project_id,
+                        APPLICATION_VERSION,
+                        SCHEMA_VERSION,
+                        paths.root_identity,
+                        authority.text,
+                        authority.sha256,
+                        root_digest,
+                        now,
+                        now,
+                    ),
+                )
+                connection.execute(
+                    "INSERT INTO project_commit("
+                    "commit_no, project_id, root_digest, canonical_authority_digest, "
+                    "transition_head_digest, command_id, created_by, created_at"
+                    ") VALUES (0, ?, ?, ?, NULL, NULL, ?, ?)",
+                    (project_id, root_digest, authority.sha256, actor, now),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            verify_schema(connection)
+        except BaseException:
+            connection.close()
+            raise
+        connection.close()
+        paths.revalidate_physical(require_root=True, require_database=True)
+        store.verify_integrity()
+        return store
+
+    @classmethod
     def open(
         cls,
         paths: WorkspacePaths,
@@ -4716,6 +5495,270 @@ class WorkspaceStore:
         finally:
             connection.close()
 
+    @staticmethod
+    def _reject_card11_ordinary_access(
+        connection: sqlite3.Connection,
+        *,
+        operation: str,
+    ) -> None:
+        metadata = connection.execute(
+            "SELECT operating_mode FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is not None and str(metadata["operating_mode"]) == (
+            "pre_cutover_observer"
+        ):
+            raise WorkspaceIntegrityError(
+                f"pre_cutover_observer disables ordinary {operation}; use its "
+                "store-issued Card11 snapshot or shared control projection"
+            )
+
+    @staticmethod
+    def _card11_genesis(
+        connection: sqlite3.Connection,
+    ) -> tuple[sqlite3.Row, Mapping[str, Any]]:
+        rows = tuple(
+            connection.execute(
+                "SELECT * FROM card11_activation_record "
+                "WHERE record_kind = 'genesis' ORDER BY operation_id"
+            )
+        )
+        if len(rows) != 1:
+            raise WorkspaceIntegrityError(
+                "pre_cutover_observer requires exactly one Card11 genesis record"
+            )
+        row = rows[0]
+        payload = loads_strict_json_object(str(row["payload_json"]))
+        if canonical_payload(payload).sha256 != str(row["payload_digest"]):
+            raise WorkspaceIntegrityError("Card11 genesis payload digest mismatch")
+        return row, payload
+
+    @staticmethod
+    def _consume_card11_capability(
+        connection: sqlite3.Connection,
+        *,
+        capability: object,
+        held_lease: HeldKernelLease,
+        now: str,
+    ) -> None:
+        from .card11_activation import Card11StoreCapability
+
+        if type(capability) is not Card11StoreCapability:
+            raise TypeError("Card11 mutation requires its exact store capability")
+        capability.verify_issued(
+            allow_expired_failure=capability.capability_kind
+            == "fail_card11_activation"
+        )
+        if type(held_lease) is not HeldKernelLease:
+            raise TypeError("Card11 mutation requires its held kernel lease")
+        held_lease.assert_held()
+        if (
+            capability.lease_digest != held_lease.scope_sha256
+            or capability.lease_id != held_lease.lease_id
+        ):
+            raise WorkspaceIntegrityError("Card11 capability lease binding changed")
+        existing = connection.execute(
+            "SELECT capability_digest FROM card11_capability_consumption WHERE nonce = ?",
+            (capability.nonce,),
+        ).fetchone()
+        if existing is not None:
+            raise CommandConflictError("Card11 capability nonce was already consumed")
+        values = {
+            "nonce": capability.nonce,
+            "operation_id": capability.operation_id,
+            "capability_kind": capability.capability_kind,
+            "capability_digest": capability.digest_sha256,
+            "command_id": capability.command_id,
+            "writer_epoch": capability.writer_epoch,
+            "consumed_at": now,
+        }
+        connection.execute(
+            "INSERT INTO card11_capability_consumption("
+            "nonce, operation_id, capability_kind, capability_digest, command_id, "
+            "writer_epoch, consumed_at, row_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                *values.values(),
+                _row_digest("card11_capability_consumption", values),
+            ),
+        )
+
+    def issue_card11_store_capability(
+        self,
+        *,
+        capability_kind: str,
+        held_lease: HeldKernelLease,
+        command_id: str | None = None,
+    ) -> object:
+        """Issue one deterministic, one-use capability from current store state."""
+
+        from .card11_activation import _issue_card11_store_capability
+
+        if type(held_lease) is not HeldKernelLease:
+            raise TypeError("Card11 capability issuance requires a held kernel lease")
+        held_lease.assert_held()
+        with self._connection(read_only=True) as connection:
+            metadata = self._metadata(connection)
+            if str(metadata["operating_mode"]) != "pre_cutover_observer":
+                raise WorkspaceIntegrityError("workspace is not a Card11 observer")
+            genesis_row, genesis = self._card11_genesis(connection)
+            if (
+                genesis["project_id"] != self.project_id
+                or genesis["root_identity"] != self.paths.root_identity
+                or genesis["lease_scope_digest"] != held_lease.scope_sha256
+                or genesis["lease_id"] != held_lease.lease_id
+            ):
+                raise WorkspaceIntegrityError("Card11 genesis is stale or cross-lease")
+            current_epoch = (
+                int(metadata["current_writer_epoch"])
+                if metadata["current_writer_epoch"] is not None
+                else None
+            )
+            lifecycle = str(metadata["lifecycle"])
+            if capability_kind == "claim_writer":
+                if current_epoch is not None or lifecycle != "offline":
+                    raise StaleWriterError("Card11 writer can be claimed only once from offline")
+                bound_epoch = None
+                if command_id is not None:
+                    raise ValueError("Card11 claim capability has no command ID")
+            elif capability_kind in {
+                "activate_campaign_observer",
+                "release_writer",
+                "fail_card11_activation",
+            }:
+                if current_epoch != 1 or lifecycle != "active":
+                    raise StaleWriterError("Card11 post-claim capability requires active epoch 1")
+                bound_epoch = current_epoch
+                if capability_kind == "activate_campaign_observer":
+                    command_id = _require_text(command_id, "Card11 command_id")
+                elif command_id is not None:
+                    raise ValueError("Card11 lifecycle capability has no command ID")
+            else:
+                raise ValueError("unsupported Card11 store capability kind")
+            nonce = _digest(
+                canonical_json_bytes(
+                    {
+                        "schema_version": "mathematical_research.card11_store_nonce.v1",
+                        "operation_id": genesis["operation_id"],
+                        "capability_kind": capability_kind,
+                        "command_id": command_id,
+                        "writer_epoch": bound_epoch,
+                        "project_commit": int(metadata["current_project_commit"]),
+                        "root_digest": str(metadata["current_root_digest"]),
+                        "lease_scope_digest": held_lease.scope_sha256,
+                        "lease_id": held_lease.lease_id,
+                    }
+                )
+            )
+            if connection.execute(
+                "SELECT 1 FROM card11_capability_consumption WHERE nonce = ?",
+                (nonce,),
+            ).fetchone() is not None:
+                raise CommandConflictError(
+                    "the exact Card11 capability was already consumed"
+                )
+            capability = _issue_card11_store_capability(
+                capability_kind=capability_kind,
+                operation_id=str(genesis["operation_id"]),
+                project_id=self.project_id,
+                root_identity=self.paths.root_identity,
+                operating_mode="pre_cutover_observer",
+                writer_epoch=bound_epoch,
+                command_id=command_id,
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+                genesis_digest=str(genesis_row["payload_digest"]),
+                lease_digest=held_lease.scope_sha256,
+                lease_id=held_lease.lease_id,
+                nonce=nonce,
+                expires_at=str(genesis["activation_expires_at"]),
+            )
+        return capability
+
+    def claim_card11_writer(
+        self,
+        *,
+        owner: str,
+        capability: object,
+        held_lease: HeldKernelLease,
+    ) -> WriterLease:
+        """Consume the one Card11 claim capability and create epoch one."""
+
+        from .card11_activation import Card11StoreCapability
+
+        if type(capability) is not Card11StoreCapability or (
+            capability.capability_kind != "claim_writer"
+        ):
+            raise TypeError("claim_card11_writer requires a claim-writer capability")
+        owner = _require_text(owner, "owner")
+        now = self._clock()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                metadata = self._metadata(connection)
+                genesis_row, genesis = self._card11_genesis(connection)
+                if (
+                    str(metadata["operating_mode"]) != "pre_cutover_observer"
+                    or str(metadata["lifecycle"]) != "offline"
+                    or metadata["current_writer_epoch"] is not None
+                    or capability.project_id != self.project_id
+                    or capability.root_identity != self.paths.root_identity
+                    or capability.operation_id != genesis["operation_id"]
+                    or capability.genesis_digest != genesis_row["payload_digest"]
+                ):
+                    raise StaleWriterError("Card11 claim capability is stale or misbound")
+                _expected_state(
+                    metadata,
+                    expected_project_commit=capability.expected_project_commit,
+                    expected_root_digest=capability.expected_root_digest,
+                    expected_canonical_authority_digest=(
+                        capability.canonical_authority_digest
+                    ),
+                )
+                if connection.execute(
+                    "SELECT 1 FROM writer_epoch LIMIT 1"
+                ).fetchone() is not None:
+                    raise StaleWriterError("Card11 permits only writer epoch 1")
+                self._consume_card11_capability(
+                    connection,
+                    capability=capability,
+                    held_lease=held_lease,
+                    now=now,
+                )
+                values = {
+                    "epoch": 1,
+                    "project_id": self.project_id,
+                    "owner": owner,
+                    "lifecycle": "active",
+                    "creation_basis": "card11_activation_permit",
+                    "predecessor_epoch": None,
+                    "takeover_evidence_json": None,
+                    "created_at": now,
+                    "closed_at": None,
+                }
+                connection.execute(
+                    "INSERT INTO writer_epoch("
+                    "epoch, project_id, owner, lifecycle, creation_basis, "
+                    "predecessor_epoch, takeover_evidence_json, created_at, "
+                    "closed_at, row_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        *(values[column] for column in _WRITER_DIGEST_COLUMNS),
+                        _writer_digest(values),
+                    ),
+                )
+                connection.execute(
+                    "UPDATE workspace_metadata SET current_writer_epoch = 1, "
+                    "lifecycle = 'active', updated_at = ? WHERE singleton = 1",
+                    (now,),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        return WriterLease(self.project_id, 1, owner)
+
     def claim_writer(
         self,
         *,
@@ -4736,6 +5779,10 @@ class WorkspaceStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 metadata = self._metadata(connection)
+                if str(metadata["operating_mode"]) == "pre_cutover_observer":
+                    raise WorkspaceIntegrityError(
+                        "pre_cutover_observer writer claims require a Card11 store capability"
+                    )
                 _expected_state(
                     metadata,
                     expected_project_commit=expected_project_commit,
@@ -4858,6 +5905,10 @@ class WorkspaceStore:
             try:
                 self._assert_writer(connection, lease)
                 metadata = self._metadata(connection)
+                if str(metadata["operating_mode"]) == "pre_cutover_observer":
+                    raise WorkspaceIntegrityError(
+                        "pre_cutover_observer writer release requires a Card11 store capability"
+                    )
                 _expected_state(
                     metadata,
                     expected_project_commit=expected_project_commit,
@@ -4898,6 +5949,252 @@ class WorkspaceStore:
             ),
         )
 
+    @staticmethod
+    def _card11_launch_capable_counts(
+        connection: sqlite3.Connection,
+    ) -> dict[str, int]:
+        tables = (
+            "mission_head",
+            "branch_head",
+            "strategy_head",
+            "context_head",
+            "session_head",
+            "candidate_head",
+            "reservation",
+            "session_settlement",
+            "attempt_reference",
+            "outbox_intent",
+            "inbox_receipt",
+        )
+        return {
+            table: int(
+                connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            )
+            for table in tables
+        }
+
+    def release_card11_writer(
+        self,
+        lease: WriterLease,
+        *,
+        capability: object,
+        held_lease: HeldKernelLease,
+    ) -> None:
+        """Atomically append source-quiesced and close the sole Card11 epoch."""
+
+        from .card11_activation import Card11StoreCapability
+
+        if type(capability) is not Card11StoreCapability or (
+            capability.capability_kind != "release_writer"
+        ):
+            raise TypeError("Card11 release requires a release-writer capability")
+        now = self._clock()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._assert_writer(connection, lease)
+                metadata = self._metadata(connection)
+                genesis_row, genesis = self._card11_genesis(connection)
+                _expected_state(
+                    metadata,
+                    expected_project_commit=capability.expected_project_commit,
+                    expected_root_digest=capability.expected_root_digest,
+                    expected_canonical_authority_digest=(
+                        capability.canonical_authority_digest
+                    ),
+                )
+                if (
+                    str(metadata["operating_mode"]) != "pre_cutover_observer"
+                    or lease.epoch != 1
+                    or capability.writer_epoch != 1
+                    or capability.operation_id != genesis["operation_id"]
+                    or capability.genesis_digest != genesis_row["payload_digest"]
+                ):
+                    raise StaleWriterError("Card11 release is stale or cross-operation")
+                binding = connection.execute(
+                    "SELECT * FROM card11_activation_binding WHERE operation_id = ?",
+                    (capability.operation_id,),
+                ).fetchone()
+                observation = connection.execute(
+                    "SELECT observation_digest FROM card11_campaign_observation "
+                    "WHERE operation_id = ?",
+                    (capability.operation_id,),
+                ).fetchone()
+                if binding is None or observation is None:
+                    raise WorkspaceIntegrityError(
+                        "Card11 activation cannot quiesce before its exact observation"
+                    )
+                counts = self._card11_launch_capable_counts(connection)
+                if any(counts.values()):
+                    raise WorkspaceIntegrityError(
+                        "Card11 activation cannot quiesce with launch-capable records"
+                    )
+                if connection.execute(
+                    "SELECT 1 FROM card11_activation_record "
+                    "WHERE operation_id = ? AND record_kind = 'source_quiesced'",
+                    (capability.operation_id,),
+                ).fetchone() is not None:
+                    raise CommandConflictError("Card11 source is already quiesced")
+                self._consume_card11_capability(
+                    connection,
+                    capability=capability,
+                    held_lease=held_lease,
+                    now=now,
+                )
+                payload = canonical_payload(
+                    {
+                        "schema_version": (
+                            "mathematical_research.card11_source_quiesced.v1"
+                        ),
+                        "operation_id": capability.operation_id,
+                        "project_id": self.project_id,
+                        "root_identity": self.paths.root_identity,
+                        "writer_epoch": 1,
+                        "project_commit": int(metadata["current_project_commit"]),
+                        "root_digest": str(metadata["current_root_digest"]),
+                        "activation_plan_digest": str(
+                            binding["activation_plan_digest"]
+                        ),
+                        "observation_digest": str(observation["observation_digest"]),
+                        "closure_digest": str(binding["closure_digest"]),
+                        "launch_capable_record_counts": counts,
+                        "created_at": now,
+                        "canonical_effect": "none",
+                        "coordination_effect": "none",
+                        "mathematical_effect": "none",
+                    }
+                )
+                record_values = {
+                    "operation_id": capability.operation_id,
+                    "record_kind": "source_quiesced",
+                    "payload_json": payload.text,
+                    "payload_digest": payload.sha256,
+                    "created_at": now,
+                }
+                connection.execute(
+                    "INSERT INTO card11_activation_record("
+                    "operation_id, record_kind, payload_json, payload_digest, "
+                    "created_at, row_digest) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        *record_values.values(),
+                        _row_digest("card11_activation_record", record_values),
+                    ),
+                )
+                writer = connection.execute(
+                    "SELECT * FROM writer_epoch WHERE epoch = 1"
+                ).fetchone()
+                writer_values = {
+                    column: writer[column] for column in _WRITER_DIGEST_COLUMNS
+                }
+                writer_values.update({"lifecycle": "quiesced", "closed_at": now})
+                connection.execute(
+                    "UPDATE writer_epoch SET lifecycle = 'quiesced', closed_at = ?, "
+                    "row_digest = ? WHERE epoch = 1",
+                    (now, _writer_digest(writer_values)),
+                )
+                connection.execute(
+                    "UPDATE workspace_metadata SET current_writer_epoch = NULL, "
+                    "lifecycle = 'quiesced', updated_at = ? WHERE singleton = 1",
+                    (now,),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    def fail_card11_activation(
+        self,
+        lease: WriterLease,
+        *,
+        capability: object,
+        held_lease: HeldKernelLease,
+        reason_code: str,
+    ) -> None:
+        """Revoke the active epoch and record one immutable failed operation."""
+
+        from .card11_activation import Card11StoreCapability
+
+        if type(capability) is not Card11StoreCapability or (
+            capability.capability_kind != "fail_card11_activation"
+        ):
+            raise TypeError("Card11 failure requires its failure capability")
+        reason_code = _require_text(reason_code, "reason_code")
+        now = self._clock()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._assert_writer(connection, lease)
+                metadata = self._metadata(connection)
+                genesis_row, genesis = self._card11_genesis(connection)
+                if (
+                    str(metadata["operating_mode"]) != "pre_cutover_observer"
+                    or capability.operation_id != genesis["operation_id"]
+                    or capability.genesis_digest != genesis_row["payload_digest"]
+                    or capability.writer_epoch != lease.epoch
+                ):
+                    raise StaleWriterError("Card11 failure capability is misbound")
+                self._consume_card11_capability(
+                    connection,
+                    capability=capability,
+                    held_lease=held_lease,
+                    now=now,
+                )
+                payload = canonical_payload(
+                    {
+                        "schema_version": "mathematical_research.card11_failed.v1",
+                        "operation_id": capability.operation_id,
+                        "project_id": self.project_id,
+                        "root_identity": self.paths.root_identity,
+                        "writer_epoch": lease.epoch,
+                        "project_commit": int(metadata["current_project_commit"]),
+                        "root_digest": str(metadata["current_root_digest"]),
+                        "reason_code": reason_code,
+                        "created_at": now,
+                        "canonical_effect": "none",
+                        "coordination_effect": "none",
+                        "mathematical_effect": "none",
+                    }
+                )
+                record_values = {
+                    "operation_id": capability.operation_id,
+                    "record_kind": "failed",
+                    "payload_json": payload.text,
+                    "payload_digest": payload.sha256,
+                    "created_at": now,
+                }
+                connection.execute(
+                    "INSERT INTO card11_activation_record("
+                    "operation_id, record_kind, payload_json, payload_digest, "
+                    "created_at, row_digest) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        *record_values.values(),
+                        _row_digest("card11_activation_record", record_values),
+                    ),
+                )
+                writer = connection.execute(
+                    "SELECT * FROM writer_epoch WHERE epoch = ?", (lease.epoch,)
+                ).fetchone()
+                writer_values = {
+                    column: writer[column] for column in _WRITER_DIGEST_COLUMNS
+                }
+                writer_values.update({"lifecycle": "revoked", "closed_at": now})
+                connection.execute(
+                    "UPDATE writer_epoch SET lifecycle = 'revoked', closed_at = ?, "
+                    "row_digest = ? WHERE epoch = ?",
+                    (now, _writer_digest(writer_values), lease.epoch),
+                )
+                connection.execute(
+                    "UPDATE workspace_metadata SET current_writer_epoch = NULL, "
+                    "lifecycle = 'blocked_read_only', updated_at = ? WHERE singleton = 1",
+                    (now,),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
     def apply_revision_command(
         self,
         *,
@@ -4919,6 +6216,10 @@ class WorkspaceStore:
         """Apply one command while keeping observation downstream of authority."""
 
         try:
+            if command_authority.family is RevisionCommandFamily.CARD11:
+                raise WorkspaceIntegrityError(
+                    "Card11 commands require apply_card11_activation_command"
+                )
             return self._apply_revision_command_authoritative(
                 lease=lease,
                 command_authority=command_authority,
@@ -4993,6 +6294,70 @@ class WorkspaceStore:
                 )
             raise
 
+    def apply_card11_activation_command(
+        self,
+        *,
+        source: object,
+        lease: WriterLease,
+        held_lease: HeldKernelLease,
+        command_id: str,
+        actor: str,
+        request: Mapping[str, Any],
+        result: Mapping[str, Any],
+        auxiliary_writes: Sequence[AuxiliaryWrite],
+        evidence_head_advances: Sequence[EvidenceHeadAdvance],
+    ) -> CommandOutcome:
+        """Persist the sole Card11 research-data command through its exact source."""
+
+        from .card11_activation import Card11ActivationCommandSource
+
+        if type(source) is not Card11ActivationCommandSource:
+            raise TypeError("Card11 activation requires its exact command source")
+        capability = source.capability
+        capability.verify_issued()
+        if capability.capability_kind != "activate_campaign_observer":
+            raise WorkspaceIntegrityError("Card11 source capability kind is invalid")
+        authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.CARD11,
+            source=source,
+            project_id=self.project_id,
+            root_identity=self.paths.root_identity,
+            command_id=command_id,
+            actor=actor,
+            command_kind="activate_campaign_observer",
+            request=request,
+            writes=(),
+            result=result,
+            auxiliary_writes=auxiliary_writes,
+            evidence_head_advances=evidence_head_advances,
+            authorization=None,
+            expected_project_commit=capability.expected_project_commit,
+            expected_root_digest=capability.expected_root_digest,
+            expected_canonical_authority_digest=(
+                capability.canonical_authority_digest
+            ),
+        )
+        return self._apply_revision_command_authoritative(
+            lease=lease,
+            command_authority=authority,
+            command_id=command_id,
+            actor=actor,
+            command_kind="activate_campaign_observer",
+            request=request,
+            writes=(),
+            result=result,
+            auxiliary_writes=auxiliary_writes,
+            evidence_head_advances=evidence_head_advances,
+            authorization=None,
+            expected_project_commit=capability.expected_project_commit,
+            expected_root_digest=capability.expected_root_digest,
+            expected_canonical_authority_digest=(
+                capability.canonical_authority_digest
+            ),
+            card11_capability=capability,
+            held_lease=held_lease,
+        )
+
     def _apply_revision_command_authoritative(
         self,
         *,
@@ -5010,6 +6375,8 @@ class WorkspaceStore:
         expected_project_commit: int,
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
+        card11_capability: object | None = None,
+        held_lease: HeldKernelLease | None = None,
     ) -> CommandOutcome:
         """Atomically append immutable revisions, heads, journal, and replay result."""
 
@@ -5125,6 +6492,12 @@ class WorkspaceStore:
                     "bound_root_identity": (
                         command_authority.bound_root_identity
                     ),
+                    "card11_capability_digest": (
+                        command_authority.card11_capability_digest
+                    ),
+                    "card11_capability_nonce": (
+                        command_authority.card11_capability_nonce
+                    ),
                 },
                 "expected_project_commit": expected_project_commit,
                 "expected_root_digest": expected_root_digest,
@@ -5138,11 +6511,18 @@ class WorkspaceStore:
             self.paths.revalidate_physical(require_root=True, require_database=True)
             connection.execute("BEGIN IMMEDIATE")
             try:
-                replay = self._replay_if_present(
-                    connection,
-                    command_id=command_id,
-                    actor=actor,
-                    request_digest=bound_request.sha256,
+                is_card11 = (
+                    command_authority.family is RevisionCommandFamily.CARD11
+                )
+                replay = (
+                    None
+                    if is_card11
+                    else self._replay_if_present(
+                        connection,
+                        command_id=command_id,
+                        actor=actor,
+                        request_digest=bound_request.sha256,
+                    )
                 )
                 if replay is not None:
                     connection.execute("ROLLBACK")
@@ -5172,15 +6552,48 @@ class WorkspaceStore:
                     and command_authority.bound_writer_epoch != lease.epoch
                 ):
                     raise StaleWriterError(
-                        "operator capability writer epoch does not match the active lease"
+                        "command capability writer epoch does not match the active lease"
                     )
                 metadata = self._metadata(connection)
+                operating_mode = str(metadata["operating_mode"])
+                if operating_mode == "pre_cutover_observer" and not is_card11:
+                    raise WorkspaceIntegrityError(
+                        "pre_cutover_observer rejects ordinary revision command authority"
+                    )
+                if operating_mode != "pre_cutover_observer" and is_card11:
+                    raise WorkspaceIntegrityError(
+                        "Card11 command authority cannot write another operating mode"
+                    )
                 _expected_state(
                     metadata,
                     expected_project_commit=expected_project_commit,
                     expected_root_digest=expected_root_digest,
                     expected_canonical_authority_digest=expected_canonical_authority_digest,
                 )
+                if is_card11:
+                    from .card11_activation import Card11StoreCapability
+
+                    if (
+                        type(card11_capability) is not Card11StoreCapability
+                        or type(held_lease) is not HeldKernelLease
+                        or card11_capability.capability_kind
+                        != "activate_campaign_observer"
+                        or card11_capability.digest_sha256
+                        != command_authority.card11_capability_digest
+                        or card11_capability.nonce
+                        != command_authority.card11_capability_nonce
+                        or card11_capability.writer_epoch != lease.epoch
+                        or card11_capability.command_id != command_id
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "Card11 command lacks its exact store capability and held lease"
+                        )
+                    self._consume_card11_capability(
+                        connection,
+                        capability=card11_capability,
+                        held_lease=held_lease,
+                        now=now,
+                    )
                 if command_authority.family is RevisionCommandFamily.OPERATOR:
                     _validate_persisted_operator_control(
                         connection,
@@ -5977,6 +7390,10 @@ class WorkspaceStore:
         """Expose a read-only, profiled snapshot connection for bounded queries."""
 
         with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation="raw snapshot access",
+            )
             yield connection
 
     def checkpoint_wal(
@@ -6091,6 +7508,8 @@ class WorkspaceStore:
                 root_digest=copied_report.current_root_digest,
                 transition_head_digest=copied_report.transition_head_digest,
                 schema_version=copied_schema.schema_version,
+                operating_mode=str(copied_metadata["operating_mode"]),
+                root_digest_version=int(copied_metadata["root_digest_version"]),
                 migration_digest=copied_schema.migration_digest,
                 schema_object_digest=copied_schema.schema_object_digest,
                 backup_sha256=_digest(raw),
@@ -6121,6 +7540,10 @@ class WorkspaceStore:
     def get_head(self, object_id: TypedWorkspaceId) -> StoredRevision | None:
         revision_table, head_table = _REVISION_TABLES[object_id.kind]
         with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation="revision reads",
+            )
             row = connection.execute(
                 f"SELECT r.* FROM {head_table} h JOIN {revision_table} r "
                 "ON r.object_id = h.object_id AND r.revision = h.revision "
@@ -6132,6 +7555,10 @@ class WorkspaceStore:
     def get_revision(self, reference: RevisionRef) -> StoredRevision | None:
         revision_table, _ = _REVISION_TABLES[reference.object_id.kind]
         with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation="revision reads",
+            )
             row = connection.execute(
                 f"SELECT * FROM {revision_table} WHERE object_id = ? AND revision = ?",
                 (reference.object_id.value, reference.revision),
@@ -6140,8 +7567,192 @@ class WorkspaceStore:
 
     def read_metadata(self) -> Mapping[str, Any]:
         with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation="metadata reads",
+            )
             row = self._metadata(connection)
         return MappingProxyType(dict(row))
+
+    def read_card11_workspace_snapshot(self) -> Card11WorkspaceSnapshot:
+        """Issue the sole atomic Card11 store readback.
+
+        Only safe metadata and counts leave the store.  Campaign bytes,
+        administrative Evidence bytes, raw SQL, and ordinary entity reads are
+        deliberately absent from this capability.
+        """
+
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                metadata = self._metadata(connection)
+                if str(metadata["operating_mode"]) != "pre_cutover_observer":
+                    raise WorkspaceIntegrityError(
+                        "Card11 snapshot requires pre_cutover_observer mode"
+                    )
+                genesis_row, genesis = self._card11_genesis(connection)
+                source_quiesced_rows = tuple(
+                    connection.execute(
+                        "SELECT * FROM card11_activation_record "
+                        "WHERE operation_id = ? AND record_kind = "
+                        "'source_quiesced'",
+                        (genesis["operation_id"],),
+                    )
+                )
+                if len(source_quiesced_rows) > 1:
+                    raise WorkspaceIntegrityError(
+                        "Card11 has multiple source-quiesced records"
+                    )
+                binding = connection.execute(
+                    "SELECT * FROM card11_activation_binding "
+                    "WHERE operation_id = ?",
+                    (genesis["operation_id"],),
+                ).fetchone()
+                observation = connection.execute(
+                    "SELECT * FROM card11_campaign_observation "
+                    "WHERE operation_id = ?",
+                    (genesis["operation_id"],),
+                ).fetchone()
+                if (binding is None) != (observation is None):
+                    raise WorkspaceIntegrityError(
+                        "Card11 binding and observation are incomplete"
+                    )
+                if binding is not None and (
+                    str(binding["observation_digest"])
+                    != str(observation["observation_digest"])
+                    or str(binding["closure_id"])
+                    != str(observation["closure_id"])
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Card11 binding and observation disagree"
+                    )
+                launch_counts = self._card11_launch_capable_counts(connection)
+                alert_count = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM alert_event"
+                    ).fetchone()[0]
+                )
+                open_hold_count = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM hold h WHERE h.lifecycle = 'open' "
+                        "AND NOT EXISTS (SELECT 1 FROM hold_resolution r "
+                        "WHERE r.hold_id = h.hold_id)"
+                    ).fetchone()[0]
+                )
+                writer_high_watermark = int(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                    ).fetchone()[0]
+                )
+                lifecycle = str(metadata["lifecycle"])
+                zero_launch_reasons = {
+                    "adapter_not_active",
+                    "campaign_v4_coordination_only",
+                    "mission_absent_by_design",
+                    "no_launch_eligible_session",
+                    "pre_cutover_observer_mode",
+                }
+                if lifecycle == "offline":
+                    zero_launch_reasons.add("writer_not_claimed")
+                elif lifecycle == "quiesced":
+                    zero_launch_reasons.add("writer_quiesced")
+                elif lifecycle == "blocked_read_only":
+                    zero_launch_reasons.update(
+                        {
+                            "workspace_blocked_read_only",
+                            "recovery_resume_required",
+                        }
+                    )
+                values: dict[str, Any] = {
+                    "project_id": self.project_id,
+                    "schema_version": int(metadata["schema_version"]),
+                    "operating_mode": str(metadata["operating_mode"]),
+                    "lifecycle": lifecycle,
+                    "root_identity": str(metadata["root_identity"]),
+                    "current_writer_epoch": (
+                        int(metadata["current_writer_epoch"])
+                        if metadata["current_writer_epoch"] is not None
+                        else None
+                    ),
+                    "writer_epoch_high_watermark": writer_high_watermark,
+                    "project_commit": int(metadata["current_project_commit"]),
+                    "root_digest": str(metadata["current_root_digest"]),
+                    "transition_head_digest": (
+                        str(metadata["transition_head_digest"])
+                        if metadata["transition_head_digest"] is not None
+                        else None
+                    ),
+                    "canonical_authority_digest": str(
+                        metadata["canonical_authority_digest"]
+                    ),
+                    "operation_id": str(genesis["operation_id"]),
+                    "activation_plan_digest": str(
+                        genesis["activation_plan_digest"]
+                    ),
+                    "genesis_digest": str(genesis_row["payload_digest"]),
+                    "permit_digest": str(genesis["permit_digest"]),
+                    "grant_digest": str(genesis["grant_digest"]),
+                    "provisioning_capability_digest": str(
+                        genesis["provisioning_capability_digest"]
+                    ),
+                    "lease_scope_digest": str(genesis["lease_scope_digest"]),
+                    "lease_id": str(genesis["lease_id"]),
+                    "trusted_base_identity": str(
+                        genesis["trusted_base_identity"]
+                    ),
+                    "direct_parent_identity": str(
+                        genesis["direct_parent_identity"]
+                    ),
+                    "source_commit": str(genesis["source_commit"]),
+                    "campaign_sha256": str(genesis["campaign_sha256"]),
+                    "protocol_sha256": str(genesis["protocol_sha256"]),
+                    "import_manifest_digest": str(
+                        genesis["import_manifest_digest"]
+                    ),
+                    "source_quiesced_digest": (
+                        str(source_quiesced_rows[0]["payload_digest"])
+                        if source_quiesced_rows
+                        else None
+                    ),
+                    "campaign_observation_digest": (
+                        str(observation["observation_digest"])
+                        if observation is not None
+                        else None
+                    ),
+                    "administrative_closure_digest": (
+                        str(binding["closure_digest"])
+                        if binding is not None
+                        else None
+                    ),
+                    "strategy_record_count": int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM strategy_revision"
+                        ).fetchone()[0]
+                    ),
+                    "launch_capable_record_counts": launch_counts,
+                    "alert_count": alert_count,
+                    "open_hold_count": open_hold_count,
+                    "zero_launch_reasons": tuple(sorted(zero_launch_reasons)),
+                }
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+        body_digest = _digest(canonical_json_bytes(values))
+        snapshot = Card11WorkspaceSnapshot(
+            **values,
+            snapshot_sha256=body_digest,
+        )
+        object.__setattr__(
+            snapshot,
+            "_issuance_tag",
+            hmac.new(
+                _CARD11_SNAPSHOT_KEY,
+                body_digest.encode("ascii"),
+                hashlib.sha256,
+            ).digest(),
+        )
+        snapshot.verify_issued()
+        return snapshot
 
     def read_research_control_snapshot(self) -> ResearchControlStoreSnapshot:
         """Issue the sole pinned P11-D research-control readback.
@@ -6162,17 +7773,24 @@ class WorkspaceStore:
                         "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
                     ).fetchone()[0]
                 )
-                mission_bundle, mission_bundle_sha256 = (
-                    _load_current_mission_bundle_snapshot(
+                if str(metadata["operating_mode"]) == "pre_cutover_observer":
+                    mission_bundle_sha256 = None
+                    source_document = _card11_research_control_source_document(
                         connection,
-                        project_id=self.project_id,
+                        metadata=metadata,
                     )
-                )
-                source_document = _research_control_source_document(
-                    connection,
-                    metadata=metadata,
-                    mission_bundle=mission_bundle,
-                )
+                else:
+                    mission_bundle, mission_bundle_sha256 = (
+                        _load_current_mission_bundle_snapshot(
+                            connection,
+                            project_id=self.project_id,
+                        )
+                    )
+                    source_document = _research_control_source_document(
+                        connection,
+                        metadata=metadata,
+                        mission_bundle=mission_bundle,
+                    )
             finally:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
@@ -6214,6 +7832,10 @@ class WorkspaceStore:
         """Read the persisted safe alert boundary without granting mutation."""
 
         with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation="ordinary operator-control reads",
+            )
             # Read-only connections use SQLite autocommit.  Pin an explicit
             # transaction before the first SELECT so the commit/root binding
             # and every alert/hold row come from one WAL snapshot.
@@ -6346,6 +7968,12 @@ class WorkspaceStore:
         The capability is process-local and proof-neutral.  It does not
         authenticate an external principal or grant writer authority.
         """
+
+        with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation="operator command capabilities",
+            )
 
         from .operator_views import (
             ProofStatusBinding,
@@ -6838,6 +8466,10 @@ class WorkspaceStore:
             raise WorkspaceIntegrityError("Evidence CAS is not bound to this workspace root")
         closure_id = _require_text(closure_id, "closure_id")
         with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation="ordinary Evidence closure reads",
+            )
             return self._load_verified_closure_bundle_from_connection(
                 connection,
                 cas=cas,
@@ -6867,6 +8499,10 @@ class WorkspaceStore:
             raise ValueError("Evidence revision must be positive and ordinal nonnegative")
 
         with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation="ordinary Evidence reads",
+            )
             metadata = self._metadata(connection)
             bundle = self._load_verified_closure_bundle_from_connection(
                 connection,
@@ -6979,6 +8615,10 @@ class WorkspaceStore:
         if not isinstance(cas, EvidenceCAS) or cas.root != self.paths.root:
             raise WorkspaceIntegrityError("Evidence CAS is not bound to this workspace root")
         with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation="ordinary Evidence orphan discovery",
+            )
             metadata = self._metadata(connection)
             referenced = tuple(
                 str(row["sha256"])
@@ -7061,6 +8701,132 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError("workspace application version mismatch")
                 if int(metadata["schema_version"]) != SCHEMA_VERSION:
                     raise WorkspaceIntegrityError("workspace metadata schema version mismatch")
+
+                operating_mode = str(metadata["operating_mode"])
+                root_digest_version = int(metadata["root_digest_version"])
+                if (
+                    operating_mode == "inactive_foundation"
+                    and root_digest_version != 1
+                ) or (
+                    operating_mode == "pre_cutover_observer"
+                    and root_digest_version != 2
+                ):
+                    raise WorkspaceIntegrityError(
+                        "workspace operating mode and root-digest version disagree"
+                    )
+                activation_records = tuple(
+                    connection.execute(
+                        "SELECT * FROM card11_activation_record "
+                        "ORDER BY operation_id, record_kind"
+                    )
+                )
+                activation_operations: set[str] = set()
+                activation_kinds: list[str] = []
+                for row in activation_records:
+                    values = {
+                        "operation_id": row["operation_id"],
+                        "record_kind": row["record_kind"],
+                        "payload_json": row["payload_json"],
+                        "payload_digest": row["payload_digest"],
+                        "created_at": row["created_at"],
+                    }
+                    payload_document = loads_strict_json_object(
+                        str(row["payload_json"])
+                    )
+                    payload = canonical_payload(payload_document)
+                    if (
+                        payload.text != str(row["payload_json"])
+                        or payload.sha256 != str(row["payload_digest"])
+                        or _row_digest("card11_activation_record", values)
+                        != str(row["row_digest"])
+                        or str(payload_document.get("operation_id"))
+                        != str(row["operation_id"])
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "Card11 activation record integrity mismatch"
+                        )
+                    activation_operations.add(str(row["operation_id"]))
+                    activation_kinds.append(str(row["record_kind"]))
+                capability_rows = tuple(
+                    connection.execute(
+                        "SELECT * FROM card11_capability_consumption "
+                        "ORDER BY consumed_at, nonce"
+                    )
+                )
+                for row in capability_rows:
+                    values = {
+                        "nonce": row["nonce"],
+                        "operation_id": row["operation_id"],
+                        "capability_kind": row["capability_kind"],
+                        "capability_digest": row["capability_digest"],
+                        "command_id": row["command_id"],
+                        "writer_epoch": row["writer_epoch"],
+                        "consumed_at": row["consumed_at"],
+                    }
+                    if _row_digest(
+                        "card11_capability_consumption", values
+                    ) != str(row["row_digest"]):
+                        raise WorkspaceIntegrityError(
+                            "Card11 capability-consumption integrity mismatch"
+                        )
+                    activation_operations.add(str(row["operation_id"]))
+                if operating_mode == "inactive_foundation":
+                    if activation_records or capability_rows:
+                        raise WorkspaceIntegrityError(
+                            "inactive foundation contains Card11 lifecycle state"
+                        )
+                else:
+                    if (
+                        len(activation_operations) != 1
+                        or activation_kinds.count("genesis") != 1
+                        or activation_kinds.count("source_quiesced") > 1
+                        or activation_kinds.count("failed") > 1
+                        or (
+                            "source_quiesced" in activation_kinds
+                            and "failed" in activation_kinds
+                        )
+                        or sum(
+                            1
+                            for row in capability_rows
+                            if str(row["capability_kind"]) == "provisioning"
+                        )
+                        != 1
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "Card11 lifecycle chain is incomplete or ambiguous"
+                        )
+                    binding_count = int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM card11_activation_binding"
+                        ).fetchone()[0]
+                    )
+                    observation_count = int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM card11_campaign_observation"
+                        ).fetchone()[0]
+                    )
+                    writer_high_watermark = int(
+                        connection.execute(
+                            "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                        ).fetchone()[0]
+                    )
+                    if (
+                        binding_count not in {0, 1}
+                        or observation_count != binding_count
+                        or writer_high_watermark > 1
+                        or int(metadata["current_project_commit"]) > 1
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "Card11 exceeds its one-observation or one-writer ceiling"
+                        )
+                    if str(metadata["lifecycle"]) == "quiesced" and (
+                        "source_quiesced" not in activation_kinds
+                        or binding_count != 1
+                        or metadata["current_writer_epoch"] is not None
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "quiesced Card11 workspace lacks its complete source chain"
+                        )
 
                 current_epoch = metadata["current_writer_epoch"]
                 active_rows = tuple(
@@ -7506,6 +9272,8 @@ class WorkspaceStore:
         *,
         canonical_authority_digest: str,
         overrides: Mapping[tuple[IdentityKind, str], tuple[int, str]] | None = None,
+        root_digest_version: int | None = None,
+        operating_mode: str | None = None,
     ) -> str:
         heads: dict[tuple[IdentityKind, str], tuple[int, str]] = {}
         for kind, (_, head_table) in _REVISION_TABLES.items():
@@ -7534,7 +9302,7 @@ class WorkspaceStore:
                         "values": {column: row[column] for column in spec.columns},
                     }
                 )
-        payload = {
+        payload: dict[str, Any] = {
             "project_id": self.project_id,
             "canonical_authority_digest": canonical_authority_digest,
             "mission_bundle_snapshot": (
@@ -7561,6 +9329,50 @@ class WorkspaceStore:
             ],
             "auxiliary_rows": auxiliary_rows,
         }
+        if root_digest_version is None or operating_mode is None:
+            metadata_exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'workspace_metadata'"
+            ).fetchone()
+            metadata = (
+                connection.execute(
+                    "SELECT root_digest_version, operating_mode "
+                    "FROM workspace_metadata WHERE singleton = 1"
+                ).fetchone()
+                if metadata_exists is not None
+                else None
+            )
+            if metadata is not None:
+                if root_digest_version is None:
+                    root_digest_version = int(metadata["root_digest_version"])
+                if operating_mode is None:
+                    operating_mode = str(metadata["operating_mode"])
+        root_digest_version = 1 if root_digest_version is None else root_digest_version
+        operating_mode = (
+            "inactive_foundation" if operating_mode is None else operating_mode
+        )
+        if root_digest_version == 2:
+            genesis_rows = tuple(
+                {
+                    "operation_id": str(row["operation_id"]),
+                    "payload_digest": str(row["payload_digest"]),
+                    "row_digest": str(row["row_digest"]),
+                }
+                for row in connection.execute(
+                    "SELECT operation_id, payload_digest, row_digest "
+                    "FROM card11_activation_record WHERE record_kind = 'genesis' "
+                    "ORDER BY operation_id"
+                )
+            )
+            payload.update(
+                {
+                    "root_digest_version": 2,
+                    "operating_mode": operating_mode,
+                    "card11_genesis_records": list(genesis_rows),
+                }
+            )
+        elif root_digest_version != 1:
+            raise WorkspaceIntegrityError("unsupported workspace root digest version")
         return _digest(canonical_json_bytes(payload))
 
     def _replay_if_present(

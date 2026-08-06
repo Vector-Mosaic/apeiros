@@ -30,6 +30,8 @@ from .research_semantics import (
 
 RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION = 1
 RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION = 1
+CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION = 2
+CARD11_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION = 2
 
 _SOURCE_KEYS = {
     "schema_version",
@@ -51,6 +53,22 @@ _SOURCE_KEYS = {
     "reservations",
     "a1_intakes",
     "launch_control",
+}
+_CARD11_SOURCE_KEYS = _SOURCE_KEYS | {
+    "coordination_owner",
+    "operating_mode",
+    "workspace_lifecycle",
+    "campaign_observation_sha256",
+    "administrative_closure_sha256",
+    "program_portfolio_source",
+}
+_PROGRAM_PORTFOLIO_SOURCE_KEYS = {
+    "program_id",
+    "program_kind",
+    "first_dependency_gap_ref",
+    "active_target_ref",
+    "proof_status",
+    "source_sha256",
 }
 _MISSION_KEYS = {
     "mission_id",
@@ -183,8 +201,13 @@ class ResearchControlProjection:
             raise ValueError("research-control projection digest is stale")
 
     def to_mapping(self, *, include_digest: bool = True) -> dict[str, Any]:
+        schema_version = (
+            CARD11_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
+            if self.payload.get("coordination_owner") == "campaign_v4"
+            else RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
+        )
         value = {
-            "schema_version": RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION,
+            "schema_version": schema_version,
             "kind": "research_control_projection",
             "source_snapshot_sha256": self.source_snapshot_sha256,
             "project_id": self.project_id,
@@ -242,8 +265,13 @@ def derive_research_control(
                 "snapshot digest no longer matches its source",
             )
         payload = _derive_payload(source)
+        projection_schema_version = (
+            CARD11_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
+            if source["schema_version"] == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+            else RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
+        )
         material = {
-            "schema_version": RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION,
+            "schema_version": projection_schema_version,
             "kind": "research_control_projection",
             "source_snapshot_sha256": snapshot.digest_sha256,
             "project_id": source["project_id"],
@@ -258,22 +286,115 @@ def derive_research_control(
         )
     except _ResearchControlError as exc:
         return _failure(exc)
-    return OperationResult(
-        value=projection,
-        metrics={
-            "unresolved_bundle_occupancy": payload["mission"][
-                "unresolved_decision_bundle_occupancy"
-            ],
-            "selected_ready_units": len(payload["selected_ready_units"]),
-            "launch_eligible_sessions": sum(
-                item["launch_eligible"] for item in payload["session_eligibility"]
-            ),
-            "ambiguity": payload["ambiguity"]["present"],
-        },
-    )
+    metrics = {
+        "unresolved_bundle_occupancy": (
+            0
+            if payload["mission"] is None
+            else payload["mission"]["unresolved_decision_bundle_occupancy"]
+        ),
+        "selected_ready_units": len(payload["selected_ready_units"]),
+        "launch_eligible_sessions": sum(
+            item["launch_eligible"] for item in payload["session_eligibility"]
+        ),
+        "ambiguity": payload["ambiguity"]["present"],
+    }
+    if payload.get("coordination_owner") == "campaign_v4":
+        metrics["strategy_record_count"] = payload["strategy_record_count"]
+    return OperationResult(value=projection, metrics=metrics)
 
 
 def _derive_payload(source: Mapping[str, Any]) -> dict[str, Any]:
+    if source["schema_version"] == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION:
+        return _derive_card11_campaign_payload(source)
+    return _derive_mission_payload(source)
+
+
+def _derive_card11_campaign_payload(source: Mapping[str, Any]) -> dict[str, Any]:
+    program_source = source["program_portfolio_source"]
+    portfolio_body = {
+        "source_class": "canonical_read_only",
+        "programs": [
+            {
+                "program_id": program_source["program_id"],
+                "program_kind": program_source["program_kind"],
+                "first_dependency_gap_ref": program_source[
+                    "first_dependency_gap_ref"
+                ],
+                "active_target_ref": program_source["active_target_ref"],
+                "proof_status": program_source["proof_status"],
+                "source_sha256": program_source["source_sha256"],
+            }
+        ],
+        "active_target_ref": program_source["active_target_ref"],
+        "strategy_record_count": 0,
+        "workspace_strategy_records_included": False,
+    }
+    program_portfolio = {
+        **portfolio_body,
+        "digest_sha256": _sha256(canonical_json_bytes(portfolio_body)),
+    }
+    zero_launch_reasons = sorted(
+        {
+            "adapter_not_active",
+            "campaign_v4_coordination_only",
+            "mission_absent_by_design",
+            "no_launch_eligible_session",
+            "pre_cutover_observer_mode",
+            *(
+                {"writer_quiesced"}
+                if source["workspace_lifecycle"] == "quiesced"
+                else set()
+            ),
+            *(
+                {"recovery_resume_required", "workspace_blocked_read_only"}
+                if source["workspace_lifecycle"] == "blocked_read_only"
+                else set()
+            ),
+        }
+    )
+    return {
+        "source_binding": {
+            "project_commit": source["project_commit"],
+            "root_digest": source["root_digest"],
+            "canonical_authority_digest": source["canonical_authority_digest"],
+            "campaign_observation_sha256": source[
+                "campaign_observation_sha256"
+            ],
+            "administrative_closure_sha256": source[
+                "administrative_closure_sha256"
+            ],
+            "operating_mode": source["operating_mode"],
+            "workspace_lifecycle": source["workspace_lifecycle"],
+        },
+        "coordination_owner": "campaign_v4",
+        "mission": None,
+        "program_portfolio": program_portfolio,
+        "collision_horizon": {
+            "records": [],
+            "record_count": 0,
+            "stored": False,
+        },
+        "decision_bundle_view": {
+            "records": [],
+            "record_count": 0,
+            "stored": False,
+        },
+        "strategy_record_count": 0,
+        "strategies": [],
+        "selected_ready_units": [],
+        "context_freshness": [],
+        "unresolved_decision_bundles": [],
+        "debt_clearing_eligibility": [],
+        "session_eligibility": [],
+        "holds": [],
+        "reservations": {"records": [], "open_totals": {}},
+        "a1_intake_incomplete": {"present": False, "intake_ids": []},
+        "ambiguity": {"present": False, "reasons": []},
+        "zero_launch_reasons": zero_launch_reasons,
+    }
+
+
+def _derive_mission_payload(source: Mapping[str, Any]) -> dict[str, Any]:
     mission = source["mission"]
     mission_id = mission["mission_id"]
     sessions = sorted(source["sessions"], key=lambda item: item["session_id"])
@@ -723,6 +844,13 @@ def _derive_reservations(
 
 
 def _validate_source(source: Mapping[str, Any]) -> None:
+    if source.get("schema_version") == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION:
+        _validate_card11_campaign_source(source)
+        return
+    _validate_mission_source(source)
+
+
+def _validate_mission_source(source: Mapping[str, Any]) -> None:
     _exact(source, _SOURCE_KEYS, "research_control_source")
     if (
         source["schema_version"] != RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
@@ -988,6 +1116,108 @@ def _validate_source(source: Mapping[str, Any]) -> None:
     _boolean(launch["explicit_resume_authorized"], "research_control_source.launch_control.explicit_resume_authorized")
     if not launch["recovery_mode"] and launch["explicit_resume_authorized"]:
         raise _error("research_control_source_invalid", "research_control_source.launch_control", "explicit resume is meaningful only in recovery mode")
+
+
+def _validate_card11_campaign_source(source: Mapping[str, Any]) -> None:
+    location = "research_control_source"
+    _exact(source, _CARD11_SOURCE_KEYS, location)
+    if (
+        source["schema_version"] != CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+        or source["kind"] != "research_control_source_snapshot"
+        or source["authority_class"] != "non_authoritative"
+        or source["mathematical_effect"] != "none"
+        or source["coordination_owner"] != "campaign_v4"
+        or source["operating_mode"] != "pre_cutover_observer"
+    ):
+        raise _error(
+            "research_control_source_invalid",
+            location,
+            "unsupported Card-11 schema, authority, owner, mode, or effect",
+        )
+    if source["workspace_lifecycle"] not in {
+        "active",
+        "quiesced",
+        "blocked_read_only",
+    }:
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.workspace_lifecycle",
+            "unsupported Card-11 workspace lifecycle",
+        )
+    _string(source["project_id"], f"{location}.project_id")
+    _nonnegative_int(source["project_commit"], f"{location}.project_commit")
+    for key in (
+        "root_digest",
+        "canonical_authority_digest",
+        "campaign_observation_sha256",
+        "administrative_closure_sha256",
+    ):
+        _sha(source[key], f"{location}.{key}")
+    if source["mission"] is not None:
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.mission",
+            "Card-11 Campaign coordination requires mission = null",
+        )
+    empty_collections = (
+        "strategies",
+        "contexts",
+        "sessions",
+        "settlements",
+        "resolution_requirements",
+        "satisfaction_uses",
+        "holds",
+        "reservations",
+        "a1_intakes",
+    )
+    for key in empty_collections:
+        if tuple(_sequence(source[key], f"{location}.{key}")):
+            raise _error(
+                "research_control_source_invalid",
+                f"{location}.{key}",
+                "Card-11 Campaign coordination requires an exact empty collection",
+            )
+
+    program = _mapping(
+        source["program_portfolio_source"],
+        f"{location}.program_portfolio_source",
+    )
+    _exact(
+        program,
+        _PROGRAM_PORTFOLIO_SOURCE_KEYS,
+        f"{location}.program_portfolio_source",
+    )
+    for key in (
+        "program_id",
+        "first_dependency_gap_ref",
+        "active_target_ref",
+        "proof_status",
+    ):
+        _string(program[key], f"{location}.program_portfolio_source.{key}")
+    if program["program_kind"] != "incumbent_compatibility_projection":
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.program_portfolio_source.program_kind",
+            "Card-11 accepts only the incumbent compatibility program projection",
+        )
+    _sha(
+        program["source_sha256"],
+        f"{location}.program_portfolio_source.source_sha256",
+    )
+
+    launch = _mapping(source["launch_control"], f"{location}.launch_control")
+    _exact(launch, _LAUNCH_CONTROL_KEYS, f"{location}.launch_control")
+    expected_recovery_mode = source["workspace_lifecycle"] == "blocked_read_only"
+    if (
+        launch["adapter_state"] != "inactive"
+        or launch["recovery_mode"] is not expected_recovery_mode
+        or launch["explicit_resume_authorized"] is not False
+    ):
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.launch_control",
+            "Card-11 Campaign control must remain inactive, lifecycle-bound, and zero-resume",
+        )
 
 
 def _source_record_count(source: Mapping[str, Any]) -> int:

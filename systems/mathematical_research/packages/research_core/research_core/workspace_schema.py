@@ -19,8 +19,8 @@ from typing import Any, Iterable, Mapping
 from .json_support import canonical_json_bytes, loads_strict_json_object
 
 
-APPLICATION_VERSION = "research-workspace-inactive-v2"
-SCHEMA_VERSION = 3
+APPLICATION_VERSION = "research-workspace-card11-inactive-v1"
+SCHEMA_VERSION = 4
 DEFAULT_BUSY_TIMEOUT_MS = 5_000
 
 
@@ -228,6 +228,10 @@ REQUIRED_TABLES = frozenset(
         "admission_objection",
         "admission_review_binding",
         "admission_decision_binding",
+        "card11_activation_record",
+        "card11_activation_binding",
+        "card11_campaign_observation",
+        "card11_capability_consumption",
     }
 )
 

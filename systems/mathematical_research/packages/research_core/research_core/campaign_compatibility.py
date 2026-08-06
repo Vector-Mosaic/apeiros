@@ -12,6 +12,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
@@ -36,9 +37,30 @@ from .research_model import (
 
 
 CAMPAIGN_COMPATIBILITY_VERSION = 1
+CARD11_CAMPAIGN_COMPATIBILITY_VERSION = 2
 HISTORICAL_CAMPAIGN_CORPUS_VERSION = 1
 _HISTORICAL_FIXTURE_CONSTRUCTION_TOKEN = object()
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_REFERENCE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._:@-]{2,255}$")
+_CARD11_FIELD_DISPOSITIONS = frozenset(
+    {"projected", "reference_only", "inapplicable_idle"}
+)
+_CARD11_BINDING_KEYS = frozenset(
+    {
+        "campaign_source_path",
+        "protocol_source_path",
+        "pushed_commit",
+        "campaign_schema_version",
+        "campaign_status",
+        "canonical_authority_digest",
+        "canonical_project_ref",
+        "campaign_project_ref",
+        "source_blob_sha256",
+        "administrative_evidence_ref",
+        "administrative_closure_ref",
+        "administrative_closure_sha256",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,14 +69,18 @@ class CampaignFieldMapping:
     observation_pointer: str
     value_sha256: str
     semantic_role: str
+    disposition: str | None = None
 
     def to_mapping(self) -> dict[str, str]:
-        return {
+        value = {
             "source_pointer": self.source_pointer,
             "observation_pointer": self.observation_pointer,
             "value_sha256": self.value_sha256,
             "semantic_role": self.semantic_role,
         }
+        if self.disposition is not None:
+            value["disposition"] = self.disposition
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,16 +94,50 @@ class CampaignObservation:
     field_mappings: tuple[CampaignFieldMapping, ...]
     shadow_mission: Mapping[str, Any]
     digest_sha256: str
+    card11_binding: Mapping[str, Any] | None = None
+    canonical_effect: str = "none"
+    coordination_effect: str = "none"
+    mathematical_effect: str = "none"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "control", deep_freeze(self.control))
         object.__setattr__(self, "field_mappings", tuple(self.field_mappings))
         object.__setattr__(self, "shadow_mission", deep_freeze(self.shadow_mission))
+        if self.card11_binding is not None:
+            object.__setattr__(
+                self,
+                "card11_binding",
+                deep_freeze(self.card11_binding),
+            )
+        if self.compatibility_version == CAMPAIGN_COMPATIBILITY_VERSION:
+            if self.card11_binding is not None or any(
+                item.disposition is not None for item in self.field_mappings
+            ):
+                raise ValueError("Campaign compatibility v1 cannot carry Card-11 fields")
+        elif self.compatibility_version == CARD11_CAMPAIGN_COMPATIBILITY_VERSION:
+            if self.source_class != "live_canonical":
+                raise ValueError("Card-11 Campaign observations require the live canonical source")
+            if self.card11_binding is None:
+                raise ValueError("Card-11 Campaign observation binding is absent")
+            _validate_card11_binding(self.card11_binding)
+            if not self.field_mappings or any(
+                item.disposition not in _CARD11_FIELD_DISPOSITIONS
+                for item in self.field_mappings
+            ):
+                raise ValueError("every Card-11 Campaign leaf requires one closed disposition")
+        else:
+            raise ValueError("unsupported Campaign compatibility version")
+        if (
+            self.canonical_effect != "none"
+            or self.coordination_effect != "none"
+            or self.mathematical_effect != "none"
+        ):
+            raise ValueError("Campaign observations cannot claim an effect")
         if self.digest_sha256 != _sha256(canonical_json_bytes(self.to_mapping())):
             raise ValueError("Campaign observation digest does not match its projection")
 
     def to_mapping(self) -> dict[str, Any]:
-        return {
+        value = {
             "compatibility_version": self.compatibility_version,
             "source_class": self.source_class,
             "campaign_sha256": self.campaign_sha256,
@@ -86,8 +146,17 @@ class CampaignObservation:
             "control": deep_thaw(self.control),
             "field_mappings": [item.to_mapping() for item in self.field_mappings],
             "shadow_mission": deep_thaw(self.shadow_mission),
-            "mathematical_effect": "none",
+            "mathematical_effect": self.mathematical_effect,
         }
+        if self.compatibility_version == CARD11_CAMPAIGN_COMPATIBILITY_VERSION:
+            value.update(
+                {
+                    "card11_binding": deep_thaw(self.card11_binding),
+                    "canonical_effect": self.canonical_effect,
+                    "coordination_effect": self.coordination_effect,
+                }
+            )
+        return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,6 +332,48 @@ def _valid_sha(value: Any) -> bool:
     )
 
 
+def _valid_repo_relative_path(value: Any) -> bool:
+    if not isinstance(value, str) or not value or "\\" in value:
+        return False
+    path = PurePosixPath(value)
+    return (
+        not path.is_absolute()
+        and value == path.as_posix()
+        and all(part not in {"", ".", ".."} for part in path.parts)
+    )
+
+
+def _validate_card11_binding(binding: Mapping[str, Any]) -> None:
+    if set(binding) != _CARD11_BINDING_KEYS:
+        raise ValueError("Card-11 Campaign binding fields are not exact")
+    for key in ("campaign_source_path", "protocol_source_path"):
+        if not _valid_repo_relative_path(binding[key]):
+            raise ValueError(f"Card-11 {key} must be an exact repo-relative path")
+    if not _COMMIT_RE.fullmatch(str(binding["pushed_commit"])):
+        raise ValueError("Card-11 pushed commit must be a full Git object ID")
+    if binding["campaign_schema_version"] != CAMPAIGN_SCHEMA_VERSION:
+        raise ValueError("Card-11 Campaign schema version is not v4")
+    if binding["campaign_status"] != "idle":
+        raise ValueError("Card-11 Campaign status must be idle")
+    for key in (
+        "canonical_authority_digest",
+        "source_blob_sha256",
+        "administrative_closure_sha256",
+    ):
+        if not _valid_sha(binding[key]):
+            raise ValueError(f"Card-11 {key} must be a lowercase SHA-256")
+    for key in (
+        "canonical_project_ref",
+        "campaign_project_ref",
+        "administrative_evidence_ref",
+        "administrative_closure_ref",
+    ):
+        if not isinstance(binding[key], str) or not _REFERENCE_RE.fullmatch(binding[key]):
+            raise ValueError(f"Card-11 {key} must be a stable typed reference")
+    if binding["canonical_project_ref"] != binding["campaign_project_ref"]:
+        raise ValueError("Card-11 canonical and Campaign project references differ")
+
+
 def _encode_pointer_segment(value: str) -> str:
     return value.replace("~", "~0").replace("/", "~1")
 
@@ -295,6 +406,22 @@ def _semantic_role(pointer: str) -> str:
     if pointer.endswith("/lanes") or "/lanes/" in pointer:
         return "legacy_lane_observation_only"
     return "legacy_campaign_observation_only"
+
+
+def _card11_disposition(pointer: str) -> str:
+    first_segment = pointer.removeprefix("/").split("/", 1)[0]
+    if first_segment in {"lanes", "dispatch", "assignments", "wave"}:
+        return "inapplicable_idle"
+    if first_segment in {
+        "project_ref",
+        "canonical_state_path",
+        "protocol_path",
+        "status_path",
+        "first_dependency_gap_ref",
+        "immediate_target_ref",
+    }:
+        return "reference_only"
+    return "projected"
 
 
 def _observe_campaign_control(
@@ -443,6 +570,126 @@ def observe_campaign(snapshot: LegacyCampaignSnapshot) -> OperationResult[Campai
     )
 
 
+def observe_card11_campaign(
+    snapshot: LegacyCampaignSnapshot,
+    *,
+    pushed_commit: str,
+    source_blob_sha256: str,
+    administrative_evidence_ref: str,
+    administrative_closure_ref: str,
+    administrative_closure_sha256: str,
+) -> OperationResult[CampaignObservation]:
+    """Build the exact live Card-11 observation without creating authority.
+
+    The caller supplies only bindings produced by the activation/Evidence
+    owners.  This pure compatibility boundary verifies and incorporates them;
+    it neither installs the source blob nor persists the resulting value.
+    """
+
+    if type(snapshot) is not LegacyCampaignSnapshot:
+        return _failure(
+            "campaign_compatibility_invalid",
+            "snapshot",
+            "Card-11 observation requires an exact LegacyCampaignSnapshot",
+        )
+    base = observe_campaign(snapshot)
+    if not base.ok or base.value is None:
+        return base
+    vector = snapshot.authority_vector
+    if vector.source_class.value != "live_canonical":
+        return _failure(
+            "campaign_compatibility_authority",
+            "snapshot.authority_vector.source_class",
+            "Card-11 observation accepts only the live canonical Campaign slot",
+        )
+    try:
+        campaign_source_path = vector.campaign_path
+        protocol_source_path = vector.protocol_path
+        if not _valid_repo_relative_path(campaign_source_path):
+            raise ValueError("Campaign authority has no exact repo-relative source path")
+        if not _valid_repo_relative_path(protocol_source_path):
+            raise ValueError("Campaign authority has no exact repo-relative protocol path")
+        if snapshot.control.get("canonical_state_path") != vector.canonical_state_path:
+            raise ValueError("Campaign canonical-state path differs from its authority vector")
+        if snapshot.control.get("protocol_path") != protocol_source_path:
+            raise ValueError("Campaign protocol path differs from its authority vector")
+        canonical_project_ref = snapshot.canonical_snapshot.state["project"]["id"]
+        campaign_project_ref = snapshot.control.get("project_ref")
+        if canonical_project_ref != campaign_project_ref:
+            raise ValueError("Campaign and canonical project references differ")
+        if source_blob_sha256 != snapshot.campaign_sha256:
+            raise ValueError("Card-11 source blob must be the exact Campaign bytes")
+        binding = {
+            "campaign_source_path": campaign_source_path,
+            "protocol_source_path": protocol_source_path,
+            "pushed_commit": pushed_commit,
+            "campaign_schema_version": snapshot.control["campaign_schema_version"],
+            "campaign_status": snapshot.control["campaign_status"],
+            "canonical_authority_digest": _sha256(
+                canonical_json_bytes(vector.to_mapping())
+            ),
+            "canonical_project_ref": canonical_project_ref,
+            "campaign_project_ref": campaign_project_ref,
+            "source_blob_sha256": source_blob_sha256,
+            "administrative_evidence_ref": administrative_evidence_ref,
+            "administrative_closure_ref": administrative_closure_ref,
+            "administrative_closure_sha256": administrative_closure_sha256,
+        }
+        _validate_card11_binding(binding)
+        mappings = tuple(
+            CampaignFieldMapping(
+                source_pointer=item.source_pointer,
+                observation_pointer=(
+                    f"/card11_campaign_observer/control{item.source_pointer}"
+                ),
+                value_sha256=item.value_sha256,
+                semantic_role=item.semantic_role,
+                disposition=_card11_disposition(item.source_pointer),
+            )
+            for item in base.value.field_mappings
+        )
+        material = {
+            "compatibility_version": CARD11_CAMPAIGN_COMPATIBILITY_VERSION,
+            "source_class": "live_canonical",
+            "campaign_sha256": snapshot.campaign_sha256,
+            "protocol_sha256": snapshot.protocol_sha256,
+            "canonical_state_sha256": snapshot.canonical_snapshot.raw_sha256,
+            "control": deep_thaw(base.value.control),
+            "field_mappings": [item.to_mapping() for item in mappings],
+            "shadow_mission": deep_thaw(base.value.shadow_mission),
+            "mathematical_effect": "none",
+            "card11_binding": binding,
+            "canonical_effect": "none",
+            "coordination_effect": "none",
+        }
+        observation = CampaignObservation(
+            compatibility_version=CARD11_CAMPAIGN_COMPATIBILITY_VERSION,
+            source_class="live_canonical",
+            campaign_sha256=snapshot.campaign_sha256,
+            protocol_sha256=snapshot.protocol_sha256,
+            canonical_state_sha256=snapshot.canonical_snapshot.raw_sha256,
+            control=base.value.control,
+            field_mappings=mappings,
+            shadow_mission=base.value.shadow_mission,
+            digest_sha256=_sha256(canonical_json_bytes(material)),
+            card11_binding=binding,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        return _failure(
+            "campaign_compatibility_invalid",
+            "card11_binding",
+            str(exc),
+        )
+    return OperationResult(
+        value=observation,
+        metrics={
+            "mapped_leaf_count": len(mappings),
+            "unmapped_leaf_count": 0,
+            "undisposed_leaf_count": 0,
+        },
+    )
+
+
 def replay_campaign_observation(
     snapshot: LegacyCampaignSnapshot,
 ) -> OperationResult[CampaignObservation]:
@@ -463,10 +710,14 @@ def compare_campaign_observations(
     deltas = compare_json_pointer_delta(left.control, right.control)
     binding_deltas: list[Mapping[str, Any]] = []
     for key in (
+        "compatibility_version",
         "source_class",
         "campaign_sha256",
         "protocol_sha256",
         "canonical_state_sha256",
+        "canonical_effect",
+        "coordination_effect",
+        "mathematical_effect",
     ):
         if getattr(left, key) != getattr(right, key):
             binding_deltas.append(
@@ -480,6 +731,16 @@ def compare_campaign_observations(
                     "after": getattr(right, key),
                 }
             )
+    if left.card11_binding != right.card11_binding:
+        left_binding = deep_thaw(left.card11_binding or {})
+        right_binding = deep_thaw(right.card11_binding or {})
+        binding_deltas.extend(
+            {
+                **item.to_mapping(),
+                "pointer": f"/source_binding/card11_binding{item.pointer}",
+            }
+            for item in compare_json_pointer_delta(left_binding, right_binding)
+        )
     details = tuple(binding_deltas) + tuple(item.to_mapping() for item in deltas)
     changed_pointers = tuple(item["pointer"] for item in details)
     divergence = CampaignDivergence(

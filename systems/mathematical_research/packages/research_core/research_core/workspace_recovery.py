@@ -66,6 +66,7 @@ _RECOVERY_ISSUER_SECRET = os.urandom(32)
 BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TAKEOVER_UNSEAL_MARKER = ".takeover-unseal.json"
+_CARD11_MODE_SCHEMA_VERSION = 4
 
 
 class RecoveryError(RuntimeError):
@@ -685,6 +686,36 @@ def _sqlite_integrity(path: Path) -> None:
         raise RecoveryError("backup_sqlite_invalid", "SQLite integrity or foreign keys failed")
 
 
+def _store_mode_binding_from_metadata(
+    metadata: Any,
+    *,
+    schema_version: int,
+) -> tuple[str, int]:
+    """Read the integrity-bearing mode pair without inventing Card-11 state.
+
+    Schema targets before migration 4 predate both columns and have exactly one
+    legal historical interpretation.  Current images must persist both values;
+    a partial or missing current binding is corruption, not a defaulting case.
+    """
+
+    keys = set(metadata.keys())
+    mode_present = "operating_mode" in keys
+    version_present = "root_digest_version" in keys
+    if schema_version < _CARD11_MODE_SCHEMA_VERSION:
+        if mode_present or version_present:
+            raise RecoveryError(
+                "backup_store_binding_invalid",
+                "historical schema unexpectedly carries Card-11 mode columns",
+            )
+        return ("inactive_foundation", 1)
+    if not mode_present or not version_present:
+        raise RecoveryError(
+            "backup_store_binding_invalid",
+            "current schema lacks its explicit operating-mode binding",
+        )
+    return (str(metadata["operating_mode"]), int(metadata["root_digest_version"]))
+
+
 def _verify_sqlite_store_binding(
     path: Path,
     expected: StoreBinding,
@@ -752,11 +783,17 @@ def _verify_sqlite_store_binding(
             "backup_store_binding_invalid",
             "exported SQLite user_version differs from workspace metadata",
         )
+    operating_mode, root_digest_version = _store_mode_binding_from_metadata(
+        metadata,
+        schema_version=schema_version,
+    )
     actual = (
         str(metadata["project_id"]),
         str(metadata["root_identity"]),
         str(metadata["application_version"]),
         int(metadata["schema_version"]),
+        operating_mode,
+        root_digest_version,
         migration_digest,
         migration_history,
         migration_history_sha256,
@@ -778,6 +815,8 @@ def _verify_sqlite_store_binding(
         expected.root_identity,
         expected.application_version,
         expected.schema_version,
+        expected.operating_mode,
+        expected.root_digest_version,
         expected.migration_digest,
         expected.migration_history,
         expected.migration_history_sha256,
@@ -953,6 +992,8 @@ class StoreBinding:
     root_identity: str
     application_version: str
     schema_version: int
+    operating_mode: str
+    root_digest_version: int
     migration_digest: str
     migration_history: tuple[AppliedMigrationBinding, ...]
     migration_history_sha256: str
@@ -967,7 +1008,12 @@ class StoreBinding:
     integrity_report_sha256: str
 
     def __post_init__(self) -> None:
-        if not self.project_id or not self.application_version or not self.writer_lifecycle:
+        if (
+            not self.project_id
+            or not self.application_version
+            or not self.writer_lifecycle
+            or not self.operating_mode
+        ):
             raise ValueError("store binding text fields are required")
         _require_digest(self.root_identity, "root identity")
         _require_digest(self.project_root_digest, "project root digest")
@@ -980,6 +1026,7 @@ class StoreBinding:
             _require_digest(self.transition_head, "transition head")
         counters = (
             self.schema_version,
+            self.root_digest_version,
             self.writer_epoch_high_watermark,
             self.project_commit_id,
         )
@@ -987,10 +1034,18 @@ class StoreBinding:
             raise ValueError("store schema and project commit must be integers")
         if (
             self.schema_version < 1
+            or self.root_digest_version < 1
             or self.writer_epoch_high_watermark < 0
             or self.project_commit_id < 0
         ):
             raise ValueError("store schema and project commit are out of range")
+        if (self.operating_mode, self.root_digest_version) not in {
+            ("inactive_foundation", 1),
+            ("pre_cutover_observer", 2),
+        }:
+            raise ValueError(
+                "store operating mode and root-digest version are not an authorized pair"
+            )
         expected_versions = tuple(range(1, self.schema_version + 1))
         if tuple(item.version for item in self.migration_history) != expected_versions:
             raise ValueError("migration history must be contiguous through schema_version")
@@ -1014,6 +1069,8 @@ class StoreBinding:
             "root_identity": self.root_identity,
             "application_version": self.application_version,
             "schema_version": self.schema_version,
+            "operating_mode": self.operating_mode,
+            "root_digest_version": self.root_digest_version,
             "migration_digest": self.migration_digest,
             "migration_history": [item.to_payload() for item in self.migration_history],
             "migration_history_sha256": self.migration_history_sha256,
@@ -1131,6 +1188,8 @@ class BackupManifest:
         can be used.
         """
 
+        if self.store.operating_mode == "pre_cutover_observer":
+            return "inspection_only_card11_observer"
         if (
             self.store.current_writer_epoch is not None
             or self.store.writer_lifecycle == RecoveryLifecycle.ACTIVE.value
@@ -2051,6 +2110,8 @@ def _store_binding(
         root_identity=str(metadata["root_identity"]),
         application_version=str(metadata["application_version"]),
         schema_version=int(metadata["schema_version"]),
+        operating_mode=str(metadata["operating_mode"]),
+        root_digest_version=int(metadata["root_digest_version"]),
         migration_digest=history_set_digest,
         migration_history=history,
         migration_history_sha256=history_sha256,
@@ -2083,6 +2144,8 @@ def _store_binding(
         backup_report.root_digest,
         backup_report.transition_head_digest,
         backup_report.schema_version,
+        backup_report.operating_mode,
+        backup_report.root_digest_version,
     )
     snapshot_binding = (
         binding.project_id,
@@ -2093,6 +2156,8 @@ def _store_binding(
         binding.project_root_digest,
         binding.transition_head,
         binding.schema_version,
+        binding.operating_mode,
+        binding.root_digest_version,
     )
     if report_binding != snapshot_binding:
         raise RecoveryError(
@@ -2492,6 +2557,8 @@ def _manifest_from_payload(payload: Mapping[str, Any]) -> BackupManifest:
             "root_identity",
             "application_version",
             "schema_version",
+            "operating_mode",
+            "root_digest_version",
             "migration_digest",
             "migration_history",
             "migration_history_sha256",
@@ -3028,11 +3095,21 @@ def prepare_takeover(
     if restored.lifecycle is not RecoveryLifecycle.VERIFIED_READ_ONLY:
         raise RecoveryError("restore_not_verified_read_only", "takeover requires verified read-only restore")
     verify_restored_workspace(restored)
-    if restored.backup.manifest.takeover_classification == "inspection_only_active_writer":
+    classification = restored.backup.manifest.takeover_classification
+    if classification in {
+        "inspection_only_active_writer",
+        "inspection_only_card11_observer",
+    }:
+        reason = (
+            "Card-11 observer backups remain read-only inspection evidence and "
+            "cannot become takeover generations"
+            if classification == "inspection_only_card11_observer"
+            else "active-writer online backup is read-only inspection evidence; "
+            "takeover requires a quiesced generation with persisted fence Evidence"
+        )
         raise RecoveryError(
             "backup_inspection_only",
-            "active-writer online backup is read-only inspection evidence; "
-            "takeover requires a quiesced generation with persisted fence Evidence",
+            reason,
         )
     if restored.reconciliation.blocks_takeover:
         raise RecoveryError("external_effects_unresolved", "external effects remain unresolved")

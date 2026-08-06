@@ -49,7 +49,12 @@ from research_core.workspace_recovery import (  # noqa: E402
     verify_backup_set,
 )
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
-from research_core.workspace_schema import schema_object_digest  # noqa: E402
+from research_core.workspace_schema import (  # noqa: E402
+    APPLICATION_VERSION,
+    _iter_statements,
+    load_migrations,
+    schema_object_digest,
+)
 from research_core.workspace_store import (  # noqa: E402
     AuxiliaryTable,
     AuxiliaryWrite,
@@ -423,30 +428,72 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         connection = sqlite3.connect(database, isolation_level=None)
         connection.row_factory = sqlite3.Row
         try:
-            connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute("BEGIN EXCLUSIVE")
-            connection.execute(
-                "CREATE TABLE evidence_relation_v2 ("
-                "relation_id TEXT PRIMARY KEY, "
-                "source_evidence_id TEXT NOT NULL, "
-                "source_revision INTEGER NOT NULL, "
-                "target_evidence_id TEXT NOT NULL, "
-                "target_revision INTEGER NOT NULL, "
-                "relation_kind TEXT NOT NULL CHECK (relation_kind IN ("
-                "'successor', 'correction', 'reproduction', 'review', "
-                "'duplicate', 'dispute', 'consumer_use')), "
-                "scope_json TEXT NOT NULL, "
-                "FOREIGN KEY (source_evidence_id, source_revision) "
-                "REFERENCES evidence_item_revision(evidence_id, revision), "
-                "FOREIGN KEY (target_evidence_id, target_revision) "
-                "REFERENCES evidence_item_revision(evidence_id, revision))"
+            connection.execute("PRAGMA foreign_keys = OFF")
+            metadata_values = dict(
+                connection.execute(
+                    "SELECT singleton, project_id, application_version, "
+                    "schema_version, root_identity, lifecycle, "
+                    "canonical_authority_json, canonical_authority_digest, "
+                    "current_writer_epoch, current_project_commit, "
+                    "current_root_digest, transition_head_digest, created_at, "
+                    "updated_at FROM workspace_metadata WHERE singleton = 1"
+                ).fetchone()
             )
+            metadata_ddl = next(
+                statement
+                for statement in _iter_statements(load_migrations()[0].sql)
+                if statement.startswith("CREATE TABLE workspace_metadata ")
+            )
+            relation_rows = tuple(
+                dict(row)
+                for row in connection.execute(
+                    "SELECT relation_id, source_evidence_id, source_revision, "
+                    "target_evidence_id, target_revision, relation_kind, scope_json "
+                    "FROM evidence_relation ORDER BY relation_id"
+                )
+            )
+            relation_ddl = next(
+                statement
+                for statement in _iter_statements(load_migrations()[0].sql)
+                if statement.startswith("CREATE TABLE evidence_relation ")
+            )
+            connection.execute("BEGIN EXCLUSIVE")
+            connection.execute("DROP TABLE card11_campaign_observation")
+            connection.execute("DROP TABLE card11_activation_binding")
+            connection.execute("DROP TABLE card11_activation_record")
+            connection.execute("DROP TABLE card11_capability_consumption")
+            connection.execute("DROP TABLE workspace_metadata")
+            connection.execute(metadata_ddl)
+            metadata_columns = tuple(metadata_values)
             connection.execute(
-                "INSERT INTO evidence_relation_v2 SELECT * FROM evidence_relation"
+                "INSERT INTO workspace_metadata ("
+                + ", ".join(metadata_columns)
+                + ") VALUES ("
+                + ", ".join("?" for _ in metadata_columns)
+                + ")",
+                tuple(metadata_values[column] for column in metadata_columns),
             )
             connection.execute("DROP TABLE evidence_relation")
-            connection.execute(
-                "ALTER TABLE evidence_relation_v2 RENAME TO evidence_relation"
+            connection.execute(relation_ddl)
+            relation_columns = (
+                "relation_id",
+                "source_evidence_id",
+                "source_revision",
+                "target_evidence_id",
+                "target_revision",
+                "relation_kind",
+                "scope_json",
+            )
+            connection.executemany(
+                "INSERT INTO evidence_relation ("
+                + ", ".join(relation_columns)
+                + ") VALUES ("
+                + ", ".join("?" for _ in relation_columns)
+                + ")",
+                tuple(
+                    tuple(row[column] for column in relation_columns)
+                    for row in relation_rows
+                ),
             )
             if target_schema_version == 1:
                 connection.execute("DROP TABLE alert_acknowledgement")
@@ -462,6 +509,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             )
             connection.execute(f"PRAGMA user_version = {target_schema_version}")
             connection.execute("COMMIT")
+            connection.execute("PRAGMA foreign_keys = ON")
             object_sha256 = schema_object_digest(connection)
             metadata = connection.execute(
                 "SELECT * FROM workspace_metadata WHERE singleton = 1"
@@ -710,7 +758,46 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(after_rows, before_rows)
         self.assertIn("resolution_requirement", after_sql)
-        self.assertEqual(tuple(metadata), (3, "research-workspace-inactive-v2"))
+        self.assertEqual(tuple(metadata), (3, APPLICATION_VERSION))
+        self.assertEqual((backup.path / "workspace.sqlite3").read_bytes(), source_before)
+        self._assert_no_effect_state(result.artifact)
+
+    def test_v1_to_v2_remains_a_valid_explicit_historical_target(self) -> None:
+        backup = self._downgrade_backup_to_v1()
+        source_before = (backup.path / "workspace.sqlite3").read_bytes()
+        plan = prepare_offline_migration(
+            backup=backup,
+            target_schema_version=2,
+            lifecycle=RecoveryLifecycle.OFFLINE,
+        )
+
+        result = execute_offline_migration(
+            plan=plan,
+            backup=backup,
+            migration_id="v1-to-v2-historical-target",
+            actor="test.migration",
+        )
+
+        self.assertEqual(result.target_schema_version, 2)
+        self.assertEqual(result.migration_history_count, 2)
+        with closing(sqlite3.connect(result.database)) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM schema_migration").fetchone()[0],
+                2,
+            )
+            self.assertIsNotNone(
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name='migration_execution'"
+                ).fetchone()
+            )
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type='table' AND name='card11_activation_record'"
+                ).fetchone()
+            )
         self.assertEqual((backup.path / "workspace.sqlite3").read_bytes(), source_before)
         self._assert_no_effect_state(result.artifact)
 

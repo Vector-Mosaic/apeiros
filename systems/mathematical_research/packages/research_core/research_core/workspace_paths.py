@@ -8,13 +8,18 @@ a :class:`WorkspacePaths` value never creates a directory.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import re
+import secrets
 import stat
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Mapping
+from typing import Any, Mapping
+
+from .json_support import canonical_json_bytes
 
 
 class WorkspacePathError(ValueError):
@@ -37,6 +42,16 @@ _SYNC_COMPONENTS = frozenset(
 _URI_OR_NETWORK_PREFIX = re.compile(
     r"^(?:[a-z][a-z0-9+.-]*://|smb:|nfs:|afp:)", re.IGNORECASE
 )
+_ACTIVATION_OPERATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CARD11_PARENT_SUFFIX = PurePosixPath(
+    "VectorMosaic/mathematical_research/projects"
+)
+_CARD11_ROOT_SUFFIX = _CARD11_PARENT_SUFFIX / "riemann_hypothesis"
+_CARD11_CONTROL_SUFFIX = PurePosixPath(
+    "VectorMosaic/.control/mathematical_research/riemann_hypothesis"
+)
+_ATTESTATION_ISSUER = object()
+_ATTESTATION_SECRET = secrets.token_bytes(32)
 
 
 def _platform_family(platform_name: str | None) -> str:
@@ -186,6 +201,439 @@ def _physical_identity(path: Path) -> str:
     else:
         identity.update({"device": root_stat.st_dev, "inode": root_stat.st_ino})
     return hashlib.sha256(repr(sorted(identity.items())).encode("utf-8")).hexdigest()
+
+
+def _assert_plain_existing_chain(base: Path, target: Path, *, label: str) -> None:
+    try:
+        relative = target.relative_to(base)
+    except ValueError as exc:
+        raise WorkspacePathError(f"{label} escaped its trusted base") from exc
+    cursor = base
+    for component in relative.parts:
+        cursor = cursor / component
+        if cursor.exists() or cursor.is_symlink():
+            if _is_reparse_point(cursor) or not cursor.is_dir():
+                raise WorkspacePathError(
+                    f"{label} traverses a non-plain directory: {cursor.name}"
+                )
+
+
+def _utc_now() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _attestation_payload(values: Mapping[str, Any]) -> bytes:
+    return canonical_json_bytes(dict(values))
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class PrincipalAttestation:
+    """Process-local, OS-derived identity evidence for a Windows session.
+
+    This is deliberately distinct from caller-authored command principals.  It
+    contains safe identity strings only and never retains a token handle.
+    """
+
+    platform_family: str
+    host_name: str
+    principal_name: str
+    principal_sid: str
+    session_id: int
+    process_id: int
+    issued_at: str
+    _seal: str = field(repr=False, compare=False)
+
+    def __init__(
+        self,
+        *,
+        platform_family: str,
+        host_name: str,
+        principal_name: str,
+        principal_sid: str,
+        session_id: int,
+        process_id: int,
+        issued_at: str,
+        seal: str,
+        issuer: object,
+    ) -> None:
+        if issuer is not _ATTESTATION_ISSUER:
+            raise TypeError(
+                "PrincipalAttestation values are issued only by attest_current_principal"
+            )
+        object.__setattr__(self, "platform_family", platform_family)
+        object.__setattr__(self, "host_name", host_name)
+        object.__setattr__(self, "principal_name", principal_name)
+        object.__setattr__(self, "principal_sid", principal_sid)
+        object.__setattr__(self, "session_id", session_id)
+        object.__setattr__(self, "process_id", process_id)
+        object.__setattr__(self, "issued_at", issued_at)
+        object.__setattr__(self, "_seal", seal)
+
+    def to_safe_mapping(self) -> dict[str, str | int]:
+        return {
+            "platform_family": self.platform_family,
+            "host_name": self.host_name,
+            "principal_name": self.principal_name,
+            "principal_sid": self.principal_sid,
+            "session_id": self.session_id,
+            "process_id": self.process_id,
+            "issued_at": self.issued_at,
+        }
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(_attestation_payload(self.to_safe_mapping())).hexdigest()
+
+
+def verify_principal_attestation(attestation: PrincipalAttestation) -> None:
+    """Verify exact module issuance and binding to the current live process."""
+
+    if type(attestation) is not PrincipalAttestation:
+        raise WorkspacePathError("principal attestation has an invalid type")
+    expected = hmac.new(
+        _ATTESTATION_SECRET,
+        _attestation_payload(attestation.to_safe_mapping()),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(attestation._seal, expected):
+        raise WorkspacePathError("principal attestation seal is invalid")
+    if attestation.platform_family != "windows" or attestation.process_id != os.getpid():
+        raise WorkspacePathError("principal attestation is not bound to this process")
+
+
+def _windows_local_app_data_known_folder() -> Path:
+    """Resolve Local AppData through SHGetKnownFolderPath, never environment text."""
+
+    if os.name != "nt":
+        raise WorkspacePathError("trusted live workspace resolution requires Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class _Guid(ctypes.Structure):
+        _fields_ = (
+            ("data1", wintypes.DWORD),
+            ("data2", wintypes.WORD),
+            ("data3", wintypes.WORD),
+            ("data4", ctypes.c_ubyte * 8),
+        )
+
+    folder_id = _Guid(
+        0xF1B32785,
+        0x6FBA,
+        0x4FCF,
+        (ctypes.c_ubyte * 8)(0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91),
+    )
+    pointer = ctypes.c_wchar_p()
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    shell32.SHGetKnownFolderPath.argtypes = (
+        ctypes.POINTER(_Guid),
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        ctypes.POINTER(ctypes.c_wchar_p),
+    )
+    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = (ctypes.c_void_p,)
+    ole32.CoTaskMemFree.restype = None
+    result = shell32.SHGetKnownFolderPath(
+        ctypes.byref(folder_id), 0, None, ctypes.byref(pointer)
+    )
+    if result != 0 or not pointer.value:
+        raise WorkspacePathError(
+            f"trusted Local AppData Known Folder resolution failed: HRESULT 0x{result & 0xFFFFFFFF:08X}"
+        )
+    try:
+        return Path(pointer.value)
+    finally:
+        ole32.CoTaskMemFree(ctypes.cast(pointer, ctypes.c_void_p))
+
+
+def _windows_principal_material() -> dict[str, str | int]:
+    if os.name != "nt":
+        raise WorkspacePathError("principal attestation requires Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    host_buffer = ctypes.create_unicode_buffer(256)
+    host_size = wintypes.DWORD(len(host_buffer))
+    kernel32.GetComputerNameW.argtypes = (wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    kernel32.GetComputerNameW.restype = wintypes.BOOL
+    if not kernel32.GetComputerNameW(host_buffer, ctypes.byref(host_size)):
+        raise WorkspacePathError(
+            f"Windows host identity lookup failed: {ctypes.get_last_error()}"
+        )
+
+    user_buffer = ctypes.create_unicode_buffer(32768)
+    user_size = wintypes.DWORD(len(user_buffer))
+    advapi32.GetUserNameW.argtypes = (wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
+    advapi32.GetUserNameW.restype = wintypes.BOOL
+    if not advapi32.GetUserNameW(user_buffer, ctypes.byref(user_size)):
+        raise WorkspacePathError(
+            f"Windows principal-name lookup failed: {ctypes.get_last_error()}"
+        )
+
+    token = wintypes.HANDLE()
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    advapi32.OpenProcessToken.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    )
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token)
+    ):
+        raise WorkspacePathError(
+            f"Windows process-token lookup failed: {ctypes.get_last_error()}"
+        )
+    try:
+        needed = wintypes.DWORD()
+        advapi32.GetTokenInformation.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        )
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if needed.value == 0:
+            raise WorkspacePathError(
+                f"Windows token-user sizing failed: {ctypes.get_last_error()}"
+            )
+        token_user = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(
+            token, 1, token_user, needed, ctypes.byref(needed)
+        ):
+            raise WorkspacePathError(
+                f"Windows token-user lookup failed: {ctypes.get_last_error()}"
+            )
+
+        class _SidAndAttributes(ctypes.Structure):
+            _fields_ = (("sid", ctypes.c_void_p), ("attributes", wintypes.DWORD))
+
+        sid_pointer = ctypes.cast(
+            token_user, ctypes.POINTER(_SidAndAttributes)
+        ).contents.sid
+        sid_text = ctypes.c_wchar_p()
+        advapi32.ConvertSidToStringSidW.argtypes = (
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_wchar_p),
+        )
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+        if not advapi32.ConvertSidToStringSidW(sid_pointer, ctypes.byref(sid_text)):
+            raise WorkspacePathError(
+                f"Windows SID conversion failed: {ctypes.get_last_error()}"
+            )
+        try:
+            principal_sid = str(sid_text.value)
+        finally:
+            kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+            kernel32.LocalFree.restype = ctypes.c_void_p
+            kernel32.LocalFree(ctypes.cast(sid_text, ctypes.c_void_p))
+    finally:
+        kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(token)
+
+    session_id = wintypes.DWORD()
+    kernel32.ProcessIdToSessionId.argtypes = (
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
+    process_id = os.getpid()
+    if not kernel32.ProcessIdToSessionId(process_id, ctypes.byref(session_id)):
+        raise WorkspacePathError(
+            f"Windows session identity lookup failed: {ctypes.get_last_error()}"
+        )
+    return {
+        "host_name": host_buffer.value,
+        "principal_name": user_buffer.value,
+        "principal_sid": principal_sid,
+        "session_id": int(session_id.value),
+        "process_id": process_id,
+    }
+
+
+def _issue_principal_attestation(
+    material: Mapping[str, str | int],
+) -> PrincipalAttestation:
+    required = {
+        "host_name",
+        "principal_name",
+        "principal_sid",
+        "session_id",
+        "process_id",
+    }
+    if set(material) != required:
+        raise WorkspacePathError("principal material has an invalid shape")
+    for key in ("host_name", "principal_name", "principal_sid"):
+        if not isinstance(material[key], str) or not str(material[key]).strip():
+            raise WorkspacePathError(f"principal material {key} must be non-empty")
+    for key in ("session_id", "process_id"):
+        if isinstance(material[key], bool) or not isinstance(material[key], int):
+            raise WorkspacePathError(f"principal material {key} must be an integer")
+        if int(material[key]) < 0:
+            raise WorkspacePathError(f"principal material {key} cannot be negative")
+    if int(material["process_id"]) != os.getpid():
+        raise WorkspacePathError("principal material is not bound to this process")
+    values: dict[str, str | int] = {
+        "platform_family": "windows",
+        **material,
+        "issued_at": _utc_now(),
+    }
+    seal = hmac.new(
+        _ATTESTATION_SECRET,
+        _attestation_payload(values),
+        hashlib.sha256,
+    ).hexdigest()
+    return PrincipalAttestation(
+        platform_family="windows",
+        host_name=str(values["host_name"]),
+        principal_name=str(values["principal_name"]),
+        principal_sid=str(values["principal_sid"]),
+        session_id=int(values["session_id"]),
+        process_id=int(values["process_id"]),
+        issued_at=str(values["issued_at"]),
+        seal=seal,
+        issuer=_ATTESTATION_ISSUER,
+    )
+
+
+def attest_current_principal() -> PrincipalAttestation:
+    """Issue OS-derived identity evidence for the current Windows process."""
+
+    if _platform_family(None) != "windows" or os.name != "nt":
+        raise WorkspacePathError("principal attestation requires Windows")
+    return _issue_principal_attestation(_windows_principal_material())
+
+
+@dataclass(frozen=True, slots=True)
+class ActivationOperationPaths:
+    operation_id: str
+    root: Path
+    started: Path
+    closeout: Path
+
+
+@dataclass(frozen=True, slots=True)
+class ActivationControlPaths:
+    """Parent-scope operational paths; never a workspace-root registry."""
+
+    root: Path
+    activation_lock: Path
+    operations: Path
+
+    def for_operation(self, operation_id: str) -> ActivationOperationPaths:
+        if not isinstance(operation_id, str) or not _ACTIVATION_OPERATION_ID.fullmatch(
+            operation_id
+        ) or operation_id.endswith(".") or PureWindowsPath(operation_id).is_reserved():
+            raise WorkspacePathError("activation operation id is invalid")
+        operation_root = self.operations / operation_id
+        return ActivationOperationPaths(
+            operation_id=operation_id,
+            root=operation_root,
+            started=operation_root / "started.json",
+            closeout=operation_root / "closeout.json",
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedLiveWorkspacePaths:
+    """Point-in-time Card-11 path binding resolved from the Windows OS."""
+
+    known_folder_base: Path
+    known_folder_base_identity: str
+    parent_relative_suffix: str
+    root_relative_suffix: str
+    direct_parent: Path
+    direct_parent_identity: str | None
+    root_observed_absent: bool
+    workspace: "WorkspacePaths"
+    control: ActivationControlPaths
+
+
+def _trusted_live_workspace_paths_from_base(
+    known_folder_base: str | os.PathLike[str],
+) -> TrustedLiveWorkspacePaths:
+    base = validate_workspace_root(known_folder_base)
+    if not base.is_dir() or _is_reparse_point(base):
+        raise WorkspacePathError("trusted Local AppData base is not a plain directory")
+
+    direct_parent = base.joinpath(*_CARD11_PARENT_SUFFIX.parts)
+    root = base.joinpath(*_CARD11_ROOT_SUFFIX.parts)
+    control_root = validate_workspace_root(
+        base.joinpath(*_CARD11_CONTROL_SUFFIX.parts)
+    )
+    _assert_plain_existing_chain(base, direct_parent, label="Card-11 direct parent")
+    _assert_plain_existing_chain(base, control_root, label="Card-11 control path")
+    workspace = WorkspacePaths.from_root(root)
+    if direct_parent.exists() or direct_parent.is_symlink():
+        if _is_reparse_point(direct_parent) or not direct_parent.is_dir():
+            raise WorkspacePathError("Card-11 direct parent is not a plain directory")
+        direct_parent_identity: str | None = _physical_identity(direct_parent)
+    else:
+        direct_parent_identity = None
+    control = ActivationControlPaths(
+        root=control_root,
+        activation_lock=control_root / "activation.lock",
+        operations=control_root / "operations",
+    )
+    return TrustedLiveWorkspacePaths(
+        known_folder_base=base,
+        known_folder_base_identity=_physical_identity(base),
+        parent_relative_suffix=_CARD11_PARENT_SUFFIX.as_posix(),
+        root_relative_suffix=_CARD11_ROOT_SUFFIX.as_posix(),
+        direct_parent=direct_parent,
+        direct_parent_identity=direct_parent_identity,
+        root_observed_absent=not root.exists() and not root.is_symlink(),
+        workspace=workspace,
+        control=control,
+    )
+
+
+def resolve_trusted_live_workspace_paths() -> TrustedLiveWorkspacePaths:
+    """Resolve the fixed Card-11 live layout with no caller override."""
+
+    if _platform_family(None) != "windows" or os.name != "nt":
+        raise WorkspacePathError("trusted live workspace resolution requires Windows")
+    return _trusted_live_workspace_paths_from_base(
+        _windows_local_app_data_known_folder()
+    )
+
+
+def resolve_disposable_card11_workspace_paths(
+    disposable_base: str | os.PathLike[str],
+) -> TrustedLiveWorkspacePaths:
+    """Resolve the fixed Card-11 layout beneath one caller-owned test base.
+
+    This is the sole explicit-root seam admitted for inactive Card-11
+    qualification.  It preserves the live relative suffixes and all physical
+    path checks, but it never consults or aliases the Windows Local AppData
+    known folder.  Callers remain responsible for proving that the supplied
+    base is disposable and distinct from the live base before any mutation.
+    """
+
+    base = Path(disposable_base).expanduser().resolve(strict=True)
+    if not base.is_absolute() or not base.is_dir() or _is_reparse_point(base):
+        raise WorkspacePathError(
+            "Card-11 disposable qualification requires a plain existing base"
+        )
+    if os.name == "nt":
+        live_base = _windows_local_app_data_known_folder().resolve(strict=True)
+        if base == live_base:
+            raise WorkspacePathError(
+                "Card-11 disposable path seam cannot select the live known folder"
+            )
+    return _trusted_live_workspace_paths_from_base(base)
 
 
 @dataclass(frozen=True, slots=True)
