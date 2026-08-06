@@ -1283,16 +1283,20 @@ applicability require review. There is zero unexplained loss.
 3. implement and separately qualify the inactive Discovery-Fitness prerequisites
    against disposable roots without retroactively extending Cards 1-10;
 4. cross the **Workbench Activation Gate** only by explicit decision, creating
-   one project-owned live workbench while Campaign Contract v4 remains the sole
-   coordinator and Mission cannot dispatch;
+   one project-owned `pre_cutover_observer` workbench whose store permits only
+   the closed activation/compatibility mutation family; canonical mathematics
+   remains read-only, Campaign Contract v4 remains the sole coordinator,
+   Mission cannot dispatch, and the bounded writer epoch closes quiesced;
 5. cross the optional **Admission Pilot Gate** only with one honest Candidate,
    without blocking qualification when no Candidate exists, and with complete
    Evidence, independent review, an allowlisted delta, explicit authorization,
    and the incumbent whole-document canonical transaction;
 6. qualify the **Orchestration Cutover Gate** only after Campaign/Mission
    parity, exclusive-epoch mechanics, recovery/failback qualification,
+   the authenticated Workstation Attempt adapter, provider fencing/failback,
    nonsecret qualification mechanics, reusable historical regression cases,
-   and frozen one-shot blinded holdouts have separate categorical readbacks;
+   and frozen one-shot blinded holdouts under external custody have separate
+   categorical readbacks;
 7. cross that gate only by separate explicit approval, then run one bounded,
    preregistered RH Mission under the unchanged qualified configuration and stop
    for closeout readback;
@@ -1343,6 +1347,13 @@ command families from their named owners. Those commands cannot create Mission
 authorization, effective Mission Sessions, worker dispatch, or independent
 Strategy decisions. The incumbent canonical transaction remains the only
 mathematical writer.
+
+The persisted operating mode always narrows that pre-cutover family. Card 11's
+`pre_cutover_observer` mode admits only `activate_campaign_observer`, constrained
+quiesced writer release, and the exact fail-closed activation lifecycle command;
+post-quiescence backup and restore verification cannot mutate or resume the
+source. Later pre-cutover families require their own mode and authorization
+gate.
 
 Workstation Control owns concrete worker/provider Attempts, transport, retry,
 cancellation, provider state, raw telemetry, logs, and operational lifecycle.

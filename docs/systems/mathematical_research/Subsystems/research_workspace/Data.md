@@ -146,7 +146,7 @@ migration digest, project and transition heads, canonical binding, writer epoch
 and high-water mark, required Evidence closure, and integrity/restore evidence.
 Active-writer backups carry the immutable classification
 `inspection_only_active_writer`. Only a quiesced generation may proceed as far
-as takeover planning, and no Cards 1-10 path issues an activation permit.
+as takeover planning, and no Cards 1-10 path issues a `TakeoverPermit`.
 
 Restores and migrations are side-by-side recovery artifacts. They remain
 verified read-only and never become a selected live root. Migration artifacts

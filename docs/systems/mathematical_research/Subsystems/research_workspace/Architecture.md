@@ -78,16 +78,37 @@ unproved, dormant, superseded, duplicate, and no-result.
 
 ### State root
 
-Use one explicit `WorkspacePaths` configuration object. Its default root is:
+Use one explicit `WorkspacePaths` configuration object. Its displayed default
+root is:
 
 - Windows: `%LOCALAPPDATA%\VectorMosaic\mathematical_research\projects\riemann_hypothesis\`
 - Linux: `${XDG_STATE_HOME:-~/.local/state}/vector_mosaic/mathematical_research/projects/riemann_hypothesis/`
 
 Tests always provide a disposable temporary root. A future cataloged operator
-tool may supply an explicit override; no code infers a root from the current
+tool may supply an explicit root only for preview and disposable qualification;
+live activation resolves the Windows path through the trusted Known Folder API,
+not caller-supplied environment text, and accepts no override. The live permit
+binds the Known Folder base's physical identity, the exact relative parent/root
+suffix, the direct parent's identity or expected absence, and expected root
+absence. Under the held activation lease, provisioning creates any missing
+direct parent, re-resolves and binds its physical identity, and still proves the
+root absent before initialization. No code infers a root from the current
 working directory. Startup rejects roots inside a Git worktree, OneDrive,
 Dropbox, known sync/network locations, or `artifacts/**`. Persisted records use
 logical relative paths and typed IDs, never host-specific absolute paths.
+
+The same trusted Known Folder base contains one operational control directory:
+
+```text
+VectorMosaic/.control/mathematical_research/riemann_hypothesis/
+  activation.lock
+  operations/<operation-id>/started.json
+  operations/<operation-id>/closeout.json
+```
+
+This directory belongs to the shared kernel-lease and backup/recovery owners.
+It is not a workspace root, root registry, coordinator, or authority source;
+its append-only safe-metadata receipts only reconcile one exact activation.
 
 The root contains:
 
@@ -542,7 +563,7 @@ active is permanently classified inspection-only. A quiesced restore may
 prepare a takeover plan after internal checks and persisted fence Evidence, but
 Cards 1-10 have no independently verified external fence. Their confirmation
 path therefore fails with `takeover_external_fence_unavailable` and cannot mint
-an activation permit.
+a `TakeoverPermit`.
 
 One backup is a bound set: SQLite online-backup image, schema/application and
 writer epoch, project commit and transition head, canonical path/commit/digest,
@@ -602,10 +623,16 @@ project state is created.
 
 ### After Workbench Activation but before Orchestration Cutover
 
-Campaign v4 remains the sole coordinator. The workbench may record Branches,
-Strategy, Candidates, Evidence, operator state, and Campaign observation/replay.
-It cannot create effective Mission-authorized Sessions, write outbox launch
-intents, or dispatch. Campaign fields are not copied into the Mission ontology.
+Immediately after Card 11, Campaign v4 remains the sole coordinator and the
+`pre_cutover_observer` workspace contains only its activation binding, one
+Campaign compatibility observation, and the exact administrative closure. It
+contains no Branch, Strategy, Candidate, Context, Session, Attempt,
+reservation, inbox, or outbox record and cannot dispatch.
+
+Only a later separately authorized pre-cutover operating mode may record the
+broader Branch, Strategy, Candidate, ordinary Evidence, or operator families.
+It still cannot create effective Mission-authorized Sessions, write outbox
+launch intents, dispatch, or copy Campaign fields into the Mission ontology.
 
 Card-13 qualification may use disposable or shadow `mission_support` Sessions
 and counterfactual Strategy Evidence before cutover. Those Sessions have no
@@ -903,15 +930,326 @@ target; it neither edits nor extends the Cards-1-to-10 qualification receipt.
 
 ### Card 11 - Workbench Activation Gate, separately authorized
 
-- **Outcome:** create exactly one live project-owned workspace in verified
-  read-only mode, import only approved compatibility references, enable writer
-  under one epoch, and operate with Campaign v4 still sole coordinator.
+- **Outcome:** create exactly one live project-owned workspace in
+  `pre_cutover_observer` mode. The workspace is writable only through its sole
+  writer, while canonical mathematics is read-only and Campaign v4 remains the
+  sole coordinator. Import only the exact approved compatibility observation,
+  use one bounded writer epoch, and close that epoch quiesced. Recovery's
+  `verified_read_only` lifecycle remains a distinct sealed-restore state and is
+  never reused as the live-writer mode.
 - **Acceptance:** explicit reviewed plan/readback, restore point, no Mission
-  dispatch, no outbox launch, exact Strategy/portfolio mapping, collision
-  horizon and decision-bundle views, clean and ambiguous restart behavior,
-  operator comprehension, and rollback proven.
+  dispatch, no outbox launch, `strategy_record_count = 0`, exact canonical
+  program/portfolio source projection, collision-horizon and decision-bundle
+  views, clean and ambiguous restart behavior, operator comprehension, and
+  rollback proven.
 - **Stop:** any drift, unexplained import, competing writer, or authorization
   ambiguity.
+
+#### Card 11 authority and mode contract
+
+Card 11 changes storage availability, not mathematical or coordination
+authority. The three independent axes are:
+
+1. `research_state.json`, the Campaign-v4 slot, and the Research Protocol are
+   read-only, digest-bound source inputs reverified before and after activation;
+2. Campaign v4 remains the sole semantic coordinator and the workbench cannot
+   create an effective Mission-authorized Session or execution intent; and
+3. after provisioning initializes the store, authoritative source SQLite/CAS
+   application state may change only through one writer whose persisted,
+   integrity-bound operating mode is `pre_cutover_observer`.
+
+The operating mode is part of the workspace metadata, command authority,
+project-root digest, backup binding, restart verification, and activation
+readback. It is checked inside every authoritative transaction. A caller-side
+check, missing Attempt adapter, empty outbox, or package convention is not an
+acceptable substitute.
+
+Provisioning is one closed authorized operation under the activation lease.
+After initialization, the active Card-11 writer admits exactly three named
+commands: one research-data mutation, `activate_campaign_observer`; constrained
+`release_writer(lifecycle = quiesced)` after complete invariant checks; and
+`fail_card11_activation`, whose table ceiling is only writer/capability lifecycle
+and the failed/incomplete operation binding. The failure command cannot touch a
+research entity, Evidence/CAS byte, reservation, Attempt, inbox, or outbox.
+
+`activate_campaign_observer` deterministically derives the activation binding,
+one exact Campaign-v4 compatibility observation, and the minimum complete
+administrative closure from the sealed plan and source, and rejects any extra
+or missing member. It reuses the existing typed
+`CampaignObservation`, Evidence/CAS installation, provenance, and
+`ClosureManifest` owners; it does not add a second closure or direct-CAS path.
+
+No general Recovery command family is admitted. After quiescence, the existing
+backup/recovery owner may create and verify bound artifacts only; it cannot
+mutate the source store, select or resume a restore, or mint another writer.
+Mission, Branch, Strategy, Context, Session, Candidate, ordinary Evidence,
+Attempt, reservation, Admission, mutating operator, inbox/outbox, provider,
+publication, Campaign, and canonical command families are rejected. Ordinary
+Evidence reads and all sensitive bytes remain disabled; the sole imported
+source is the approved, tracked, pushed, nonsecret Campaign slot. Later cards
+must add a new explicit mode and authorization rather than silently widening
+this one.
+
+[Private operational or separate-project material omitted.]
+
+The live Card-11 root is the deterministic platform default from Section 4.
+An explicit root override remains test-only. No live-root registry or second
+selection mechanism is added. The first Windows activation is therefore bound
+to:
+
+```text
+%LOCALAPPDATA%\VectorMosaic\mathematical_research\projects\riemann_hypothesis\
+```
+
+Mathematical Research owns the SQLite/CAS data and the `WorkspaceStore` writer
+transaction. The coordinating Codex task owns semantic preparation and human
+readback. Workstation Control remains the future owner of Attempts and provider
+transport; Card 11 invokes neither.
+
+[Private operational or separate-project material omitted.]
+
+Workstation Control issues or verifies one approval-checkpoint capability bound
+to the exact Section-17 pre-activation packet. A raw or caller-authored approval
+reference is never proof. The Mathematical Research Card-11 activation
+authorizer validates that capability and the principal attestation, then issues
+the sole single-use, finite-expiry `Card11ActivationPermit`. The permit binds
+actor and role; host and trusted Known Folder base physical identities; exact
+relative parent/root suffix; direct-parent identity or expected absence; expected
+root absence; exact pushed source commit; canonical, Campaign, and protocol
+digests; approved command; compatibility-import manifest; retention and capacity
+policy; activation-plan digest; safe human-approval checkpoint reference; and
+expiry. Replay or cross-host, cross-path, cross-parent, cross-commit, stale,
+caller-created, or unapproved use fails. Persist only safe
+identity and approval references, never raw credentials, raw OS tokens, secret
+values, or approval content. `Card11ActivationPermit` and recovery's
+`TakeoverPermit` are non-substitutable.
+
+Cross-process exclusion reuses the kernel-backed lease primitive already owned
+by workspace migration execution. Generalize it once into a stable project,
+trusted-base-physical-identity, and logical-root-suffix keyed activation lease;
+do not add a second lock implementation or retain the migration-ID lock name.
+File existence is never authority. The lease is acquired before absent-root
+validation, is held through initialization, the one writer epoch,
+backup/restore verification, fresh-process restart, final readback, and post-
+effect recapture, and is released only after the activation operation has a
+terminal outcome.
+
+Before the store exists, atomic creation of the parent-scope `started` receipt
+consumes the verified `Card11ActivationPermit` and seals exactly one opaque,
+digest-bound provisioning grant. The grant binds the exact module-issued
+`HeldActivationLease` proof tied to the live locked descriptor, not a lease-ID
+string. It cannot be reminted from the consumed permit. During the same
+uninterrupted held-lease operation, the provisioning owner exchanges that grant
+exactly once for a one-use `ProvisioningCapability`; a crash or lease loss makes
+the grant unusable and leaves the operation incomplete pending a separately
+approved recovery/disposition plan. Under the lease, provisioning first creates
+or verifies the direct parent and binds its physical identity. The capability
+then binds the trusted base, logical root suffix, direct parent, expected root
+absence, project, operation, source digests, and expiry. Initialization consumes
+it, re-resolves `WorkspacePaths` after root creation, persists the newly created
+root's physical identity in the genesis transaction, and returns no generic
+writer authority.
+
+After initialization, the store issues one-command/one-use opaque capabilities
+only from the exact matching consumed-permit/grant/genesis chain, exact held-
+lease proof, created physical-root identity, operating mode, epoch, current
+lifecycle, source digests, and expiry.
+Their nonces are uniqueness-fenced against replay. Writer claim, each permitted
+source mutation, release, and fail-closed transition require the corresponding
+capability. A caller-created `WriterLease`, capability, approval reference, or
+lease-ID string cannot satisfy the store. The kernel lease serializes the whole
+operation; the store capabilities, epoch, and mode are the semantic fence.
+
+#### Crash-reconcilable activation records
+
+The backup/recovery owner uses the single parent-scope activation-control
+directory defined in Section 4; it is not a root registry or authority source.
+Under the held lease, atomic creation of the unique append-only `started`
+receipt consumes the permit ID and seals its sole one-use provisioning grant
+before root initialization. Store initialization then performs one genesis
+transaction that seals the same project, operation, permit, grant, parent
+identity, and newly created physical-root identity. These are ordered, crash-
+reconcilable writes, not a false cross-owner atomic transaction.
+
+Restart classifies every bootstrap pair exactly:
+
+- `started` with no root: incomplete and blocked; its grant cannot be exchanged
+  after process or lease loss and the permit cannot mint another;
+- a partial root: incomplete and blocked;
+- an initialized root with no exact genesis seal: incomplete and blocked;
+- exact matching `started` and genesis seal: eligible to continue only while
+  the same activation lease and permit chain remain valid; and
+- any mismatch or extra root: ambiguous and blocked.
+
+The final writer transaction appends an immutable `source_quiesced` record and
+releases epoch 1 to `quiesced` atomically. After backup, restore, fresh-process
+snapshot, and readback-body verification, the external backup/recovery owner
+atomically creates one terminal closeout receipt bound to that source record,
+snapshot, backup/restore set, and readback-body digest. Startup acceptance
+requires the exact genesis, `source_quiesced`, and `completed` closeout chain.
+Missing, `failed`, `incomplete`, or inconsistent closeout means blocked read-
+only. A crash never auto-retries, claims a writer, or treats a present root as
+accepted; a failed first root requires a fresh separately approved recovery/
+disposition plan.
+
+#### Approved compatibility observation and mapping
+
+Card 11 does not convert historical Campaigns into Branches and does not invent
+a live Strategy merely to populate a portfolio. One append-only,
+digest-bound Campaign observation records:
+
+- the exact repo-relative Campaign-v4 logical source path, pushed commit,
+  whole-file digest, schema, and status;
+- the exact Research Protocol path and digest;
+- the canonical authority-vector digest and project reference;
+- the complete field-disposition map, with every Campaign field classified as
+  projected, reference-only, or inapplicable in the idle variant;
+- the approved source-blob and administrative Evidence-closure bindings; and
+- `canonical_effect = none`, `coordination_effect = none`, and
+  `mathematical_effect = none`.
+
+The activation import set is exactly the current Campaign-slot source. The
+canonical state is bound by authority vector and is not copied into the CAS.
+No receipt directory, artifact tree, historical Campaign packet, restricted
+master, or unapproved source enters the live workspace.
+
+The initial mapping is exact and zero-inference:
+`strategy_record_count = 0`. The idle Campaign creates zero Branch, Strategy,
+Candidate, Context, Session, Attempt, reservation, inbox, and outbox records.
+Canonical proof programs and the active target remain read-only source
+projections with a program/portfolio digest, not workspace Strategy.
+The collision horizon and unresolved decision-bundle projection are rendered
+explicitly, including honest empty values, without storing a collision ledger,
+bundle, or queue.
+
+#### Activation, restart, backup, and rollback choreography
+
+Before any live mutation, the identical activation plan runs on three fresh
+disposable roots with no retry, receives independent review, and produces the
+Section-17 pre-activation authorization packet. That packet contains the safe
+no-action preview and all evidence available before live effect. Only a
+separately approved exact pre-activation packet may cross the live gate. The
+post-activation readback is a distinct artifact produced only after live
+closeout.
+
+The live operation is one bounded activation operation containing exactly one
+writer epoch:
+
+1. acquire the stable parent-scope activation lease;
+2. verify without consuming the approved `Card11ActivationPermit`, pushed
+   source, canonical authority vector, Campaign-v4 idle source, Research
+   Protocol, trusted absent default root, capacity policy, plan digest, and
+   import manifest;
+3. atomically create the unique parent-scope `started` receipt, consuming the
+   permit ID and sealing exactly one provisioning grant;
+4. exchange that grant once under the same live held lease, consume the
+   resulting `ProvisioningCapability`, initialize the root, and seal the
+   matching grant/genesis record in the bootstrap transaction;
+5. claim writer epoch 1 with its store-issued one-use capability in
+   `pre_cutover_observer` mode;
+6. run `activate_campaign_observer` and persist only the activation binding,
+   exact compatibility observation, and required administrative closure;
+7. derive the shared Campaign-owned zero-Mission research-control and operator
+   projections and prove every forbidden/launch-capable family has count zero;
+8. append `source_quiesced` and release epoch 1 to `quiesced` in the final
+   writer transaction;
+9. create and verify a bound backup and a side-by-side recovery
+   restore in the distinct `verified_read_only` lifecycle, and prove the
+   restore is neither selected nor resumed;
+10. reopen the source root from a fresh process, capture its atomic store
+    snapshot, and prove that snapshot is identical after another fresh-process
+    reopen;
+11. recapture canonical, Campaign, protocol, proof-status, provider, public,
+    and mathematical-effect evidence and compose the sealed activation-readback
+    body from all component digests; and
+12. atomically create the terminal `completed` closeout bound to that body,
+    assemble the final envelope from the exact body and terminal receipt,
+    release the activation lease, return the post-activation closeout packet,
+    and stop.
+
+Here, restart means a fresh process reopening persisted state; Card 11 creates
+no daemon or service. Ambiguous restart and rollback fault injection run only
+against disposable clones of the exact plan. The accepted live root is never
+deliberately corrupted to prove a test. A clean completed restart remains
+quiesced and zero-launch. An active, incomplete, stale, mismatched, or ambiguous
+restart enters blocked read-only state and requires a fresh human decision.
+
+There is no watcher, continuous synchronization, or automatic second epoch.
+Any later canonical, Campaign, protocol, pushed-commit, or plan-digest drift
+makes the observation and readback stale and blocks current use until a
+separately authorized mode/epoch decision.
+
+During an active epoch, Card-11 failure rejects new commands, revokes the
+capability through `fail_card11_activation`, drains to blocked read-only when
+safe, records the failed/incomplete operation, and never claims successful
+quiescence. Expiry blocks ordinary mutation but cannot block that exact
+fail-closed lifecycle command. After accepted quiescence no
+epoch exists to revoke: rollback fences the operator, verifies the source and
+artifact bindings, and preserves the root and complete restore-tested backup.
+Campaign v4 remains continuously authoritative. Rollback never deletes the
+root, selects a restored root, resumes work, calls takeover, or mints another
+writer. Restored-root selection and Campaign/Mission failback remain later
+separately authorized work.
+
+#### Retention and operator readback
+
+Card 11 performs no automatic Evidence deletion, physical CAS deletion, backup
+pruning, external replication, or provider storage. It retains the activation
+source, administrative closure, live root, parent-scope control receipts, and
+the complete restore-tested activation generation. Card 11 creates the first complete
+generation; the inherited multiple-generation invariant applies as future
+generations are separately authorized, and the last complete restore-tested set
+is never pruned. Any later retention or deletion capability requires its own
+authenticated authority and gate.
+
+The pre-activation packet authorizes an exact maximum root byte count, minimum
+free-space floor, and worst-case staging-plus-backup footprint. Capacity is
+checked before initialization and again before backup. Failure stops and records
+an incomplete operation; it never prunes, deletes, or silently weakens the bound.
+
+The store, not a direct SQL reader, issues one atomic workspace snapshot. It
+contains schema, mode, lifecycle, project commit/root/journal, created physical-
+root identity, writer current and high-water epochs, compatibility observation and closure digests,
+`strategy_record_count`, record counts for every launch-capable family, holds,
+alerts, and zero-launch reasons. The single shared control projection gains a
+Campaign-owned zero-Mission variant with `coordination_owner = campaign_v4`,
+`mission = none`, empty eligibility/topology, and mandatory zero-launch reasons;
+no second control projection or inert Mission is created.
+
+The existing `research_core` operator composition produces and seals one Card-11
+activation-readback body only after verifying that exact store snapshot together
+with typed source, principal/approval/permit, parent `started`, genesis, and
+`source_quiesced` records,
+program/portfolio, collision-horizon, decision-bundle, bound-backup/restore,
+filesystem capacity/byte-count, and external-effect attestations. The body binds
+every component digest and states exact canonical, Campaign, provider, public,
+and mathematical effects. The terminal `completed` closeout receipt then binds
+the body digest and quiesced source snapshot, and the final envelope contains
+both without a circular self-digest. It uses no direct SQL and has no scalar
+score.
+
+#### Card 11 implementation and qualification cards
+
+All cards below remain inactive on caller-supplied disposable roots until the
+last separately approved live-effect card:
+
+[Private operational or separate-project material omitted.]
+
+Card 11 fails if any forbidden family can write; compatibility persistence is
+not real; Campaign data becomes Mission/Branch/Strategy authority; canonical,
+Campaign, or protocol bytes change; principal, Workstation approval,
+`Card11ActivationPermit`, provisioning capability, held-lease proof, or store
+capability is forged, stale, reusable, unapproved, caller-created, or misbound;
+a consumed permit can mint another provisioning grant, or a grant survives
+process/lease loss or exchanges more than once;
+a mutating package call without its exact issued capability succeeds; a second
+root/writer succeeds; a bootstrap pair or closeout is absent, incomplete, or
+inconsistent; source drift remains unblocked; a capacity bound is exceeded or
+weakened; restart claims or resumes automatically; recovery
+`verified_read_only`, `TakeoverPermit`, and Card-11 activation authority are
+conflated; the writer cannot quiesce; the backup/restore set is incomplete; the
+operator cannot explain the readback; or any provider, public, Admission, or
+mathematical effect occurs.
 
 ### Card 12 - Admission Pilot Gate, separately authorized and candidate-driven
 

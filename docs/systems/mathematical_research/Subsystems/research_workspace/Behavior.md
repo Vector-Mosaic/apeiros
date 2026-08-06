@@ -145,7 +145,7 @@ never selects a live root or resumes a Mission. It may prepare a takeover plan
 only after internal verification, external-effect reconciliation, and a
 persisted writer-fence Evidence binding. Cards 1-10 still cannot prove that the
 old root is externally unable to write, so explicit confirmation always fails
-with `takeover_external_fence_unavailable` and no activation permit is issued.
+with `takeover_external_fence_unavailable` and no `TakeoverPermit` is issued.
 
 Offline migration executes only from an explicit verified backup and plan. A
 stable process/kernel lease excludes concurrent migration attempts. Each
