@@ -90,6 +90,14 @@ recovery/<readback-id>/
 SQLite, WAL, and SHM remain together. CAS staging and final installation must
 share the volume. No path is tracked in Git.
 
+Strict qualification masters and decryption material do not live under this
+state root. They remain outside every worker-readable repository, workspace,
+CAS mount, inherited transcript, and tool horizon under a separate authenticated
+custody boundary. Before authorized case-level reveal, the workspace stores only
+the required digests, exposure provenance, and proof-neutral Evidence handles.
+If that custody boundary is unavailable, the trial is recorded as
+`prompt_withheld` or unblinded and cannot satisfy a blinded capability gate.
+
 ### SQLite profile
 
 On every connection enforce `foreign_keys=ON`. Live writes use WAL,
@@ -138,6 +146,26 @@ actor/Session/Evidence where applicable, authorization binding, and immutable
 terminal history. Head changes occur only in the same project commit as their
 transition row.
 
+A target Strategy revision owns one progressive decision capsule containing the
+selected action, exact next-unit reference or exact no-unit reason, concise
+rationale, Evidence basis, decisive discriminator, expected decision
+consequence, stop or reconsideration condition, output contract, and exact
+Branch fingerprint. A redirect additionally names the exact successor target
+and changed leverage. Ordinary continuation authors only the selected unit;
+material alternatives and rejection bases are required only for qualification,
+portfolio rebalance, contested decisions, cursor change, or otherwise
+unreconstructable rationale. No-unit, qualification, rebalance, or contested
+decisions additionally author a bounded eligibility frontier. Context and
+Session bind the capsule digest. There is no WorkUnit identity or table.
+
+Mission owns an unresolved-decision-bundle ceiling. A Session uses exactly one
+closed function value: `branch_generation`, `construction`, `falsification`,
+`normalization`, `collision`, `source_work`, `review`, `recombination`,
+`synthesis`, `strategy_work`, `admission_preparation`, `qualification`, or
+`calibration`.
+`branch_work` and `mission_support` are mutually exclusive topologies, not
+Session functions.
+
 Retain every historical Mission, but enforce at most one effective active
 autonomous Mission for one project and coordination epoch. Draft, shadow,
 paused, closed, and historical Missions may coexist; none is another live
@@ -146,12 +174,16 @@ Sessions within its exact scope. Each Strategy revision binds exactly one
 Branch revision, and each Branch has one current project Strategy head and
 disposition; competing current dispositions fail atomically.
 
-Every Context binds the exact project baseline, proof-program revision (or an
-explicitly authorized no-program value), Branch revision, Strategy revision,
-Mission revision, and planned-Session revision/digest. Its Session binds those
-same exact revisions, the Context revision, and either every frozen Candidate
-revision under review or an explicit no-Candidate value. The project baseline
-includes the canonical revision/digest. A
+Every `branch_work` Context binds the exact project baseline, proof-program,
+Branch, Strategy, Mission, planned-Session, and ready-unit revisions/digests.
+Its Session binds the same tuple, the Context revision, and either every frozen
+Candidate revision under review or an explicit no-Candidate value. Every
+`mission_support` Context and Session instead binds the exact project baseline,
+Mission, support-function, and planned-Session revisions/digests plus explicit
+absent proof-program/Branch/Strategy/ready-unit owners. It may bind exact
+proof-program, Branch, or Candidate input references for source, review, or
+recombination work without making them owners. The
+project baseline includes the canonical revision/digest. A
 head advance in any bound identity makes the old pair historical or stale
 according to its declared invalidation rule; it never silently retargets it.
 
@@ -175,13 +207,21 @@ authorized disposition or mathematical transition.
 - `independence_disclosure` - model, prompt/Context exposure, method, sources,
   implementation, environment, and shared-intermediate correlation.
 - `evidence_relation` - successor, correction, reproduction, review,
-  duplication, dispute, and consumer-owned use edges.
+  duplication, dispute, resolution requirement, and consumer-owned use edges.
 - `closure_manifest` - typed root digest and exact transitive member set.
 - `deletion_directive` and `evidence_tombstone` - separately authorized
   security/legal deletion; inactive in the initial build except validation.
 
 Distinct reviews or executions may be distinct Evidence items sharing one
 Blob. Copying the same bytes between Git and CAS does not create another item.
+
+Target qualification subtypes use these same Evidence owners for immutable
+preregistration, counterfactual Strategy proposals, `as_of_decision_key`,
+`later_outcome_key`, answer-key verification, collision findings, independent
+review, exposure provenance, and qualification readback. Post-settlement
+resolution requirements are typed Evidence relations whose mathematical
+trigger is authored and whose mechanical status is derived. Qualification keys
+remain benchmark-local and have canonical effect `none`.
 
 ### Session accounting and cross-boundary records
 
@@ -241,6 +281,24 @@ Existing pure Gate-A functions remain reusable and source-class aware. The
 live schema is versioned separately from the immutable synthetic fixture; the
 fixture is not silently upgraded in place.
 
+The target adds one proof-neutral qualification controller inside the existing
+package boundary. It composes Mission, Context, Session, Evidence, Attempt, and
+writer APIs and binds configuration, manifest, arm, packet, exposure, custody,
+stage, eligible-set, and case-barrier digests. It is not a service, scheduler,
+truth ledger, Strategy owner, or separate validator entrypoint. A typed
+collision-Evidence constructor validates the closed identity values
+`literal_duplicate`, `suspected_nontrivial_equivalence`,
+`known_variant_within_declared_horizon`,
+`materially_distinct_within_declared_horizon`, and `unresolved`, while keeping
+`target_restatement` on the separate composition/circularity axis. Only
+`literal_duplicate` may enter the existing identity-resolution path.
+
+The target also adds one pure research-control projection reused by dispatch
+gating, operator views, and recovery, plus a typed
+`purported_complete_route` intake. That intake first preserves the artifact and
+then atomically persists the existing A1 hold; it validates packaging, not
+mathematical truth, and missing clerical enrichment cannot delay preservation.
+
 The first API is a Python package API used by tests and the coordinating Codex
 task. A public CLI, HTTP service, daemon, or GUI is not authorized. If an
 operator tool later becomes necessary, it must follow the repo tool handshake,
@@ -271,13 +329,20 @@ permit can commit.
 
 ### Context and Session creation
 
-Preallocate the Session ID and freeze its planned contract. In one transaction:
+Preallocate the Session ID and freeze its planned contract. Before reservation,
+validate the closed Session function, topology, selected ready-unit digest when
+`branch_work`, explicit absent owners when `mission_support`, and the derived
+unresolved-bundle ceiling. Broad generation fails closed at the ceiling while
+exact debt-clearing work remains eligible. In one transaction:
 
-1. validate Mission authorization and Strategy/Branch scope;
+1. validate Mission authorization and the topology-specific Strategy/Branch or
+   support-function scope;
 2. reserve worst-case Mission budget;
-3. validate the exact project baseline and proof-program revision;
+3. validate the exact project baseline and the topology-specific proof-program
+   revision or explicit no-program owner plus any exact input references;
 4. create the exact Context revision bound to the planned Session digest and
-   the Mission/Strategy/Branch/project/program revisions;
+   its topology-specific Mission/Strategy/Branch/project/program/ready-unit or
+   explicit-absence revisions;
 5. create the initial Session revision bound to that Context and the identical
    revision tuple;
 6. advance Mission control and the project commit; and
@@ -288,6 +353,13 @@ One Session has one role, one question, one Context, one output contract, one
 authorization, and one disposition. A pass, wave, or campaign display is a
 derived grouping of sibling Sessions. Synthesis or recombination is a successor
 Session when its role, question, Context, or output contract differs.
+
+Historical replay, known-mathematics qualification, and Card-13 shadow trials
+use `mission_support`. Any proposed Strategy choice is counterfactual Evidence,
+not a live transition. Each arm seals a pre-output next-unit selection before
+Attempt dispatch and a separate post-output disposition after that arm's output
+but before cross-arm comparison or master reveal. Card 14 may observe an actual
+Branch Strategy, but the qualification controller cannot copy or apply it.
 
 ### Execution envelope
 
@@ -343,6 +415,14 @@ Contexts, worker prompts, Admission, views, or normal backups. `artifacts/**`
 is never bulk imported. Historical sources/receipts are projected first and
 only explicitly selected, provenance-checked bytes may be sealed.
 
+For a strict qualification case, every arm is dispatched before the coordinator
+sees semantic output. Every arm's pre-output next-unit selection is already
+sealed; after execution, every arm seals worker output and a distinct post-output
+disposition before the coordinator, another arm, or the reviewer receives any
+result or master content. Master reveal is a later authorized disclosure event
+after the case-level barrier. Early reveal, cross-arm contamination, or
+unrecorded exposure invalidates the protocol for that configuration.
+
 ## 9. Operator controls and alerts
 
 The primary Codex task is the sole normal semantic control surface. The writer
@@ -368,7 +448,8 @@ capability stale.
 Derived operator views are:
 
 - **Now:** Mission, objective, current question, active Session functions,
-  meaningful change, alert state, consumption/ceiling, checkpoint, and exact RH
+  selected ready unit and rationale, meaningful change, unresolved-bundle
+  occupancy/ceiling, alert state, consumption/ceiling, checkpoint, and exact RH
   proof status;
 - **Attention:** open A1/A2/B before unbatched C;
 - **Digest:** daily and closeout survivor/falsifier/dormancy/no-inference and
@@ -379,6 +460,12 @@ Derived operator views are:
 Every view declares `authority_class = derived_read_only`, exact source
 revisions, generated time, redaction class, and freshness. There is no RH proof
 probability or completion percentage.
+
+The same projection distinguishes `ready_unallocated`, dormant, superseded,
+Mission hold, Session stop, and No-Result. `redirect` is presentation only: it
+resolves to continuation/reallocation for a stable Branch fingerprint or to the
+existing successor/supersession transition for a material change. It is never a
+stored lifecycle state.
 
 Alert types remain A1, A2, B, C, and D. For A1/A2/B, the source transaction
 persists the trigger, hold/fence, frozen closure, and immutable delivery intent
@@ -488,6 +575,12 @@ Evidence requires least-disclosure Context authorization and safe local
 readback. An unknown-visibility remote cannot receive sensitive canonical or
 Evidence material.
 
+Qualification custody additionally records curator, key verifier, decision-key
+reviewer, worker, coordinator, and adjudicator exposure relationships. No actor
+or Context may occupy incompatible roles for one case. Only master digests enter
+ordinary workspace closure before reveal; restricted bytes remain in the
+separate authenticated custody owner.
+
 ## 13. Compatibility and cutover
 
 ### Before Workbench Activation
@@ -501,6 +594,15 @@ Campaign v4 remains the sole coordinator. The workbench may record Branches,
 Strategy, Candidates, Evidence, operator state, and Campaign observation/replay.
 It cannot create effective Mission-authorized Sessions, write outbox launch
 intents, or dispatch. Campaign fields are not copied into the Mission ontology.
+
+Card-13 qualification may use disposable or shadow `mission_support` Sessions
+and counterfactual Strategy Evidence before cutover. Those Sessions have no
+effective Mission launch authority and cannot become Mission coordination. The
+primary qualification coordinator may submit only the fully preregistered arm
+set through the single Workstation-owned Attempt adapter on behalf of those
+Sessions. It cannot select successors, revise the arm set after semantic output,
+or create live Strategy. Nonsecret mechanics and dry runs complete before
+one-shot restricted holdouts are exposed.
 
 ### Admission Pilot
 
@@ -671,13 +773,35 @@ must not be described as making Locks 1-9 fully operational.
 applies only to the executable inactive scope at commit `0000000…`; deferred
 live clauses and Cards 11 and later are not qualified.
 
+### Pre-Card-11 inactive discovery-fitness prerequisites
+
+This is a new inactive/disposable checkpoint and does not retroactively extend
+Cards 1-10 or their receipt.
+
+- **Outcome:** implement the progressive Strategy/ready-unit schema,
+  topology-specific Context/Session binding, closed Session functions,
+  resolution-requirement Evidence, derived decision-bundle backpressure,
+  qualification and collision validation, shared research-control projection,
+  custody and case-barrier mechanism, representative operator/recovery goldens,
+  and typed A1 route intake.
+- **Corpus boundary:** freeze the corpus contract, selection rule, feasibility
+  checks, exposure provenance, and custody mechanism here. Actual restricted
+  masters freeze only immediately before Card 13 consumes them.
+- **Acceptance:** disposable roots only; migration parity; no live root,
+  Mission coordination, provider action, Campaign mutation, canonical effect,
+  benchmark result, or proof claim.
+- **Decision:** return a separate inactive qualification readback. Do not cross
+  Card 11 automatically.
+
 ### Card 11 - Workbench Activation Gate, separately authorized
 
 - **Outcome:** create exactly one live project-owned workspace in verified
   read-only mode, import only approved compatibility references, enable writer
   under one epoch, and operate with Campaign v4 still sole coordinator.
 - **Acceptance:** explicit reviewed plan/readback, restore point, no Mission
-  dispatch, no outbox launch, operator comprehension, rollback proven.
+  dispatch, no outbox launch, exact Strategy/portfolio mapping, collision
+  horizon and decision-bundle views, clean and ambiguous restart behavior,
+  operator comprehension, and rollback proven.
 - **Stop:** any drift, unexplained import, competing writer, or authorization
   ambiguity.
 
@@ -689,12 +813,14 @@ live clauses and Cards 11 and later are not qualified.
   objection resolved or blocking; full-proof cases stop for human discussion.
 - **Stop:** no honest Candidate, incomplete closure, conflict, stale baseline,
   or non-allowlisted effect.
+- **Ordering:** this optional candidate-driven gate waits or is skipped when no
+  honest Candidate exists. It does not block Card 13.
 
-### Card 13 - Orchestration Cutover qualification
+### Card 13 - Orchestration and Discovery-Fitness qualification
 
 [Private operational or separate-project material omitted.]
 
-### Card 14 - One bounded Mission activation, separately authorized
+### Card 14 - One bounded clean-room RH Mission, separately authorized
 
 [Private operational or separate-project material omitted.]
 
@@ -703,9 +829,12 @@ live clauses and Cards 11 and later are not qualified.
 - **Outcome:** permit only stepwise increases whose exact scope, concurrency,
   duration, provider, and ceilings are each covered by a fresh or still-valid
   human authorization and preceding readback.
-- **Acceptance:** the bounded Mission remains fully reconciled; every expansion
-  has a rollback/failback boundary, measured capacity evidence, and no weakening
-  of mathematical, Evidence, security, or alert invariants.
+- **Acceptance:** six noncompensating gates pass: operational qualification;
+  no hard epistemic-safety failure; mandatory blinded capability; reviewed live
+  bootstrap utility; no unresolved decision-reversing objection; and current
+  human authorization. The exact Card-13/14 configuration remains unchanged,
+  every expansion has a rollback/failback boundary, and no mathematical,
+  Evidence, security, or alert invariant weakens.
 - **Stop:** no automatic progression. Pause on any qualitative mechanism change,
   cost/retention uncertainty, control failure, or need for a new provider.
 
@@ -715,7 +844,9 @@ live clauses and Cards 11 and later are not qualified.
   materially different Runner search conditions and frozen output cards.
 - **Acceptance:** exact Session projection, sealed output ingestion, restart
   fencing by Mission epoch, no mathematical authority, no duplicate scheduler,
-  demonstrated incremental discovery value rather than worker count.
+  and one preregistered, independently reviewed, decision-relevant artifact
+  absent from the matched native comparator rather than worker count, output
+  volume, or agreement.
 - **Non-goal:** required Mission path or same-prompt fanout.
 
 ## 15. Coherence and acceptance matrix
@@ -739,6 +870,11 @@ layers are:
 - operator semantics and redaction tests;
 - Workstation contract tests with fake/inactive adapters;
 - integrated disposable-root scenario tests;
+- qualification custody, case-barrier, early-reveal, leakage, cross-arm,
+  unmatched-arm, omitted-no-result, holdout-replacement, configuration-drift,
+  always-pause, decision-usefulness, and Cards-13/14 identity tests;
+- decision-bundle saturation, shared projection, zero-launch recovery, and A1
+  intake tests;
 - existing `SYS-CI` and `SYS-FULL` preservation; and
 - explicit canonical-byte, Campaign-state, provider-effect, and proof-status
   non-mutation attestations.
@@ -757,6 +893,10 @@ Before each named activation gate, return one concise human-readable packet:
 - verification and independent-review results;
 - backup/restore/failback evidence;
 - unresolved risks and non-goals;
+- exact process-configuration hash plus separate protocol-validity, custody and
+  exposure, historical-regression, blinded-capability, matched-arm
+  interpretation, hard-safety, live-bootstrap-utility, and unresolved-objection
+  findings, with no scalar rollup;
 - exact mathematical and public effect (`none` unless an independently
   authorized Admission is the subject); and
 - safe no-action default.
@@ -768,7 +908,7 @@ Candidate.
 ## 18. Deferred decisions and reassessment triggers
 
 Deferred until their trigger: numeric busy/checkpoint/retention limits;
-encryption/key management; external notification transport; public operator
+general workspace encryption/key management; external notification transport; public operator
 CLI/UI/service; automatic context selection; distributed storage; PostgreSQL;
 bulk historical ingestion; automatic Evidence deletion; physical canonical
 state migration; publication machinery; and Protocol Runner fanout.
@@ -779,3 +919,8 @@ SQLite bounds fail under measured load, an external effect must occur inside a
 database transaction, Campaign and Mission must overlap, Workstation Control
 cannot own concrete Attempts, or any feature needs a second mathematical or
 Evidence authority.
+
+General workspace encryption remains deferred, but the separate authenticated
+or human custody required for strict blinded Card-13 use is a mandatory
+precondition, not a deferred convenience. Without it, blinded capability
+qualification is unavailable.

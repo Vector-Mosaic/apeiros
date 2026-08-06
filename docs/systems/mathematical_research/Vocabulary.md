@@ -44,13 +44,15 @@ cannot acquire mathematical effect through this document.
 
 ## Conceptual reading order
 
-The terms form three connected groups:
+The terms form four connected groups:
 
 1. **Mathematical authority:** Canonical Mathematical Item, Proof Program,
    Admission, Evidence Item, Exact Refutation, and No-Result.
 2. **Non-authoritative research work:** Discovery Branch, Strategy Item,
    Candidate, Context Manifest, Research Session, and Mission.
-3. **Incumbent coordination:** Native Research Campaign, whose current
+3. **Process qualification:** Discovery-Fitness Qualification, which evaluates
+   one exact research configuration without becoming mathematical authority.
+4. **Incumbent coordination:** Native Research Campaign, whose current
    Campaign-v4 authority remains distinct from the accepted Mission model.
 
 ## Canonical terms
@@ -306,10 +308,13 @@ Branches remains deferred. No automatic conversion is authorized.
 identity of a research question and from mathematical truth.
 
 **Definition and scope.** A Strategy Item is the non-authoritative owner of the
-current allocation, Construction Cursor, active/dormant/superseded attention
-state, opportunity-cost judgment, budget, continuation, pause, revival, and
+current allocation, Construction Cursor, `active`, `ready_unallocated`,
+`dormant`, or `superseded` attention state, opportunity-cost judgment, budget, continuation,
+pause, revival, and
 successor decision for exactly one Discovery Branch. **Strategy** is a
-controlled shorthand in the workbench context.
+controlled shorthand in the workbench context. When work is selected, Strategy
+also owns one typed ready-unit capsule; downstream Context, Session, dispatch,
+and views bind its digest rather than reauthoring its meaning.
 
 **Truth and non-claim boundary.** Strategy cannot define or change a Branch's
 mathematical content, canonical verdict, admitted applicability, or proof
@@ -321,6 +326,11 @@ not the older mathematics's truth.
 Strategy owns attention. A Certified Frontier derives from canonical program
 state; a Construction Cursor is Strategy focus. Mission supplies authorization
 and ceilings but does not replace Strategy's branch-relative decision.
+`ready_unallocated` means an eligible unit exists but lacks current authority or
+capacity; it is not dormancy or No-Result. Incumbent `open_unallocated` maps
+one-way to this target meaning and never coexists as a second state. `redirect`
+is only a derived label for continuation/reallocation or an existing linked
+successor/supersession transition; it is not a lifecycle state.
 
 **Applying owners.** [Architecture](Architecture.md) owns portfolio,
 continuation, dormancy, revival, and supersession meaning.
@@ -413,10 +423,13 @@ mathematical meaning, operational execution, and retries in their correct
 owners.
 
 **Definition and scope.** A Research Session is one bounded assignment with one
-role, exact question, authorization, Context, output contract, disclosures,
-outputs, Evidence references, outcome, disposition, and once-settled semantic
-resource aggregate. **Session** is a controlled shorthand within Mathematical
-Research.
+closed function, role, exact question, authorization, Context, output contract,
+disclosures, outputs, Evidence references, outcome, disposition, and
+once-settled semantic resource aggregate. `branch_work` binds one Branch,
+Strategy, and ready unit. `mission_support` binds an authorized support function
+and explicitly has no owning Branch, Strategy, or ready unit, while permitting
+exact Program, Branch, or Candidate input references. **Session** is a controlled
+shorthand within Mathematical Research.
 
 **Truth and non-claim boundary.** A Session and everything it produces are
 non-authoritative until exact mathematics crosses Admission. Session completion,
@@ -425,9 +438,9 @@ canonical verdict. A worker run is not a mathematical route merely because it
 executed, and an ordinary interactive subagent call is not retroactively a
 persisted Research Session or recoverable Attempt.
 
-**Distinctions and relationships.** A Session performs one assignment against
-a Branch or Candidate. Multiple operational retries remain one Session only
-when the semantic contract is byte-identical. Workstation Control owns
+**Distinctions and relationships.** A Session performs one branch-relative or
+Mission-support assignment. Multiple operational retries remain one Session
+only when the semantic contract is byte-identical. Workstation Control owns
 concrete **Attempt** identity, transport, retry, cancellation, provider state,
 raw telemetry, and execution receipts; Mathematical Research owns only the
 Session's semantic attribution and exactly-once settlement.
@@ -483,6 +496,50 @@ qualification and activation truth.
 authenticated actors, notification transport, numerical operating ceilings,
 and activation remain subject to their separately authorized gates.
 
+### Discovery-Fitness Qualification
+
+**Purpose.** Determine whether one exact research-process configuration is safe
+and demonstrates its preregistered bounded capabilities without converting
+process evidence into proof or rewarding mere activity.
+
+**Definition and scope.** A Discovery-Fitness Qualification is a versioned,
+categorical evaluation of one exact process configuration, including its Context
+profiles, model/provider and tool profile, budgets, Strategy handling, review
+protocol, corpus, and configuration digest. It separates protocol validity,
+hard safety, mandatory capability, historical regression, matched-arm
+interpretation, live-bootstrap utility, and unresolved objections. Generator
+output and Strategy handling are assessed separately.
+
+**Truth and non-claim boundary.** Qualification is Evidence with canonical
+effect `none`. It cannot establish RH, mathematical truth, proof progress or
+probability, global novelty or exhaustion, permanent process superiority,
+generalization to another configuration, cognitive independence, or automatic
+activation. Historical replay, blinded known mathematics, matched Context arms,
+and a live RH bootstrap retain different evidentiary meanings and cannot be
+pooled into a scalar score.
+
+**Distinctions and relationships.** Qualification ordinarily uses
+`mission_support` Sessions and existing Mission, Context, Evidence, review, and
+human-gate owners. Historical or benchmark Strategy choices are counterfactual
+Evidence, not live Strategy transitions. A bounded live RH bootstrap may
+observe actual `branch_work` Strategy revisions but cannot copy, apply, or
+become Strategy or Admission authority. The curator is a Session role, not an authority. Strict
+blinding requires access-controlled custody outside every worker-readable
+repository, workspace, inherited transcript, and tool horizon; prompt omission
+alone is not strict blinding.
+
+**Applying owners.** [Architecture](Architecture.md) owns constitutional
+meaning, evidence-family limits, external-leverage triggers, and anti-gaming.
+The [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
+owns the unimplemented controller, custody, binding, and staged-activation
+target. [Status](Status.md) and the
+[workspace Status](Subsystems/research_workspace/Status.md) own current
+implementation and authorization truth.
+
+**Intentionally deferred.** No qualification controller, corpus, restricted
+master, live Mission, provider dispatch, Cards 11-15 gate, or expansion is made
+current by this term.
+
 ### Native Research Campaign
 
 **Purpose.** Name the incumbent bounded coordination mechanism accurately and
@@ -535,8 +592,9 @@ entries at this assessment:
 - Attempt remains owned by Workstation Control; Mathematical Research records
   only the Session-relative semantic boundary.
 - activation-gate names, Campaign schema fields, verdict and evidence-grade
-  enums, implementation classes, and storage families remain with Architecture,
-  Contracts, Data, and Operations.
+  enums, ready-unit capsules, decision bundles, qualification recommendations,
+  collision enums, A1 intake signals, implementation classes, and storage
+  families remain with Architecture, Contracts, Data, and Operations.
 - RH-specific objects and claims, including `h`, `L`, `m_n`, `B0`, `B1`,
   `T-001`, Hankel ladders, Stieltjes conditions, Campaign IDs, and `C-*` or
   `CE-*` records, remain theorem-project mathematics rather than system

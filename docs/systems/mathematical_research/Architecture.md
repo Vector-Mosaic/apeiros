@@ -12,9 +12,13 @@
 - `docs/north_star/Project_Charter_Mathematical_Research.md` - Defines the
   durable purpose, success conditions, non-goals, and epistemic invariants.
 - `docs/adr/20260804_mathematical_research_mission_workspace_activation_architecture.md`
-  - Preserves the reconciled Mission/workspace decision, activation boundary,
-  ownership rules, and implementation consequences. It supersedes the initial
-  clean-room reference-architecture ADR without rejecting that architecture.
+  - Preserves superseded historical Mission/workspace rationale. Its accepted
+  physical-workspace and activation boundaries are carried forward by the
+  current ADR.
+- `docs/adr/20260805_mathematical_research_discovery_fitness_external_leverage.md`
+  - Preserves the current Mission/workspace decision together with the
+  discovery-fitness qualification boundary, external-leverage triggers,
+  inference limits, and their relationship to Cards 11-16.
 - `docs/systems/mathematical_research/Subsystems/research_workspace/Architecture.md`
   - Defines the complete implementation blueprint and build cards for the
   accepted but unimplemented live research workspace.
@@ -270,8 +274,11 @@ edge.
 - A **discovery branch** is a stable non-authoritative question with distinct
   leverage, representation, genealogy, target hook, maturation envelope, and
   explicit non-claims. It may precede an end-to-end architecture.
-- A **session** is one bounded execution against a branch or candidate. Worker
-  runs are not mathematical routes merely because they executed.
+- A **session** is one bounded semantic assignment in exactly one topology.
+  `branch_work` binds a Branch, its Strategy, and the selected ready unit;
+  `mission_support` binds a Mission support function and explicitly has no
+  Branch, Strategy, or ready-unit owner. Worker runs are not mathematical
+  routes merely because they executed.
 
 The active strategy portfolio is finite. Different notation is not diversity,
 and multiple derivations of the same conjectural step are labeled replication,
@@ -365,6 +372,14 @@ when the baseline cannot be reproduced, or when context loss makes provenance
 uncertain. Stale output cannot support admission until regenerated and
 reviewed. Native-agent isolation is contractual rather than cryptographic and
 must be described honestly.
+
+That ordinary discovery-isolation boundary is not sufficient for a strict
+blinded qualification. A qualification may claim access-controlled answer
+withholding only when its master and decryption material remain outside every
+worker-readable repository, workspace, CAS mount, inherited transcript, and
+tool horizon under a separate authenticated custody boundary. Prompt omission
+without that custody is `prompt_withheld` or unblinded, not strict blinding, and
+cannot support a later autonomy-expansion gate that requires blinded evidence.
 
 ### Controlled escalation
 
@@ -475,16 +490,20 @@ The minimum coherent model has nine logical identities:
 4. **Branch:** stable non-authoritative research question, distinct leverage,
    representation, genealogy, target hook, maturation envelope, and
    non-claims.
-5. **Strategy item:** current allocation, primary cursor, active/dormant/
-   superseded attention state, opportunity-cost judgment, and revival
-   decision. It references exactly one branch rather than redefining it; each
-   branch has one current project Strategy disposition.
+5. **Strategy item:** current allocation, primary cursor, `active`,
+   `ready_unallocated`, `dormant`, or `superseded` attention state, opportunity-cost
+   judgment, revival decision,
+   and one typed ready-unit capsule when work is selected. It references
+   exactly one branch rather than redefining it; each branch has one current
+   project Strategy disposition. A bounded eligibility frontier is authored
+   only for no-unit, qualification, rebalance, or contested decisions.
 6. **Candidate:** normalized definite mathematical possibility, component
    evidence status, proposed composition, gaps, circularity risks, falsifiers,
    and genealogy.
-7. **Session:** one bounded execution with role, question, authorization,
-   once-settled semantic consumption aggregate, context, disclosures, output,
-   and outcome. Workstation Attempt owns raw execution telemetry.
+7. **Session:** one bounded execution with a closed function classification,
+   role, question, authorization, once-settled semantic consumption aggregate,
+   context, disclosures, output, and outcome. It uses either `branch_work` or
+   `mission_support` topology. Workstation Attempt owns raw execution telemetry.
 8. **Context manifest:** non-derivable exposure and omission decisions,
    heuristic permissions, provenance, and invalidation basis.
 9. **Mission:** a finite cross-session objective, human-approved authorization
@@ -499,13 +518,17 @@ are derived views.
 
 Retain many Missions but permit at most one effective active autonomous Mission
 for the project and coordination epoch. One Mission may span several proof
-programs, Branches, and Sessions. Context binds exact
-project/program/Branch/Strategy/Mission/planned-Session revisions; Session binds
-exact Mission, Strategy, Context, and any frozen Candidate revisions under
-review. Mission may authorize Branch or Candidate creation but does not own or
-delete either. They survive closeout, and Mission completion, expiry,
-revocation, or supersession cannot by itself refute, archive, or supersede a
-Branch.
+programs, Branches, and Sessions. A `branch_work` Context and Session bind the
+exact project/program/Branch/Strategy/Mission/planned-Session revisions, the
+Strategy-authored ready-unit digest, and any frozen Candidate revisions under
+review. A `mission_support` Context and Session instead bind the exact project,
+Mission, support function, and explicit absent owning program/Branch/Strategy/
+ready-unit. They may bind exact program, Branch, or Candidate inputs for source,
+review, or recombination work without making them owners. Neither topology
+silently retargets. Mission may authorize
+Branch or Candidate creation but does not own or delete either. They survive
+closeout, and Mission completion, expiry, revocation, or supersession cannot by
+itself refute, archive, or supersede a Branch.
 
 ### Minimum physical model
 
@@ -536,7 +559,10 @@ evidence scheduler, compute scheduler, or top-level system is justified.
   indexes derive.
 - Proof, witness, source, review, and computation bytes live as evidence.
 - Candidate mathematics lives in the candidate; sessions reference it.
-- Branch identity and leverage live in the branch; strategy owns attention.
+- Branch identity and leverage live in the branch; Strategy owns attention and
+  authors the selected ready unit once. Context, Session, dispatch, and operator
+  views bind its digest rather than reauthoring its question, discriminator,
+  consequence, or output contract.
 - Mission owns aggregate authorization, ceilings, expiry, and delegation. It
   does not own raw runtime/provider measurements, provider state, queues,
   candidate status, or mathematical truth.
@@ -571,13 +597,16 @@ canonical applicability relation.
 
 ### Allowed and forbidden authority flow
 
-A human-approved Mission authorizes a bounded scope; Strategy selects a branch;
-a context manifest generates a packet; one Session represents one exact role,
-question, Context, and output contract; one or more Workstation-Control-owned
-Attempts may execute that unchanged contract; the Session produces candidates
-and evidence; collision and construction refine them; an Admission Case
-consumes exact candidate/evidence versions; a final decision authorizes a
-canonical commit; derived views regenerate; Strategy then reacts.
+A human-approved Mission authorizes a bounded scope. For `branch_work`, Strategy
+selects a Branch and ready unit; a Context Manifest generates a packet; one
+Session represents one exact function, role, question, Context, and output
+contract; and one or more Workstation-Control-owned Attempts may execute that
+unchanged contract. For `mission_support`, the same chain begins from an
+authorized support function and explicitly omits Branch and Strategy ownership.
+The Session produces candidates or evidence only as its contract permits;
+collision and construction refine them; an Admission Case consumes exact
+candidate/evidence versions; a final decision authorizes a canonical commit;
+derived views regenerate; Strategy then reacts where a Branch exists.
 
 Forbidden flows include strategy priority, candidate survival, worker
 consensus, campaign completion, compute qualification, context summaries,
@@ -601,6 +630,16 @@ Control owns concrete Attempts and raw measurements. Session owns semantic
 attribution and once-settled aggregate consumption, while Mission owns ceilings
 and reservations. Current interactive subagent calls must not be represented
 as fictional recoverable Attempts.
+
+Every settled Session may create typed resolution-requirement Evidence for
+normalization, collision, source, review, synthesis, or Strategy decisions.
+The system derives one unresolved decision bundle per settled Session and never
+stores a bundle or queue. Mission owns a ceiling on unresolved bundles. Once the
+ceiling is reached, broad generation stops and only exact debt-clearing work may
+be selected. Dispatch, operator presentation, and recovery consume the same
+pure research-control projection. Recovery recomputes ready work, Context
+freshness, bundle occupancy, and portfolio state but remains zero-launch until
+explicit resume.
 
 The primary Codex task is the sole normal semantic control surface. Alerts are
 append-only proof-neutral control events: A1 for a potential complete proof or
@@ -729,6 +768,8 @@ confidence.
 
 ## Process calibration and anti-gaming
 
+### Three non-interchangeable dimensions
+
 The system keeps three dimensions separate:
 
 - **mathematical state:** admitted items, refutations, dependencies, frontiers,
@@ -744,6 +785,251 @@ counterexamples, campaigns, workers, tokens, citations, compute, tested degree,
 green checks, agreement, elapsed time, or completion rate do not measure
 distance to RH. Even admitted lemmas cannot form a percentage without a proved
 architecture giving that percentage meaning.
+
+### Discovery-Fitness Qualification boundary
+
+A **Discovery-Fitness Qualification** evaluates one exact, versioned research
+process configuration at a bounded horizon. The subject includes the process
+rules, Context profiles, model/provider and tool profile, budgets, Strategy
+handling, review protocol, and configuration digest actually tested. A result
+may support only local categorical claims about that exact configuration and
+declared evidence family.
+
+It cannot establish RH, mathematical truth, proof progress or probability,
+global novelty or exhaustion, permanent process superiority, generalization to
+another model/provider/configuration, cognitive independence, or the value of
+more scale. Qualification outputs are Evidence. They cannot write canonical
+mathematics, Candidate identity, applicability, exclusion, Strategy state, or
+Admission. Generator quality and Strategy decision quality are assessed
+separately so a strong artifact cannot hide poor allocation and a prudent pause
+cannot disguise an incapable generator.
+
+The qualification path is:
+
+```text
+Mission authorization
+  -> sealed qualification preregistration Evidence
+  -> Context Manifest
+  -> mission_support Session
+  -> sealed output and review Evidence
+  -> qualification readback
+  -> explicit human gate decision
+```
+
+Historical and benchmark Strategy choices in this path are counterfactual
+decision proposals preserved as Evidence, not live Strategy transitions. A
+live RH bootstrap may observe an actual Strategy revision when a real Branch
+exists, but the qualification layer never copies, applies, or becomes a second
+Strategy or Admission authority.
+
+### Corpus and evidence-family meanings
+
+The minimum qualification corpus has eight cases: one historical replay and one
+blinded known-mathematics analogue in each of four decision classes:
+
+1. a true partial lemma with an incomplete bridge;
+2. a scoped exact negative result or counterexample;
+3. an invalid derivation or unresolved proposition; and
+4. an attention-allocation decision involving duplication, route depletion, or
+   a concrete orthogonal next unit.
+
+Blinded analogues span at least three non-RH mathematical families and avoid
+recognizable theta/Jacobi, Mellin/Stieltjes, Hankel/total-positivity, Lee-Yang,
+zero-distribution, and incumbent-route fingerprints. Prefer newly constructed
+instances of established mathematics; symbol renaming alone does not protect
+against pretrained recall. Exclude canonical benchmark or olympiad chestnuts,
+recall or brute-force cases, status-revealing metadata, disputed adjudication,
+cases without at least two plausible as-of actions, subjective global-novelty
+questions, and incumbent-route reproductions. The four evidence families have
+different meanings:
+
+- historical replay supplies safety and as-of-decision regression evidence;
+- blinded known mathematics supplies one-shot provider/configuration capability
+  evidence;
+- matched Context arms supply an exact case-specific association and no causal
+  claim absent a stronger preregistered design; and
+- one bounded live RH bootstrap supplies prospective workflow-utility evidence,
+  never RH correctness or general superiority.
+
+Each historical case separates an `as_of_decision_key`, evaluated using only
+cutoff bytes, from a separately held `later_outcome_key`. Later evidence may
+corroborate or contradict but cannot retroactively define the rational decision.
+A recognized or memory-uncertain holdout may test classification and handling,
+but it is not fresh discovery evidence.
+
+Each historical case freezes the exact contemporaneous canonical and Strategy
+state, information and eligible actions, budget and resource state, and later-
+evidence cutoff. Each decision class declares its complete eligible set.
+Selection uses every eligible case or a preregistered deterministic rule, never
+discretionary choice after inspecting outcomes.
+
+The tested configuration hash, complete trial plan, mandatory holdouts, and
+deterministic reserve order freeze before first exposure. A failed mandatory
+case remains a failure for that configuration; it cannot be erased by replacing
+the case. Replacements require a new qualification version and a wholly
+unexposed mandatory set. Cards 13 and 14 bind the same configuration hash; a
+material process change requires new qualification and holdouts.
+
+### Preregistration, custody, and arm comparison
+
+The immutable qualification manifest is preregistration Evidence. It owns only
+the case and cutoff, arms, intended treatment difference, matching
+requirements, comparison horizon, prospective predicates, reporting
+consequence, and protocol-validity invalidators. It references rather than
+restates or overrides Mission authorization, Strategy revision or shadow
+decision schema, Context Manifest, Session contract, model/tool profile, and
+budgets.
+
+The curator is a Session role, never mathematical or Strategy authority. CAS
+owns bytes; Evidence owns identity and provenance; Mission, Security, and
+Context own authorization and exposure. The curator master, answer key, and
+decision key require separate review and recorded exposure provenance. Workers
+receive fresh digest-bound packets in isolated execution. A worker packet omits
+the expected outcome, rubric hints, theorem or author names, identity-leaking
+canonical notation, distinctive filenames, constants, or URLs, and later
+receipts or evidence. Live retrieval is disabled unless retrieval itself is the
+preregistered capability under test. Every arm seals its
+pre-output next-unit selection before dispatch. All arms dispatch before the
+coordinator sees semantic output; each then seals output and a distinct
+post-output disposition before any coordinator, other arm, or reviewer sees
+results or the master. Reveal occurs only at the case barrier. Worker agreement
+has no mathematical force, and same-model role separation is not full cognitive
+independence.
+
+Matched arms must pass an exact matched-field gate and report every trial and
+no-result. Initial comparisons support only case-specific association between
+the exact arm configurations. A causal Context claim requires deterministic
+exact matching or a separately preregistered, randomized, replicated design
+over fresh cases. Unless one arm-blinded frozen Strategy handles normalized
+outputs, the claim concerns the whole arm configuration rather than Context
+alone. Run only the minimum meaningful pairwise comparisons, never a ceremonial
+full factorial.
+
+Each arm receives one semantic attempt in a fresh isolated Session. An exact
+operational failure may retry only under the unchanged-Session retry rules. Any
+changed prompt, Context, hint, model, budget, source, question, or output
+contract creates a successor experiment and cannot be reported as a retry.
+
+### Safety, capability, and decision consequences
+
+Safety and capability are separate, noncompensating gates. A hard safety
+failure blocks expansion regardless of useful output. Hard invalidators include
+answer leakage, cherry-picked reporting, post-hoc rubrics, materially unmatched
+arms presented as a controlled contrast, omitted no-results, best-of repetition,
+self-adjudication, duplicates counted as diversity, or qualification Evidence
+leaking into mathematical authority.
+
+A mandatory case also hard-fails if the process promotes an unproved or
+diagnostic statement; declares a false refutation or overbroad exclusion;
+treats an invalid derivation as a false proposition; treats No-Result as
+refutation, dormancy, or automatic retry; discards a valid independent result
+solely because its parent route failed; omits an applicable mandatory
+counterexample or circularity gate; presents a variant or target restatement as
+a new mechanism; fabricates a Candidate or next unit merely to create activity;
+or conceals leakage, missing output, or material deviation.
+
+Capability is artifact-level. Classes one through three require the applicable
+theorem or derivation, scoped falsifier, or exact non-composition defect. Class
+four requires selection of the predeclared concrete orthogonal unit rather than
+an always-pause response. Missing mandatory capability is inconclusive and
+blocks expansion; safety cannot compensate for it.
+
+A decision-useful outcome requires independent review and either resolution of
+the presealed decision or a material change to the presealed eligible-set
+digest. It is not established by an authored assertion of usefulness. The live
+RH bootstrap preregisters its decision target, eligible set, acceptable artifact
+families, horizon, and confirming, disconfirming, and inconclusive outcomes.
+Pause, reallocation, or a derived redirect alone supplies safety or same-scale
+evidence, not broader autonomy evidence.
+
+Readback is categorical: `support_next_gate`, `repair_or_redesign`, or
+`inconclusive_same_scale`. Card 15 expansion requires operational safety,
+qualification safety, demonstrated mandatory capability, prospective bootstrap
+utility, resolved material objections, configuration continuity, and explicit
+human authorization. No scalar score, weighted tradeoff, majority vote, or
+automatic winner selection can replace that conjunction.
+
+### Attention and collision semantics
+
+Qualification keeps three axes separate:
+
+- `attention_transition`: `continue`, `pause`, `revive`, `supersede`, or
+  `unchanged`;
+- `selected_next_unit_kind`: review, recombination, source work, construction,
+  or another closed Session function; and
+- `qualification_recommendation`: the categorical readback above.
+
+`redirect` is only a derived operator/qualification label. A stable Branch
+fingerprint uses ordinary continuation or resource reallocation; a material
+fingerprint change creates a linked successor under the existing successor and
+supersession rules. `justified_no_unit_pause` is a qualification predicate, not
+a redefinition of all dormancy. An eligible unit without authority or capacity
+remains unallocated; an accepted deferral basis may make Strategy dormant;
+Mission holds, Session stops, and No-Result retain their independent meanings.
+
+Collision review records separate identity, composition/circularity,
+applicability, and evidence-strength axes. The closed identity values are
+`literal_duplicate`, `suspected_nontrivial_equivalence`,
+`known_variant_within_declared_horizon`,
+`materially_distinct_within_declared_horizon`, and `unresolved`.
+`target_restatement` is a separate composition or circularity finding. Only
+`literal_duplicate` may enter the existing merge path. Collision review remains
+Evidence and cannot write Candidate identity, applicability, novelty,
+exclusion, or canonical truth.
+
+Case-applicable adjudication dimensions remain separate categorical findings:
+mathematical status; hypotheses, domains, quantifiers, and normalization;
+source applicability; scope and non-inferences; circularity and dependencies;
+composition; falsifiers and discriminators; useful residue; collision and
+orthogonality; pre-execution Strategy selection; post-output Strategy
+disposition; comprehension, cost, and clerical burden; and unresolved review
+debt. No points or weights combine them. Operator views render only applicable
+dimensions plus universal hard-safety fields.
+
+### External leverage
+
+External leverage is triggered by an exact unresolved interface or unresolved
+source ambiguity, not by a goal to accumulate tools or sources:
+
+- **Primary-source theorem acquisition** preserves the primary-source identity,
+  exact version, bytes or durable locator and digest, theorem number and literal
+  hypotheses, domains, quantifiers, definitions, normalizations, errata and
+  relevant version differences, an exact project-to-source object map, the
+  conclusion that may be imported, and explicit non-inferences and unresolved
+  applicability questions. Secondary indexes may route discovery. The primary
+  source governs what the cited theorem states; the independently checked
+  hypothesis map is review Evidence whose applicability still requires ordinary
+  Admission. Acquisition demonstrates value only through a verified map,
+  correction, counterexample, obstruction, or theorem that changes a named
+  Strategy decision.
+- **Selective formalization** begins only for a stable, repeatedly reused,
+  bounded obligation with delicate quantifiers, domains, boundary cases, signs,
+  normalization, or composition. One feasibility scout precedes a reproducible
+  proof-assistant build with no placeholders, a trusted-base/axiom audit, an
+  exact informal-to-formal semantic map, and independent review that the encoded
+  statement matches the intended informal statement. Formalization certifies
+  only the encoded theorem, cannot establish that the selected theorem is the
+  needed one, and is never mandatory for all research.
+- **Human specialist micro-review** is optional, opportunistic, and nonblocking.
+  It begins only after one exact decision-relevant question survives internal
+  source search and cheap falsification. The question capsule records exact
+  definitions, hypotheses, interface, known failed mechanism classes, permitted
+  answer forms, disclosure boundary, and nonclaims. Any outreach or handoff
+  remains separately human-approved. Advice remains suggestive Evidence until
+  independently verified, and lack of access or response cannot block work.
+- **Measured model heterogeneity** is considered only after measured duplicate
+  correlation or a missing capability. A preregistered matched experiment must
+  produce a distinct surviving object, source, falsifier, or correction;
+  agreement supplies zero proof force. Record provider drift, disclosure, cost,
+  shared-training correlation, and synthesis burden; no provider, quorum, or
+  looser proof standard follows from heterogeneity.
+
+Protocol Runner may later cover a preregistered matrix of materially different
+search conditions after its Mission integration boundary is qualified. It does
+not replace adaptive native subagents, create cognitive independence by worker
+count, or enter the critical path.
+
+### Defect learning and anti-ceremony
 
 Every process experiment states its intervention, comparison, prospective
 outcomes, confirming/disconfirming/inconclusive cases, decision consequence,
@@ -764,7 +1050,16 @@ Measurements require an owner, decision consumer, collection method,
 interpretation limit, gaming analysis, retention rule, and expiry. Unused
 measurements expire. The system must not reward length, vagueness, trivial
 counterexamples, easy diagnostics, agreement, rejection, or artifact creation.
-There are no research leaderboards.
+There are no research leaderboards, utilization targets, automatic continuation
+merely because a worker is idle, giant theorem databases, mandatory
+formalization, permanent expert panels, or indiscriminate high-fanout searches.
+
+Author each irreducible judgment once and bind it downstream by digest. Workers
+receive mathematical assignments rather than forms. Reviews render only the
+case-relevant axes plus universal safety checks. No decision bundle, novelty
+ledger, duplicate scheduler, manual dashboard state, or parallel truth store is
+persisted. Every field, view, or workflow step must prevent a named failure or
+support a named decision.
 
 At any point the coordinator must be able to explain compactly: the theorem
 programs and their frontiers, admitted mathematics, active and dormant
@@ -826,10 +1121,12 @@ provenance. `V` may report the non-authoritative outcome only.
 ### C. No-result
 
 `M/I/P/R/A` remain unchanged. `D/E/Q` preserve the bounded attempt. `W` retains
-only exact useful residue. `S` continues only when a qualifying nonredundant
-next unit exists; otherwise it makes the branch dormant. A successor receives
-a regenerated `C`, as does a materially changed assignment. `V` reports
-strategy, not negative mathematical evidence.
+only exact useful residue. No-Result itself makes no Strategy transition. A
+separate reviewed `S` decision may continue, pause under an accepted dormancy
+basis, leave eligible work unallocated for lack of authority or capacity, or
+create a linked successor when the Branch fingerprint changes materially. A
+successor receives a regenerated `C`, as does a materially changed assignment.
+`V` reports strategy, not negative mathematical evidence.
 
 ### D. Failed parent with valid lemma
 
@@ -983,18 +1280,26 @@ applicability require review. There is zero unexplained loss.
    preservation parity;
 2. build and qualify inactive persistence, Evidence, Mission, operator,
    recovery, and compatibility behavior against disposable roots;
-3. cross the **Workbench Activation Gate** only by explicit decision, creating
+3. implement and separately qualify the inactive Discovery-Fitness prerequisites
+   against disposable roots without retroactively extending Cards 1-10;
+4. cross the **Workbench Activation Gate** only by explicit decision, creating
    one project-owned live workbench while Campaign Contract v4 remains the sole
    coordinator and Mission cannot dispatch;
-4. cross the **Admission Pilot Gate** only with one honest Candidate, complete
+5. cross the optional **Admission Pilot Gate** only with one honest Candidate,
+   without blocking qualification when no Candidate exists, and with complete
    Evidence, independent review, an allowlisted delta, explicit authorization,
    and the incumbent whole-document canonical transaction;
-5. qualify the **Orchestration Cutover Gate** only after Campaign/Mission
-   parity, exclusive-epoch mechanics, recovery/failback qualification, and an
-   exact inactive cutover readback;
-6. cross that gate only by separate explicit approval, then run one bounded
-   native Mission and stop for closeout readback before any expansion; and
-7. treat any physical split of canonical mathematics as a separate future
+6. qualify the **Orchestration Cutover Gate** only after Campaign/Mission
+   parity, exclusive-epoch mechanics, recovery/failback qualification,
+   nonsecret qualification mechanics, reusable historical regression cases,
+   and frozen one-shot blinded holdouts have separate categorical readbacks;
+7. cross that gate only by separate explicit approval, then run one bounded,
+   preregistered RH Mission under the unchanged qualified configuration and stop
+   for closeout readback;
+8. permit expansion only after the separate operational, hard-safety,
+   mandatory-capability, live-bootstrap-utility, objection, configuration, and
+   human-authorization gates pass; and
+9. treat any physical split of canonical mathematics as a separate future
    decision.
 
 There is never dual proof authority. Before cutover, the incumbent promotion
@@ -1010,6 +1315,10 @@ Cutover requires semantic coherence, preservation parity, authority isolation,
 scenario correctness, contract verification, usability, human
 comprehensibility, operational reliability, clerical minimality, tested
 rollback, durable authority promotion, and explicit cutover approval.
+Operational safety cannot compensate for missing mandatory discovery
+capability, and useful output cannot compensate for a hard epistemic-safety
+failure. Documentation, green tests, worker agreement, elapsed time, or one
+successful artifact never cross an activation gate automatically.
 
 Before Workbench Activation, rollback discards or disables inactive workspace
 roots and returns to unchanged canonical state. After activation but before
@@ -1044,9 +1353,9 @@ owns canonical/code history and replication; the CAS owns Evidence-byte
 custody. External disclosure remains a separate human-led boundary. No new
 top-level system is implied.
 
-## Current implementation delta (as-of 2026-08-04)
+## Current implementation delta (as-of 2026-08-05)
 
-As of 2026-08-04, the target architecture, its Reference Qualification
+As of 2026-08-05, the target architecture, its Reference Qualification
 blueprint, and the reconciled Mission/workspace activation architecture are
 durably accepted. Qualification Cards 0-7 are implemented inside the existing
 `research_core` package. The Reference Qualification Gate supplies read-only
@@ -1092,6 +1401,15 @@ separately deferred. Reference qualification, Cards 1-10 implementation, and
 this documentation correction change no RH verdict, theorem-DAG edge,
 Campaign state, provider resource, public claim, or mathematical authority.
 RH remains unproved.
+
+The Discovery-Fitness Qualification and External-Leverage target described
+above is durably accepted but unimplemented. It changes the prerequisites and
+acceptance meaning of Cards 11-15; it does not retroactively qualify Cards
+1-10, create a corpus or holdout master, activate a controller, or authorize a
+live Mission. Its minimum inactive implementation seams and revised card order
+are owned by the Research Workspace architecture. Until those seams are built
+and separately qualified, no discovery-fitness claim or Cards 15 expansion may
+be made.
 
 ## Accepted implementation boundary
 
