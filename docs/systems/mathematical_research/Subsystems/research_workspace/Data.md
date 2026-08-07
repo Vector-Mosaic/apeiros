@@ -163,7 +163,13 @@ authenticated hash chain binding the cohort, ordered slot, plan, permit,
 operation, root, and terminal result. Failure, interruption, or completion
 seals that exact cohort against another start. Validation reopens the journal
 and retained roots only for a point-in-time conclusion; the journal has no
-human-boundary, C11-G, C11-H, canonical, coordination, or proof authority.
+assurance-boundary, C11-G, C11-H, canonical, coordination, or proof authority.
+
+The separate C11-G parent authorization reference records its exact assurance
+mode. Task-explicit mode retains only a safe opaque task reference, the task-
+directive digest, exact parent/source/principal/root bindings, expiry, nonce,
+and explicit no-effect fields. It stores no raw task text or PII and cannot be
+reclassified as native approval.
 
 ## Retention and replication
 

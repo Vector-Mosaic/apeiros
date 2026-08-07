@@ -1017,7 +1017,7 @@ actor and role; host and trusted Known Folder base physical identities; exact
 relative parent/root suffix; direct-parent identity or expected absence; expected
 root absence; exact pushed source commit; canonical, Campaign, and protocol
 digests; approved command; compatibility-import manifest; retention and capacity
-policy; activation-plan digest; safe human-approval checkpoint reference; and
+policy; activation-plan digest; safe assurance-labeled approval checkpoint reference; and
 expiry. Replay or cross-host, cross-path, cross-parent, cross-commit, stale,
 caller-created, or unapproved use fails. Persist only safe
 identity and approval references, never raw credentials, raw OS tokens, secret
@@ -1142,11 +1142,14 @@ closeout evidence, and obtain independent review. A failed plan remains
 retained failure evidence and fails that cohort; it is not replaced by
 rerunning the same root or relabeling another target pass.
 
-The real local-OS/local-human boundary uses a separate fourth disposable base
-and one Card-11-specific parent preauthorization. Mathematical Research freezes
-the complete finite, non-executable parent envelope before work. Workstation
-Control displays that canonical body in one scheduled native Approve/Reject
-surface and persists the authenticated decision. The later `qualify` call
+The assurance-bound C11-G boundary uses a separate fourth disposable base and
+one Card-11-specific parent preauthorization. Mathematical Research freezes the
+complete finite, non-executable parent envelope before work. The explicitly
+selected mode is either the unchanged native Windows Approve/Reject surface or
+lower-assurance task-explicit evidence bound to the same exact parent. The
+task-explicit mode stores no raw task text or PII and explicitly records that
+native display, OS identity, and independent review were not established. The
+later `qualify` call
 cannot prompt, infer consent, or carry a reusable root token: it fresh-attests
 the current process, module-issues the proof that one exact root-specific plan
 is a genuinely narrower use of the sole parent slot, rechecks the exact current
@@ -1157,8 +1160,8 @@ source/principal/path drift, or cross-C11-H use fails before root effect. The
 separate cataloged `revoke` command authenticates the token-free parent
 reference and asks Workstation Control to write its immutable revocation
 checkpoint without a root effect; the broker permits this after expiry but not
-after prior revocation or child consumption. This human-bound run is not one of
-the three software replicas.
+after prior revocation or child consumption. This assurance-bound run is not
+one of the three software replicas.
 
 Only after that complete C11-G evidence exists may it contribute to the
 Section-17 pre-activation authorization packet. The C11-G parent and descendant
@@ -1166,10 +1169,10 @@ cannot authorize C11-H. Only a separately approved exact C11-H pre-activation
 packet may cross the live gate. The post-activation readback is a distinct
 artifact produced only after live closeout.
 
-The software cohort and fourth human-bound run are closed, non-substitutable
+The software cohort and fourth assurance-bound run are closed, non-substitutable
 roles. Software plans name only an internal one-shot package harness and use a
-package-private issuer fenced to visibly software-test permits. The human-bound
-parent names only planned `authorize`; its sole strict descendant names the
+package-private issuer fenced to visibly software-test permits. The assurance-
+bound parent names only planned `authorize`; its sole strict descendant names the
 cataloged `qualify` operator, and the Workstation-backed approval authorizer is
 the sole checkpoint/capability/revocation owner for that path. `revoke` is an
 owner lifecycle transition, not a second descendant operation or local

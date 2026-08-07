@@ -26,8 +26,8 @@ result, authenticated external custody, public or publication path, or
 mathematical effect. Card 11 live effect and Cards 12-16 remain unauthorized;
 `B0`, `B1`, `T-001`, the
 theta/Fourier-to-Stieltjes bridge, and RH remain open, with no theorem-DAG edge
-moved. C11-G's exact clean-commit replicas, real native parent approval,
-strict-descendant fourth run, and independent closeout remain pending; C11-H
+moved. C11-G's exact clean-commit replicas, one assurance-labeled parent
+authorization, strict-descendant fourth run, and independent closeout remain pending; C11-H
 and all live-root effect remain unimplemented and unauthorized.
 
 ## State and writer behavior
@@ -240,27 +240,30 @@ missing or mismatched seals, lost leases, stale source, and incomplete or
 tampered closeout remain blocked or ambiguous and never retry automatically.
 
 `scripts/tools/rh_workspace_card11.py` is the single internal operator surface.
-It exposes `usage`, read-only `preview` and `inspect`, planned interactive
+It exposes `usage`, read-only `preview` and `inspect`, assurance-mode-explicit
 `authorize`, bounded owner-backed `revoke`, and preauthorization-bound
 noninteractive disposable `qualify`; it has no `activate` verb. The noninteractive
 `WORKSPACE-CARD11-DISPOSABLE` target validates this machinery but does not
 provide C11-G's frozen-template cohort evidence or its separate later real-
 human approval evidence.
 
-For the C11-G human boundary, Mathematical Research preserves the complete
+For the C11-G assurance boundary, Mathematical Research preserves the complete
 finite parent envelope and verifies its canonical SHA-256 before sending it.
 Workstation Control verifies that digest, persists and rereads the exact body,
-and displays the complete body in the native Approve/Reject surface rather than
-a flattened summary. The later `qualify` call fresh-checks the parent and proves
+and records the explicitly selected assurance mode. Native mode displays the
+complete body in the Windows Approve/Reject surface. Task-explicit mode binds a
+safe task reference and directive digest while storing no raw task text or PII
+and records that native display, OS identity, and independent review were not
+established. The later `qualify` call fresh-checks the parent and proves
 one exact Section-17 plan is its genuinely narrower child; Workstation Control
 binds that proof and parent checkpoint into one revocable, short-lived,
 single-use leaf. A failed setup removes partial request artifacts. The eventual
-real-human run must exercise this parent/child path and cannot count as one of
+assurance-bound run must exercise this parent/child path and cannot count as one of
 the three root-specific replicas; owner tests alone do not qualify C11-G.
 
-Software replicas and the human-bound dry run are non-substitutable execution
+Software replicas and the assurance-bound dry run are non-substitutable execution
 roles. Software plans name only the internal package harness and can receive
-only visibly software-test permits from the package-private issuer. Human-bound
+only visibly software-test permits from the package-private issuer. Assurance-bound
 plans name `qualify` and can receive a permit only through the Workstation
 approval client. Module-issued preregistration freezes the cohort manifest's
 three ordered slots and one-attempt budget before execution and
