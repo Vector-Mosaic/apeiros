@@ -160,8 +160,9 @@ unauthorized; `B0`, `B1`,
 `T-001`, the source-to-Stieltjes bridge, and RH remain open, and no RH-facing
 theorem-DAG edge moved.
 
-The Card 11 implementation now adds only an inactive disposable-root
-`pre_cutover_observer` path. Schema migration 0004, exact OS-principal and
+The Card 11 implementation includes the disposable-root path and a distinct
+pre-live C11-H path for the deterministic local `pre_cutover_observer` root.
+Schema migration 0004, exact OS-principal and
 Workstation approval bindings, one-use activation permit/grant/capability
 chains, the generalized parent-scope kernel lease, and store-enforced command
 families are implemented without selecting the deterministic live RH root. One
@@ -171,6 +172,19 @@ quiesce, create and verify a bound backup and side-by-side read-only restore,
 and seal two agreeing fresh-process snapshots into a terminal closeout.
 
 [Private operational or separate-project material omitted.]
+
+C11-H uses two distinct immutable Mathematical Research references under its
+operation control directory: `preauthorization-reference.json` is written
+before any root effect and embeds the exact parent and plan; the later
+`authorization-reference.json` binds the consumed Workstation capability and
+Math permit. The independent closeout verifier reopens both references, the
+exact Git/canonical/Research-Protocol source, released operation lease,
+workspace, backup, read-only restore, readback, and terminal closeout. Missing,
+tampered, partially deleted, or mutually inconsistent evidence remains retained
+and blocked. The local authenticated evidence chain does not by itself detect a
+privileged coherent rollback of the entire authenticated artifact set to an
+earlier mutually valid state; preventing that requires an external monotonic
+witness and is not claimed by C11-H.
 
 ## Campaign behavior
 

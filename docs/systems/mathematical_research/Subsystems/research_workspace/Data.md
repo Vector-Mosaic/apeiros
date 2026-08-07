@@ -11,7 +11,9 @@ operational and evidentiary data and cannot change claims, verdicts, theorem-DAG
 edges, proof programs, the Campaign slot, or RH status.
 
 Cards 1-10 and P11-A through P11-G create data only below caller-supplied
-disposable roots. No live project root or provider-owned store exists.
+disposable roots. C11-H has a deterministic live-root/control-path layout in
+the current pre-live source, but no live C11-H data has been created. No
+provider-owned store exists.
 
 ## Physical layout
 
@@ -173,6 +175,20 @@ identity data and cannot be reclassified as native approval. The retained
 general parent and operation evidence still contains the pre-existing local OS
 principal, SID, root, and absolute-path bindings required by C11-G.
 
+Each C11-H operation has one immutable token-free
+`preauthorization-reference.json` written before workspace effect and one
+distinct immutable `authorization-reference.json` written after `wcap3` and the
+Math permit are bound. Started and terminal receipts are separate again. The
+preauthorization reference embeds the exact parent and plan so activation never
+reconstructs authority from caller arguments. Closeout binds the two references
+to exact source/canonical digests, the released operation lease, the quiesced
+writer-epoch-one workspace, one bound backup, and one verified-read-only
+side-by-side restore. The local authenticated set detects partial deletion,
+tamper, and inconsistent restart state; it does not prevent a privileged
+coherent rollback of the entire authenticated artifact set to an earlier
+mutually valid snapshot. That stronger property requires an external monotonic
+witness and remains outside C11-H.
+
 ## Retention and replication
 
 Git remains the source/canonical history and replication mechanism. The CAS is
@@ -180,9 +196,10 @@ byte custody for selected Evidence, not a Git replacement. Cards 1-10 perform
 no automatic Evidence deletion, backup pruning, external replication, or
 canonical-state migration.
 
-All current workspace data is disposable qualification evidence. Finite
-qualification can establish only the declared software behavior; no data
-artifact can itself establish a mathematical claim.
+All workspace data created so far is disposable qualification evidence. The
+implemented live layout is still uninstantiated. Finite qualification or a
+future operational closeout can establish only the declared software effect;
+no data artifact can itself establish a mathematical claim.
 
 The tracked Campaign-v4 historical replay corpus is a strict, digest-bound test
 fixture captured from Git history. It is not workspace state, live coordination

@@ -140,6 +140,19 @@ the disposable zero-effect boundary at exact commit
 later authority. C11-H cannot select, resume, publish, or delete any retained
 generation.
 
+The implemented pre-live C11-H path adds one deterministic parent control
+scope, not a selectable root registry. Each operation owns two separately
+immutable Math references: `preauthorization-reference.json` records the exact
+task-explicit parent, plan, source, root, and opaque task evidence before any
+workspace effect; `authorization-reference.json` is written only after the
+strict-descendant Workstation capability and Math permit are bound. Started,
+readback, and closeout receipts remain distinct. The independent verifier
+reopens these records together with exact Git and canonical inputs, the released
+lease, live workspace, bound backup, and verified-read-only restore. The current
+source has not created these live artifacts yet; fresh exact-source C11-G
+qualification and the sole C11-H attempt remain pending after the implementation
+commit is pushed.
+
 The planned local-human boundary persists one complete Math-owned C11-G parent
 envelope, not a derived summary or executable leaf. Its canonical JSON SHA-256
 must equal the v2 parent subject before Workstation Control writes the exact

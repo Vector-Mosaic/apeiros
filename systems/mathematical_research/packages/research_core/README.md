@@ -114,11 +114,12 @@ create and verify one bound backup plus side-by-side read-only restore, and seal
 two agreeing fresh-process snapshots into a terminal closeout. Incomplete,
 ambiguous, stale, replayed, cross-root, or cross-lease states fail closed.
 
-The internal cataloged operator exposes `usage`, `preview`, upfront `authorize`,
-bounded `revoke`, `inspect`, and later noninteractive disposable `qualify`; it
-exposes no live `activate` route. `authorize` is the sole native-human
-interruption and persists only a token-free reference directly beneath the
-selected disposable base. `revoke` rereads that reference, rechecks the exact
+The internal cataloged operator preserves `usage`, `preview`, C11-G upfront
+`authorize`, bounded `revoke`, `inspect`, and noninteractive disposable
+`qualify`, and adds separate C11-H `authorize-live`, `revoke-live`, and
+`activate` routes. The C11-G `authorize` path is the native-human interruption
+and persists only a token-free reference directly beneath the selected
+disposable base. `revoke` rereads that reference, rechecks the exact
 source commit, stable principal, disposable path, envelope, and parent subject, and
 uses the Workstation-owned immutable revocation route without deleting the
 reference or exposing a token. Owner revocation remains available after parent
@@ -138,10 +139,17 @@ disposable zero-effect scope for exact commit
 `0000000000000000000000000000000000000000` through three distinct retained
 fresh-root plans and one separate lower-assurance task-explicit parent/strict-
 descendant run. This does not qualify native assurance or another source
-commit. C11-H is unimplemented, unauthorized, and excluded. No Card 11 package
-or target result establishes a
-live root, coordination, provider/public/canonical effect, mathematical result,
-or RH.
+commit. C11-H has a separately bounded task-explicit implementation and
+focused software target. `authorize-live` stores immutable
+`preauthorization-reference.json`; after one `wcap3` and Math permit are bound,
+`activate` stores distinct `authorization-reference.json` and independently
+reopens exact source, released lease, workspace, backup, restore, readback, and
+closeout. It cannot use C11-G authority, select a caller root, retry, prompt
+again, or continue to a later Card. Until the exact pushed implementation
+passes its fresh C11-G prerequisite and the one authorized live attempt
+independently closes, it establishes no live root. No Card 11 package or target
+result by itself establishes coordination, provider/public/canonical effect,
+mathematical result, or RH.
 
 `card11_replica_qualification.py` owns the software-only C11-G cohort contract.
 It module-issues one three-slot manifest before execution, projects the exact

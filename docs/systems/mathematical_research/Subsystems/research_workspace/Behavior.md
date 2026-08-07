@@ -6,9 +6,11 @@
 
 This document describes the package behavior implemented for inactive Research
 Workspace Cards 1-10, the separately versioned pre-Card-11 prerequisites
-P11-A through P11-G, and Card 11's C11-A-through-C11-F disposable-root path.
-Every implemented slice is exercised only against caller-supplied disposable
-roots. They do not select a live root, activate a Mission, dispatch an Attempt,
+P11-A through P11-G, Card 11's disposable-root path, and the pre-live C11-H
+activation path. Every completed qualification so far used caller-supplied
+disposable roots. The C11-H implementation resolves its deterministic live root
+internally, but its live attempt has not run. These paths do not activate a
+Mission, dispatch an Attempt,
 contact a provider, mutate Campaign v4 or `research_state.json`, run a
 benchmark, decide Admission, publish, or change mathematical status.
 
@@ -30,8 +32,9 @@ moved. C11-G's exact clean-commit replicas, lower-assurance task-explicit parent
 authorization, strict-descendant fourth run, and independent closeout are
 accepted only for disposable zero-effect scope at
 `0000000000000000000000000000000000000000`; native assurance remains
-unqualified. C11-H and all live-root effect remain unimplemented and
-unauthorized.
+unqualified. C11-H is implemented under its separate task-explicit contract,
+but fresh exact-source C11-G qualification and the sole live attempt remain
+pending after the implementation commit is pushed; no live root exists yet.
 
 ## State and writer behavior
 
@@ -243,12 +246,15 @@ missing or mismatched seals, lost leases, stale source, and incomplete or
 tampered closeout remain blocked or ambiguous and never retry automatically.
 
 `scripts/tools/rh_workspace_card11.py` is the single internal operator surface.
-It exposes `usage`, read-only `preview` and `inspect`, assurance-mode-explicit
-`authorize`, bounded owner-backed `revoke`, and preauthorization-bound
-noninteractive disposable `qualify`; it has no `activate` verb. The noninteractive
+It preserves `usage`, read-only `preview` and `inspect`, assurance-mode-explicit
+C11-G `authorize`, bounded owner-backed `revoke`, and preauthorization-bound
+noninteractive disposable `qualify`, and adds distinct C11-H `authorize-live`,
+`revoke-live`, and `activate` verbs. The live path accepts no caller-selected
+root, performs no later prompt, permits no retry, and cannot continue to Card
+12+. The noninteractive
 `WORKSPACE-CARD11-DISPOSABLE` target validates this machinery but does not
 provide C11-G's frozen-template cohort evidence or its separate later real-
-human approval evidence.
+world assurance-bound execution evidence.
 
 For the C11-G assurance boundary, Mathematical Research preserves the complete
 finite parent envelope and verifies its canonical SHA-256 before sending it.
@@ -266,6 +272,17 @@ binds that proof and parent checkpoint into one revocable, short-lived,
 single-use leaf. A failed setup removes partial request artifacts. The eventual
 assurance-bound run must exercise this parent/child path and cannot count as one of
 the three root-specific replicas; owner tests alone do not qualify C11-G.
+
+The C11-H `authorize-live` process writes immutable
+`preauthorization-reference.json` before root effect, retaining the exact
+task-explicit parent and plan needed by the later process. `activate` reloads
+rather than reconstructs those values, fresh-attests source/principal/root,
+proves one strict descendant, consumes one `wcap3` and one Math permit, and
+writes separate `authorization-reference.json` after capability binding. Its
+independent verifier then reopens both references, canonical/Git/Research-
+Protocol sources, the released lease, workspace, bound backup, read-only
+restore, readback, and closeout. Any partial, tampered, deleted, mismatched, or
+ambiguous chain is retained and blocked with no automatic repair or retry.
 
 Software replicas and the assurance-bound dry run are non-substitutable execution
 roles. Software plans name only the internal package harness and can receive

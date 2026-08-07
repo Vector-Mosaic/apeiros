@@ -1166,11 +1166,15 @@ checkpoint without a root effect; the broker permits this after expiry but not
 after prior revocation or child consumption. This assurance-bound run is not
 one of the three software replicas.
 
-Only after that complete C11-G evidence exists may it contribute to the
-Section-17 pre-activation authorization packet. The C11-G parent and descendant
-cannot authorize C11-H. Only a separately approved exact C11-H pre-activation
-packet may cross the live gate. The post-activation readback is a distinct
-artifact produced only after live closeout.
+[Private operational or separate-project material omitted.]
+
+Workstation Control anchors each live parent with one authenticated global task
+claim and one authenticated per-request lifecycle record, then requires exact
+authenticated issue/consume/revoke lineage. Missing, duplicated, partially
+deleted, tampered, or mismatched state blocks both restart and effect. This
+local integrity set does not prevent privileged coherent rollback of the entire
+authenticated set to an earlier mutually valid snapshot; that stronger
+guarantee needs an external monotonic witness and is not claimed here.
 
 The software cohort and fourth assurance-bound run are closed, non-substitutable
 roles. Software plans name only an internal one-shot package harness and use a
@@ -1232,7 +1236,8 @@ no daemon or service. Ambiguous restart and rollback fault injection run only
 against disposable clones of the exact plan. The accepted live root is never
 deliberately corrupted to prove a test. A clean completed restart remains
 quiesced and zero-launch. An active, incomplete, stale, mismatched, or ambiguous
-restart enters blocked read-only state and requires a fresh human decision.
+restart enters blocked read-only state and requires a fresh separately
+authorized recovery decision; Card 11-H never retries or repairs itself.
 
 There is no watcher, continuous synchronization, or automatic second epoch.
 Any later canonical, Campaign, protocol, pushed-commit, or plan-digest drift

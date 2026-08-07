@@ -520,7 +520,9 @@ def attest_current_principal() -> PrincipalAttestation:
 class ActivationOperationPaths:
     operation_id: str
     root: Path
+    preauthorization_reference: Path
     started: Path
+    authorization_reference: Path
     closeout: Path
 
 
@@ -541,7 +543,11 @@ class ActivationControlPaths:
         return ActivationOperationPaths(
             operation_id=operation_id,
             root=operation_root,
+            preauthorization_reference=(
+                operation_root / "preauthorization-reference.json"
+            ),
             started=operation_root / "started.json",
+            authorization_reference=operation_root / "authorization-reference.json",
             closeout=operation_root / "closeout.json",
         )
 

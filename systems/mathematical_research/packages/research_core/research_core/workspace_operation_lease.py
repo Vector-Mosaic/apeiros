@@ -30,6 +30,19 @@ class KernelLeaseError(RuntimeError):
         self.path = path
 
 
+@dataclass(frozen=True, slots=True)
+class ReleasedKernelLeaseVerification:
+    """Read-only evidence that one exact persisted lease is released and unlocked."""
+
+    path: Path
+    format_name: str
+    lease_id: str
+    scope_sha256: str
+    acquired_at: str
+    released_at: str
+    metadata_sha256: str
+
+
 @dataclass(slots=True)
 class _LeaseState:
     descriptor: int
@@ -166,6 +179,197 @@ def _unlock_descriptor(descriptor: int) -> None:
         fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
+def _parse_lease_timestamp(value: object, *, label: str, path: Path) -> datetime:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise KernelLeaseError(
+            "kernel_lease_released_metadata_invalid",
+            f"kernel lease {label} must be one UTC timestamp",
+            path=path,
+        )
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+    except ValueError as exc:
+        raise KernelLeaseError(
+            "kernel_lease_released_metadata_invalid",
+            f"kernel lease {label} is not a valid timestamp",
+            path=path,
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timezone.utc.utcoffset(parsed):
+        raise KernelLeaseError(
+            "kernel_lease_released_metadata_invalid",
+            f"kernel lease {label} must be UTC",
+            path=path,
+        )
+    normalized = parsed.astimezone(timezone.utc)
+    if value != normalized.isoformat(timespec="microseconds").replace("+00:00", "Z"):
+        raise KernelLeaseError(
+            "kernel_lease_released_metadata_invalid",
+            f"kernel lease {label} is not in canonical UTC form",
+            path=path,
+        )
+    return normalized
+
+
+def verify_released_kernel_lease(
+    lock_path: str | os.PathLike[str],
+    *,
+    format_name: str,
+    scope: Mapping[str, Any],
+    expected_lease_id: str,
+    require_pristine_predecessor: bool = False,
+) -> ReleasedKernelLeaseVerification:
+    """Verify one released lease without acquiring a lease or rewriting its file.
+
+    The function takes a temporary nonblocking kernel lock only to prove that no
+    executor currently owns the descriptor and to make the metadata read stable.
+    It never invokes :func:`acquire_kernel_lease` and never writes the file.
+    """
+
+    path = Path(lock_path)
+    if not path.is_absolute() or not path.parent.is_dir():
+        raise KernelLeaseError(
+            "kernel_lease_unsafe",
+            "released kernel lease path and parent must be absolute and present",
+            path=path,
+        )
+    if path.is_symlink() or not path.is_file():
+        raise KernelLeaseError(
+            "kernel_lease_unsafe",
+            "released kernel lease must be one existing plain file",
+            path=path,
+        )
+    if not isinstance(format_name, str) or not format_name.strip():
+        raise ValueError("kernel lease format_name must be non-empty")
+    overlap = _RESERVED_METADATA_KEYS.intersection(scope)
+    if overlap:
+        raise ValueError(
+            "kernel lease scope uses reserved metadata keys: "
+            + ", ".join(sorted(overlap))
+        )
+    normalized_scope = dict(scope)
+    if any(not isinstance(key, str) or not key for key in normalized_scope):
+        raise ValueError("kernel lease scope keys must be non-empty strings")
+    scope_sha256 = hashlib.sha256(canonical_json_bytes(normalized_scope)).hexdigest()
+    if (
+        not isinstance(expected_lease_id, str)
+        or not expected_lease_id.startswith("lease-")
+        or len(expected_lease_id) != 38
+        or any(character not in "0123456789abcdef" for character in expected_lease_id[6:])
+    ):
+        raise ValueError("expected kernel lease id is invalid")
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise KernelLeaseError(
+            "kernel_lease_unsafe",
+            "released kernel lease could not be opened safely",
+            path=path,
+        ) from exc
+    locked = False
+    try:
+        try:
+            _lock_descriptor(descriptor)
+            locked = True
+        except OSError as exc:
+            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                raise KernelLeaseError(
+                    "kernel_lease_busy",
+                    "kernel lease is still held by an executor",
+                    path=path,
+                ) from exc
+            raise
+
+        stat_result = os.fstat(descriptor)
+        if stat_result.st_size <= 0 or stat_result.st_size > 1024 * 1024:
+            raise KernelLeaseError(
+                "kernel_lease_released_metadata_invalid",
+                "released kernel lease metadata size is invalid",
+                path=path,
+            )
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        raw = os.read(descriptor, stat_result.st_size)
+        try:
+            metadata = loads_strict_json_bytes(raw)
+        except Exception as exc:
+            raise KernelLeaseError(
+                "kernel_lease_released_metadata_invalid",
+                "released kernel lease metadata is not exact JSON",
+                path=path,
+            ) from exc
+        expected_keys = _RESERVED_METADATA_KEYS | frozenset(normalized_scope)
+        if not isinstance(metadata, dict) or set(metadata) != expected_keys:
+            raise KernelLeaseError(
+                "kernel_lease_released_metadata_invalid",
+                "released kernel lease metadata fields are not exact",
+                path=path,
+            )
+        if (
+            metadata.get("format") != format_name.strip()
+            or metadata.get("lease_id") != expected_lease_id
+            or metadata.get("lifecycle") != "released"
+            or any(metadata.get(key) != value for key, value in normalized_scope.items())
+        ):
+            raise KernelLeaseError(
+                "kernel_lease_released_metadata_invalid",
+                "released kernel lease format, scope, id, or lifecycle differs",
+                path=path,
+            )
+        if not isinstance(metadata.get("predecessor_abandoned"), bool):
+            raise KernelLeaseError(
+                "kernel_lease_released_metadata_invalid",
+                "released kernel lease predecessor state is invalid",
+                path=path,
+            )
+        predecessor_id = metadata.get("predecessor_lease_id")
+        if predecessor_id is not None and (
+            not isinstance(predecessor_id, str) or not predecessor_id.startswith("lease-")
+        ):
+            raise KernelLeaseError(
+                "kernel_lease_released_metadata_invalid",
+                "released kernel lease predecessor id is invalid",
+                path=path,
+            )
+        if require_pristine_predecessor and (
+            metadata["predecessor_abandoned"] is not False or predecessor_id is not None
+        ):
+            raise KernelLeaseError(
+                "kernel_lease_released_metadata_invalid",
+                "first-root lease must have no predecessor or abandoned owner",
+                path=path,
+            )
+        acquired = _parse_lease_timestamp(
+            metadata.get("acquired_at"), label="acquired_at", path=path
+        )
+        released = _parse_lease_timestamp(
+            metadata.get("released_at"), label="released_at", path=path
+        )
+        if released < acquired:
+            raise KernelLeaseError(
+                "kernel_lease_released_metadata_invalid",
+                "released kernel lease predates acquisition",
+                path=path,
+            )
+        return ReleasedKernelLeaseVerification(
+            path=path,
+            format_name=format_name.strip(),
+            lease_id=expected_lease_id,
+            scope_sha256=scope_sha256,
+            acquired_at=str(metadata["acquired_at"]),
+            released_at=str(metadata["released_at"]),
+            metadata_sha256=hashlib.sha256(raw).hexdigest(),
+        )
+    finally:
+        if locked:
+            _unlock_descriptor(descriptor)
+        os.close(descriptor)
+
+
 def _write_lock_metadata(descriptor: int, payload: Mapping[str, Any]) -> None:
     raw = canonical_json_bytes(payload)
     os.lseek(descriptor, 0, os.SEEK_SET)
@@ -296,5 +500,7 @@ def acquire_kernel_lease(
 __all__ = [
     "HeldKernelLease",
     "KernelLeaseError",
+    "ReleasedKernelLeaseVerification",
     "acquire_kernel_lease",
+    "verify_released_kernel_lease",
 ]
