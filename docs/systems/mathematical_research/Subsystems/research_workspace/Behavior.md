@@ -26,9 +26,12 @@ result, authenticated external custody, public or publication path, or
 mathematical effect. Card 11 live effect and Cards 12-16 remain unauthorized;
 `B0`, `B1`, `T-001`, the
 theta/Fourier-to-Stieltjes bridge, and RH remain open, with no theorem-DAG edge
-moved. C11-G's exact clean-commit replicas, one assurance-labeled parent
-authorization, strict-descendant fourth run, and independent closeout remain pending; C11-H
-and all live-root effect remain unimplemented and unauthorized.
+moved. C11-G's exact clean-commit replicas, lower-assurance task-explicit parent
+authorization, strict-descendant fourth run, and independent closeout are
+accepted only for disposable zero-effect scope at
+`0000000000000000000000000000000000000000`; native assurance remains
+unqualified. C11-H and all live-root effect remain unimplemented and
+unauthorized.
 
 ## State and writer behavior
 
@@ -252,9 +255,12 @@ finite parent envelope and verifies its canonical SHA-256 before sending it.
 Workstation Control verifies that digest, persists and rereads the exact body,
 and records the explicitly selected assurance mode. Native mode displays the
 complete body in the Windows Approve/Reject surface. Task-explicit mode binds a
-safe task reference and directive digest while storing no raw task text or PII
-and records that native display, OS identity, and independent review were not
-established. The later `qualify` call fresh-checks the parent and proves
+safe task reference and directive digest while storing no raw task content or
+task-supplied identity data. The general parent/operation evidence retains the
+required pre-existing local host, OS-principal, SID, root, and absolute-path
+bindings while recording that native display, task-author OS identity, and
+independent task-author review were not established. The later `qualify` call
+fresh-checks the parent and proves
 one exact Section-17 plan is its genuinely narrower child; Workstation Control
 binds that proof and parent checkpoint into one revocable, short-lived,
 single-use leaf. A failed setup removes partial request artifacts. The eventual

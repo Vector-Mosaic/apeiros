@@ -134,8 +134,11 @@ only as point-in-time qualification evidence. The journal supplies no human,
 C11-G, C11-H, canonical, coordination, or mathematical-proof authority.
 
 These are disposable operational records, not a live-root registry or a second
-mathematical source of truth. C11-G qualification evidence is not yet accepted,
-and C11-H cannot select, resume, publish, or delete any retained generation.
+mathematical source of truth. The retained C11-G evidence is accepted only for
+the disposable zero-effect boundary at exact commit
+`0000000000000000000000000000000000000000`; it grants no native assurance or
+later authority. C11-H cannot select, resume, publish, or delete any retained
+generation.
 
 The planned local-human boundary persists one complete Math-owned C11-G parent
 envelope, not a derived summary or executable leaf. Its canonical JSON SHA-256

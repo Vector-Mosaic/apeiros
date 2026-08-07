@@ -133,12 +133,13 @@ exact current parent envelope and a live builder-issued proof; deserialized
 proof evidence cannot authorize. The separate
 `WORKSPACE-CARD11-DISPOSABLE` target implements C11-G's noninteractive software
 checks, including Workstation approval-owner coverage for legacy v1 readback and
-the additive parent/child authorization lineage. C11-G still requires one frozen
-qualification template instantiated
-as three distinct retained fresh-root plans, executed sequentially without
-retry at one exact clean pushed commit, plus a separate real local OS exercise
-of the planned upfront approval and later unattended child path. C11-H is unimplemented,
-unauthorized, and excluded. No Card 11 package or target result establishes a
+the additive parent/child authorization lineage. C11-G is qualified only at
+disposable zero-effect scope for exact commit
+`0000000000000000000000000000000000000000` through three distinct retained
+fresh-root plans and one separate lower-assurance task-explicit parent/strict-
+descendant run. This does not qualify native assurance or another source
+commit. C11-H is unimplemented, unauthorized, and excluded. No Card 11 package
+or target result establishes a
 live root, coordination, provider/public/canonical effect, mathematical result,
 or RH.
 

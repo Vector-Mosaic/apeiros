@@ -1147,8 +1147,11 @@ one Card-11-specific parent preauthorization. Mathematical Research freezes the
 complete finite, non-executable parent envelope before work. The explicitly
 selected mode is either the unchanged native Windows Approve/Reject surface or
 lower-assurance task-explicit evidence bound to the same exact parent. The
-task-explicit mode stores no raw task text or PII and explicitly records that
-native display, OS identity, and independent review were not established. The
+task-explicit task record stores no raw task content or task-supplied identity
+data; the general parent/operation evidence retains the required local host,
+principal, SID, root, and absolute-path bindings. The mode explicitly records
+that native display, task-author OS identity, and independent task-author review
+were not established. The
 later `qualify` call
 cannot prompt, infer consent, or carry a reusable root token: it fresh-attests
 the current process, module-issues the proof that one exact root-specific plan

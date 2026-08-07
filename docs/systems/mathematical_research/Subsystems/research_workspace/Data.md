@@ -168,8 +168,10 @@ assurance-boundary, C11-G, C11-H, canonical, coordination, or proof authority.
 The separate C11-G parent authorization reference records its exact assurance
 mode. Task-explicit mode retains only a safe opaque task reference, the task-
 directive digest, exact parent/source/principal/root bindings, expiry, nonce,
-and explicit no-effect fields. It stores no raw task text or PII and cannot be
-reclassified as native approval.
+and explicit no-effect fields. It stores no raw task content or task-supplied
+identity data and cannot be reclassified as native approval. The retained
+general parent and operation evidence still contains the pre-existing local OS
+principal, SID, root, and absolute-path bindings required by C11-G.
 
 ## Retention and replication
 
