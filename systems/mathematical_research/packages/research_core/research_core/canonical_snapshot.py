@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import re
+import subprocess
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -55,6 +58,7 @@ VALIDATION_CONTRACT_REPO_PATHS = (
     "systems/mathematical_research/packages/research_core/research_core/campaign_discovery_validator.py",
     "systems/mathematical_research/packages/research_core/research_core/campaign_validator.py",
 )
+_EXACT_GIT_COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 
 def _sha256(raw: bytes) -> str:
@@ -126,6 +130,122 @@ def _capture_contract_surfaces(root: Path) -> dict[Path, bytes]:
     if workbench_schema.exists():
         captured[workbench_schema] = _read_required(workbench_schema)
     return captured
+
+
+def _git_command(
+    root: Path,
+    *arguments: str,
+) -> tuple[bytes | None, OperationResult[Any] | None]:
+    environment = os.environ.copy()
+    environment["GIT_NO_LAZY_FETCH"] = "1"
+    environment["GIT_NO_REPLACE_OBJECTS"] = "1"
+    try:
+        completed = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(root), *arguments],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, _failure(
+            "historical_commit_invalid",
+            str(root),
+            f"unable to inspect the local Git object database: {exc}",
+        )
+    if completed.returncode != 0:
+        return None, _failure(
+            "historical_commit_invalid",
+            str(root),
+            "the required local Git object could not be read",
+        )
+    return completed.stdout, None
+
+
+def _resolve_exact_git_commit(
+    root: Path,
+    source_commit: str,
+) -> tuple[str | None, OperationResult[Any] | None]:
+    if not isinstance(source_commit, str) or not _EXACT_GIT_COMMIT_RE.fullmatch(
+        source_commit
+    ):
+        return None, _failure(
+            "historical_commit_invalid",
+            "source_commit",
+            "source_commit must be one full lowercase Git object identifier",
+        )
+    top_level_raw, failed = _git_command(root, "rev-parse", "--show-toplevel")
+    if failed is not None or top_level_raw is None:
+        return None, failed
+    try:
+        top_level = Path(top_level_raw.decode("utf-8", errors="strict").strip()).resolve()
+    except (UnicodeDecodeError, OSError, ValueError) as exc:
+        return None, _failure(
+            "historical_commit_invalid",
+            str(root),
+            f"local Git repository root is invalid: {exc}",
+        )
+    if top_level != root:
+        return None, _failure(
+            "historical_commit_invalid",
+            str(root),
+            "repo_root must be the exact local Git repository root",
+        )
+    object_type, failed = _git_command(root, "cat-file", "-t", source_commit)
+    if failed is not None or object_type is None:
+        return None, failed
+    if object_type.strip() != b"commit":
+        return None, _failure(
+            "historical_commit_invalid",
+            "source_commit",
+            "source_commit does not identify a commit object",
+        )
+    resolved_raw, failed = _git_command(
+        root,
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        f"{source_commit}^{{commit}}",
+    )
+    if failed is not None or resolved_raw is None:
+        return None, failed
+    try:
+        resolved = resolved_raw.decode("ascii", errors="strict").strip()
+    except UnicodeDecodeError as exc:
+        return None, _failure(
+            "historical_commit_invalid",
+            "source_commit",
+            f"resolved commit identifier is invalid: {exc}",
+        )
+    if resolved != source_commit:
+        return None, _failure(
+            "historical_commit_invalid",
+            "source_commit",
+            "source_commit did not resolve to the same exact commit object",
+        )
+    return resolved, None
+
+
+def _read_exact_git_blob(
+    root: Path,
+    *,
+    source_commit: str,
+    repo_path: str,
+) -> tuple[bytes | None, OperationResult[Any] | None]:
+    raw, failed = _git_command(
+        root,
+        "cat-file",
+        "blob",
+        f"{source_commit}:{repo_path}",
+    )
+    if failed is not None or raw is None:
+        return None, _failure(
+            "historical_blob_missing",
+            repo_path,
+            "required authority blob is absent from the exact source commit",
+        )
+    return raw, None
 
 
 def _ordered_contract_digest(root: Path, captured: Mapping[Path, bytes]) -> str:
@@ -634,48 +754,21 @@ def load_canonical_snapshot(
     )
 
 
-def load_legacy_campaign_snapshot(
-    repo_root: Path | str,
+def _construct_legacy_campaign_snapshot(
     *,
-    state_path: Path | str | None = None,
-    campaign_path: Path | str | None = None,
-    protocol_path: Path | str | None = None,
-    source_class: SourceClass | str = SourceClass.LIVE_CANONICAL,
-    source_commit: str | None = None,
+    root: Path,
+    source: SourceClass,
+    source_commit: str | None,
+    resolved_state: Path,
+    state_raw: bytes,
+    resolved_campaign: Path,
+    campaign_raw: bytes,
+    resolved_protocol: Path,
+    protocol_raw: bytes,
+    captured: Mapping[Path, bytes],
 ) -> OperationResult[LegacyCampaignSnapshot]:
-    """Load Campaign v4 and protocol against one same-buffer state capture."""
+    """Apply the one canonical Campaign snapshot interpretation to captured bytes."""
 
-    root = Path(repo_root).resolve()
-    try:
-        source = _coerce_source_class(source_class)
-    except ValueError as exc:
-        return _failure("canonical_source_not_authoritative", "source_class", str(exc))
-    resolved_state = _resolve(root, state_path, CANONICAL_STATE_REPO_PATH)
-    resolved_campaign = _resolve(root, campaign_path, CANONICAL_CAMPAIGN_REPO_PATH)
-    resolved_protocol = _resolve(root, protocol_path, CANONICAL_PROTOCOL_REPO_PATH)
-    for actual, expected in (
-        (resolved_state, CANONICAL_STATE_REPO_PATH),
-        (resolved_campaign, CANONICAL_CAMPAIGN_REPO_PATH),
-        (resolved_protocol, CANONICAL_PROTOCOL_REPO_PATH),
-    ):
-        unauthorized = _authorize(root, actual, expected, source)
-        if unauthorized is not None:
-            return unauthorized
-    try:
-        state_raw = _read_required(resolved_state)
-        campaign_raw = _read_required(resolved_campaign)
-        protocol_raw = _read_required(resolved_protocol)
-        captured = _capture_contract_surfaces(root)
-    except OSError as exc:
-        return _failure("campaign_compatibility_invalid", str(root), str(exc))
-    captured = dict(captured)
-    captured.update(
-        {
-            resolved_state: state_raw,
-            resolved_campaign: campaign_raw,
-            resolved_protocol: protocol_raw,
-        }
-    )
     campaign_sha256 = _sha256(campaign_raw)
     protocol_sha256 = _sha256(protocol_raw)
     canonical, failed = _build_canonical(
@@ -754,13 +847,132 @@ def load_legacy_campaign_snapshot(
         validation_contract_sha256=canonical.validation_contract_sha256,
         normalized_digest=normalized_digest,
     )
-    if source is SourceClass.LIVE_CANONICAL:
-        changed = _ensure_unchanged(captured)
-        if changed is not None:
-            return changed
     return OperationResult(
         value=snapshot,
         findings=combined_findings,
         authority_vector=snapshot.authority_vector,
         metrics={**canonical.validation.counts, **campaign_validation.counts},
+    )
+
+
+def load_legacy_campaign_snapshot(
+    repo_root: Path | str,
+    *,
+    state_path: Path | str | None = None,
+    campaign_path: Path | str | None = None,
+    protocol_path: Path | str | None = None,
+    source_class: SourceClass | str = SourceClass.LIVE_CANONICAL,
+    source_commit: str | None = None,
+) -> OperationResult[LegacyCampaignSnapshot]:
+    """Load Campaign v4 and protocol against one same-buffer state capture."""
+
+    root = Path(repo_root).resolve()
+    try:
+        source = _coerce_source_class(source_class)
+    except ValueError as exc:
+        return _failure("canonical_source_not_authoritative", "source_class", str(exc))
+    resolved_state = _resolve(root, state_path, CANONICAL_STATE_REPO_PATH)
+    resolved_campaign = _resolve(root, campaign_path, CANONICAL_CAMPAIGN_REPO_PATH)
+    resolved_protocol = _resolve(root, protocol_path, CANONICAL_PROTOCOL_REPO_PATH)
+    for actual, expected in (
+        (resolved_state, CANONICAL_STATE_REPO_PATH),
+        (resolved_campaign, CANONICAL_CAMPAIGN_REPO_PATH),
+        (resolved_protocol, CANONICAL_PROTOCOL_REPO_PATH),
+    ):
+        unauthorized = _authorize(root, actual, expected, source)
+        if unauthorized is not None:
+            return unauthorized
+    try:
+        state_raw = _read_required(resolved_state)
+        campaign_raw = _read_required(resolved_campaign)
+        protocol_raw = _read_required(resolved_protocol)
+        captured = _capture_contract_surfaces(root)
+    except OSError as exc:
+        return _failure("campaign_compatibility_invalid", str(root), str(exc))
+    captured = dict(captured)
+    captured.update(
+        {
+            resolved_state: state_raw,
+            resolved_campaign: campaign_raw,
+            resolved_protocol: protocol_raw,
+        }
+    )
+    result = _construct_legacy_campaign_snapshot(
+        root=root,
+        source=source,
+        source_commit=source_commit,
+        resolved_state=resolved_state,
+        state_raw=state_raw,
+        resolved_campaign=resolved_campaign,
+        campaign_raw=campaign_raw,
+        resolved_protocol=resolved_protocol,
+        protocol_raw=protocol_raw,
+        captured=captured,
+    )
+    if result.failure is not None or result.value is None:
+        return result
+    if source is SourceClass.LIVE_CANONICAL:
+        changed = _ensure_unchanged(captured)
+        if changed is not None:
+            return changed
+    return result
+
+
+def load_legacy_campaign_snapshot_from_git_commit(
+    repo_root: Path | str,
+    source_commit: str,
+) -> OperationResult[LegacyCampaignSnapshot]:
+    """Reconstruct canonical Campaign meaning from one exact local commit.
+
+    The returned source remains ``live_canonical`` because these are the bytes
+    that occupied every canonical authority path at the retained commit.  Git
+    objects are immutable, so this loader neither consults nor rechecks the
+    corresponding working-tree bytes after the object reads complete.
+    """
+
+    root = Path(repo_root).resolve()
+    exact_commit, failed = _resolve_exact_git_commit(root, source_commit)
+    if failed is not None or exact_commit is None:
+        return failed
+
+    repo_paths = tuple(
+        dict.fromkeys(
+            (
+                CANONICAL_STATE_REPO_PATH,
+                CANONICAL_CAMPAIGN_REPO_PATH,
+                CANONICAL_PROTOCOL_REPO_PATH,
+                STATE_SCHEMA_REPO_PATH,
+                WORKBENCH_SCHEMA_REPO_PATH,
+                *VALIDATION_CONTRACT_REPO_PATHS,
+                *AUTHORITY_DOCUMENT_PATHS.values(),
+            )
+        )
+    )
+    captured: dict[Path, bytes] = {}
+    by_repo_path: dict[str, bytes] = {}
+    for repo_path in repo_paths:
+        raw, failed = _read_exact_git_blob(
+            root,
+            source_commit=exact_commit,
+            repo_path=repo_path,
+        )
+        if failed is not None or raw is None:
+            return failed
+        by_repo_path[repo_path] = raw
+        captured[(root / repo_path).resolve()] = raw
+
+    resolved_state = (root / CANONICAL_STATE_REPO_PATH).resolve()
+    resolved_campaign = (root / CANONICAL_CAMPAIGN_REPO_PATH).resolve()
+    resolved_protocol = (root / CANONICAL_PROTOCOL_REPO_PATH).resolve()
+    return _construct_legacy_campaign_snapshot(
+        root=root,
+        source=SourceClass.LIVE_CANONICAL,
+        source_commit=exact_commit,
+        resolved_state=resolved_state,
+        state_raw=by_repo_path[CANONICAL_STATE_REPO_PATH],
+        resolved_campaign=resolved_campaign,
+        campaign_raw=by_repo_path[CANONICAL_CAMPAIGN_REPO_PATH],
+        resolved_protocol=resolved_protocol,
+        protocol_raw=by_repo_path[CANONICAL_PROTOCOL_REPO_PATH],
+        captured=captured,
     )

@@ -8,6 +8,7 @@ from .campaign_validator import (
 from .canonical_snapshot import (
     load_canonical_snapshot,
     load_legacy_campaign_snapshot,
+    load_legacy_campaign_snapshot_from_git_commit,
     normalized_state_digest,
     validation_contract_digest,
     verify_legacy_campaign_snapshot_current,
@@ -88,6 +89,7 @@ __all__ = [
     "compare_json_pointer_delta",
     "load_canonical_snapshot",
     "load_legacy_campaign_snapshot",
+    "load_legacy_campaign_snapshot_from_git_commit",
     "load_synthetic_workbench_fixture",
     "merge_literal_workbench_duplicate",
     "normalized_state_digest",

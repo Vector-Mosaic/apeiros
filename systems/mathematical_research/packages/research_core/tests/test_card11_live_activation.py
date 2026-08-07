@@ -10,6 +10,7 @@ import sys
 import tempfile
 import types
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,11 +39,15 @@ from research_core.card11_activation import (  # noqa: E402
     authorize_card11_preauthorized_live_activation,
     build_card11_live_activation_descendant_proof,
 )
+from research_core.canonical_snapshot import (  # noqa: E402
+    load_legacy_campaign_snapshot_from_git_commit,
+)
 from research_core.card11_lifecycle import (  # noqa: E402
     Card11LifecycleError,
     classify_card11_bootstrap,
     create_card11_live_preauthorization_reference,
     load_card11_live_preauthorization_reference,
+    reconstruct_card11_live_closeout_paths,
     verify_card11_live_closeout,
     verify_card11_live_preauthorization_reference,
 )
@@ -52,6 +57,7 @@ from research_core.card11_qualification import (  # noqa: E402
     execute_card11_live_activation,
 )
 from research_core.workspace_paths import (  # noqa: E402
+    WorkspacePathError,
     _issue_principal_attestation,
     _trusted_live_workspace_paths_from_base,
 )
@@ -119,6 +125,18 @@ class Card11LiveActivationTests(unittest.TestCase):
             bind_verified_card11_test_source(REPO_ROOT)
         )
         cls.source_commit = cls.source_binding.source_commit
+        cls.exact_source = load_legacy_campaign_snapshot_from_git_commit(
+            REPO_ROOT,
+            cls.source_commit,
+        )
+        if not cls.exact_source.ok:
+            raise AssertionError(cls.exact_source.failure)
+        cls.enterClassContext(
+            patch(
+                "research_core.card11_qualification.load_legacy_campaign_snapshot",
+                return_value=cls.exact_source,
+            )
+        )
 
     def setUp(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="codex-card11-live-")).resolve()
@@ -221,15 +239,11 @@ class Card11LiveActivationTests(unittest.TestCase):
         )
 
     def _verify_closeout(self, *, repo_root=REPO_ROOT, paths, operation_id):
-        # The shared implementation worktree is intentionally dirty while this
-        # focused suite runs.  Keep the production exact-commit/blob checks but
-        # suppress only that test-environment cleanliness precondition.
-        with patch("research_core.card11_qualification._verify_clean_worktree"):
-            return verify_card11_live_closeout(
-                repo_root=repo_root,
-                paths=paths,
-                operation_id=operation_id,
-            )
+        return verify_card11_live_closeout(
+            repo_root=repo_root,
+            paths=paths,
+            operation_id=operation_id,
+        )
 
     def _execute_completed_live(self, operation_id):
         _parent, plan, paths = self._parent_plan_paths(operation_id)
@@ -488,6 +502,154 @@ class Card11LiveActivationTests(unittest.TestCase):
                     permit=permit,
                     principal_attestation=fresh_principal,
                 )
+
+    def test_fresh_postcreation_paths_reconstruct_immutable_closeout_binding(
+        self,
+    ) -> None:
+        plan, original_paths = self._execute_completed_live(
+            "card11-live-fresh-closeout"
+        )
+        current_paths = self._resolver()
+        self.assertFalse(current_paths.root_observed_absent)
+        self.assertIsNotNone(current_paths.direct_parent_identity)
+
+        with patch(
+            "research_core.card11_lifecycle.resolve_trusted_live_workspace_paths",
+            return_value=current_paths,
+        ):
+            reconstructed = reconstruct_card11_live_closeout_paths(
+                operation_id=plan.document["operation_id"]
+            )
+
+        self.assertTrue(reconstructed.root_observed_absent)
+        self.assertEqual(
+            reconstructed.direct_parent_identity,
+            original_paths.direct_parent_identity,
+        )
+        verified = self._verify_closeout(
+            paths=reconstructed,
+            operation_id=plan.document["operation_id"],
+        )
+        self.assertEqual(verified.classification, "completed")
+
+    def test_fresh_closeout_path_reconstruction_rejects_drift_and_tampering(
+        self,
+    ) -> None:
+        plan, _original_paths = self._execute_completed_live(
+            "card11-live-fresh-path-gates"
+        )
+        operation_id = str(plan.document["operation_id"])
+        current_paths = self._resolver()
+        self.assertIsNotNone(current_paths.direct_parent_identity)
+        mismatched_paths = replace(
+            current_paths,
+            known_folder_base_identity="0" * 64,
+        )
+        with patch(
+            "research_core.card11_lifecycle.resolve_trusted_live_workspace_paths",
+            return_value=mismatched_paths,
+        ):
+            with self.assertRaises(Card11LifecycleError) as caught:
+                reconstruct_card11_live_closeout_paths(operation_id=operation_id)
+        self.assertEqual(
+            caught.exception.code,
+            "card11_live_closeout_historical_path_invalid",
+        )
+
+        operation = current_paths.control.for_operation(operation_id)
+        original_preauthorization = operation.preauthorization_reference.read_bytes()
+        tampered = json.loads(original_preauthorization)
+        tampered["direct_parent_identity"] = current_paths.direct_parent_identity
+        tampered["direct_parent_expected_absent"] = False
+        operation.preauthorization_reference.write_text(
+            json.dumps(tampered, sort_keys=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        try:
+            with patch(
+                "research_core.card11_lifecycle.resolve_trusted_live_workspace_paths",
+                return_value=current_paths,
+            ):
+                with self.assertRaises(Card11LifecycleError) as caught:
+                    reconstruct_card11_live_closeout_paths(
+                        operation_id=operation_id
+                    )
+            self.assertEqual(
+                caught.exception.code,
+                "card11_live_closeout_historical_path_invalid",
+            )
+        finally:
+            operation.preauthorization_reference.write_bytes(
+                original_preauthorization
+            )
+
+    def test_fresh_closeout_rejects_reparse_operation_chain(self) -> None:
+        plan, _original_paths = self._execute_completed_live(
+            "card11-live-operation-reparse"
+        )
+        operation_id = str(plan.document["operation_id"])
+        current_paths = self._resolver()
+        operation_root = current_paths.control.for_operation(operation_id).root
+
+        def reject_operation_reparse(path):
+            if Path(path) == operation_root:
+                raise WorkspacePathError("synthetic operation reparse point")
+            return Path(path).resolve()
+
+        with patch(
+            "research_core.card11_lifecycle.resolve_trusted_live_workspace_paths",
+            return_value=current_paths,
+        ), patch(
+            "research_core.card11_lifecycle.validate_workspace_root",
+            side_effect=reject_operation_reparse,
+        ):
+            with self.assertRaises(Card11LifecycleError) as caught:
+                reconstruct_card11_live_closeout_paths(operation_id=operation_id)
+        self.assertEqual(
+            caught.exception.code,
+            "card11_live_closeout_operation_path_invalid",
+        )
+
+    def test_live_closeout_rejects_exact_commit_authority_binding_mismatch(
+        self,
+    ) -> None:
+        plan, paths = self._execute_completed_live(
+            "card11-live-source-binding-mismatch"
+        )
+        source = self.exact_source.value
+        assert source is not None
+        mismatched_vector = replace(
+            source.authority_vector,
+            status_sha256="0" * 64,
+        )
+        mismatched_canonical = replace(
+            source.canonical_snapshot,
+            authority_vector=mismatched_vector,
+        )
+        mismatched_source = replace(
+            source,
+            canonical_snapshot=mismatched_canonical,
+            authority_vector=mismatched_vector,
+        )
+        mismatched_result = replace(
+            self.exact_source,
+            value=mismatched_source,
+            authority_vector=mismatched_vector,
+        )
+        with patch(
+            "research_core.card11_lifecycle."
+            "load_legacy_campaign_snapshot_from_git_commit",
+            return_value=mismatched_result,
+        ):
+            with self.assertRaises(Card11LifecycleError) as caught:
+                self._verify_closeout(
+                    paths=paths,
+                    operation_id=plan.document["operation_id"],
+                )
+        self.assertEqual(
+            caught.exception.code,
+            "card11_live_closeout_source_binding_mismatch",
+        )
 
     def test_live_closeout_verifier_rejects_persisted_chain_tampering(self) -> None:
         _parent, plan, paths = self._parent_plan_paths(

@@ -21,7 +21,7 @@ from typing import Any, Mapping, Sequence
 
 from .canonical_snapshot import (
     CANONICAL_STATE_REPO_PATH,
-    load_legacy_campaign_snapshot,
+    load_legacy_campaign_snapshot_from_git_commit,
 )
 from .card11_activation import (
     CARD11_LIVE_LOCAL_WORKSPACE_EFFECT,
@@ -38,7 +38,13 @@ from .json_support import (
 )
 from .research_model import deep_freeze, deep_thaw
 from .workspace_operation_lease import HeldKernelLease, verify_released_kernel_lease
-from .workspace_paths import TrustedLiveWorkspacePaths, WorkspacePaths
+from .workspace_paths import (
+    TrustedLiveWorkspacePaths,
+    WorkspacePathError,
+    WorkspacePaths,
+    resolve_trusted_live_workspace_paths,
+    validate_workspace_root,
+)
 
 
 _GRANT_ISSUER = object()
@@ -572,6 +578,97 @@ def load_card11_live_preauthorization_reference(
     )
 
 
+def reconstruct_card11_live_closeout_paths(
+    *,
+    operation_id: str,
+) -> TrustedLiveWorkspacePaths:
+    """Reconstruct the immutable precreation binding for fresh closeout review.
+
+    The trusted resolver necessarily observes the retained root and its direct
+    parent after C11-H completes.  The authorization record, however, is bound
+    to their point-in-time precreation state.  This helper validates the
+    current fixed OS-derived paths, reconstructs only that historical view from
+    the immutable preauthorization, and then reuses the canonical loader to
+    prove the complete parent/plan/reference binding before returning it.
+    """
+
+    current = resolve_trusted_live_workspace_paths()
+    if (
+        current.root_observed_absent
+        or current.direct_parent_identity is None
+        or current.direct_parent.is_symlink()
+        or not current.direct_parent.is_dir()
+        or current.workspace.root.is_symlink()
+        or not current.workspace.root.is_dir()
+    ):
+        raise Card11LifecycleError(
+            "card11_live_closeout_current_path_invalid",
+            "Card-11 retained root or direct parent is absent or unsafe",
+        )
+
+    operation = current.control.for_operation(operation_id)
+    try:
+        validate_workspace_root(current.control.operations)
+        validate_workspace_root(operation.root)
+    except (OSError, WorkspacePathError) as exc:
+        raise Card11LifecycleError(
+            "card11_live_closeout_operation_path_invalid",
+            "Card-11 retained operation path traverses a reparse point",
+        ) from exc
+    if (
+        current.control.operations.is_symlink()
+        or not current.control.operations.is_dir()
+        or operation.root.is_symlink()
+        or not operation.root.is_dir()
+    ):
+        raise Card11LifecycleError(
+            "card11_live_closeout_operation_path_invalid",
+            "Card-11 retained operation path is absent or unsafe",
+        )
+    preauthorization = _read_object(operation.preauthorization_reference)
+    historical_parent_identity = preauthorization.get("direct_parent_identity")
+    historical_parent_absent = preauthorization.get(
+        "direct_parent_expected_absent"
+    )
+    if (
+        set(preauthorization) != _LIVE_PREAUTHORIZATION_REFERENCE_KEYS
+        or preauthorization.get("schema_version")
+        != "mathematical_research.card11_live_preauthorization_reference.v1"
+        or preauthorization.get("operation_id") != operation_id
+        or preauthorization.get("operation_purpose") != "live_activation"
+        or preauthorization.get("trusted_base_identity")
+        != current.known_folder_base_identity
+        or preauthorization.get("relative_parent_suffix")
+        != current.parent_relative_suffix
+        or preauthorization.get("relative_root_suffix")
+        != current.root_relative_suffix
+        or historical_parent_identity is not None
+        or historical_parent_absent is not True
+        or preauthorization.get("root_expected_absent") is not True
+    ):
+        raise Card11LifecycleError(
+            "card11_live_closeout_historical_path_invalid",
+            "Card-11 immutable precreation path binding is stale or mismatched",
+        )
+
+    historical = TrustedLiveWorkspacePaths(
+        known_folder_base=current.known_folder_base,
+        known_folder_base_identity=current.known_folder_base_identity,
+        parent_relative_suffix=current.parent_relative_suffix,
+        root_relative_suffix=current.root_relative_suffix,
+        direct_parent=current.direct_parent,
+        direct_parent_identity=historical_parent_identity,
+        root_observed_absent=True,
+        workspace=current.workspace,
+        control=current.control,
+    )
+    load_card11_live_preauthorization_reference(
+        paths=historical,
+        operation_id=operation_id,
+    )
+    return historical
+
+
 def create_card11_started_receipt(
     *,
     paths: TrustedLiveWorkspacePaths,
@@ -846,9 +943,9 @@ def _verify_card11_live_retained_source(
             "card11_live_closeout_source_invalid",
             "Card-11 retained repository source is absent",
         ) from exc
-    result = load_legacy_campaign_snapshot(
+    result = load_legacy_campaign_snapshot_from_git_commit(
         root,
-        source_commit=str(plan.document["source_commit"]),
+        str(plan.document["source_commit"]),
     )
     if not result.ok or result.value is None:
         failure = result.failure
@@ -891,30 +988,6 @@ def _verify_card11_live_retained_source(
             "Card-11 retained canonical, Campaign, protocol, project, or import binding differs",
         )
 
-    # Reuse the existing Card-11 source owner rather than introducing another
-    # interpretation of clean/current/exact-pushed source identity.
-    from .card11_qualification import (
-        Card11QualificationError,
-        _verify_clean_worktree,
-        _verify_exact_pushed_source,
-    )
-
-    try:
-        _verify_clean_worktree(root)
-        _verify_exact_pushed_source(
-            root,
-            source_commit=str(plan.document["source_commit"]),
-            relative_paths=(
-                vector.canonical_state_path,
-                str(vector.campaign_path),
-                str(vector.protocol_path),
-            ),
-        )
-    except Card11QualificationError as exc:
-        raise Card11LifecycleError(
-            "card11_live_closeout_source_not_exact_pushed",
-            "Card-11 retained source is not one clean exact origin/building commit",
-        ) from exc
     return source
 
 
@@ -1930,6 +2003,7 @@ __all__ = [
     "exchange_card11_provisioning_grant",
     "load_card11_live_preauthorization_reference",
     "prepare_card11_control_paths",
+    "reconstruct_card11_live_closeout_paths",
     "verify_card11_live_closeout",
     "verify_card11_live_preauthorization_reference",
 ]

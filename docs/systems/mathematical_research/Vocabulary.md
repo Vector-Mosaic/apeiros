@@ -492,9 +492,11 @@ package and staged-activation application. [Status](Status.md) and the
 [workspace Status](Subsystems/research_workspace/Status.md) own current
 qualification and activation truth.
 
-**Intentionally deferred.** A live root, Mission Controller, provider action,
-authenticated actors, notification transport, numerical operating ceilings,
-and activation remain subject to their separately authorized gates.
+**Intentionally deferred.** A Mission-selected live workbench root, Mission
+Controller, provider action, authenticated actors, notification transport,
+numerical operating ceilings, and Mission activation remain subject to their
+separately authorized gates. The inert C11-H pre-cutover observer root does not
+satisfy any of those gates.
 
 ### Discovery-Fitness Qualification
 

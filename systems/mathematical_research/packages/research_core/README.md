@@ -71,8 +71,8 @@ The `WORKSPACE-INACTIVE` verification target owns the integrated disposable-root
 qualification. Cards 1-10 are qualified only at exact pushed commit
 `0000000000000000000000000000000000000000`, as recorded in
 `docs/systems/mathematical_research/Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md`.
-They remain inactive, and Cards 11 and later activation gates remain separately
-unauthorized.
+That qualification left Cards 1-10 inactive and did not authorize Card 11 or
+any later activation gate.
 
 The separately versioned pre-Card-11 package slice P11-A through P11-G adds
 Mission-v3 progressive Strategy/ready-unit and topology contracts, immutable
@@ -116,8 +116,8 @@ ambiguous, stale, replayed, cross-root, or cross-lease states fail closed.
 
 The internal cataloged operator preserves `usage`, `preview`, C11-G upfront
 `authorize`, bounded `revoke`, `inspect`, and noninteractive disposable
-`qualify`, and adds separate C11-H `authorize-live`, `revoke-live`, and
-`activate` routes. The C11-G `authorize` path is the native-human interruption
+`qualify`, and adds separate C11-H `authorize-live`, `revoke-live`, `activate`,
+and read-only `verify-live-closeout` routes. The C11-G `authorize` path is the native-human interruption
 and persists only a token-free reference directly beneath the selected
 disposable base. `revoke` rereads that reference, rechecks the exact
 source commit, stable principal, disposable path, envelope, and parent subject, and
@@ -145,11 +145,15 @@ focused software target. `authorize-live` stores immutable
 `activate` stores distinct `authorization-reference.json` and independently
 reopens exact source, released lease, workspace, backup, restore, readback, and
 closeout. It cannot use C11-G authority, select a caller root, retry, prompt
-again, or continue to a later Card. Until the exact pushed implementation
-passes its fresh C11-G prerequisite and the one authorized live attempt
-independently closes, it establishes no live root. No Card 11 package or target
-result by itself establishes coordination, provider/public/canonical effect,
-mathematical result, or RH.
+again, or continue to a later Card. `verify-live-closeout` reconstructs only
+the immutable historical pre-effect path view, reloads all authority and
+validation surfaces from the bound exact local Git commit, separately validates
+current fixed paths, and delegates to the canonical persisted-state verifier
+without broker access or writes. The sole authorized attempt completed at exact
+pushed source `0000000000000000000000000000000000000000`; the retained root is quiesced
+and its authority is consumed. No Card 11 package, target, or live closeout
+establishes coordination, provider/public/canonical effect, mathematical
+result, or RH.
 
 `card11_replica_qualification.py` owns the software-only C11-G cohort contract.
 It module-issues one three-slot manifest before execution, projects the exact

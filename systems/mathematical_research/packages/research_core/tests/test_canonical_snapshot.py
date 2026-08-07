@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,17 +18,68 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 import research_core.canonical_snapshot as snapshot_module  # noqa: E402
 from research_core.canonical_snapshot import (  # noqa: E402
+    AUTHORITY_DOCUMENT_PATHS,
     CANONICAL_CAMPAIGN_REPO_PATH,
     CANONICAL_PROTOCOL_REPO_PATH,
     CANONICAL_STATE_REPO_PATH,
+    STATE_SCHEMA_REPO_PATH,
     VALIDATION_CONTRACT_REPO_PATHS,
+    WORKBENCH_SCHEMA_REPO_PATH,
     load_canonical_snapshot,
     load_legacy_campaign_snapshot,
+    load_legacy_campaign_snapshot_from_git_commit,
     normalized_state_digest,
     validation_contract_digest,
     verify_snapshot_current,
 )
 from research_core.research_model import SourceClass, TypedReference, deep_thaw  # noqa: E402
+
+
+def _git(root: Path, *arguments: str) -> bytes:
+    completed = subprocess.run(
+        ["git", "-C", str(root), *arguments],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if completed.returncode != 0:
+        raise AssertionError(
+            f"git {' '.join(arguments)} failed: "
+            f"{completed.stderr.decode('utf-8', errors='replace')}"
+        )
+    return completed.stdout
+
+
+def _required_historical_paths() -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            (
+                CANONICAL_STATE_REPO_PATH,
+                CANONICAL_CAMPAIGN_REPO_PATH,
+                CANONICAL_PROTOCOL_REPO_PATH,
+                STATE_SCHEMA_REPO_PATH,
+                WORKBENCH_SCHEMA_REPO_PATH,
+                *VALIDATION_CONTRACT_REPO_PATHS,
+                *AUTHORITY_DOCUMENT_PATHS.values(),
+            )
+        )
+    )
+
+
+def _seed_exact_commit_repository(root: Path) -> str:
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "--quiet")
+    _git(root, "config", "user.name", "Canonical Snapshot Test")
+    _git(root, "config", "user.email", "canonical-snapshot@example.invalid")
+    _git(root, "config", "core.autocrlf", "false")
+    source_commit = _git(REPO_ROOT, "rev-parse", "HEAD").decode("ascii").strip()
+    for repo_path in _required_historical_paths():
+        destination = root / repo_path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(_git(REPO_ROOT, "show", f"{source_commit}:{repo_path}"))
+    _git(root, "add", "--", ".")
+    _git(root, "commit", "--quiet", "-m", "exact canonical snapshot fixture")
+    return _git(root, "rev-parse", "HEAD").decode("ascii").strip()
 
 
 class CanonicalSnapshotTests(unittest.TestCase):
@@ -127,6 +179,113 @@ class CanonicalSnapshotTests(unittest.TestCase):
         )
         with self.assertRaises(TypeError):
             snapshot.control["campaign_status"] = "running"  # type: ignore[index]
+
+    def test_exact_commit_snapshot_ignores_later_worktree_edits_without_mutation(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source_commit = _seed_exact_commit_repository(root)
+            source_status = _git(
+                root,
+                "show",
+                f"{source_commit}:{AUTHORITY_DOCUMENT_PATHS['status_sha256']}",
+            )
+            current_status = root / AUTHORITY_DOCUMENT_PATHS["status_sha256"]
+            current_status.write_bytes(source_status + b"\nlater current-truth edit\n")
+            before = _git(root, "status", "--porcelain=v1", "-z")
+
+            result = load_legacy_campaign_snapshot_from_git_commit(
+                root,
+                source_commit,
+            )
+
+            after = _git(root, "status", "--porcelain=v1", "-z")
+            self.assertTrue(result.ok, result.failure)
+            snapshot = result.value
+            assert snapshot is not None
+            self.assertEqual(before, after)
+            self.assertEqual(snapshot.authority_vector.source_commit, source_commit)
+            self.assertEqual(
+                snapshot.authority_vector.source_class,
+                SourceClass.LIVE_CANONICAL,
+            )
+            self.assertEqual(
+                snapshot.authority_vector.status_sha256,
+                hashlib.sha256(source_status).hexdigest(),
+            )
+            self.assertNotEqual(
+                snapshot.authority_vector.status_sha256,
+                hashlib.sha256(current_status.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                snapshot.authority_vector.canonical_state_path,
+                CANONICAL_STATE_REPO_PATH,
+            )
+            self.assertEqual(
+                snapshot.authority_vector.campaign_path,
+                CANONICAL_CAMPAIGN_REPO_PATH,
+            )
+            self.assertEqual(
+                snapshot.authority_vector.protocol_path,
+                CANONICAL_PROTOCOL_REPO_PATH,
+            )
+
+    def test_exact_commit_snapshot_fails_closed_for_commit_blob_and_data_errors(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source_commit = _seed_exact_commit_repository(root)
+
+            missing_commit = load_legacy_campaign_snapshot_from_git_commit(
+                root,
+                "0" * len(source_commit),
+            )
+            self.assertFalse(missing_commit.ok)
+            self.assertEqual(
+                missing_commit.failure.code,
+                "historical_commit_invalid",
+            )
+            non_exact = load_legacy_campaign_snapshot_from_git_commit(root, "HEAD")
+            self.assertFalse(non_exact.ok)
+            self.assertEqual(non_exact.failure.code, "historical_commit_invalid")
+
+            (root / WORKBENCH_SCHEMA_REPO_PATH).unlink()
+            _git(root, "add", "--all", "--", WORKBENCH_SCHEMA_REPO_PATH)
+            _git(root, "commit", "--quiet", "-m", "remove required workbench schema")
+            missing_blob_commit = _git(root, "rev-parse", "HEAD").decode("ascii").strip()
+            missing_blob = load_legacy_campaign_snapshot_from_git_commit(
+                root,
+                missing_blob_commit,
+            )
+            self.assertFalse(missing_blob.ok)
+            self.assertEqual(missing_blob.failure.code, "historical_blob_missing")
+            self.assertEqual(missing_blob.failure.location, WORKBENCH_SCHEMA_REPO_PATH)
+
+            state_path = root / CANONICAL_STATE_REPO_PATH
+            state_path.write_bytes(b"{}\n")
+            workbench_path = root / WORKBENCH_SCHEMA_REPO_PATH
+            workbench_path.parent.mkdir(parents=True, exist_ok=True)
+            workbench_path.write_bytes(
+                _git(
+                    REPO_ROOT,
+                    "show",
+                    f"HEAD:{WORKBENCH_SCHEMA_REPO_PATH}",
+                )
+            )
+            _git(root, "add", "--", CANONICAL_STATE_REPO_PATH, WORKBENCH_SCHEMA_REPO_PATH)
+            _git(root, "commit", "--quiet", "-m", "invalid canonical state")
+            invalid_data_commit = _git(root, "rev-parse", "HEAD").decode("ascii").strip()
+            invalid_data = load_legacy_campaign_snapshot_from_git_commit(
+                root,
+                invalid_data_commit,
+            )
+            self.assertFalse(invalid_data.ok)
+            self.assertIn(
+                invalid_data.failure.code,
+                {"canonical_state_invalid", "canonical_state_schema_invalid"},
+            )
 
     def test_validation_contract_digest_is_ordered_and_content_sensitive(self) -> None:
         captured = snapshot_module._capture_contract_surfaces(REPO_ROOT)

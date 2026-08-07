@@ -11,9 +11,11 @@ operational and evidentiary data and cannot change claims, verdicts, theorem-DAG
 edges, proof programs, the Campaign slot, or RH status.
 
 Cards 1-10 and P11-A through P11-G create data only below caller-supplied
-disposable roots. C11-H has a deterministic live-root/control-path layout in
-the current pre-live source, but no live C11-H data has been created. No
-provider-owned store exists.
+disposable roots. C11-H created one deterministic live-root/control-path
+generation at exact source `0000000000000000000000000000000000000000`.
+That generation is quiesced with no current writer, Mission, Strategy, or
+launch-capable records. Its bound backup, verified-read-only restore, and
+terminally consumed authority remain retained. No provider-owned store exists.
 
 ## Physical layout
 
@@ -196,10 +198,10 @@ byte custody for selected Evidence, not a Git replacement. Cards 1-10 perform
 no automatic Evidence deletion, backup pruning, external replication, or
 canonical-state migration.
 
-All workspace data created so far is disposable qualification evidence. The
-implemented live layout is still uninstantiated. Finite qualification or a
-future operational closeout can establish only the declared software effect;
-no data artifact can itself establish a mathematical claim.
+Workspace data now consists of disposable qualification evidence plus the one
+retained inert C11-H observer generation and its verified backup/restore
+closure. The accepted operational closeout establishes only that declared
+software effect; no data artifact can itself establish a mathematical claim.
 
 The tracked Campaign-v4 historical replay corpus is a strict, digest-bound test
 fixture captured from Git history. It is not workspace state, live coordination

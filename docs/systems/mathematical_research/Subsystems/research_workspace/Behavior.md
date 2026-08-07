@@ -6,11 +6,11 @@
 
 This document describes the package behavior implemented for inactive Research
 Workspace Cards 1-10, the separately versioned pre-Card-11 prerequisites
-P11-A through P11-G, Card 11's disposable-root path, and the pre-live C11-H
-activation path. Every completed qualification so far used caller-supplied
-disposable roots. The C11-H implementation resolves its deterministic live root
-internally, but its live attempt has not run. These paths do not activate a
-Mission, dispatch an Attempt,
+P11-A through P11-G, Card 11's disposable-root path, and the completed bounded
+C11-H observer bootstrap. Every qualification target used caller-supplied
+disposable roots; the separate C11-H operation resolved and retained its
+deterministic live root internally. These paths do not activate a Mission,
+dispatch an Attempt,
 contact a provider, mutate Campaign v4 or `research_state.json`, run a
 benchmark, decide Admission, publish, or change mathematical status.
 
@@ -25,16 +25,19 @@ This does not extend the Cards 1-10 receipt or create a live root, Mission,
 Strategy transition, provider or dispatch effect, active Attempt adapter,
 Campaign or canonical mutation, Admission decision, benchmark corpus/master or
 result, authenticated external custody, public or publication path, or
-mathematical effect. Card 11 live effect and Cards 12-16 remain unauthorized;
+mathematical effect. That inactive qualification did not authorize Card 11
+live effect or Cards 12-16;
 `B0`, `B1`, `T-001`, the
 theta/Fourier-to-Stieltjes bridge, and RH remain open, with no theorem-DAG edge
 moved. C11-G's exact clean-commit replicas, lower-assurance task-explicit parent
 authorization, strict-descendant fourth run, and independent closeout are
 accepted only for disposable zero-effect scope at
 `0000000000000000000000000000000000000000`; native assurance remains
-unqualified. C11-H is implemented under its separate task-explicit contract,
-but fresh exact-source C11-G qualification and the sole live attempt remain
-pending after the implementation commit is pushed; no live root exists yet.
+unqualified. C11-H separately completed its sole task-explicit, zero-retry live
+operation at exact pushed source
+`0000000000000000000000000000000000000000` after fresh exact-source C11-G
+qualification. The retained root is quiesced, authority is consumed, and Cards
+12-16 remain unauthorized.
 
 ## State and writer behavior
 
@@ -249,7 +252,8 @@ tampered closeout remain blocked or ambiguous and never retry automatically.
 It preserves `usage`, read-only `preview` and `inspect`, assurance-mode-explicit
 C11-G `authorize`, bounded owner-backed `revoke`, and preauthorization-bound
 noninteractive disposable `qualify`, and adds distinct C11-H `authorize-live`,
-`revoke-live`, and `activate` verbs. The live path accepts no caller-selected
+`revoke-live`, `activate`, and read-only `verify-live-closeout` verbs. The live
+path accepts no caller-selected
 root, performs no later prompt, permits no retry, and cannot continue to Card
 12+. The noninteractive
 `WORKSPACE-CARD11-DISPOSABLE` target validates this machinery but does not
@@ -283,6 +287,12 @@ independent verifier then reopens both references, canonical/Git/Research-
 Protocol sources, the released lease, workspace, bound backup, read-only
 restore, readback, and closeout. Any partial, tampered, deleted, mismatched, or
 ambiguous chain is retained and blocked with no automatic repair or retry.
+After creation, `verify-live-closeout` resolves the fixed current paths,
+reconstructs only the immutable historical pre-effect absence observation,
+loads every canonical authority and validation surface from the exact retained
+local Git commit, and delegates to the canonical verifier. It contacts no
+broker and performs no write, repair, retry, revocation, or later-card
+transition.
 
 Software replicas and the assurance-bound dry run are non-substitutable execution
 roles. Software plans name only the internal package harness and can receive

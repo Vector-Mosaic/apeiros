@@ -137,7 +137,8 @@ security, recovery, and non-mutation tests are registered under
 `WORKSPACE-INACTIVE`. Cards 1-10 are
 [qualified only at the inactive disposable-root scope](Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md)
 and exact pushed commit `0000000000000000000000000000000000000000`.
-No live Card 11 or later activation behavior is authorized.
+That Cards 1-10 qualification did not authorize live Card 11 or later
+activation behavior.
 
 The separate pre-Card-11 inactive slice P11-A through P11-G adds Mission-v3
 progressive Strategy/ready-unit and topology contracts, typed immutable
@@ -155,18 +156,18 @@ That separate qualification does not extend Cards 1-10 and establishes no live
 workspace, Mission or Strategy coordination, provider action, dispatch,
 Attempt adapter, Campaign or canonical mutation, semantic Admission, benchmark
 result, authenticated external custody, public delivery, publication, proof,
-or mathematical effect. Card 11 live effect and Cards 12 through 16 remain
-unauthorized; `B0`, `B1`,
+or mathematical effect. That P11 qualification did not authorize Card 11 live
+effect or Cards 12 through 16; `B0`, `B1`,
 `T-001`, the source-to-Stieltjes bridge, and RH remain open, and no RH-facing
 theorem-DAG edge moved.
 
 The Card 11 implementation includes the disposable-root path and a distinct
-pre-live C11-H path for the deterministic local `pre_cutover_observer` root.
+C11-H path for the deterministic local `pre_cutover_observer` root.
 Schema migration 0004, exact OS-principal and
 Workstation approval bindings, one-use activation permit/grant/capability
 chains, the generalized parent-scope kernel lease, and store-enforced command
-families are implemented without selecting the deterministic live RH root. One
-bounded writer epoch may persist only the exact eight-row Campaign observation
+families bound the deterministic root. One bounded writer epoch may persist
+only the exact eight-row Campaign observation
 and administrative closure, derive a Campaign-owned zero-Mission projection,
 quiesce, create and verify a bound backup and side-by-side read-only restore,
 and seal two agreeing fresh-process snapshots into a terminal closeout.
