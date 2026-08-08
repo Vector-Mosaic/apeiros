@@ -299,7 +299,12 @@ class QualificationDispatchPort(Protocol):
         arm: MissionSupportArm,
         *,
         authorization_capability_digest: str,
+        now: datetime,
     ) -> DispatchReceipt: ...
+
+    def abort_dispatch(self, *, reason: str, now: datetime) -> bool:
+        """Enter durable zero-launch recovery and reconcile provider effects."""
+        ...
 
 
 class DispatchAuthorizationPort(Protocol):
@@ -525,6 +530,7 @@ class Card13QualificationCoordinator:
                     authorization_capability_digest=(
                         self._dispatch_capability.capability_digest
                     ),
+                    now=now,
                 )
                 if (
                     type(receipt) is not DispatchReceipt
@@ -540,8 +546,23 @@ class Card13QualificationCoordinator:
                         "early_result_mismatch", "early result has another Attempt"
                     )
                 self._dispatch_receipts[arm.arm_key] = receipt
-        except Exception:
+        except Exception as dispatch_error:
             self._posture = QualificationPosture.BLOCKED
+            try:
+                recovered = port.abort_dispatch(
+                    reason="partial_dispatch",
+                    now=now,
+                )
+            except Exception as abort_error:
+                raise Card13QualificationError(
+                    "dispatch_abort_failed",
+                    "partial dispatch recovery failed and remains blocked",
+                ) from abort_error
+            if not recovered:
+                raise Card13QualificationError(
+                    "dispatch_recovery_blocked",
+                    "partial dispatch has unknown or uncleared provider effects",
+                ) from dispatch_error
             raise
         if tuple(self._dispatch_receipts) != self.plan.arm_keys:
             self._posture = QualificationPosture.BLOCKED

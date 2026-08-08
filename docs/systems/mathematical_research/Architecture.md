@@ -1421,6 +1421,31 @@ master, run a benchmark, activate a controller, or authorize a live Mission.
 Cards 11-15 retain their separate gates, and no discovery-fitness claim or
 Cards-15 expansion follows from finite software qualification alone.
 
+Card 13 build cards C13-A through C13-F are implemented within the accepted
+owners and only in the dedicated disposable/nonsecret mode. Closed contracts,
+the restart-durable lifecycle/store, categorical coordination, canonical
+qualification seals, and read-only operator composition live in
+`research_core`; concrete Attempt execution, the append-only journal, sealed
+artifact custody, and source/provider verification remain in Workstation
+Control. The exact eight-case corpus model distinguishes its configuration-
+independent content/index digest from its configuration-bound instance digest.
+One complete run persists 48 arm-stage Evidence revisions and eight case-
+barrier Evidence revisions, and retains 16 sealed output cards plus 16 sealed
+worker-evidence artifacts.
+
+The ordinary integrated harness uses public/synthetic cases, a fake source
+verifier, a fake provider, and unauthenticated fake custody. Its historical and
+mandatory-capability findings remain inconclusive and its schema-valid terminal
+status is necessarily `software_qualified_restricted_blocked`. The implemented
+`WORKSPACE-CARD13-NONSECRET` target instead requires an exact clean pushed
+`origin/building` commit and Git-tree source verification before any provider
+launch, while intentionally retaining the fake provider and unauthenticated
+custody. That target is pending its required exact-source execution; there is
+no accepted Card-13 A-F qualification receipt. C13-G still requires an
+unexposed restricted corpus and separately authenticated external custody,
+Mission coordination remains inactive, and Card 14 remains parked behind that
+unchanged gate.
+
 ## Accepted implementation boundary
 
 `Subsystems/research_workspace/Architecture.md` resolves the implemented

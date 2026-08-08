@@ -187,6 +187,64 @@ privileged coherent rollback of the entire authenticated artifact set to an
 earlier mutually valid state; preventing that requires an external monotonic
 witness and is not claimed by C11-H.
 
+## Card 13 nonsecret qualification behavior
+
+C13-A through C13-F are implemented as proof-neutral package composition in a
+dedicated caller-owned disposable/nonsecret workspace. The Card-13 contract
+owner freezes one exact configuration and manifest, validates version-two
+Session intent and Attempt-result envelopes, and validates custody and
+terminal-receipt shape without authenticating a signature. The canonical
+WorkspaceStore-backed lifecycle separates the incumbent Campaign premise from
+a bounded shadow-qualification epoch, binds one front-loaded authorization and
+restrictive descendants to the frozen arm set, and replays exact persisted
+transitions without creating Mission coordination.
+
+The qualification coordinator accepts only the complete preregistered
+`mission_support` arm set. It preserves preselection, output, post-disposition,
+and case-barrier order as canonical qualification Evidence: three revisions for
+each of 16 arms plus one revision for each of eight case barriers, for 56 unique
+Evidence references. It admits unknown or late results only at their declared
+evidence strength and returns separate categorical findings without a scalar
+score or successor selection. The Mathematical Research Attempt bridge binds
+each arm to its exact intent, source, configuration, manifest, packet bytes,
+runtime directory, provider fence, and Workstation-owned Attempt identity. The
+Workstation adapter owns launch, journal, source verification, terminal artifact
+sealing, readback, and rehash verification. The bridge accepts
+`QualificationScope.NONSECRET` only and rejects restricted scope before
+dispatch because the current provider boundary is not qualified to hard-enforce
+the restricted contract.
+
+Pause, stop, narrow, and revoke first persist the zero-launch lifecycle head and
+existing class-D diagnostic through the OPERATOR owner before a provider effect.
+Nonclear reconciliation persists the existing A2 alert and hold. Restart
+restores the exact lifecycle head, adopts exact replay, resolves A2 only from a
+clear fence-bound reconciliation, and never repeats a provider effect after a
+durable resolution. Paired same-revision research-control and operator-control
+snapshots render task-only Now plus Attention; class D remains diagnostic-only,
+an unresolved A2 is urgent, and a resolved A2 disappears. Explicit failback
+creates a new Campaign epoch and remains zero-launch.
+
+The C13-F harness builds the exact eight-case matrix--one public/synthetic
+historical and one synthetic prompt-withheld analogue in each of four decision
+classes--and two frozen Context arms per case. All 16 Attempts dispatch before
+semantic exposure; each terminal Attempt seals one output card and one worker-
+evidence artifact; and deterministic arm seals and case barriers close. The
+ordinary test harness uses a fake source verifier, fake provider, and fake
+custody verifier. Its receipt remains
+`software_qualified_restricted_blocked; restricted_gate_unavailable`, with
+historical and mandatory-capability findings inconclusive and fake custody
+explicitly unauthenticated.
+
+The implemented `WORKSPACE-CARD13-NONSECRET` target adds a fail-before-launch
+preflight requiring a clean repository whose HEAD, local `origin/building`, and
+remote `refs/heads/building` are one commit, then uses Git-tree source
+verification for all 16 Attempts. It deliberately keeps the fake provider and
+unauthenticated fake custody. The target has not yet run at its required exact
+clean pushed commit and no A-F qualification receipt is accepted. Neither
+harness creates a restricted master, authenticated custody, blinded-capability
+claim, live Mission, Strategy change, Campaign mutation, canonical write,
+public effect, or mathematical inference.
+
 ## Campaign behavior
 
 The coordinator updates the single slot only between waves, validates and

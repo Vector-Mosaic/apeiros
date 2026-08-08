@@ -458,6 +458,8 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 if statement.startswith("CREATE TABLE evidence_relation ")
             )
             connection.execute("BEGIN EXCLUSIVE")
+            connection.execute("DROP TABLE card13_lifecycle_transition")
+            connection.execute("DROP TABLE card13_shadow_qualification_binding")
             connection.execute("DROP TABLE card11_campaign_observation")
             connection.execute("DROP TABLE card11_activation_binding")
             connection.execute("DROP TABLE card11_activation_record")

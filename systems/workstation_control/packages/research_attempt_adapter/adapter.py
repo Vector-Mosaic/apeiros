@@ -36,7 +36,7 @@ from .source_verifier import SourceVerifier
 
 
 FailureInjector = Callable[[str, AttemptRecord], None]
-_SEALED_ARTIFACT_DIRECTORY = ".research-attempt-sealed"
+_ARTIFACT_STORE_SUFFIX = ".research-attempt-artifacts"
 
 
 class ResearchAttemptAdapter:
@@ -61,6 +61,16 @@ class ResearchAttemptAdapter:
             self._providers[provider.provider_id] = provider
         self._failure_injector = failure_injector
         self._source_verifier = source_verifier
+        journal_parent_path = self.journal.path.parent
+        self._require_directory_without_reparse(
+            journal_parent_path,
+            unavailable_code="artifact_store_unavailable",
+        )
+        journal_parent = journal_parent_path.resolve(strict=True)
+        self._artifact_store_root = (
+            journal_parent / f".{self.journal.path.name}{_ARTIFACT_STORE_SUFFIX}"
+        )
+        self._ensure_sealed_directory(self._artifact_store_root)
 
     def _inject(self, point: str, record: AttemptRecord) -> None:
         if self._failure_injector is not None:
@@ -77,7 +87,51 @@ class ResearchAttemptAdapter:
 
     @staticmethod
     def output_directory(record: AttemptRecord) -> str:
-        return str((Path(record.intent.output_root) / record.attempt_id).resolve(strict=False))
+        return str(
+            (Path(record.intent.output_root) / record.attempt_id).resolve(strict=False)
+        )
+
+    @property
+    def artifact_store_root(self) -> str:
+        """Return the adapter-owned artifact-store root; providers never receive it."""
+        return str(self._artifact_store_root)
+
+    def verify_sealed_artifacts(
+        self,
+        attempt_id: str,
+        artifacts: Iterable[OutputArtifact],
+    ) -> tuple[OutputArtifact, ...]:
+        """Re-open and verify exact adapter-owned bytes before semantic admission."""
+        record = self.journal.get_attempt(attempt_id)
+        artifact_tuple = tuple(artifacts)
+        if not artifact_tuple:
+            return artifact_tuple
+        if not any(
+            event.artifacts == artifact_tuple
+            for event in self.journal.events(attempt_id)
+        ):
+            raise ContractError(
+                "artifact_not_recorded",
+                "The artifact set is not an exact journal-recorded Attempt artifact set.",
+            )
+
+        sealed_directory = self._sealed_directory(record)
+        self._require_safe_artifact_boundaries(record, sealed_directory)
+        for artifact in artifact_tuple:
+            expected_path = sealed_directory / f"sha256-{artifact.sha256}.artifact"
+            if Path(artifact.path) != expected_path:
+                raise ContractError(
+                    "artifact_seal_path_mismatch",
+                    "A recorded artifact does not identify its canonical adapter-owned seal.",
+                )
+            self._verify_artifact_content(
+                expected_path,
+                artifact.size_bytes,
+                artifact.sha256,
+                require_single_link=True,
+                seal=True,
+            )
+        return artifact_tuple
 
     def install_fence(self, fence: ExecutionFence) -> ExecutionFence:
         self._provider(fence.provider_id)
@@ -139,6 +193,7 @@ class ResearchAttemptAdapter:
         )
         output_directory = self.output_directory(record)
         Path(output_directory).mkdir(parents=True, exist_ok=True)
+        self._require_provider_output_disjoint(record, require_output=True)
         self.journal.append_event(
             attempt_id=record.attempt_id,
             operation_key="launch_requested",
@@ -209,7 +264,10 @@ class ResearchAttemptAdapter:
                 detail_code="cancelled_before_launch",
             )
             return self.journal.get_attempt(attempt_id)
-        if record.state in TERMINAL_STATES or record.state is AttemptState.CANCEL_REQUESTED:
+        if (
+            record.state in TERMINAL_STATES
+            or record.state is AttemptState.CANCEL_REQUESTED
+        ):
             return record
         self.journal.append_event(
             attempt_id=attempt_id,
@@ -314,7 +372,13 @@ class ResearchAttemptAdapter:
                         "fence_cancel_unknown",
                     )
                 else:
-                    if observation.state in {
+                    if not self._observation_identity_matches(current, observation):
+                        self._record_unknown(
+                            current,
+                            "provider_identity_mismatch",
+                            "fence_cancel_unknown",
+                        )
+                    elif observation.state in {
                         ProviderState.CANCELLED,
                         ProviderState.SUCCEEDED,
                         ProviderState.FAILED,
@@ -325,7 +389,10 @@ class ResearchAttemptAdapter:
                         )
                         self.journal.append_event(
                             attempt_id=current.attempt_id,
-                            operation_key="fenced_terminal_" + observation.state.value,
+                            operation_key=(
+                                "fenced_terminal_"
+                                + self._observation_digest(observation)
+                            ),
                             event_type="fenced",
                             state=AttemptState.FENCED,
                             detail_code="provider_fence_revoked",
@@ -376,20 +443,28 @@ class ResearchAttemptAdapter:
         *,
         source: str,
     ) -> AttemptRecord:
-        if observation.provider_id != record.intent.provider_id:
+        if not self._observation_identity_matches(record, observation):
             return self._record_unknown(
                 record,
                 "provider_identity_mismatch",
                 source + "_unknown",
             )
-        observation = self._seal_observation_artifacts(record, observation)
         current = self.journal.get_attempt(record.attempt_id)
         _, fence_active = self.journal.get_fence(current.fence_id)
         if current.state in TERMINAL_STATES or not fence_active:
             observation_digest = self._observation_digest(observation)
+            recorded = self._matching_recorded_observation(
+                current,
+                observation,
+                observation_digest,
+            )
+            if recorded is not None:
+                self.verify_sealed_artifacts(current.attempt_id, recorded.artifacts)
+                return current
+            observation = self._seal_observation_artifacts(current, observation)
             self.journal.append_event(
                 attempt_id=current.attempt_id,
-                operation_key="late_" + observation_digest[:24],
+                operation_key="late_" + observation_digest,
                 event_type="late_result",
                 state=current.state,
                 detail_code="late_provider_observation",
@@ -406,6 +481,7 @@ class ResearchAttemptAdapter:
                 "provider_effect_unknown",
                 source + "_unknown",
             )
+        observation = self._seal_observation_artifacts(current, observation)
         state = {
             ProviderState.RUNNING: AttemptState.RUNNING,
             ProviderState.SUCCEEDED: AttemptState.SUCCEEDED,
@@ -427,6 +503,49 @@ class ResearchAttemptAdapter:
         )
         return self.journal.get_attempt(current.attempt_id)
 
+    @staticmethod
+    def _observation_identity_matches(
+        record: AttemptRecord,
+        observation: ProviderObservation,
+    ) -> bool:
+        return (
+            observation.provider_id == record.intent.provider_id
+            and (
+                record.provider_ref is None
+                or observation.provider_ref == record.provider_ref
+            )
+        )
+
+    def _matching_recorded_observation(
+        self,
+        record: AttemptRecord,
+        observation: ProviderObservation,
+        observation_digest: str,
+    ):
+        digest_keys = {
+            "late_" + observation_digest,
+            "fenced_terminal_" + observation_digest,
+        }
+        for event in self.journal.events(record.attempt_id):
+            if event.operation_key in digest_keys:
+                return event
+            if (
+                event.event_type == "provider_observation"
+                and event.provider_ref is not None
+                and event.provider_state is not None
+                and self._observation_digest_fields(
+                    provider_id=record.intent.provider_id,
+                    provider_ref=event.provider_ref,
+                    state=event.provider_state,
+                    detail_code=event.detail_code,
+                    exit_code=event.exit_code,
+                    artifacts=event.artifacts,
+                )
+                == observation_digest
+            ):
+                return event
+        return None
+
     def _seal_observation_artifacts(
         self,
         record: AttemptRecord,
@@ -444,27 +563,16 @@ class ResearchAttemptAdapter:
             output_directory,
             unavailable_code="artifact_output_unavailable",
         )
-        try:
-            resolved_output = output_directory.resolve(strict=True)
-        except (OSError, RuntimeError) as exc:
-            raise ContractError(
-                "artifact_output_unavailable",
-                "The exact Attempt output directory is unavailable.",
-            ) from exc
-        sealed_directory = output_directory / _SEALED_ARTIFACT_DIRECTORY
+        sealed_directory = self._sealed_directory(record)
         self._ensure_sealed_directory(sealed_directory)
+        resolved_output = self._require_safe_artifact_boundaries(
+            record,
+            sealed_directory,
+            require_output=True,
+        )
         sealed_artifacts: list[OutputArtifact] = []
         for artifact in observation.artifacts:
             path = Path(artifact.path)
-            try:
-                path.relative_to(sealed_directory)
-            except ValueError:
-                pass
-            else:
-                raise ContractError(
-                    "artifact_reserved_path",
-                    "A provider artifact cannot claim the adapter-owned seal namespace.",
-                )
             try:
                 relative = path.relative_to(output_directory)
             except ValueError as exc:
@@ -524,6 +632,96 @@ class ResearchAttemptAdapter:
                 )
             )
         return replace(observation, artifacts=tuple(sealed_artifacts))
+
+    def _sealed_directory(self, record: AttemptRecord) -> Path:
+        return self._artifact_store_root / record.attempt_id
+
+    def _require_safe_artifact_boundaries(
+        self,
+        record: AttemptRecord,
+        sealed_directory: Path,
+        *,
+        require_output: bool = False,
+    ) -> Path:
+        resolved_output = self._require_provider_output_disjoint(
+            record,
+            require_output=require_output,
+        )
+        self._require_directory_without_reparse(
+            sealed_directory,
+            unavailable_code="artifact_seal_unavailable",
+        )
+        try:
+            resolved_store = self._artifact_store_root.resolve(strict=True)
+            resolved_sealed = sealed_directory.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ContractError(
+                "artifact_seal_unavailable",
+                "The adapter-owned artifact seal directory is unavailable.",
+            ) from exc
+        if resolved_sealed.parent != resolved_store:
+            raise ContractError(
+                "artifact_seal_path_mismatch",
+                "The Attempt seal directory is outside the adapter-owned artifact store.",
+            )
+
+        return resolved_output
+
+    def _require_provider_output_disjoint(
+        self,
+        record: AttemptRecord,
+        *,
+        require_output: bool,
+    ) -> Path:
+        self._require_directory_without_reparse(
+            self._artifact_store_root,
+            unavailable_code="artifact_seal_unavailable",
+        )
+        output_root = Path(record.intent.output_root)
+        output_directory = output_root / record.attempt_id
+        if require_output:
+            self._require_directory_without_reparse(
+                output_root,
+                unavailable_code="artifact_output_unavailable",
+            )
+            self._require_directory_without_reparse(
+                output_directory,
+                unavailable_code="artifact_output_unavailable",
+            )
+        try:
+            resolved_output = output_directory.resolve(strict=require_output)
+        except (OSError, RuntimeError) as exc:
+            raise ContractError(
+                "artifact_output_unavailable",
+                "The exact Attempt output directory is unavailable.",
+            ) from exc
+        try:
+            resolved_store = self._artifact_store_root.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ContractError(
+                "artifact_seal_unavailable",
+                "The adapter-owned artifact store is unavailable.",
+            ) from exc
+        if self._paths_overlap(resolved_output, resolved_store):
+            raise ContractError(
+                "artifact_boundary_overlap",
+                "Provider output and the adapter-owned artifact store must be disjoint.",
+            )
+        return resolved_output
+
+    @staticmethod
+    def _paths_overlap(first: Path, second: Path) -> bool:
+        try:
+            first.relative_to(second)
+        except ValueError:
+            pass
+        else:
+            return True
+        try:
+            second.relative_to(first)
+        except ValueError:
+            return False
+        return True
 
     @classmethod
     def _ensure_sealed_directory(cls, path: Path) -> None:
@@ -593,10 +791,23 @@ class ResearchAttemptAdapter:
                 ) from exc
             else:
                 try:
+                    temporary_path.unlink()
+                except OSError as exc:
+                    try:
+                        final_path.unlink()
+                    except OSError:
+                        pass
+                    raise ContractError(
+                        "artifact_seal_cleanup_failed",
+                        "The published seal could not be detached from its temporary name.",
+                    ) from exc
+                try:
                     cls._verify_artifact_content(
                         final_path,
                         expected_size,
                         expected_digest,
+                        require_single_link=True,
+                        seal=True,
                     )
                 except ContractError as exc:
                     try:
@@ -630,20 +841,27 @@ class ResearchAttemptAdapter:
         expected_size: int,
         expected_digest: str,
     ) -> None:
-        before = cls._lstat_artifact_path(source)
-        if cls._is_link_or_reparse(before):
-            raise ContractError(
-                "artifact_link_unsupported",
-                "Provider artifacts cannot be symlinks or reparse points.",
-            )
-        if not stat.S_ISREG(before.st_mode):
-            raise ContractError(
-                "artifact_not_regular_file",
-                "A provider artifact must identify one regular file.",
-            )
-
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         with os.fdopen(temporary_descriptor, "wb") as sealed_stream:
+            before = cls._lstat_artifact_path(source)
+            if cls._is_link_or_reparse(before):
+                raise ContractError(
+                    "artifact_link_unsupported",
+                    "Provider artifacts cannot be symlinks or reparse points.",
+                )
+            if not stat.S_ISREG(before.st_mode):
+                raise ContractError(
+                    "artifact_not_regular_file",
+                    "A provider artifact must identify one regular file.",
+                )
+            if before.st_nlink != 1:
+                raise ContractError(
+                    "artifact_link_unsupported",
+                    "Provider artifacts cannot have multiple hard-link names.",
+                )
+
+            flags = (
+                os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            )
             try:
                 source_descriptor = os.open(source, flags)
             except OSError as exc:
@@ -657,6 +875,11 @@ class ResearchAttemptAdapter:
                     raise ContractError(
                         "artifact_not_regular_file",
                         "A provider artifact must remain one regular file.",
+                    )
+                if opened.st_nlink != 1:
+                    raise ContractError(
+                        "artifact_link_unsupported",
+                        "Provider artifacts cannot have multiple hard-link names.",
                     )
                 if not cls._same_file_identity(before, opened):
                     raise ContractError(
@@ -683,6 +906,7 @@ class ResearchAttemptAdapter:
             or not stat.S_ISREG(after.st_mode)
             or not cls._same_file_identity(opened, after)
             or copied_size != expected_size
+            or after.st_nlink != 1
         ):
             raise ContractError(
                 "artifact_changed_during_validation",
@@ -703,7 +927,13 @@ class ResearchAttemptAdapter:
         expected_digest: str,
     ) -> None:
         try:
-            cls._verify_artifact_content(path, expected_size, expected_digest)
+            cls._verify_artifact_content(
+                path,
+                expected_size,
+                expected_digest,
+                require_single_link=True,
+                seal=True,
+            )
         except ContractError as exc:
             raise ContractError(
                 "artifact_seal_collision",
@@ -757,6 +987,9 @@ class ResearchAttemptAdapter:
         path: Path,
         expected_size: int,
         expected_digest: str,
+        *,
+        require_single_link: bool = False,
+        seal: bool = False,
     ) -> None:
         before = cls._lstat_artifact_path(path)
         if cls._is_link_or_reparse(before):
@@ -768,6 +1001,15 @@ class ResearchAttemptAdapter:
             raise ContractError(
                 "artifact_not_regular_file",
                 "A provider artifact must identify one regular file.",
+            )
+        if require_single_link and before.st_nlink != 1:
+            raise ContractError(
+                "artifact_seal_link_unsupported"
+                if seal
+                else "artifact_link_unsupported",
+                "An artifact seal cannot have multiple hard-link names."
+                if seal
+                else "Provider artifacts cannot have multiple hard-link names.",
             )
 
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -786,6 +1028,15 @@ class ResearchAttemptAdapter:
                     raise ContractError(
                         "artifact_not_regular_file",
                         "A provider artifact must remain one regular file.",
+                    )
+                if require_single_link and opened.st_nlink != 1:
+                    raise ContractError(
+                        "artifact_seal_link_unsupported"
+                        if seal
+                        else "artifact_link_unsupported",
+                        "An artifact seal cannot have multiple hard-link names."
+                        if seal
+                        else "Provider artifacts cannot have multiple hard-link names.",
                     )
                 if not cls._same_file_identity(before, opened):
                     raise ContractError(
@@ -810,6 +1061,7 @@ class ResearchAttemptAdapter:
             or not stat.S_ISREG(after.st_mode)
             or not cls._same_file_identity(opened, after)
             or after.st_size != expected_size
+            or (require_single_link and after.st_nlink != 1)
         ):
             raise ContractError(
                 "artifact_changed_during_validation",
@@ -835,17 +1087,43 @@ class ResearchAttemptAdapter:
             second.st_mtime_ns,
         )
 
+    @classmethod
+    def _observation_digest(cls, observation: ProviderObservation) -> str:
+        return cls._observation_digest_fields(
+            provider_id=observation.provider_id,
+            provider_ref=observation.provider_ref,
+            state=observation.state,
+            detail_code=observation.detail_code,
+            exit_code=observation.exit_code,
+            artifacts=observation.artifacts,
+        )
+
     @staticmethod
-    def _observation_digest(observation: ProviderObservation) -> str:
+    def _observation_digest_fields(
+        *,
+        provider_id: str,
+        provider_ref: str,
+        state: ProviderState,
+        detail_code: str,
+        exit_code: int | None,
+        artifacts: Iterable[OutputArtifact],
+    ) -> str:
         return sha256_bytes(
             canonical_json_bytes(
                 {
-                    "provider_id": observation.provider_id,
-                    "provider_ref": observation.provider_ref,
-                    "state": observation.state.value,
-                    "detail_code": observation.detail_code,
-                    "exit_code": observation.exit_code,
-                    "artifacts": [artifact.as_dict() for artifact in observation.artifacts],
+                    "provider_id": provider_id,
+                    "provider_ref": provider_ref,
+                    "state": state.value,
+                    "detail_code": detail_code,
+                    "exit_code": exit_code,
+                    "artifacts": [
+                        {
+                            "name": artifact.name,
+                            "sha256": artifact.sha256,
+                            "size_bytes": artifact.size_bytes,
+                        }
+                        for artifact in artifacts
+                    ],
                 }
             )
         )

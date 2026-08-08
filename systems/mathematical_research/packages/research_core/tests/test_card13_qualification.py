@@ -108,12 +108,16 @@ class FakeSealingPort:
 
 
 class FakeDispatchPort:
-    def __init__(self, *, callback=None, fail_on_arm=None):
+    def __init__(self, *, callback=None, fail_on_arm=None, abort_result=True):
         self.callback = callback
         self.fail_on_arm = fail_on_arm
+        self.abort_result = abort_result
         self.submitted = []
+        self.abort_calls = []
 
-    def submit(self, arm, *, authorization_capability_digest):
+    def submit(self, arm, *, authorization_capability_digest, now):
+        if now != NOW:
+            raise AssertionError("dispatch time changed")
         self.submitted.append(arm.arm_key)
         if arm.arm_key == self.fail_on_arm:
             raise RuntimeError("synthetic provider failure")
@@ -126,6 +130,10 @@ class FakeDispatchPort:
             execution_intent_digest=arm.execution_intent_digest,
             provider_reference_digest=digest(f"provider:{arm.arm_key}"),
         )
+
+    def abort_dispatch(self, *, reason, now):
+        self.abort_calls.append((reason, now))
+        return self.abort_result
 
 
 class Card13QualificationTest(unittest.TestCase):
@@ -319,10 +327,13 @@ class Card13QualificationTest(unittest.TestCase):
             replace(first, session_topology="owned_branch")
 
         plan, _, _, coordinator = self._coordinator()
+        failed_port = FakeDispatchPort(fail_on_arm=plan.arm_keys[1])
         with self.assertRaisesRegex(RuntimeError, "synthetic provider failure"):
-            coordinator.dispatch_all(
-                FakeDispatchPort(fail_on_arm=plan.arm_keys[1]), now=NOW
-            )
+            coordinator.dispatch_all(failed_port, now=NOW)
+        self.assertEqual(
+            failed_port.abort_calls,
+            [("partial_dispatch", NOW)],
+        )
         self.assertEqual(coordinator.posture, QualificationPosture.BLOCKED)
         with self.assertRaises(Card13QualificationError):
             coordinator.release_semantic_outputs()
@@ -342,6 +353,23 @@ class Card13QualificationTest(unittest.TestCase):
         with self.assertRaisesRegex(Card13QualificationError, "Evidence-only"):
             coordinator.release_semantic_outputs()
         self.assertEqual(coordinator.posture, QualificationPosture.BLOCKED)
+
+    def test_unclear_partial_dispatch_recovery_propagates_blocked_state(self):
+        plan, _, _, coordinator = self._coordinator()
+        dispatch = FakeDispatchPort(
+            fail_on_arm=plan.arm_keys[1],
+            abort_result=False,
+        )
+        with self.assertRaisesRegex(
+            Card13QualificationError,
+            "unknown or uncleared",
+        ):
+            coordinator.dispatch_all(dispatch, now=NOW)
+        self.assertEqual(coordinator.posture, QualificationPosture.BLOCKED)
+        self.assertEqual(
+            dispatch.abort_calls,
+            [("partial_dispatch", NOW)],
+        )
 
     def test_findings_are_separate_and_noncompensating(self):
         plan, _, _, coordinator = self._coordinator()

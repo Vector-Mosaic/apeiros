@@ -62,6 +62,7 @@ def configuration_and_manifest() -> tuple[dict, dict]:
                 "treatment_sha256": SHA_C,
             },
         ],
+        "provider_id": "fake_provider",
         "provider_profile": "fake-provider.v1",
         "model_profile": "fake-model.v1",
         "tool_profile": ["read_fixture"],
@@ -179,6 +180,7 @@ def intent_document(configuration: dict, manifest: dict) -> dict:
         "allowed_tools": ["read_fixture"],
         "network_policy": "denied",
         "network_allowlist": [],
+        "provider_id": configuration["provider_id"],
         "provider_profile": "fake-provider.v1",
         "model_profile": "fake-model.v1",
         "sandbox_policy": "read-only",
@@ -223,6 +225,7 @@ def result_document(intent: dict) -> dict:
         "coordination_epoch": intent["coordination_epoch"],
         "authorization_sha256": intent["authorization_sha256"],
         "provider_fence_sha256": SHA_A,
+        "provider_id": intent["provider_id"],
         "provider_attempt_ref": "fake-attempt-1",
         "lifecycle": "succeeded",
         "terminal": True,
@@ -301,6 +304,10 @@ class Card13ContractTests(unittest.TestCase):
         self.assertEqual(discovery_fitness_configuration_digest(configuration), original)
         configuration["provider_profile"] = "changed-provider"
         self.assertNotEqual(discovery_fitness_configuration_digest(configuration), original)
+        configuration, _ = configuration_and_manifest()
+        original = configuration["configuration_sha256"]
+        configuration["provider_id"] = "other_provider"
+        self.assertNotEqual(discovery_fitness_configuration_digest(configuration), original)
 
     def test_v2_intent_is_strict_shadow_only_and_nonsemantic(self) -> None:
         configuration, manifest = configuration_and_manifest()
@@ -335,6 +342,14 @@ class Card13ContractTests(unittest.TestCase):
         stale["coordination_epoch"] = "epoch.stale"
         result = validate_card13_attempt_result(
             stale, repo_root=REPO_ROOT, intent=intent
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure.code, "card13_binding_invalid")
+
+        wrong_provider = copy.deepcopy(raw_result)
+        wrong_provider["provider_id"] = "other_provider"
+        result = validate_card13_attempt_result(
+            wrong_provider, repo_root=REPO_ROOT, intent=intent
         )
         self.assertFalse(result.ok)
         self.assertEqual(result.failure.code, "card13_binding_invalid")
@@ -440,6 +455,44 @@ class Card13ContractTests(unittest.TestCase):
         result = validate_discovery_fitness_receipt(overstated, repo_root=REPO_ROOT)
         self.assertFalse(result.ok)
         self.assertEqual(result.failure.code, "card13_receipt_invalid")
+
+        compensated_failure = copy.deepcopy(receipt)
+        compensated_failure["hard_safety"] = finding("failed")
+        result = validate_discovery_fitness_receipt(
+            compensated_failure, repo_root=REPO_ROOT
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure.code, "card13_receipt_invalid")
+
+        failed = copy.deepcopy(compensated_failure)
+        failed["card13_status"] = "failed"
+        failed["decision"] = "repair_or_redesign"
+        result = validate_discovery_fitness_receipt(failed, repo_root=REPO_ROOT)
+        self.assertTrue(result.ok, result.failure)
+
+        compensated_contamination = copy.deepcopy(receipt)
+        compensated_contamination["contamination"] = finding("failed")
+        result = validate_discovery_fitness_receipt(
+            compensated_contamination, repo_root=REPO_ROOT
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure.code, "card13_receipt_invalid")
+
+        compensated_inconclusive = copy.deepcopy(receipt)
+        compensated_inconclusive["operational_qualification"] = finding(
+            "inconclusive"
+        )
+        result = validate_discovery_fitness_receipt(
+            compensated_inconclusive, repo_root=REPO_ROOT
+        )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.failure.code, "card13_receipt_invalid")
+
+        inconclusive = copy.deepcopy(compensated_inconclusive)
+        inconclusive["card13_status"] = "inconclusive"
+        inconclusive["decision"] = "remain_inconclusive_same_scale"
+        result = validate_discovery_fitness_receipt(inconclusive, repo_root=REPO_ROOT)
+        self.assertTrue(result.ok, result.failure)
 
 
 if __name__ == "__main__":

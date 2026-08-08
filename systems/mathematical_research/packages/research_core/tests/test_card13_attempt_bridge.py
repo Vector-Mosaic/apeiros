@@ -26,6 +26,9 @@ from systems.workstation_control.packages.research_attempt_adapter import (  # n
     ResearchAttemptAdapter,
     sha256_file,
 )
+from systems.workstation_control.packages.research_attempt_adapter.errors import (  # noqa: E402
+    ResearchAttemptAdapterError,
+)
 
 from research_core.card13_attempt_bridge import (  # noqa: E402
     AttemptRuntimeBinding,
@@ -41,12 +44,15 @@ from research_core.card13_contract import (  # noqa: E402
 from research_core.card13_lifecycle import (  # noqa: E402
     Card13Action,
     Card13AuthorizationScope,
-    Card13DescendantCapability,
+    Card13LifecycleController,
+    Card13Posture,
+    Card13LifecycleWorkspacePort,
     CoordinationDispatchScope,
     CoordinationOwner,
     SemanticCoordinationEpoch,
     build_card13_authorization,
 )
+from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.card13_qualification import (  # noqa: E402
     ArmSealHandle,
     ArmSealStage,
@@ -56,38 +62,14 @@ from research_core.card13_qualification import (  # noqa: E402
     QualificationCasePlan,
     build_card13_qualification_plan,
 )
-from research_core.json_support import canonical_json_bytes  # noqa: E402
-
-
+from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.workspace_store import WorkspaceStore  # noqa: E402
 NOW = datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
 COMMIT = "d" * 40
 
 
 def digest(label: str) -> str:
     return hashlib.sha256(label.encode("utf-8")).hexdigest()
-
-
-def body_digest(value) -> str:
-    return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
-
-
-class FakeAuthorizationPort:
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def consume_dispatch_capability(
-        self,
-        capability,
-        *,
-        qualification_plan_digest,
-        arm_keys,
-        now,
-    ) -> None:
-        if capability.qualification_plan_digest != qualification_plan_digest:
-            raise AssertionError("qualification plan changed")
-        if tuple(capability.arm_keys) != tuple(arm_keys):
-            raise AssertionError("arm set changed")
-        self.calls += 1
 
 
 class FakeSealingPort:
@@ -168,7 +150,6 @@ class BridgeFixture:
                 self.documents[arm.arm_key] = raw
                 self.runtime[arm.arm_key] = AttemptRuntimeBinding(
                     arm_key=arm.arm_key,
-                    provider_id="fake_provider",
                     working_directory=str(self.work),
                     prompt_path=str(prompt),
                     output_root=str(self.output),
@@ -209,8 +190,11 @@ class BridgeFixture:
             source_commit=COMMIT,
             configuration_digest=self.configuration["configuration_sha256"],
             qualification_plan_digest=self.plan.plan_digest,
+            provider_id=self.configuration["provider_id"],
             provider_profile=self.configuration["provider_profile"],
-            budget_digest=digest("budget"),
+            budget_digest=hashlib.sha256(
+                canonical_json_bytes(self.configuration["budget_profile"])
+            ).hexdigest(),
             arm_keys=self.plan.arm_keys,
         )
         self.authorization = build_card13_authorization(
@@ -222,29 +206,43 @@ class BridgeFixture:
             issued_at=NOW,
             expires_at=NOW + timedelta(hours=2),
         )
-        capability_body = {
-            "kind": "card13_descendant_capability",
-            "capability_id": "capability.card13.fixture",
-            "parent_authorization_digest": self.authorization.authorization_digest,
-            "action": Card13Action.DISPATCH_PREREGISTERED_ARMS.value,
-            "qualification_plan_digest": self.plan.plan_digest,
-            "arm_keys": list(self.plan.arm_keys),
-            "issued_at": NOW.isoformat().replace("+00:00", "Z"),
-            "expires_at": (NOW + timedelta(hours=1)).isoformat().replace(
-                "+00:00", "Z"
-            ),
-            "interactive_approval_required": False,
-            "may_expand_parent": False,
-        }
-        self.capability = Card13DescendantCapability(
-            capability_id="capability.card13.fixture",
-            parent_authorization_digest=self.authorization.authorization_digest,
-            action=Card13Action.DISPATCH_PREREGISTERED_ARMS,
-            qualification_plan_digest=self.plan.plan_digest,
+        self.workspace_store, self.workspace_lease = (
+            WorkspaceStore.initialize_card13_nonsecret_qualification(
+                WorkspacePaths.from_root(self.root / "lifecycle-workspace"),
+                project_id=auth_scope.project_id,
+                canonical_authority={"source_class": "card13-bridge-test"},
+                actor="card13-qualification-coordinator",
+                authorization=self.authorization,
+                configuration=self.freeze.configuration,
+                clock=lambda: NOW.isoformat().replace("+00:00", "Z"),
+            )
+        )
+        lifecycle_port = Card13LifecycleWorkspacePort(
+            store=self.workspace_store,
+            lease=self.workspace_lease,
+            actor="card13-qualification-coordinator",
+            operation_id=auth_scope.operation_id,
+            authorization_digest=self.authorization.authorization_digest,
+        )
+        self.lifecycle = Card13LifecycleController.bootstrap(
+            self.authorization,
+            now=NOW,
+            checkpoint_store=lifecycle_port,
+        )
+        activation = self.lifecycle.derive_descendant(
+            capability_id="capability.card13.fixture.activate",
+            action=Card13Action.ACTIVATE_SHADOW,
             arm_keys=self.plan.arm_keys,
             issued_at=NOW,
             expires_at=NOW + timedelta(hours=1),
-            capability_digest=body_digest(capability_body),
+        )
+        self.lifecycle.activate_shadow(activation, now=NOW)
+        self.capability = self.lifecycle.derive_descendant(
+            capability_id="capability.card13.fixture.dispatch",
+            action=Card13Action.DISPATCH_PREREGISTERED_ARMS,
+            arm_keys=self.plan.arm_keys,
+            issued_at=NOW,
+            expires_at=NOW + timedelta(hours=1),
         )
         self.backend = FakeProviderBackend()
         self.provider = FakeAttemptProvider(self.backend)
@@ -261,14 +259,14 @@ class BridgeFixture:
             freeze=self.freeze,
             plan=self.plan,
             authorization=self.authorization,
+            lifecycle=self.lifecycle,
             dispatch_capability_digest=self.capability.capability_digest,
             intent_documents=self.documents,
             runtime_bindings=self.runtime,
         )
-        self.authorization_port = FakeAuthorizationPort()
         self.coordinator = Card13QualificationCoordinator(
             plan=self.plan,
-            authorization_port=self.authorization_port,
+            authorization_port=self.lifecycle,
             dispatch_capability=self.capability,
             sealing_port=FakeSealingPort(),
         )
@@ -299,6 +297,7 @@ class BridgeFixture:
                     "treatment_sha256": digest("treatment:orthogonal"),
                 },
             ],
+            "provider_id": "fake_provider",
             "provider_profile": "fake-provider.v1",
             "model_profile": "fake-model.v1",
             "tool_profile": ["read_fixture"],
@@ -417,6 +416,7 @@ class BridgeFixture:
             "allowed_tools": list(self.configuration["tool_profile"]),
             "network_policy": "denied",
             "network_allowlist": [],
+            "provider_id": self.configuration["provider_id"],
             "provider_profile": self.configuration["provider_profile"],
             "model_profile": self.configuration["model_profile"],
             "sandbox_policy": "read-only",
@@ -445,14 +445,66 @@ class BridgeFixture:
 
 
 class Card13AttemptBridgeTests(unittest.TestCase):
+    def test_partial_matrix_failure_aborts_every_bound_attempt_before_returning(self):
+        fixture = BridgeFixture()
+        try:
+            class FailAfterSecondSubmit:
+                def __init__(self, bridge):
+                    self.bridge = bridge
+                    self.count = 0
+
+                def submit(self, arm, *, authorization_capability_digest, now):
+                    receipt = self.bridge.submit(
+                        arm,
+                        authorization_capability_digest=(
+                            authorization_capability_digest
+                        ),
+                        now=now,
+                    )
+                    self.count += 1
+                    if self.count == 2:
+                        raise RuntimeError("synthetic post-launch failure")
+                    return receipt
+
+                def abort_dispatch(self, *, reason, now):
+                    return self.bridge.abort_dispatch(reason=reason, now=now)
+
+            with self.assertRaisesRegex(RuntimeError, "post-launch failure"):
+                fixture.coordinator.dispatch_all(
+                    FailAfterSecondSubmit(fixture.bridge),
+                    now=NOW,
+                )
+            self.assertEqual(fixture.coordinator.posture.value, "blocked")
+            self.assertEqual(fixture.lifecycle.snapshot.posture, Card13Posture.PAUSED)
+            self.assertFalse(fixture.lifecycle.snapshot.launch_allowed)
+            self.assertEqual(fixture.backend.launch_calls, 2)
+            self.assertEqual(fixture.backend.cancel_calls, 2)
+            self.assertEqual(
+                tuple(
+                    fixture.journal.get_attempt(item.attempt_id).state
+                    for item in fixture.lifecycle.snapshot.dispatch_bindings
+                ),
+                (AttemptState.FENCED, AttemptState.FENCED),
+            )
+        finally:
+            fixture.close()
+
     def test_complete_frozen_matrix_persists_before_launch_and_admits_outputs(self):
         fixture = BridgeFixture()
         try:
             observed = []
 
             def on_launch(request):
+                lifecycle_binding = next(
+                    item
+                    for item in fixture.lifecycle.snapshot.dispatch_bindings
+                    if item.attempt_id == request.attempt_id
+                )
                 observed.append(
-                    fixture.journal.get_attempt(request.attempt_id).state
+                    (
+                        fixture.journal.get_attempt(request.attempt_id).state,
+                        lifecycle_binding.arm_key,
+                    )
                 )
 
             fixture.backend.on_launch = on_launch
@@ -464,7 +516,17 @@ class Card13AttemptBridgeTests(unittest.TestCase):
             fixture.coordinator.dispatch_all(fixture.bridge, now=NOW)
             self.assertEqual(len(fixture.bridge.attempt_ids), 16)
             self.assertEqual(len(set(fixture.bridge.attempt_ids)), 16)
-            self.assertEqual(observed, [AttemptState.LAUNCH_REQUESTED] * 16)
+            self.assertEqual(
+                observed,
+                [
+                    (AttemptState.LAUNCH_REQUESTED, arm_key)
+                    for arm_key in fixture.plan.arm_keys
+                ],
+            )
+            self.assertEqual(
+                fixture.lifecycle.snapshot.dispatch_bindings,
+                fixture.bridge.dispatch_bindings,
+            )
             self.assertEqual(fixture.backend.launch_calls, 16)
             self.assertEqual(fixture.source_verifier.calls, 16)
             self.assertEqual(len(fixture.bridge.attempt_collection_sha256), 64)
@@ -573,6 +635,47 @@ class Card13AttemptBridgeTests(unittest.TestCase):
         finally:
             fixture.close()
 
+    def test_semantic_admission_rehashes_the_journal_sealed_artifact(self):
+        fixture = BridgeFixture()
+        try:
+            fixture.coordinator.dispatch_all(fixture.bridge, now=NOW)
+            attempt_id = fixture.bridge.attempt_ids[0]
+            record = fixture.journal.get_attempt(attempt_id)
+            output_dir = Path(fixture.adapter.output_directory(record))
+            output_dir.mkdir(parents=True, exist_ok=True)
+            artifact_path = output_dir / "result.txt"
+            artifact_path.write_bytes(b"trusted-result")
+            fixture.provider.set_observation(
+                attempt_id,
+                ProviderObservation(
+                    provider_id=fixture.provider.provider_id,
+                    provider_ref=f"fake:{attempt_id}",
+                    state=ProviderState.SUCCEEDED,
+                    detail_code="fake_succeeded",
+                    exit_code=0,
+                    artifacts=(
+                        OutputArtifact(
+                            name="result",
+                            path=str(artifact_path),
+                            sha256=sha256_file(artifact_path),
+                            size_bytes=artifact_path.stat().st_size,
+                        ),
+                    ),
+                ),
+            )
+            fixture.adapter.reconcile(attempt_id)
+            terminal = fixture.journal.events(attempt_id)[-1]
+            sealed_path = Path(terminal.artifacts[0].path)
+            sealed_path.write_bytes(b"forged-result!")
+            self.assertEqual(sealed_path.stat().st_size, terminal.artifacts[0].size_bytes)
+
+            with self.assertRaises(ResearchAttemptAdapterError) as raised:
+                fixture.bridge.ingest_eligible_result(fixture.coordinator, attempt_id)
+            self.assertEqual(raised.exception.code, "artifact_digest_mismatch")
+            self.assertEqual(fixture.coordinator.buffered_result_count, 0)
+        finally:
+            fixture.close()
+
     def test_restricted_scope_and_freeze_drift_fail_before_provider_launch(self):
         restricted = BridgeFixture(scope=QualificationScope.RESTRICTED)
         try:
@@ -582,6 +685,7 @@ class Card13AttemptBridgeTests(unittest.TestCase):
                     authorization_capability_digest=(
                         restricted.capability.capability_digest
                     ),
+                    now=NOW,
                 )
             self.assertEqual(raised.exception.code, "restricted_scope_unauthorized")
             self.assertEqual(restricted.backend.launch_calls, 0)
@@ -606,6 +710,7 @@ class Card13AttemptBridgeTests(unittest.TestCase):
                     freeze=fixture.freeze,
                     plan=fixture.plan,
                     authorization=fixture.authorization,
+                    lifecycle=fixture.lifecycle,
                     dispatch_capability_digest=fixture.capability.capability_digest,
                     intent_documents=documents,
                     runtime_bindings=fixture.runtime,
@@ -614,6 +719,28 @@ class Card13AttemptBridgeTests(unittest.TestCase):
                 raised.exception.code,
                 {"intent_freeze_mismatch", "tool_profile_mismatch"},
             )
+            self.assertEqual(fixture.backend.launch_calls, 0)
+
+            documents = dict(fixture.documents)
+            drifted = dict(documents[first_key])
+            drifted["provider_id"] = "other_provider"
+            drifted["semantic_intent_sha256"] = card13_semantic_intent_digest(
+                drifted
+            )
+            documents[first_key] = drifted
+            with self.assertRaises(Card13AttemptBridgeError) as raised:
+                Card13AttemptBridge(
+                    repo_root=REPO_ROOT,
+                    attempt_adapter=fixture.adapter,
+                    freeze=fixture.freeze,
+                    plan=fixture.plan,
+                    authorization=fixture.authorization,
+                    lifecycle=fixture.lifecycle,
+                    dispatch_capability_digest=fixture.capability.capability_digest,
+                    intent_documents=documents,
+                    runtime_bindings=fixture.runtime,
+                )
+            self.assertEqual(raised.exception.code, "intent_freeze_mismatch")
             self.assertEqual(fixture.backend.launch_calls, 0)
         finally:
             fixture.close()

@@ -167,6 +167,39 @@ their physical paths. It reports retention only at validation time, issues no
 human or live capability, cannot complete C11-G by itself, and explicitly cannot
 authorize C11-H.
 
+Card 13 C13-A through C13-F are implemented in one dedicated caller-owned
+disposable/nonsecret mode. `research_core` owns the closed configuration,
+manifest, corpus, custody, receipt, Session-intent and Attempt-result contracts;
+the canonical WorkspaceStore-backed lifecycle and exact replay; front-loaded
+authorization and restrictive descendants; qualification coordination and
+canonical seals; categorical readback; provider-neutral Attempt reconciliation;
+and paired same-revision task-only operator presentation. It composes existing
+Evidence and OPERATOR owners rather than adding a qualification ledger or alert
+path. Class D remains diagnostic, nonclear reconciliation opens the existing A2
+hold, and clear current-fence reconciliation resolves it durably without
+repeating provider effects after restart.
+
+Concrete Attempt identity, append-only journal, source verification, provider
+lifecycle, terminal artifact sealing, cancellation, and raw telemetry remain in
+Workstation Control. The bridge accepts `QualificationScope.NONSECRET` only.
+One integrated run uses eight cases, two arms per case, 16 Attempts, 16 sealed
+output cards, 16 sealed worker-evidence artifacts, 48 arm-stage Evidence
+references, and eight case-barrier Evidence references. The ordinary harness
+uses a fake source verifier, fake provider, and unauthenticated fake custody;
+historical and mandatory-capability findings remain inconclusive and the only
+valid terminal state is `software_qualified_restricted_blocked` with Mission
+inactive and every effect `none`.
+
+`WORKSPACE-CARD13-NONSECRET` is an implemented eight-step target whose first
+step requires one exact clean pushed `origin/building` commit and Git-tree
+source verification for all 16 Attempts before the remaining canonical,
+12-module Math, complete Workstation adapter, compile, docs, and manifest checks.
+It deliberately retains the fake provider and unauthenticated custody. The
+target is pending its required exact-source execution; no Card-13 A-F
+qualification receipt exists. C13-G remains blocked, Card 14 remains
+unauthorized, and no Card-13 package surface changes canonical mathematics,
+Strategy, public state, proof status, or RH.
+
 Use the stable repo entrypoint:
 
 ```text

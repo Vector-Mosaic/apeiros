@@ -16,6 +16,10 @@ generation at exact source `0000000000000000000000000000000000000000`.
 That generation is quiesced with no current writer, Mission, Strategy, or
 launch-capable records. Its bound backup, verified-read-only restore, and
 terminally consumed authority remain retained. No provider-owned store exists.
+Card 13 A-F creates only a caller-owned disposable qualification WorkspaceStore
+plus a Workstation-owned disposable Attempt journal and sealed provider output
+files. No Card-13 A-F run or receipt is retained as accepted qualification
+evidence yet.
 
 ## Physical layout
 
@@ -143,6 +147,46 @@ Complete-route intake stores the ordinary CAS/Evidence closure plus the existing
 alert, inert task-only delivery intent, and hold rows; the incomplete crash
 window is derived rather than stored separately.
 
+## Card 13 qualification data
+
+The dedicated `card13_nonsecret_qualification` mode adds a canonical lifecycle
+transition chain to the existing WorkspaceStore rather than introducing another
+database or control ledger. The head binds the operation, authorization,
+posture, coordination epoch, allowed arms, provider fence generation, Attempt
+bindings, restrictive-alert marker, and state sequence. Exact replay returns the
+stored transition; a divergent replay or stale predecessor is rejected.
+
+The frozen Card-13 configuration, manifest, corpus, packets, role exposures,
+custody metadata, execution intents, and categorical result values are immutable
+digest-bound package values. The corpus content digest identifies the
+configuration-independent eight-case index and reserve order; the corpus
+instance digest additionally binds the exact configuration. Public/synthetic
+fixtures contain no restricted master, answer key, key material, or authenticated
+custody credential.
+
+Each of 16 arms uses one Evidence identity under the existing owner, with three
+canonical revisions: preselection, output, and post-disposition. Each of eight
+cases uses one barrier Evidence identity. The resulting 48 plus eight versioned
+references bind the exact canonical qualification seals. The Workstation
+journal separately owns the 16 Attempt records and terminal sealed artifact
+metadata. Each terminal
+set contains exactly one output card and one worker-evidence artifact; admission
+rereads and rehashes their path, digest, and size. Raw provider telemetry and
+artifact files do not become Mathematical Research state.
+
+Existing OPERATOR tables retain Card-13 class-D diagnostics, A2 alerts, inert
+task-only delivery intents, holds, and resolutions. D is raw diagnostic state
+and owns no hold. `ResearchControlStoreSnapshot` and `OperatorControlSnapshot`
+are issued from the same project/commit/root/canonical/writer revision and are
+composed only into a derived task view; lifecycle marker digests are not exposed
+in that view.
+
+The ordinary harness records a fake source-verification result. The exact-source
+target records Git commit/tree verification for all 16 Attempts only after the
+clean-pushed preflight. Both use a fake provider and explicitly unauthenticated
+fake custody. No current data value can satisfy the C13-G custody or restricted-
+provider gate.
+
 ## Backup, restore, and migration data
 
 A backup manifest binds the database image, schema/application versions and
@@ -200,8 +244,10 @@ canonical-state migration.
 
 Workspace data now consists of disposable qualification evidence plus the one
 retained inert C11-H observer generation and its verified backup/restore
-closure. The accepted operational closeout establishes only that declared
-software effect; no data artifact can itself establish a mathematical claim.
+closure. Card 13 A-F adds only temporary disposable qualification state until a
+future exact-source target run is independently accepted; no A-F receipt exists.
+The accepted C11-H operational closeout establishes only its declared software
+effect, and no data artifact can itself establish a mathematical claim.
 
 The tracked Campaign-v4 historical replay corpus is a strict, digest-bound test
 fixture captured from Git history. It is not workspace state, live coordination

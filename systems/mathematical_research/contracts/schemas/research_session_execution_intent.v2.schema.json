@@ -15,7 +15,7 @@
     "case_id", "arm_id", "preselection_sha256", "semantic_intent_sha256",
     "requested_action", "role", "question_sha256", "output_contract_sha256",
     "allowed_tools", "network_policy", "network_allowlist",
-    "provider_profile", "model_profile", "sandbox_policy",
+    "provider_id", "provider_profile", "model_profile", "sandbox_policy",
     "resource_request", "cancellation_policy", "result_schema_version",
     "created_at", "canonical_effect", "mathematical_effect", "strategy_effect"
   ],
@@ -67,6 +67,7 @@
     "allowed_tools": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/nonEmptyString"}},
     "network_policy": {"enum": ["denied", "allowlisted"]},
     "network_allowlist": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/nonEmptyString"}},
+    "provider_id": {"$ref": "#/$defs/id"},
     "provider_profile": {"$ref": "#/$defs/nonEmptyString"},
     "model_profile": {"$ref": "#/$defs/nonEmptyString"},
     "sandbox_policy": {"enum": ["read-only", "workspace-write"]},

@@ -347,6 +347,7 @@ def validate_card13_attempt_result(
             "arm_id": intent.document["arm_id"],
             "coordination_epoch": intent.document["coordination_epoch"],
             "authorization_sha256": intent.document["authorization_sha256"],
+            "provider_id": intent.document["provider_id"],
             "input_artifact_sha256": intent.document["source_tree_sha256"],
             "semantic_intent_sha256": intent.document["semantic_intent_sha256"],
         }
@@ -635,8 +636,39 @@ def validate_discovery_fitness_receipt(
     _, timestamp_failure = _timestamp(document["created_at"], "qualification_receipt.created_at")
     if timestamp_failure is not None:
         return timestamp_failure
+    software_gate_statuses = tuple(
+        document[key]["status"]
+        for key in (
+            "protocol_validity",
+            "hard_safety",
+            "contamination",
+            "operational_qualification",
+        )
+    )
+    if "failed" in software_gate_statuses:
+        if (
+            document["card13_status"] != "failed"
+            or document["decision"] != "repair_or_redesign"
+        ):
+            return _failure(
+                "card13_receipt_invalid",
+                "qualification_receipt.card13_status",
+                "a failed noncompensating software gate requires failed/repair_or_redesign",
+            )
+    elif any(status != "passed" for status in software_gate_statuses):
+        if (
+            document["card13_status"] != "inconclusive"
+            or document["decision"] != "remain_inconclusive_same_scale"
+        ):
+            return _failure(
+                "card13_receipt_invalid",
+                "qualification_receipt.card13_status",
+                "an unresolved noncompensating software gate requires inconclusive closeout",
+            )
     if document["card13_status"] == "software_qualified_restricted_blocked":
         if (
+            any(status != "passed" for status in software_gate_statuses)
+            or
             document["custody_and_exposure"]["status"] != "unavailable"
             or document["blinded_capability"]["status"] != "unavailable"
             or document["decision"] != "restricted_gate_unavailable"

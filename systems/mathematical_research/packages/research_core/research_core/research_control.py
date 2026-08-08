@@ -32,6 +32,8 @@ RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION = 1
 RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION = 1
 CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION = 2
 CARD11_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION = 2
+CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION = 3
+CARD13_NONSECRET_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION = 3
 
 _SOURCE_KEYS = {
     "schema_version",
@@ -61,6 +63,48 @@ _CARD11_SOURCE_KEYS = _SOURCE_KEYS | {
     "campaign_observation_sha256",
     "administrative_closure_sha256",
     "program_portfolio_source",
+}
+_CARD13_NONSECRET_SOURCE_KEYS = _SOURCE_KEYS | {
+    "operating_mode",
+    "workspace_lifecycle",
+    "coordination_basis",
+    "qualification_binding",
+}
+_CARD13_COORDINATION_BASIS_KEYS = {
+    "kind",
+    "campaign_epoch",
+    "campaign_observation_sha256",
+    "premise_scope",
+}
+_CARD13_QUALIFICATION_BINDING_KEYS = {
+    "operation_id",
+    "authorization_digest",
+    "source_commit",
+    "source_tree_sha256",
+    "configuration_digest",
+    "qualification_plan_digest",
+    "provider_id",
+    "provider_profile",
+    "budget_digest",
+    "arm_keys",
+    "binding_sha256",
+    "qualification_scope",
+    "provider_execution",
+    "stage_ceiling",
+    "mission_effect",
+    "strategy_effect",
+    "canonical_effect",
+    "mathematical_effect",
+    "live_effects_permitted",
+}
+_SEMANTIC_COORDINATION_EPOCH_KEYS = {
+    "epoch_id",
+    "sequence",
+    "owner",
+    "dispatch_scope",
+    "predecessor_epoch_id",
+    "epoch_domain",
+    "database_writer_epoch",
 }
 _PROGRAM_PORTFOLIO_SOURCE_KEYS = {
     "program_id",
@@ -188,11 +232,18 @@ class ResearchControlProjection:
 
     source_snapshot_sha256: str
     project_id: str
+    schema_version: int
     payload: Mapping[str, Any]
     digest_sha256: str
     mathematical_effect: str = "none"
 
     def __post_init__(self) -> None:
+        if self.schema_version not in {
+            RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION,
+            CARD11_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION,
+            CARD13_NONSECRET_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION,
+        }:
+            raise ValueError("research-control projection schema is unsupported")
         object.__setattr__(self, "payload", deep_freeze(self.payload))
         if self.mathematical_effect != "none":
             raise ValueError("research-control projection is mathematically inert")
@@ -201,13 +252,8 @@ class ResearchControlProjection:
             raise ValueError("research-control projection digest is stale")
 
     def to_mapping(self, *, include_digest: bool = True) -> dict[str, Any]:
-        schema_version = (
-            CARD11_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
-            if self.payload.get("coordination_owner") == "campaign_v4"
-            else RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
-        )
         value = {
-            "schema_version": schema_version,
+            "schema_version": self.schema_version,
             "kind": "research_control_projection",
             "source_snapshot_sha256": self.source_snapshot_sha256,
             "project_id": self.project_id,
@@ -268,7 +314,12 @@ def derive_research_control(
         projection_schema_version = (
             CARD11_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
             if source["schema_version"] == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
-            else RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
+            else (
+                CARD13_NONSECRET_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
+                if source["schema_version"]
+                == CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+                else RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
+            )
         )
         material = {
             "schema_version": projection_schema_version,
@@ -281,6 +332,7 @@ def derive_research_control(
         projection = ResearchControlProjection(
             source_snapshot_sha256=snapshot.digest_sha256,
             project_id=source["project_id"],
+            schema_version=projection_schema_version,
             payload=payload,
             digest_sha256=_sha256(canonical_json_bytes(material)),
         )
@@ -306,7 +358,59 @@ def derive_research_control(
 def _derive_payload(source: Mapping[str, Any]) -> dict[str, Any]:
     if source["schema_version"] == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION:
         return _derive_card11_campaign_payload(source)
+    if (
+        source["schema_version"]
+        == CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+    ):
+        return _derive_card13_nonsecret_payload(source)
     return _derive_mission_payload(source)
+
+
+def _derive_card13_nonsecret_payload(source: Mapping[str, Any]) -> dict[str, Any]:
+    """Project the disposable Card13 A-F premise without granting live authority."""
+
+    return {
+        "source_binding": {
+            "project_commit": source["project_commit"],
+            "root_digest": source["root_digest"],
+            "canonical_authority_digest": source["canonical_authority_digest"],
+            "operating_mode": source["operating_mode"],
+            "workspace_lifecycle": source["workspace_lifecycle"],
+            "campaign_observation_sha256": source["coordination_basis"][
+                "campaign_observation_sha256"
+            ],
+            "qualification_binding_sha256": source["qualification_binding"][
+                "binding_sha256"
+            ],
+        },
+        "coordination_owner": "card13_nonsecret_campaign_premise",
+        "coordination_basis": deep_thaw(source["coordination_basis"]),
+        "qualification_binding": deep_thaw(source["qualification_binding"]),
+        "mission": None,
+        "program_portfolio": None,
+        "collision_horizon": {"records": [], "record_count": 0, "stored": False},
+        "decision_bundle_view": {"records": [], "record_count": 0, "stored": False},
+        "strategy_record_count": 0,
+        "strategies": [],
+        "selected_ready_units": [],
+        "context_freshness": [],
+        "unresolved_decision_bundles": [],
+        "debt_clearing_eligibility": [],
+        "session_eligibility": [],
+        "holds": [],
+        "reservations": {"records": [], "open_totals": {}},
+        "a1_intake_incomplete": {"present": False, "intake_ids": []},
+        "ambiguity": {"present": False, "reasons": []},
+        "zero_launch_reasons": [
+            "adapter_not_active",
+            "card13_nonsecret_qualification_only",
+            "live_effects_not_permitted",
+            "mission_absent_by_design",
+            "mission_coordination_inactive",
+            "no_launch_eligible_session",
+            "synthetic_campaign_premise",
+        ],
+    }
 
 
 def _derive_card11_campaign_payload(source: Mapping[str, Any]) -> dict[str, Any]:
@@ -847,6 +951,12 @@ def _validate_source(source: Mapping[str, Any]) -> None:
     if source.get("schema_version") == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION:
         _validate_card11_campaign_source(source)
         return
+    if (
+        source.get("schema_version")
+        == CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+    ):
+        _validate_card13_nonsecret_source(source)
+        return
     _validate_mission_source(source)
 
 
@@ -1217,6 +1327,157 @@ def _validate_card11_campaign_source(source: Mapping[str, Any]) -> None:
             "research_control_source_invalid",
             f"{location}.launch_control",
             "Card-11 Campaign control must remain inactive, lifecycle-bound, and zero-resume",
+        )
+
+
+def _validate_card13_nonsecret_source(source: Mapping[str, Any]) -> None:
+    """Validate the one synthetic, disposable Card13 A-F control premise."""
+
+    location = "research_control_source"
+    _exact(source, _CARD13_NONSECRET_SOURCE_KEYS, location)
+    if (
+        source["schema_version"]
+        != CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+        or source["kind"] != "research_control_source_snapshot"
+        or source["authority_class"] != "non_authoritative"
+        or source["mathematical_effect"] != "none"
+        or source["operating_mode"] != "card13_nonsecret_qualification"
+        or source["workspace_lifecycle"] != "active"
+    ):
+        raise _error(
+            "research_control_source_invalid",
+            location,
+            "unsupported Card13 schema, authority, mode, lifecycle, or effect",
+        )
+    _string(source["project_id"], f"{location}.project_id")
+    _nonnegative_int(source["project_commit"], f"{location}.project_commit")
+    for key in ("root_digest", "canonical_authority_digest"):
+        _sha(source[key], f"{location}.{key}")
+    if source["mission"] is not None:
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.mission",
+            "Card13 nonsecret qualification requires mission = null",
+        )
+    for key in (
+        "strategies",
+        "contexts",
+        "sessions",
+        "settlements",
+        "resolution_requirements",
+        "satisfaction_uses",
+        "holds",
+        "reservations",
+        "a1_intakes",
+    ):
+        if tuple(_sequence(source[key], f"{location}.{key}")):
+            raise _error(
+                "research_control_source_invalid",
+                f"{location}.{key}",
+                "Card13 nonsecret qualification requires an exact empty collection",
+            )
+
+    basis = _mapping(source["coordination_basis"], f"{location}.coordination_basis")
+    _exact(basis, _CARD13_COORDINATION_BASIS_KEYS, f"{location}.coordination_basis")
+    if (
+        basis["kind"] != "card13_nonsecret_synthetic_campaign_premise"
+        or basis["premise_scope"] != "disposable_software_only"
+    ):
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.coordination_basis",
+            "Card13 coordination premise kind or scope is invalid",
+        )
+    _sha(
+        basis["campaign_observation_sha256"],
+        f"{location}.coordination_basis.campaign_observation_sha256",
+    )
+    epoch = _mapping(
+        basis["campaign_epoch"], f"{location}.coordination_basis.campaign_epoch"
+    )
+    _exact(
+        epoch,
+        _SEMANTIC_COORDINATION_EPOCH_KEYS,
+        f"{location}.coordination_basis.campaign_epoch",
+    )
+    _string(epoch["epoch_id"], f"{location}.coordination_basis.campaign_epoch.epoch_id")
+    if (
+        _nonnegative_int(
+            epoch["sequence"],
+            f"{location}.coordination_basis.campaign_epoch.sequence",
+        )
+        < 1
+        or epoch["owner"] != "campaign"
+        or epoch["dispatch_scope"] != "campaign_incumbent"
+        or epoch["epoch_domain"] != "semantic_coordination"
+        or epoch["database_writer_epoch"] is not None
+    ):
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.coordination_basis.campaign_epoch",
+            "Card13 Campaign premise is not an exact semantic incumbent epoch",
+        )
+    if epoch["predecessor_epoch_id"] is not None:
+        _string(
+            epoch["predecessor_epoch_id"],
+            f"{location}.coordination_basis.campaign_epoch.predecessor_epoch_id",
+        )
+
+    binding = _mapping(
+        source["qualification_binding"], f"{location}.qualification_binding"
+    )
+    _exact(
+        binding,
+        _CARD13_QUALIFICATION_BINDING_KEYS,
+        f"{location}.qualification_binding",
+    )
+    for key in (
+        "operation_id",
+        "source_commit",
+        "provider_id",
+        "provider_profile",
+    ):
+        _string(binding[key], f"{location}.qualification_binding.{key}")
+    for key in (
+        "authorization_digest",
+        "source_tree_sha256",
+        "configuration_digest",
+        "qualification_plan_digest",
+        "budget_digest",
+        "binding_sha256",
+    ):
+        _sha(binding[key], f"{location}.qualification_binding.{key}")
+    arm_keys = _sequence(binding["arm_keys"], f"{location}.qualification_binding.arm_keys")
+    if (
+        not arm_keys
+        or any(not isinstance(item, str) or not item for item in arm_keys)
+        or len(set(arm_keys)) != len(arm_keys)
+        or binding["qualification_scope"] != "nonsecret"
+        or binding["provider_execution"] != "fake_inert"
+        or binding["stage_ceiling"] != "C13-F"
+        or binding["mission_effect"] != "none"
+        or binding["strategy_effect"] != "none"
+        or binding["canonical_effect"] != "none"
+        or binding["mathematical_effect"] != "none"
+        or binding["live_effects_permitted"] is not False
+    ):
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.qualification_binding",
+            "Card13 qualification binding exceeds its closed nonsecret A-F ceiling",
+        )
+
+    launch = _mapping(source["launch_control"], f"{location}.launch_control")
+    _exact(launch, _LAUNCH_CONTROL_KEYS, f"{location}.launch_control")
+    if launch != {
+        "adapter_state": "inactive",
+        "recovery_mode": False,
+        "explicit_resume_authorized": False,
+    }:
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.launch_control",
+            "Card13 nonsecret control remains inactive, zero-recovery, and zero-resume",
         )
 
 

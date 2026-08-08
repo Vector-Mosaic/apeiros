@@ -52,6 +52,8 @@ from .observability import (
 from .research_model import OperationFailure, OperationResult, deep_freeze, deep_thaw
 from .research_control import (
     CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION,
+    CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION,
+    RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION,
     ResearchControlProjection,
     ResearchControlSourceSnapshot,
     bind_research_control_source_snapshot,
@@ -62,6 +64,7 @@ from .workspace_operation_lease import HeldKernelLease
 from .workspace_schema import (
     APPLICATION_VERSION,
     SCHEMA_VERSION,
+    CanonicalPayload,
     IdentityKind,
     RevisionRef,
     TypedWorkspaceId,
@@ -123,6 +126,7 @@ class RevisionCommandFamily(str, Enum):
     RECOVERY = "recovery"
     COMPATIBILITY = "campaign_compatibility"
     CARD11 = "card11_activation"
+    CARD13 = "card13_lifecycle"
 
 
 class AuxiliaryTable(str, Enum):
@@ -153,6 +157,8 @@ class AuxiliaryTable(str, Enum):
     ADMISSION_DECISION_BINDING = "admission_decision_binding"
     CARD11_ACTIVATION_BINDING = "card11_activation_binding"
     CARD11_CAMPAIGN_OBSERVATION = "card11_campaign_observation"
+    CARD13_SHADOW_QUALIFICATION_BINDING = "card13_shadow_qualification_binding"
+    CARD13_LIFECYCLE_TRANSITION = "card13_lifecycle_transition"
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +166,66 @@ class WriterLease:
     project_id: str
     epoch: int
     owner: str
+
+
+_CARD13_NONSECRET_PROVISIONING_SEAL = object()
+_CARD13_NONSECRET_PROVISIONING_KEY = os.urandom(32)
+
+
+@dataclass(frozen=True, slots=True)
+class _Card13NonsecretProvisioningCapability:
+    """Process-sealed one-use input consumed by the typed Card13 initializer."""
+
+    body: Mapping[str, Any]
+    digest_sha256: str
+    _seal: object = field(repr=False, compare=False)
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        if self._seal is not _CARD13_NONSECRET_PROVISIONING_SEAL:
+            raise TypeError("Card13 nonsecret provisioning is store-issued only")
+        object.__setattr__(self, "body", deep_freeze(deep_thaw(self.body)))
+        if self.digest_sha256 != _digest(canonical_json_bytes(self.body)):
+            raise ValueError("Card13 nonsecret provisioning digest is stale")
+
+    def verify_issued(self) -> None:
+        expected = hmac.new(
+            _CARD13_NONSECRET_PROVISIONING_KEY,
+            self.digest_sha256.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        if (
+            type(self) is not _Card13NonsecretProvisioningCapability
+            or self._seal is not _CARD13_NONSECRET_PROVISIONING_SEAL
+            or self._issuance_tag is None
+            or not hmac.compare_digest(self._issuance_tag, expected)
+        ):
+            raise WorkspaceIntegrityError(
+                "Card13 nonsecret provisioning capability is absent or stale"
+            )
+
+
+def _issue_card13_nonsecret_provisioning_capability(
+    body: Mapping[str, Any],
+) -> _Card13NonsecretProvisioningCapability:
+    capability = _Card13NonsecretProvisioningCapability(
+        body=body,
+        digest_sha256=_digest(canonical_json_bytes(body)),
+        _seal=_CARD13_NONSECRET_PROVISIONING_SEAL,
+    )
+    object.__setattr__(
+        capability,
+        "_issuance_tag",
+        hmac.new(
+            _CARD13_NONSECRET_PROVISIONING_KEY,
+            capability.digest_sha256.encode("ascii"),
+            hashlib.sha256,
+        ).digest(),
+    )
+    capability.verify_issued()
+    return capability
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,6 +294,186 @@ class EvidenceHeadAdvance:
 _REVISION_COMMAND_AUTHORITY_SEAL = object()
 _REVISION_COMMAND_AUTHORITY_KEY = os.urandom(32)
 _CARD11_SNAPSHOT_KEY = os.urandom(32)
+_CARD13_QUALIFICATION_EVIDENCE_SEAL = object()
+_CARD13_QUALIFICATION_EVIDENCE_KEY = os.urandom(32)
+
+
+@dataclass(frozen=True, slots=True)
+class Card13QualificationEvidenceSource:
+    """Exact Card13 A-F wrapper over the canonical Evidence revision source.
+
+    The wrapper grants no independent Evidence authority.  It binds one typed,
+    proof-neutral qualification seal or barrier to the disposable Card13
+    operation, authorization, writer epoch, and ordinary Evidence projection.
+    """
+
+    operation_id: str
+    authorization_digest: str
+    writer_epoch: int
+    evidence: EvidenceItemRevision
+    qualification_object: object
+    digest_sha256: str
+    _seal: object = field(repr=False, compare=False)
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        from .qualification_controller import (
+            QualificationArmSeal,
+            QualificationArmStage,
+            QualificationCaseBarrier,
+        )
+
+        _require_text(self.operation_id, "Card13 Evidence operation_id")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.authorization_digest):
+            raise ValueError(
+                "Card13 Evidence authorization_digest must be lowercase SHA-256"
+            )
+        if not isinstance(self.writer_epoch, int) or self.writer_epoch < 1:
+            raise ValueError("Card13 Evidence writer_epoch must be positive")
+        if type(self.evidence) is not EvidenceItemRevision:
+            raise TypeError("Card13 qualification Evidence requires an exact revision")
+        if type(self.qualification_object) is QualificationArmSeal:
+            stage_revision = {
+                QualificationArmStage.PRESELECTION_SEALED: 1,
+                QualificationArmStage.OUTPUT_SEALED: 2,
+                QualificationArmStage.POST_DISPOSITION_SEALED: 3,
+            }[self.qualification_object.stage]
+            expected_id = (
+                "evidence.card13.qualification-seal."
+                f"{self.qualification_object.case_id}."
+                f"{self.qualification_object.arm_id}"
+            )
+            expected_subtype = "qualification_arm_seal"
+            expected_revision = stage_revision
+            object_digest = self.qualification_object.seal_digest
+        elif type(self.qualification_object) is QualificationCaseBarrier:
+            expected_id = (
+                "evidence.card13.qualification-barrier."
+                f"{self.qualification_object.case_id}"
+            )
+            expected_subtype = "qualification_case_barrier"
+            expected_revision = 1
+            object_digest = self.qualification_object.barrier_digest
+        else:
+            raise TypeError(
+                "Card13 qualification Evidence accepts only an arm seal or case barrier"
+            )
+        expected_subject = {
+            "qualification_object": deep_thaw(
+                self.qualification_object.to_mapping()
+            ),
+            "qualification_object_sha256": object_digest,
+        }
+        if (
+            self.evidence.evidence_id != expected_id
+            or self.evidence.revision != expected_revision
+            or self.evidence.subtype != expected_subtype
+            or deep_thaw(self.evidence.subject) != expected_subject
+            or self.evidence.exact_scope
+            != "C13-F synthetic/public qualification object at one frozen configuration"
+            or self.evidence.rigor != "exact_typed_owner_output"
+            or self.evidence.limitations
+            != (
+                "nonsecret software-composition fixture only",
+                "metadata revision remains pending a complete Evidence closure",
+            )
+            or self.evidence.non_inferences
+            != (
+                "does not authenticate external custody or establish C13-G",
+                "does not establish either Hankel ladder or RH",
+            )
+            or self.evidence.security_classification != "internal_nonsecret"
+            or self.evidence.retention
+            != "retain_with_card13_nonsecret_qualification"
+            or self.evidence.blob_roles
+            or self.evidence.availability_state != "pending_closure"
+        ):
+            raise ValueError(
+                "Card13 qualification Evidence exceeds its exact nonsecret A-F contract"
+            )
+        if not re.fullmatch(r"[0-9a-f]{64}", self.digest_sha256):
+            raise ValueError("Card13 Evidence source digest must be lowercase SHA-256")
+        if self.digest_sha256 != _digest(canonical_json_bytes(self.to_mapping())):
+            raise ValueError("Card13 qualification Evidence source digest is stale")
+        if self._seal is not _CARD13_QUALIFICATION_EVIDENCE_SEAL:
+            raise TypeError(
+                "Card13 qualification Evidence source is issued only by its owner"
+            )
+
+    def to_mapping(self) -> Mapping[str, Any]:
+        return {
+            "kind": "card13_qualification_evidence_source",
+            "operation_id": self.operation_id,
+            "authorization_digest": self.authorization_digest,
+            "writer_epoch": self.writer_epoch,
+            "evidence": self.evidence.to_payload(),
+            "qualification_object": deep_thaw(
+                self.qualification_object.to_mapping()
+            ),
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+
+    def verify_issued(self) -> None:
+        if type(self) is not Card13QualificationEvidenceSource:
+            raise WorkspaceIntegrityError(
+                "Card13 qualification Evidence subclasses have no authority"
+            )
+        expected = hmac.new(
+            _CARD13_QUALIFICATION_EVIDENCE_KEY,
+            canonical_json_bytes(self.to_mapping()),
+            hashlib.sha256,
+        ).digest()
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "Card13 qualification Evidence source is absent or stale"
+            )
+
+
+def issue_card13_qualification_evidence_source(
+    *,
+    operation_id: str,
+    authorization_digest: str,
+    writer_epoch: int,
+    evidence: EvidenceItemRevision,
+    qualification_object: object,
+) -> Card13QualificationEvidenceSource:
+    """Issue the exact source wrapper consumed by the existing Evidence writer."""
+
+    body = {
+        "kind": "card13_qualification_evidence_source",
+        "operation_id": operation_id,
+        "authorization_digest": authorization_digest,
+        "writer_epoch": writer_epoch,
+        "evidence": evidence.to_payload(),
+        "qualification_object": deep_thaw(qualification_object.to_mapping()),
+        "canonical_effect": "none",
+        "mathematical_effect": "none",
+    }
+    source = Card13QualificationEvidenceSource(
+        operation_id=operation_id,
+        authorization_digest=authorization_digest,
+        writer_epoch=writer_epoch,
+        evidence=evidence,
+        qualification_object=qualification_object,
+        digest_sha256=_digest(canonical_json_bytes(body)),
+        _seal=_CARD13_QUALIFICATION_EVIDENCE_SEAL,
+    )
+    object.__setattr__(
+        source,
+        "_issuance_tag",
+        hmac.new(
+            _CARD13_QUALIFICATION_EVIDENCE_KEY,
+            canonical_json_bytes(source.to_mapping()),
+            hashlib.sha256,
+        ).digest(),
+    )
+    source.verify_issued()
+    return source
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +499,7 @@ class RevisionCommandAuthority:
     operator_capability_digest: str | None
     card11_capability_digest: str | None
     card11_capability_nonce: str | None
+    card13_authorization_digest: str | None
     _seal: object = field(repr=False, compare=False)
     _issuance_tag: bytes | None = field(
         default=None, init=False, repr=False, compare=False
@@ -312,14 +559,68 @@ class RevisionCommandAuthority:
                 raise ValueError(
                     "Card11 command authority lacks its exact store-capability binding"
                 )
+        elif self.family is RevisionCommandFamily.CARD13:
+            if (
+                self.source_kind != "card13_lifecycle_transition"
+                or self.bound_writer_epoch is None
+                or self.bound_writer_epoch < 1
+                or self.operator_capability_digest is not None
+                or self.card11_capability_digest is not None
+                or self.card11_capability_nonce is not None
+                or not re.fullmatch(
+                    r"[0-9a-f]{64}", self.card13_authorization_digest or ""
+                )
+            ):
+                raise ValueError(
+                    "Card13 command authority lacks its exact writer binding"
+                )
+        elif (
+            self.family is RevisionCommandFamily.EVIDENCE
+            and self.source_kind == "card13_qualification_evidence"
+        ):
+            if (
+                self.bound_writer_epoch is None
+                or self.bound_writer_epoch < 1
+                or self.operator_capability_digest is not None
+                or self.card11_capability_digest is not None
+                or self.card11_capability_nonce is not None
+                or not re.fullmatch(
+                    r"[0-9a-f]{64}", self.card13_authorization_digest or ""
+                )
+            ):
+                raise ValueError(
+                    "Card13 qualification Evidence authority lacks its exact writer binding"
+                )
+        elif (
+            self.family is RevisionCommandFamily.OPERATOR
+            and self.source_kind
+            in {
+                "card13_lifecycle_alert",
+                "card13_lifecycle_hold_resolution",
+            }
+        ):
+            if (
+                self.bound_writer_epoch is None
+                or self.bound_writer_epoch < 1
+                or self.operator_capability_digest is not None
+                or self.card11_capability_digest is not None
+                or self.card11_capability_nonce is not None
+                or not re.fullmatch(
+                    r"[0-9a-f]{64}", self.card13_authorization_digest or ""
+                )
+            ):
+                raise ValueError(
+                    "Card13 operator authority lacks its exact writer binding"
+                )
         elif (
             self.bound_writer_epoch is not None
             or self.operator_capability_digest is not None
             or self.card11_capability_digest is not None
             or self.card11_capability_nonce is not None
+            or self.card13_authorization_digest is not None
         ):
             raise ValueError(
-                "only operator or Card11 command capabilities bind a writer epoch"
+                "only operator, Card11, or Card13 authorities bind a writer epoch"
             )
         for label, digest, payload in (
             (
@@ -395,6 +696,9 @@ def _revision_command_authority_tag(
                 "operator_capability_digest": authority.operator_capability_digest,
                 "card11_capability_digest": authority.card11_capability_digest,
                 "card11_capability_nonce": authority.card11_capability_nonce,
+                "card13_authorization_digest": (
+                    authority.card13_authorization_digest
+                ),
             }
         ),
         hashlib.sha256,
@@ -711,6 +1015,9 @@ class ResearchControlStoreSnapshot:
     current_writer_epoch: int | None
     writer_epoch_high_watermark: int
     mission_bundle_sha256: str | None
+    card13_lifecycle_heads: tuple[Mapping[str, Any], ...]
+    card13_shadow_activation_quiescent: bool
+    effective_coordination_owner: str
     source_snapshot: ResearchControlSourceSnapshot
     projection: ResearchControlProjection
     adapter_state: str = "inactive"
@@ -743,19 +1050,117 @@ class ResearchControlStoreSnapshot:
             raise TypeError(
                 "research-control store snapshot requires exact shared value objects"
             )
+        heads = tuple(
+            deep_freeze(deep_thaw(item)) for item in self.card13_lifecycle_heads
+        )
+        operation_ids: set[str] = set()
+        for head in heads:
+            if set(head) != {
+                "operation_id",
+                "authorization_digest",
+                "state_sequence",
+                "snapshot",
+                "snapshot_sha256",
+                "record_sha256",
+            }:
+                raise ValueError("research-control Card13 lifecycle head is malformed")
+            operation_id = head["operation_id"]
+            if not isinstance(operation_id, str) or not operation_id:
+                raise ValueError("research-control Card13 operation ID is invalid")
+            if operation_id in operation_ids:
+                raise ValueError("research-control Card13 lifecycle heads repeat an operation")
+            operation_ids.add(operation_id)
+            if not isinstance(head["state_sequence"], int) or head["state_sequence"] < 1:
+                raise ValueError("research-control Card13 lifecycle sequence is invalid")
+            for key in (
+                "authorization_digest",
+                "snapshot_sha256",
+                "record_sha256",
+            ):
+                if not isinstance(head[key], str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", head[key]
+                ):
+                    raise ValueError("research-control Card13 lifecycle digest is invalid")
+            if (
+                not isinstance(head["snapshot"], Mapping)
+                or canonical_payload(head["snapshot"]).sha256 != head["snapshot_sha256"]
+            ):
+                raise ValueError("research-control Card13 lifecycle snapshot is invalid")
+        object.__setattr__(self, "card13_lifecycle_heads", heads)
+        if not isinstance(self.card13_shadow_activation_quiescent, bool):
+            raise TypeError("research-control Card13 quiescence must be boolean")
+        shadow_owners = [
+            item
+            for item in heads
+            if item["snapshot"].get("active_coordination_epoch", {}).get("owner")
+            == "shadow_qualification"
+        ]
+        if len(shadow_owners) > 1:
+            raise ValueError("research-control has competing Card13 shadow owners")
         source = self.source_snapshot.document
-        binding = self.projection.payload["source_binding"]
-        campaign_owned = source.get("coordination_owner") == "campaign_v4"
-        if campaign_owned:
-            if self.mission_bundle_sha256 is not None or source.get("mission") is not None:
-                raise ValueError(
-                    "Campaign-owned research control cannot bind an inert Mission digest"
+        source_schema_version = source.get("schema_version")
+        if source_schema_version == RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION:
+            expected_owner = "mission"
+        elif source_schema_version == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION:
+            expected_owner = "campaign_v4"
+        elif (
+            source_schema_version
+            == CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+        ):
+            expected_owner = (
+                "card13_shadow_qualification"
+                if shadow_owners
+                else "card13_nonsecret_campaign_premise"
+            )
+        else:
+            raise ValueError("research-control source schema is unsupported")
+        if heads and (
+            source_schema_version
+            != CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+        ):
+            raise ValueError(
+                "Card13 lifecycle heads belong only to the disposable Card13 control source"
+            )
+        if self.effective_coordination_owner != expected_owner:
+            raise ValueError("research-control effective coordination owner is stale")
+        if (
+            self.card13_shadow_activation_quiescent
+            and self.effective_coordination_owner
+            != "card13_nonsecret_campaign_premise"
+        ):
+            raise ValueError("research-control quiescence and effective owner disagree")
+        if self.card13_shadow_activation_quiescent is not (
+            source_schema_version
+            == CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+            and not shadow_owners
+            and self.current_writer_epoch == 1
+            and self.writer_epoch_high_watermark == 1
+            and source.get("workspace_lifecycle") == "active"
+            and all(
+                item["operation_id"]
+                == source.get("qualification_binding", {}).get("operation_id")
+                and item["authorization_digest"]
+                == source.get("qualification_binding", {}).get(
+                    "authorization_digest"
                 )
-        elif not isinstance(self.mission_bundle_sha256, str) or not re.fullmatch(
-            r"[0-9a-f]{64}", self.mission_bundle_sha256
+                for item in heads
+            )
+        ):
+            raise ValueError("research-control Card13 quiescence premise is stale")
+        binding = self.projection.payload["source_binding"]
+        mission_owned = source_schema_version == RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+        if mission_owned and (
+            not isinstance(self.mission_bundle_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", self.mission_bundle_sha256)
         ):
             raise ValueError(
                 "Mission-owned research control requires a Mission bundle digest"
+            )
+        if not mission_owned and (
+            self.mission_bundle_sha256 is not None or source.get("mission") is not None
+        ):
+            raise ValueError(
+                "Campaign-premise research control cannot bind a Mission digest"
             )
         if (
             self.projection.source_snapshot_sha256
@@ -784,6 +1189,13 @@ class ResearchControlStoreSnapshot:
             "current_writer_epoch": self.current_writer_epoch,
             "writer_epoch_high_watermark": self.writer_epoch_high_watermark,
             "mission_bundle_sha256": self.mission_bundle_sha256,
+            "card13_lifecycle_heads": [
+                deep_thaw(item) for item in self.card13_lifecycle_heads
+            ],
+            "card13_shadow_activation_quiescent": (
+                self.card13_shadow_activation_quiescent
+            ),
+            "effective_coordination_owner": self.effective_coordination_owner,
             "source_snapshot_sha256": self.source_snapshot.digest_sha256,
             "projection_sha256": self.projection.digest_sha256,
             "adapter_state": self.adapter_state,
@@ -1352,6 +1764,11 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
                     "activate_campaign_observer",
                 }
             ),
+            RevisionCommandFamily.CARD13: frozenset(
+                {
+                    "persist_card13_lifecycle_transition",
+                }
+            ),
         }
     )
 )
@@ -1370,6 +1787,7 @@ _FAMILY_IDENTITY_KINDS: Mapping[
         RevisionCommandFamily.RECOVERY: frozenset(),
         RevisionCommandFamily.COMPATIBILITY: frozenset(),
         RevisionCommandFamily.CARD11: frozenset(),
+        RevisionCommandFamily.CARD13: frozenset(),
     }
 )
 
@@ -1443,6 +1861,12 @@ _FAMILY_AUXILIARY_TABLES: Mapping[
                 AuxiliaryTable.CLOSURE_MANIFEST,
                 AuxiliaryTable.CARD11_ACTIVATION_BINDING,
                 AuxiliaryTable.CARD11_CAMPAIGN_OBSERVATION,
+            }
+        ),
+        RevisionCommandFamily.CARD13: frozenset(
+            {
+                AuxiliaryTable.CARD13_SHADOW_QUALIFICATION_BINDING,
+                AuxiliaryTable.CARD13_LIFECYCLE_TRANSITION,
             }
         ),
     }
@@ -1681,6 +2105,31 @@ _AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyType(
             },
             auto_created_at=True,
             logical_path_columns="source_path protocol_path",
+        ),
+        AuxiliaryTable.CARD13_LIFECYCLE_TRANSITION: _spec(
+            "operation_id authorization_digest state_sequence transition_kind transition_at writer_epoch control_snapshot_sha256 expected_project_commit expected_root_digest expected_canonical_authority_digest previous_record_sha256 previous_snapshot_sha256 capability_digest capability_json snapshot_json snapshot_sha256 record_sha256 project_commit_no canonical_effect mathematical_effect created_at",
+            "operation_id authorization_digest state_sequence transition_kind transition_at writer_epoch control_snapshot_sha256 expected_project_commit expected_root_digest expected_canonical_authority_digest snapshot_json snapshot_sha256 record_sha256",
+            "operation_id state_sequence",
+            json_columns="capability_json snapshot_json",
+            constants={"canonical_effect": "none", "mathematical_effect": "none"},
+            auto_created_at=True,
+            auto_project_commit=True,
+        ),
+        AuxiliaryTable.CARD13_SHADOW_QUALIFICATION_BINDING: _spec(
+            "operation_id authorization_digest authorization_json project_id source_commit source_tree_sha256 configuration_digest qualification_plan_digest provider_id provider_profile budget_digest arm_keys_json campaign_epoch_json campaign_observation_sha256 canonical_authority_digest root_identity writer_epoch writer_owner provisioning_capability_digest qualification_scope provider_execution stage_ceiling mission_effect strategy_effect canonical_effect mathematical_effect live_effects_permitted created_at row_digest",
+            "operation_id authorization_digest authorization_json project_id source_commit source_tree_sha256 configuration_digest qualification_plan_digest provider_id provider_profile budget_digest arm_keys_json campaign_epoch_json campaign_observation_sha256 canonical_authority_digest root_identity writer_epoch writer_owner provisioning_capability_digest qualification_scope provider_execution stage_ceiling mission_effect strategy_effect canonical_effect mathematical_effect live_effects_permitted created_at row_digest",
+            "operation_id",
+            json_columns="authorization_json arm_keys_json campaign_epoch_json",
+            constants={
+                "qualification_scope": "nonsecret",
+                "provider_execution": "fake_inert",
+                "stage_ceiling": "C13-F",
+                "mission_effect": "none",
+                "strategy_effect": "none",
+                "canonical_effect": "none",
+                "mathematical_effect": "none",
+                "live_effects_permitted": 0,
+            },
         ),
     }
 )
@@ -2136,6 +2585,9 @@ def _typed_command_source_binding(
         if type(source) is ClosureManifest:
             source.verify_issued(for_commit=True)
             return "evidence_closure_manifest", source.manifest_sha256
+        if type(source) is Card13QualificationEvidenceSource:
+            source.verify_issued()
+            return "card13_qualification_evidence", source.digest_sha256
         if type(source) is EvidenceItemRevision:
             return (
                 "evidence_item_revision",
@@ -2331,6 +2783,10 @@ def _typed_command_source_binding(
         )
 
     if family is RevisionCommandFamily.OPERATOR:
+        from .card13_lifecycle import (
+            Card13LifecycleAlertSource,
+            Card13LifecycleHoldResolutionSource,
+        )
         from .workspace_commands import (
             AlertBundle,
             CommandEnvelope,
@@ -2341,6 +2797,12 @@ def _typed_command_source_binding(
         if type(source) is AlertBundle:
             source.verify_issued()
             return "alert_bundle", _digest(canonical_json_bytes(source.to_mapping()))
+        if type(source) is Card13LifecycleAlertSource:
+            source.verify_issued()
+            return "card13_lifecycle_alert", source.digest_sha256
+        if type(source) is Card13LifecycleHoldResolutionSource:
+            source.verify_issued()
+            return "card13_lifecycle_hold_resolution", source.digest_sha256
         if (
             not isinstance(source, tuple)
             or len(source) != 3
@@ -2409,6 +2871,16 @@ def _typed_command_source_binding(
         source.capability.verify_issued()
         return "card11_activation_command_source", source.digest_sha256
 
+    if family is RevisionCommandFamily.CARD13:
+        from .card13_lifecycle import Card13LifecycleTransitionSource
+
+        if type(source) is not Card13LifecycleTransitionSource:
+            raise TypeError(
+                "Card13 commands require an exact Card13LifecycleTransitionSource"
+            )
+        source.verify_issued()
+        return "card13_lifecycle_transition", source.digest_sha256
+
     raise TypeError("unsupported revision command family")
 
 
@@ -2466,12 +2938,25 @@ def _validate_family_scope(
         raise ValueError(
             "Evidence security disposition requires its exact typed source tuple"
         )
+    if (
+        family is RevisionCommandFamily.EVIDENCE
+        and source_kind == "card13_qualification_evidence"
+        and command_kind != "evidence_revision"
+    ):
+        raise ValueError(
+            "Card13 qualification Evidence may only append its exact revision"
+        )
     if family is RevisionCommandFamily.OPERATOR:
         if command_kind == "persist_alert_bundle":
-            if source_kind != "alert_bundle":
+            if source_kind not in {"alert_bundle", "card13_lifecycle_alert"}:
                 raise ValueError(
                     "alert origination requires its exact issued AlertBundle source"
                 )
+        elif (
+            command_kind == "resolve_a2_hold"
+            and source_kind == "card13_lifecycle_hold_resolution"
+        ):
+            pass
         elif source_kind != "operator_command_capability":
             raise ValueError(
                 "operator controls require an exact accepted store-issued capability"
@@ -2537,6 +3022,13 @@ def _validate_family_scope(
             raise ValueError("Card11 activation rows are incomplete or out of scope")
         if len(evidence_head_advances) != 1:
             raise ValueError("Card11 activation requires one Evidence head advance")
+    if family is RevisionCommandFamily.CARD13:
+        if source_kind != "card13_lifecycle_transition":
+            raise ValueError("Card13 lifecycle requires its exact transition source")
+        if writes or evidence_head_advances or len(auxiliary_writes) != 1:
+            raise ValueError("Card13 lifecycle requires exactly one control transition row")
+        if auxiliary_writes[0].table is not AuxiliaryTable.CARD13_LIFECYCLE_TRANSITION:
+            raise ValueError("Card13 lifecycle cannot write another auxiliary table")
 
 
 def _validate_typed_source_command_binding(
@@ -2579,6 +3071,30 @@ def _validate_typed_source_command_binding(
         if type(source) is ClosureManifest:
             if request.get("closure_id") != source.closure_id:
                 raise ValueError("Evidence command request does not bind its closure")
+        elif type(source) is Card13QualificationEvidenceSource:
+            object_mapping = source.qualification_object.to_mapping()
+            object_digest = object_mapping.get(
+                "seal_digest", object_mapping.get("barrier_digest")
+            )
+            if request != {
+                "evidence_id": source.evidence.evidence_id,
+                "revision": source.evidence.revision,
+                "operation_id": source.operation_id,
+                "authorization_digest": source.authorization_digest,
+                "writer_epoch": source.writer_epoch,
+                "qualification_object_sha256": object_digest,
+            }:
+                raise ValueError(
+                    "Card13 Evidence command does not bind its exact qualification source"
+                )
+            if authorization != {
+                "card13_authorization_digest": source.authorization_digest,
+                "operation_id": source.operation_id,
+                "qualification_scope": "nonsecret",
+            }:
+                raise ValueError(
+                    "Card13 Evidence command authorization differs from its source"
+                )
         elif type(source) is EvidenceItemRevision:
             if request.get("evidence_id") != source.evidence_id or request.get(
                 "revision"
@@ -2633,6 +3149,10 @@ def _validate_typed_source_command_binding(
                     "Admission closure bundle is stale or belongs to another workspace"
                 )
     elif family is RevisionCommandFamily.OPERATOR:
+        from .card13_lifecycle import (
+            Card13LifecycleAlertSource,
+            Card13LifecycleHoldResolutionSource,
+        )
         from .workspace_commands import AlertBundle
 
         if type(source) is AlertBundle:
@@ -2643,6 +3163,64 @@ def _validate_typed_source_command_binding(
             ):
                 raise ValueError(
                     "alert origination does not bind its exact issued AlertBundle"
+                )
+        elif type(source) is Card13LifecycleAlertSource:
+            expected_request = {
+                "kind": "card13_lifecycle_alert_persistence",
+                "source": source.to_mapping(),
+                "canonical_effect": "none",
+                "mathematical_effect": "none",
+            }
+            if (
+                command_kind != "persist_alert_bundle"
+                or canonical_payload(request).sha256
+                != canonical_payload(expected_request).sha256
+                or source.bundle.event.project_id != project_id
+                or authorization
+                != {"authorization_digest": source.authorization_digest}
+            ):
+                raise ValueError(
+                    "Card13 alert persistence does not bind its exact lifecycle source"
+                )
+        elif type(source) is Card13LifecycleHoldResolutionSource:
+            expected_request = {
+                "kind": "card13_lifecycle_a2_resolution",
+                "operation_id": source.operation_id,
+                "authorization_digest": source.authorization_digest,
+                "fence_generation": source.fence_generation,
+                "lifecycle_record_sha256": source.lifecycle_record_sha256,
+                "lifecycle_snapshot_sha256": source.lifecycle_snapshot_sha256,
+                "payload": {
+                    "hold_id": source.hold_id,
+                    "alert_id": source.alert_id,
+                    "target_scope": list(source.target_scope),
+                    "closure_digest": source.closure_digest,
+                    "integrity_reconciliation_digest": source.body_mapping()[
+                        "integrity_reconciliation_digest"
+                    ],
+                    "resolution_authorization_digest": (
+                        source.resolution_authorization_digest
+                    ),
+                },
+                "target": {
+                    "target_kind": "hold",
+                    "target_id": source.hold_id,
+                    "target_revision": 1,
+                },
+                "source": source.to_mapping(),
+                "source_digest": source.digest_sha256,
+                "canonical_effect": "none",
+                "mathematical_effect": "none",
+            }
+            if (
+                command_kind != "resolve_a2_hold"
+                or canonical_payload(request).sha256
+                != canonical_payload(expected_request).sha256
+                or authorization
+                != {"authorization_digest": source.authorization_digest}
+            ):
+                raise ValueError(
+                    "Card13 A2 resolution does not bind its exact lifecycle source"
                 )
         else:
             command, validation, capability = source
@@ -2753,6 +3331,43 @@ def _validate_typed_source_command_binding(
         ):
             raise ValueError(
                 "Card11 activation source is stale, cross-root, or cross-operation"
+            )
+    elif family is RevisionCommandFamily.CARD13:
+        expected_request = {
+            "operation_id": source.snapshot.operation_id,
+            "authorization_digest": source.snapshot.authorization_digest,
+            "state_sequence": source.snapshot.state_sequence,
+            "transition": source.transition,
+            "transition_at": source.to_mapping()["transition_at"],
+            "writer_epoch": source.writer_epoch,
+            "control_snapshot_sha256": source.control_snapshot.digest_sha256,
+            "expected_project_commit": source.control_snapshot.project_commit,
+            "expected_root_digest": source.control_snapshot.root_digest,
+            "expected_canonical_authority_digest": (
+                source.control_snapshot.canonical_authority_digest
+            ),
+            "previous_record_sha256": source.previous_record_sha256,
+            "previous_snapshot_sha256": source.to_mapping()[
+                "previous_snapshot_sha256"
+            ],
+            "capability_digest": source.to_mapping()["capability_digest"],
+            "capability": source.to_mapping()["capability"],
+            "snapshot_sha256": source.snapshot.digest_sha256,
+            "record_sha256": source.record_sha256,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+        if (
+            command_kind != "persist_card13_lifecycle_transition"
+            or canonical_payload(request).sha256
+            != canonical_payload(expected_request).sha256
+            or canonical_payload(authorization or {}).sha256
+            != canonical_payload(
+                {"authorization_digest": source.snapshot.authorization_digest}
+            ).sha256
+        ):
+            raise ValueError(
+                "Card13 lifecycle command does not bind its exact transition source"
             )
 
 
@@ -3459,6 +4074,183 @@ def _research_control_source_document(
     }
 
 
+def _card13_lifecycle_heads(
+    connection: sqlite3.Connection,
+) -> tuple[Mapping[str, Any], ...]:
+    """Verify every Card13 domain-chain row and return exact operation heads."""
+
+    heads_by_operation: dict[str, Mapping[str, Any]] = {}
+    prior_by_operation: dict[
+        str, tuple[int, str, str, str, Mapping[str, Any]]
+    ] = {}
+    lifecycle_rows = tuple(connection.execute(
+        "SELECT operation_id, authorization_digest, state_sequence, "
+        "transition_kind, transition_at, writer_epoch, control_snapshot_sha256, "
+        "expected_project_commit, expected_root_digest, "
+        "expected_canonical_authority_digest, previous_record_sha256, "
+        "previous_snapshot_sha256, capability_digest, capability_json, snapshot_json, "
+        "snapshot_sha256, record_sha256, project_commit_no "
+        "FROM card13_lifecycle_transition ORDER BY operation_id, state_sequence"
+    ))
+    authorization_mapping = (
+        _card13_nonsecret_qualification_binding(connection)["authorization"]
+        if lifecycle_rows
+        else None
+    )
+    for row in lifecycle_rows:
+        try:
+            snapshot = loads_strict_json_object(str(row["snapshot_json"]))
+            capability = (
+                loads_strict_json_object(str(row["capability_json"]))
+                if row["capability_json"] is not None
+                else None
+            )
+        except (TypeError, ValueError) as exc:
+            raise WorkspaceIntegrityError(
+                "persisted Card13 lifecycle snapshot is not strict JSON"
+            ) from exc
+        operation_id = str(row["operation_id"])
+        authorization_digest = str(row["authorization_digest"])
+        state_sequence = int(row["state_sequence"])
+        snapshot_sha256 = str(row["snapshot_sha256"])
+        record_sha256 = str(row["record_sha256"])
+        project_commit_no = int(row["project_commit_no"])
+        prior = prior_by_operation.get(operation_id)
+        if prior is None:
+            chain_valid = (
+                state_sequence == 1
+                and row["previous_record_sha256"] is None
+                and row["previous_snapshot_sha256"] is None
+            )
+        else:
+            chain_valid = (
+                state_sequence == prior[0] + 1
+                and authorization_digest == prior[1]
+                and row["previous_record_sha256"] == prior[2]
+                and row["previous_snapshot_sha256"] == prior[3]
+            )
+        record_material = {
+            "kind": "card13_lifecycle_transition",
+            "operation_id": operation_id,
+            "authorization_digest": authorization_digest,
+            "state_sequence": state_sequence,
+            "transition": str(row["transition_kind"]),
+            "transition_at": str(row["transition_at"]),
+            "writer_epoch": int(row["writer_epoch"]),
+            "control_snapshot_sha256": str(row["control_snapshot_sha256"]),
+            "expected_project_commit": int(row["expected_project_commit"]),
+            "expected_root_digest": str(row["expected_root_digest"]),
+            "expected_canonical_authority_digest": str(
+                row["expected_canonical_authority_digest"]
+            ),
+            "previous_record_sha256": row["previous_record_sha256"],
+            "previous_snapshot_sha256": row["previous_snapshot_sha256"],
+            "capability_digest": row["capability_digest"],
+            "capability": capability,
+            "snapshot": snapshot,
+            "snapshot_sha256": snapshot_sha256,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+        if (
+            not chain_valid
+            or canonical_payload(snapshot).sha256 != snapshot_sha256
+            or canonical_payload(record_material).sha256 != record_sha256
+            or snapshot.get("operation_id") != operation_id
+            or snapshot.get("authorization_digest") != authorization_digest
+            or snapshot.get("state_sequence") != state_sequence
+        ):
+            raise WorkspaceIntegrityError(
+                "persisted Card13 lifecycle domain chain is internally inconsistent"
+            )
+        from .card13_lifecycle import (
+            Card13LifecycleError,
+            _validate_persisted_card13_lifecycle_delta,
+        )
+
+        try:
+            _validate_persisted_card13_lifecycle_delta(
+                prior[4] if prior is not None else None,
+                snapshot,
+                transition=str(row["transition_kind"]),
+                capability_digest=(
+                    str(row["capability_digest"])
+                    if row["capability_digest"] is not None
+                    else None
+                ),
+                authorization_mapping=authorization_mapping,
+                capability_mapping=capability,
+                transition_at=str(row["transition_at"]),
+            )
+        except Card13LifecycleError as exc:
+            raise WorkspaceIntegrityError(
+                "persisted Card13 lifecycle legal transition is invalid"
+            ) from exc
+        command_id = (
+            f"card13.lifecycle.{operation_id}.{state_sequence}.{record_sha256}"
+        )
+        expected_project_commit = int(row["expected_project_commit"])
+        before_commit = connection.execute(
+            "SELECT root_digest, canonical_authority_digest FROM project_commit "
+            "WHERE commit_no = ?",
+            (expected_project_commit,),
+        ).fetchone()
+        committed = connection.execute(
+            "SELECT command_id, canonical_authority_digest FROM project_commit "
+            "WHERE commit_no = ?",
+            (project_commit_no,),
+        ).fetchone()
+        journal = connection.execute(
+            "SELECT project_commit_no, writer_epoch FROM transition_journal "
+            "WHERE command_id = ?",
+            (command_id,),
+        ).fetchone()
+        result = connection.execute(
+            "SELECT project_commit_no, writer_epoch FROM command_result "
+            "WHERE command_id = ?",
+            (command_id,),
+        ).fetchone()
+        if (
+            project_commit_no != expected_project_commit + 1
+            or before_commit is None
+            or str(before_commit["root_digest"]) != str(row["expected_root_digest"])
+            or str(before_commit["canonical_authority_digest"])
+            != str(row["expected_canonical_authority_digest"])
+            or committed is None
+            or str(committed["command_id"]) != command_id
+            or str(committed["canonical_authority_digest"])
+            != str(row["expected_canonical_authority_digest"])
+            or journal is None
+            or int(journal["project_commit_no"]) != project_commit_no
+            or int(journal["writer_epoch"]) != int(row["writer_epoch"])
+            or result is None
+            or int(result["project_commit_no"]) != project_commit_no
+            or int(result["writer_epoch"]) != int(row["writer_epoch"])
+        ):
+            raise WorkspaceIntegrityError(
+                "persisted Card13 transition is not bound to its historical command"
+            )
+        head = deep_freeze(
+            {
+                "operation_id": operation_id,
+                "authorization_digest": authorization_digest,
+                "state_sequence": state_sequence,
+                "snapshot": snapshot,
+                "snapshot_sha256": snapshot_sha256,
+                "record_sha256": record_sha256,
+            }
+        )
+        heads_by_operation[operation_id] = head
+        prior_by_operation[operation_id] = (
+            state_sequence,
+            authorization_digest,
+            record_sha256,
+            snapshot_sha256,
+            snapshot,
+        )
+    return tuple(heads_by_operation[key] for key in sorted(heads_by_operation))
+
+
 def _card11_research_control_source_document(
     connection: sqlite3.Connection,
     *,
@@ -3560,6 +4352,79 @@ def _card11_research_control_source_document(
         "launch_control": {
             "adapter_state": "inactive",
             "recovery_mode": lifecycle == "blocked_read_only",
+            "explicit_resume_authorized": False,
+        },
+    }
+
+
+def _card13_nonsecret_research_control_source_document(
+    connection: sqlite3.Connection,
+    *,
+    metadata: sqlite3.Row,
+) -> dict[str, Any]:
+    """Derive the one synthetic, disposable Card13 A-F control premise."""
+
+    binding = _card13_nonsecret_qualification_binding(
+        connection,
+        metadata=metadata,
+    )
+    return {
+        "schema_version": CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION,
+        "kind": "research_control_source_snapshot",
+        "authority_class": "non_authoritative",
+        "mathematical_effect": "none",
+        "project_id": str(metadata["project_id"]),
+        "project_commit": int(metadata["current_project_commit"]),
+        "root_digest": str(metadata["current_root_digest"]),
+        "canonical_authority_digest": str(
+            metadata["canonical_authority_digest"]
+        ),
+        "operating_mode": "card13_nonsecret_qualification",
+        "workspace_lifecycle": str(metadata["lifecycle"]),
+        "coordination_basis": {
+            "kind": "card13_nonsecret_synthetic_campaign_premise",
+            "campaign_epoch": deep_thaw(binding["campaign_epoch"]),
+            "campaign_observation_sha256": str(
+                binding["campaign_observation_sha256"]
+            ),
+            "premise_scope": "disposable_software_only",
+        },
+        "qualification_binding": {
+            "operation_id": str(binding["operation_id"]),
+            "authorization_digest": str(binding["authorization_digest"]),
+            "source_commit": str(binding["source_commit"]),
+            "source_tree_sha256": str(binding["source_tree_sha256"]),
+            "configuration_digest": str(binding["configuration_digest"]),
+            "qualification_plan_digest": str(
+                binding["qualification_plan_digest"]
+            ),
+            "provider_id": str(binding["provider_id"]),
+            "provider_profile": str(binding["provider_profile"]),
+            "budget_digest": str(binding["budget_digest"]),
+            "arm_keys": list(binding["arm_keys"]),
+            "binding_sha256": str(binding["row_digest"]),
+            "qualification_scope": str(binding["qualification_scope"]),
+            "provider_execution": str(binding["provider_execution"]),
+            "stage_ceiling": str(binding["stage_ceiling"]),
+            "mission_effect": str(binding["mission_effect"]),
+            "strategy_effect": str(binding["strategy_effect"]),
+            "canonical_effect": str(binding["canonical_effect"]),
+            "mathematical_effect": str(binding["mathematical_effect"]),
+            "live_effects_permitted": bool(binding["live_effects_permitted"]),
+        },
+        "mission": None,
+        "strategies": [],
+        "contexts": [],
+        "sessions": [],
+        "settlements": [],
+        "resolution_requirements": [],
+        "satisfaction_uses": [],
+        "holds": [],
+        "reservations": [],
+        "a1_intakes": [],
+        "launch_control": {
+            "adapter_state": "inactive",
+            "recovery_mode": False,
             "explicit_resume_authorized": False,
         },
     }
@@ -4182,6 +5047,732 @@ def _validate_evidence_source_writes(
         )
 
 
+def _card13_qualification_object_from_mapping(
+    value: Mapping[str, Any],
+) -> object:
+    """Reconstruct one exact proof-neutral Card13 qualification object."""
+
+    from .qualification_controller import (
+        QualificationArmSeal,
+        QualificationArmStage,
+        QualificationCaseBarrier,
+        QualificationCustodyMode,
+    )
+
+    mapping = deep_thaw(value)
+    kind = mapping.get("kind")
+    try:
+        if kind == "qualification_arm_seal":
+            result: object = QualificationArmSeal(
+                case_id=str(mapping["case_id"]),
+                arm_id=str(mapping["arm_id"]),
+                manifest_digest=str(mapping["manifest_digest"]),
+                configuration_digest=str(mapping["configuration_digest"]),
+                custody_digest=str(mapping["custody_digest"]),
+                packet_digest=str(mapping["packet_digest"]),
+                context_digest=str(mapping["context_digest"]),
+                session_digest=str(mapping["session_digest"]),
+                preselection_digest=str(mapping["preselection_digest"]),
+                output_digest=(
+                    str(mapping["output_digest"])
+                    if mapping["output_digest"] is not None
+                    else None
+                ),
+                post_disposition_digest=(
+                    str(mapping["post_disposition_digest"])
+                    if mapping["post_disposition_digest"] is not None
+                    else None
+                ),
+                stage=QualificationArmStage(str(mapping["stage"])),
+                seal_digest=str(mapping["seal_digest"]),
+                canonical_effect=str(mapping["canonical_effect"]),
+            )
+        elif kind == "qualification_case_barrier":
+            result = QualificationCaseBarrier(
+                case_id=str(mapping["case_id"]),
+                manifest_digest=str(mapping["manifest_digest"]),
+                configuration_digest=str(mapping["configuration_digest"]),
+                custody_digest=str(mapping["custody_digest"]),
+                custody_mode=QualificationCustodyMode(str(mapping["custody_mode"])),
+                arm_seal_digests=tuple(mapping["arm_seal_digests"]),
+                master_digests=tuple(mapping["master_digests"]),
+                barrier_digest=str(mapping["barrier_digest"]),
+                protocol_valid=bool(mapping["protocol_valid"]),
+                actual_reveal_performed=bool(mapping["actual_reveal_performed"]),
+                canonical_effect=str(mapping["canonical_effect"]),
+            )
+        else:
+            raise ValueError("unsupported Card13 qualification object kind")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence object is malformed"
+        ) from exc
+    if deep_thaw(result.to_mapping()) != mapping:
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence object is not its exact typed projection"
+        )
+    return result
+
+
+def _card13_qualification_mapping_from_evidence_row(
+    row: sqlite3.Row,
+) -> Mapping[str, Any]:
+    try:
+        subject = loads_strict_json_object(str(row["subject_json"]))
+    except ValueError as exc:
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence subject is not strict JSON"
+        ) from exc
+    mapping = subject.get("qualification_object")
+    digest = subject.get("qualification_object_sha256")
+    if not isinstance(mapping, Mapping) or not re.fullmatch(
+        r"[0-9a-f]{64}", str(digest)
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence subject is incomplete"
+        )
+    if mapping.get("seal_digest", mapping.get("barrier_digest")) != digest:
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence subject digest is stale"
+        )
+    return MappingProxyType(dict(mapping))
+
+
+def _validate_persisted_card13_qualification_evidence(
+    connection: sqlite3.Connection,
+    *,
+    binding: Mapping[str, Any],
+    command_authority: RevisionCommandAuthority,
+    command_id: str,
+    actor: str,
+    command_kind: str,
+    request: Mapping[str, Any],
+    authorization: Mapping[str, Any],
+    result: Mapping[str, Any],
+    auxiliary_writes: Sequence[AuxiliaryWrite],
+    evidence_head_advances: Sequence[EvidenceHeadAdvance],
+) -> None:
+    """Gate the only Evidence subtype admitted by the disposable Card13 root."""
+
+    from .qualification_controller import (
+        QualificationArmSeal,
+        QualificationArmStage,
+        QualificationCaseBarrier,
+        QualificationCustodyMode,
+    )
+
+    expected_authorization = {
+        "card13_authorization_digest": binding["authorization_digest"],
+        "operation_id": binding["operation_id"],
+        "qualification_scope": "nonsecret",
+    }
+    evidence_id = str(auxiliary_writes[0].values["evidence_id"]) if auxiliary_writes else ""
+    revision = int(auxiliary_writes[0].values["revision"]) if auxiliary_writes else 0
+    expected_command_id = (
+        "command.card13.qualification-evidence."
+        + _digest(
+            canonical_json_bytes({"id": evidence_id, "revision": revision})
+        )[:24]
+    )
+    if (
+        command_kind != "evidence_revision"
+        or command_id != expected_command_id
+        or actor != binding["writer_owner"]
+        or command_authority.source_kind != "card13_qualification_evidence"
+        or command_authority.card13_authorization_digest
+        != binding["authorization_digest"]
+        or authorization != expected_authorization
+        or len(auxiliary_writes) != 1
+        or auxiliary_writes[0].table is not AuxiliaryTable.EVIDENCE_ITEM_REVISION
+        or len(evidence_head_advances) != 1
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence command exceeds its closed owner boundary"
+        )
+    evidence_write = auxiliary_writes[0]
+    evidence_payload = _evidence_revision_payload_from_writes(
+        evidence_write, auxiliary_writes
+    )
+    subject = deep_thaw(evidence_write.values["subject_json"])
+    object_mapping = subject.get("qualification_object")
+    object_digest = subject.get("qualification_object_sha256")
+    if not isinstance(object_mapping, Mapping):
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence lacks its exact object"
+        )
+    qualification_object = _card13_qualification_object_from_mapping(object_mapping)
+    expected_result = {
+        "accepted": True,
+        "qualification_object_sha256": object_digest,
+        "canonical_effect": "none",
+        "mathematical_effect": "none",
+    }
+    expected_request = {
+        "evidence_id": evidence_payload["evidence_id"],
+        "revision": evidence_payload["revision"],
+        "operation_id": binding["operation_id"],
+        "authorization_digest": binding["authorization_digest"],
+        "writer_epoch": int(binding["writer_epoch"]),
+        "qualification_object_sha256": object_digest,
+    }
+    source_material = {
+        "kind": "card13_qualification_evidence_source",
+        "operation_id": binding["operation_id"],
+        "authorization_digest": binding["authorization_digest"],
+        "writer_epoch": int(binding["writer_epoch"]),
+        "evidence": evidence_payload,
+        "qualification_object": deep_thaw(qualification_object.to_mapping()),
+        "canonical_effect": "none",
+        "mathematical_effect": "none",
+    }
+    advance = evidence_head_advances[0]
+    if (
+        deep_thaw(request) != expected_request
+        or deep_thaw(result) != expected_result
+        or canonical_payload(source_material).sha256
+        != command_authority.source_digest
+        or advance.evidence_id != evidence_payload["evidence_id"]
+        or advance.target_revision != evidence_payload["revision"]
+        or advance.target_payload_digest
+        != canonical_payload(evidence_payload).sha256
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence envelope is stale or cross-boundary"
+        )
+
+    heads = _card13_lifecycle_heads(connection)
+    if len(heads) != 1:
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence requires one exact lifecycle head"
+        )
+    lifecycle = heads[0]["snapshot"]
+    allowed_arms = tuple(lifecycle.get("allowed_arm_keys", ()))
+    if (
+        heads[0]["operation_id"] != binding["operation_id"]
+        or heads[0]["authorization_digest"] != binding["authorization_digest"]
+        or lifecycle.get("posture") != "shadow_active"
+        or lifecycle.get("revoked") is not False
+        or lifecycle.get("dispatch_authorization_capability_digest") is None
+        or lifecycle.get("active_coordination_epoch", {}).get("owner")
+        != "shadow_qualification"
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence requires active bound shadow dispatch"
+        )
+
+    if type(qualification_object) is QualificationArmSeal:
+        arm_key = (
+            f"{qualification_object.case_id}::{qualification_object.arm_id}"
+        )
+        revision = {
+            QualificationArmStage.PRESELECTION_SEALED: 1,
+            QualificationArmStage.OUTPUT_SEALED: 2,
+            QualificationArmStage.POST_DISPOSITION_SEALED: 3,
+        }[qualification_object.stage]
+        expected_id = (
+            "evidence.card13.qualification-seal."
+            f"{qualification_object.case_id}.{qualification_object.arm_id}"
+        )
+        if (
+            arm_key not in binding["arm_keys"]
+            or arm_key not in allowed_arms
+            or qualification_object.configuration_digest
+            != binding["configuration_digest"]
+            or evidence_payload["evidence_id"] != expected_id
+            or evidence_payload["revision"] != revision
+            or evidence_payload["subtype"] != "qualification_arm_seal"
+        ):
+            raise WorkspaceIntegrityError(
+                "Card13 arm seal is outside its bound qualification arm"
+            )
+        if revision > 1:
+            predecessor = connection.execute(
+                "SELECT subject_json FROM evidence_item_revision "
+                "WHERE evidence_id = ? AND revision = ?",
+                (expected_id, revision - 1),
+            ).fetchone()
+            if predecessor is None:
+                raise WorkspaceIntegrityError(
+                    "Card13 arm seal predecessor is absent"
+                )
+            previous_object = _card13_qualification_object_from_mapping(
+                _card13_qualification_mapping_from_evidence_row(predecessor)
+            )
+            if type(previous_object) is not QualificationArmSeal:
+                raise WorkspaceIntegrityError(
+                    "Card13 arm seal predecessor has another subtype"
+                )
+            invariant_fields = (
+                "case_id",
+                "arm_id",
+                "manifest_digest",
+                "configuration_digest",
+                "custody_digest",
+                "packet_digest",
+                "context_digest",
+                "session_digest",
+                "preselection_digest",
+            )
+            if any(
+                getattr(previous_object, field_name)
+                != getattr(qualification_object, field_name)
+                for field_name in invariant_fields
+            ) or (
+                revision == 3
+                and previous_object.output_digest
+                != qualification_object.output_digest
+            ):
+                raise WorkspaceIntegrityError(
+                    "Card13 arm seal revision changes a frozen predecessor field"
+                )
+    elif type(qualification_object) is QualificationCaseBarrier:
+        case_arm_keys = tuple(
+            arm_key
+            for arm_key in binding["arm_keys"]
+            if arm_key.split("::", 1)[0] == qualification_object.case_id
+        )
+        expected_id = (
+            "evidence.card13.qualification-barrier."
+            f"{qualification_object.case_id}"
+        )
+        if (
+            not case_arm_keys
+            or not set(case_arm_keys).issubset(allowed_arms)
+            or qualification_object.configuration_digest
+            != binding["configuration_digest"]
+            or qualification_object.custody_mode
+            is not QualificationCustodyMode.PROMPT_WITHHELD
+            or evidence_payload["evidence_id"] != expected_id
+            or evidence_payload["revision"] != 1
+            or evidence_payload["subtype"] != "qualification_case_barrier"
+        ):
+            raise WorkspaceIntegrityError(
+                "Card13 case barrier is outside its bound nonsecret case"
+            )
+        current_seals: list[QualificationArmSeal] = []
+        for arm_key in case_arm_keys:
+            case_id, arm_id = arm_key.split("::", 1)
+            seal_id = f"evidence.card13.qualification-seal.{case_id}.{arm_id}"
+            row = connection.execute(
+                "SELECT r.subject_json, h.revision FROM evidence_item_head h "
+                "JOIN evidence_item_revision r ON r.evidence_id = h.evidence_id "
+                "AND r.revision = h.revision WHERE h.evidence_id = ?",
+                (seal_id,),
+            ).fetchone()
+            if row is None or int(row["revision"]) != 3:
+                raise WorkspaceIntegrityError(
+                    "Card13 case barrier requires every post-disposition seal"
+                )
+            seal = _card13_qualification_object_from_mapping(
+                _card13_qualification_mapping_from_evidence_row(row)
+            )
+            if type(seal) is not QualificationArmSeal:
+                raise WorkspaceIntegrityError(
+                    "Card13 case barrier references a non-seal Evidence head"
+                )
+            current_seals.append(seal)
+        if (
+            qualification_object.arm_seal_digests
+            != tuple(item.seal_digest for item in current_seals)
+            or any(
+                item.manifest_digest != qualification_object.manifest_digest
+                or item.configuration_digest
+                != qualification_object.configuration_digest
+                or item.custody_digest != qualification_object.custody_digest
+                or item.stage is not QualificationArmStage.POST_DISPOSITION_SEALED
+                for item in current_seals
+            )
+        ):
+            raise WorkspaceIntegrityError(
+                "Card13 case barrier does not bind the exact current arm seals"
+            )
+    else:  # pragma: no cover - exact reconstruction is exhaustive above
+        raise WorkspaceIntegrityError(
+            "Card13 qualification Evidence object subtype is unsupported"
+        )
+
+
+def _validate_persisted_card13_operator_control(
+    connection: sqlite3.Connection,
+    *,
+    binding: Mapping[str, Any],
+    command_authority: RevisionCommandAuthority,
+    command_id: str,
+    actor: str,
+    command_kind: str,
+    request: Mapping[str, Any],
+    authorization: Mapping[str, Any],
+    result: Mapping[str, Any],
+    auxiliary_writes: Sequence[AuxiliaryWrite],
+) -> None:
+    """Gate the two exact OPERATOR adapters admitted by Card13 A-F."""
+
+    from .card13_lifecycle import (
+        Card13LifecycleError,
+        Card13Posture,
+        _card13_alert_bundle_digest,
+        _card13_alert_id,
+        _provider_reconciliation_from_mapping,
+        _reconciliation_alert_bundle,
+        _restrictive_alert_bundle,
+        _snapshot_from_mapping,
+        _validate_reconciliation_bindings,
+        _authorization_from_mapping,
+    )
+
+    if (
+        actor != binding["writer_owner"]
+        or command_authority.card13_authorization_digest
+        != binding["authorization_digest"]
+        or authorization
+        != {"authorization_digest": binding["authorization_digest"]}
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 operator control differs from its qualification genesis"
+        )
+    heads = _card13_lifecycle_heads(connection)
+    if len(heads) != 1:
+        raise WorkspaceIntegrityError(
+            "Card13 operator control requires one exact lifecycle head"
+        )
+    head = heads[0]
+    if (
+        head["operation_id"] != binding["operation_id"]
+        or head["authorization_digest"] != binding["authorization_digest"]
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 operator control lifecycle head is cross-authorization"
+        )
+    snapshot = _snapshot_from_mapping(deep_thaw(head["snapshot"]))
+    authorization_object = _authorization_from_mapping(binding["authorization"])
+    source_mapping = request.get("source")
+    if not isinstance(source_mapping, Mapping):
+        raise WorkspaceIntegrityError("Card13 operator control lacks its typed source")
+    source_mapping = deep_thaw(source_mapping)
+    source_digest = source_mapping.get("digest_sha256")
+    source_body = {
+        key: value for key, value in source_mapping.items() if key != "digest_sha256"
+    }
+    if (
+        not isinstance(source_digest, str)
+        or source_digest != canonical_payload(source_body).sha256
+        or source_digest != command_authority.source_digest
+        or source_mapping.get("operation_id") != binding["operation_id"]
+        or source_mapping.get("authorization_digest")
+        != binding["authorization_digest"]
+        or source_mapping.get("writer_epoch") != int(binding["writer_epoch"])
+        or source_mapping.get("fence_generation")
+        != snapshot.provider_fence_generation
+        or source_mapping.get("lifecycle_record_sha256") != head["record_sha256"]
+        or source_mapping.get("lifecycle_snapshot_sha256")
+        != head["snapshot_sha256"]
+        or request.get("canonical_effect") != "none"
+        or request.get("mathematical_effect") != "none"
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 operator source is stale, malformed, or cross-boundary"
+        )
+
+    if command_authority.source_kind == "card13_lifecycle_alert":
+        if command_kind != "persist_alert_bundle":
+            raise WorkspaceIntegrityError("Card13 alert source cannot perform another command")
+        role = source_mapping.get("role")
+        bundle_mapping = source_mapping.get("bundle")
+        if not isinstance(bundle_mapping, Mapping):
+            raise WorkspaceIntegrityError("Card13 alert source lacks its AlertBundle")
+        try:
+            if role == "restrictive_control":
+                expected_bundle = _restrictive_alert_bundle(
+                    snapshot,
+                    project_id=str(binding["project_id"]),
+                )
+                if (
+                    source_mapping.get("reconciliation") is not None
+                    or snapshot.persisted_restrictive_alert_bundle_digest is not None
+                    or snapshot.required_restrictive_alert_bundle_digest
+                    != _card13_alert_bundle_digest(expected_bundle)
+                ):
+                    raise Card13LifecycleError(
+                        "restrictive_alert_stale",
+                        "restrictive alert is not the outstanding lifecycle requirement",
+                    )
+            elif role == "integrity_reconciliation":
+                reconciliation = _provider_reconciliation_from_mapping(
+                    source_mapping.get("reconciliation")
+                )
+                _validate_reconciliation_bindings(
+                    snapshot,
+                    reconciliation,
+                    authorization=authorization_object,
+                )
+                if reconciliation.clear:
+                    raise Card13LifecycleError(
+                        "reconciliation_alert_not_required",
+                        "clear reconciliation cannot originate an A2 hold",
+                    )
+                if (
+                    snapshot.required_restrictive_alert_bundle_digest is not None
+                    and snapshot.persisted_restrictive_alert_bundle_digest
+                    != snapshot.required_restrictive_alert_bundle_digest
+                ):
+                    raise Card13LifecycleError(
+                        "restrictive_alert_missing",
+                        "A2 origination cannot precede the required class-D diagnostic",
+                    )
+                expected_bundle = _reconciliation_alert_bundle(
+                    snapshot,
+                    reconciliation,
+                    project_id=str(binding["project_id"]),
+                )
+            else:
+                raise Card13LifecycleError(
+                    "alert_source_invalid", "Card13 alert role is unsupported"
+                )
+        except Card13LifecycleError as exc:
+            raise WorkspaceIntegrityError(
+                "Card13 alert source fails lifecycle authority validation"
+            ) from exc
+        bundle_digest = _card13_alert_bundle_digest(expected_bundle)
+        expected_result = {
+            "alert_id": expected_bundle.event.alert_id,
+            "alert_class": expected_bundle.event.alert_class.value,
+            "bundle_digest": bundle_digest,
+            "hold_id": (
+                expected_bundle.hold.hold_id
+                if expected_bundle.hold is not None
+                else None
+            ),
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+        if (
+            deep_thaw(bundle_mapping) != deep_thaw(expected_bundle.to_mapping())
+            or source_mapping.get("bundle_digest") != bundle_digest
+            or command_id
+            != f"command.card13.alert.{role}.{source_digest[:24]}"
+            or deep_thaw(result) != expected_result
+        ):
+            raise WorkspaceIntegrityError(
+                "Card13 alert envelope is not its exact deterministic projection"
+            )
+        return
+
+    if command_authority.source_kind != "card13_lifecycle_hold_resolution":
+        raise WorkspaceIntegrityError("Card13 operator source kind is not admitted")
+    if command_kind != "resolve_a2_hold":
+        raise WorkspaceIntegrityError("Card13 hold source cannot perform another command")
+    try:
+        reconciliation = _provider_reconciliation_from_mapping(
+            source_mapping.get("integrity_reconciliation")
+        )
+        _validate_reconciliation_bindings(
+            snapshot,
+            reconciliation,
+            authorization=authorization_object,
+        )
+    except Card13LifecycleError as exc:
+        raise WorkspaceIntegrityError(
+            "Card13 A2 resolution has invalid reconciliation authority"
+        ) from exc
+    alert_id = _card13_alert_id(
+        operation_id=snapshot.operation_id,
+        fence_generation=snapshot.provider_fence_generation,
+        role="integrity_reconciliation",
+    )
+    hold_id = f"hold:{alert_id}"
+    expected_result = {
+        "hold_id": hold_id,
+        "resolved": True,
+        "integrity_reconciliation_digest": reconciliation.digest_sha256,
+        "canonical_effect": "none",
+        "mathematical_effect": "none",
+    }
+    if (
+        snapshot.posture is not Card13Posture.RECOVERY_BLOCKED
+        or not reconciliation.clear
+        or source_mapping.get("alert_id") != alert_id
+        or source_mapping.get("hold_id") != hold_id
+        or source_mapping.get("resolution_authorization_digest")
+        != snapshot.reconciliation_authorization_capability_digest
+        or request.get("payload", {}).get("resolution_authorization_digest")
+        != snapshot.reconciliation_authorization_capability_digest
+        or command_id
+        != f"command.card13.a2-resolution.{source_digest[:24]}"
+        or deep_thaw(result) != expected_result
+        or len(auxiliary_writes) != 1
+        or auxiliary_writes[0].table is not AuxiliaryTable.HOLD_RESOLUTION
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 A2 resolution envelope is stale or lacks explicit reconcile authority"
+        )
+
+
+def _card13_operator_control_projection(
+    source: object,
+) -> tuple[
+    str,
+    str,
+    Mapping[str, Any],
+    Mapping[str, Any],
+    tuple[AuxiliaryWrite, ...],
+    Mapping[str, Any],
+]:
+    """Return the one deterministic OPERATOR envelope for a typed Card13 source."""
+
+    from .card13_lifecycle import (
+        Card13LifecycleAlertSource,
+        Card13LifecycleHoldResolutionSource,
+        _card13_alert_bundle_digest,
+    )
+
+    if type(source) is Card13LifecycleAlertSource:
+        source.verify_issued()
+        bundle = source.bundle
+        command_kind = "persist_alert_bundle"
+        command_id = f"command.card13.alert.{source.role}.{source.digest_sha256[:24]}"
+        request: Mapping[str, Any] = {
+            "kind": "card13_lifecycle_alert_persistence",
+            "source": source.to_mapping(),
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+        result: Mapping[str, Any] = {
+            "alert_id": bundle.event.alert_id,
+            "alert_class": bundle.event.alert_class.value,
+            "bundle_digest": _card13_alert_bundle_digest(bundle),
+            "hold_id": bundle.hold.hold_id if bundle.hold is not None else None,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+        rows: list[AuxiliaryWrite] = [
+            AuxiliaryWrite(
+                AuxiliaryTable.ALERT_EVENT,
+                {
+                    "alert_id": bundle.event.alert_id,
+                    "severity": bundle.event.alert_class.value,
+                    "summary_json": {
+                        "summary_code": bundle.event.summary_code.value,
+                        "trigger_digest": bundle.event.trigger_digest,
+                        "closure_digest": bundle.event.closure_digest,
+                    },
+                },
+            ),
+            *(
+                AuxiliaryWrite(
+                    AuxiliaryTable.ALERT_SCOPE,
+                    {
+                        "alert_id": bundle.event.alert_id,
+                        "ordinal": ordinal,
+                        "scope_kind": "typed_reference",
+                        "scope_id": scope_id,
+                    },
+                )
+                for ordinal, scope_id in enumerate(bundle.event.scope)
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.ALERT_DELIVERY_INTENT,
+                {
+                    "delivery_intent_id": bundle.delivery_intent.delivery_intent_id,
+                    "alert_id": bundle.event.alert_id,
+                    "transport_kind": bundle.delivery_intent.channel,
+                },
+            ),
+        ]
+        if bundle.hold is not None:
+            rows.append(
+                AuxiliaryWrite(
+                    AuxiliaryTable.HOLD,
+                    {
+                        "hold_id": bundle.hold.hold_id,
+                        "alert_id": bundle.hold.alert_id,
+                        "exact_scope_json": list(bundle.hold.scope),
+                        "lifecycle": "open",
+                    },
+                )
+            )
+        target = {
+            "table": "alert_event",
+            "id": bundle.event.alert_id,
+        }
+    elif type(source) is Card13LifecycleHoldResolutionSource:
+        source.verify_issued()
+        command_kind = "resolve_a2_hold"
+        command_id = f"command.card13.a2-resolution.{source.digest_sha256[:24]}"
+        reconciliation_digest = source.body_mapping()[
+            "integrity_reconciliation_digest"
+        ]
+        request = {
+            "kind": "card13_lifecycle_a2_resolution",
+            "operation_id": source.operation_id,
+            "authorization_digest": source.authorization_digest,
+            "fence_generation": source.fence_generation,
+            "lifecycle_record_sha256": source.lifecycle_record_sha256,
+            "lifecycle_snapshot_sha256": source.lifecycle_snapshot_sha256,
+            "payload": {
+                "hold_id": source.hold_id,
+                "alert_id": source.alert_id,
+                "target_scope": list(source.target_scope),
+                "closure_digest": source.closure_digest,
+                "integrity_reconciliation_digest": reconciliation_digest,
+                "resolution_authorization_digest": (
+                    source.resolution_authorization_digest
+                ),
+            },
+            "target": {
+                "target_kind": "hold",
+                "target_id": source.hold_id,
+                "target_revision": 1,
+            },
+            "source": source.to_mapping(),
+            "source_digest": source.digest_sha256,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+        result = {
+            "hold_id": source.hold_id,
+            "resolved": True,
+            "integrity_reconciliation_digest": reconciliation_digest,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+        resolution_id = f"resolution:card13:{source.digest_sha256[:32]}"
+        rows = [
+            AuxiliaryWrite(
+                AuxiliaryTable.HOLD_RESOLUTION,
+                {
+                    "resolution_id": resolution_id,
+                    "hold_id": source.hold_id,
+                    "authorization_json": {
+                        "authorization_digest": source.authorization_digest,
+                        "resolution_authorization_digest": (
+                            source.resolution_authorization_digest
+                        ),
+                        "source_digest": source.digest_sha256,
+                    },
+                    "resolution_json": {
+                        "reason_code": "integrity_reconciled",
+                        "remaining_hold_ids": [],
+                        "integrity_reconciliation_digest": reconciliation_digest,
+                    },
+                },
+            )
+        ]
+        target = {
+            "table": "hold_resolution",
+            "id": resolution_id,
+        }
+    else:
+        raise TypeError("Card13 operator persistence requires an exact typed source")
+    return (
+        command_id,
+        command_kind,
+        request,
+        result,
+        tuple(rows),
+        target,
+    )
+
+
 def _validate_source_to_writes(
     *,
     family: RevisionCommandFamily,
@@ -4290,8 +5881,13 @@ def _validate_source_to_writes(
                         "current Mission state transition does not mutate auxiliary rows"
                     )
     elif family is RevisionCommandFamily.EVIDENCE:
+        evidence_source = (
+            source.evidence
+            if type(source) is Card13QualificationEvidenceSource
+            else source
+        )
         _validate_evidence_source_writes(
-            source, auxiliary_writes, evidence_head_advances
+            evidence_source, auxiliary_writes, evidence_head_advances
         )
     elif family is RevisionCommandFamily.ATTEMPT:
         from .attempt_contract import AttemptSettlementTransition
@@ -4358,6 +5954,10 @@ def _validate_source_to_writes(
         }
         _require_exact_auxiliary_rows(actual=auxiliary_writes, expected=expected)
     elif family is RevisionCommandFamily.OPERATOR:
+        from .card13_lifecycle import (
+            Card13LifecycleAlertSource,
+            Card13LifecycleHoldResolutionSource,
+        )
         from .workspace_commands import AlertBundle, CommandKind
 
         expected_rows: dict[
@@ -4365,8 +5965,8 @@ def _validate_source_to_writes(
         ] = {}
         command = None
         validation = None
-        if type(source) is AlertBundle:
-            bundle = source
+        if type(source) in {AlertBundle, Card13LifecycleAlertSource}:
+            bundle = source if type(source) is AlertBundle else source.bundle
             expected_rows[(AuxiliaryTable.ALERT_EVENT, (bundle.event.alert_id,))] = {
                 "alert_id": bundle.event.alert_id,
                 "severity": bundle.event.alert_class.value,
@@ -4402,6 +6002,28 @@ def _validate_source_to_writes(
                     "exact_scope_json": list(bundle.hold.scope),
                     "lifecycle": "open",
                 }
+        elif type(source) is Card13LifecycleHoldResolutionSource:
+            resolution_id = f"resolution:card13:{source.digest_sha256[:32]}"
+            expected_rows[
+                (AuxiliaryTable.HOLD_RESOLUTION, (resolution_id,))
+            ] = {
+                "resolution_id": resolution_id,
+                "hold_id": source.hold_id,
+                "authorization_json": {
+                    "authorization_digest": source.authorization_digest,
+                    "resolution_authorization_digest": (
+                        source.resolution_authorization_digest
+                    ),
+                    "source_digest": source.digest_sha256,
+                },
+                "resolution_json": {
+                    "reason_code": "integrity_reconciled",
+                    "remaining_hold_ids": [],
+                    "integrity_reconciliation_digest": source.body_mapping()[
+                        "integrity_reconciliation_digest"
+                    ],
+                },
+            }
         else:
             command, validation, _capability = source
             if command.kind is CommandKind.ACKNOWLEDGE_ALERT:
@@ -4590,6 +6212,42 @@ def _validate_source_to_writes(
                 raise ValueError(
                     f"{key[0].value} row is not the exact Card11 source projection"
                 )
+    elif family is RevisionCommandFamily.CARD13:
+        if writes or evidence_head_advances:
+            raise ValueError("Card13 lifecycle has no revision or Evidence projection")
+        expected_row = {
+            "operation_id": source.snapshot.operation_id,
+            "authorization_digest": source.snapshot.authorization_digest,
+            "state_sequence": source.snapshot.state_sequence,
+            "transition_kind": source.transition,
+            "transition_at": source.to_mapping()["transition_at"],
+            "writer_epoch": source.writer_epoch,
+            "control_snapshot_sha256": source.control_snapshot.digest_sha256,
+            "expected_project_commit": source.control_snapshot.project_commit,
+            "expected_root_digest": source.control_snapshot.root_digest,
+            "expected_canonical_authority_digest": (
+                source.control_snapshot.canonical_authority_digest
+            ),
+            "previous_record_sha256": source.previous_record_sha256,
+            "previous_snapshot_sha256": source.to_mapping()[
+                "previous_snapshot_sha256"
+            ],
+            "capability_digest": source.to_mapping()["capability_digest"],
+            "capability_json": source.to_mapping()["capability"],
+            "snapshot_json": source.snapshot.to_mapping(),
+            "snapshot_sha256": source.snapshot.digest_sha256,
+            "record_sha256": source.record_sha256,
+        }
+        if (
+            len(auxiliary_writes) != 1
+            or auxiliary_writes[0].table
+            is not AuxiliaryTable.CARD13_LIFECYCLE_TRANSITION
+            or canonical_payload(auxiliary_writes[0].values).sha256
+            != canonical_payload(expected_row).sha256
+        ):
+            raise ValueError(
+                "Card13 lifecycle row is not the exact transition projection"
+            )
     elif family is RevisionCommandFamily.RECOVERY:
         if writes or auxiliary_writes or evidence_head_advances:
             raise ValueError(
@@ -4597,6 +6255,530 @@ def _validate_source_to_writes(
             )
     elif writes or auxiliary_writes or evidence_head_advances:
         raise ValueError("compatibility observation has no persistence projection")
+
+
+def _validate_card13_alert_rows(
+    connection: sqlite3.Connection,
+    *,
+    bundle: object,
+) -> None:
+    """Require the exact existing AlertBundle projection in canonical OPERATOR rows."""
+
+    event = connection.execute(
+        "SELECT severity, summary_json, proof_neutral FROM alert_event WHERE alert_id = ?",
+        (bundle.event.alert_id,),
+    ).fetchone()
+    scopes = tuple(
+        (
+            int(row["ordinal"]),
+            str(row["scope_kind"]),
+            str(row["scope_id"]),
+            row["scope_revision"],
+        )
+        for row in connection.execute(
+            "SELECT ordinal, scope_kind, scope_id, scope_revision FROM alert_scope "
+            "WHERE alert_id = ? ORDER BY ordinal",
+            (bundle.event.alert_id,),
+        )
+    )
+    delivery = connection.execute(
+        "SELECT alert_id, transport_kind, lifecycle "
+        "FROM alert_delivery_intent WHERE delivery_intent_id = ?",
+        (bundle.delivery_intent.delivery_intent_id,),
+    ).fetchone()
+    hold_rows = tuple(
+        connection.execute(
+            "SELECT hold_id, alert_id, exact_scope_json, lifecycle FROM hold "
+            "WHERE alert_id = ? ORDER BY hold_id",
+            (bundle.event.alert_id,),
+        )
+    )
+    expected_summary = {
+        "summary_code": bundle.event.summary_code.value,
+        "trigger_digest": bundle.event.trigger_digest,
+        "closure_digest": bundle.event.closure_digest,
+    }
+    expected_scopes = tuple(
+        (ordinal, "typed_reference", scope_id, None)
+        for ordinal, scope_id in enumerate(bundle.event.scope)
+    )
+    if (
+        event is None
+        or str(event["severity"]) != bundle.event.alert_class.value
+        or loads_strict_json_object(str(event["summary_json"])) != expected_summary
+        or not bool(event["proof_neutral"])
+        or scopes != expected_scopes
+        or delivery is None
+        or str(delivery["alert_id"]) != bundle.event.alert_id
+        or str(delivery["transport_kind"]) != "task_only"
+        or str(delivery["lifecycle"]) != "inactive"
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 alert receipt lacks its exact canonical OPERATOR projection"
+        )
+    if bundle.hold is None:
+        if hold_rows:
+            raise WorkspaceIntegrityError("Card13 class-D diagnostic cannot own a hold")
+    else:
+        if len(hold_rows) != 1:
+            raise WorkspaceIntegrityError("Card13 A2 alert requires its one exact hold")
+        hold = hold_rows[0]
+        if (
+            str(hold["hold_id"]) != bundle.hold.hold_id
+            or str(hold["alert_id"]) != bundle.event.alert_id
+            or loads_strict_json(str(hold["exact_scope_json"]))
+            != list(bundle.hold.scope)
+            or str(hold["lifecycle"]) != "open"
+        ):
+            raise WorkspaceIntegrityError("Card13 A2 hold projection is not exact")
+
+
+def _validate_card13_restrictive_alert_receipt(
+    connection: sqlite3.Connection,
+    *,
+    binding: Mapping[str, Any],
+    prior_snapshot: Mapping[str, Any],
+    prior_record_sha256: str,
+) -> None:
+    from .card13_lifecycle import (
+        _card13_alert_bundle_digest,
+        _restrictive_alert_bundle,
+        _snapshot_from_mapping,
+    )
+
+    snapshot = _snapshot_from_mapping(deep_thaw(prior_snapshot))
+    bundle = _restrictive_alert_bundle(
+        snapshot,
+        project_id=str(binding["project_id"]),
+    )
+    bundle_digest = _card13_alert_bundle_digest(bundle)
+    source_body = {
+        "kind": "card13_lifecycle_alert_source",
+        "role": "restrictive_control",
+        "operation_id": snapshot.operation_id,
+        "authorization_digest": snapshot.authorization_digest,
+        "writer_epoch": int(binding["writer_epoch"]),
+        "fence_generation": snapshot.provider_fence_generation,
+        "lifecycle_record_sha256": prior_record_sha256,
+        "lifecycle_snapshot_sha256": snapshot.digest_sha256,
+        "bundle": bundle.to_mapping(),
+        "bundle_digest": bundle_digest,
+        "reconciliation": None,
+        "canonical_effect": "none",
+        "mathematical_effect": "none",
+    }
+    source_digest = canonical_payload(source_body).sha256
+    command_id = (
+        f"command.card13.alert.restrictive_control.{source_digest[:24]}"
+    )
+    result_row = connection.execute(
+        "SELECT actor, result_json FROM command_result WHERE command_id = ?",
+        (command_id,),
+    ).fetchone()
+    expected_result = {
+        "alert_id": bundle.event.alert_id,
+        "alert_class": "D",
+        "bundle_digest": bundle_digest,
+        "hold_id": None,
+        "canonical_effect": "none",
+        "mathematical_effect": "none",
+    }
+    if (
+        snapshot.required_restrictive_alert_bundle_digest != bundle_digest
+        or result_row is None
+        or str(result_row["actor"]) != binding["writer_owner"]
+        or loads_strict_json_object(str(result_row["result_json"])).get("result")
+        != expected_result
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 restrictive alert receipt is not backed by its exact OPERATOR command"
+        )
+    _validate_card13_alert_rows(connection, bundle=bundle)
+
+
+def _validate_card13_current_fence_a2_resolved(
+    connection: sqlite3.Connection,
+    *,
+    snapshot: Mapping[str, Any],
+) -> None:
+    from .card13_lifecycle import _card13_alert_id, _snapshot_from_mapping
+
+    lifecycle = _snapshot_from_mapping(deep_thaw(snapshot))
+    alert_id = _card13_alert_id(
+        operation_id=lifecycle.operation_id,
+        fence_generation=lifecycle.provider_fence_generation,
+        role="integrity_reconciliation",
+    )
+    alert = connection.execute(
+        "SELECT alert_id FROM alert_event WHERE alert_id = ?", (alert_id,)
+    ).fetchone()
+    if alert is None:
+        return
+    hold_id = f"hold:{alert_id}"
+    hold = connection.execute(
+        "SELECT hold_id FROM hold WHERE hold_id = ? AND alert_id = ?",
+        (hold_id, alert_id),
+    ).fetchone()
+    resolution = connection.execute(
+        "SELECT authorization_json FROM hold_resolution WHERE hold_id = ?",
+        (hold_id,),
+    ).fetchone()
+    expected_capability = lifecycle.reconciliation_authorization_capability_digest
+    if hold is None or resolution is None or expected_capability is None:
+        raise StaleCommandError(
+            "provider reconciliation cannot complete while current-fence A2 is unresolved"
+        )
+    resolution_authorization = loads_strict_json_object(
+        str(resolution["authorization_json"])
+    )
+    if (
+        resolution_authorization.get("authorization_digest")
+        != lifecycle.authorization_digest
+        or resolution_authorization.get("resolution_authorization_digest")
+        != expected_capability
+    ):
+        raise WorkspaceIntegrityError(
+            "current-fence A2 resolution lacks exact reconcile authority"
+        )
+
+
+def _validate_persisted_card13_lifecycle(
+    connection: sqlite3.Connection,
+    *,
+    auxiliary_writes: Sequence[AuxiliaryWrite],
+    store_now: str,
+) -> None:
+    """Enforce the operation-local monotone lifecycle head inside the write txn."""
+
+    if (
+        len(auxiliary_writes) != 1
+        or auxiliary_writes[0].table
+        is not AuxiliaryTable.CARD13_LIFECYCLE_TRANSITION
+    ):
+        raise WorkspaceIntegrityError("Card13 lifecycle transition row is incomplete")
+    values = auxiliary_writes[0].values
+    operation_id = str(values["operation_id"])
+    authorization_digest = str(values["authorization_digest"])
+    state_sequence = int(values["state_sequence"])
+    previous_record_sha256 = values.get("previous_record_sha256")
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None or (
+        int(metadata["current_project_commit"])
+        != int(values["expected_project_commit"])
+        or str(metadata["current_root_digest"]) != str(values["expected_root_digest"])
+        or str(metadata["canonical_authority_digest"])
+        != str(values["expected_canonical_authority_digest"])
+        or int(metadata["current_writer_epoch"] or 0) != int(values["writer_epoch"])
+    ):
+        raise StaleCommandError(
+            "Card13 lifecycle source is not bound to the current control state"
+        )
+    binding = _card13_nonsecret_qualification_binding(
+        connection,
+        metadata=metadata,
+    )
+    if (
+        operation_id != binding["operation_id"]
+        or authorization_digest != binding["authorization_digest"]
+        or int(values["writer_epoch"]) != int(binding["writer_epoch"])
+    ):
+        raise StaleCommandError(
+            "Card13 lifecycle transition differs from its qualification genesis"
+        )
+    try:
+        transition_at = datetime.fromisoformat(
+            str(values["transition_at"]).replace("Z", "+00:00")
+        ).astimezone(timezone.utc)
+        current_time = datetime.fromisoformat(
+            str(store_now).replace("Z", "+00:00")
+        ).astimezone(timezone.utc)
+        genesis_time = datetime.fromisoformat(
+            str(binding["created_at"]).replace("Z", "+00:00")
+        ).astimezone(timezone.utc)
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "Card13 lifecycle timestamps are not exact UTC values"
+        ) from exc
+    if (
+        transition_at < genesis_time
+        or transition_at > current_time
+        or (current_time - transition_at).total_seconds() > 5
+    ):
+        raise StaleCommandError(
+            "Card13 lifecycle transition time is backdated or ahead of the store clock"
+        )
+    head = connection.execute(
+        "SELECT authorization_digest, state_sequence, record_sha256, "
+        "snapshot_json, snapshot_sha256, transition_at "
+        "FROM card13_lifecycle_transition WHERE operation_id = ? "
+        "ORDER BY state_sequence DESC LIMIT 1",
+        (operation_id,),
+    ).fetchone()
+    prior_snapshot: Mapping[str, Any] | None = None
+    if head is None:
+        if state_sequence != 1 or previous_record_sha256 is not None:
+            raise StaleCommandError(
+                "Card13 lifecycle initialization is absent or not sequence one"
+            )
+        if values.get("previous_snapshot_sha256") is not None:
+            raise StaleCommandError("Card13 initialization has a predecessor snapshot")
+    else:
+        if (
+            str(head["authorization_digest"]) != authorization_digest
+            or state_sequence != int(head["state_sequence"]) + 1
+            or previous_record_sha256 != str(head["record_sha256"])
+            or values.get("previous_snapshot_sha256")
+            != str(head["snapshot_sha256"])
+        ):
+            raise StaleCommandError(
+                "Card13 lifecycle transition is stale, nonmonotone, or cross-authorization"
+            )
+        try:
+            predecessor_time = datetime.fromisoformat(
+                str(head["transition_at"]).replace("Z", "+00:00")
+            ).astimezone(timezone.utc)
+        except (TypeError, ValueError) as exc:
+            raise WorkspaceIntegrityError(
+                "persisted Card13 predecessor time is invalid"
+            ) from exc
+        if transition_at < predecessor_time:
+            raise StaleCommandError(
+                "Card13 lifecycle transition time is nonmonotone"
+            )
+        try:
+            prior_snapshot = loads_strict_json_object(str(head["snapshot_json"]))
+        except ValueError as exc:
+            raise WorkspaceIntegrityError(
+                "persisted Card13 predecessor snapshot is not strict JSON"
+            ) from exc
+        if canonical_payload(prior_snapshot).sha256 != str(head["snapshot_sha256"]):
+            raise WorkspaceIntegrityError(
+                "persisted Card13 predecessor snapshot digest mismatch"
+            )
+    snapshot = deep_thaw(values["snapshot_json"])
+    capability_document = (
+        deep_thaw(values["capability_json"])
+        if values.get("capability_json") is not None
+        else None
+    )
+    if (
+        (capability_document is None) != (values.get("capability_digest") is None)
+        or (
+            capability_document is not None
+            and canonical_payload(capability_document).sha256
+            != values["capability_digest"]
+        )
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 lifecycle capability body and digest disagree"
+        )
+    if not set(snapshot.get("allowed_arm_keys", ())).issubset(binding["arm_keys"]):
+        raise StaleCommandError(
+            "Card13 lifecycle arm scope differs from its qualification genesis"
+        )
+    record_material = {
+        "kind": "card13_lifecycle_transition",
+        "operation_id": operation_id,
+        "authorization_digest": authorization_digest,
+        "state_sequence": state_sequence,
+        "transition": values["transition_kind"],
+        "transition_at": values["transition_at"],
+        "writer_epoch": values["writer_epoch"],
+        "control_snapshot_sha256": values["control_snapshot_sha256"],
+        "expected_project_commit": values["expected_project_commit"],
+        "expected_root_digest": values["expected_root_digest"],
+        "expected_canonical_authority_digest": values[
+            "expected_canonical_authority_digest"
+        ],
+        "previous_record_sha256": previous_record_sha256,
+        "previous_snapshot_sha256": values.get("previous_snapshot_sha256"),
+        "capability_digest": values.get("capability_digest"),
+        "capability": capability_document,
+        "snapshot": snapshot,
+        "snapshot_sha256": values["snapshot_sha256"],
+        "canonical_effect": "none",
+        "mathematical_effect": "none",
+    }
+    if (
+        canonical_payload(snapshot).sha256 != values["snapshot_sha256"]
+        or canonical_payload(record_material).sha256 != values["record_sha256"]
+    ):
+        raise WorkspaceIntegrityError("Card13 lifecycle transition record digest mismatch")
+    from .card13_lifecycle import (
+        Card13LifecycleError,
+        _validate_persisted_card13_lifecycle_delta,
+    )
+
+    try:
+        _validate_persisted_card13_lifecycle_delta(
+            prior_snapshot,
+            snapshot,
+            transition=str(values["transition_kind"]),
+            capability_digest=(
+                str(values["capability_digest"])
+                if values.get("capability_digest") is not None
+                else None
+            ),
+            authorization_mapping=binding["authorization"],
+            capability_mapping=capability_document,
+            transition_at=str(values["transition_at"]),
+        )
+    except Card13LifecycleError as exc:
+        raise WorkspaceIntegrityError(
+            "Card13 lifecycle transition fails persisted authority validation"
+        ) from exc
+    transition_kind = str(values["transition_kind"])
+    if transition_kind.startswith("restrictive_alert_persisted:"):
+        if prior_snapshot is None or head is None:
+            raise WorkspaceIntegrityError(
+                "restrictive alert receipt requires its lifecycle predecessor"
+            )
+        _validate_card13_restrictive_alert_receipt(
+            connection,
+            binding=binding,
+            prior_snapshot=prior_snapshot,
+            prior_record_sha256=str(head["record_sha256"]),
+        )
+    if transition_kind.startswith("provider_reconciled:"):
+        if prior_snapshot is None:
+            raise WorkspaceIntegrityError(
+                "provider reconciliation completion requires its lifecycle predecessor"
+            )
+        _validate_card13_current_fence_a2_resolved(
+            connection,
+            snapshot=prior_snapshot,
+        )
+    if values["transition_kind"] == "shadow_activated":
+        for other in connection.execute(
+            "SELECT t.operation_id, t.snapshot_json FROM card13_lifecycle_transition t "
+            "WHERE t.operation_id <> ? AND NOT EXISTS ("
+            "SELECT 1 FROM card13_lifecycle_transition newer "
+            "WHERE newer.operation_id = t.operation_id "
+            "AND newer.state_sequence > t.state_sequence)",
+            (operation_id,),
+        ):
+            try:
+                other_snapshot = loads_strict_json_object(str(other["snapshot_json"]))
+            except ValueError as exc:
+                raise WorkspaceIntegrityError(
+                    "competing Card13 lifecycle snapshot is not strict JSON"
+                ) from exc
+            if (
+                other_snapshot.get("active_coordination_epoch", {}).get("owner")
+                == "shadow_qualification"
+            ):
+                raise StaleCommandError(
+                    "another Card13 operation already owns shadow coordination"
+                )
+
+
+def _card13_nonsecret_qualification_binding(
+    connection: sqlite3.Connection,
+    *,
+    metadata: sqlite3.Row | None = None,
+) -> Mapping[str, Any]:
+    """Verify and return the sole disposable Card13 A-F genesis binding."""
+
+    metadata = metadata or connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None or (
+        str(metadata["operating_mode"]) != "card13_nonsecret_qualification"
+        or int(metadata["root_digest_version"]) != 3
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 nonsecret qualification requires its dedicated operating mode"
+        )
+    rows = tuple(
+        connection.execute(
+            "SELECT * FROM card13_shadow_qualification_binding ORDER BY operation_id"
+        )
+    )
+    if len(rows) != 1:
+        raise WorkspaceIntegrityError(
+            "Card13 nonsecret qualification requires one exact genesis binding"
+        )
+    row = rows[0]
+    values = {
+        column: row[column]
+        for column in _AUXILIARY_SPECS[
+            AuxiliaryTable.CARD13_SHADOW_QUALIFICATION_BINDING
+        ].columns
+        if column != "row_digest"
+    }
+    try:
+        authorization_document = loads_strict_json_object(
+            str(row["authorization_json"])
+        )
+        arm_keys = loads_strict_json(str(row["arm_keys_json"]))
+        campaign_epoch = loads_strict_json_object(str(row["campaign_epoch_json"]))
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "Card13 nonsecret qualification binding JSON is invalid"
+        ) from exc
+    if (
+        _row_digest("card13_shadow_qualification_binding", values)
+        != str(row["row_digest"])
+        or canonical_payload(authorization_document).sha256
+        != str(row["authorization_digest"])
+        or authorization_document.get("scope", {}).get("operation_id")
+        != row["operation_id"]
+        or authorization_document.get("scope", {}).get("project_id")
+        != row["project_id"]
+        or authorization_document.get("scope", {}).get("source_commit")
+        != row["source_commit"]
+        or authorization_document.get("scope", {}).get("configuration_digest")
+        != row["configuration_digest"]
+        or authorization_document.get("scope", {}).get(
+            "qualification_plan_digest"
+        )
+        != row["qualification_plan_digest"]
+        or authorization_document.get("scope", {}).get("provider_id")
+        != row["provider_id"]
+        or authorization_document.get("scope", {}).get("provider_profile")
+        != row["provider_profile"]
+        or authorization_document.get("scope", {}).get("budget_digest")
+        != row["budget_digest"]
+        or tuple(authorization_document.get("scope", {}).get("arm_keys", ()))
+        != tuple(arm_keys)
+        or authorization_document.get("campaign_epoch") != campaign_epoch
+        or str(row["project_id"]) != str(metadata["project_id"])
+        or str(row["canonical_authority_digest"])
+        != str(metadata["canonical_authority_digest"])
+        or str(row["root_identity"]) != str(metadata["root_identity"])
+        or int(row["writer_epoch"]) != 1
+        or metadata["current_writer_epoch"] is None
+        or int(metadata["current_writer_epoch"]) != int(row["writer_epoch"])
+        or str(metadata["lifecycle"]) != "active"
+        or not isinstance(arm_keys, list)
+        or not arm_keys
+        or any(not isinstance(item, str) or not item for item in arm_keys)
+        or len(set(arm_keys)) != len(arm_keys)
+        or not isinstance(campaign_epoch, Mapping)
+        or campaign_epoch.get("owner") != "campaign"
+        or row["qualification_scope"] != "nonsecret"
+        or row["provider_execution"] != "fake_inert"
+        or row["stage_ceiling"] != "C13-F"
+        or row["mission_effect"] != "none"
+        or row["strategy_effect"] != "none"
+        or row["canonical_effect"] != "none"
+        or row["mathematical_effect"] != "none"
+        or int(row["live_effects_permitted"]) != 0
+    ):
+        raise WorkspaceIntegrityError(
+            "Card13 nonsecret qualification genesis binding is invalid"
+        )
+    return deep_freeze(
+        {
+            **values,
+            "row_digest": str(row["row_digest"]),
+            "authorization": authorization_document,
+            "arm_keys": arm_keys,
+            "campaign_epoch": campaign_epoch,
+        }
+    )
 
 
 def _validate_persisted_operator_control(
@@ -4806,6 +6988,98 @@ def _revision_command_envelope_digest(
     return _digest(canonical_json_bytes(material))
 
 
+def _bound_revision_command_request(
+    *,
+    project_id: str,
+    root_identity: str,
+    command_id: str,
+    command_kind: str,
+    actor: str,
+    request: Mapping[str, Any],
+    prepared: Sequence[
+        tuple[
+            RevisionWrite,
+            CanonicalPayload,
+            CanonicalPayload,
+            CanonicalPayload,
+        ]
+    ],
+    frozen_auxiliary: Sequence[AuxiliaryWrite],
+    evidence_head_advances: Sequence[EvidenceHeadAdvance],
+    frozen_result: Mapping[str, Any],
+    authorization: Mapping[str, Any] | None,
+    command_authority: RevisionCommandAuthority,
+    expected_project_commit: int,
+    expected_root_digest: str,
+    expected_canonical_authority_digest: str,
+) -> CanonicalPayload:
+    """Build the one canonical command envelope persisted as request_digest."""
+
+    return canonical_payload(
+        {
+            "project_id": project_id,
+            "root_identity": root_identity,
+            "command_id": command_id,
+            "command_kind": command_kind,
+            "actor": actor,
+            "request": request,
+            "writes": [
+                {
+                    "object": write.object_id.key,
+                    "expected_revision": write.expected_revision,
+                    "payload_digest": payload.sha256,
+                    "authorization_digest": write_authorization.sha256,
+                    "terminal_history_digest": terminal_payload.sha256,
+                    "created_session_id": write.created_session_id,
+                    "created_evidence_id": write.created_evidence_id,
+                }
+                for (
+                    write,
+                    payload,
+                    write_authorization,
+                    terminal_payload,
+                ) in prepared
+            ],
+            "auxiliary_writes": [
+                {"table": write.table.value, "values": write.values}
+                for write in frozen_auxiliary
+            ],
+            "evidence_head_advances": [
+                {
+                    "evidence_id": item.evidence_id,
+                    "target_revision": item.target_revision,
+                    "target_payload_digest": item.target_payload_digest,
+                    "expected_revision": item.expected_revision,
+                    "expected_payload_digest": item.expected_payload_digest,
+                }
+                for item in evidence_head_advances
+            ],
+            "result": frozen_result,
+            "authorization": authorization or {},
+            "command_authority": {
+                "family": command_authority.family.value,
+                "source_kind": command_authority.source_kind,
+                "source_digest": command_authority.source_digest,
+                "envelope_digest": command_authority.envelope_digest,
+                "bound_root_identity": command_authority.bound_root_identity,
+                "card11_capability_digest": (
+                    command_authority.card11_capability_digest
+                ),
+                "card11_capability_nonce": command_authority.card11_capability_nonce,
+                "card13_authorization_digest": (
+                    command_authority.card13_authorization_digest
+                ),
+            },
+            "expected_project_commit": expected_project_commit,
+            "expected_root_digest": expected_root_digest,
+            "expected_canonical_authority_digest": (
+                expected_canonical_authority_digest
+            ),
+            "canonical_effect": "none",
+        }
+    )
+
+
 def _issue_revision_command_authority(
     *,
     family: RevisionCommandFamily,
@@ -4889,6 +7163,7 @@ def _issue_revision_command_authority(
     operator_capability_digest: str | None = None
     card11_capability_digest: str | None = None
     card11_capability_nonce: str | None = None
+    card13_authorization_digest: str | None = None
 
     if type(source) is MissionStateTransitionCertificate:
         before_records = _mission_source_records(source.before_mission)
@@ -4940,6 +7215,21 @@ def _issue_revision_command_authority(
         bound_writer_epoch = capability.writer_epoch
         card11_capability_digest = capability.digest_sha256
         card11_capability_nonce = capability.nonce
+    elif family is RevisionCommandFamily.CARD13:
+        source.verify_issued()
+        bound_writer_epoch = source.writer_epoch
+        card13_authorization_digest = source.authorization.authorization_digest
+    elif type(source) is Card13QualificationEvidenceSource:
+        source.verify_issued()
+        bound_writer_epoch = source.writer_epoch
+        card13_authorization_digest = source.authorization_digest
+    elif source_kind in {
+        "card13_lifecycle_alert",
+        "card13_lifecycle_hold_resolution",
+    }:
+        source.verify_issued()
+        bound_writer_epoch = source.writer_epoch
+        card13_authorization_digest = source.authorization_digest
     authority = RevisionCommandAuthority(
         family=family,
         source_kind=source_kind,
@@ -4955,6 +7245,7 @@ def _issue_revision_command_authority(
         operator_capability_digest=operator_capability_digest,
         card11_capability_digest=card11_capability_digest,
         card11_capability_nonce=card11_capability_nonce,
+        card13_authorization_digest=card13_authorization_digest,
         _seal=_REVISION_COMMAND_AUTHORITY_SEAL,
     )
     object.__setattr__(
@@ -5178,6 +7469,270 @@ class WorkspaceStore:
             },
         )
         return store
+
+    @classmethod
+    def initialize_card13_nonsecret_qualification(
+        cls,
+        paths: WorkspacePaths,
+        *,
+        project_id: str,
+        canonical_authority: Mapping[str, Any],
+        actor: str,
+        authorization: object,
+        configuration: object,
+        clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
+    ) -> tuple["WorkspaceStore", WriterLease]:
+        """Atomically provision the disposable, software-only Card13 A-F root.
+
+        This is not an in-place conversion and is not a live Card13-G or Mission
+        activation path.  The exact writer epoch and operating mode are born in
+        the same transaction as the immutable nonsecret qualification binding.
+        """
+
+        from .card13_contract import Card13ContractDocument
+        from .card13_lifecycle import Card13Authorization
+
+        if type(authorization) is not Card13Authorization:
+            raise TypeError("Card13 initialization requires its exact authorization")
+        if type(configuration) is not Card13ContractDocument:
+            raise TypeError("Card13 initialization requires the frozen configuration")
+        actor = _require_text(actor, "actor")
+        project_id = _require_text(project_id, "project_id")
+        document = deep_thaw(configuration.document)
+        scope = authorization.scope
+        now = clock()
+        try:
+            now_value = datetime.fromisoformat(now.replace("Z", "+00:00")).astimezone(
+                timezone.utc
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Card13 initializer clock must return exact UTC") from exc
+        if (
+            scope.project_id != project_id
+            or authorization.is_expired(now_value)
+            or now_value < authorization.issued_at
+            or configuration.digest_sha256
+            != _digest(canonical_json_bytes(configuration.document))
+            or document.get("configuration_sha256") != scope.configuration_digest
+            or document.get("source_commit") != scope.source_commit
+            or document.get("provider_id") != scope.provider_id
+            or document.get("provider_profile") != scope.provider_profile
+            or _digest(canonical_json_bytes(document.get("budget_profile")))
+            != scope.budget_digest
+            or document.get("provider_id") != "fake_provider"
+            or document.get("provider_profile") != "fake-provider.v1"
+            or document.get("network_policy") != "denied"
+            or document.get("network_allowlist", ())
+            or document.get("budget_profile", {}).get("max_cost_usd") != 0
+            or document.get("no_effects")
+            != {
+                "canonical": "none",
+                "mathematical": "none",
+                "strategy": "none",
+                "public": "none",
+                "mission_coordination": "inactive",
+            }
+        ):
+            raise WorkspaceIntegrityError(
+                "Card13 nonsecret authorization/configuration binding is invalid"
+            )
+        source_tree_sha256 = document.get("source_tree_sha256")
+        campaign_observation_sha256 = document.get("campaign_observation_sha256")
+        if not isinstance(source_tree_sha256, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", source_tree_sha256
+        ):
+            raise WorkspaceIntegrityError("Card13 source-tree binding is invalid")
+        if not isinstance(campaign_observation_sha256, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", campaign_observation_sha256
+        ):
+            raise WorkspaceIntegrityError("Card13 Campaign observation is invalid")
+        authority = canonical_payload(canonical_authority)
+        paths.revalidate_physical()
+        if paths.root.exists() or paths.root.is_symlink() or paths.database.exists():
+            raise WorkspaceAlreadyInitializedError(
+                "Card13 nonsecret qualification requires an absent disposable root"
+            )
+        paths.root.mkdir(parents=True, exist_ok=False)
+        for directory in (paths.cas_sha256, paths.staging, paths.backups, paths.recovery):
+            directory.mkdir(parents=True, exist_ok=False)
+        paths = WorkspacePaths.from_root(paths.root)
+        paths.revalidate_physical(require_root=True)
+        store = cls(
+            paths,
+            project_id,
+            clock=clock,
+            observer=observer,
+            observation_environment=observation_environment,
+        )
+        capability_body = {
+            "schema_version": "mathematical_research.card13_nonsecret_provisioning.v1",
+            "project_id": project_id,
+            "operation_id": scope.operation_id,
+            "authorization_digest": authorization.authorization_digest,
+            "configuration_digest": scope.configuration_digest,
+            "qualification_plan_digest": scope.qualification_plan_digest,
+            "source_commit": scope.source_commit,
+            "source_tree_sha256": source_tree_sha256,
+            "provider_id": scope.provider_id,
+            "provider_profile": scope.provider_profile,
+            "budget_digest": scope.budget_digest,
+            "arm_keys": list(scope.arm_keys),
+            "campaign_epoch": deep_thaw(authorization.campaign_epoch.to_mapping()),
+            "campaign_observation_sha256": campaign_observation_sha256,
+            "canonical_authority_digest": authority.sha256,
+            "root_identity": paths.root_identity,
+            "writer_epoch": 1,
+            "writer_owner": actor,
+            "qualification_scope": "nonsecret",
+            "provider_execution": "fake_inert",
+            "stage_ceiling": "C13-F",
+            "mission_effect": "none",
+            "strategy_effect": "none",
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+            "live_effects_permitted": False,
+            "created_at": now,
+        }
+        provisioning = _issue_card13_nonsecret_provisioning_capability(
+            capability_body
+        )
+        migration_capability = _genesis_migration_capability(
+            paths.database,
+            root_identity=paths.root_identity,
+        )
+        connection = _connect_workspace(paths.database)
+        try:
+            _apply_migrations(
+                connection,
+                applied_at=now,
+                capability=migration_capability,
+            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                provisioning.verify_issued()
+                connection.execute(
+                    "INSERT INTO workspace_metadata("
+                    "singleton, project_id, application_version, schema_version, "
+                    "root_identity, lifecycle, canonical_authority_json, "
+                    "canonical_authority_digest, current_writer_epoch, "
+                    "current_project_commit, current_root_digest, "
+                    "transition_head_digest, created_at, updated_at, operating_mode, "
+                    "root_digest_version) VALUES "
+                    "(1, ?, ?, ?, ?, 'active', ?, ?, 1, 0, ?, NULL, ?, ?, "
+                    "'card13_nonsecret_qualification', 3)",
+                    (
+                        project_id,
+                        APPLICATION_VERSION,
+                        SCHEMA_VERSION,
+                        paths.root_identity,
+                        authority.text,
+                        authority.sha256,
+                        "0" * 64,
+                        now,
+                        now,
+                    ),
+                )
+                writer_values = {
+                    "epoch": 1,
+                    "project_id": project_id,
+                    "owner": actor,
+                    "lifecycle": "active",
+                    "creation_basis": (
+                        f"card13_nonsecret:{authorization.authorization_digest}"
+                    ),
+                    "predecessor_epoch": None,
+                    "takeover_evidence_json": None,
+                    "created_at": now,
+                    "closed_at": None,
+                }
+                connection.execute(
+                    "INSERT INTO writer_epoch("
+                    "epoch, project_id, owner, lifecycle, creation_basis, "
+                    "predecessor_epoch, takeover_evidence_json, created_at, "
+                    "closed_at, row_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        *(writer_values[column] for column in _WRITER_DIGEST_COLUMNS),
+                        _writer_digest(writer_values),
+                    ),
+                )
+                binding_values = {
+                    "operation_id": scope.operation_id,
+                    "authorization_digest": authorization.authorization_digest,
+                    "authorization_json": canonical_payload(
+                        authorization.body_mapping()
+                    ).text,
+                    "project_id": project_id,
+                    "source_commit": scope.source_commit,
+                    "source_tree_sha256": source_tree_sha256,
+                    "configuration_digest": scope.configuration_digest,
+                    "qualification_plan_digest": scope.qualification_plan_digest,
+                    "provider_id": scope.provider_id,
+                    "provider_profile": scope.provider_profile,
+                    "budget_digest": scope.budget_digest,
+                    "arm_keys_json": canonical_payload(list(scope.arm_keys)).text,
+                    "campaign_epoch_json": canonical_payload(
+                        authorization.campaign_epoch.to_mapping()
+                    ).text,
+                    "campaign_observation_sha256": campaign_observation_sha256,
+                    "canonical_authority_digest": authority.sha256,
+                    "root_identity": paths.root_identity,
+                    "writer_epoch": 1,
+                    "writer_owner": actor,
+                    "provisioning_capability_digest": provisioning.digest_sha256,
+                    "qualification_scope": "nonsecret",
+                    "provider_execution": "fake_inert",
+                    "stage_ceiling": "C13-F",
+                    "mission_effect": "none",
+                    "strategy_effect": "none",
+                    "canonical_effect": "none",
+                    "mathematical_effect": "none",
+                    "live_effects_permitted": 0,
+                    "created_at": now,
+                }
+                binding_row_digest = _row_digest(
+                    "card13_shadow_qualification_binding", binding_values
+                )
+                connection.execute(
+                    "INSERT INTO card13_shadow_qualification_binding("
+                    + ", ".join((*binding_values.keys(), "row_digest"))
+                    + ") VALUES ("
+                    + ", ".join("?" for _ in range(len(binding_values) + 1))
+                    + ")",
+                    (*binding_values.values(), binding_row_digest),
+                )
+                root_digest = store._head_root_digest(
+                    connection,
+                    canonical_authority_digest=authority.sha256,
+                    root_digest_version=3,
+                    operating_mode="card13_nonsecret_qualification",
+                )
+                connection.execute(
+                    "UPDATE workspace_metadata SET current_root_digest = ? "
+                    "WHERE singleton = 1",
+                    (root_digest,),
+                )
+                connection.execute(
+                    "INSERT INTO project_commit("
+                    "commit_no, project_id, root_digest, canonical_authority_digest, "
+                    "transition_head_digest, command_id, created_by, created_at"
+                    ") VALUES (0, ?, ?, ?, NULL, NULL, ?, ?)",
+                    (project_id, root_digest, authority.sha256, actor, now),
+                )
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            verify_schema(connection)
+        except BaseException:
+            connection.close()
+            raise
+        connection.close()
+        paths.revalidate_physical(require_root=True, require_database=True)
+        store.verify_integrity()
+        return store, WriterLease(project_id, 1, actor)
 
     @classmethod
     def initialize_card11(
@@ -5436,6 +7991,68 @@ class WorkspaceStore:
         )
         store.verify_integrity()
         return store
+
+    @classmethod
+    def open_card13_nonsecret_qualification(
+        cls,
+        paths: WorkspacePaths,
+        *,
+        project_id: str,
+        canonical_authority: Mapping[str, Any],
+        actor: str,
+        authorization: object,
+        configuration: object,
+        clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
+    ) -> tuple["WorkspaceStore", WriterLease]:
+        """Reopen the exact disposable Card13 root without claiming a writer.
+
+        This is the restart half of the typed initializer/bootstrap seam.  It
+        restores only the still-active genesis writer and rejects every foreign
+        authorization, configuration, actor, root, or operating mode.
+        """
+
+        from .card13_contract import Card13ContractDocument
+        from .card13_lifecycle import Card13Authorization
+
+        if type(authorization) is not Card13Authorization:
+            raise TypeError("Card13 reopen requires its exact authorization")
+        if type(configuration) is not Card13ContractDocument:
+            raise TypeError("Card13 reopen requires its frozen configuration")
+        actor = _require_text(actor, "actor")
+        store = cls.open(
+            paths,
+            expected_project_id=project_id,
+            expected_canonical_authority=canonical_authority,
+            clock=clock,
+            observer=observer,
+            observation_environment=observation_environment,
+        )
+        lease = store.restore_card13_nonsecret_writer_lease(
+            authorization=authorization
+        )
+        document = deep_thaw(configuration.document)
+        control = store.read_research_control_snapshot()
+        binding = control.source_snapshot.document.get("qualification_binding")
+        if not isinstance(binding, Mapping) or (
+            actor != lease.owner
+            or configuration.digest_sha256
+            != _digest(canonical_json_bytes(configuration.document))
+            or document.get("configuration_sha256")
+            != binding.get("configuration_digest")
+            or document.get("source_commit") != binding.get("source_commit")
+            or document.get("source_tree_sha256")
+            != binding.get("source_tree_sha256")
+            or document.get("provider_id") != binding.get("provider_id")
+            or document.get("provider_profile") != binding.get("provider_profile")
+            or _digest(canonical_json_bytes(document.get("budget_profile")))
+            != binding.get("budget_digest")
+        ):
+            raise WorkspaceIntegrityError(
+                "Card13 reopen differs from its disposable qualification genesis"
+            )
+        return store, lease
 
     @classmethod
     def open_takeover_target(
@@ -5783,6 +8400,12 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "pre_cutover_observer writer claims require a Card11 store capability"
                     )
+                if str(metadata["operating_mode"]) == (
+                    "card13_nonsecret_qualification"
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Card13 nonsecret writer epochs are fixed by typed provisioning"
+                    )
                 _expected_state(
                     metadata,
                     expected_project_commit=expected_project_commit,
@@ -5855,6 +8478,74 @@ class WorkspaceStore:
         )
         return WriterLease(self.project_id, next_epoch, owner)
 
+    def verify_writer_lease(self, lease: WriterLease) -> None:
+        """Fail closed unless ``lease`` is the exact active canonical writer."""
+
+        if type(lease) is not WriterLease:
+            raise TypeError("writer lease must be exact")
+        with self._connection() as connection:
+            self.paths.revalidate_physical(require_root=True, require_database=True)
+            connection.execute("BEGIN")
+            try:
+                self._assert_writer(connection, lease)
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+    def restore_card13_nonsecret_writer_lease(
+        self,
+        *,
+        authorization: object,
+    ) -> WriterLease:
+        """Restore only the exact still-active disposable Card13 writer.
+
+        This read never claims, replaces, or advances a writer epoch.  A crash
+        that left no exact active genesis-bound writer therefore fails closed.
+        """
+
+        from .card13_lifecycle import Card13Authorization
+
+        if type(authorization) is not Card13Authorization:
+            raise TypeError("Card13 writer restore requires its exact authorization")
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                metadata = self._metadata(connection)
+                binding = _card13_nonsecret_qualification_binding(
+                    connection,
+                    metadata=metadata,
+                )
+                scope = authorization.scope
+                if (
+                    authorization.authorization_digest
+                    != binding["authorization_digest"]
+                    or scope.operation_id != binding["operation_id"]
+                    or scope.project_id != binding["project_id"]
+                    or scope.source_commit != binding["source_commit"]
+                    or scope.configuration_digest != binding["configuration_digest"]
+                    or scope.qualification_plan_digest
+                    != binding["qualification_plan_digest"]
+                    or scope.provider_id != binding["provider_id"]
+                    or scope.provider_profile != binding["provider_profile"]
+                    or scope.budget_digest != binding["budget_digest"]
+                    or tuple(scope.arm_keys) != tuple(binding["arm_keys"])
+                    or deep_thaw(authorization.campaign_epoch.to_mapping())
+                    != deep_thaw(binding["campaign_epoch"])
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Card13 authorization does not match the disposable writer binding"
+                    )
+                lease = WriterLease(
+                    self.project_id,
+                    int(binding["writer_epoch"]),
+                    str(binding["writer_owner"]),
+                )
+                self._assert_writer(connection, lease)
+                return lease
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
     def activate_takeover(
         self,
         permit: "TakeoverPermit",
@@ -5908,6 +8599,12 @@ class WorkspaceStore:
                 if str(metadata["operating_mode"]) == "pre_cutover_observer":
                     raise WorkspaceIntegrityError(
                         "pre_cutover_observer writer release requires a Card11 store capability"
+                    )
+                if str(metadata["operating_mode"]) == (
+                    "card13_nonsecret_qualification"
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Card13 nonsecret writer release requires its typed lifecycle closeout"
                     )
                 _expected_state(
                     metadata,
@@ -6294,6 +8991,566 @@ class WorkspaceStore:
                 )
             raise
 
+    def adopt_card13_qualification_evidence_replay(
+        self,
+        *,
+        lease: WriterLease,
+        source: Card13QualificationEvidenceSource,
+        command_id: str,
+        actor: str,
+        command_kind: str,
+        request: Mapping[str, Any],
+        result: Mapping[str, Any],
+        auxiliary_writes: Sequence[AuxiliaryWrite],
+        evidence_head_advances: Sequence[EvidenceHeadAdvance],
+        authorization: Mapping[str, Any],
+    ) -> CommandOutcome | None:
+        """Adopt one exact durable Card13 Evidence command after a lost reply.
+
+        This is a read-only replay owner, not a relaxed command path.  It
+        reconstructs the original authority from the commit immediately before
+        the durable command and accepts only the identical complete envelope.
+        ``None`` means both the command and its requested immutable revision are
+        absent, so the caller may issue a new command against current state.
+        """
+
+        if type(source) is not Card13QualificationEvidenceSource:
+            raise TypeError(
+                "Card13 Evidence replay requires its exact qualification source"
+            )
+        source.verify_issued()
+        command_id = _require_text(command_id, "command_id")
+        actor = _require_text(actor, "actor")
+        command_kind = _require_text(command_kind, "command_kind")
+        if command_kind != "evidence_revision":
+            raise WorkspaceIntegrityError(
+                "Card13 Evidence replay accepts only its qualification revision"
+            )
+        frozen_auxiliary = tuple(
+            AuxiliaryWrite(
+                write.table,
+                _object_from_json(canonical_payload(write.values).text),
+            )
+            for write in auxiliary_writes
+        )
+        frozen_result = _object_from_json(canonical_payload(result).text)
+
+        replay: CommandOutcome | None
+        with self._connection(read_only=True) as connection:
+            self.paths.revalidate_physical(require_root=True, require_database=True)
+            self._assert_writer(connection, lease)
+            metadata = self._metadata(connection)
+            if str(metadata["operating_mode"]) != "card13_nonsecret_qualification":
+                raise WorkspaceIntegrityError(
+                    "Card13 Evidence replay belongs only to its disposable qualification root"
+                )
+            binding = _card13_nonsecret_qualification_binding(
+                connection,
+                metadata=metadata,
+            )
+            if (
+                source.operation_id != binding["operation_id"]
+                or source.authorization_digest != binding["authorization_digest"]
+                or source.writer_epoch != int(binding["writer_epoch"])
+                or lease.epoch != int(binding["writer_epoch"])
+                or actor != binding["writer_owner"]
+            ):
+                raise WorkspaceIntegrityError(
+                    "Card13 Evidence replay differs from its qualification genesis binding"
+                )
+
+            result_row = connection.execute(
+                "SELECT * FROM command_result WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+            evidence_row = connection.execute(
+                "SELECT payload_digest FROM evidence_item_revision "
+                "WHERE evidence_id = ? AND revision = ?",
+                (source.evidence.evidence_id, source.evidence.revision),
+            ).fetchone()
+            if result_row is None:
+                partial = connection.execute(
+                    "SELECT 1 FROM transition_journal WHERE command_id = ? "
+                    "UNION ALL SELECT 1 FROM project_commit WHERE command_id = ? LIMIT 1",
+                    (command_id, command_id),
+                ).fetchone()
+                if evidence_row is not None or partial is not None:
+                    raise WorkspaceIntegrityError(
+                        "Card13 Evidence revision or journal exists without its replay result"
+                    )
+                return None
+
+            commit_no = int(result_row["project_commit_no"])
+            commit = connection.execute(
+                "SELECT * FROM project_commit WHERE commit_no = ?",
+                (commit_no,),
+            ).fetchone()
+            predecessor = connection.execute(
+                "SELECT * FROM project_commit WHERE commit_no = ?",
+                (commit_no - 1,),
+            ).fetchone()
+            if (
+                commit_no < 1
+                or commit is None
+                or predecessor is None
+                or commit["command_id"] != command_id
+                or commit["created_by"] != actor
+            ):
+                raise WorkspaceIntegrityError(
+                    "Card13 Evidence replay lacks its exact historical commit boundary"
+                )
+
+            historical_envelope = {
+                "command_id": command_id,
+                "actor": actor,
+                "command_kind": command_kind,
+                "request": request,
+                "writes": (),
+                "result": frozen_result,
+                "auxiliary_writes": frozen_auxiliary,
+                "evidence_head_advances": evidence_head_advances,
+                "authorization": authorization,
+                "expected_project_commit": commit_no - 1,
+                "expected_root_digest": str(predecessor["root_digest"]),
+                "expected_canonical_authority_digest": str(
+                    predecessor["canonical_authority_digest"]
+                ),
+            }
+            authority = _issue_revision_command_authority(
+                family=RevisionCommandFamily.EVIDENCE,
+                source=source,
+                project_id=self.project_id,
+                root_identity=self.paths.root_identity,
+                **historical_envelope,
+            )
+            bound_request = _bound_revision_command_request(
+                project_id=self.project_id,
+                root_identity=self.paths.root_identity,
+                command_id=command_id,
+                command_kind=command_kind,
+                actor=actor,
+                request=request,
+                prepared=(),
+                frozen_auxiliary=frozen_auxiliary,
+                evidence_head_advances=evidence_head_advances,
+                frozen_result=frozen_result,
+                authorization=authorization,
+                command_authority=authority,
+                expected_project_commit=commit_no - 1,
+                expected_root_digest=str(predecessor["root_digest"]),
+                expected_canonical_authority_digest=str(
+                    predecessor["canonical_authority_digest"]
+                ),
+            )
+            replay = self._replay_if_present(
+                connection,
+                command_id=command_id,
+                actor=actor,
+                request_digest=bound_request.sha256,
+            )
+            if replay is None or evidence_row is None:
+                raise WorkspaceIntegrityError(
+                    "Card13 Evidence replay is missing its immutable revision"
+                )
+            expected_evidence_digest = _digest(
+                canonical_json_bytes(source.evidence.to_payload())
+            )
+            if str(evidence_row["payload_digest"]) != expected_evidence_digest:
+                raise CommandConflictError(
+                    "Card13 Evidence replay revision differs from its exact source"
+                )
+
+        # Full history, row digests, heads, journal, command result, and project
+        # root are independently revalidated before the old result is exposed.
+        self.verify_integrity()
+        self._observe_event(
+            EventKind.COMMAND_REPLAYED,
+            {
+                "project_id": self.project_id,
+                "command_id": command_id,
+                "writer_epoch": replay.writer_epoch,
+                "project_commit": replay.project_commit,
+                "status": "adopted_after_lost_reply",
+            },
+        )
+        return replay
+
+    def _adopt_card13_operator_control_replay(
+        self,
+        *,
+        lease: WriterLease,
+        source: object,
+        actor: str,
+    ) -> CommandOutcome | None:
+        """Adopt one exact durable Card13 alert/hold command after a lost reply."""
+
+        (
+            command_id,
+            command_kind,
+            request,
+            result,
+            auxiliary_writes,
+            target,
+        ) = _card13_operator_control_projection(source)
+        authorization = {"authorization_digest": source.authorization_digest}
+        actor = _require_text(actor, "actor")
+        frozen_result = _object_from_json(canonical_payload(result).text)
+        frozen_auxiliary = tuple(
+            AuxiliaryWrite(
+                write.table,
+                _object_from_json(canonical_payload(write.values).text),
+            )
+            for write in auxiliary_writes
+        )
+        replay: CommandOutcome | None
+        with self._connection(read_only=True) as connection:
+            self.paths.revalidate_physical(require_root=True, require_database=True)
+            self._assert_writer(connection, lease)
+            metadata = self._metadata(connection)
+            if str(metadata["operating_mode"]) != "card13_nonsecret_qualification":
+                raise WorkspaceIntegrityError(
+                    "Card13 operator replay belongs only to its qualification root"
+                )
+            binding = _card13_nonsecret_qualification_binding(
+                connection,
+                metadata=metadata,
+            )
+            source.verify_issued()
+            if (
+                source.operation_id != binding["operation_id"]
+                or source.authorization_digest != binding["authorization_digest"]
+                or source.writer_epoch != int(binding["writer_epoch"])
+                or lease.epoch != int(binding["writer_epoch"])
+                or actor != binding["writer_owner"]
+            ):
+                raise WorkspaceIntegrityError(
+                    "Card13 operator replay differs from its qualification binding"
+                )
+            result_row = connection.execute(
+                "SELECT * FROM command_result WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+            if target["table"] == "alert_event":
+                target_row = connection.execute(
+                    "SELECT 1 FROM alert_event WHERE alert_id = ?",
+                    (target["id"],),
+                ).fetchone()
+            else:
+                target_row = connection.execute(
+                    "SELECT 1 FROM hold_resolution WHERE resolution_id = ?",
+                    (target["id"],),
+                ).fetchone()
+            if result_row is None:
+                partial = connection.execute(
+                    "SELECT 1 FROM transition_journal WHERE command_id = ? "
+                    "UNION ALL SELECT 1 FROM project_commit WHERE command_id = ? LIMIT 1",
+                    (command_id, command_id),
+                ).fetchone()
+                if target_row is not None or partial is not None:
+                    raise WorkspaceIntegrityError(
+                        "Card13 operator row or journal exists without its replay result"
+                    )
+                return None
+            commit_no = int(result_row["project_commit_no"])
+            commit = connection.execute(
+                "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no,)
+            ).fetchone()
+            predecessor = connection.execute(
+                "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no - 1,)
+            ).fetchone()
+            if (
+                commit_no < 1
+                or commit is None
+                or predecessor is None
+                or commit["command_id"] != command_id
+                or commit["created_by"] != actor
+                or target_row is None
+            ):
+                raise WorkspaceIntegrityError(
+                    "Card13 operator replay lacks its exact historical boundary"
+                )
+            authority = _issue_revision_command_authority(
+                family=RevisionCommandFamily.OPERATOR,
+                source=source,
+                project_id=self.project_id,
+                root_identity=self.paths.root_identity,
+                command_id=command_id,
+                actor=actor,
+                command_kind=command_kind,
+                request=request,
+                writes=(),
+                result=frozen_result,
+                auxiliary_writes=frozen_auxiliary,
+                evidence_head_advances=(),
+                authorization=authorization,
+                expected_project_commit=commit_no - 1,
+                expected_root_digest=str(predecessor["root_digest"]),
+                expected_canonical_authority_digest=str(
+                    predecessor["canonical_authority_digest"]
+                ),
+            )
+            bound_request = _bound_revision_command_request(
+                project_id=self.project_id,
+                root_identity=self.paths.root_identity,
+                command_id=command_id,
+                command_kind=command_kind,
+                actor=actor,
+                request=request,
+                prepared=(),
+                frozen_auxiliary=frozen_auxiliary,
+                evidence_head_advances=(),
+                frozen_result=frozen_result,
+                authorization=authorization,
+                command_authority=authority,
+                expected_project_commit=commit_no - 1,
+                expected_root_digest=str(predecessor["root_digest"]),
+                expected_canonical_authority_digest=str(
+                    predecessor["canonical_authority_digest"]
+                ),
+            )
+            replay = self._replay_if_present(
+                connection,
+                command_id=command_id,
+                actor=actor,
+                request_digest=bound_request.sha256,
+            )
+            if replay is None:
+                raise WorkspaceIntegrityError(
+                    "Card13 operator replay lacks its exact command result"
+                )
+        self.verify_integrity()
+        self._observe_event(
+            EventKind.COMMAND_REPLAYED,
+            {
+                "project_id": self.project_id,
+                "command_id": command_id,
+                "writer_epoch": replay.writer_epoch,
+                "project_commit": replay.project_commit,
+                "status": "adopted_after_lost_reply",
+            },
+        )
+        return replay
+
+    def _persist_card13_operator_control(
+        self,
+        *,
+        lease: WriterLease,
+        source: object,
+        actor: str,
+    ) -> CommandOutcome:
+        adopted = self._adopt_card13_operator_control_replay(
+            lease=lease,
+            source=source,
+            actor=actor,
+        )
+        if adopted is not None:
+            return adopted
+        (
+            command_id,
+            command_kind,
+            request,
+            result,
+            auxiliary_writes,
+            _target,
+        ) = _card13_operator_control_projection(source)
+        metadata = self.read_metadata()
+        authorization = {"authorization_digest": source.authorization_digest}
+        authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.OPERATOR,
+            source=source,
+            project_id=self.project_id,
+            root_identity=self.paths.root_identity,
+            command_id=command_id,
+            actor=actor,
+            command_kind=command_kind,
+            request=request,
+            writes=(),
+            result=result,
+            auxiliary_writes=auxiliary_writes,
+            evidence_head_advances=(),
+            authorization=authorization,
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+        )
+        return self.apply_revision_command(
+            lease=lease,
+            command_authority=authority,
+            command_id=command_id,
+            actor=actor,
+            command_kind=command_kind,
+            request=request,
+            writes=(),
+            result=result,
+            auxiliary_writes=auxiliary_writes,
+            evidence_head_advances=(),
+            authorization=authorization,
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+        )
+
+    def persist_card13_lifecycle_alert(
+        self,
+        *,
+        lease: WriterLease,
+        source: object,
+        actor: str,
+    ) -> CommandOutcome:
+        """Persist/adopt one exact D or A2 lifecycle alert through OPERATOR."""
+
+        from .card13_lifecycle import Card13LifecycleAlertSource
+
+        if type(source) is not Card13LifecycleAlertSource:
+            raise TypeError("source must be Card13LifecycleAlertSource")
+        return self._persist_card13_operator_control(
+            lease=lease,
+            source=source,
+            actor=actor,
+        )
+
+    def resolve_card13_lifecycle_a2_hold(
+        self,
+        *,
+        lease: WriterLease,
+        source: object,
+        actor: str,
+    ) -> CommandOutcome:
+        """Persist/adopt the exact current-fence A2 resolution through OPERATOR."""
+
+        from .card13_lifecycle import Card13LifecycleHoldResolutionSource
+
+        if type(source) is not Card13LifecycleHoldResolutionSource:
+            raise TypeError("source must be Card13LifecycleHoldResolutionSource")
+        return self._persist_card13_operator_control(
+            lease=lease,
+            source=source,
+            actor=actor,
+        )
+
+    def apply_card13_lifecycle_transition(
+        self,
+        *,
+        source: object,
+        lease: WriterLease,
+        actor: str,
+    ) -> CommandOutcome:
+        """Persist one exact Card13 control transition through the sole writer."""
+
+        from .card13_lifecycle import Card13LifecycleTransitionSource
+
+        if type(source) is not Card13LifecycleTransitionSource:
+            raise TypeError(
+                "Card13 lifecycle persistence requires its exact transition source"
+            )
+        source.verify_issued()
+        control = source.control_snapshot
+        control.verify_issued()
+        snapshot = source.snapshot
+        source_mapping = source.to_mapping()
+        request = {
+            "operation_id": snapshot.operation_id,
+            "authorization_digest": snapshot.authorization_digest,
+            "state_sequence": snapshot.state_sequence,
+            "transition": source.transition,
+            "transition_at": source_mapping["transition_at"],
+            "writer_epoch": source.writer_epoch,
+            "control_snapshot_sha256": control.digest_sha256,
+            "expected_project_commit": control.project_commit,
+            "expected_root_digest": control.root_digest,
+            "expected_canonical_authority_digest": (
+                control.canonical_authority_digest
+            ),
+            "previous_record_sha256": source.previous_record_sha256,
+            "previous_snapshot_sha256": source_mapping["previous_snapshot_sha256"],
+            "capability_digest": source_mapping["capability_digest"],
+            "capability": source_mapping["capability"],
+            "snapshot_sha256": snapshot.digest_sha256,
+            "record_sha256": source.record_sha256,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+        auxiliary = AuxiliaryWrite(
+            AuxiliaryTable.CARD13_LIFECYCLE_TRANSITION,
+            {
+                "operation_id": snapshot.operation_id,
+                "authorization_digest": snapshot.authorization_digest,
+                "state_sequence": snapshot.state_sequence,
+                "transition_kind": source.transition,
+                "transition_at": source_mapping["transition_at"],
+                "writer_epoch": source.writer_epoch,
+                "control_snapshot_sha256": control.digest_sha256,
+                "expected_project_commit": control.project_commit,
+                "expected_root_digest": control.root_digest,
+                "expected_canonical_authority_digest": (
+                    control.canonical_authority_digest
+                ),
+                "previous_record_sha256": source.previous_record_sha256,
+                "previous_snapshot_sha256": source_mapping[
+                    "previous_snapshot_sha256"
+                ],
+                "capability_digest": source_mapping["capability_digest"],
+                "capability_json": source_mapping["capability"],
+                "snapshot_json": snapshot.to_mapping(),
+                "snapshot_sha256": snapshot.digest_sha256,
+                "record_sha256": source.record_sha256,
+            },
+        )
+        command_id = (
+            f"card13.lifecycle.{snapshot.operation_id}."
+            f"{snapshot.state_sequence}.{source.record_sha256}"
+        )
+        result = {
+            "operation_id": snapshot.operation_id,
+            "state_sequence": snapshot.state_sequence,
+            "record_sha256": source.record_sha256,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+        authorization = {"authorization_digest": snapshot.authorization_digest}
+        authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.CARD13,
+            source=source,
+            project_id=self.project_id,
+            root_identity=self.paths.root_identity,
+            command_id=command_id,
+            actor=actor,
+            command_kind="persist_card13_lifecycle_transition",
+            request=request,
+            writes=(),
+            result=result,
+            auxiliary_writes=(auxiliary,),
+            evidence_head_advances=(),
+            authorization=authorization,
+            expected_project_commit=control.project_commit,
+            expected_root_digest=control.root_digest,
+            expected_canonical_authority_digest=(
+                control.canonical_authority_digest
+            ),
+        )
+        return self.apply_revision_command(
+            lease=lease,
+            command_authority=authority,
+            command_id=command_id,
+            actor=actor,
+            command_kind="persist_card13_lifecycle_transition",
+            request=request,
+            writes=(),
+            result=result,
+            auxiliary_writes=(auxiliary,),
+            evidence_head_advances=(),
+            authorization=authorization,
+            expected_project_commit=control.project_commit,
+            expected_root_digest=control.root_digest,
+            expected_canonical_authority_digest=(
+                control.canonical_authority_digest
+            ),
+        )
+
     def apply_card11_activation_command(
         self,
         *,
@@ -6448,62 +9705,24 @@ class WorkspaceStore:
         )
         frozen_result = _object_from_json(canonical_payload(result).text)
         authorization_payload = canonical_payload(authorization or {})
-        bound_request = canonical_payload(
-            {
-                "project_id": self.project_id,
-                "root_identity": self.paths.root_identity,
-                "command_id": command_id,
-                "command_kind": command_kind,
-                "actor": actor,
-                "request": request,
-                "writes": [
-                    {
-                        "object": write.object_id.key,
-                        "expected_revision": write.expected_revision,
-                        "payload_digest": payload.sha256,
-                        "authorization_digest": authorization_payload.sha256,
-                        "terminal_history_digest": terminal_payload.sha256,
-                        "created_session_id": write.created_session_id,
-                        "created_evidence_id": write.created_evidence_id,
-                    }
-                    for write, payload, authorization_payload, terminal_payload in prepared
-                ],
-                "auxiliary_writes": [
-                    {"table": write.table.value, "values": write.values}
-                    for write in frozen_auxiliary
-                ],
-                "evidence_head_advances": [
-                    {
-                        "evidence_id": item.evidence_id,
-                        "target_revision": item.target_revision,
-                        "target_payload_digest": item.target_payload_digest,
-                        "expected_revision": item.expected_revision,
-                        "expected_payload_digest": item.expected_payload_digest,
-                    }
-                    for item in evidence_head_advances
-                ],
-                "result": frozen_result,
-                "authorization": authorization or {},
-                "command_authority": {
-                    "family": command_authority.family.value,
-                    "source_kind": command_authority.source_kind,
-                    "source_digest": command_authority.source_digest,
-                    "envelope_digest": command_authority.envelope_digest,
-                    "bound_root_identity": (
-                        command_authority.bound_root_identity
-                    ),
-                    "card11_capability_digest": (
-                        command_authority.card11_capability_digest
-                    ),
-                    "card11_capability_nonce": (
-                        command_authority.card11_capability_nonce
-                    ),
-                },
-                "expected_project_commit": expected_project_commit,
-                "expected_root_digest": expected_root_digest,
-                "expected_canonical_authority_digest": expected_canonical_authority_digest,
-                "canonical_effect": "none",
-            }
+        bound_request = _bound_revision_command_request(
+            project_id=self.project_id,
+            root_identity=self.paths.root_identity,
+            command_id=command_id,
+            command_kind=command_kind,
+            actor=actor,
+            request=request,
+            prepared=prepared,
+            frozen_auxiliary=frozen_auxiliary,
+            evidence_head_advances=evidence_head_advances,
+            frozen_result=frozen_result,
+            authorization=authorization,
+            command_authority=command_authority,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
         )
         now = self._clock()
 
@@ -6564,6 +9783,85 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "Card11 command authority cannot write another operating mode"
                     )
+                if operating_mode == "card13_nonsecret_qualification":
+                    binding = _card13_nonsecret_qualification_binding(
+                        connection,
+                        metadata=metadata,
+                    )
+                    is_bound_lifecycle = (
+                        command_authority.family is RevisionCommandFamily.CARD13
+                        and command_authority.source_kind
+                        == "card13_lifecycle_transition"
+                    )
+                    is_bound_qualification_evidence = (
+                        command_authority.family is RevisionCommandFamily.EVIDENCE
+                        and command_authority.source_kind
+                        == "card13_qualification_evidence"
+                    )
+                    is_bound_operator_control = (
+                        command_authority.family is RevisionCommandFamily.OPERATOR
+                        and command_authority.source_kind
+                        in {
+                            "card13_lifecycle_alert",
+                            "card13_lifecycle_hold_resolution",
+                        }
+                    )
+                    if not (
+                        is_bound_lifecycle
+                        or is_bound_qualification_evidence
+                        or is_bound_operator_control
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "Card13 nonsecret mode rejects commands outside its closed A-F ceiling"
+                        )
+                    if (
+                        command_authority.card13_authorization_digest
+                        != binding["authorization_digest"]
+                        or lease.epoch != int(binding["writer_epoch"])
+                        or lease.owner != binding["writer_owner"]
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "Card13 command authority or writer differs from its genesis binding"
+                        )
+                    if is_bound_qualification_evidence:
+                        _validate_persisted_card13_qualification_evidence(
+                            connection,
+                            binding=binding,
+                            command_authority=command_authority,
+                            command_id=command_id,
+                            actor=actor,
+                            command_kind=command_kind,
+                            request=request,
+                            authorization=deep_thaw(authorization or {}),
+                            result=deep_thaw(frozen_result),
+                            auxiliary_writes=frozen_auxiliary,
+                            evidence_head_advances=evidence_head_advances,
+                        )
+                    if is_bound_operator_control:
+                        _validate_persisted_card13_operator_control(
+                            connection,
+                            binding=binding,
+                            command_authority=command_authority,
+                            command_id=command_id,
+                            actor=actor,
+                            command_kind=command_kind,
+                            request=request,
+                            authorization=deep_thaw(authorization or {}),
+                            result=deep_thaw(frozen_result),
+                            auxiliary_writes=frozen_auxiliary,
+                        )
+                elif (
+                    command_authority.family is RevisionCommandFamily.CARD13
+                    or command_authority.source_kind
+                    in {
+                        "card13_qualification_evidence",
+                        "card13_lifecycle_alert",
+                        "card13_lifecycle_hold_resolution",
+                    }
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Card13 authority belongs only to its disposable qualification mode"
+                    )
                 _expected_state(
                     metadata,
                     expected_project_commit=expected_project_commit,
@@ -6605,6 +9903,12 @@ class WorkspaceStore:
                         connection,
                         command_kind=command_kind,
                         auxiliary_writes=frozen_auxiliary,
+                    )
+                if command_authority.family is RevisionCommandFamily.CARD13:
+                    _validate_persisted_card13_lifecycle(
+                        connection,
+                        auxiliary_writes=frozen_auxiliary,
+                        store_now=now,
                     )
                 _require_current_mission_bundle_snapshot(
                     connection,
@@ -7773,13 +11077,22 @@ class WorkspaceStore:
                         "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
                     ).fetchone()[0]
                 )
-                if str(metadata["operating_mode"]) == "pre_cutover_observer":
+                operating_mode = str(metadata["operating_mode"])
+                if operating_mode == "pre_cutover_observer":
                     mission_bundle_sha256 = None
                     source_document = _card11_research_control_source_document(
                         connection,
                         metadata=metadata,
                     )
-                else:
+                elif operating_mode == "card13_nonsecret_qualification":
+                    mission_bundle_sha256 = None
+                    source_document = (
+                        _card13_nonsecret_research_control_source_document(
+                            connection,
+                            metadata=metadata,
+                        )
+                    )
+                elif operating_mode == "inactive_foundation":
                     mission_bundle, mission_bundle_sha256 = (
                         _load_current_mission_bundle_snapshot(
                             connection,
@@ -7791,6 +11104,11 @@ class WorkspaceStore:
                         metadata=metadata,
                         mission_bundle=mission_bundle,
                     )
+                else:
+                    raise WorkspaceIntegrityError(
+                        "research control does not support this operating mode"
+                    )
+                card13_lifecycle_heads = _card13_lifecycle_heads(connection)
             finally:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
@@ -7812,6 +11130,60 @@ class WorkspaceStore:
                 "research-control projection failed: "
                 f"{derived.failure.location}: {derived.failure.message}"
             )
+        shadow_owner_heads = tuple(
+            item
+            for item in card13_lifecycle_heads
+            if item["snapshot"].get("active_coordination_epoch", {}).get("owner")
+            == "shadow_qualification"
+        )
+        if len(shadow_owner_heads) > 1:
+            raise WorkspaceIntegrityError(
+                "multiple Card13 operations claim effective shadow coordination"
+            )
+        source_schema_version = bound.value.document["schema_version"]
+        if source_schema_version == RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION:
+            effective_coordination_owner = "mission"
+        elif source_schema_version == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION:
+            effective_coordination_owner = "campaign_v4"
+        elif (
+            source_schema_version
+            == CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+        ):
+            effective_coordination_owner = (
+                "card13_shadow_qualification"
+                if shadow_owner_heads
+                else "card13_nonsecret_campaign_premise"
+            )
+        else:
+            raise WorkspaceIntegrityError(
+                "research-control source schema is unsupported"
+            )
+        card13_shadow_activation_quiescent = (
+            source_schema_version
+            == CARD13_NONSECRET_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+            and effective_coordination_owner
+            == "card13_nonsecret_campaign_premise"
+            and bound.value.document.get("coordination_basis", {}).get("kind")
+            == "card13_nonsecret_synthetic_campaign_premise"
+            and bound.value.document.get("launch_control", {}).get("adapter_state")
+            == "inactive"
+            and not derived.value.payload.get("session_eligibility", ())
+            and metadata["current_writer_epoch"] is not None
+            and int(metadata["current_writer_epoch"]) == 1
+            and writer_epoch_high_watermark == 1
+            and str(metadata["lifecycle"]) == "active"
+            and all(
+                item["operation_id"]
+                == bound.value.document.get("qualification_binding", {}).get(
+                    "operation_id"
+                )
+                and item["authorization_digest"]
+                == bound.value.document.get("qualification_binding", {}).get(
+                    "authorization_digest"
+                )
+                for item in card13_lifecycle_heads
+            )
+        )
         return _issue_research_control_store_snapshot(
             project_id=str(metadata["project_id"]),
             project_commit=int(metadata["current_project_commit"]),
@@ -7824,8 +11196,66 @@ class WorkspaceStore:
             ),
             writer_epoch_high_watermark=writer_epoch_high_watermark,
             mission_bundle_sha256=mission_bundle_sha256,
+            card13_lifecycle_heads=card13_lifecycle_heads,
+            card13_shadow_activation_quiescent=(
+                card13_shadow_activation_quiescent
+            ),
+            effective_coordination_owner=effective_coordination_owner,
             source_snapshot=bound.value,
             projection=derived.value,
+        )
+
+    def read_card13_lifecycle_checkpoint(
+        self,
+        *,
+        operation_id: str,
+        authorization_digest: str,
+    ) -> object:
+        """Read one exact Card13 head from the canonical control snapshot."""
+
+        from .card13_lifecycle import (
+            Card13LifecycleCheckpoint,
+            Card13LifecycleError,
+            _snapshot_from_mapping,
+        )
+
+        operation_id = _require_text(operation_id, "Card13 operation_id")
+        if not re.fullmatch(r"[0-9a-f]{64}", authorization_digest):
+            raise ValueError("Card13 authorization_digest must be lowercase SHA-256")
+        control = self.read_research_control_snapshot()
+        control.verify_issued()
+        head = next(
+            (
+                item
+                for item in control.card13_lifecycle_heads
+                if item["operation_id"] == operation_id
+            ),
+            None,
+        )
+        if head is None:
+            raise Card13LifecycleError(
+                "lifecycle_checkpoint_missing",
+                "Card13 lifecycle checkpoint is unavailable",
+            )
+        if head["authorization_digest"] != authorization_digest:
+            raise Card13LifecycleError(
+                "lifecycle_authorization_mismatch",
+                "Card13 lifecycle head belongs to another authorization",
+            )
+        snapshot = _snapshot_from_mapping(deep_thaw(head["snapshot"]))
+        if (
+            snapshot.operation_id != operation_id
+            or snapshot.authorization_digest != authorization_digest
+            or snapshot.state_sequence != head["state_sequence"]
+            or snapshot.digest_sha256 != head["snapshot_sha256"]
+        ):
+            raise WorkspaceIntegrityError(
+                "Card13 lifecycle checkpoint differs from its control head"
+            )
+        return Card13LifecycleCheckpoint(
+            snapshot=snapshot,
+            record_sha256=str(head["record_sha256"]),
+            control_snapshot=control,
         )
 
     def read_operator_control_snapshot(self) -> OperatorControlSnapshot:
@@ -8710,7 +12140,14 @@ class WorkspaceStore:
                 ) or (
                     operating_mode == "pre_cutover_observer"
                     and root_digest_version != 2
-                ):
+                ) or (
+                    operating_mode == "card13_nonsecret_qualification"
+                    and root_digest_version != 3
+                ) or operating_mode not in {
+                    "inactive_foundation",
+                    "pre_cutover_observer",
+                    "card13_nonsecret_qualification",
+                }:
                     raise WorkspaceIntegrityError(
                         "workspace operating mode and root-digest version disagree"
                     )
@@ -8775,7 +12212,7 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError(
                             "inactive foundation contains Card11 lifecycle state"
                         )
-                else:
+                elif operating_mode == "pre_cutover_observer":
                     if (
                         len(activation_operations) != 1
                         or activation_kinds.count("genesis") != 1
@@ -8827,6 +12264,34 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError(
                             "quiesced Card11 workspace lacks its complete source chain"
                         )
+                else:
+                    if activation_records or capability_rows:
+                        raise WorkspaceIntegrityError(
+                            "Card13 nonsecret workspace contains Card11 lifecycle state"
+                        )
+                    binding = _card13_nonsecret_qualification_binding(
+                        connection,
+                        metadata=metadata,
+                    )
+                    if (
+                        int(metadata["current_writer_epoch"] or 0)
+                        != int(binding["writer_epoch"])
+                        or str(metadata["lifecycle"]) != "active"
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "Card13 nonsecret writer is not the exact active genesis writer"
+                        )
+                    forbidden_card11_rows = sum(
+                        int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                        for table in (
+                            "card11_activation_binding",
+                            "card11_campaign_observation",
+                        )
+                    )
+                    if forbidden_card11_rows:
+                        raise WorkspaceIntegrityError(
+                            "Card13 nonsecret workspace contains Card11 observation state"
+                        )
 
                 current_epoch = metadata["current_writer_epoch"]
                 active_rows = tuple(
@@ -8862,6 +12327,31 @@ class WorkspaceStore:
                     if row["takeover_evidence_json"] is not None:
                         loads_strict_json_object(str(row["takeover_evidence_json"]))
                     previous_epoch = epoch
+
+                # Card13 control history is its own monotone domain chain and
+                # must remain bound to the canonical command/project history.
+                card13_heads = _card13_lifecycle_heads(connection)
+                if operating_mode == "card13_nonsecret_qualification":
+                    if len(card13_heads) > 1:
+                        raise WorkspaceIntegrityError(
+                            "Card13 nonsecret mode contains more than one lifecycle operation"
+                        )
+                    for head in card13_heads:
+                        if (
+                            head["operation_id"] != binding["operation_id"]
+                            or head["authorization_digest"]
+                            != binding["authorization_digest"]
+                            or not set(
+                                head["snapshot"].get("allowed_arm_keys", ())
+                            ).issubset(binding["arm_keys"])
+                        ):
+                            raise WorkspaceIntegrityError(
+                                "Card13 lifecycle head differs from its qualification genesis"
+                            )
+                elif card13_heads:
+                    raise WorkspaceIntegrityError(
+                        "Card13 lifecycle state exists outside its dedicated qualification mode"
+                    )
 
                 from .mission_model import validate_mission_bundle
 
@@ -9369,6 +12859,17 @@ class WorkspaceStore:
                     "root_digest_version": 2,
                     "operating_mode": operating_mode,
                     "card11_genesis_records": list(genesis_rows),
+                }
+            )
+        elif root_digest_version == 3:
+            if operating_mode != "card13_nonsecret_qualification":
+                raise WorkspaceIntegrityError(
+                    "Card13 root-digest version belongs only to its nonsecret mode"
+                )
+            payload.update(
+                {
+                    "root_digest_version": 3,
+                    "operating_mode": operating_mode,
                 }
             )
         elif root_digest_version != 1:

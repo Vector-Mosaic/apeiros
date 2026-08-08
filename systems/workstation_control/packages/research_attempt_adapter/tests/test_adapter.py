@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -158,7 +159,10 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
                 observations.append(
                     (
                         journal.get_attempt(prepared.attempt_id).state,
-                        [event.event_type for event in journal.events(prepared.attempt_id)],
+                        [
+                            event.event_type
+                            for event in journal.events(prepared.attempt_id)
+                        ],
                         backend.launch_calls,
                     )
                 )
@@ -201,7 +205,9 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
             adapter.dispatch(prepared.attempt_id)
         self.assertEqual(raised.exception.code, "source_verification_rejected")
         self.assertEqual(self.backend.launch_calls, 0)
-        self.assertEqual(self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED)
+        self.assertEqual(
+            self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED
+        )
         self.assertEqual(
             [event.event_type for event in self.journal.events(prepared.attempt_id)],
             ["prepared"],
@@ -280,7 +286,9 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
             adapter.dispatch(prepared.attempt_id)
         self.assertEqual(raised.exception.code, "restricted_hard_limits_unavailable")
         self.assertEqual(launch_calls, [])
-        self.assertEqual(self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED)
+        self.assertEqual(
+            self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED
+        )
 
     def test_fake_provider_hard_enforces_restricted_allowlisted_policy(self) -> None:
         intent = self.make_intent(
@@ -337,7 +345,9 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         with self.assertRaises(AttemptBlockedError):
             restarted.retry(prepared.attempt_id)
 
-    def test_crash_after_provider_launch_reconciles_without_duplicate_launch(self) -> None:
+    def test_crash_after_provider_launch_reconciles_without_duplicate_launch(
+        self,
+    ) -> None:
         prepared = self.prepare()
 
         def crash(point, _record) -> None:
@@ -370,7 +380,9 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
             source_verifier=self.source_verifier,
         )
         self.assertEqual(restarted.recover(), [])
-        self.assertEqual(self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED)
+        self.assertEqual(
+            self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED
+        )
         self.assertEqual(self.backend.launch_calls, 0)
         self.assertEqual(self.backend.reconcile_calls, 0)
 
@@ -388,11 +400,15 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         self.backend.next_cancel_error = "unknown"
         unknown = self.adapter.cancel(running.attempt_id)
         self.assertEqual(unknown.state, AttemptState.UNKNOWN)
-        event_types = [event.event_type for event in self.journal.events(running.attempt_id)]
+        event_types = [
+            event.event_type for event in self.journal.events(running.attempt_id)
+        ]
         self.assertIn("cancel_requested", event_types)
         self.assertIn("cancel_unknown", event_types)
 
-    def test_crash_after_provider_cancel_is_reconciled_without_second_cancel(self) -> None:
+    def test_crash_after_provider_cancel_is_reconciled_without_second_cancel(
+        self,
+    ) -> None:
         running = self.adapter.dispatch(self.prepare().attempt_id)
 
         def crash(point, _record) -> None:
@@ -502,7 +518,9 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         self.assertEqual(records[0].state, AttemptState.FENCED)
         self.assertEqual(self.backend.launch_calls, 0)
 
-    def test_revoke_fence_cancels_active_attempt_and_late_output_is_evidence_only(self) -> None:
+    def test_revoke_fence_cancels_active_attempt_and_late_output_is_evidence_only(
+        self,
+    ) -> None:
         running = self.adapter.dispatch(self.prepare().attempt_id)
         fenced = self.adapter.revoke_fence(self.fence.fence_id)[0]
         self.assertEqual(fenced.state, AttemptState.FENCED)
@@ -759,7 +777,9 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
             self.adapter.revoke_fence(self.fence.fence_id)
         self.assertEqual(raised.exception.code, "artifact_unavailable")
         self.assertTrue(
-            all(not event.artifacts for event in self.journal.events(running.attempt_id))
+            all(
+                not event.artifacts for event in self.journal.events(running.attempt_id)
+            )
         )
 
     def test_admitted_artifact_is_sealed_against_provider_path_mutation(self) -> None:
@@ -793,8 +813,15 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         sealed_path = Path(admitted.path)
         self.assertNotEqual(sealed_path, provider_path)
         self.assertEqual(
-            sealed_path.parent.name,
-            ".research-attempt-sealed",
+            sealed_path.parent,
+            Path(self.adapter.artifact_store_root) / running.attempt_id,
+        )
+        self.assertFalse(
+            sealed_path.is_relative_to(Path(self.adapter.output_directory(running)))
+        )
+        self.assertEqual(
+            self.adapter.verify_sealed_artifacts(running.attempt_id, (admitted,)),
+            (admitted,),
         )
         self.assertEqual(admitted.name, "result")
         self.assertEqual(admitted.sha256, digest)
@@ -827,26 +854,31 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
             self.adapter.ingest_observation(running.attempt_id, observation).state,
             AttemptState.SUCCEEDED,
         )
-        first_seal = self.journal.events(running.attempt_id)[-1].artifacts[0].path
+        first_events = self.journal.events(running.attempt_id)
+        first_seal = first_events[-1].artifacts[0].path
+        provider_path.unlink()
+        Path(self.adapter.output_directory(running)).rmdir()
 
         self.adapter.ingest_observation(running.attempt_id, observation)
         events_after_first_repeat = self.journal.events(running.attempt_id)
-        repeated_seal = events_after_first_repeat[-1].artifacts[0].path
         self.adapter.ingest_observation(running.attempt_id, observation)
         events_after_second_repeat = self.journal.events(running.attempt_id)
 
-        self.assertEqual(repeated_seal, first_seal)
-        self.assertEqual(len(events_after_second_repeat), len(events_after_first_repeat))
-        self.assertEqual(events_after_second_repeat[-1].event_type, "late_result")
+        self.assertEqual(len(events_after_first_repeat), len(first_events))
+        self.assertEqual(
+            len(events_after_second_repeat), len(events_after_first_repeat)
+        )
+        self.assertEqual(
+            events_after_second_repeat[-1].event_type, "provider_observation"
+        )
+        self.assertEqual(events_after_second_repeat[-1].artifacts[0].path, first_seal)
 
     def test_forged_preexisting_content_addressed_seal_is_rejected(self) -> None:
         running = self.adapter.dispatch(self.prepare().attempt_id)
         provider_path = Path(self.adapter.output_directory(running)) / "result.txt"
         provider_path.write_bytes(b"trusted\n")
         digest = sha256_file(provider_path)
-        sealed_directory = (
-            Path(self.adapter.output_directory(running)) / ".research-attempt-sealed"
-        )
+        sealed_directory = Path(self.adapter.artifact_store_root) / running.attempt_id
         sealed_directory.mkdir()
         forged_seal = sealed_directory / f"sha256-{digest}.artifact"
         forged_seal.write_bytes(b"forged!\n")
@@ -872,7 +904,293 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "artifact_seal_collision")
         self.assertEqual(forged_seal.read_bytes(), b"forged!\n")
         self.assertTrue(
-            all(not event.artifacts for event in self.journal.events(running.attempt_id))
+            all(
+                not event.artifacts for event in self.journal.events(running.attempt_id)
+            )
+        )
+
+    def test_admission_verification_rejects_same_size_seal_mutation(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        provider_path = Path(self.adapter.output_directory(running)) / "result.txt"
+        provider_path.write_bytes(b"original-bytes\n")
+        observation = ProviderObservation(
+            provider_id=self.provider.provider_id,
+            provider_ref=f"fake:{running.attempt_id}",
+            state=ProviderState.SUCCEEDED,
+            detail_code="fake_succeeded",
+            exit_code=0,
+            artifacts=(
+                OutputArtifact(
+                    name="result",
+                    path=str(provider_path),
+                    sha256=sha256_file(provider_path),
+                    size_bytes=provider_path.stat().st_size,
+                ),
+            ),
+        )
+        self.adapter.ingest_observation(running.attempt_id, observation)
+        admitted = self.journal.events(running.attempt_id)[-1].artifacts
+        sealed_path = Path(admitted[0].path)
+        sealed_path.write_bytes(b"mutated--bytes\n")
+
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.verify_sealed_artifacts(running.attempt_id, admitted)
+        self.assertEqual(raised.exception.code, "artifact_digest_mismatch")
+
+    def test_provider_artifact_hardlink_is_rejected_when_supported(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        output = Path(self.adapter.output_directory(running))
+        provider_path = output / "result.txt"
+        provider_path.write_bytes(b"hard-linked-result\n")
+        alias = output / "alias.txt"
+        try:
+            os.link(provider_path, alias)
+        except OSError as exc:
+            self.skipTest(f"hard links unavailable: {exc}")
+        observation = ProviderObservation(
+            provider_id=self.provider.provider_id,
+            provider_ref=f"fake:{running.attempt_id}",
+            state=ProviderState.SUCCEEDED,
+            detail_code="fake_succeeded",
+            artifacts=(
+                OutputArtifact(
+                    name="result",
+                    path=str(provider_path),
+                    sha256=sha256_file(provider_path),
+                    size_bytes=provider_path.stat().st_size,
+                ),
+            ),
+        )
+
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.ingest_observation(running.attempt_id, observation)
+        self.assertEqual(raised.exception.code, "artifact_link_unsupported")
+
+    def test_symlinked_attempt_seal_directory_is_rejected_when_supported(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        output = Path(self.adapter.output_directory(running))
+        provider_path = output / "result.txt"
+        provider_path.write_bytes(b"trusted-result\n")
+        sealed_directory = Path(self.adapter.artifact_store_root) / running.attempt_id
+        try:
+            sealed_directory.symlink_to(output, target_is_directory=True)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"directory symlinks unavailable: {exc}")
+        observation = ProviderObservation(
+            provider_id=self.provider.provider_id,
+            provider_ref=f"fake:{running.attempt_id}",
+            state=ProviderState.SUCCEEDED,
+            detail_code="fake_succeeded",
+            artifacts=(
+                OutputArtifact(
+                    name="result",
+                    path=str(provider_path),
+                    sha256=sha256_file(provider_path),
+                    size_bytes=provider_path.stat().st_size,
+                ),
+            ),
+        )
+
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.ingest_observation(running.attempt_id, observation)
+        self.assertEqual(raised.exception.code, "artifact_seal_collision")
+
+    def test_admission_verification_rejects_hardlinked_seal(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        provider_path = Path(self.adapter.output_directory(running)) / "result.txt"
+        provider_path.write_bytes(b"sealed-hardlink-result\n")
+        observation = ProviderObservation(
+            provider_id=self.provider.provider_id,
+            provider_ref=f"fake:{running.attempt_id}",
+            state=ProviderState.SUCCEEDED,
+            detail_code="fake_succeeded",
+            artifacts=(
+                OutputArtifact(
+                    name="result",
+                    path=str(provider_path),
+                    sha256=sha256_file(provider_path),
+                    size_bytes=provider_path.stat().st_size,
+                ),
+            ),
+        )
+        self.adapter.ingest_observation(running.attempt_id, observation)
+        admitted = self.journal.events(running.attempt_id)[-1].artifacts
+        alias = self.root / "seal-alias.artifact"
+        try:
+            os.link(Path(admitted[0].path), alias)
+        except OSError as exc:
+            self.skipTest(f"hard links unavailable: {exc}")
+
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.verify_sealed_artifacts(running.attempt_id, admitted)
+        self.assertEqual(raised.exception.code, "artifact_seal_link_unsupported")
+
+    def test_provider_output_cannot_overlap_adapter_artifact_store(self) -> None:
+        overlapping_intent = self.make_intent(
+            intent_id="intent.overlap.arm-a",
+            intent_digest=_digest("b"),
+            output_root=self.adapter.artifact_store_root,
+        )
+        prepared = self.adapter.prepare(
+            overlapping_intent,
+            fence_id=self.fence.fence_id,
+        )
+
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.dispatch(prepared.attempt_id)
+        self.assertEqual(raised.exception.code, "artifact_boundary_overlap")
+        self.assertEqual(self.backend.launch_calls, 0)
+
+    def test_revoke_fence_rejects_wrong_provider_identity_without_attribution(
+        self,
+    ) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+
+        def cancel_from_wrong_provider(_request):
+            return ProviderObservation(
+                provider_id="other_provider",
+                provider_ref="other:returned-ref",
+                state=ProviderState.SUCCEEDED,
+                detail_code="other_succeeded",
+                exit_code=0,
+            )
+
+        self.provider.cancel = cancel_from_wrong_provider
+        unknown = self.adapter.revoke_fence(self.fence.fence_id)[0]
+        self.assertEqual(unknown.state, AttemptState.UNKNOWN)
+        event = self.journal.events(running.attempt_id)[-1]
+        self.assertEqual(event.detail_code, "provider_identity_mismatch")
+        self.assertEqual(event.provider_ref, running.provider_ref)
+        self.assertIsNone(event.provider_state)
+        self.assertEqual(event.artifacts, ())
+
+    def test_revoke_fence_rejects_foreign_provider_ref_without_attribution(
+        self,
+    ) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+
+        def cancel_with_foreign_ref(_request):
+            return ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref="fake:foreign-attempt",
+                state=ProviderState.CANCELLED,
+                detail_code="fake_cancelled",
+            )
+
+        self.provider.cancel = cancel_with_foreign_ref
+        unknown = self.adapter.revoke_fence(self.fence.fence_id)[0]
+        self.assertEqual(unknown.state, AttemptState.UNKNOWN)
+        event = self.journal.events(running.attempt_id)[-1]
+        self.assertEqual(event.detail_code, "provider_identity_mismatch")
+        self.assertEqual(event.provider_ref, running.provider_ref)
+        self.assertIsNone(event.provider_state)
+        self.assertEqual(event.artifacts, ())
+
+    def test_ingress_rejects_wrong_provider_identity_without_attribution(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        wrong = ProviderObservation(
+            provider_id="other_provider",
+            provider_ref="other:returned-ref",
+            state=ProviderState.SUCCEEDED,
+            detail_code="other_succeeded",
+            exit_code=0,
+        )
+
+        unknown = self.adapter.ingest_observation(running.attempt_id, wrong)
+        self.assertEqual(unknown.state, AttemptState.UNKNOWN)
+        event = self.journal.events(running.attempt_id)[-1]
+        self.assertEqual(event.detail_code, "provider_identity_mismatch")
+        self.assertNotEqual(event.provider_ref, wrong.provider_ref)
+        self.assertIsNone(event.provider_state)
+        self.assertEqual(event.artifacts, ())
+
+    def test_new_late_artifact_is_sealed_and_remains_evidence_only(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        terminal = ProviderObservation(
+            provider_id=self.provider.provider_id,
+            provider_ref=f"fake:{running.attempt_id}",
+            state=ProviderState.SUCCEEDED,
+            detail_code="fake_succeeded",
+            exit_code=0,
+        )
+        self.adapter.ingest_observation(running.attempt_id, terminal)
+        late_path = Path(self.adapter.output_directory(running)) / "late.txt"
+        late_path.write_bytes(b"late-evidence\n")
+        late_observation = ProviderObservation(
+            provider_id=self.provider.provider_id,
+            provider_ref=f"fake:{running.attempt_id}",
+            state=ProviderState.FAILED,
+            detail_code="fake_failed_late",
+            exit_code=1,
+            artifacts=(
+                OutputArtifact(
+                    name="late",
+                    path=str(late_path),
+                    sha256=sha256_file(late_path),
+                    size_bytes=late_path.stat().st_size,
+                ),
+            ),
+        )
+
+        current = self.adapter.ingest_observation(running.attempt_id, late_observation)
+        self.assertEqual(current.state, AttemptState.SUCCEEDED)
+        event = self.journal.events(running.attempt_id)[-1]
+        self.assertEqual(event.event_type, "late_result")
+        self.assertTrue(event.evidence_only)
+        self.assertTrue(
+            Path(event.artifacts[0].path).is_relative_to(
+                Path(self.adapter.artifact_store_root)
+            )
+        )
+        self.assertEqual(
+            self.adapter.verify_sealed_artifacts(running.attempt_id, event.artifacts),
+            event.artifacts,
+        )
+        event_count = len(self.journal.events(running.attempt_id))
+        late_path.unlink()
+        Path(self.adapter.output_directory(running)).rmdir()
+        repeated = self.adapter.ingest_observation(running.attempt_id, late_observation)
+        self.assertEqual(repeated.state, AttemptState.SUCCEEDED)
+        self.assertEqual(len(self.journal.events(running.attempt_id)), event_count)
+
+    def test_fenced_terminal_redelivery_is_source_independent(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        provider_path = Path(self.adapter.output_directory(running)) / "result.txt"
+        provider_path.write_bytes(b"fenced-result\n")
+        observation = ProviderObservation(
+            provider_id=self.provider.provider_id,
+            provider_ref=f"fake:{running.attempt_id}",
+            state=ProviderState.SUCCEEDED,
+            detail_code="fake_succeeded",
+            exit_code=0,
+            artifacts=(
+                OutputArtifact(
+                    name="result",
+                    path=str(provider_path),
+                    sha256=sha256_file(provider_path),
+                    size_bytes=provider_path.stat().st_size,
+                ),
+            ),
+        )
+
+        self.provider.cancel = lambda _request: observation
+        fenced = self.adapter.revoke_fence(self.fence.fence_id)[0]
+        self.assertEqual(fenced.state, AttemptState.FENCED)
+        terminal_event = self.journal.events(running.attempt_id)[-1]
+        self.assertTrue(terminal_event.evidence_only)
+        event_count = len(self.journal.events(running.attempt_id))
+        provider_path.unlink()
+        Path(self.adapter.output_directory(running)).rmdir()
+
+        repeated = self.adapter.ingest_observation(running.attempt_id, observation)
+        self.assertEqual(repeated.state, AttemptState.FENCED)
+        self.assertEqual(len(self.journal.events(running.attempt_id)), event_count)
+        self.assertEqual(
+            self.adapter.verify_sealed_artifacts(
+                running.attempt_id,
+                terminal_event.artifacts,
+            ),
+            terminal_event.artifacts,
         )
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -38,7 +39,14 @@ from .card13_contract import (
     validate_card13_attempt_result,
     validate_card13_execution_intent,
 )
-from .card13_lifecycle import Card13Authorization, CoordinationOwner
+from .card13_attempt_reconciliation import WorkstationCard13ReconciliationPort
+from .card13_lifecycle import (
+    Card13Authorization,
+    Card13DispatchAttemptBinding,
+    Card13LifecycleController,
+    Card13Posture,
+    CoordinationOwner,
+)
 from .card13_qualification import (
     AttemptResultObservation,
     Card13QualificationCoordinator,
@@ -66,7 +74,6 @@ class AttemptRuntimeBinding:
     """Explicit non-schema runtime material supplied by the integration owner."""
 
     arm_key: str
-    provider_id: str
     working_directory: str
     prompt_path: str
     output_root: str
@@ -75,23 +82,11 @@ class AttemptRuntimeBinding:
     def __post_init__(self) -> None:
         if not self.arm_key or self.arm_key.count("::") != 1:
             raise ValueError("runtime binding arm_key must use case_id::arm_id")
-        if not self.provider_id:
-            raise ValueError("runtime binding requires an exact provider_id")
         for field in ("working_directory", "prompt_path", "output_root"):
             if not Path(getattr(self, field)).is_absolute():
                 raise ValueError(f"runtime binding {field} must be absolute")
         if not isinstance(self.qualification_scope, QualificationScope):
             raise TypeError("qualification_scope must be Workstation-owned")
-
-
-@dataclass(frozen=True, slots=True)
-class Card13AttemptDispatchBinding:
-    arm_key: str
-    attempt_id: str
-    attempt_chain_id: str
-    attempt_sequence: int
-    intent_binding_sha256: str
-    fence_binding_sha256: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +119,7 @@ class Card13AttemptBridge:
         freeze: DiscoveryFitnessFreeze,
         plan: Card13QualificationPlan,
         authorization: Card13Authorization,
+        lifecycle: Card13LifecycleController,
         dispatch_capability_digest: str,
         intent_documents: Mapping[str, Mapping[str, Any]],
         runtime_bindings: Mapping[str, AttemptRuntimeBinding],
@@ -134,6 +130,17 @@ class Card13AttemptBridge:
             raise TypeError("plan must be a Card13QualificationPlan")
         if type(authorization) is not Card13Authorization:
             raise TypeError("authorization must be a Card13Authorization")
+        if type(lifecycle) is not Card13LifecycleController:
+            raise TypeError("lifecycle must be the durable Card13 lifecycle controller")
+        if lifecycle.authorization != authorization:
+            raise Card13AttemptBridgeError(
+                "lifecycle_authorization_mismatch",
+                "lifecycle controller belongs to another authorization",
+            )
+        if lifecycle.snapshot.posture is not Card13Posture.SHADOW_ACTIVE:
+            raise Card13AttemptBridgeError(
+                "lifecycle_not_active", "lifecycle must be shadow-active before dispatch"
+            )
         if authorization.shadow_epoch.owner is not CoordinationOwner.SHADOW_QUALIFICATION:
             raise Card13AttemptBridgeError(
                 "coordination_epoch_invalid", "authorization has no shadow epoch"
@@ -143,6 +150,7 @@ class Card13AttemptBridge:
         self.freeze = freeze
         self.plan = plan
         self.authorization = authorization
+        self.lifecycle = lifecycle
         self.dispatch_capability_digest = dispatch_capability_digest
         self._validate_process_freeze()
 
@@ -173,13 +181,13 @@ class Card13AttemptBridge:
             self._intents[arm.arm_key] = validated.value
             self._runtime[arm.arm_key] = runtime
 
-        self._dispatches: dict[str, Card13AttemptDispatchBinding] = {}
+        self._dispatches: dict[str, Card13DispatchAttemptBinding] = {}
         self._receipts: dict[str, DispatchReceipt] = {}
         self._fences: dict[str, ExecutionFence] = {}
         self._retry_attempt_ids: set[str] = set()
 
     @property
-    def dispatch_bindings(self) -> tuple[Card13AttemptDispatchBinding, ...]:
+    def dispatch_bindings(self) -> tuple[Card13DispatchAttemptBinding, ...]:
         """Immutable plan-order bindings for harness collection/readback."""
 
         return tuple(
@@ -217,6 +225,7 @@ class Card13AttemptBridge:
                         "attempt_id": item.attempt_id,
                         "attempt_chain_id": item.attempt_chain_id,
                         "attempt_sequence": item.attempt_sequence,
+                        "fence_id": item.fence_id,
                         "intent_binding_sha256": item.intent_binding_sha256,
                         "fence_binding_sha256": item.fence_binding_sha256,
                     }
@@ -234,6 +243,7 @@ class Card13AttemptBridge:
         arm: MissionSupportArm,
         *,
         authorization_capability_digest: str,
+        now: datetime,
     ) -> DispatchReceipt:
         if authorization_capability_digest != self.dispatch_capability_digest:
             raise Card13AttemptBridgeError(
@@ -272,15 +282,27 @@ class Card13AttemptBridge:
             raise Card13AttemptBridgeError(
                 "attempt_not_prepared", "primary Attempt did not persist before launch"
             )
-        record = self.attempt_adapter.dispatch(prepared.attempt_id)
-        binding = Card13AttemptDispatchBinding(
+        binding = Card13DispatchAttemptBinding(
             arm_key=arm.arm_key,
-            attempt_id=record.attempt_id,
-            attempt_chain_id=record.chain_id,
-            attempt_sequence=record.attempt_sequence,
-            intent_binding_sha256=record.intent.binding_digest,
+            attempt_id=prepared.attempt_id,
+            attempt_chain_id=prepared.chain_id,
+            attempt_sequence=prepared.attempt_sequence,
+            fence_id=fence.fence_id,
+            intent_binding_sha256=prepared.intent.binding_digest,
             fence_binding_sha256=fence.binding_digest,
         )
+        self.lifecycle.record_dispatch_binding(binding, now=now)
+        record = self.attempt_adapter.dispatch(prepared.attempt_id)
+        if (
+            record.attempt_id != binding.attempt_id
+            or record.chain_id != binding.attempt_chain_id
+            or record.attempt_sequence != binding.attempt_sequence
+            or record.intent.binding_digest != binding.intent_binding_sha256
+        ):
+            raise Card13AttemptBridgeError(
+                "provider_attempt_identity_mismatch",
+                "provider dispatch changed the durably bound primary Attempt",
+            )
         provider_reference_digest = _digest(
             {
                 "attempt_id": record.attempt_id,
@@ -299,6 +321,30 @@ class Card13AttemptBridge:
         self._receipts[arm.arm_key] = receipt
         self._fences[arm.arm_key] = fence
         return receipt
+
+    def abort_dispatch(self, *, reason: str, now: datetime) -> bool:
+        """Fence the complete frozen provider lane after any partial dispatch."""
+
+        fences: dict[str, ExecutionFence] = {}
+        for arm in self.plan.arms:
+            fence = self._derive_fence(self._derive_attempt_intent(arm))
+            existing = fences.setdefault(fence.fence_id, fence)
+            if existing.binding_digest != fence.binding_digest:
+                raise Card13AttemptBridgeError(
+                    "provider_fence_collision",
+                    "frozen arms derive conflicting provider fences",
+                )
+        provider = WorkstationCard13ReconciliationPort(
+            attempt_adapter=self.attempt_adapter,
+            authorization=self.authorization,
+            provider_fences=tuple(fences.values()),
+            dispatch_bindings=self.lifecycle.snapshot.dispatch_bindings,
+        )
+        return self.lifecycle.abort_dispatch(
+            provider=provider,
+            reason=reason,
+            now=now,
+        )
 
     def ingest_eligible_result(
         self,
@@ -353,11 +399,15 @@ class Card13AttemptBridge:
                 None,
                 evidence,
             )
+        verified_artifacts = self.attempt_adapter.verify_sealed_artifacts(
+            attempt_id,
+            terminal_event.artifacts,
+        )
         output_digest = workstation_sha256(
             workstation_json_bytes(
                 {
                     "schema": "wc.research_attempt_semantic_output.v1",
-                    "artifacts": [item.as_dict() for item in terminal_event.artifacts],
+                    "artifacts": [item.as_dict() for item in verified_artifacts],
                 }
             )
         )
@@ -430,6 +480,7 @@ class Card13AttemptBridge:
             scope.qualification_plan_digest != self.plan.plan_digest
             or scope.configuration_digest != configuration["configuration_sha256"]
             or scope.source_commit != configuration["source_commit"]
+            or scope.provider_id != configuration["provider_id"]
             or scope.provider_profile != configuration["provider_profile"]
             or tuple(scope.arm_keys) != tuple(self.plan.arm_keys)
         ):
@@ -462,6 +513,7 @@ class Card13AttemptBridge:
             "manifest_sha256": manifest["manifest_sha256"],
             "source_commit": configuration["source_commit"],
             "source_tree_sha256": configuration["source_tree_sha256"],
+            "provider_id": configuration["provider_id"],
             "provider_profile": configuration["provider_profile"],
             "model_profile": configuration["model_profile"],
             "network_policy": configuration["network_policy"],
@@ -534,7 +586,7 @@ class Card13AttemptBridge:
             authorization_digest=self.authorization.authorization_digest,
             source_commit=document["source_commit"],
             source_digest=document["source_tree_sha256"],
-            provider_id=runtime.provider_id,
+            provider_id=document["provider_id"],
             provider_profile=document["provider_profile"],
             model_profile=document["model_profile"],
             sandbox_policy=SandboxPolicy(document["sandbox_policy"]),
@@ -627,6 +679,7 @@ class Card13AttemptBridge:
                 "coordination_epoch": intent["coordination_epoch"],
                 "authorization_sha256": intent["authorization_sha256"],
                 "provider_fence_sha256": fence.binding_digest,
+                "provider_id": intent["provider_id"],
                 "provider_attempt_ref": terminal_event.provider_ref or record.provider_ref,
                 "lifecycle": lifecycle,
                 "terminal": True,

@@ -7,12 +7,14 @@
 This document describes the package behavior implemented for inactive Research
 Workspace Cards 1-10, the separately versioned pre-Card-11 prerequisites
 P11-A through P11-G, Card 11's disposable-root path, and the completed bounded
-C11-H observer bootstrap. Every qualification target used caller-supplied
-disposable roots; the separate C11-H operation resolved and retained its
-deterministic live root internally. These paths do not activate a Mission,
-dispatch an Attempt,
-contact a provider, mutate Campaign v4 or `research_state.json`, run a
-benchmark, decide Admission, publish, or change mathematical status.
+C11-H observer bootstrap, plus Card 13 A-F's dedicated disposable/nonsecret
+qualification mode. Every qualification target uses caller-supplied disposable
+roots; the separate C11-H operation resolved and retained its deterministic live
+root internally. Cards 1-11 dispatch no Attempt and contact no provider. Card 13
+A-F dispatches only proof-neutral nonsecret Attempts through the Workstation-
+owned adapter and current fake provider. None of these paths activates Mission
+coordination, mutates Campaign v4 or `research_state.json`, decides Admission,
+publishes, or changes mathematical status.
 
 Cards 1-10 are
 [qualified only at the inactive, disposable-root scope](../../Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md)
@@ -37,7 +39,8 @@ unqualified. C11-H separately completed its sole task-explicit, zero-retry live
 operation at exact pushed source
 `0000000000000000000000000000000000000000` after fresh exact-source C11-G
 qualification. The retained root is quiesced, authority is consumed, and Cards
-12-16 remain unauthorized.
+12-16 receive no C11-H authority. Card 13 A-F is implemented separately; it
+does not widen any earlier receipt or authorize C13-G or Card 14.
 
 ## State and writer behavior
 
@@ -308,6 +311,56 @@ dangling start prevents another start in the same cohort. Closeout validation
 reconstructs that exact journal plus the actual retained roots and operation
 files; it does not trust caller-written attempt, receipt, snapshot, or retention
 claims.
+
+## Card 13 A-F nonsecret behavior
+
+Card 13 A-F creates one dedicated
+`card13_nonsecret_qualification` WorkspaceStore only on a caller-owned
+disposable root. It freezes one exact source/configuration/manifest/corpus/arm
+set, then uses a front-loaded authorization and restrictive descendants to move
+from the incumbent Campaign premise into a shadow-qualification epoch. The
+canonical store-backed lifecycle is restart-durable, accepts exact replay,
+rejects stale or divergent transitions, and never creates Mission
+authorization or a Strategy transition.
+
+The Mathematical Research `Card13AttemptBridge` validates each `mission_support`
+arm against its exact intent, source, configuration, manifest, packet, runtime,
+provider profile, and fence before calling the Workstation-owned adapter. The
+adapter owns the append-only journal, stable Attempt identity, source
+verification, provider calls, terminal artifact sealing, rehash readback,
+cancellation, and raw lifecycle. The bridge accepts only `NONSECRET`; the
+integrated run uses 16 Attempts and admits one sealed output card and one sealed
+worker-evidence artifact from each.
+
+The coordinator persists canonical qualification Evidence through the existing
+owner: preselection, output, and post-disposition are revisions one through
+three for each of 16 arm Evidence identities, and each of eight cases has one
+barrier Evidence identity. The resulting 48 plus eight references are the
+complete arm/barrier set. The coordinator returns separate categorical
+findings; hard safety cannot compensate for missing mandatory capability, and
+there is no score, winner, successor selection, Strategy mutation, or proof
+effect.
+
+Restrictive pause/stop/narrow/revoke first persists a zero-launch lifecycle head
+and the existing OPERATOR class-D diagnostic before provider fencing. A
+nonclear current-fence reconciliation persists the existing A2 alert, inert
+task-only delivery intent, and hold. Restart restores the exact head; a clear
+reconciliation resolves A2 durably; recovery finalization does not repeat a
+provider effect; and explicit failback establishes a new Campaign epoch without
+auto-resume. The paired operator builder accepts exact same-revision research-
+control and operator-control snapshots, exposes lifecycle state in Now, filters
+class D from Attention, shows unresolved A2 as urgent, removes resolved A2, and
+authorizes no external delivery.
+
+The ordinary C13-F harness uses public/synthetic cases, fake source/provider/
+custody surfaces, and therefore ends with historical and mandatory-capability
+findings inconclusive and `software_qualified_restricted_blocked`. The
+implemented eight-step `WORKSPACE-CARD13-NONSECRET` target first requires a
+clean checkout whose HEAD, local `origin/building`, and remote building ref are
+one commit, then uses Git-tree source verification for all 16 fake-provider
+Attempts. It retains unauthenticated fake custody and all effects `none`. The
+target is pending its required exact-source execution; no A-F receipt exists,
+C13-G is blocked, and Card 14 is unauthorized.
 
 ## Observability behavior
 

@@ -182,6 +182,67 @@ the existing inactive alert owner.
 Cards 1-10 carry no live activation or mathematical authority. Cards 11 and
 later require their separate human gates; P11 does not weaken that boundary.
 
+## Card 13 A-F package contract
+
+C13-A adds closed schemas for Discovery-Fitness configuration, manifest,
+custody attestation, qualification receipt, and version-two research Session
+intent and Attempt-result envelopes. The original version-one intent/result
+schemas remain unchanged. Configuration and manifest digests are recomputed
+from canonical JSON and frozen together; every process-relevant change creates
+a successor configuration rather than a retry.
+
+The corpus contract requires exactly eight cases: one historical and one
+blinded case for each of the four decision classes, with at least three non-RH
+families across the blinded cases, at least two plausible actions per case, and
+one immutable reserve order. `corpus_content_digest` binds the configuration-
+independent content/index; `corpus_digest` additionally binds the exact
+configuration. Historical as-of and later-outcome material have separate
+digests. Packet and role/exposure validation prevent restricted-master,
+identity-locator, secret, and incompatible-role leakage.
+
+C13-B's concrete provider and Attempt journal remain owned by Workstation
+Control. The Mathematical Research `Card13AttemptBridge` validates exact
+configuration, manifest, semantic intent, arm, packet-file, source, resource,
+network, runtime, and provider-fence bindings before submitting an Attempt. The
+bridge currently accepts only `QualificationScope.NONSECRET`; `RESTRICTED` is a
+hard refusal, not a supported mode or a configuration flag.
+
+C13-C and C13-D provide one front-loaded, expiring authorization; separate
+Campaign and shadow-qualification coordination epochs; restrictive descendant
+capabilities; a canonical WorkspaceStore-backed lifecycle; exact replay;
+provider-fence reconciliation; complete-arm submission; monotone canonical
+qualification seals; and separate categorical readback dimensions. One
+integrated run must expose exactly 48 arm-stage Evidence references--three
+revisions for each of 16 arms--plus eight case-barrier Evidence references.
+Terminal Attempt admission must match the Workstation-sealed output-card and
+worker-evidence artifact identities, digests, and sizes. These contracts cannot
+activate Mission, select a successor, mutate Strategy, admit, promote, refute,
+publish, or write canonical mathematics.
+
+Restrictive lifecycle control composes with the existing OPERATOR rows rather
+than defining a Card-13 alert mechanism. Class D records the durable restrictive
+diagnostic and owns no hold. Nonclear reconciliation uses the existing A2 alert,
+inert task-only delivery intent, and exact hold; only a clear current-fence
+reconciliation may resolve it. The paired operator builder accepts only exact
+store-issued research-control and operator-control snapshots whose project,
+commit, root, canonical authority, current writer, and writer high-water fields
+all agree. It renders only task-local Now and Attention and has no external-
+delivery, Mission, proof, or public authority.
+
+Custody-attestation schema validation proves document shape only. Authenticity
+requires an injected external verifier, and reveal/adjudication additionally
+bind the exact barrier and canonical payload digest. A verifier's boolean claim
+cannot float free of those bindings. The C13-F fake verifier explicitly has
+`externally_authenticated = false`; therefore its valid terminal contract is
+`card13_status = software_qualified_restricted_blocked`, `decision =
+restricted_gate_unavailable`, custody/blinded capability unavailable, Mission
+inactive, and every effect `none`. This contract does not satisfy C13-G, and no
+accepted Card-13 A-F receipt exists. The implemented exact-source target may
+replace only the fake source verifier with the Git-tree verifier after proving
+one clean pushed `origin/building` commit; its provider and custody remain fake
+and unauthenticated, and it cannot claim qualification until that target runs
+successfully at its exact source.
+
 ## Claim contract
 
 Every claim records:

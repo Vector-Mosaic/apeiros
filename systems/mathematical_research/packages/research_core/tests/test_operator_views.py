@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from research_core.operator_views import (  # noqa: E402
     TaskPresentationPacket,
     ViewKind,
     build_attention_view,
+    build_card13_task_presentation_from_store_snapshots,
     build_closeout_view,
     build_digest_view,
     build_drilldown_view,
@@ -38,7 +40,26 @@ from research_core.operator_views import (  # noqa: E402
     build_task_presentation_from_control_snapshot,
     refresh_view_freshness,
 )
+from research_core.card13_contract import Card13ContractDocument  # noqa: E402
+from research_core.card13_lifecycle import (  # noqa: E402
+    AttemptLifecycle,
+    AttemptObservation,
+    Card13Action,
+    Card13AuthorizationScope,
+    Card13LifecycleController,
+    Card13LifecycleWorkspacePort,
+    Card13Posture,
+    CoordinationDispatchScope,
+    CoordinationOwner,
+    ProviderReconciliation,
+    SemanticCoordinationEpoch,
+    build_card13_authorization,
+    issue_card13_hold_resolution_source,
+    issue_card13_reconciliation_alert_source,
+    issue_card13_restrictive_alert_source,
+)
 from research_core.json_support import canonical_json_bytes  # noqa: E402
+from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_store import (  # noqa: E402
     AuxiliaryTable,
@@ -46,6 +67,8 @@ from research_core.workspace_store import (  # noqa: E402
     RevisionCommandFamily,
     WorkspaceIntegrityError,
     WorkspaceStore,
+    _issue_operator_control_snapshot,
+    _issue_research_control_store_snapshot,
     _issue_revision_command_authority,
 )
 from research_core.workspace_commands import (  # noqa: E402
@@ -69,6 +92,7 @@ DIGEST_B = "b" * 64
 SOURCE = SourceRevisionBinding("project:rh", 9, 2, DIGEST_A, DIGEST_B)
 NOW = "2026-08-04T18:00:00Z"
 EMPTY_RESOURCES = ResourceSummary(())
+CARD13_INSTANT = datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc)
 GOLDEN_FIRST_SCREEN = (
     PACKAGE_ROOT / "tests" / "fixtures" / "research_workspace" / "operator_first_screen_golden.json"
 )
@@ -100,6 +124,439 @@ def alert(alert_class: AlertClass, suffix: str, scope: tuple[str, ...] | None = 
 
 
 class OperatorViewTests(unittest.TestCase):
+    @staticmethod
+    def _digest(label: str) -> str:
+        return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+    def _card13_pre_alert_snapshot(self, root: Path):
+        campaign = SemanticCoordinationEpoch(
+            epoch_id="epoch.campaign.view.41",
+            sequence=41,
+            owner=CoordinationOwner.CAMPAIGN,
+            dispatch_scope=CoordinationDispatchScope.CAMPAIGN_INCUMBENT,
+        )
+        shadow = SemanticCoordinationEpoch(
+            epoch_id="epoch.card13.view.42",
+            sequence=42,
+            owner=CoordinationOwner.SHADOW_QUALIFICATION,
+            dispatch_scope=(
+                CoordinationDispatchScope.CARD13_PREREGISTERED_ARMS_ONLY
+            ),
+            predecessor_epoch_id=campaign.epoch_id,
+        )
+        budget = {"max_cost_usd": 0}
+        scope = Card13AuthorizationScope(
+            project_id="project.rh",
+            operation_id="operation.card13.view",
+            source_commit="a" * 40,
+            configuration_digest=self._digest("card13-view-configuration"),
+            qualification_plan_digest=self._digest("card13-view-plan"),
+            provider_id="fake_provider",
+            provider_profile="fake-provider.v1",
+            budget_digest=hashlib.sha256(canonical_json_bytes(budget)).hexdigest(),
+            arm_keys=("case.one::arm.a", "case.one::arm.b"),
+        )
+        authorization = build_card13_authorization(
+            authorization_id="authorization.card13.view",
+            task_authorization_ref="task.card13.view",
+            scope=scope,
+            campaign_epoch=campaign,
+            shadow_epoch=shadow,
+            issued_at=CARD13_INSTANT,
+            expires_at=CARD13_INSTANT + timedelta(hours=4),
+        )
+        configuration_document = {
+            "configuration_sha256": scope.configuration_digest,
+            "source_commit": scope.source_commit,
+            "source_tree_sha256": self._digest("card13-view-source-tree"),
+            "campaign_observation_sha256": self._digest(
+                "card13-view-campaign-observation"
+            ),
+            "provider_id": scope.provider_id,
+            "provider_profile": scope.provider_profile,
+            "network_policy": "denied",
+            "network_allowlist": [],
+            "budget_profile": budget,
+            "no_effects": {
+                "canonical": "none",
+                "mathematical": "none",
+                "strategy": "none",
+                "public": "none",
+                "mission_coordination": "inactive",
+            },
+        }
+        configuration = Card13ContractDocument(
+            document=configuration_document,
+            digest_sha256=hashlib.sha256(
+                canonical_json_bytes(configuration_document)
+            ).hexdigest(),
+        )
+        store, lease = WorkspaceStore.initialize_card13_nonsecret_qualification(
+            WorkspacePaths.from_root(root / "workspace"),
+            project_id=scope.project_id,
+            canonical_authority={"source_class": "card13-operator-view-test"},
+            actor="card13-view-coordinator",
+            authorization=authorization,
+            configuration=configuration,
+            clock=lambda: CARD13_INSTANT.isoformat().replace("+00:00", "Z"),
+        )
+        port = Card13LifecycleWorkspacePort(
+            store=store,
+            lease=lease,
+            actor="card13-view-coordinator",
+            operation_id=scope.operation_id,
+            authorization_digest=authorization.authorization_digest,
+        )
+        controller = Card13LifecycleController.bootstrap(
+            authorization,
+            now=CARD13_INSTANT,
+            checkpoint_store=port,
+        )
+        activation = controller.derive_descendant(
+            capability_id="capability.card13.view.activate",
+            action=Card13Action.ACTIVATE_SHADOW,
+            arm_keys=scope.arm_keys,
+            issued_at=CARD13_INSTANT,
+            expires_at=CARD13_INSTANT + timedelta(hours=3),
+        )
+        controller.activate_shadow(activation, now=CARD13_INSTANT)
+        pause = controller.derive_descendant(
+            capability_id="capability.card13.view.pause",
+            action=Card13Action.PAUSE,
+            arm_keys=scope.arm_keys,
+            issued_at=CARD13_INSTANT,
+            expires_at=CARD13_INSTANT + timedelta(hours=3),
+        )
+        consumed = controller._consume(  # noqa: SLF001 - exact pre-D fault boundary
+            pause,
+            expected_action=Card13Action.PAUSE,
+            now=CARD13_INSTANT,
+        )
+        # Persist the crash-safe fence checkpoint but deliberately stop before
+        # the separate class-D alert transaction.
+        controller._begin_fence(  # noqa: SLF001 - exact pre-D fault boundary
+            reason="pause",
+            target=Card13Posture.PAUSED,
+            capability=pause,
+            consumed_capability_digests=consumed,
+            now=CARD13_INSTANT,
+        )
+        return (
+            store,
+            lease,
+            authorization,
+            port,
+            controller,
+            store.read_research_control_snapshot(),
+        )
+
+    @staticmethod
+    def _reissue_card13_research_snapshot(snapshot, **lifecycle_updates):
+        """Issue a presentation-layer fixture without bypassing production reads.
+
+        The lifecycle/store suites own transition persistence.  This focused
+        view test changes only the already-validated head packet so it can
+        exercise the post-D and impossible-marker presentation branches.
+        """
+
+        heads = [deep_thaw(item) for item in snapshot.card13_lifecycle_heads]
+        lifecycle = heads[0]["snapshot"]
+        lifecycle.update(lifecycle_updates)
+        heads[0]["snapshot_sha256"] = hashlib.sha256(
+            canonical_json_bytes(lifecycle)
+        ).hexdigest()
+        heads[0]["record_sha256"] = hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "view_fixture": "card13-lifecycle-head",
+                    "snapshot_sha256": heads[0]["snapshot_sha256"],
+                }
+            )
+        ).hexdigest()
+        return _issue_research_control_store_snapshot(
+            project_id=snapshot.project_id,
+            project_commit=snapshot.project_commit,
+            root_digest=snapshot.root_digest,
+            canonical_authority_digest=snapshot.canonical_authority_digest,
+            current_writer_epoch=snapshot.current_writer_epoch,
+            writer_epoch_high_watermark=snapshot.writer_epoch_high_watermark,
+            mission_bundle_sha256=snapshot.mission_bundle_sha256,
+            card13_lifecycle_heads=tuple(heads),
+            card13_shadow_activation_quiescent=(
+                snapshot.card13_shadow_activation_quiescent
+            ),
+            effective_coordination_owner=snapshot.effective_coordination_owner,
+            source_snapshot=snapshot.source_snapshot,
+            projection=snapshot.projection,
+            adapter_state=snapshot.adapter_state,
+            mathematical_effect=snapshot.mathematical_effect,
+        )
+
+    def test_card13_paired_view_exposes_restrictive_state_and_persisted_attention(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store, lease, authorization, port, controller, pre_alert = (
+                self._card13_pre_alert_snapshot(Path(temporary))
+            )
+            proof_status = ProofStatusBinding(
+                RHProofStatus.INCOMPLETE,
+                pre_alert.canonical_authority_digest,
+            )
+            pre_packet = build_card13_task_presentation_from_store_snapshots(
+                research_control_snapshot=pre_alert,
+                operator_control_snapshot=store.read_operator_control_snapshot(),
+                generated_at=NOW,
+                proof_status=proof_status,
+            )
+            pre_control = pre_packet.views[0].payload["card13_control"]
+            self.assertEqual(pre_control["operation_id"], "operation.card13.view")
+            self.assertEqual(pre_control["posture"], "recovery_blocked")
+            self.assertEqual(
+                pre_control["state_sequence"], controller.snapshot.state_sequence
+            )
+            self.assertFalse(pre_control["launch_allowed"])
+            self.assertEqual(pre_control["pending_reason"], "pause")
+            self.assertEqual(pre_control["provider_fence_generation"], 1)
+            self.assertFalse(pre_control["revoked"])
+            self.assertEqual(pre_control["allowed_arm_count"], 2)
+            self.assertEqual(pre_control["dispatched_arm_count"], 0)
+            self.assertEqual(
+                pre_control["effective_coordination_owner"],
+                "card13_shadow_qualification",
+            )
+            self.assertTrue(pre_control["restrictive_alert_required"])
+            self.assertFalse(pre_control["restrictive_alert_durable"])
+            self.assertEqual(pre_packet.channel, "task_only")
+            self.assertFalse(pre_packet.external_delivery_authorized)
+
+            required_digest = (
+                controller.snapshot.required_restrictive_alert_bundle_digest
+            )
+            self.assertIsNotNone(required_digest)
+            restrictive_source = issue_card13_restrictive_alert_source(
+                authorization=authorization,
+                checkpoint=port.load(),
+                writer_epoch=lease.epoch,
+            )
+            store.persist_card13_lifecycle_alert(
+                lease=lease,
+                source=restrictive_source,
+                actor="card13-view-coordinator",
+            )
+            controller._commit(  # noqa: SLF001 - exact post-D marker boundary
+                replace(
+                    controller.snapshot,
+                    persisted_restrictive_alert_bundle_digest=required_digest,
+                ),
+                transition="restrictive_alert_persisted:" + required_digest,
+                now=CARD13_INSTANT,
+            )
+            nonclear = ProviderReconciliation(
+                operation_id=authorization.scope.operation_id,
+                fence_generation=controller.snapshot.provider_fence_generation,
+                attempts=(
+                    AttemptObservation(
+                        attempt_id="attempt.card13.view.unbound",
+                        arm_key="case.one::arm.a",
+                        lifecycle=AttemptLifecycle.RUNNING,
+                        evidence_only=True,
+                    ),
+                ),
+            )
+            a2_source = issue_card13_reconciliation_alert_source(
+                authorization=authorization,
+                checkpoint=port.load(),
+                writer_epoch=lease.epoch,
+                reconciliation=nonclear,
+            )
+            store.persist_card13_lifecycle_alert(
+                lease=lease,
+                source=a2_source,
+                actor="card13-view-coordinator",
+            )
+            post_alert = store.read_research_control_snapshot()
+            open_operator = store.read_operator_control_snapshot()
+            post_packet = build_card13_task_presentation_from_store_snapshots(
+                research_control_snapshot=post_alert,
+                operator_control_snapshot=open_operator,
+                generated_at=NOW,
+                proof_status=proof_status,
+            )
+            post_control = post_packet.views[0].payload["card13_control"]
+            self.assertTrue(post_control["restrictive_alert_required"])
+            self.assertTrue(post_control["restrictive_alert_durable"])
+            self.assertNotIn(
+                required_digest,
+                canonical_json_bytes(post_packet.to_mapping()).decode("utf-8"),
+            )
+            self.assertIn("D", {item["severity"] for item in open_operator.alerts})
+            attention = post_packet.views[1].payload
+            self.assertEqual(
+                [item["alert_class"] for item in attention["urgent"]],
+                ["A2"],
+            )
+            self.assertNotIn("diagnostic_recorded", str(attention))
+            self.assertEqual(post_packet.channel, "task_only")
+            self.assertFalse(post_packet.external_delivery_authorized)
+
+            reconcile = controller.derive_descendant(
+                capability_id="capability.card13.view.reconcile",
+                action=Card13Action.RECONCILE,
+                arm_keys=controller.snapshot.allowed_arm_keys,
+                issued_at=CARD13_INSTANT,
+                expires_at=CARD13_INSTANT + timedelta(hours=3),
+            )
+            consumed = controller._consume(  # noqa: SLF001 - resolution seam
+                reconcile,
+                expected_action=Card13Action.RECONCILE,
+                now=CARD13_INSTANT,
+            )
+            controller._commit(  # noqa: SLF001 - resolution authorization seam
+                replace(
+                    controller.snapshot,
+                    consumed_capability_digests=consumed,
+                    reconciliation_authorization_capability_digest=(
+                        reconcile.capability_digest
+                    ),
+                ),
+                transition="provider_reconcile_authorized",
+                capability=reconcile,
+                now=CARD13_INSTANT,
+            )
+            resolution_source = issue_card13_hold_resolution_source(
+                authorization=authorization,
+                checkpoint=port.load(),
+                writer_epoch=lease.epoch,
+                reconciliation=ProviderReconciliation(
+                    operation_id=authorization.scope.operation_id,
+                    fence_generation=controller.snapshot.provider_fence_generation,
+                    attempts=(
+                        AttemptObservation(
+                            attempt_id="attempt.card13.view.unbound",
+                            arm_key="case.one::arm.a",
+                            lifecycle=AttemptLifecycle.FENCED,
+                            evidence_only=True,
+                        ),
+                    ),
+                ),
+                alert_id=a2_source.bundle.event.alert_id,
+                hold_id=a2_source.bundle.hold.hold_id,
+                target_scope=a2_source.bundle.hold.scope,
+                closure_digest=a2_source.bundle.hold.closure_digest,
+            )
+            store.resolve_card13_lifecycle_a2_hold(
+                lease=lease,
+                source=resolution_source,
+                actor="card13-view-coordinator",
+            )
+            resolved_research = store.read_research_control_snapshot()
+            resolved_packet = build_card13_task_presentation_from_store_snapshots(
+                research_control_snapshot=resolved_research,
+                operator_control_snapshot=store.read_operator_control_snapshot(),
+                generated_at=NOW,
+                proof_status=proof_status,
+            )
+            self.assertEqual(resolved_packet.views[1].payload["urgent"], ())
+            self.assertEqual(resolved_packet.views[1].payload["unbatched"], ())
+
+    def test_card13_paired_view_rejects_every_store_revision_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store, _lease, _authorization, _port, _controller, research = (
+                self._card13_pre_alert_snapshot(Path(temporary))
+            )
+            operator = store.read_operator_control_snapshot()
+            proof_status = ProofStatusBinding(
+                RHProofStatus.INCOMPLETE,
+                research.canonical_authority_digest,
+            )
+            mismatch_values = {
+                "project_id": "project.rh.other",
+                "project_commit": operator.project_commit + 1,
+                "root_digest": "0" * 64,
+                "canonical_authority_digest": "1" * 64,
+                "current_writer_epoch": None,
+                "writer_epoch_high_watermark": (
+                    operator.writer_epoch_high_watermark + 1
+                ),
+            }
+            for field_name, changed_value in mismatch_values.items():
+                values = deep_thaw(operator.to_mapping())
+                values[field_name] = changed_value
+                changed = _issue_operator_control_snapshot(**values)
+                with self.subTest(field_name=field_name), self.assertRaisesRegex(
+                    ValueError,
+                    field_name,
+                ):
+                    build_card13_task_presentation_from_store_snapshots(
+                        research_control_snapshot=research,
+                        operator_control_snapshot=changed,
+                        generated_at=NOW,
+                        proof_status=proof_status,
+                    )
+
+    def test_card13_paired_view_requires_one_head_and_valid_alert_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store, _lease, _authorization, _port, controller, research = (
+                self._card13_pre_alert_snapshot(Path(temporary))
+            )
+            proof_status = ProofStatusBinding(
+                RHProofStatus.INCOMPLETE,
+                research.canonical_authority_digest,
+            )
+            operator = store.read_operator_control_snapshot()
+            no_head = _issue_research_control_store_snapshot(
+                project_id=research.project_id,
+                project_commit=research.project_commit,
+                root_digest=research.root_digest,
+                canonical_authority_digest=research.canonical_authority_digest,
+                current_writer_epoch=research.current_writer_epoch,
+                writer_epoch_high_watermark=research.writer_epoch_high_watermark,
+                mission_bundle_sha256=research.mission_bundle_sha256,
+                card13_lifecycle_heads=(),
+                card13_shadow_activation_quiescent=True,
+                effective_coordination_owner="card13_nonsecret_campaign_premise",
+                source_snapshot=research.source_snapshot,
+                projection=research.projection,
+                adapter_state=research.adapter_state,
+                mathematical_effect=research.mathematical_effect,
+            )
+            with self.assertRaisesRegex(ValueError, "one exact lifecycle head"):
+                build_card13_task_presentation_from_store_snapshots(
+                    research_control_snapshot=no_head,
+                    operator_control_snapshot=operator,
+                    generated_at=NOW,
+                    proof_status=proof_status,
+                )
+
+            required_digest = (
+                controller.snapshot.required_restrictive_alert_bundle_digest
+            )
+            self.assertIsNotNone(required_digest)
+            impossible_durable = self._reissue_card13_research_snapshot(
+                research,
+                required_restrictive_alert_bundle_digest=None,
+                persisted_restrictive_alert_bundle_digest=required_digest,
+            )
+            with self.assertRaisesRegex(ValueError, "marker is impossible"):
+                build_card13_task_presentation_from_store_snapshots(
+                    research_control_snapshot=impossible_durable,
+                    operator_control_snapshot=operator,
+                    generated_at=NOW,
+                    proof_status=proof_status,
+                )
+            impossible_pending = self._reissue_card13_research_snapshot(
+                research,
+                pending_fence_reason=None,
+            )
+            with self.assertRaisesRegex(ValueError, "pending state disagree"):
+                build_card13_task_presentation_from_store_snapshots(
+                    research_control_snapshot=impossible_pending,
+                    operator_control_snapshot=operator,
+                    generated_at=NOW,
+                    proof_status=proof_status,
+                )
+
     def test_golden_first_screen_answers_all_locked_operator_questions(self) -> None:
         expected = json.loads(GOLDEN_FIRST_SCREEN.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as temporary:

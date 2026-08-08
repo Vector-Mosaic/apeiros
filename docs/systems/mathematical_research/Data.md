@@ -172,6 +172,55 @@ or mismatched parent cannot mint or validate a leaf. Failed setup removes
 partial request artifacts, while authenticated terminal, revocation, issuance,
 consumption, and failed-operation evidence remain retained.
 
+Card 13 A-F add immutable proof-neutral values inside the existing package
+boundary; they do not add a database, benchmark ledger, master store, or second
+mathematical authority. A frozen configuration and manifest bind the exact
+source, profiles, tools/network ceilings, budget, case and arm set, reserve
+order, reporting contract, and no-effect assertions. The exact corpus carries
+two distinct digests:
+
+- `corpus_content_digest` identifies the configuration-independent canonical
+  case/action/material-digest index and immutable reserve order; the
+  configuration schema's `corpus_sha256` binds this value; and
+- `corpus_digest` identifies the complete corpus instance, including the
+  frozen configuration digest. It is preserved separately in arm and Attempt
+  collection evidence and is not interchangeable with the content digest.
+
+Case records contain digests and public/synthetic fixture material only. A
+historical case keeps separate as-of and later-outcome digests; a blinded case
+keeps only opaque restricted-material digests. Worker packets contain one exact
+cutoff digest, eligible actions, budget/output/hygiene digests, and denied
+network/retrieval settings. They reject master, key, rubric, outcome, locator,
+path, URL, secret, and reserved-metadata leakage. Role/exposure plans and arm,
+output, disposition, and barrier seals are immutable values rather than a new
+queue.
+
+Each integrated C13-F run uses 16 Workstation-owned Attempt identities and
+sealed terminal artifact sets. Every set contains one output card and one
+worker-evidence artifact whose name, path, SHA-256, and size are reread before
+Mathematical Research accepts them. The existing Evidence owner persists three
+canonical qualification-seal revisions per arm--preselection, output, and
+post-disposition--and one case-barrier revision per case. The resulting 48 arm
+references plus eight barrier references are unique, immutable Evidence
+references; they are not another qualification ledger.
+
+The canonical Card-13 lifecycle and its transition history are stored inside
+the same disposable WorkspaceStore. Existing OPERATOR tables own class-D
+diagnostics, A2 alerts, inert task-only delivery intents, holds, and hold
+resolutions. Research-control and operator-control snapshots carry the same
+project/commit/root/canonical/writer revision vector and are composed only in a
+derived task view. Neither snapshot stores proof authority.
+
+The ordinary C13-F harness writes only task-owned disposable Attempt-journal
+and fake-provider output data and uses a fake source verifier. The exact-source
+target instead verifies the clean pushed Git commit and tree for all 16 Attempts
+before accepting those same sealed outputs; it still uses a fake provider. Both
+use fake custody documents and synthetic adjudication payloads that are
+explicitly unauthenticated. No restricted master, answer key, rubric,
+decryption material, external credential, or actual holdout content is stored
+in Git, the workspace, CAS, transcript, or fixture. C13-G data does not exist,
+and no Card-13 A-F qualification receipt has been created.
+
 The current RH state includes independently audited primary-source records for
 the raw de Bruijn--Newman PF5 counterexample, the externally audited
 Weyl/Volterra preprint, the KPS Bernstein--Pick implication, and the standard

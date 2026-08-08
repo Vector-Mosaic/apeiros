@@ -8,7 +8,7 @@
     "schema_version", "qualification_id", "qualification_version",
     "configuration_sha256", "source_commit", "source_tree_sha256",
     "canonical_authority_sha256", "campaign_observation_sha256",
-    "process_rules_sha256", "context_profiles", "provider_profile",
+    "process_rules_sha256", "context_profiles", "provider_id", "provider_profile",
     "model_profile", "tool_profile", "network_policy", "budget_profile",
     "strategy_handling_sha256", "review_protocol_sha256", "corpus_sha256",
     "manifest_sha256", "reserve_order", "operator_policy_sha256",
@@ -36,6 +36,7 @@
         }
       }
     },
+    "provider_id": {"$ref": "#/$defs/id"},
     "provider_profile": {"$ref": "#/$defs/nonEmptyString"},
     "model_profile": {"$ref": "#/$defs/nonEmptyString"},
     "tool_profile": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/nonEmptyString"}},
