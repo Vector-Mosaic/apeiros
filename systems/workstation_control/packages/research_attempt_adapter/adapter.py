@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import stat
+import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -17,6 +22,7 @@ from .models import (
     AttemptRecord,
     AttemptState,
     ExecutionFence,
+    OutputArtifact,
     ProviderObservation,
     ProviderState,
     QualificationScope,
@@ -30,6 +36,7 @@ from .source_verifier import SourceVerifier
 
 
 FailureInjector = Callable[[str, AttemptRecord], None]
+_SEALED_ARTIFACT_DIRECTORY = ".research-attempt-sealed"
 
 
 class ResearchAttemptAdapter:
@@ -312,6 +319,10 @@ class ResearchAttemptAdapter:
                         ProviderState.SUCCEEDED,
                         ProviderState.FAILED,
                     }:
+                        observation = self._seal_observation_artifacts(
+                            current,
+                            observation,
+                        )
                         self.journal.append_event(
                             attempt_id=current.attempt_id,
                             operation_key="fenced_terminal_" + observation.state.value,
@@ -371,7 +382,7 @@ class ResearchAttemptAdapter:
                 "provider_identity_mismatch",
                 source + "_unknown",
             )
-        self._validate_artifact_paths(record, observation)
+        observation = self._seal_observation_artifacts(record, observation)
         current = self.journal.get_attempt(record.attempt_id)
         _, fence_active = self.journal.get_fence(current.fence_id)
         if current.state in TERMINAL_STATES or not fence_active:
@@ -416,21 +427,413 @@ class ResearchAttemptAdapter:
         )
         return self.journal.get_attempt(current.attempt_id)
 
-    def _validate_artifact_paths(
+    def _seal_observation_artifacts(
         self,
         record: AttemptRecord,
         observation: ProviderObservation,
-    ) -> None:
-        output_directory = Path(self.output_directory(record)).resolve(strict=False)
+    ) -> ProviderObservation:
+        if not observation.artifacts:
+            return observation
+        output_root = Path(record.intent.output_root)
+        output_directory = output_root / record.attempt_id
+        self._require_directory_without_reparse(
+            output_root,
+            unavailable_code="artifact_output_unavailable",
+        )
+        self._require_directory_without_reparse(
+            output_directory,
+            unavailable_code="artifact_output_unavailable",
+        )
+        try:
+            resolved_output = output_directory.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ContractError(
+                "artifact_output_unavailable",
+                "The exact Attempt output directory is unavailable.",
+            ) from exc
+        sealed_directory = output_directory / _SEALED_ARTIFACT_DIRECTORY
+        self._ensure_sealed_directory(sealed_directory)
+        sealed_artifacts: list[OutputArtifact] = []
         for artifact in observation.artifacts:
-            path = Path(artifact.path).resolve(strict=False)
+            path = Path(artifact.path)
             try:
-                path.relative_to(output_directory)
+                path.relative_to(sealed_directory)
+            except ValueError:
+                pass
+            else:
+                raise ContractError(
+                    "artifact_reserved_path",
+                    "A provider artifact cannot claim the adapter-owned seal namespace.",
+                )
+            try:
+                relative = path.relative_to(output_directory)
             except ValueError as exc:
                 raise ContractError(
                     "artifact_outside_attempt",
                     "A provider artifact path is outside the exact Attempt output directory.",
                 ) from exc
+            if not relative.parts:
+                raise ContractError(
+                    "artifact_not_regular_file",
+                    "A provider artifact must identify one regular file.",
+                )
+            current = output_directory
+            for index, component in enumerate(relative.parts):
+                current /= component
+                details = self._lstat_artifact_path(current)
+                if self._is_link_or_reparse(details):
+                    raise ContractError(
+                        "artifact_link_unsupported",
+                        "Provider artifacts cannot traverse a symlink or reparse point.",
+                    )
+                is_final = index == len(relative.parts) - 1
+                if is_final and not stat.S_ISREG(details.st_mode):
+                    raise ContractError(
+                        "artifact_not_regular_file",
+                        "A provider artifact must identify one regular file.",
+                    )
+                if not is_final and not stat.S_ISDIR(details.st_mode):
+                    raise ContractError(
+                        "artifact_unavailable",
+                        "A provider artifact path component is unavailable.",
+                    )
+            try:
+                path.resolve(strict=True).relative_to(resolved_output)
+            except ValueError as exc:
+                raise ContractError(
+                    "artifact_outside_attempt",
+                    "A provider artifact resolves outside the exact Attempt output directory.",
+                ) from exc
+            except (OSError, RuntimeError) as exc:
+                raise ContractError(
+                    "artifact_unavailable",
+                    "A provider artifact is unavailable.",
+                ) from exc
+            sealed_path = self._seal_artifact(
+                path,
+                sealed_directory,
+                expected_size=artifact.size_bytes,
+                expected_digest=artifact.sha256,
+            )
+            sealed_artifacts.append(
+                OutputArtifact(
+                    name=artifact.name,
+                    path=str(sealed_path),
+                    sha256=artifact.sha256,
+                    size_bytes=artifact.size_bytes,
+                )
+            )
+        return replace(observation, artifacts=tuple(sealed_artifacts))
+
+    @classmethod
+    def _ensure_sealed_directory(cls, path: Path) -> None:
+        try:
+            path.mkdir(mode=0o700, exist_ok=True)
+        except OSError as exc:
+            raise ContractError(
+                "artifact_seal_unavailable",
+                "The adapter-owned artifact seal directory is unavailable.",
+            ) from exc
+        try:
+            cls._require_directory_without_reparse(
+                path,
+                unavailable_code="artifact_seal_unavailable",
+            )
+        except ContractError as exc:
+            if exc.code == "artifact_link_unsupported":
+                raise ContractError(
+                    "artifact_seal_collision",
+                    "The adapter-owned artifact seal path is not a safe directory.",
+                ) from exc
+            raise
+
+    @classmethod
+    def _seal_artifact(
+        cls,
+        source: Path,
+        sealed_directory: Path,
+        *,
+        expected_size: int,
+        expected_digest: str,
+    ) -> Path:
+        final_path = sealed_directory / f"sha256-{expected_digest}.artifact"
+        try:
+            temporary_descriptor, temporary_name = tempfile.mkstemp(
+                prefix=".sealing-",
+                suffix=".tmp",
+                dir=sealed_directory,
+            )
+        except OSError as exc:
+            raise ContractError(
+                "artifact_seal_unavailable",
+                "A temporary artifact seal could not be created.",
+            ) from exc
+        temporary_path = Path(temporary_name)
+        try:
+            owned_descriptor = temporary_descriptor
+            temporary_descriptor = -1
+            cls._copy_verified_artifact(
+                source,
+                owned_descriptor,
+                expected_size=expected_size,
+                expected_digest=expected_digest,
+            )
+            try:
+                os.link(temporary_path, final_path)
+            except FileExistsError:
+                cls._verify_existing_seal(
+                    final_path,
+                    expected_size=expected_size,
+                    expected_digest=expected_digest,
+                )
+            except OSError as exc:
+                raise ContractError(
+                    "artifact_seal_publication_failed",
+                    "The verified artifact seal could not be published atomically.",
+                ) from exc
+            else:
+                try:
+                    cls._verify_artifact_content(
+                        final_path,
+                        expected_size,
+                        expected_digest,
+                    )
+                except ContractError as exc:
+                    try:
+                        final_path.unlink()
+                    except OSError:
+                        pass
+                    raise ContractError(
+                        "artifact_seal_publication_failed",
+                        "The published artifact seal failed verification.",
+                    ) from exc
+            return final_path
+        finally:
+            if temporary_descriptor >= 0:
+                os.close(temporary_descriptor)
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise ContractError(
+                    "artifact_seal_cleanup_failed",
+                    "A temporary artifact seal could not be removed.",
+                ) from exc
+
+    @classmethod
+    def _copy_verified_artifact(
+        cls,
+        source: Path,
+        temporary_descriptor: int,
+        *,
+        expected_size: int,
+        expected_digest: str,
+    ) -> None:
+        before = cls._lstat_artifact_path(source)
+        if cls._is_link_or_reparse(before):
+            raise ContractError(
+                "artifact_link_unsupported",
+                "Provider artifacts cannot be symlinks or reparse points.",
+            )
+        if not stat.S_ISREG(before.st_mode):
+            raise ContractError(
+                "artifact_not_regular_file",
+                "A provider artifact must identify one regular file.",
+            )
+
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(temporary_descriptor, "wb") as sealed_stream:
+            try:
+                source_descriptor = os.open(source, flags)
+            except OSError as exc:
+                raise ContractError(
+                    "artifact_unavailable",
+                    "A provider artifact could not be opened safely.",
+                ) from exc
+            with os.fdopen(source_descriptor, "rb") as source_stream:
+                opened = os.fstat(source_stream.fileno())
+                if cls._is_link_or_reparse(opened) or not stat.S_ISREG(opened.st_mode):
+                    raise ContractError(
+                        "artifact_not_regular_file",
+                        "A provider artifact must remain one regular file.",
+                    )
+                if not cls._same_file_identity(before, opened):
+                    raise ContractError(
+                        "artifact_changed_during_validation",
+                        "A provider artifact changed while it was being validated.",
+                    )
+                if opened.st_size != expected_size:
+                    raise ContractError(
+                        "artifact_size_mismatch",
+                        "A provider artifact size does not match its declared metadata.",
+                    )
+                digest = hashlib.sha256()
+                copied_size = 0
+                for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    sealed_stream.write(chunk)
+                    copied_size += len(chunk)
+                sealed_stream.flush()
+                os.fsync(sealed_stream.fileno())
+
+        after = cls._lstat_artifact_path(source)
+        if (
+            cls._is_link_or_reparse(after)
+            or not stat.S_ISREG(after.st_mode)
+            or not cls._same_file_identity(opened, after)
+            or copied_size != expected_size
+        ):
+            raise ContractError(
+                "artifact_changed_during_validation",
+                "A provider artifact changed while it was being validated.",
+            )
+        if digest.hexdigest() != expected_digest:
+            raise ContractError(
+                "artifact_digest_mismatch",
+                "A provider artifact digest does not match its declared metadata.",
+            )
+
+    @classmethod
+    def _verify_existing_seal(
+        cls,
+        path: Path,
+        *,
+        expected_size: int,
+        expected_digest: str,
+    ) -> None:
+        try:
+            cls._verify_artifact_content(path, expected_size, expected_digest)
+        except ContractError as exc:
+            raise ContractError(
+                "artifact_seal_collision",
+                "Existing content conflicts with the content-addressed artifact seal.",
+            ) from exc
+
+    @classmethod
+    def _require_directory_without_reparse(
+        cls,
+        path: Path,
+        *,
+        unavailable_code: str,
+    ) -> None:
+        try:
+            details = path.lstat()
+        except OSError as exc:
+            raise ContractError(
+                unavailable_code,
+                "The exact Attempt output directory is unavailable.",
+            ) from exc
+        if cls._is_link_or_reparse(details):
+            raise ContractError(
+                "artifact_link_unsupported",
+                "The Attempt output boundary cannot be a symlink or reparse point.",
+            )
+        if not stat.S_ISDIR(details.st_mode):
+            raise ContractError(
+                unavailable_code,
+                "The exact Attempt output directory is unavailable.",
+            )
+
+    @staticmethod
+    def _lstat_artifact_path(path: Path) -> os.stat_result:
+        try:
+            return path.lstat()
+        except OSError as exc:
+            raise ContractError(
+                "artifact_unavailable",
+                "A provider artifact is unavailable.",
+            ) from exc
+
+    @staticmethod
+    def _is_link_or_reparse(details: os.stat_result) -> bool:
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        file_attributes = getattr(details, "st_file_attributes", 0)
+        return stat.S_ISLNK(details.st_mode) or bool(file_attributes & reparse_flag)
+
+    @classmethod
+    def _verify_artifact_content(
+        cls,
+        path: Path,
+        expected_size: int,
+        expected_digest: str,
+    ) -> None:
+        before = cls._lstat_artifact_path(path)
+        if cls._is_link_or_reparse(before):
+            raise ContractError(
+                "artifact_link_unsupported",
+                "Provider artifacts cannot be symlinks or reparse points.",
+            )
+        if not stat.S_ISREG(before.st_mode):
+            raise ContractError(
+                "artifact_not_regular_file",
+                "A provider artifact must identify one regular file.",
+            )
+
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(path, flags)
+        except OSError as exc:
+            raise ContractError(
+                "artifact_unavailable",
+                "A provider artifact could not be opened safely.",
+            ) from exc
+        try:
+            with os.fdopen(descriptor, "rb") as stream:
+                descriptor = -1
+                opened = os.fstat(stream.fileno())
+                if cls._is_link_or_reparse(opened) or not stat.S_ISREG(opened.st_mode):
+                    raise ContractError(
+                        "artifact_not_regular_file",
+                        "A provider artifact must remain one regular file.",
+                    )
+                if not cls._same_file_identity(before, opened):
+                    raise ContractError(
+                        "artifact_changed_during_validation",
+                        "A provider artifact changed while it was being validated.",
+                    )
+                if opened.st_size != expected_size:
+                    raise ContractError(
+                        "artifact_size_mismatch",
+                        "A provider artifact size does not match its declared metadata.",
+                    )
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+
+        after = cls._lstat_artifact_path(path)
+        if (
+            cls._is_link_or_reparse(after)
+            or not stat.S_ISREG(after.st_mode)
+            or not cls._same_file_identity(opened, after)
+            or after.st_size != expected_size
+        ):
+            raise ContractError(
+                "artifact_changed_during_validation",
+                "A provider artifact changed while it was being validated.",
+            )
+        if digest.hexdigest() != expected_digest:
+            raise ContractError(
+                "artifact_digest_mismatch",
+                "A provider artifact digest does not match its declared metadata.",
+            )
+
+    @staticmethod
+    def _same_file_identity(first: os.stat_result, second: os.stat_result) -> bool:
+        return (
+            first.st_dev,
+            first.st_ino,
+            first.st_size,
+            first.st_mtime_ns,
+        ) == (
+            second.st_dev,
+            second.st_ino,
+            second.st_size,
+            second.st_mtime_ns,
+        )
 
     @staticmethod
     def _observation_digest(observation: ProviderObservation) -> str:

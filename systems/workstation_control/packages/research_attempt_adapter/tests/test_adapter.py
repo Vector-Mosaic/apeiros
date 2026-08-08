@@ -598,6 +598,283 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
             self.adapter.reconcile(running.attempt_id)
         self.assertEqual(raised.exception.code, "artifact_outside_attempt")
 
+    def test_nonexistent_forged_artifact_metadata_is_rejected(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        forged = Path(self.adapter.output_directory(running)) / "forged.txt"
+        before = len(self.journal.events(running.attempt_id))
+        self.provider.set_observation(
+            running.attempt_id,
+            ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{running.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                artifacts=(
+                    OutputArtifact(
+                        name="forged",
+                        path=str(forged),
+                        sha256=_digest("a"),
+                        size_bytes=12,
+                    ),
+                ),
+            ),
+        )
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.reconcile(running.attempt_id)
+        self.assertEqual(raised.exception.code, "artifact_unavailable")
+        self.assertEqual(len(self.journal.events(running.attempt_id)), before)
+
+    def test_artifact_wrong_size_is_rejected(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        artifact = Path(self.adapter.output_directory(running)) / "result.txt"
+        artifact.write_text("result\n", encoding="utf-8")
+        self.provider.set_observation(
+            running.attempt_id,
+            ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{running.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                artifacts=(
+                    OutputArtifact(
+                        name="result",
+                        path=str(artifact),
+                        sha256=sha256_file(artifact),
+                        size_bytes=artifact.stat().st_size + 1,
+                    ),
+                ),
+            ),
+        )
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.reconcile(running.attempt_id)
+        self.assertEqual(raised.exception.code, "artifact_size_mismatch")
+
+    def test_artifact_wrong_digest_is_rejected(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        artifact = Path(self.adapter.output_directory(running)) / "result.txt"
+        artifact.write_text("result\n", encoding="utf-8")
+        self.provider.set_observation(
+            running.attempt_id,
+            ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{running.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                artifacts=(
+                    OutputArtifact(
+                        name="result",
+                        path=str(artifact),
+                        sha256=_digest("a"),
+                        size_bytes=artifact.stat().st_size,
+                    ),
+                ),
+            ),
+        )
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.reconcile(running.attempt_id)
+        self.assertEqual(raised.exception.code, "artifact_digest_mismatch")
+
+    def test_valid_artifact_is_content_verified_and_admitted(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        artifact = Path(self.adapter.output_directory(running)) / "result.txt"
+        artifact.write_text("result\n", encoding="utf-8")
+        self.provider.set_observation(
+            running.attempt_id,
+            ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{running.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                artifacts=(
+                    OutputArtifact(
+                        name="result",
+                        path=str(artifact),
+                        sha256=sha256_file(artifact),
+                        size_bytes=artifact.stat().st_size,
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(
+            self.adapter.reconcile(running.attempt_id).state,
+            AttemptState.SUCCEEDED,
+        )
+        admitted = self.journal.events(running.attempt_id)[-1].artifacts
+        self.assertEqual(len(admitted), 1)
+        self.assertEqual(admitted[0].sha256, sha256_file(artifact))
+
+    def test_artifact_symlink_is_rejected_when_supported(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        output = Path(self.adapter.output_directory(running))
+        target = output / "target.txt"
+        target.write_text("target\n", encoding="utf-8")
+        link = output / "link.txt"
+        try:
+            link.symlink_to(target)
+        except (NotImplementedError, OSError) as exc:
+            self.skipTest(f"file symlinks unavailable: {exc}")
+        self.provider.set_observation(
+            running.attempt_id,
+            ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{running.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                artifacts=(
+                    OutputArtifact(
+                        name="link",
+                        path=str(link),
+                        sha256=sha256_file(target),
+                        size_bytes=target.stat().st_size,
+                    ),
+                ),
+            ),
+        )
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.reconcile(running.attempt_id)
+        self.assertEqual(raised.exception.code, "artifact_link_unsupported")
+
+    def test_fence_cancellation_cannot_bypass_artifact_verification(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        forged = Path(self.adapter.output_directory(running)) / "forged.txt"
+
+        def cancel_with_forged_artifact(_request):
+            return ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{running.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                artifacts=(
+                    OutputArtifact(
+                        name="forged",
+                        path=str(forged),
+                        sha256=_digest("a"),
+                        size_bytes=12,
+                    ),
+                ),
+            )
+
+        self.provider.cancel = cancel_with_forged_artifact
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.revoke_fence(self.fence.fence_id)
+        self.assertEqual(raised.exception.code, "artifact_unavailable")
+        self.assertTrue(
+            all(not event.artifacts for event in self.journal.events(running.attempt_id))
+        )
+
+    def test_admitted_artifact_is_sealed_against_provider_path_mutation(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        provider_path = Path(self.adapter.output_directory(running)) / "result.txt"
+        original = b"trusted-result\n"
+        provider_path.write_bytes(original)
+        digest = sha256_file(provider_path)
+        self.provider.set_observation(
+            running.attempt_id,
+            ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{running.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                artifacts=(
+                    OutputArtifact(
+                        name="result",
+                        path=str(provider_path),
+                        sha256=digest,
+                        size_bytes=len(original),
+                    ),
+                ),
+            ),
+        )
+        self.assertEqual(
+            self.adapter.reconcile(running.attempt_id).state,
+            AttemptState.SUCCEEDED,
+        )
+        admitted = self.journal.events(running.attempt_id)[-1].artifacts[0]
+        sealed_path = Path(admitted.path)
+        self.assertNotEqual(sealed_path, provider_path)
+        self.assertEqual(
+            sealed_path.parent.name,
+            ".research-attempt-sealed",
+        )
+        self.assertEqual(admitted.name, "result")
+        self.assertEqual(admitted.sha256, digest)
+        self.assertEqual(admitted.size_bytes, len(original))
+
+        provider_path.unlink()
+        provider_path.write_bytes(b"replacement-result\n")
+        self.assertEqual(sealed_path.read_bytes(), original)
+        self.assertEqual(sha256_file(sealed_path), digest)
+
+    def test_repeated_identical_observation_reuses_seal_idempotently(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        provider_path = Path(self.adapter.output_directory(running)) / "result.txt"
+        provider_path.write_bytes(b"repeatable-result\n")
+        observation = ProviderObservation(
+            provider_id=self.provider.provider_id,
+            provider_ref=f"fake:{running.attempt_id}",
+            state=ProviderState.SUCCEEDED,
+            detail_code="fake_succeeded",
+            artifacts=(
+                OutputArtifact(
+                    name="result",
+                    path=str(provider_path),
+                    sha256=sha256_file(provider_path),
+                    size_bytes=provider_path.stat().st_size,
+                ),
+            ),
+        )
+        self.assertEqual(
+            self.adapter.ingest_observation(running.attempt_id, observation).state,
+            AttemptState.SUCCEEDED,
+        )
+        first_seal = self.journal.events(running.attempt_id)[-1].artifacts[0].path
+
+        self.adapter.ingest_observation(running.attempt_id, observation)
+        events_after_first_repeat = self.journal.events(running.attempt_id)
+        repeated_seal = events_after_first_repeat[-1].artifacts[0].path
+        self.adapter.ingest_observation(running.attempt_id, observation)
+        events_after_second_repeat = self.journal.events(running.attempt_id)
+
+        self.assertEqual(repeated_seal, first_seal)
+        self.assertEqual(len(events_after_second_repeat), len(events_after_first_repeat))
+        self.assertEqual(events_after_second_repeat[-1].event_type, "late_result")
+
+    def test_forged_preexisting_content_addressed_seal_is_rejected(self) -> None:
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        provider_path = Path(self.adapter.output_directory(running)) / "result.txt"
+        provider_path.write_bytes(b"trusted\n")
+        digest = sha256_file(provider_path)
+        sealed_directory = (
+            Path(self.adapter.output_directory(running)) / ".research-attempt-sealed"
+        )
+        sealed_directory.mkdir()
+        forged_seal = sealed_directory / f"sha256-{digest}.artifact"
+        forged_seal.write_bytes(b"forged!\n")
+        self.provider.set_observation(
+            running.attempt_id,
+            ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{running.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                artifacts=(
+                    OutputArtifact(
+                        name="result",
+                        path=str(provider_path),
+                        sha256=digest,
+                        size_bytes=provider_path.stat().st_size,
+                    ),
+                ),
+            ),
+        )
+        with self.assertRaises(ContractError) as raised:
+            self.adapter.reconcile(running.attempt_id)
+        self.assertEqual(raised.exception.code, "artifact_seal_collision")
+        self.assertEqual(forged_seal.read_bytes(), b"forged!\n")
+        self.assertTrue(
+            all(not event.artifacts for event in self.journal.events(running.attempt_id))
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
