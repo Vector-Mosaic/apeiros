@@ -282,6 +282,24 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         self.assertEqual(launch_calls, [])
         self.assertEqual(self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED)
 
+    def test_fake_provider_hard_enforces_restricted_allowlisted_policy(self) -> None:
+        intent = self.make_intent(
+            intent_id="intent.case-a.arm-restricted",
+            arm_id="arm-restricted",
+            qualification_scope=QualificationScope.RESTRICTED,
+            allowed_tools=("python", "read_fixture"),
+            network_policy=NetworkPolicy.ALLOWLISTED,
+            network_allowlist=("sources.example.invalid:443",),
+        )
+        prepared = self.adapter.prepare(intent, fence_id=self.fence.fence_id)
+        running = self.adapter.dispatch(prepared.attempt_id)
+        self.assertEqual(running.state, AttemptState.RUNNING)
+        self.assertEqual(running.intent.network_policy, NetworkPolicy.ALLOWLISTED)
+        self.assertEqual(
+            running.intent.network_allowlist,
+            ("sources.example.invalid:443",),
+        )
+
     def test_nonsecret_scope_allows_honest_unsupported_resource_report(self) -> None:
         self.backend.hard_resource_enforcement = False
         running = self.adapter.dispatch(self.prepare().attempt_id)
