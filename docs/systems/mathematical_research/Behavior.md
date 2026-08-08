@@ -230,20 +230,23 @@ classes--and two frozen Context arms per case. All 16 Attempts dispatch before
 semantic exposure; each terminal Attempt seals one output card and one worker-
 evidence artifact; and deterministic arm seals and case barriers close. The
 ordinary test harness uses a fake source verifier, fake provider, and fake
-custody verifier. Its receipt remains
-`software_qualified_restricted_blocked; restricted_gate_unavailable`, with
-historical and mandatory-capability findings inconclusive and fake custody
-explicitly unauthenticated.
+custody verifier. Its historical, mandatory-capability, and operational
+findings remain inconclusive, so its receipt has status `inconclusive` and
+decision `remain_inconclusive_same_scale`; fake custody remains explicitly
+unauthenticated.
 
-The implemented `WORKSPACE-CARD13-NONSECRET` target adds a fail-before-launch
-preflight requiring a clean repository whose HEAD, local `origin/building`, and
-remote `refs/heads/building` are one commit, then uses Git-tree source
-verification for all 16 Attempts. It deliberately keeps the fake provider and
-unauthenticated fake custody. The target has not yet run at its required exact
-clean pushed commit and no A-F qualification receipt is accepted. Neither
-harness creates a restricted master, authenticated custody, blinded-capability
-claim, live Mission, Strategy change, Campaign mutation, canonical write,
-public effect, or mathematical inference.
+The `WORKSPACE-CARD13-NONSECRET` target adds a fail-before-launch preflight
+requiring a clean repository whose HEAD, local `origin/building`, and remote
+`refs/heads/building` are one commit, then uses Git-tree source verification for
+all 16 Attempts. It passed at exact pushed source
+`0000000000000000000000000000000000000000` while deliberately keeping the fake
+provider and unauthenticated fake custody. The
+[accepted receipt](Operations/Receipts/Research_Workspace_Card13_Nonsecret_Qualification_2026-08-08.md)
+binds its `software_qualified_restricted_blocked` terminal only to that
+proof-neutral exact-source software composition. Neither harness creates a
+restricted master, authenticated custody, blinded-capability claim, live
+Mission, Strategy change, Campaign mutation, canonical write, public effect,
+or mathematical inference.
 
 ## Campaign behavior
 

@@ -57,7 +57,8 @@ CLI provider. It therefore cannot execute restricted qualification. It never
 uses Desktop/UI automation or the dangerous sandbox bypass. Unit tests use the
 fake provider or subprocess stubs and never launch real Codex. Mathematical
 Research owns Card-13 semantic qualification; its implemented
-`WORKSPACE-CARD13-NONSECRET` target includes this package's full tests but is
-still pending execution at its required exact clean pushed commit. Nothing in
+`WORKSPACE-CARD13-NONSECRET` target includes this package's full tests and
+passed at exact clean pushed commit
+`0000000000000000000000000000000000000000`. Nothing in
 this package establishes live-provider behavior, authenticated custody, C13-G,
 Card 14, or mathematical proof.

@@ -1434,14 +1434,17 @@ barrier Evidence revisions, and retains 16 sealed output cards plus 16 sealed
 worker-evidence artifacts.
 
 The ordinary integrated harness uses public/synthetic cases, a fake source
-verifier, a fake provider, and unauthenticated fake custody. Its historical and
-mandatory-capability findings remain inconclusive and its schema-valid terminal
-status is necessarily `software_qualified_restricted_blocked`. The implemented
-`WORKSPACE-CARD13-NONSECRET` target instead requires an exact clean pushed
-`origin/building` commit and Git-tree source verification before any provider
-launch, while intentionally retaining the fake provider and unauthenticated
-custody. That target is pending its required exact-source execution; there is
-no accepted Card-13 A-F qualification receipt. C13-G still requires an
+verifier, a fake provider, and unauthenticated fake custody. Its historical,
+mandatory-capability, and operational findings remain inconclusive, so its
+schema-valid terminal status is `inconclusive` with decision
+`remain_inconclusive_same_scale`. The separate `WORKSPACE-CARD13-NONSECRET`
+target passed operational source verification at exact clean pushed source
+`0000000000000000000000000000000000000000`, using Git-tree source verification
+before provider launch while intentionally retaining the fake provider and
+unauthenticated custody. Its terminal status is
+`software_qualified_restricted_blocked`; the
+[qualification receipt](Operations/Receipts/Research_Workspace_Card13_Nonsecret_Qualification_2026-08-08.md)
+binds that finite software-composition evidence. C13-G still requires an
 unexposed restricted corpus and separately authenticated external custody,
 Mission coordination remains inactive, and Card 14 remains parked behind that
 unchanged gate.

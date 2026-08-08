@@ -232,16 +232,19 @@ delivery, Mission, proof, or public authority.
 Custody-attestation schema validation proves document shape only. Authenticity
 requires an injected external verifier, and reveal/adjudication additionally
 bind the exact barrier and canonical payload digest. A verifier's boolean claim
-cannot float free of those bindings. The C13-F fake verifier explicitly has
-`externally_authenticated = false`; therefore its valid terminal contract is
-`card13_status = software_qualified_restricted_blocked`, `decision =
-restricted_gate_unavailable`, custody/blinded capability unavailable, Mission
-inactive, and every effect `none`. This contract does not satisfy C13-G, and no
-accepted Card-13 A-F receipt exists. The implemented exact-source target may
-replace only the fake source verifier with the Git-tree verifier after proving
-one clean pushed `origin/building` commit; its provider and custody remain fake
-and unauthenticated, and it cannot claim qualification until that target runs
-successfully at its exact source.
+cannot float free of those bindings. The ordinary C13-F fake source verifier
+leaves operational qualification inconclusive; its valid terminal contract is
+`card13_status = inconclusive`, `decision = remain_inconclusive_same_scale`,
+custody/blinded capability unavailable, Mission inactive, and every effect
+`none`. This contract does not satisfy C13-G, and no accepted A-F result can
+widen it. The exact-source target replaces only the fake
+source verifier with the Git-tree verifier after proving one clean pushed
+`origin/building` commit; its provider and custody remain fake and
+unauthenticated. That target passed operational verification at exact source
+`0000000000000000000000000000000000000000`; the
+[receipt](Operations/Receipts/Research_Workspace_Card13_Nonsecret_Qualification_2026-08-08.md)
+records `software_qualified_restricted_blocked` for finite A-F software
+composition only and leaves this C13-G refusal unchanged.
 
 ## Claim contract
 

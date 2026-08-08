@@ -219,7 +219,10 @@ use fake custody documents and synthetic adjudication payloads that are
 explicitly unauthenticated. No restricted master, answer key, rubric,
 decryption material, external credential, or actual holdout content is stored
 in Git, the workspace, CAS, transcript, or fixture. C13-G data does not exist,
-and no Card-13 A-F qualification receipt has been created.
+and the accepted
+[Card-13 A-F receipt](Operations/Receipts/Research_Workspace_Card13_Nonsecret_Qualification_2026-08-08.md)
+records only point-in-time digests and safe assertions from disposed disposable
+qualification data; it creates no live benchmark or restricted-material store.
 
 The current RH state includes independently audited primary-source records for
 the raw de Bruijn--Newman PF5 counterexample, the externally audited

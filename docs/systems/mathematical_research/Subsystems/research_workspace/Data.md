@@ -185,7 +185,8 @@ The ordinary harness records a fake source-verification result. The exact-source
 target records Git commit/tree verification for all 16 Attempts only after the
 clean-pushed preflight. Both use a fake provider and explicitly unauthenticated
 fake custody. No current data value can satisfy the C13-G custody or restricted-
-provider gate.
+provider gate. The accepted A-F receipt retains only safe counts, digests, and
+assertions from the disposed exact-source qualification data.
 
 ## Backup, restore, and migration data
 
@@ -244,8 +245,9 @@ canonical-state migration.
 
 Workspace data now consists of disposable qualification evidence plus the one
 retained inert C11-H observer generation and its verified backup/restore
-closure. Card 13 A-F adds only temporary disposable qualification state until a
-future exact-source target run is independently accepted; no A-F receipt exists.
+closure. Card 13 A-F adds only temporary disposable qualification state; its
+exact-source target passed and the accepted receipt retains only safe
+point-in-time digests and assertions from the disposed run.
 The accepted C11-H operational closeout establishes only its declared software
 effect, and no data artifact can itself establish a mathematical claim.
 

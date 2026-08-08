@@ -353,14 +353,19 @@ class D from Attention, shows unresolved A2 as urgent, removes resolved A2, and
 authorizes no external delivery.
 
 The ordinary C13-F harness uses public/synthetic cases, fake source/provider/
-custody surfaces, and therefore ends with historical and mandatory-capability
-findings inconclusive and `software_qualified_restricted_blocked`. The
-implemented eight-step `WORKSPACE-CARD13-NONSECRET` target first requires a
+custody surfaces, and therefore ends with historical, mandatory-capability, and
+operational findings inconclusive and decision
+`remain_inconclusive_same_scale`. The implemented eight-step
+`WORKSPACE-CARD13-NONSECRET` target first requires a
 clean checkout whose HEAD, local `origin/building`, and remote building ref are
 one commit, then uses Git-tree source verification for all 16 fake-provider
 Attempts. It retains unauthenticated fake custody and all effects `none`. The
-target is pending its required exact-source execution; no A-F receipt exists,
-C13-G is blocked, and Card 14 is unauthorized.
+target passed operational verification at exact pushed source
+`0000000000000000000000000000000000000000`; the
+[A-F receipt](../../Operations/Receipts/Research_Workspace_Card13_Nonsecret_Qualification_2026-08-08.md)
+records `software_qualified_restricted_blocked` while preserving the
+fake-provider, unauthenticated-custody, and no-effect limits. C13-G is blocked,
+and Card 14 is unauthorized.
 
 ## Observability behavior
 

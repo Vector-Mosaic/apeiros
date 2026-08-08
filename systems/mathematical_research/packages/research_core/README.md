@@ -186,19 +186,22 @@ One integrated run uses eight cases, two arms per case, 16 Attempts, 16 sealed
 output cards, 16 sealed worker-evidence artifacts, 48 arm-stage Evidence
 references, and eight case-barrier Evidence references. The ordinary harness
 uses a fake source verifier, fake provider, and unauthenticated fake custody;
-historical and mandatory-capability findings remain inconclusive and the only
-valid terminal state is `software_qualified_restricted_blocked` with Mission
-inactive and every effect `none`.
+historical, mandatory-capability, and operational findings remain inconclusive,
+so its valid terminal state is `inconclusive` with decision
+`remain_inconclusive_same_scale`, Mission inactive, and every effect `none`.
 
 `WORKSPACE-CARD13-NONSECRET` is an implemented eight-step target whose first
 step requires one exact clean pushed `origin/building` commit and Git-tree
 source verification for all 16 Attempts before the remaining canonical,
 12-module Math, complete Workstation adapter, compile, docs, and manifest checks.
 It deliberately retains the fake provider and unauthenticated custody. The
-target is pending its required exact-source execution; no Card-13 A-F
-qualification receipt exists. C13-G remains blocked, Card 14 remains
-unauthorized, and no Card-13 package surface changes canonical mathematics,
-Strategy, public state, proof status, or RH.
+target passed at exact clean pushed source
+`0000000000000000000000000000000000000000`; its
+[accepted receipt](../../../../docs/systems/mathematical_research/Operations/Receipts/Research_Workspace_Card13_Nonsecret_Qualification_2026-08-08.md)
+records `software_qualified_restricted_blocked` for finite A-F software
+composition only. C13-G remains blocked, Card 14 remains unauthorized, and no
+Card-13 package surface changes canonical mathematics, Strategy, public state,
+proof status, or RH.
 
 Use the stable repo entrypoint:
 
