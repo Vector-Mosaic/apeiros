@@ -19,12 +19,14 @@ from .models import (
     ExecutionFence,
     ProviderObservation,
     ProviderState,
+    QualificationScope,
     TERMINAL_STATES,
     canonical_json_bytes,
     sha256_bytes,
     sha256_file,
 )
 from .provider import AttemptProvider, LaunchRequest, ProviderRequest
+from .source_verifier import SourceVerifier
 
 
 FailureInjector = Callable[[str, AttemptRecord], None]
@@ -38,6 +40,7 @@ class ResearchAttemptAdapter:
         journal: AttemptJournal,
         providers: Iterable[AttemptProvider],
         *,
+        source_verifier: SourceVerifier,
         failure_injector: FailureInjector | None = None,
     ) -> None:
         self.journal = journal
@@ -50,6 +53,7 @@ class ResearchAttemptAdapter:
                 )
             self._providers[provider.provider_id] = provider
         self._failure_injector = failure_injector
+        self._source_verifier = source_verifier
 
     def _inject(self, point: str, record: AttemptRecord) -> None:
         if self._failure_injector is not None:
@@ -83,6 +87,49 @@ class ResearchAttemptAdapter:
             return record
         self.journal.require_active_fence(record.fence_id, record.intent)
         self._verify_launch_inputs(record)
+        verification = self._source_verifier.verify(record.intent)
+        if (
+            verification.source_commit != record.intent.source_commit
+            or verification.source_digest != record.intent.source_digest
+        ):
+            raise AttemptBlockedError(
+                "source_verification_mismatch",
+                "The source verifier did not bind the exact frozen source.",
+            )
+        self.journal.append_event(
+            attempt_id=record.attempt_id,
+            operation_key="source_verified",
+            event_type="source_verified",
+            state=AttemptState.PREPARED,
+            detail_code="source_verified." + verification.verifier_id,
+        )
+        provider = self._provider(record.intent.provider_id)
+        enforcement = provider.enforcement_report(record.intent)
+        if (
+            enforcement.provider_id != record.intent.provider_id
+            or enforcement.provider_profile != record.intent.provider_profile
+            or enforcement.sandbox_policy is not record.intent.sandbox_policy
+            or not enforcement.sandbox_enforced
+        ):
+            raise AttemptBlockedError(
+                "provider_enforcement_mismatch",
+                "The provider cannot enforce the frozen provider/sandbox profile.",
+            )
+        if (
+            record.intent.qualification_scope is QualificationScope.RESTRICTED
+            and not enforcement.hard_qualification_ready
+        ):
+            raise AttemptBlockedError(
+                "restricted_hard_limits_unavailable",
+                "Restricted qualification requires hard enforcement of every resource ceiling.",
+            )
+        self.journal.append_event(
+            attempt_id=record.attempt_id,
+            operation_key="resource_enforcement_checked",
+            event_type="resource_enforcement_checked",
+            state=AttemptState.PREPARED,
+            detail_code="resource_enforcement." + enforcement.digest,
+        )
         output_directory = self.output_directory(record)
         Path(output_directory).mkdir(parents=True, exist_ok=True)
         self.journal.append_event(
@@ -103,7 +150,6 @@ class ResearchAttemptAdapter:
             intent=record.intent,
             output_directory=output_directory,
         )
-        provider = self._provider(record.intent.provider_id)
         try:
             observation = provider.launch(request)
         except ProviderRejectedError as exc:

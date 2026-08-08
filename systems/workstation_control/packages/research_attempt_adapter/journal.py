@@ -16,9 +16,14 @@ from .models import (
     AttemptIntent,
     AttemptRecord,
     AttemptState,
+    CancellationPolicy,
     ExecutionFence,
     OutputArtifact,
+    NetworkPolicy,
     ProviderState,
+    QualificationScope,
+    ResourceRequest,
+    SandboxPolicy,
     artifacts_json,
     canonical_json_bytes,
     parse_artifacts_json,
@@ -28,7 +33,7 @@ from .models import (
 )
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 RETRYABLE_STATES = {AttemptState.FAILED, AttemptState.CANCELLED}
 RECOVERABLE_STATES = {
     AttemptState.LAUNCH_REQUESTED,
@@ -40,7 +45,7 @@ RECOVERABLE_STATES = {
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS journal_meta (
-    schema_version INTEGER NOT NULL CHECK (schema_version = 1),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 3),
     created_at TEXT NOT NULL
 );
 
@@ -84,6 +89,15 @@ CREATE TABLE IF NOT EXISTS attempts (
     source_commit TEXT NOT NULL,
     source_digest TEXT NOT NULL,
     provider_id TEXT NOT NULL,
+    provider_profile TEXT NOT NULL,
+    model_profile TEXT NOT NULL,
+    sandbox_policy TEXT NOT NULL CHECK (sandbox_policy IN ('read-only', 'workspace-write')),
+    qualification_scope TEXT NOT NULL CHECK (qualification_scope IN ('nonsecret', 'restricted')),
+    resource_vcpu INTEGER NOT NULL CHECK (resource_vcpu > 0),
+    resource_memory_mb INTEGER NOT NULL CHECK (resource_memory_mb > 0),
+    resource_disk_mb INTEGER NOT NULL CHECK (resource_disk_mb > 0),
+    resource_max_output_bytes INTEGER NOT NULL CHECK (resource_max_output_bytes > 0),
+    execution_policy_json TEXT NOT NULL,
     working_directory TEXT NOT NULL,
     prompt_path TEXT NOT NULL,
     prompt_digest TEXT NOT NULL,
@@ -404,9 +418,12 @@ class AttemptJournal:
                 arm_id, arm_digest, coordination_epoch,
                 coordination_epoch_digest, authorization_epoch,
                 authorization_digest, source_commit, source_digest, provider_id,
-                working_directory, prompt_path, prompt_digest, output_root,
-                timeout_seconds, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                provider_profile, model_profile, sandbox_policy,
+                qualification_scope, resource_vcpu, resource_memory_mb,
+                resource_disk_mb, resource_max_output_bytes, working_directory,
+                execution_policy_json,
+                prompt_path, prompt_digest, output_root, timeout_seconds, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 attempt_id,
@@ -430,11 +447,29 @@ class AttemptJournal:
                 intent.source_commit,
                 intent.source_digest,
                 intent.provider_id,
+                intent.provider_profile,
+                intent.model_profile,
+                intent.sandbox_policy.value,
+                intent.qualification_scope.value,
+                intent.resource_request.vcpu,
+                intent.resource_request.memory_mb,
+                intent.resource_request.disk_mb,
+                intent.resource_request.max_output_bytes,
                 intent.working_directory,
+                json.dumps(
+                    {
+                        "allowed_tools": list(intent.allowed_tools),
+                        "network_policy": intent.network_policy.value,
+                        "network_allowlist": list(intent.network_allowlist),
+                        "cancellation_policy": intent.cancellation_policy.as_dict(),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
                 intent.prompt_path,
                 intent.prompt_digest,
                 intent.output_root,
-                intent.timeout_seconds,
+                intent.resource_request.timeout_seconds,
                 self._now(),
             ),
         )
@@ -594,6 +629,16 @@ class AttemptJournal:
         return self._event_from_row(row)
 
     def _intent_from_row(self, row: sqlite3.Row) -> AttemptIntent:
+        try:
+            execution_policy = json.loads(row["execution_policy_json"])
+            cancellation_policy = CancellationPolicy(
+                **execution_policy["cancellation_policy"]
+            )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise JournalConflictError(
+                "journal_execution_policy_invalid",
+                "The persisted execution policy is invalid.",
+            ) from exc
         return AttemptIntent(
             intent_id=row["intent_id"],
             intent_digest=row["intent_digest"],
@@ -610,11 +655,25 @@ class AttemptJournal:
             source_commit=row["source_commit"],
             source_digest=row["source_digest"],
             provider_id=row["provider_id"],
+            provider_profile=row["provider_profile"],
+            model_profile=row["model_profile"],
+            sandbox_policy=SandboxPolicy(row["sandbox_policy"]),
+            resource_request=ResourceRequest(
+                vcpu=row["resource_vcpu"],
+                memory_mb=row["resource_memory_mb"],
+                disk_mb=row["resource_disk_mb"],
+                timeout_seconds=row["timeout_seconds"],
+                max_output_bytes=row["resource_max_output_bytes"],
+            ),
+            allowed_tools=tuple(execution_policy["allowed_tools"]),
+            network_policy=NetworkPolicy(execution_policy["network_policy"]),
+            network_allowlist=tuple(execution_policy["network_allowlist"]),
+            cancellation_policy=cancellation_policy,
+            qualification_scope=QualificationScope(row["qualification_scope"]),
             working_directory=row["working_directory"],
             prompt_path=row["prompt_path"],
             prompt_digest=row["prompt_digest"],
             output_root=row["output_root"],
-            timeout_seconds=row["timeout_seconds"],
         )
 
     def get_attempt(self, attempt_id: str) -> AttemptRecord:

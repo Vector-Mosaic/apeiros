@@ -15,7 +15,7 @@ from .errors import ContractError
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
-_COMMIT_RE = re.compile(r"^[0-9a-f]{40,64}$")
+_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _SAFE_CODE_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,127}$")
 
 
@@ -71,6 +71,20 @@ def require_safe_code(value: str, field: str) -> str:
     return value
 
 
+def require_bounded_text(value: str, field: str, *, maximum: int = 512) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > maximum
+        or any(character in value for character in "\x00\r\n")
+    ):
+        raise ContractError(
+            "invalid_bounded_text",
+            f"{field} must be bounded nonempty text without control delimiters.",
+        )
+    return value
+
+
 def require_absolute_path(value: str | Path, field: str) -> str:
     if not isinstance(value, (str, Path)):
         raise ContractError("invalid_path", f"{field} must be an absolute path.")
@@ -113,6 +127,200 @@ class ProviderState(str, Enum):
     UNKNOWN = "unknown"
 
 
+class QualificationScope(str, Enum):
+    NONSECRET = "nonsecret"
+    RESTRICTED = "restricted"
+
+
+class SandboxPolicy(str, Enum):
+    READ_ONLY = "read-only"
+    WORKSPACE_WRITE = "workspace-write"
+
+
+class NetworkPolicy(str, Enum):
+    DENIED = "denied"
+    ALLOWLISTED = "allowlisted"
+
+
+class EnforcementLevel(str, Enum):
+    HARD = "hard"
+    BEST_EFFORT = "best_effort"
+    UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True)
+class CancellationPolicy:
+    authorization_bound: bool = True
+    coordination_epoch_bound: bool = True
+    on_pause: str = "request_cancel"
+    on_revoke: str = "request_cancel"
+    retry_on_unknown: bool = False
+
+    def __post_init__(self) -> None:
+        if not (
+            self.authorization_bound is True
+            and self.coordination_epoch_bound is True
+            and self.on_pause == "request_cancel"
+            and self.on_revoke == "request_cancel"
+            and self.retry_on_unknown is False
+        ):
+            raise ContractError(
+                "invalid_cancellation_policy",
+                "cancellation_policy must match the fail-closed Card 13 lifecycle.",
+            )
+
+    def as_dict(self) -> dict[str, bool | str]:
+        return {
+            "authorization_bound": self.authorization_bound,
+            "coordination_epoch_bound": self.coordination_epoch_bound,
+            "on_pause": self.on_pause,
+            "on_revoke": self.on_revoke,
+            "retry_on_unknown": self.retry_on_unknown,
+        }
+
+
+@dataclass(frozen=True)
+class ResourceRequest:
+    vcpu: int
+    memory_mb: int
+    disk_mb: int
+    timeout_seconds: int
+    max_output_bytes: int
+
+    def __post_init__(self) -> None:
+        for field in (
+            "vcpu",
+            "memory_mb",
+            "disk_mb",
+            "timeout_seconds",
+            "max_output_bytes",
+        ):
+            value = getattr(self, field)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ContractError(
+                    "invalid_resource_request",
+                    f"resource_request.{field} must be a positive integer.",
+                )
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "vcpu": self.vcpu,
+            "memory_mb": self.memory_mb,
+            "disk_mb": self.disk_mb,
+            "timeout_seconds": self.timeout_seconds,
+            "max_output_bytes": self.max_output_bytes,
+        }
+
+    @property
+    def digest(self) -> str:
+        return sha256_bytes(
+            canonical_json_bytes(
+                {"schema": "wc.research_attempt_resource_request.v1", **self.as_dict()}
+            )
+        )
+
+
+@dataclass(frozen=True)
+class ResourceEnforcementReport:
+    provider_id: str
+    provider_profile: str
+    vcpu: EnforcementLevel
+    memory_mb: EnforcementLevel
+    disk_mb: EnforcementLevel
+    timeout_seconds: EnforcementLevel
+    max_output_bytes: EnforcementLevel
+    tool_policy: EnforcementLevel
+    network_policy: EnforcementLevel
+    sandbox_policy: SandboxPolicy
+    sandbox_enforced: bool
+
+    def __post_init__(self) -> None:
+        require_id(self.provider_id, "provider_id")
+        if (
+            not isinstance(self.provider_profile, str)
+            or not self.provider_profile
+            or len(self.provider_profile) > 256
+            or any(ch in self.provider_profile for ch in "\x00\r\n")
+        ):
+            raise ContractError("invalid_provider_profile", "provider_profile is invalid.")
+        for field in (
+            "vcpu",
+            "memory_mb",
+            "disk_mb",
+            "timeout_seconds",
+            "max_output_bytes",
+            "tool_policy",
+            "network_policy",
+        ):
+            if not isinstance(getattr(self, field), EnforcementLevel):
+                raise ContractError(
+                    "invalid_enforcement_report",
+                    f"{field} must be a validated EnforcementLevel.",
+                )
+        if not isinstance(self.sandbox_policy, SandboxPolicy):
+            raise ContractError(
+                "invalid_enforcement_report",
+                "sandbox_policy must be a validated SandboxPolicy.",
+            )
+        if not isinstance(self.sandbox_enforced, bool):
+            raise ContractError(
+                "invalid_enforcement_report",
+                "sandbox_enforced must be boolean.",
+            )
+
+    @property
+    def all_resources_hard(self) -> bool:
+        return all(
+            level is EnforcementLevel.HARD
+            for level in (
+                self.vcpu,
+                self.memory_mb,
+                self.disk_mb,
+                self.timeout_seconds,
+                self.max_output_bytes,
+            )
+        )
+
+    @property
+    def all_execution_policies_hard(self) -> bool:
+        return all(
+            level is EnforcementLevel.HARD
+            for level in (self.tool_policy, self.network_policy)
+        )
+
+    @property
+    def hard_qualification_ready(self) -> bool:
+        return (
+            self.all_resources_hard
+            and self.all_execution_policies_hard
+            and self.sandbox_enforced
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "provider_id": self.provider_id,
+            "provider_profile": self.provider_profile,
+            "vcpu": self.vcpu.value,
+            "memory_mb": self.memory_mb.value,
+            "disk_mb": self.disk_mb.value,
+            "timeout_seconds": self.timeout_seconds.value,
+            "max_output_bytes": self.max_output_bytes.value,
+            "tool_policy": self.tool_policy.value,
+            "network_policy": self.network_policy.value,
+            "sandbox_policy": self.sandbox_policy.value,
+            "sandbox_enforced": self.sandbox_enforced,
+            "hard_qualification_ready": self.hard_qualification_ready,
+        }
+
+    @property
+    def digest(self) -> str:
+        return sha256_bytes(
+            canonical_json_bytes(
+                {"schema": "wc.research_attempt_resource_enforcement.v1", **self.as_dict()}
+            )
+        )
+
+
 @dataclass(frozen=True)
 class AttemptIntent:
     """Exact semantic and operational binding supplied by the coordinator."""
@@ -132,11 +340,19 @@ class AttemptIntent:
     source_commit: str
     source_digest: str
     provider_id: str
+    provider_profile: str
+    model_profile: str
+    sandbox_policy: SandboxPolicy
+    resource_request: ResourceRequest
+    allowed_tools: tuple[str, ...]
+    network_policy: NetworkPolicy
+    network_allowlist: tuple[str, ...]
+    cancellation_policy: CancellationPolicy
+    qualification_scope: QualificationScope
     working_directory: str
     prompt_path: str
     prompt_digest: str
     output_root: str
-    timeout_seconds: int
 
     def __post_init__(self) -> None:
         for field in (
@@ -148,6 +364,18 @@ class AttemptIntent:
             "provider_id",
         ):
             require_id(getattr(self, field), field)
+        for field in ("provider_profile", "model_profile"):
+            value = getattr(self, field)
+            if (
+                not isinstance(value, str)
+                or not value
+                or len(value) > 256
+                or any(ch in value for ch in "\x00\r\n")
+            ):
+                raise ContractError(
+                    "invalid_execution_profile",
+                    f"{field} must be an exact nonempty profile identifier.",
+                )
         for field in (
             "intent_digest",
             "configuration_digest",
@@ -161,6 +389,66 @@ class AttemptIntent:
         ):
             require_digest(getattr(self, field), field)
         require_commit(self.source_commit)
+        try:
+            object.__setattr__(self, "sandbox_policy", SandboxPolicy(self.sandbox_policy))
+            object.__setattr__(self, "network_policy", NetworkPolicy(self.network_policy))
+            object.__setattr__(
+                self,
+                "qualification_scope",
+                QualificationScope(self.qualification_scope),
+            )
+        except ValueError as exc:
+            raise ContractError(
+                "invalid_execution_policy",
+                "sandbox_policy, network_policy, or qualification_scope is invalid.",
+            ) from exc
+        if not isinstance(self.resource_request, ResourceRequest):
+            raise ContractError(
+                "invalid_resource_request",
+                "resource_request must be a validated ResourceRequest.",
+            )
+        if not isinstance(self.cancellation_policy, CancellationPolicy):
+            raise ContractError(
+                "invalid_cancellation_policy",
+                "cancellation_policy must be a validated CancellationPolicy.",
+            )
+        if not isinstance(self.allowed_tools, (tuple, list)) or isinstance(
+            self.allowed_tools, (str, bytes)
+        ):
+            raise ContractError(
+                "invalid_allowed_tools",
+                "allowed_tools must be an exact sequence of bounded strings.",
+            )
+        if not isinstance(self.network_allowlist, (tuple, list)) or isinstance(
+            self.network_allowlist, (str, bytes)
+        ):
+            raise ContractError(
+                "invalid_network_allowlist",
+                "network_allowlist must be an exact sequence of bounded strings.",
+            )
+        tools = tuple(self.allowed_tools)
+        allowlist = tuple(self.network_allowlist)
+        if len(set(tools)) != len(tools) or len(set(allowlist)) != len(allowlist):
+            raise ContractError(
+                "duplicate_execution_policy_value",
+                "allowed_tools and network_allowlist must contain unique values.",
+            )
+        for index, value in enumerate(tools):
+            require_bounded_text(value, f"allowed_tools[{index}]")
+        for index, value in enumerate(allowlist):
+            require_bounded_text(value, f"network_allowlist[{index}]")
+        if self.network_policy is NetworkPolicy.DENIED and allowlist:
+            raise ContractError(
+                "invalid_network_policy",
+                "Denied network policy requires an empty allowlist.",
+            )
+        if self.network_policy is NetworkPolicy.ALLOWLISTED and not allowlist:
+            raise ContractError(
+                "invalid_network_policy",
+                "Allowlisted network policy requires an exact nonempty allowlist.",
+            )
+        object.__setattr__(self, "allowed_tools", tools)
+        object.__setattr__(self, "network_allowlist", allowlist)
         object.__setattr__(
             self,
             "working_directory",
@@ -176,20 +464,22 @@ class AttemptIntent:
             "output_root",
             require_absolute_path(self.output_root, "output_root"),
         )
-        if (
-            isinstance(self.timeout_seconds, bool)
-            or not isinstance(self.timeout_seconds, int)
-            or self.timeout_seconds <= 0
-        ):
-            raise ContractError(
-                "invalid_timeout",
-                "timeout_seconds must be a positive integer.",
-            )
 
     def binding_payload(self) -> dict[str, Any]:
         return {
-            "schema": "wc.research_attempt_intent_binding.v1",
-            **self.__dict__,
+            "schema": "wc.research_attempt_intent_binding.v2",
+            **{
+                key: (
+                    value.value
+                    if isinstance(value, Enum)
+                    else value.as_dict()
+                    if isinstance(value, (ResourceRequest, CancellationPolicy))
+                    else list(value)
+                    if isinstance(value, tuple)
+                    else value
+                )
+                for key, value in self.__dict__.items()
+            },
         }
 
     @property

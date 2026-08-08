@@ -341,6 +341,7 @@ class Card13Corpus:
     configuration_digest: str
     cases: tuple[Card13CaseSpec, ...]
     reserve_order: tuple[str, ...]
+    corpus_content_digest: str
     corpus_digest: str
     schema_version: int = 1
     canonical_effect: str = "none"
@@ -401,8 +402,27 @@ class Card13Corpus:
             )
         if self.canonical_effect != "none":
             raise ValueError("Card-13 corpus is proof-neutral")
+        if self.corpus_content_digest != _digest(self.content_mapping()):
+            raise ValueError("corpus_content_digest is stale")
         if self.corpus_digest != _digest(self.body_mapping()):
             raise ValueError("corpus_digest is stale")
+
+    def content_mapping(self) -> Mapping[str, Any]:
+        """Return the configuration-independent frozen corpus content.
+
+        The Discovery-Fitness configuration binds this digest. ``corpus_digest``
+        is the separate corpus-instance digest that also binds the exact process
+        configuration, avoiding a self-referential hash cycle.
+        """
+
+        return {
+            "kind": "card13_corpus_content",
+            "schema_version": self.schema_version,
+            "cases": [item.to_mapping() for item in self.cases],
+            "reserve_order": list(self.reserve_order),
+            "restricted_content_present": False,
+            "canonical_effect": "none",
+        }
 
     def body_mapping(self) -> Mapping[str, Any]:
         return {
@@ -410,6 +430,7 @@ class Card13Corpus:
             "schema_version": self.schema_version,
             "qualification_id": self.qualification_id,
             "configuration_digest": self.configuration_digest,
+            "corpus_content_digest": self.corpus_content_digest,
             "cases": [item.to_mapping() for item in self.cases],
             "reserve_order": list(self.reserve_order),
             "restricted_content_present": False,
@@ -444,8 +465,11 @@ def build_card13_corpus(
         object.__setattr__(draft, name, value)
     object.__setattr__(draft, "schema_version", 1)
     object.__setattr__(draft, "canonical_effect", "none")
+    corpus_content_digest = _digest(draft.content_mapping())
+    object.__setattr__(draft, "corpus_content_digest", corpus_content_digest)
     return Card13Corpus(
         **values,
+        corpus_content_digest=corpus_content_digest,
         corpus_digest=_digest(draft.body_mapping()),
     )
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
-from .models import AttemptIntent, ProviderObservation
+from .models import AttemptIntent, ProviderObservation, ResourceEnforcementReport
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,9 @@ class ProviderRequest:
 class AttemptProvider(Protocol):
     @property
     def provider_id(self) -> str:
+        ...
+
+    def enforcement_report(self, intent: AttemptIntent) -> ResourceEnforcementReport:
         ...
 
     def launch(self, request: LaunchRequest) -> ProviderObservation:

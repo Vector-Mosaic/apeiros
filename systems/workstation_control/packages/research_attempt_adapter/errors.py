@@ -31,5 +31,9 @@ class ProviderEffectUnknownError(ResearchAttemptAdapterError):
     """The provider cannot prove whether an external effect occurred."""
 
 
+class SourceVerificationError(ResearchAttemptAdapterError):
+    """The exact launch worktree could not be bound to the frozen source."""
+
+
 class InjectedCrash(BaseException):
     """Test-only process-crash analogue that bypasses normal error handling."""

@@ -6,7 +6,13 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .errors import ProviderEffectUnknownError, ProviderRejectedError
-from .models import ProviderObservation, ProviderState
+from .models import (
+    AttemptIntent,
+    EnforcementLevel,
+    ProviderObservation,
+    ProviderState,
+    ResourceEnforcementReport,
+)
 from .provider import LaunchRequest, ProviderRequest
 
 
@@ -20,6 +26,8 @@ class FakeProviderBackend:
     next_launch_error: str | None = None
     next_cancel_error: str | None = None
     on_launch: Callable[[LaunchRequest], None] | None = None
+    hard_resource_enforcement: bool = True
+    hard_execution_policy_enforcement: bool = True
 
 
 class FakeAttemptProvider:
@@ -38,6 +46,31 @@ class FakeAttemptProvider:
 
     def _ref(self, attempt_id: str) -> str:
         return f"fake:{attempt_id}"
+
+    def enforcement_report(self, intent: AttemptIntent) -> ResourceEnforcementReport:
+        level = (
+            EnforcementLevel.HARD
+            if self.backend.hard_resource_enforcement
+            else EnforcementLevel.UNSUPPORTED
+        )
+        policy_level = (
+            EnforcementLevel.HARD
+            if self.backend.hard_execution_policy_enforcement
+            else EnforcementLevel.UNSUPPORTED
+        )
+        return ResourceEnforcementReport(
+            provider_id=self.provider_id,
+            provider_profile=intent.provider_profile,
+            vcpu=level,
+            memory_mb=level,
+            disk_mb=level,
+            timeout_seconds=level,
+            max_output_bytes=level,
+            tool_policy=policy_level,
+            network_policy=policy_level,
+            sandbox_policy=intent.sandbox_policy,
+            sandbox_enforced=True,
+        )
 
     def launch(self, request: LaunchRequest) -> ProviderObservation:
         self.backend.launch_calls += 1

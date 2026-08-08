@@ -7,10 +7,16 @@ from pathlib import Path
 
 from systems.workstation_control.packages.research_attempt_adapter import (
     AttemptIntent,
+    CancellationPolicy,
     CodexExecProvider,
+    EnforcementLevel,
     LaunchRequest,
+    NetworkPolicy,
     ProviderRequest,
     ProviderState,
+    QualificationScope,
+    ResourceRequest,
+    SandboxPolicy,
     sha256_file,
 )
 
@@ -78,11 +84,25 @@ class CodexExecProviderTests(unittest.TestCase):
             source_commit="8" * 40,
             source_digest=_digest("9"),
             provider_id="codex_exec",
+            provider_profile="codex-provider.v1",
+            model_profile="gpt-test-frozen",
+            sandbox_policy=SandboxPolicy.READ_ONLY,
+            resource_request=ResourceRequest(
+                vcpu=2,
+                memory_mb=1024,
+                disk_mb=2048,
+                timeout_seconds=10,
+                max_output_bytes=1024 * 1024,
+            ),
+            allowed_tools=("read_fixture",),
+            network_policy=NetworkPolicy.DENIED,
+            network_allowlist=(),
+            cancellation_policy=CancellationPolicy(),
+            qualification_scope=QualificationScope.NONSECRET,
             working_directory=str(self.work),
             prompt_path=str(self.prompt),
             prompt_digest=sha256_file(self.prompt),
             output_root=str(self.root / "outputs"),
-            timeout_seconds=10,
         )
         self.request = LaunchRequest(
             attempt_id="rat-codex",
@@ -106,11 +126,28 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertIn("--ephemeral", argv)
         sandbox = argv.index("--sandbox")
         self.assertEqual(argv[sandbox + 1], "read-only")
+        model = argv.index("--model")
+        self.assertEqual(argv[model + 1], "gpt-test-frozen")
+        profile = argv.index("--profile")
+        self.assertEqual(argv[profile + 1], "codex-provider.v1")
         cwd = argv.index("-C")
         self.assertEqual(argv[cwd + 1], str(self.work))
         output = argv.index("--output-last-message")
         self.assertEqual(argv[output + 1], str(self.output / "final-message.txt"))
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
+
+    def test_enforcement_report_is_honest_and_not_restricted_ready(self) -> None:
+        provider = CodexExecProvider(executable="codex-test", environment={})
+        report = provider.enforcement_report(self.intent)
+        self.assertEqual(report.vcpu, EnforcementLevel.UNSUPPORTED)
+        self.assertEqual(report.memory_mb, EnforcementLevel.UNSUPPORTED)
+        self.assertEqual(report.disk_mb, EnforcementLevel.UNSUPPORTED)
+        self.assertEqual(report.timeout_seconds, EnforcementLevel.BEST_EFFORT)
+        self.assertEqual(report.max_output_bytes, EnforcementLevel.BEST_EFFORT)
+        self.assertEqual(report.tool_policy, EnforcementLevel.UNSUPPORTED)
+        self.assertEqual(report.network_policy, EnforcementLevel.UNSUPPORTED)
+        self.assertTrue(report.sandbox_enforced)
+        self.assertFalse(report.hard_qualification_ready)
 
     def test_launch_uses_exact_cwd_paths_stdin_and_no_shell(self) -> None:
         calls = []

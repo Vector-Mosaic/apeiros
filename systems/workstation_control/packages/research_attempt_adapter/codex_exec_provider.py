@@ -17,8 +17,12 @@ from typing import Mapping
 from .errors import ProviderEffectUnknownError, ProviderRejectedError
 from .models import (
     OutputArtifact,
+    AttemptIntent,
+    EnforcementLevel,
     ProviderObservation,
     ProviderState,
+    ResourceEnforcementReport,
+    SandboxPolicy,
     canonical_json_bytes,
     sha256_file,
 )
@@ -77,13 +81,32 @@ class CodexExecProvider:
             "-",
             "--json",
             "--ephemeral",
+            "--model",
+            request.intent.model_profile,
+            "--profile",
+            request.intent.provider_profile,
             "--sandbox",
-            "read-only",
+            request.intent.sandbox_policy.value,
             "--output-last-message",
             final_message,
             "-C",
             request.intent.working_directory,
         ]
+
+    def enforcement_report(self, intent: AttemptIntent) -> ResourceEnforcementReport:
+        return ResourceEnforcementReport(
+            provider_id=self.provider_id,
+            provider_profile=intent.provider_profile,
+            vcpu=EnforcementLevel.UNSUPPORTED,
+            memory_mb=EnforcementLevel.UNSUPPORTED,
+            disk_mb=EnforcementLevel.UNSUPPORTED,
+            timeout_seconds=EnforcementLevel.BEST_EFFORT,
+            max_output_bytes=EnforcementLevel.BEST_EFFORT,
+            tool_policy=EnforcementLevel.UNSUPPORTED,
+            network_policy=EnforcementLevel.UNSUPPORTED,
+            sandbox_policy=intent.sandbox_policy,
+            sandbox_enforced=intent.sandbox_policy is SandboxPolicy.READ_ONLY,
+        )
 
     def launch(self, request: LaunchRequest) -> ProviderObservation:
         output_directory = Path(request.output_directory)
@@ -114,6 +137,7 @@ class CodexExecProvider:
             )
         prompt_bytes = prompt_path.read_bytes()
         argv = self.build_argv(request)
+        enforcement = self.enforcement_report(request.intent)
         jsonl_path = output_directory / "codex-exec.jsonl"
         stderr_path = output_directory / "stderr.log"
         stdout_handle = jsonl_path.open("wb")
@@ -157,6 +181,10 @@ class CodexExecProvider:
                     "cwd": request.intent.working_directory,
                     "output_directory": request.output_directory,
                     "argv": argv,
+                    "provider_profile": request.intent.provider_profile,
+                    "model_profile": request.intent.model_profile,
+                    "resource_request": request.intent.resource_request.as_dict(),
+                    "resource_enforcement": enforcement.as_dict(),
                 },
             )
             monitor = threading.Thread(
@@ -277,7 +305,9 @@ class CodexExecProvider:
         if process is None or request is None:
             return
         try:
-            exit_code = process.wait(timeout=request.intent.timeout_seconds)
+            exit_code = process.wait(
+                timeout=request.intent.resource_request.timeout_seconds
+            )
         except subprocess.TimeoutExpired:
             try:
                 process.kill()
@@ -322,6 +352,13 @@ class CodexExecProvider:
             state = ProviderState.FAILED
             detail_code = "codex_exec_failed"
         artifacts = self._collect_artifacts(Path(request.output_directory))
+        if (
+            state is ProviderState.SUCCEEDED
+            and sum(artifact.size_bytes for artifact in artifacts)
+            > request.intent.resource_request.max_output_bytes
+        ):
+            state = ProviderState.FAILED
+            detail_code = "codex_exec_output_limit_exceeded"
         self._write_json_atomic(
             completion_path,
             {

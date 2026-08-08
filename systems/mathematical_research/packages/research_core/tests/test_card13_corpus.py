@@ -35,6 +35,7 @@ from research_core.card13_contract import (  # noqa: E402
     Card13ContractDocument,
     validate_custody_attestation_shape,
 )
+from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.qualification_controller import (  # noqa: E402
     QualificationExposureBinding,
     QualificationRole,
@@ -294,6 +295,19 @@ class Card13CorpusTest(unittest.TestCase):
         }
         self.assertEqual(len(families), 3)
         self.assertFalse(corpus.to_mapping()["restricted_content_present"])
+
+    def test_content_digest_is_configuration_independent_and_instance_is_bound(self):
+        first = self._corpus(configuration_label="configuration.one")
+        second = self._corpus(configuration_label="configuration.two")
+
+        self.assertEqual(first.corpus_content_digest, second.corpus_content_digest)
+        self.assertNotEqual(first.corpus_digest, second.corpus_digest)
+        self.assertEqual(
+            first.corpus_content_digest,
+            hashlib.sha256(canonical_json_bytes(first.content_mapping())).hexdigest(),
+        )
+        with self.assertRaisesRegex(ValueError, "corpus_content_digest is stale"):
+            replace(first, corpus_content_digest=digest("stale-content"))
 
     def test_case_contract_rejects_single_action_and_historical_key_conflation(self):
         with self.assertRaisesRegex(ValueError, "at least two"):

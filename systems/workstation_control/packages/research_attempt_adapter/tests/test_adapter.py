@@ -10,16 +10,25 @@ from systems.workstation_control.packages.research_attempt_adapter import (
     AttemptIntent,
     AttemptJournal,
     AttemptState,
+    CancellationPolicy,
+    CodexExecProvider,
     ContractError,
     ExecutionFence,
     FakeAttemptProvider,
     FakeProviderBackend,
+    FakeSourceVerifier,
     InjectedCrash,
     JournalConflictError,
+    NetworkPolicy,
     OutputArtifact,
     ProviderObservation,
     ProviderState,
+    QualificationScope,
     ResearchAttemptAdapter,
+    ResourceRequest,
+    SandboxPolicy,
+    SourceVerification,
+    SourceVerificationError,
     sha256_file,
 )
 
@@ -42,7 +51,12 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         self.journal = AttemptJournal(self.journal_path)
         self.backend = FakeProviderBackend()
         self.provider = FakeAttemptProvider(self.backend)
-        self.adapter = ResearchAttemptAdapter(self.journal, [self.provider])
+        self.source_verifier = FakeSourceVerifier()
+        self.adapter = ResearchAttemptAdapter(
+            self.journal,
+            [self.provider],
+            source_verifier=self.source_verifier,
+        )
         self.intent = self.make_intent()
         self.fence = self.make_fence()
         self.adapter.install_fence(self.fence)
@@ -67,11 +81,25 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
             "source_commit": "8" * 40,
             "source_digest": _digest("9"),
             "provider_id": "fake_provider",
+            "provider_profile": "fake-provider.v1",
+            "model_profile": "fake-model.v1",
+            "sandbox_policy": SandboxPolicy.READ_ONLY,
+            "resource_request": ResourceRequest(
+                vcpu=1,
+                memory_mb=512,
+                disk_mb=1024,
+                timeout_seconds=60,
+                max_output_bytes=1024 * 1024,
+            ),
+            "allowed_tools": ("python",),
+            "network_policy": NetworkPolicy.DENIED,
+            "network_allowlist": (),
+            "cancellation_policy": CancellationPolicy(),
+            "qualification_scope": QualificationScope.NONSECRET,
             "working_directory": str(self.work),
             "prompt_path": str(self.prompt),
             "prompt_digest": sha256_file(self.prompt),
             "output_root": str(self.output),
-            "timeout_seconds": 60,
         }
         values.update(overrides)
         return AttemptIntent(**values)
@@ -119,6 +147,147 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         self.assertEqual(again.state, AttemptState.RUNNING)
         self.assertEqual(self.backend.launch_calls, 1)
 
+    def test_source_is_verified_before_launch_event_and_provider_effect(self) -> None:
+        prepared = self.prepare()
+        observations = []
+        journal = self.journal
+        backend = self.backend
+
+        class InspectingVerifier:
+            def verify(self, intent):
+                observations.append(
+                    (
+                        journal.get_attempt(prepared.attempt_id).state,
+                        [event.event_type for event in journal.events(prepared.attempt_id)],
+                        backend.launch_calls,
+                    )
+                )
+                return SourceVerification(
+                    verifier_id="inspecting_verifier",
+                    source_commit=intent.source_commit,
+                    source_digest=intent.source_digest,
+                )
+
+        adapter = ResearchAttemptAdapter(
+            self.journal,
+            [self.provider],
+            source_verifier=InspectingVerifier(),
+        )
+        running = adapter.dispatch(prepared.attempt_id)
+        self.assertEqual(
+            observations,
+            [(AttemptState.PREPARED, ["prepared"], 0)],
+        )
+        self.assertEqual(running.state, AttemptState.RUNNING)
+        self.assertEqual(
+            [event.event_type for event in self.journal.events(prepared.attempt_id)],
+            [
+                "prepared",
+                "source_verified",
+                "resource_enforcement_checked",
+                "launch_requested",
+                "provider_observation",
+            ],
+        )
+
+    def test_source_verifier_rejection_is_typed_and_has_no_launch_effect(self) -> None:
+        prepared = self.prepare()
+        adapter = ResearchAttemptAdapter(
+            self.journal,
+            [self.provider],
+            source_verifier=FakeSourceVerifier(reject=True),
+        )
+        with self.assertRaises(SourceVerificationError) as raised:
+            adapter.dispatch(prepared.attempt_id)
+        self.assertEqual(raised.exception.code, "source_verification_rejected")
+        self.assertEqual(self.backend.launch_calls, 0)
+        self.assertEqual(self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED)
+        self.assertEqual(
+            [event.event_type for event in self.journal.events(prepared.attempt_id)],
+            ["prepared"],
+        )
+
+    def test_mismatched_source_verification_blocks_before_launch(self) -> None:
+        prepared = self.prepare()
+
+        class MismatchedVerifier:
+            def verify(self, intent):
+                return SourceVerification(
+                    verifier_id="mismatched_verifier",
+                    source_commit="a" * 40,
+                    source_digest=intent.source_digest,
+                )
+
+        adapter = ResearchAttemptAdapter(
+            self.journal,
+            [self.provider],
+            source_verifier=MismatchedVerifier(),
+        )
+        with self.assertRaises(AttemptBlockedError) as raised:
+            adapter.dispatch(prepared.attempt_id)
+        self.assertEqual(raised.exception.code, "source_verification_mismatch")
+        self.assertEqual(self.backend.launch_calls, 0)
+        self.assertEqual(
+            [event.event_type for event in self.journal.events(prepared.attempt_id)],
+            ["prepared"],
+        )
+
+    def test_operational_profiles_and_resources_are_bound_and_round_trip(self) -> None:
+        prepared = self.prepare()
+        self.assertEqual(prepared.intent.provider_profile, "fake-provider.v1")
+        self.assertEqual(prepared.intent.model_profile, "fake-model.v1")
+        self.assertEqual(prepared.intent.resource_request.vcpu, 1)
+        self.assertEqual(prepared.intent.resource_request.memory_mb, 512)
+        changed = self.make_intent(
+            model_profile="fake-model.v2",
+            resource_request=ResourceRequest(
+                vcpu=2,
+                memory_mb=1024,
+                disk_mb=2048,
+                timeout_seconds=90,
+                max_output_bytes=2 * 1024 * 1024,
+            ),
+        )
+        self.assertNotEqual(changed.binding_digest, prepared.intent.binding_digest)
+        with self.assertRaises(JournalConflictError):
+            self.adapter.prepare(changed, fence_id=self.fence.fence_id)
+
+    def test_restricted_scope_rejects_codex_nonhard_limits_before_launch(self) -> None:
+        launch_calls = []
+
+        def forbidden_popen(*args, **kwargs):
+            launch_calls.append((args, kwargs))
+            raise AssertionError("restricted qualification must not launch Codex")
+
+        provider = CodexExecProvider(popen_factory=forbidden_popen)
+        adapter = ResearchAttemptAdapter(
+            self.journal,
+            [provider],
+            source_verifier=self.source_verifier,
+        )
+        fence = self.make_fence(fence_id="fence-codex", provider_id="codex_exec")
+        adapter.install_fence(fence)
+        intent = self.make_intent(
+            intent_id="intent.case-a.arm-codex",
+            arm_id="arm-codex",
+            provider_id="codex_exec",
+            provider_profile="codex-provider.v1",
+            model_profile="gpt-test-frozen",
+            qualification_scope=QualificationScope.RESTRICTED,
+        )
+        prepared = adapter.prepare(intent, fence_id=fence.fence_id)
+        with self.assertRaises(AttemptBlockedError) as raised:
+            adapter.dispatch(prepared.attempt_id)
+        self.assertEqual(raised.exception.code, "restricted_hard_limits_unavailable")
+        self.assertEqual(launch_calls, [])
+        self.assertEqual(self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED)
+
+    def test_nonsecret_scope_allows_honest_unsupported_resource_report(self) -> None:
+        self.backend.hard_resource_enforcement = False
+        running = self.adapter.dispatch(self.prepare().attempt_id)
+        self.assertEqual(running.state, AttemptState.RUNNING)
+        self.assertEqual(self.backend.launch_calls, 1)
+
     def test_crash_before_provider_call_recovers_unknown_without_launch(self) -> None:
         prepared = self.prepare()
 
@@ -129,6 +298,7 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         crashing = ResearchAttemptAdapter(
             self.journal,
             [self.provider],
+            source_verifier=self.source_verifier,
             failure_injector=crash,
         )
         with self.assertRaises(InjectedCrash):
@@ -137,7 +307,11 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
             self.journal.get_attempt(prepared.attempt_id).state,
             AttemptState.LAUNCH_REQUESTED,
         )
-        restarted = ResearchAttemptAdapter(self.journal, [self.provider])
+        restarted = ResearchAttemptAdapter(
+            self.journal,
+            [self.provider],
+            source_verifier=self.source_verifier,
+        )
         recovered = restarted.recover()
         self.assertEqual(recovered[0].state, AttemptState.UNKNOWN)
         self.assertEqual(self.backend.launch_calls, 0)
@@ -155,19 +329,28 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         crashing = ResearchAttemptAdapter(
             self.journal,
             [self.provider],
+            source_verifier=self.source_verifier,
             failure_injector=crash,
         )
         with self.assertRaises(InjectedCrash):
             crashing.dispatch(prepared.attempt_id)
         self.assertEqual(self.backend.launch_calls, 1)
-        restarted = ResearchAttemptAdapter(self.journal, [self.provider])
+        restarted = ResearchAttemptAdapter(
+            self.journal,
+            [self.provider],
+            source_verifier=self.source_verifier,
+        )
         recovered = restarted.recover()
         self.assertEqual(recovered[0].state, AttemptState.RUNNING)
         self.assertEqual(self.backend.launch_calls, 1)
 
     def test_restart_leaves_prepared_attempt_unlaunched_and_unqueried(self) -> None:
         prepared = self.prepare()
-        restarted = ResearchAttemptAdapter(self.journal, [self.provider])
+        restarted = ResearchAttemptAdapter(
+            self.journal,
+            [self.provider],
+            source_verifier=self.source_verifier,
+        )
         self.assertEqual(restarted.recover(), [])
         self.assertEqual(self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED)
         self.assertEqual(self.backend.launch_calls, 0)
@@ -201,12 +384,17 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         crashing = ResearchAttemptAdapter(
             self.journal,
             [self.provider],
+            source_verifier=self.source_verifier,
             failure_injector=crash,
         )
         with self.assertRaises(InjectedCrash):
             crashing.cancel(running.attempt_id)
         self.assertEqual(self.backend.cancel_calls, 1)
-        restarted = ResearchAttemptAdapter(self.journal, [self.provider])
+        restarted = ResearchAttemptAdapter(
+            self.journal,
+            [self.provider],
+            source_verifier=self.source_verifier,
+        )
         record = restarted.recover()[0]
         self.assertEqual(record.state, AttemptState.CANCELLED)
         self.assertEqual(self.backend.cancel_calls, 1)
