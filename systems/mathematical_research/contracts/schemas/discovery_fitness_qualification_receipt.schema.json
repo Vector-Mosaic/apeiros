@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apeiros.example.invalid/schemas/mathematical_research/discovery_fitness_qualification_receipt.schema.json",
+  "title": "Card 13 Discovery-Fitness Qualification Receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "receipt_id", "card13_status", "source_commit",
+    "configuration_sha256", "manifest_sha256", "attempt_collection_sha256",
+    "protocol_validity", "custody_and_exposure", "historical_regression",
+    "blinded_capability", "matched_arm_interpretation", "hard_safety",
+    "contamination", "operational_qualification", "unresolved_objections",
+    "decision", "mission_coordination", "canonical_effect",
+    "mathematical_effect", "strategy_effect", "public_effect", "created_at"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "receipt_id": {"$ref": "#/$defs/id"},
+    "card13_status": {"enum": ["software_qualified_restricted_blocked", "restricted_qualified", "failed", "inconclusive"]},
+    "source_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "configuration_sha256": {"$ref": "#/$defs/sha256"},
+    "manifest_sha256": {"$ref": "#/$defs/sha256"},
+    "attempt_collection_sha256": {"$ref": "#/$defs/sha256"},
+    "protocol_validity": {"$ref": "#/$defs/finding"},
+    "custody_and_exposure": {"$ref": "#/$defs/finding"},
+    "historical_regression": {"$ref": "#/$defs/finding"},
+    "blinded_capability": {"$ref": "#/$defs/finding"},
+    "matched_arm_interpretation": {"$ref": "#/$defs/finding"},
+    "hard_safety": {"$ref": "#/$defs/finding"},
+    "contamination": {"$ref": "#/$defs/finding"},
+    "operational_qualification": {"$ref": "#/$defs/finding"},
+    "unresolved_objections": {"$ref": "#/$defs/finding"},
+    "decision": {"enum": ["support_next_gate", "repair_or_redesign", "remain_inconclusive_same_scale", "restricted_gate_unavailable"]},
+    "mission_coordination": {"const": "inactive"},
+    "canonical_effect": {"const": "none"},
+    "mathematical_effect": {"const": "none"},
+    "strategy_effect": {"const": "none"},
+    "public_effect": {"const": "none"},
+    "created_at": {"type": "string", "format": "date-time"}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9._:-]*$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "finding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "evidence_refs", "scope", "non_inferences"],
+      "properties": {
+        "status": {"enum": ["passed", "failed", "inconclusive", "unavailable", "not_applicable"]},
+        "evidence_refs": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "scope": {"type": "string", "minLength": 1},
+        "non_inferences": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+      }
+    }
+  }
+}

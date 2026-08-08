@@ -1331,6 +1331,31 @@ mathematical effect occurs.
 
 [Private operational or separate-project material omitted.]
 
+#### Card 13 implementation blueprint
+
+Card 13 is one staged qualification with seven non-substitutable build cards.
+Cards C13-A through C13-F may run only against caller-supplied disposable or
+shadow roots and nonsecret fixtures. C13-G is the sole restricted one-shot
+qualification and cannot begin until its external-custody preconditions are
+independently verified. A passing earlier card cannot compensate for a failed or
+unavailable later card.
+
+[Private operational or separate-project material omitted.]
+
+The initial concrete provider for C13-B is `codex exec`, not an automation of
+the Codex Desktop UI and not a claim that an interactive native subagent call is
+a recoverable Attempt. A later supported native-subagent provider may implement
+the same Workstation adapter contract after separate compatibility and recovery
+qualification. Changing provider, model, prompt, Context, source, budget,
+question, output contract, arm set, reserve order, or custody mechanism changes
+the configuration and requires a successor qualification; it is not a retry.
+
+C13-G is unavailable when actual restricted masters or a separate authenticated
+custodian do not exist. In that state the correct closeout is
+`implemented_through_nonsecret_qualification; restricted_one_shot_blocked`, not
+a synthetic blinded-capability claim, a prompt-withheld substitute, or an
+automatic transition to Card 14.
+
 ### Card 14 - One bounded clean-room RH Mission, separately authorized
 
 [Private operational or separate-project material omitted.]

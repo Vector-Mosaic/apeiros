@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apeiros.example.invalid/schemas/mathematical_research/research_attempt_result_envelope.v2.schema.json",
+  "title": "Workstation-Owned Card 13 Attempt Result Envelope v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "kind", "attempt_owner", "attempt_id",
+    "attempt_chain_id", "attempt_sequence", "execution_intent_id",
+    "session_id", "configuration_sha256", "manifest_sha256", "case_id",
+    "arm_id", "coordination_epoch", "authorization_sha256",
+    "provider_fence_sha256", "provider_attempt_ref", "lifecycle", "terminal",
+    "late", "unknown_effect", "provider_effect", "input_artifact_sha256",
+    "output_artifact_sha256", "receipt_sha256", "raw_measurement_refs",
+    "lifecycle_evidence_sha256", "semantic_intent_sha256",
+    "retry_of_attempt_id", "started_at", "finished_at", "settlement_state",
+    "canonical_effect", "mathematical_effect", "strategy_effect"
+  ],
+  "properties": {
+    "schema_version": {"const": 2},
+    "kind": {"const": "research_attempt_result_envelope"},
+    "attempt_owner": {"const": "workstation_control"},
+    "attempt_id": {"$ref": "#/$defs/id"},
+    "attempt_chain_id": {"$ref": "#/$defs/id"},
+    "attempt_sequence": {"type": "integer", "minimum": 1},
+    "execution_intent_id": {"$ref": "#/$defs/id"},
+    "session_id": {"$ref": "#/$defs/id"},
+    "configuration_sha256": {"$ref": "#/$defs/sha256"},
+    "manifest_sha256": {"$ref": "#/$defs/sha256"},
+    "case_id": {"$ref": "#/$defs/id"},
+    "arm_id": {"$ref": "#/$defs/id"},
+    "coordination_epoch": {"$ref": "#/$defs/id"},
+    "authorization_sha256": {"$ref": "#/$defs/sha256"},
+    "provider_fence_sha256": {"$ref": "#/$defs/sha256"},
+    "provider_attempt_ref": {"$ref": "#/$defs/nonEmptyString"},
+    "lifecycle": {"enum": ["prepared", "submitting", "running", "succeeded", "failed", "cancelled", "unknown"]},
+    "terminal": {"type": "boolean"},
+    "late": {"type": "boolean"},
+    "unknown_effect": {"type": "boolean"},
+    "provider_effect": {"enum": ["none", "known_terminal", "unknown"]},
+    "input_artifact_sha256": {"$ref": "#/$defs/sha256"},
+    "output_artifact_sha256": {"$ref": "#/$defs/nullableSha256"},
+    "receipt_sha256": {"$ref": "#/$defs/nullableSha256"},
+    "raw_measurement_refs": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/rawMeasurementRef"}},
+    "lifecycle_evidence_sha256": {"$ref": "#/$defs/sha256"},
+    "semantic_intent_sha256": {"$ref": "#/$defs/sha256"},
+    "retry_of_attempt_id": {"$ref": "#/$defs/nullableId"},
+    "started_at": {"$ref": "#/$defs/nullableTimestamp"},
+    "finished_at": {"$ref": "#/$defs/nullableTimestamp"},
+    "settlement_state": {"enum": ["reserved", "eligible", "evidence_only", "blocked_unknown"]},
+    "canonical_effect": {"const": "none"},
+    "mathematical_effect": {"const": "none"},
+    "strategy_effect": {"const": "none"}
+  },
+  "$defs": {
+    "nonEmptyString": {"type": "string", "minLength": 1},
+    "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9._:-]*$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "nullableSha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]},
+    "nullableId": {"oneOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+    "nullableTimestamp": {"oneOf": [{"type": "string", "format": "date-time"}, {"type": "null"}]},
+    "rawMeasurementRef": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "uri", "sha256", "byte_length"],
+      "properties": {
+        "kind": {"enum": ["events", "stdout", "stderr", "final_output", "metrics", "receipt", "process_control"]},
+        "uri": {"type": "string", "pattern": "^[a-z][a-z0-9+.-]*://[^\\s]+$"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "byte_length": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}

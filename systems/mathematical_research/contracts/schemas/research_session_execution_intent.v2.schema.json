@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apeiros.example.invalid/schemas/mathematical_research/research_session_execution_intent.v2.schema.json",
+  "title": "Card 13 Shadow Qualification Session Execution Intent v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "kind", "adapter_state", "dispatch_authorized",
+    "coordination_mode", "topology", "intent_id", "project_id",
+    "coordination_epoch", "campaign_quiescence_sha256", "mission_id",
+    "mission_revision", "authorization_sha256", "control_revision",
+    "context_id", "context_revision", "session_id", "session_revision",
+    "support_function", "input_references", "source_commit",
+    "source_tree_sha256", "configuration_sha256", "manifest_sha256",
+    "case_id", "arm_id", "preselection_sha256", "semantic_intent_sha256",
+    "requested_action", "role", "question_sha256", "output_contract_sha256",
+    "allowed_tools", "network_policy", "network_allowlist",
+    "provider_profile", "model_profile", "sandbox_policy",
+    "resource_request", "cancellation_policy", "result_schema_version",
+    "created_at", "canonical_effect", "mathematical_effect", "strategy_effect"
+  ],
+  "properties": {
+    "schema_version": {"const": 2},
+    "kind": {"const": "research_session_execution_intent"},
+    "adapter_state": {"const": "card13_shadow_active"},
+    "dispatch_authorized": {"const": true},
+    "coordination_mode": {"const": "mission_shadow_qualification"},
+    "topology": {"const": "mission_support"},
+    "intent_id": {"$ref": "#/$defs/id"},
+    "project_id": {"$ref": "#/$defs/id"},
+    "coordination_epoch": {"$ref": "#/$defs/id"},
+    "campaign_quiescence_sha256": {"$ref": "#/$defs/sha256"},
+    "mission_id": {"$ref": "#/$defs/id"},
+    "mission_revision": {"$ref": "#/$defs/revision"},
+    "authorization_sha256": {"$ref": "#/$defs/sha256"},
+    "control_revision": {"$ref": "#/$defs/revision"},
+    "context_id": {"$ref": "#/$defs/id"},
+    "context_revision": {"$ref": "#/$defs/revision"},
+    "session_id": {"$ref": "#/$defs/id"},
+    "session_revision": {"$ref": "#/$defs/revision"},
+    "support_function": {"enum": ["historical_replay", "known_mathematics_qualification", "context_comparison", "adjudication", "qualification_synthesis"]},
+    "input_references": {
+      "type": "array", "uniqueItems": true,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["kind", "object_id", "revision", "sha256"],
+        "properties": {
+          "kind": {"enum": ["program", "branch", "candidate", "evidence", "source"]},
+          "object_id": {"$ref": "#/$defs/id"},
+          "revision": {"$ref": "#/$defs/revision"},
+          "sha256": {"$ref": "#/$defs/sha256"}
+        }
+      }
+    },
+    "source_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "source_tree_sha256": {"$ref": "#/$defs/sha256"},
+    "configuration_sha256": {"$ref": "#/$defs/sha256"},
+    "manifest_sha256": {"$ref": "#/$defs/sha256"},
+    "case_id": {"$ref": "#/$defs/id"},
+    "arm_id": {"$ref": "#/$defs/id"},
+    "preselection_sha256": {"$ref": "#/$defs/sha256"},
+    "semantic_intent_sha256": {"$ref": "#/$defs/sha256"},
+    "requested_action": {"const": "execute_preregistered_qualification_arm"},
+    "role": {"$ref": "#/$defs/nonEmptyString"},
+    "question_sha256": {"$ref": "#/$defs/sha256"},
+    "output_contract_sha256": {"$ref": "#/$defs/sha256"},
+    "allowed_tools": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/nonEmptyString"}},
+    "network_policy": {"enum": ["denied", "allowlisted"]},
+    "network_allowlist": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/nonEmptyString"}},
+    "provider_profile": {"$ref": "#/$defs/nonEmptyString"},
+    "model_profile": {"$ref": "#/$defs/nonEmptyString"},
+    "sandbox_policy": {"enum": ["read-only", "workspace-write"]},
+    "resource_request": {"$ref": "#/$defs/resourceRequest"},
+    "cancellation_policy": {"$ref": "#/$defs/cancellationPolicy"},
+    "result_schema_version": {"const": 2},
+    "created_at": {"type": "string", "format": "date-time"},
+    "canonical_effect": {"const": "none"},
+    "mathematical_effect": {"const": "none"},
+    "strategy_effect": {"const": "none"}
+  },
+  "$defs": {
+    "nonEmptyString": {"type": "string", "minLength": 1},
+    "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9._:-]*$"},
+    "revision": {"type": "integer", "minimum": 1},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "resourceRequest": {
+      "type": "object", "additionalProperties": false,
+      "required": ["vcpu", "memory_mb", "disk_mb", "timeout_seconds", "max_output_bytes"],
+      "properties": {
+        "vcpu": {"type": "integer", "minimum": 1},
+        "memory_mb": {"type": "integer", "minimum": 1},
+        "disk_mb": {"type": "integer", "minimum": 1},
+        "timeout_seconds": {"type": "integer", "minimum": 1},
+        "max_output_bytes": {"type": "integer", "minimum": 1}
+      }
+    },
+    "cancellationPolicy": {
+      "type": "object", "additionalProperties": false,
+      "required": ["authorization_bound", "coordination_epoch_bound", "on_pause", "on_revoke", "retry_on_unknown"],
+      "properties": {
+        "authorization_bound": {"const": true},
+        "coordination_epoch_bound": {"const": true},
+        "on_pause": {"const": "request_cancel"},
+        "on_revoke": {"const": "request_cancel"},
+        "retry_on_unknown": {"const": false}
+      }
+    }
+  }
+}

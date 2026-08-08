@@ -1,0 +1,402 @@
+"""Concrete Attempt lifecycle coordinator over the append-only journal."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable, Iterable
+
+from .errors import (
+    AttemptBlockedError,
+    ContractError,
+    ProviderEffectUnknownError,
+    ProviderRejectedError,
+)
+from .journal import AttemptJournal
+from .models import (
+    AttemptIntent,
+    AttemptRecord,
+    AttemptState,
+    ExecutionFence,
+    ProviderObservation,
+    ProviderState,
+    TERMINAL_STATES,
+    canonical_json_bytes,
+    sha256_bytes,
+    sha256_file,
+)
+from .provider import AttemptProvider, LaunchRequest, ProviderRequest
+
+
+FailureInjector = Callable[[str, AttemptRecord], None]
+
+
+class ResearchAttemptAdapter:
+    """Own concrete Attempt effects without owning research policy."""
+
+    def __init__(
+        self,
+        journal: AttemptJournal,
+        providers: Iterable[AttemptProvider],
+        *,
+        failure_injector: FailureInjector | None = None,
+    ) -> None:
+        self.journal = journal
+        self._providers: dict[str, AttemptProvider] = {}
+        for provider in providers:
+            if provider.provider_id in self._providers:
+                raise ContractError(
+                    "duplicate_provider",
+                    "A provider ID may be registered only once.",
+                )
+            self._providers[provider.provider_id] = provider
+        self._failure_injector = failure_injector
+
+    def _inject(self, point: str, record: AttemptRecord) -> None:
+        if self._failure_injector is not None:
+            self._failure_injector(point, record)
+
+    def _provider(self, provider_id: str) -> AttemptProvider:
+        try:
+            return self._providers[provider_id]
+        except KeyError as exc:
+            raise AttemptBlockedError(
+                "provider_unavailable",
+                "The Attempt provider is not registered.",
+            ) from exc
+
+    @staticmethod
+    def output_directory(record: AttemptRecord) -> str:
+        return str((Path(record.intent.output_root) / record.attempt_id).resolve(strict=False))
+
+    def install_fence(self, fence: ExecutionFence) -> ExecutionFence:
+        self._provider(fence.provider_id)
+        return self.journal.install_fence(fence)
+
+    def prepare(self, intent: AttemptIntent, *, fence_id: str) -> AttemptRecord:
+        self._provider(intent.provider_id)
+        return self.journal.prepare(intent, fence_id)
+
+    def dispatch(self, attempt_id: str) -> AttemptRecord:
+        record = self.journal.get_attempt(attempt_id)
+        if record.state is not AttemptState.PREPARED:
+            # Idempotent reads never create another provider effect.
+            return record
+        self.journal.require_active_fence(record.fence_id, record.intent)
+        self._verify_launch_inputs(record)
+        output_directory = self.output_directory(record)
+        Path(output_directory).mkdir(parents=True, exist_ok=True)
+        self.journal.append_event(
+            attempt_id=record.attempt_id,
+            operation_key="launch_requested",
+            event_type="launch_requested",
+            state=AttemptState.LAUNCH_REQUESTED,
+            detail_code="provider_launch_requested",
+        )
+        record = self.journal.get_attempt(attempt_id)
+        self._inject("after_launch_persisted_before_provider", record)
+        request = LaunchRequest(
+            attempt_id=record.attempt_id,
+            chain_id=record.chain_id,
+            attempt_sequence=record.attempt_sequence,
+            fence_id=record.fence_id,
+            binding_digest=record.intent.binding_digest,
+            intent=record.intent,
+            output_directory=output_directory,
+        )
+        provider = self._provider(record.intent.provider_id)
+        try:
+            observation = provider.launch(request)
+        except ProviderRejectedError as exc:
+            self.journal.append_event(
+                attempt_id=attempt_id,
+                operation_key="launch_rejected",
+                event_type="launch_rejected",
+                state=AttemptState.FAILED,
+                detail_code=exc.code,
+            )
+            return self.journal.get_attempt(attempt_id)
+        except ProviderEffectUnknownError as exc:
+            return self._record_unknown(record, exc.code, "launch_unknown")
+        except Exception:
+            return self._record_unknown(
+                record,
+                "provider_launch_exception",
+                "launch_unknown",
+            )
+        self._inject("after_provider_launch_before_result_persisted", record)
+        return self._apply_observation(record, observation, source="launch")
+
+    def _verify_launch_inputs(self, record: AttemptRecord) -> None:
+        working_directory = Path(record.intent.working_directory)
+        if not working_directory.is_dir():
+            raise AttemptBlockedError(
+                "working_directory_unavailable",
+                "The exact working directory is unavailable.",
+            )
+        prompt_path = Path(record.intent.prompt_path)
+        if not prompt_path.is_file():
+            raise AttemptBlockedError(
+                "prompt_unavailable",
+                "The exact prompt file is unavailable.",
+            )
+        if sha256_file(prompt_path) != record.intent.prompt_digest:
+            raise AttemptBlockedError(
+                "prompt_digest_mismatch",
+                "The prompt file no longer matches its frozen digest.",
+            )
+
+    def cancel(self, attempt_id: str) -> AttemptRecord:
+        record = self.journal.get_attempt(attempt_id)
+        if record.state is AttemptState.PREPARED:
+            self.journal.append_event(
+                attempt_id=attempt_id,
+                operation_key="cancelled_before_launch",
+                event_type="cancelled",
+                state=AttemptState.CANCELLED,
+                detail_code="cancelled_before_launch",
+            )
+            return self.journal.get_attempt(attempt_id)
+        if record.state in TERMINAL_STATES or record.state is AttemptState.CANCEL_REQUESTED:
+            return record
+        self.journal.append_event(
+            attempt_id=attempt_id,
+            operation_key="cancel_requested",
+            event_type="cancel_requested",
+            state=AttemptState.CANCEL_REQUESTED,
+            detail_code="provider_cancel_requested",
+            provider_ref=record.provider_ref,
+        )
+        record = self.journal.get_attempt(attempt_id)
+        self._inject("after_cancel_persisted_before_provider", record)
+        provider = self._provider(record.intent.provider_id)
+        try:
+            observation = provider.cancel(self._provider_request(record))
+        except ProviderEffectUnknownError as exc:
+            return self._record_unknown(record, exc.code, "cancel_unknown")
+        except ProviderRejectedError:
+            return self._record_unknown(
+                record,
+                "provider_cancel_rejected",
+                "cancel_unknown",
+            )
+        except Exception:
+            return self._record_unknown(
+                record,
+                "provider_cancel_exception",
+                "cancel_unknown",
+            )
+        self._inject("after_provider_cancel_before_result_persisted", record)
+        return self._apply_observation(record, observation, source="cancel")
+
+    def reconcile(self, attempt_id: str) -> AttemptRecord:
+        record = self.journal.get_attempt(attempt_id)
+        if record.state is AttemptState.PREPARED:
+            return record
+        if record.state in TERMINAL_STATES and record.state is not AttemptState.UNKNOWN:
+            return record
+        provider = self._provider(record.intent.provider_id)
+        try:
+            observation = provider.reconcile(self._provider_request(record))
+        except ProviderEffectUnknownError as exc:
+            return self._record_unknown(record, exc.code, "reconcile_unknown")
+        except Exception:
+            # A failed observation creates no new provider effect. Preserve the
+            # already durable state rather than inventing a transition.
+            return record
+        return self._apply_observation(record, observation, source="reconcile")
+
+    def ingest_observation(
+        self,
+        attempt_id: str,
+        observation: ProviderObservation,
+    ) -> AttemptRecord:
+        """Persist a provider-pushed observation under the same late-result rules."""
+        record = self.journal.get_attempt(attempt_id)
+        return self._apply_observation(record, observation, source="ingress")
+
+    def recover(self) -> list[AttemptRecord]:
+        """Reconcile durable nonfinal work; never call provider.launch."""
+        recovered: list[AttemptRecord] = []
+        for record in self.journal.list_recoverable():
+            recovered.append(self.reconcile(record.attempt_id))
+        return recovered
+
+    def retry(self, previous_attempt_id: str) -> AttemptRecord:
+        previous = self.journal.get_attempt(previous_attempt_id)
+        self.journal.require_active_fence(previous.fence_id, previous.intent)
+        return self.journal.retry(previous_attempt_id)
+
+    def revoke_fence(self, fence_id: str) -> list[AttemptRecord]:
+        """Fence future launch first, then best-effort stop active descendants."""
+        self.journal.revoke_fence(fence_id)
+        results: list[AttemptRecord] = []
+        for record in self.journal.list_for_fence(fence_id):
+            if record.state is AttemptState.PREPARED:
+                self.journal.append_event(
+                    attempt_id=record.attempt_id,
+                    operation_key="fenced_before_launch",
+                    event_type="fenced",
+                    state=AttemptState.FENCED,
+                    detail_code="provider_fence_revoked",
+                    evidence_only=True,
+                )
+            elif record.state not in TERMINAL_STATES:
+                self.journal.append_event(
+                    attempt_id=record.attempt_id,
+                    operation_key="fence_cancel_requested",
+                    event_type="cancel_requested",
+                    state=AttemptState.CANCEL_REQUESTED,
+                    detail_code="fence_cancel_requested",
+                    provider_ref=record.provider_ref,
+                )
+                current = self.journal.get_attempt(record.attempt_id)
+                try:
+                    observation = self._provider(current.intent.provider_id).cancel(
+                        self._provider_request(current)
+                    )
+                except Exception:
+                    self._record_unknown(
+                        current,
+                        "fence_cancel_unknown",
+                        "fence_cancel_unknown",
+                    )
+                else:
+                    if observation.state in {
+                        ProviderState.CANCELLED,
+                        ProviderState.SUCCEEDED,
+                        ProviderState.FAILED,
+                    }:
+                        self.journal.append_event(
+                            attempt_id=current.attempt_id,
+                            operation_key="fenced_terminal_" + observation.state.value,
+                            event_type="fenced",
+                            state=AttemptState.FENCED,
+                            detail_code="provider_fence_revoked",
+                            provider_ref=observation.provider_ref,
+                            provider_state=observation.state,
+                            evidence_only=True,
+                            exit_code=observation.exit_code,
+                            artifacts=observation.artifacts,
+                        )
+                    else:
+                        self._record_unknown(
+                            current,
+                            "fence_cancel_unconfirmed",
+                            "fence_cancel_unknown",
+                        )
+            results.append(self.journal.get_attempt(record.attempt_id))
+        return results
+
+    def _provider_request(self, record: AttemptRecord) -> ProviderRequest:
+        return ProviderRequest(
+            attempt_id=record.attempt_id,
+            provider_ref=record.provider_ref,
+            binding_digest=record.intent.binding_digest,
+            output_directory=self.output_directory(record),
+        )
+
+    def _record_unknown(
+        self,
+        record: AttemptRecord,
+        detail_code: str,
+        event_type: str,
+    ) -> AttemptRecord:
+        self.journal.append_event(
+            attempt_id=record.attempt_id,
+            operation_key=event_type,
+            event_type=event_type,
+            state=AttemptState.UNKNOWN,
+            detail_code=detail_code,
+            provider_ref=record.provider_ref,
+            evidence_only=True,
+        )
+        return self.journal.get_attempt(record.attempt_id)
+
+    def _apply_observation(
+        self,
+        record: AttemptRecord,
+        observation: ProviderObservation,
+        *,
+        source: str,
+    ) -> AttemptRecord:
+        if observation.provider_id != record.intent.provider_id:
+            return self._record_unknown(
+                record,
+                "provider_identity_mismatch",
+                source + "_unknown",
+            )
+        self._validate_artifact_paths(record, observation)
+        current = self.journal.get_attempt(record.attempt_id)
+        _, fence_active = self.journal.get_fence(current.fence_id)
+        if current.state in TERMINAL_STATES or not fence_active:
+            observation_digest = self._observation_digest(observation)
+            self.journal.append_event(
+                attempt_id=current.attempt_id,
+                operation_key="late_" + observation_digest[:24],
+                event_type="late_result",
+                state=current.state,
+                detail_code="late_provider_observation",
+                provider_ref=observation.provider_ref,
+                provider_state=observation.state,
+                evidence_only=True,
+                exit_code=observation.exit_code,
+                artifacts=observation.artifacts,
+            )
+            return self.journal.get_attempt(current.attempt_id)
+        if observation.state in {ProviderState.NOT_FOUND, ProviderState.UNKNOWN}:
+            return self._record_unknown(
+                current,
+                "provider_effect_unknown",
+                source + "_unknown",
+            )
+        state = {
+            ProviderState.RUNNING: AttemptState.RUNNING,
+            ProviderState.SUCCEEDED: AttemptState.SUCCEEDED,
+            ProviderState.FAILED: AttemptState.FAILED,
+            ProviderState.CANCELLED: AttemptState.CANCELLED,
+        }[observation.state]
+        operation_key = source + "_observed_" + observation.state.value
+        self.journal.append_event(
+            attempt_id=current.attempt_id,
+            operation_key=operation_key,
+            event_type="provider_observation",
+            state=state,
+            detail_code=observation.detail_code,
+            provider_ref=observation.provider_ref,
+            provider_state=observation.state,
+            evidence_only=False,
+            exit_code=observation.exit_code,
+            artifacts=observation.artifacts,
+        )
+        return self.journal.get_attempt(current.attempt_id)
+
+    def _validate_artifact_paths(
+        self,
+        record: AttemptRecord,
+        observation: ProviderObservation,
+    ) -> None:
+        output_directory = Path(self.output_directory(record)).resolve(strict=False)
+        for artifact in observation.artifacts:
+            path = Path(artifact.path).resolve(strict=False)
+            try:
+                path.relative_to(output_directory)
+            except ValueError as exc:
+                raise ContractError(
+                    "artifact_outside_attempt",
+                    "A provider artifact path is outside the exact Attempt output directory.",
+                ) from exc
+
+    @staticmethod
+    def _observation_digest(observation: ProviderObservation) -> str:
+        return sha256_bytes(
+            canonical_json_bytes(
+                {
+                    "provider_id": observation.provider_id,
+                    "provider_ref": observation.provider_ref,
+                    "state": observation.state.value,
+                    "detail_code": observation.detail_code,
+                    "exit_code": observation.exit_code,
+                    "artifacts": [artifact.as_dict() for artifact in observation.artifacts],
+                }
+            )
+        )

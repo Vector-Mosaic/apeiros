@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apeiros.example.invalid/schemas/mathematical_research/discovery_fitness_custody_attestation.schema.json",
+  "title": "External Discovery-Fitness Custody Attestation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "kind", "attestation_id", "custody_provider_id",
+    "key_id", "configuration_sha256", "manifest_sha256", "case_id",
+    "master_sha256", "rubric_sha256", "role_set_sha256", "barrier_sha256",
+    "payload_sha256",
+    "purpose", "issued_at", "expires_at", "nonce", "signature_algorithm",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "kind": {"enum": ["custody_ready", "barrier_bound_reveal", "adjudication_result"]},
+    "attestation_id": {"$ref": "#/$defs/id"},
+    "custody_provider_id": {"$ref": "#/$defs/id"},
+    "key_id": {"$ref": "#/$defs/id"},
+    "configuration_sha256": {"$ref": "#/$defs/sha256"},
+    "manifest_sha256": {"$ref": "#/$defs/sha256"},
+    "case_id": {"$ref": "#/$defs/id"},
+    "master_sha256": {"$ref": "#/$defs/sha256"},
+    "rubric_sha256": {"$ref": "#/$defs/sha256"},
+    "role_set_sha256": {"$ref": "#/$defs/sha256"},
+    "barrier_sha256": {"$ref": "#/$defs/nullableSha256"},
+    "payload_sha256": {"$ref": "#/$defs/nullableSha256"},
+    "purpose": {"enum": ["prove_external_custody", "authorize_case_reveal", "return_categorical_adjudication"]},
+    "issued_at": {"type": "string", "format": "date-time"},
+    "expires_at": {"type": "string", "format": "date-time"},
+    "nonce": {"type": "string", "minLength": 16},
+    "signature_algorithm": {"enum": ["Ed25519", "ES256"]},
+    "signature": {"type": "string", "minLength": 32}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9._:-]*$"},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "nullableSha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]}
+  }
+}
