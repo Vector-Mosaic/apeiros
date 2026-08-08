@@ -9,12 +9,14 @@ from systems.workstation_control.packages.research_attempt_adapter import (
     AttemptIntent,
     CancellationPolicy,
     CodexExecProvider,
+    ContractError,
     EnforcementLevel,
     LaunchRequest,
     NetworkPolicy,
     ProviderRequest,
     ProviderState,
     QualificationScope,
+    ResourceEnforcementReport,
     ResourceRequest,
     SandboxPolicy,
     sha256_file,
@@ -148,6 +150,23 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertEqual(report.network_policy, EnforcementLevel.UNSUPPORTED)
         self.assertTrue(report.sandbox_enforced)
         self.assertFalse(report.hard_qualification_ready)
+
+    def test_enforcement_report_rejects_untyped_levels(self) -> None:
+        with self.assertRaises(ContractError) as raised:
+            ResourceEnforcementReport(
+                provider_id="codex_exec",
+                provider_profile="codex-provider.v1",
+                vcpu="unsupported",  # type: ignore[arg-type]
+                memory_mb=EnforcementLevel.UNSUPPORTED,
+                disk_mb=EnforcementLevel.UNSUPPORTED,
+                timeout_seconds=EnforcementLevel.BEST_EFFORT,
+                max_output_bytes=EnforcementLevel.BEST_EFFORT,
+                tool_policy=EnforcementLevel.UNSUPPORTED,
+                network_policy=EnforcementLevel.UNSUPPORTED,
+                sandbox_policy=SandboxPolicy.READ_ONLY,
+                sandbox_enforced=True,
+            )
+        self.assertEqual(raised.exception.code, "invalid_enforcement_report")
 
     def test_launch_uses_exact_cwd_paths_stdin_and_no_shell(self) -> None:
         calls = []
