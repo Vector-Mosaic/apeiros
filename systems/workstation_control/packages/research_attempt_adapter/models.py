@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass
 from enum import Enum
@@ -95,6 +96,25 @@ def require_absolute_path(value: str | Path, field: str) -> str:
     if not path.is_absolute():
         raise ContractError("invalid_path", f"{field} must be absolute.")
     return str(path.resolve(strict=False))
+
+
+def require_lexical_absolute_path(value: str | Path, field: str) -> str:
+    """Normalize an absolute path without following links or reparse points.
+
+    Provider artifact paths must retain their lexical identity until the
+    adapter can inspect every path component. Resolving here would erase the
+    fact that a provider supplied a symlink or other reparse-point path.
+    """
+
+    if not isinstance(value, (str, Path)):
+        raise ContractError("invalid_path", f"{field} must be an absolute path.")
+    raw = str(value)
+    if not raw or "\x00" in raw or "\r" in raw or "\n" in raw:
+        raise ContractError("invalid_path", f"{field} contains forbidden content.")
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise ContractError("invalid_path", f"{field} must be absolute.")
+    return os.path.abspath(path)
 
 
 class AttemptState(str, Enum):
@@ -545,7 +565,11 @@ class OutputArtifact:
 
     def __post_init__(self) -> None:
         require_safe_code(self.name, "artifact.name")
-        object.__setattr__(self, "path", require_absolute_path(self.path, "artifact.path"))
+        object.__setattr__(
+            self,
+            "path",
+            require_lexical_absolute_path(self.path, "artifact.path"),
+        )
         require_digest(self.sha256, "artifact.sha256")
         if (
             isinstance(self.size_bytes, bool)
