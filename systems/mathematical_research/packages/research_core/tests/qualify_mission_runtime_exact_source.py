@@ -364,8 +364,9 @@ def _run_qualification(repo_root: Path, source: ExactSource) -> dict[str, Any]:
             "Recovery did not prohibit blind relaunch after the lost reply.",
         )
 
+        reopened_paths = WorkspacePaths.from_root(paths.root)
         reopened = WorkspaceStore.open(
-            paths,
+            reopened_paths,
             expected_project_id="project.rh",
             expected_canonical_authority=canonical_authority,
         )
