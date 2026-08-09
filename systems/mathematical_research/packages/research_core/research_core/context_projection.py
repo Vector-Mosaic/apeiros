@@ -515,7 +515,7 @@ def calibrate_context_profiles(
                 },
             },
             "comprehension": {
-                "status": "unmeasured_requires_human_review",
+                "status": "unmeasured",
                 "score": None,
             },
         },

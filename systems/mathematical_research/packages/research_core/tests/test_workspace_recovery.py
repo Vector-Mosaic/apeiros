@@ -1587,6 +1587,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                         "session_revision": intent.document["session_revision"],
                         "envelope_digest": intent.digest_sha256,
                         "envelope_json": deep_thaw(intent.document),
+                        "lifecycle": "inactive",
                     },
                 ),
                 AuxiliaryWrite(
@@ -1609,6 +1610,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                         "attempt_id": attempt.document["attempt_id"],
                         "envelope_digest": attempt.digest_sha256,
                         "envelope_json": deep_thaw(attempt.document),
+                        "lifecycle": "inactive",
                     },
                 ),
             ),

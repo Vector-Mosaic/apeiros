@@ -1,7 +1,7 @@
 """Stable internal contract exports for provider-side integration.
 
 These are Workstation execution bindings. They do not replace or reinterpret
-Mathematical Research Session, Mission, qualification, or settlement schemas.
+Mathematical Research Project, Mission, Session, Evidence, or Admission schemas.
 """
 
 from .models import (
@@ -12,11 +12,11 @@ from .models import (
     CancellationPolicy,
     EnforcementLevel,
     ExecutionFence,
+    ExecutionPolicyRequirements,
     NetworkPolicy,
     OutputArtifact,
     ProviderObservation,
     ProviderState,
-    QualificationScope,
     ResourceEnforcementReport,
     ResourceRequest,
     SandboxPolicy,
@@ -33,13 +33,13 @@ __all__ = [
     "CancellationPolicy",
     "EnforcementLevel",
     "ExecutionFence",
+    "ExecutionPolicyRequirements",
     "LaunchRequest",
     "NetworkPolicy",
     "OutputArtifact",
     "ProviderObservation",
     "ProviderRequest",
     "ProviderState",
-    "QualificationScope",
     "ResourceEnforcementReport",
     "ResourceRequest",
     "SandboxPolicy",

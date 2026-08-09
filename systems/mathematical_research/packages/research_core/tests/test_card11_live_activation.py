@@ -267,6 +267,14 @@ class Card11LiveActivationTests(unittest.TestCase):
         self.assertIs(type(parent), Card11LiveActivationAuthorizationEnvelope)
         self.assertEqual(plan.document["purpose"], "live_activation")
         self.assertEqual(
+            plan.document["schema_version"],
+            "mathematical_research.card11_activation_plan.v2",
+        )
+        self.assertEqual(
+            plan.document["review_packet"]["schema_version"],
+            "mathematical_research.card11_live_pre_activation_packet.v2",
+        )
+        self.assertEqual(
             plan.document["actor_role"], "task_explicit_agent_operator"
         )
         self.assertNotEqual(
@@ -274,6 +282,20 @@ class Card11LiveActivationTests(unittest.TestCase):
             fresh_principal.sha256,
         )
         self.assertEqual(parent.document["exact_plan_sha256"], plan.digest_sha256)
+        self.assertEqual(
+            set(plan.document["review_packet"]["process_configuration"]["findings"]),
+            {"protocol_validity", "hard_safety", "unresolved_objection"},
+        )
+        self.assertEqual(
+            plan.document["review_packet"]["verification_and_readback"],
+            {
+                "exact_source_precheck": "required_before_authorization",
+                "fresh_principal_attestation": "required_before_effect",
+                "fresh_default_root_resolution": "required_before_effect",
+                "post_closeout_source_recapture": "required",
+                "operator_readback": "required_before_next_operation",
+            },
+        )
         self.assertTrue(parent.document["c11_h_authorized"])
         self.assertFalse(parent.document["c12_plus_authorized"])
         self.assertEqual(

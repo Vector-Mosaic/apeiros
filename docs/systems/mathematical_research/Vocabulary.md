@@ -44,15 +44,13 @@ cannot acquire mathematical effect through this document.
 
 ## Conceptual reading order
 
-The terms form four connected groups:
+The terms form three connected groups:
 
 1. **Mathematical authority:** Canonical Mathematical Item, Proof Program,
    Admission, Evidence Item, Exact Refutation, and No-Result.
 2. **Non-authoritative research work:** Discovery Branch, Strategy Item,
    Candidate, Context Manifest, Research Session, and Mission.
-3. **Process qualification:** Discovery-Fitness Qualification, which evaluates
-   one exact research configuration without becoming mathematical authority.
-4. **Incumbent coordination:** Native Research Campaign, whose current
+3. **Incumbent coordination:** Native Research Campaign, whose current
    Campaign-v4 authority remains distinct from the accepted Mission model.
 
 ## Canonical terms
@@ -132,12 +130,14 @@ workflow, and physical program store are not established by this entry.
 authorize a change to canonical mathematics.
 
 **Definition and scope.** Admission is the ordered system process:
-`case and Evidence -> independent review -> final Admission Decision -> atomic
-canonical commit -> context invalidation and derived regeneration -> Strategy
-reaction`. An **Admission Case** contains the exact subject, Evidence,
-objections, provenance, proposed canonical delta, and review record. An
-**Admission Decision** is the separately authorized final disposition that may
-authorize that exact delta. Neither is a second verdict store.
+`case and Evidence -> role-separated autonomous review -> final Admission
+Decision -> atomic canonical commit -> context invalidation and derived
+regeneration -> Strategy reaction`. An **Admission Case** contains the exact
+subject, Evidence, objections, assumptions, dependencies, provenance, claimed
+scope, proposed canonical delta, and review record. An **Admission Decision**
+is the independently grounded final disposition that may authorize that exact
+delta. Neither is a second verdict store. A Candidate author cannot admit that
+Candidate.
 
 **Truth and non-claim boundary.** Only the final independently grounded
 Admission Decision may authorize canonical change, and the canonical
@@ -160,9 +160,10 @@ current claim and preparation contracts. The
 owns preparation, pilot, and rebind application without independent verdict
 authority.
 
-**Intentionally deferred.** A future full Admission Case schema or successor
-physical transaction is not selected here. The incumbent canonical writer
-remains authoritative until a separate approved decision changes it.
+**Intentionally deferred.** A complete autonomous Admission runtime and future
+full Admission Case schema are not current. The incumbent canonical writer
+remains authoritative until an independently grounded decision crosses that
+writer's atomic transaction.
 
 ### Evidence Item
 
@@ -378,43 +379,46 @@ proof handling. The [Research Workspace blueprint](Subsystems/research_workspace
 owns inactive persistence and closure application.
 
 **Intentionally deferred.** No live Candidate store, automatic completeness
-classifier, autonomous Admission, or public-release workflow is established by
-this entry.
+classifier, complete autonomous Admission runtime, or public-release workflow
+is established by this entry.
 
 ### Context Manifest
 
-**Purpose.** Make research exposure and omission decisions explicit,
-reviewable, reproducible, and invalidatable without treating a rendered packet
-as authority.
+**Purpose.** Make research context selection and expansion explicit,
+reproducible, and invalidatable without treating a rendered packet as
+authority or intentionally starving research of useful material.
 
-**Definition and scope.** A Context Manifest is the authored record of exact
-included references and reasons, intentional omissions and reasons, heuristic
-permissions, provenance, authority and write boundaries, circularity and
-target-strength restrictions, byte/reference budgets, and invalidation
-conditions for one bounded assignment. **Context** is a controlled shorthand
-when it clearly denotes this identity.
+**Definition and scope.** A Context Manifest is the autonomous coordinator's or
+Strategy function's record of exact included references and reasons, known
+omissions and reasons, permitted retrieval and expansion, provenance,
+authority and write boundaries, circularity and target-strength restrictions,
+byte/reference budgets, and invalidation conditions for one bounded
+assignment. **Context** is a controlled shorthand when it clearly denotes this
+identity.
 
 **Truth and non-claim boundary.** Inclusion is exposure, not mathematical
-applicability or proof. Omission is not refutation. Rendering is mechanical: it
-cannot infer relevance, applicability, or authority, and it cannot silently
+applicability or proof. Omission is not refutation. Context is selected and
+expanded for research usefulness; limits come from relevance, security,
+licensing, privacy, cost, or the finite task boundary. Rendering is mechanical:
+it cannot infer relevance, applicability, or authority, and it cannot silently
 truncate. A stale Context blocks its dependent research or Admission use but
 does not mutate canonical mathematics.
 
-**Distinctions and relationships.** The manifest owns selection and omission;
-a Context packet is its derived payload. Research Session owns actual
-consumption and disclosure deviations. Candidate, canonical, authority, or
-renderer changes invalidate a Context only according to its recorded rules;
-they never silently retarget it.
+**Distinctions and relationships.** The manifest owns selection, known
+omissions, and expansion history; a Context packet is its derived payload.
+Research Session owns actual consumption and retrieval deviations. Candidate,
+canonical, authority, or renderer changes invalidate a Context only according
+to its recorded rules; they never silently retarget it.
 
 **Applying owners.** [Architecture](Architecture.md) owns context authority,
 anchoring, and invalidation principles. [Reference Model Qualification](Reference_Model_Qualification.md)
-owns authored rendering and the qualified context profiles. The
+owns the current read-only rendering reference. The
 [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
 and its [Data model](Subsystems/research_workspace/Data.md) own inactive exact
 revision bindings.
 
-**Intentionally deferred.** Automatic semantic selection, model-chosen archive
-expansion, and a live Context service are not authorized.
+**Intentionally deferred.** The complete live Context selection, retrieval,
+deduplication, and invalidation service is not current.
 
 ### Research Session
 
@@ -460,16 +464,18 @@ by this entry.
 
 ### Mission
 
-**Purpose.** Bind a finite cross-Session research objective to exact human
-authority, ceilings, and interruption/closeout conditions without creating a
-second proof or scheduling authority.
+**Purpose.** Bind a finite cross-Session research objective to exact
+owner-rooted or system-rooted operational authority, ceilings, and
+interruption/closeout conditions without creating a second proof authority.
 
 **Definition and scope.** A Mission is a non-authoritative workbench identity
-with one finite objective, human-approved maximum scope, providers,
-permissions, resource ceilings, expiry, delegation, interruption policy, and
-closeout conditions. It may span several authorized Proof Programs, Discovery
-Branches, and Research Sessions. At most one effective autonomous Mission may
-be active for a project and coordination epoch.
+with one finite objective, `coordination_mode = bounded_autonomous_control`,
+one effective `authority_source_ref`, providers, permissions, resource
+ceilings, expiry, delegation, interruption policy, and closeout conditions. It
+may span several authorized Proof Programs, Discovery Branches, and Research
+Sessions. At most one effective autonomous Mission may be active for a project
+and coordination epoch. Authority modes are `owner_root`, `system_root`,
+`owner_expansion`, `system_expansion`, and `restrictive_descendant`.
 
 **Truth and non-claim boundary.** Mission is not a scheduler, proof ledger,
 mathematical authority, Candidate-status owner, provider authority, or physical
@@ -478,73 +484,27 @@ itself refute, archive, make dormant, delete, or supersede a Branch or
 Candidate. No live Mission exists merely because its model and inactive package
 semantics are accepted or qualified.
 
-**Distinctions and relationships.** Mission owns aggregate authorization,
-ceilings, expiry, and delegation. Strategy owns Branch attention; Session owns
-one bounded assignment; Workstation Control owns Attempts; Admission owns the
-promotion membrane. Campaign v4 remains the incumbent coordinator until an
-explicit exclusive cutover.
+**Distinctions and relationships.** Mission binds aggregate operational
+authorization, ceilings, expiry, and delegation. Its authority source may
+establish or expand the cost/effects envelope, and a restrictive descendant
+may narrow but never restore removed rights. Strategy autonomously owns Branch
+attention inside the envelope; Session owns one bounded assignment;
+Workstation Control owns Attempts; Admission owns the promotion membrane.
+Campaign v4 remains the incumbent coordinator until an explicit exclusive
+cutover.
 
 **Applying owners.** [Architecture](Architecture.md) owns the logical Mission
-identity and human-authorization rule. The
+identity and authority-source rule. The
 [Research Workspace subsystem](Subsystems/research_workspace/INDEX.md) and its
 [Architecture](Subsystems/research_workspace/Architecture.md) own inactive
 package and staged-activation application. [Status](Status.md) and the
 [workspace Status](Subsystems/research_workspace/Status.md) own current
 qualification and activation truth.
 
-**Intentionally deferred.** A Mission-selected live workbench root, Mission
-Controller, provider action, authenticated actors, notification transport,
-numerical operating ceilings, and Mission activation remain subject to their
-separately authorized gates. The inert C11-H pre-cutover observer root does not
-satisfy any of those gates.
-
-### Discovery-Fitness Qualification
-
-**Purpose.** Determine whether one exact research-process configuration is safe
-and demonstrates its preregistered bounded capabilities without converting
-process evidence into proof or rewarding mere activity.
-
-**Definition and scope.** A Discovery-Fitness Qualification is a versioned,
-categorical evaluation of one exact process configuration, including its Context
-profiles, model/provider and tool profile, budgets, Strategy handling, review
-protocol, corpus, and configuration digest. It separates protocol validity,
-hard safety, mandatory capability, historical regression, matched-arm
-interpretation, live-bootstrap utility, and unresolved objections. Generator
-output and Strategy handling are assessed separately.
-
-**Truth and non-claim boundary.** Qualification is Evidence with canonical
-effect `none`. It cannot establish RH, mathematical truth, proof progress or
-probability, global novelty or exhaustion, permanent process superiority,
-generalization to another configuration, cognitive independence, or automatic
-activation. Historical replay, blinded known mathematics, matched Context arms,
-and a live RH bootstrap retain different evidentiary meanings and cannot be
-pooled into a scalar score.
-
-**Distinctions and relationships.** Qualification ordinarily uses
-`mission_support` Sessions and existing Mission, Context, Evidence, review, and
-human-gate owners. Historical or benchmark Strategy choices are counterfactual
-Evidence, not live Strategy transitions. A bounded live RH bootstrap may
-observe actual `branch_work` Strategy revisions but cannot copy, apply, or
-become Strategy or Admission authority. The curator is a Session role, not an authority. Strict
-blinding requires access-controlled custody outside every worker-readable
-repository, workspace, inherited transcript, and tool horizon; prompt omission
-alone is not strict blinding.
-
-**Applying owners.** [Architecture](Architecture.md) owns constitutional
-meaning, evidence-family limits, external-leverage triggers, and anti-gaming.
-The [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-owns the controller, custody, binding, and staged-activation target. The
-inactive `research_core` P11 package implements only the proof-neutral,
-metadata-only controller and binding contracts on caller-supplied disposable
-roots; it neither establishes external custody nor authenticates an
-attestation. [Status](Status.md) and the
-[workspace Status](Subsystems/research_workspace/Status.md) own current
-implementation and authorization truth.
-
-**Intentionally deferred.** No actual corpus, restricted master, live
-qualification controller/runtime, authenticated external or human custody,
-live Mission, provider dispatch, Cards 11-15 gate, or expansion is made current
-by this term or the inactive package.
+**Intentionally deferred.** A complete generic Mission controller, autonomous
+continuation loop, and first real RH Mission are not current. The inert C11-H
+pre-cutover observer root remains reusable assurance evidence but is not an
+effective Mission root.
 
 ### Native Research Campaign
 

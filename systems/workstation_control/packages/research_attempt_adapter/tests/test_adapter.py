@@ -14,7 +14,9 @@ from systems.workstation_control.packages.research_attempt_adapter import (
     CancellationPolicy,
     CodexExecProvider,
     ContractError,
+    EnforcementLevel,
     ExecutionFence,
+    ExecutionPolicyRequirements,
     FakeAttemptProvider,
     FakeProviderBackend,
     FakeSourceVerifier,
@@ -24,7 +26,6 @@ from systems.workstation_control.packages.research_attempt_adapter import (
     OutputArtifact,
     ProviderObservation,
     ProviderState,
-    QualificationScope,
     ResearchAttemptAdapter,
     ResourceRequest,
     SandboxPolicy,
@@ -67,20 +68,30 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
 
     def make_intent(self, **overrides) -> AttemptIntent:
         values = {
-            "intent_id": "intent.case-a.arm-a",
+            "intent_id": "intent.project-a.mission-a.work-unit-a",
             "intent_digest": _digest("1"),
-            "configuration_digest": _digest("2"),
-            "manifest_digest": _digest("3"),
-            "case_id": "case-a",
-            "case_digest": _digest("4"),
-            "arm_id": "arm-a",
-            "arm_digest": _digest("5"),
-            "coordination_epoch": "coord-1",
-            "coordination_epoch_digest": _digest("6"),
-            "authorization_epoch": "auth-1",
-            "authorization_digest": _digest("7"),
-            "source_commit": "8" * 40,
-            "source_digest": _digest("9"),
+            "project_id": "project-a",
+            "project_digest": _digest("2"),
+            "mission_id": "mission-a",
+            "mission_digest": _digest("3"),
+            "branch_id": "branch-a",
+            "branch_digest": _digest("4"),
+            "strategy_id": "strategy-a",
+            "strategy_digest": _digest("5"),
+            "session_id": "session-a",
+            "session_digest": _digest("6"),
+            "context_id": "context-a",
+            "context_digest": _digest("7"),
+            "semantic_work_unit_id": "work-unit-a",
+            "semantic_work_unit_digest": _digest("8"),
+            "configuration_id": "configuration-a",
+            "configuration_digest": _digest("9"),
+            "coordination_id": "coordination-a",
+            "coordination_digest": _digest("a"),
+            "authorization_id": "authorization-a",
+            "authorization_digest": _digest("b"),
+            "source_commit": "c" * 40,
+            "source_digest": _digest("d"),
             "provider_id": "fake_provider",
             "provider_profile": "fake-provider.v1",
             "model_profile": "fake-model.v1",
@@ -96,7 +107,12 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
             "network_policy": NetworkPolicy.DENIED,
             "network_allowlist": (),
             "cancellation_policy": CancellationPolicy(),
-            "qualification_scope": QualificationScope.NONSECRET,
+            "execution_policy_requirements": ExecutionPolicyRequirements(
+                resource_minimum=EnforcementLevel.HARD,
+                tool_minimum=EnforcementLevel.HARD,
+                network_minimum=EnforcementLevel.HARD,
+                sandbox_minimum=EnforcementLevel.HARD,
+            ),
             "working_directory": str(self.work),
             "prompt_path": str(self.prompt),
             "prompt_digest": sha256_file(self.prompt),
@@ -109,12 +125,12 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         values = {
             "fence_id": "fence-1",
             "provider_id": "fake_provider",
-            "coordination_epoch": "coord-1",
-            "coordination_epoch_digest": _digest("6"),
-            "authorization_epoch": "auth-1",
-            "authorization_digest": _digest("7"),
-            "source_commit": "8" * 40,
-            "source_digest": _digest("9"),
+            "coordination_id": "coordination-a",
+            "coordination_digest": _digest("a"),
+            "authorization_id": "authorization-a",
+            "authorization_digest": _digest("b"),
+            "source_commit": "c" * 40,
+            "source_digest": _digest("d"),
         }
         values.update(overrides)
         return ExecutionFence(**values)
@@ -258,12 +274,42 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         with self.assertRaises(JournalConflictError):
             self.adapter.prepare(changed, fence_id=self.fence.fence_id)
 
-    def test_restricted_scope_rejects_codex_nonhard_limits_before_launch(self) -> None:
+    def test_generic_identity_fields_are_required_and_bound(self) -> None:
+        identity_fields = (
+            "project_id",
+            "mission_id",
+            "branch_id",
+            "strategy_id",
+            "session_id",
+            "context_id",
+            "semantic_work_unit_id",
+            "configuration_id",
+            "coordination_id",
+            "authorization_id",
+        )
+        digest_fields = tuple(field.replace("_id", "_digest") for field in identity_fields)
+        for field in identity_fields:
+            with self.subTest(field=field), self.assertRaises(ContractError):
+                self.make_intent(**{field: ""})
+        for field in digest_fields:
+            with self.subTest(field=field), self.assertRaises(ContractError):
+                self.make_intent(**{field: "not-a-digest"})
+
+        prepared = self.prepare()
+        self.assertEqual(prepared.intent.project_id, "project-a")
+        self.assertEqual(prepared.intent.mission_id, "mission-a")
+        self.assertEqual(prepared.intent.semantic_work_unit_id, "work-unit-a")
+        self.assertEqual(
+            prepared.intent.binding_payload()["schema"],
+            "wc.research_attempt_intent_binding.v3",
+        )
+
+    def test_hard_policy_rejects_codex_nonhard_enforcement_before_launch(self) -> None:
         launch_calls = []
 
         def forbidden_popen(*args, **kwargs):
             launch_calls.append((args, kwargs))
-            raise AssertionError("restricted qualification must not launch Codex")
+            raise AssertionError("an unmet execution policy must not launch Codex")
 
         provider = CodexExecProvider(popen_factory=forbidden_popen)
         adapter = ResearchAttemptAdapter(
@@ -274,27 +320,28 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         fence = self.make_fence(fence_id="fence-codex", provider_id="codex_exec")
         adapter.install_fence(fence)
         intent = self.make_intent(
-            intent_id="intent.case-a.arm-codex",
-            arm_id="arm-codex",
+            intent_id="intent.project-a.mission-a.work-unit-codex",
+            semantic_work_unit_id="work-unit-codex",
             provider_id="codex_exec",
             provider_profile="codex-provider.v1",
             model_profile="gpt-test-frozen",
-            qualification_scope=QualificationScope.RESTRICTED,
         )
         prepared = adapter.prepare(intent, fence_id=fence.fence_id)
         with self.assertRaises(AttemptBlockedError) as raised:
             adapter.dispatch(prepared.attempt_id)
-        self.assertEqual(raised.exception.code, "restricted_hard_limits_unavailable")
+        self.assertEqual(raised.exception.code, "execution_policy_requirements_unmet")
+        self.assertIn("resource", str(raised.exception))
+        self.assertIn("tool", str(raised.exception))
+        self.assertIn("network", str(raised.exception))
         self.assertEqual(launch_calls, [])
         self.assertEqual(
             self.journal.get_attempt(prepared.attempt_id).state, AttemptState.PREPARED
         )
 
-    def test_fake_provider_hard_enforces_restricted_allowlisted_policy(self) -> None:
+    def test_fake_provider_satisfies_hard_allowlisted_policy(self) -> None:
         intent = self.make_intent(
-            intent_id="intent.case-a.arm-restricted",
-            arm_id="arm-restricted",
-            qualification_scope=QualificationScope.RESTRICTED,
+            intent_id="intent.project-a.mission-a.work-unit-allowlisted",
+            semantic_work_unit_id="work-unit-allowlisted",
             allowed_tools=("python", "read_fixture"),
             network_policy=NetworkPolicy.ALLOWLISTED,
             network_allowlist=("sources.example.invalid:443",),
@@ -308,11 +355,55 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
             ("sources.example.invalid:443",),
         )
 
-    def test_nonsecret_scope_allows_honest_unsupported_resource_report(self) -> None:
+    def test_explicit_permissive_minimum_allows_unsupported_resource_report(self) -> None:
         self.backend.hard_resource_enforcement = False
-        running = self.adapter.dispatch(self.prepare().attempt_id)
+        intent = self.make_intent(
+            execution_policy_requirements=ExecutionPolicyRequirements(
+                resource_minimum=EnforcementLevel.UNSUPPORTED,
+                tool_minimum=EnforcementLevel.HARD,
+                network_minimum=EnforcementLevel.HARD,
+                sandbox_minimum=EnforcementLevel.HARD,
+            )
+        )
+        prepared = self.adapter.prepare(intent, fence_id=self.fence.fence_id)
+        running = self.adapter.dispatch(prepared.attempt_id)
         self.assertEqual(running.state, AttemptState.RUNNING)
         self.assertEqual(self.backend.launch_calls, 1)
+
+    def test_each_execution_policy_minimum_fails_closed_before_launch(self) -> None:
+        for category in ("resource", "tool", "network", "sandbox"):
+            with self.subTest(category=category):
+                self.backend.hard_resource_enforcement = True
+                self.backend.hard_execution_policy_enforcement = True
+                self.backend.sandbox_enforced = True
+                if category == "resource":
+                    self.backend.hard_resource_enforcement = False
+                elif category in {"tool", "network"}:
+                    self.backend.hard_execution_policy_enforcement = False
+                else:
+                    self.backend.sandbox_enforced = False
+                minima = {
+                    "resource_minimum": EnforcementLevel.UNSUPPORTED,
+                    "tool_minimum": EnforcementLevel.UNSUPPORTED,
+                    "network_minimum": EnforcementLevel.UNSUPPORTED,
+                    "sandbox_minimum": EnforcementLevel.UNSUPPORTED,
+                }
+                minima[f"{category}_minimum"] = EnforcementLevel.HARD
+                intent = self.make_intent(
+                    intent_id=f"intent.project-a.mission-a.work-unit-{category}",
+                    semantic_work_unit_id=f"work-unit-{category}",
+                    execution_policy_requirements=ExecutionPolicyRequirements(**minima),
+                )
+                prepared = self.adapter.prepare(intent, fence_id=self.fence.fence_id)
+                with self.assertRaises(AttemptBlockedError) as raised:
+                    self.adapter.dispatch(prepared.attempt_id)
+                self.assertEqual(
+                    raised.exception.code,
+                    "execution_policy_requirements_unmet",
+                )
+                self.assertIn(category, str(raised.exception))
+
+        self.assertEqual(self.backend.launch_calls, 0)
 
     def test_crash_before_provider_call_recovers_unknown_without_launch(self) -> None:
         prepared = self.prepare()
@@ -499,7 +590,7 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
     def test_exact_fence_binding_mismatch_blocks_launch(self) -> None:
         mismatched_fence = self.make_fence(
             fence_id="fence-mismatch",
-            authorization_epoch="auth-other",
+            authorization_id="authorization-other",
         )
         self.adapter.install_fence(mismatched_fence)
         prepared = self.adapter.prepare(
@@ -579,7 +670,7 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         try:
             with self.assertRaises(sqlite3.IntegrityError):
                 connection.execute(
-                    "UPDATE attempts SET case_id = 'changed' WHERE attempt_id = ?",
+                    "UPDATE attempts SET project_id = 'changed' WHERE attempt_id = ?",
                     (prepared.attempt_id,),
                 )
             connection.rollback()
@@ -590,6 +681,35 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
                 )
         finally:
             connection.close()
+
+    def test_schema_v3_journal_fails_closed_without_migration(self) -> None:
+        old_path = self.root / "attempts-v3.sqlite"
+        connection = sqlite3.connect(old_path)
+        try:
+            connection.execute(
+                "CREATE TABLE journal_meta(schema_version INTEGER NOT NULL, created_at TEXT NOT NULL)"
+            )
+            connection.execute(
+                "INSERT INTO journal_meta(schema_version, created_at) VALUES (3, 'old')"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with self.assertRaises(JournalConflictError) as raised:
+            AttemptJournal(old_path)
+        self.assertEqual(raised.exception.code, "journal_schema_conflict")
+        connection = sqlite3.connect(old_path)
+        try:
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+        finally:
+            connection.close()
+        self.assertEqual(tables, {"journal_meta"})
 
     def test_artifact_outside_attempt_directory_is_rejected(self) -> None:
         running = self.adapter.dispatch(self.prepare().attempt_id)
@@ -1027,8 +1147,8 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
 
     def test_provider_output_cannot_overlap_adapter_artifact_store(self) -> None:
         overlapping_intent = self.make_intent(
-            intent_id="intent.overlap.arm-a",
-            intent_digest=_digest("b"),
+            intent_id="intent.overlap.work-unit-a",
+            intent_digest=_digest("e"),
             output_root=self.adapter.artifact_store_root,
         )
         prepared = self.adapter.prepare(

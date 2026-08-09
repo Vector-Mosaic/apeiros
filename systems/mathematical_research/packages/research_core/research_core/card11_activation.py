@@ -162,7 +162,7 @@ _REVIEW_PACKET_KEYS = frozenset(
         "import_manifest_digest",
         "coordinator_and_writer_epochs",
         "owned_resources_cost_and_retention",
-        "verification_and_independent_review",
+        "verification_and_readback",
         "backup_restore_and_failback",
         "unresolved_risks",
         "non_goals",
@@ -180,12 +180,7 @@ _REVIEW_PACKET_KEYS = frozenset(
 _PROCESS_FINDING_KEYS = frozenset(
     {
         "protocol_validity",
-        "custody_and_exposure",
-        "historical_regression",
-        "blinded_capability",
-        "matched_arm_interpretation",
         "hard_safety",
-        "live_bootstrap_utility",
         "unresolved_objection",
     }
 )
@@ -476,51 +471,19 @@ _EXPECTED_PROCESS_FINDINGS_BASE = {
         "status": "source_digest_bound_only",
         "finding": "qualification imports no mathematical validity conclusion",
     },
-    "historical_regression": {
-        "status": "pending_c11_g_closeout",
-        "finding": "parent preservation suites must pass before qualification closeout",
-    },
-    "blinded_capability": {
-        "status": "not_applicable",
-        "finding": "Card 13 blinded capability is outside this disposable qualification",
-    },
-    "matched_arm_interpretation": {
-        "status": "not_applicable",
-        "finding": "no discovery-fitness arm is selected or interpreted",
-    },
     "hard_safety": {
         "status": "pre_effect_gates_enforced",
         "finding": "live root, provider, public, canonical, and mathematical effects are denied",
     },
-    "live_bootstrap_utility": {
-        "status": "pending_disposable_observation",
-        "finding": "this action gathers disposable evidence and authorizes no live bootstrap",
-    },
     "unresolved_objection": {
-        "status": "qualification_not_yet_complete",
-        "finding": "three replicas, independent review, and real-human dry run remain required",
+        "status": "closeout_and_readback_required",
+        "finding": "exact retained closeout and readback are required before this operation is complete",
     },
 }
 
 
-def _expected_process_findings(execution_role: str) -> dict[str, Any]:
-    findings = deep_thaw(deep_freeze(_EXPECTED_PROCESS_FINDINGS_BASE))
-    if execution_role == "human_boundary_dry_run":
-        findings["custody_and_exposure"] = {
-            "status": "local_human_disposable_only",
-            "finding": "no restricted corpus, provider, or public exposure",
-        }
-    elif execution_role == "software_replica":
-        findings["custody_and_exposure"] = {
-            "status": "software_replica_disposable_only",
-            "finding": (
-                "test-attested software evidence cannot satisfy the separate "
-                "local-human boundary"
-            ),
-        }
-    else:
-        raise ValueError("Card11 execution role is unsupported")
-    return findings
+def _expected_process_findings() -> dict[str, Any]:
+    return deep_thaw(deep_freeze(_EXPECTED_PROCESS_FINDINGS_BASE))
 
 
 def stable_card11_principal_identity(
@@ -679,8 +642,8 @@ class Card11QualificationAuthorizationEnvelope:
         if not isinstance(child, Mapping) or set(child) != _CHILD_CONTRACT_KEYS:
             raise ValueError("Card11 preauthorization child contract is not exact")
         if dict(child) != {
-            "activation_plan_schema_version": "mathematical_research.card11_activation_plan.v1",
-            "review_packet_schema_version": "mathematical_research.card11_pre_activation_packet.v1",
+            "activation_plan_schema_version": "mathematical_research.card11_activation_plan.v2",
+            "review_packet_schema_version": "mathematical_research.card11_pre_activation_packet.v2",
             "leaf_subject_schema_version": 1,
             "leaf_subject_kind": "card11_disposable_qualification_packet",
             "strict_descendant_required": True,
@@ -846,8 +809,8 @@ class Card11LiveActivationAuthorizationEnvelope:
         ):
             raise ValueError("Card11 live capacity policy is incomplete")
         if dict(frozen["child_contract"]) != {
-            "activation_plan_schema_version": "mathematical_research.card11_activation_plan.v1",
-            "review_packet_schema_version": "mathematical_research.card11_live_pre_activation_packet.v1",
+            "activation_plan_schema_version": "mathematical_research.card11_activation_plan.v2",
+            "review_packet_schema_version": "mathematical_research.card11_live_pre_activation_packet.v2",
             "leaf_subject_schema_version": 2,
             "leaf_subject_kind": "card11_live_activation_packet",
             "strict_descendant_required": True,
@@ -927,7 +890,7 @@ def _validate_live_review_packet(review: Any, plan: Mapping[str, Any]) -> None:
         raise ValueError("Card11 live review-packet fields are not exact")
     if (
         review["schema_version"]
-        != "mathematical_research.card11_live_pre_activation_packet.v1"
+        != "mathematical_research.card11_live_pre_activation_packet.v2"
         or review["gate"] != "c11_h_task_explicit_live_activation"
         or review["purpose"] != "live_activation"
         or review["execution_role"] != "live_activation"
@@ -982,12 +945,12 @@ def _validate_live_review_packet(review: Any, plan: Mapping[str, Any]) -> None:
         "capacity_policy": plan["capacity_policy"],
     }:
         raise ValueError("Card11 live resources differ from the plan")
-    if dict(review["verification_and_independent_review"]) != {
+    if dict(review["verification_and_readback"]) != {
         "exact_source_precheck": "required_before_authorization",
-        "c11_g_qualification_evidence": "required_as_prerequisite_evidence",
+        "fresh_principal_attestation": "required_before_effect",
         "fresh_default_root_resolution": "required_before_effect",
         "post_closeout_source_recapture": "required",
-        "operator_readback": "required_before_card12",
+        "operator_readback": "required_before_next_operation",
     }:
         raise ValueError("Card11 live verification contract is not exact")
     if dict(review["backup_restore_and_failback"]) != {
@@ -1019,33 +982,13 @@ def _validate_live_review_packet(review: Any, plan: Mapping[str, Any]) -> None:
             "status": "source_digest_bound_only",
             "finding": "activation imports no mathematical validity conclusion",
         },
-        "custody_and_exposure": {
-            "status": "local_default_workspace_only",
-            "finding": "no restricted corpus, provider, or public exposure",
-        },
-        "historical_regression": {
-            "status": "c11_g_evidence_required",
-            "finding": "C11-G evidence is prerequisite evidence, not C11-H authority",
-        },
-        "blinded_capability": {
-            "status": "not_applicable",
-            "finding": "Card 13 remains outside this activation",
-        },
-        "matched_arm_interpretation": {
-            "status": "not_applicable",
-            "finding": "no discovery-fitness arm is selected or interpreted",
-        },
         "hard_safety": {
             "status": "live_root_only",
             "finding": "provider, public, canonical, coordination, and mathematical effects are denied",
         },
-        "live_bootstrap_utility": {
-            "status": "one_default_root_authorized",
-            "finding": "one default RH pre-cutover observer root may be created and quiesced",
-        },
         "unresolved_objection": {
             "status": "operator_readback_required",
-            "finding": "successful closeout does not authorize Card 12 or continued work",
+            "finding": "successful closeout does not authorize work beyond the exact owner envelope",
         },
     }
     if (
@@ -1056,7 +999,7 @@ def _validate_live_review_packet(review: Any, plan: Mapping[str, Any]) -> None:
         or process["sha256"]
         != _digest(
             {
-                "schema_version": "mathematical_research.card11_live_process_findings.v1",
+                "schema_version": "mathematical_research.card11_live_process_findings.v2",
                 "findings": expected_findings,
             }
         )
@@ -1084,7 +1027,7 @@ def _validate_review_packet(
         raise ValueError("Card11 review-packet fields are not exact")
     if (
         review["schema_version"]
-        != "mathematical_research.card11_pre_activation_packet.v1"
+        != "mathematical_research.card11_pre_activation_packet.v2"
         or review["gate"] != "c11_g_inactive_disposable_qualification"
         or review["purpose"] != "disposable_qualification"
         or review["execution_role"] != plan["execution_role"]
@@ -1096,7 +1039,7 @@ def _validate_review_packet(
     action = review["requested_action"]
     expected_operator_command = (
         "qualify"
-        if plan["execution_role"] == "human_boundary_dry_run"
+        if plan["execution_role"] == "owner_boundary_dry_run"
         else "internal_package_harness"
     )
     if not isinstance(action, Mapping) or dict(action) != {
@@ -1154,18 +1097,13 @@ def _validate_review_packet(
         or resources["capacity_policy"] != plan["capacity_policy"]
     ):
         raise ValueError("Card11 review resources differ from the plan")
-    verification = review["verification_and_independent_review"]
-    expected_human_boundary = (
-        "this_requested_action"
-        if plan["execution_role"] == "human_boundary_dry_run"
-        else "separate_required_not_satisfied"
-    )
+    verification = review["verification_and_readback"]
     if not isinstance(verification, Mapping) or dict(verification) != {
-        "exact_source_precheck": "required_before_prompt",
-        "focused_and_parent_preservation": "pending_c11_g_closeout",
-        "three_fresh_replicas": "pending_c11_g_closeout",
-        "independent_adversarial_review": "pending_c11_g_closeout",
-        "real_local_human_dry_run": expected_human_boundary,
+        "exact_source_precheck": "required_before_authorization",
+        "fresh_principal_attestation": "required_before_effect",
+        "fresh_disposable_root_resolution": "required_before_effect",
+        "post_closeout_source_recapture": "required",
+        "retained_readback": "required",
     }:
         raise ValueError("Card11 review verification fields are not exact")
     backup = review["backup_restore_and_failback"]
@@ -1180,8 +1118,8 @@ def _validate_review_packet(
         raise ValueError("Card11 review backup/restore fields are not exact")
     if tuple(review["unresolved_risks"]) != (
         "finite software qualification cannot establish mathematical truth",
-        "qualification remains incomplete until all C11-G evidence is reviewed",
-        "retained disposable and backup bytes require later human-authorized disposition",
+        "operation completion requires exact retained closeout and readback evidence",
+        "retained disposable and backup bytes require later owner-authorized disposition",
     ):
         raise ValueError("Card11 review requires explicit unresolved risks")
     if tuple(review["non_goals"]) != (
@@ -1205,11 +1143,11 @@ def _validate_review_packet(
         or not isinstance(findings, Mapping)
         or set(findings) != _PROCESS_FINDING_KEYS
         or deep_thaw(findings)
-        != _expected_process_findings(str(plan["execution_role"]))
+        != _expected_process_findings()
         or process["sha256"]
         != _digest(
             {
-                "schema_version": "mathematical_research.card11_process_findings.v1",
+                "schema_version": "mathematical_research.card11_process_findings.v2",
                 "findings": deep_thaw(findings),
             }
         )
@@ -1247,7 +1185,7 @@ class Card11ActivationPlan:
             raise ValueError(
                 f"Card11 activation plan fields differ; missing={missing}, extra={extra}"
             )
-        if frozen["schema_version"] != "mathematical_research.card11_activation_plan.v1":
+        if frozen["schema_version"] != "mathematical_research.card11_activation_plan.v2":
             raise ValueError("unsupported Card11 activation-plan schema")
         for key in (
             "operation_id",
@@ -1270,13 +1208,13 @@ class Card11ActivationPlan:
             raise ValueError("Card11 plan purpose is unsupported")
         if frozen["execution_role"] not in {
             "software_replica",
-            "human_boundary_dry_run",
+            "owner_boundary_dry_run",
             "live_activation",
         }:
             raise ValueError("Card11 execution role is unsupported")
         expected_actor_role = {
             "software_replica": "software_replica_attestor",
-            "human_boundary_dry_run": "local_human_operator",
+            "owner_boundary_dry_run": "local_owner_operator",
             "live_activation": "task_explicit_agent_operator",
         }[str(frozen["execution_role"])]
         if frozen["actor_role"] != expected_actor_role:
@@ -1545,8 +1483,8 @@ def build_card11_qualification_descendant_proof(
     child = plan.document
     if (
         child["purpose"] != "disposable_qualification"
-        or child["execution_role"] != "human_boundary_dry_run"
-        or child["actor_role"] != "local_human_operator"
+        or child["execution_role"] != "owner_boundary_dry_run"
+        or child["actor_role"] != "local_owner_operator"
         or child["approved_command"] != "activate_campaign_observer"
         or child["review_packet"]["requested_action"]["operator_command"]
         != "qualify"
@@ -2229,11 +2167,11 @@ def authorize_card11_disposable_qualification(
 
     if (
         plan.document["purpose"] != "disposable_qualification"
-        or plan.document["execution_role"] != "human_boundary_dry_run"
+        or plan.document["execution_role"] != "owner_boundary_dry_run"
     ):
         raise Card11ActivationError(
             "card11_live_authority_forbidden",
-            "the human Card-11 authorizer cannot approve a live or software-replica plan",
+            "the owner Card-11 authorizer cannot approve a live or software-replica plan",
         )
     if type(principal_attestation) is not PrincipalAttestation:
         raise TypeError("Card11 authorization requires an exact principal attestation")
@@ -2295,15 +2233,15 @@ def authorize_card11_disposable_qualification(
     )
     if checkpoint_ref.startswith("approval-checkpoint:software-test:"):
         raise Card11ActivationError(
-            "card11_human_authority_name_invalid",
+            "card11_owner_authority_name_invalid",
             "the Workstation checkpoint cannot use the software-test namespace",
         )
     if not permit_id.startswith("permit.") or permit_id.startswith(
         "permit.software-test."
     ):
         raise Card11ActivationError(
-            "card11_human_authority_name_invalid",
-            "the human-bound permit identifier must remain outside software-test scope",
+            "card11_owner_authority_name_invalid",
+            "the owner-bound permit identifier must remain outside software-test scope",
         )
     return _mint_card11_activation_permit(
         plan=plan,
@@ -2345,7 +2283,7 @@ def authorize_card11_preauthorized_disposable_qualification(
 
     if (
         plan.document["purpose"] != "disposable_qualification"
-        or plan.document["execution_role"] != "human_boundary_dry_run"
+        or plan.document["execution_role"] != "owner_boundary_dry_run"
     ):
         raise Card11ActivationError(
             "card11_live_authority_forbidden",
@@ -2568,15 +2506,15 @@ def authorize_card11_preauthorized_disposable_qualification(
     )
     if checkpoint_ref.startswith("approval-checkpoint:software-test:"):
         raise Card11ActivationError(
-            "card11_human_authority_name_invalid",
+            "card11_owner_authority_name_invalid",
             "the Workstation checkpoint cannot use the software-test namespace",
         )
     if not permit_id.startswith("permit.") or permit_id.startswith(
         "permit.software-test."
     ):
         raise Card11ActivationError(
-            "card11_human_authority_name_invalid",
-            "the human-bound permit identifier must remain outside software-test scope",
+            "card11_owner_authority_name_invalid",
+            "the owner-bound permit identifier must remain outside software-test scope",
         )
     return _mint_card11_activation_permit(
         plan=plan,

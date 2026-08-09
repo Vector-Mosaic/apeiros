@@ -31,19 +31,17 @@ Raw artifact working notes are evidence to inspect, never starting authority.
 
 ## Accepted coordination transition boundary
 
-Campaign Contract v4 remains the sole current research coordinator. The
-accepted Mission/workspace architecture is target authority but is not live:
-there is no effective Mission Session, Mission dispatch, live workspace writer,
-or Workstation Attempt adapter for Mission work. Before the separately approved
-Orchestration Cutover Gate, any bounded work described in workspace terms is
-still Campaign-v4-coordinated work represented or replayed by the workbench.
+Campaign Contract v4 remains the sole current research coordinator and its
+stable slot is idle. The accepted autonomous Mission architecture is target
+authority, but no effective real Mission exists. Campaign and Mission
+coordination may not overlap.
 
-The descriptive activation names are Reference Qualification Gate, Workbench
-Activation Gate, Admission Pilot Gate, and Orchestration Cutover Gate. The
-enduring mathematical membrane is Admission, not `Gate C admission`. Current
-claim promotion continues through the incumbent independently audited,
-whole-document canonical transaction. No documentation lock or implementation
-test crosses an activation gate.
+The generic replacement must complete deletion, disposable recovery
+verification, autonomous Strategy/Context/continuation verification, and
+role-separated Admission verification before exclusive cutover. Current claim
+promotion continues through the incumbent independently audited,
+whole-document canonical transaction. A schema, documentation lock, software
+test, provider run, or worker agreement cannot cross this boundary.
 
 ## Claim admission
 
@@ -53,6 +51,7 @@ Every promoted mathematical claim must include:
 - dependencies and implications using stable IDs
 - a result/evidence class
 - an independent audit verdict
+- evidence that the Candidate author and admitting role are disjoint
 - its role in the theorem DAG
 - whether it is usable in the RH-facing chain
 - citations with exact locators where literature is used
@@ -75,16 +74,31 @@ A partial lemma, one channel, bounded computation, worker agreement, target
 restatement, or acknowledged open arrow is not a complete candidate. State the
 first missing or unjustified arrow and continue under its true status.
 
-For a structurally complete candidate, the current manual procedure is:
+For a structurally complete Candidate, the preservation-first procedure is:
 
-[Private operational or separate-project material omitted.]
+1. label it `UNVERIFIED POTENTIAL RH PROOF CANDIDATE — NO CANONICAL OR PUBLIC EFFECT`
+   or the corresponding disproof label;
+2. stop broad speculative continuation and preserve exact bytes, provenance,
+   source/code baselines, and known objections;
+3. create an A1 hold and notify the owner through a proof-neutral handle,
+   digest, claimed scope, first known uncertainty, and any authority request;
+4. dispatch role-separated autonomous fresh-context rederivation,
+   source/domain/normalization/composition/circularity audit, counterexample
+   attack, and certificate reproduction inside the effective Mission envelope;
+5. treat any correction as a linked new candidate rather than editing the
+   frozen one; and
+6. perform no canonical promotion, public communication, provider expansion,
+   web disclosure, issue/PR publication, or unknown-visibility Git push.
 
 Potential proof bytes default sensitive. Broad/default prompts, unapproved
 providers, web searches, logs, crash reports, attention mirrors, and public
 repo surfaces receive only safe identity/digest/scope information. Full content
 requires an explicitly authorized purpose-, provider-, and access-bound
-Context. A security or integrity problem takes precedence as an A2 incident.
-Acknowledgement, Admission, and `resolve A1 hold` are separate actions.
+Context. Any expansion beyond the effective envelope requires a new owner-root
+or system-root authority revision. A security or integrity problem takes
+precedence as an A2 incident. Owner acknowledgement, Admission, and
+`resolve A1 hold` are separate actions. Public disclosure remains an
+owner-governed decision and is never an Admission side effect.
 
 ## Verdicts
 
@@ -181,7 +195,7 @@ Each wave follows this lifecycle:
 1. Validate and commit a frozen revision against byte-exact packet, state, and
    protocol hashes; every research card records the dispatch commit and packet
    SHA-256.
-2. Freeze one exact branch scope, a manual transfer audit, any honest
+2. Freeze one exact branch scope, an exact transfer audit, any honest
    prospective predictions, and a complete closeout decision table.
 3. Assign non-overlapping method lanes, lane-specific canonical inputs, and
    unique ignored artifact paths.

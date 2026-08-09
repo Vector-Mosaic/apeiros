@@ -43,29 +43,18 @@ from research_core.operator_views import (  # noqa: E402
     SourceRevisionBinding,
     build_task_presentation_from_research_control_snapshot,
 )
-from research_core.qualification_controller import (  # noqa: E402
-    CollisionIdentity,
+from research_core.complete_route_intake import (  # noqa: E402
     PurportedCompleteArtifactStatus,
-    QualificationArmSpec,
-    QualificationAttestationKind,
-    QualificationCustodyMode,
-    QualificationExposureBinding,
-    QualificationRole,
-    TargetRestatementFinding,
-    build_collision_evidence,
-    build_qualification_custody,
-    build_qualification_manifest,
-    close_qualification_case_barrier,
-    issue_literal_duplicate_merge_permit,
-    issue_metadata_only_reveal_permit,
     package_purported_complete_route,
     plan_a1_after_verified_preservation,
     plan_purported_complete_route_intake,
     prepare_purported_complete_route_a1_bundle,
-    qualification_readback,
-    seal_arm_output,
-    seal_arm_post_disposition,
-    seal_arm_preselection,
+)
+from research_core.research_collision import (  # noqa: E402
+    CollisionIdentity,
+    TargetRestatementFinding,
+    build_collision_evidence,
+    issue_literal_duplicate_merge_permit,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
@@ -92,7 +81,7 @@ from research_core.workspace_store import (  # noqa: E402
     _issue_revision_command_authority,
 )
 from research_core_test_support import (  # noqa: E402
-    mission_bundle_v3_document,
+    mission_bundle_document,
     resolve_verified_test_source_commit,
 )
 
@@ -732,73 +721,6 @@ class PreCard11InactiveIntegrationTests(unittest.TestCase):
             plan=a1_plan,
         )
 
-    def _qualification_readback(self, ordinal: int):
-        def digest(label: str) -> str:
-            return _sha256(f"{label}:{ordinal}".encode())
-
-        custody = build_qualification_custody(
-            case_id=f"case.rh.{ordinal}",
-            configuration_digest=digest("configuration"),
-            mode=QualificationCustodyMode.STRICT_EXTERNAL,
-            master_digests=(digest("master"),),
-            role_exposures=(
-                QualificationExposureBinding(
-                    actor_id=f"actor.curator.{ordinal}",
-                    context_id=f"context.curator.{ordinal}",
-                    role=QualificationRole.CURATOR,
-                    exposure_digest=digest("curator"),
-                ),
-                QualificationExposureBinding(
-                    actor_id=f"actor.worker.{ordinal}",
-                    context_id=f"context.worker.{ordinal}",
-                    role=QualificationRole.WORKER,
-                    exposure_digest=digest("worker"),
-                ),
-            ),
-            excluded_worker_horizon_digests=(digest("excluded"),),
-            attestation_kind=QualificationAttestationKind.AUTHENTICATED_EXTERNAL,
-            attestation_digest=digest("attestation"),
-            attestation_ref=f"attestation.rh.{ordinal}",
-        )
-        arm = QualificationArmSpec(
-            arm_id=f"arm.rh.{ordinal}",
-            packet_digest=digest("packet"),
-            context_digest=digest("context"),
-            session_digest=digest("session"),
-        )
-        manifest = build_qualification_manifest(
-            case_id=custody.case_id,
-            configuration_digest=custody.configuration_digest,
-            custody=custody,
-            protocol_digest=digest("protocol"),
-            selection_rule_digest=digest("selection"),
-            reporting_contract_digest=digest("reporting"),
-            arms=(arm,),
-        )
-        sealed = seal_arm_post_disposition(
-            seal_arm_output(
-                seal_arm_preselection(
-                    manifest,
-                    arm_id=arm.arm_id,
-                    preselection_digest=digest("preselection"),
-                ),
-                output_digest=digest("output"),
-            ),
-            post_disposition_digest=digest("post-disposition"),
-        )
-        barrier = close_qualification_case_barrier(
-            manifest,
-            custody,
-            (sealed,),
-        )
-        return qualification_readback(
-            manifest=manifest,
-            custody=custody,
-            arm_seals=(sealed,),
-            barrier=barrier,
-            reveal_permit=issue_metadata_only_reveal_permit(barrier),
-        )
-
     def _run_replica(self, ordinal: int) -> dict[str, object]:
         source_commit, _archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
         canonical_result = load_canonical_snapshot(
@@ -840,7 +762,7 @@ class PreCard11InactiveIntegrationTests(unittest.TestCase):
                 creation_basis="disposable replica",
                 **_preconditions(store),
             )
-            mission_result = validate_mission_bundle(mission_bundle_v3_document())
+            mission_result = validate_mission_bundle(mission_bundle_document())
             self.assertTrue(mission_result.ok, mission_result.failure)
             mission = mission_result.value
             command_id = f"command:pre-card11:mission:{ordinal}"
@@ -951,30 +873,6 @@ class PreCard11InactiveIntegrationTests(unittest.TestCase):
                 survivor_candidate_id="candidate.1",
                 alias_candidate_id=f"candidate.replica.{ordinal}",
             )
-            custody = self._qualification_readback(ordinal)
-            expected_readback_keys = {
-                "kind",
-                "case_id",
-                "configuration_digest",
-                "manifest_digest",
-                "custody_digest",
-                "custody_mode",
-                "arm_seal_digests",
-                "barrier_digest",
-                "metadata_reveal_permit_digest",
-                "blinded_capability_eligible",
-                "restricted_content_present",
-                "actual_reveal_performed",
-                "dispatch_authorized",
-                "truth_validated",
-                "proof_status",
-                "mathematical_effect",
-                "canonical_effect",
-            }
-            self.assertEqual(set(custody), expected_readback_keys)
-            self.assertFalse(custody["actual_reveal_performed"])
-            self.assertFalse(custody["restricted_content_present"])
-            self.assertEqual(custody["mathematical_effect"], "none")
             self.assertEqual(package.canonical_effect, "none")
             root_identity = store.paths.root_identity
             workspace_bytes = sum(
@@ -994,14 +892,6 @@ class PreCard11InactiveIntegrationTests(unittest.TestCase):
                         "WHERE transport_kind <> 'task_only' OR lifecycle <> 'inactive'"
                     ).fetchone()[0]
                 )
-            benchmark_result_authority_present = bool(
-                set(custody)
-                & {
-                    "benchmark_result",
-                    "benchmark_verdict",
-                    "restricted_master_answer",
-                }
-            )
             live_root_selected = not store.paths.root.is_relative_to(parent)
             _remove_tree(store.paths.root, owned_parent=parent)
 
@@ -1030,10 +920,6 @@ class PreCard11InactiveIntegrationTests(unittest.TestCase):
             "active_dispatch_count": active_dispatch_count,
             "provider_call_count": len(external_effects.calls),
             "public_delivery_count": public_delivery_count,
-            "restricted_content_present": custody["restricted_content_present"],
-            "benchmark_result_authority_present": (
-                benchmark_result_authority_present
-            ),
             "live_root_selected": live_root_selected,
         }
 
@@ -1055,15 +941,6 @@ class PreCard11InactiveIntegrationTests(unittest.TestCase):
         self.assertTrue(all(item["active_dispatch_count"] == 0 for item in results))
         self.assertTrue(all(item["provider_call_count"] == 0 for item in results))
         self.assertTrue(all(item["public_delivery_count"] == 0 for item in results))
-        self.assertTrue(
-            all(not item["restricted_content_present"] for item in results)
-        )
-        self.assertTrue(
-            all(
-                not item["benchmark_result_authority_present"]
-                for item in results
-            )
-        )
         self.assertTrue(all(not item["live_root_selected"] for item in results))
         self.assertLess(max(elapsed_ms), 30_000)
 

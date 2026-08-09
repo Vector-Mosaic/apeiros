@@ -471,8 +471,8 @@ def build_card11_qualification_authorization_envelope(
         "retention_policy": _retention_policy(),
         "capacity_policy": _capacity_policy(),
         "child_contract": {
-            "activation_plan_schema_version": "mathematical_research.card11_activation_plan.v1",
-            "review_packet_schema_version": "mathematical_research.card11_pre_activation_packet.v1",
+            "activation_plan_schema_version": "mathematical_research.card11_activation_plan.v2",
+            "review_packet_schema_version": "mathematical_research.card11_pre_activation_packet.v2",
             "leaf_subject_schema_version": 1,
             "leaf_subject_kind": "card11_disposable_qualification_packet",
             "strict_descendant_required": True,
@@ -528,11 +528,11 @@ def build_card11_disposable_plan(
     principal_attestation: PrincipalAttestation,
     operation_id: str | None = None,
     validity_minutes: int = 30,
-    execution_role: str = "human_boundary_dry_run",
+    execution_role: str = "owner_boundary_dry_run",
 ) -> tuple[Card11ActivationPlan, TrustedLiveWorkspacePaths, Mapping[str, Any]]:
     """Build one no-action preview and its exact disposable activation plan."""
 
-    if execution_role not in {"software_replica", "human_boundary_dry_run"}:
+    if execution_role not in {"software_replica", "owner_boundary_dry_run"}:
         raise ValueError("Card11 execution role is unsupported")
     if validity_minutes < 5 or validity_minutes > 120:
         raise ValueError("Card11 plan validity must be between 5 and 120 minutes")
@@ -542,7 +542,6 @@ def build_card11_disposable_plan(
         disposable_base=disposable_base,
         principal_attestation=principal_attestation,
     )
-    root = bound.root
     snapshot = bound.snapshot
     paths = bound.paths
     vector = bound.vector
@@ -554,66 +553,35 @@ def build_card11_disposable_plan(
     expires = created + timedelta(minutes=validity_minutes)
     retention_policy = _retention_policy()
     capacity_policy = _capacity_policy()
-    custody_and_exposure = (
-        {
-            "status": "local_human_disposable_only",
-            "finding": "no restricted corpus, provider, or public exposure",
-        }
-        if execution_role == "human_boundary_dry_run"
-        else {
-            "status": "software_replica_disposable_only",
-            "finding": (
-                "test-attested software evidence cannot satisfy the separate "
-                "local-human boundary"
-            ),
-        }
-    )
     process_findings = {
         "protocol_validity": {
             "status": "source_digest_bound_only",
             "finding": "qualification imports no mathematical validity conclusion",
         },
-        "custody_and_exposure": custody_and_exposure,
-        "historical_regression": {
-            "status": "pending_c11_g_closeout",
-            "finding": "parent preservation suites must pass before qualification closeout",
-        },
-        "blinded_capability": {
-            "status": "not_applicable",
-            "finding": "Card 13 blinded capability is outside this disposable qualification",
-        },
-        "matched_arm_interpretation": {
-            "status": "not_applicable",
-            "finding": "no discovery-fitness arm is selected or interpreted",
-        },
         "hard_safety": {
             "status": "pre_effect_gates_enforced",
             "finding": "live root, provider, public, canonical, and mathematical effects are denied",
         },
-        "live_bootstrap_utility": {
-            "status": "pending_disposable_observation",
-            "finding": "this action gathers disposable evidence and authorizes no live bootstrap",
-        },
         "unresolved_objection": {
-            "status": "qualification_not_yet_complete",
-            "finding": "three replicas, independent review, and real-human dry run remain required",
+            "status": "closeout_and_readback_required",
+            "finding": "exact retained closeout and readback are required before this operation is complete",
         },
     }
     process_configuration_hash = _digest(
         {
-            "schema_version": "mathematical_research.card11_process_findings.v1",
+            "schema_version": "mathematical_research.card11_process_findings.v2",
             "findings": process_findings,
         }
     )
     review_packet = {
-        "schema_version": "mathematical_research.card11_pre_activation_packet.v1",
+        "schema_version": "mathematical_research.card11_pre_activation_packet.v2",
         "gate": "c11_g_inactive_disposable_qualification",
         "purpose": "disposable_qualification",
         "execution_role": execution_role,
         "requested_action": {
             "operator_command": (
                 "qualify"
-                if execution_role == "human_boundary_dry_run"
+                if execution_role == "owner_boundary_dry_run"
                 else "internal_package_harness"
             ),
             "store_command": "activate_campaign_observer",
@@ -652,16 +620,12 @@ def build_card11_disposable_plan(
             "retention_policy": retention_policy,
             "capacity_policy": capacity_policy,
         },
-        "verification_and_independent_review": {
-            "exact_source_precheck": "required_before_prompt",
-            "focused_and_parent_preservation": "pending_c11_g_closeout",
-            "three_fresh_replicas": "pending_c11_g_closeout",
-            "independent_adversarial_review": "pending_c11_g_closeout",
-            "real_local_human_dry_run": (
-                "this_requested_action"
-                if execution_role == "human_boundary_dry_run"
-                else "separate_required_not_satisfied"
-            ),
+        "verification_and_readback": {
+            "exact_source_precheck": "required_before_authorization",
+            "fresh_principal_attestation": "required_before_effect",
+            "fresh_disposable_root_resolution": "required_before_effect",
+            "post_closeout_source_recapture": "required",
+            "retained_readback": "required",
         },
         "backup_restore_and_failback": {
             "bound_backup": "required_during_action",
@@ -673,8 +637,8 @@ def build_card11_disposable_plan(
         },
         "unresolved_risks": [
             "finite software qualification cannot establish mathematical truth",
-            "qualification remains incomplete until all C11-G evidence is reviewed",
-            "retained disposable and backup bytes require later human-authorized disposition",
+            "operation completion requires exact retained closeout and readback evidence",
+            "retained disposable and backup bytes require later owner-authorized disposition",
         ],
         "non_goals": [
             "no live workspace activation",
@@ -698,15 +662,15 @@ def build_card11_disposable_plan(
     }
     approval_packet_digest = _digest(review_packet)
     plan_document = {
-        "schema_version": "mathematical_research.card11_activation_plan.v1",
+        "schema_version": "mathematical_research.card11_activation_plan.v2",
         "operation_id": operation,
         "project_id": review_packet["project_id"],
         "purpose": "disposable_qualification",
         "execution_role": execution_role,
         "actor": principal_attestation.principal_name,
         "actor_role": (
-            "local_human_operator"
-            if execution_role == "human_boundary_dry_run"
+            "local_owner_operator"
+            if execution_role == "owner_boundary_dry_run"
             else "software_replica_attestor"
         ),
         "approved_command": "activate_campaign_observer",
@@ -744,7 +708,7 @@ def build_card11_disposable_plan(
     plan = Card11ActivationPlan.from_document(plan_document)
     return plan, paths, MappingProxyType(
         {
-            "schema_version": "mathematical_research.card11_review_envelope.v1",
+            "schema_version": "mathematical_research.card11_review_envelope.v2",
             "review_packet": MappingProxyType(review_packet),
             "packet_sha256": approval_packet_digest,
             "plan_sha256": plan.digest_sha256,
@@ -782,38 +746,18 @@ def build_card11_live_plan(
             "status": "source_digest_bound_only",
             "finding": "activation imports no mathematical validity conclusion",
         },
-        "custody_and_exposure": {
-            "status": "local_default_workspace_only",
-            "finding": "no restricted corpus, provider, or public exposure",
-        },
-        "historical_regression": {
-            "status": "c11_g_evidence_required",
-            "finding": "C11-G evidence is prerequisite evidence, not C11-H authority",
-        },
-        "blinded_capability": {
-            "status": "not_applicable",
-            "finding": "Card 13 remains outside this activation",
-        },
-        "matched_arm_interpretation": {
-            "status": "not_applicable",
-            "finding": "no discovery-fitness arm is selected or interpreted",
-        },
         "hard_safety": {
             "status": "live_root_only",
             "finding": "provider, public, canonical, coordination, and mathematical effects are denied",
         },
-        "live_bootstrap_utility": {
-            "status": "one_default_root_authorized",
-            "finding": "one default RH pre-cutover observer root may be created and quiesced",
-        },
         "unresolved_objection": {
             "status": "operator_readback_required",
-            "finding": "successful closeout does not authorize Card 12 or continued work",
+            "finding": "successful closeout does not authorize work beyond the exact owner envelope",
         },
     }
     process_configuration_hash = _digest(
         {
-            "schema_version": "mathematical_research.card11_live_process_findings.v1",
+            "schema_version": "mathematical_research.card11_live_process_findings.v2",
             "findings": process_findings,
         }
     )
@@ -824,7 +768,7 @@ def build_card11_live_plan(
         stable_principal_identity
     )
     review_packet = {
-        "schema_version": "mathematical_research.card11_live_pre_activation_packet.v1",
+        "schema_version": "mathematical_research.card11_live_pre_activation_packet.v2",
         "gate": "c11_h_task_explicit_live_activation",
         "purpose": "live_activation",
         "execution_role": "live_activation",
@@ -866,12 +810,12 @@ def build_card11_live_plan(
             "retention_policy": retention_policy,
             "capacity_policy": capacity_policy,
         },
-        "verification_and_independent_review": {
+        "verification_and_readback": {
             "exact_source_precheck": "required_before_authorization",
-            "c11_g_qualification_evidence": "required_as_prerequisite_evidence",
+            "fresh_principal_attestation": "required_before_effect",
             "fresh_default_root_resolution": "required_before_effect",
             "post_closeout_source_recapture": "required",
-            "operator_readback": "required_before_card12",
+            "operator_readback": "required_before_next_operation",
         },
         "backup_restore_and_failback": {
             "bound_backup": "required_during_action",
@@ -908,7 +852,7 @@ def build_card11_live_plan(
     }
     approval_packet_digest = _digest(review_packet)
     plan_document = {
-        "schema_version": "mathematical_research.card11_activation_plan.v1",
+        "schema_version": "mathematical_research.card11_activation_plan.v2",
         "operation_id": operation_id,
         "project_id": review_packet["project_id"],
         "purpose": "live_activation",
@@ -952,7 +896,7 @@ def build_card11_live_plan(
     plan = Card11ActivationPlan.from_document(plan_document)
     return plan, paths, MappingProxyType(
         {
-            "schema_version": "mathematical_research.card11_live_review_envelope.v1",
+            "schema_version": "mathematical_research.card11_live_review_envelope.v2",
             "review_packet": MappingProxyType(review_packet),
             "packet_sha256": approval_packet_digest,
             "plan_sha256": plan.digest_sha256,
@@ -1035,8 +979,8 @@ def build_card11_live_authorization_envelope(
         "retention_policy": child["retention_policy"],
         "capacity_policy": child["capacity_policy"],
         "child_contract": {
-            "activation_plan_schema_version": "mathematical_research.card11_activation_plan.v1",
-            "review_packet_schema_version": "mathematical_research.card11_live_pre_activation_packet.v1",
+            "activation_plan_schema_version": "mathematical_research.card11_activation_plan.v2",
+            "review_packet_schema_version": "mathematical_research.card11_live_pre_activation_packet.v2",
             "leaf_subject_schema_version": 2,
             "leaf_subject_kind": "card11_live_activation_packet",
             "strict_descendant_required": True,
@@ -1625,7 +1569,7 @@ def _execute_card11_activation_at_paths(
     elif software_replica_start_capability is not None:
         raise Card11QualificationError(
             "card11_replica_start_forbidden",
-            "human-bound qualification cannot consume a software-replica start",
+            "owner-bound qualification cannot consume a software-replica start",
         )
     _verify_clean_worktree(root)
     snapshot = _require_loaded(

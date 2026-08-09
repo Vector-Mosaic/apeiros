@@ -53,7 +53,7 @@ class MissionModelTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             first.value.document["project_id"] = "changed"  # type: ignore[index]
 
-    def test_human_root_and_restrictive_descendant_do_not_reset_ceiling(self) -> None:
+    def test_root_and_restrictive_descendant_do_not_reset_ceiling(self) -> None:
         self.assertIsNone(restrictive_subset_failure(root_authorization(), child_authorization()))
         expanded = child_authorization()
         expanded["resource_ceilings"]["vcpu_hours"] = 21
@@ -68,7 +68,7 @@ class MissionModelTests(unittest.TestCase):
             "mission_authorization_expansion",
         )
 
-    def test_human_expansion_requires_exact_justin_approval_reference(self) -> None:
+    def test_owner_expansion_requires_exact_matching_authority_source(self) -> None:
         document = mission_bundle_document()
         expansion = root_authorization()
         expansion.update(
@@ -76,9 +76,9 @@ class MissionModelTests(unittest.TestCase):
                 "authorization_id": "auth.expansion.2",
                 "authorization_revision": 2,
                 "control_revision": 2,
-                "mode": "human_expansion",
+                "mode": "owner_expansion",
                 "parent_authorization_id": "auth.root.1",
-                "human_approval_ref": "approval.research operator.expansion.2",
+                "authority_source_ref": "owner.authorization.expansion.2",
             }
         )
         child = copy.deepcopy(document["authorizations"][1])
@@ -106,11 +106,11 @@ class MissionModelTests(unittest.TestCase):
         accepted = validate_mission_bundle(document)
         self.assertTrue(accepted.ok, accepted.failure)
 
-        missing_justin = copy.deepcopy(document)
-        missing_justin["authorizations"][1]["human_approval_ref"] = (
-            "approval.human.expansion.2"
+        mismatched_source = copy.deepcopy(document)
+        mismatched_source["authorizations"][1]["authority_source_ref"] = (
+            "system.policy.expansion.2"
         )
-        rejected = validate_mission_bundle(missing_justin)
+        rejected = validate_mission_bundle(mismatched_source)
         self.assertFalse(rejected.ok)
         self.assertEqual(rejected.failure.code, "mission_authorization_invalid")
 
@@ -214,13 +214,13 @@ class MissionModelTests(unittest.TestCase):
         refresh_pair(document["sessions"][0], document["contexts"][0])
         result = validate_mission_bundle(document)
         self.assertFalse(result.ok)
-        self.assertEqual(result.failure.code, "mission_authority_violation")
+        self.assertEqual(result.failure.code, "mission_topology_invalid")
 
         document = mission_bundle_document()
         document["strategies"][0]["lifecycle"] = "dormant"
         result = validate_mission_bundle(document)
         self.assertFalse(result.ok)
-        self.assertEqual(result.failure.code, "mission_stale_control")
+        self.assertEqual(result.failure.code, "mission_topology_invalid")
 
     def test_context_session_creation_is_atomic_and_exact(self) -> None:
         session, context = session_and_context()
@@ -432,8 +432,12 @@ class MissionModelTests(unittest.TestCase):
         closed = close_mission(released, "mission.1")
         self.assertTrue(closed.ok, closed.failure)
         self.assertEqual(
-            deep_thaw(closed.value.document["branches"]),
-            deep_thaw(released.document["branches"]),
+            closed.value.document["branches"][0]["branch_id"],
+            released.document["branches"][0]["branch_id"],
+        )
+        self.assertEqual(closed.value.document["branches"][0]["lifecycle"], "dormant")
+        self.assertEqual(
+            closed.value.document["branches"][0]["current_disposition"], "pause"
         )
         self.assertEqual(
             deep_thaw(closed.value.document["candidates"]),
@@ -444,6 +448,7 @@ class MissionModelTests(unittest.TestCase):
         historical["missions"][0]["revision"] = 2
         historical["strategies"][0]["revision"] = 2
         historical["branches"][0]["revision"] = 2
+        historical["strategies"][0]["branch_revision"] = 2
         historical["candidates"][0]["revision"] = 2
         historical["evaluated_at"] = "2026-12-15T00:00:00+00:00"
         revalidated = validate_mission_bundle(historical)

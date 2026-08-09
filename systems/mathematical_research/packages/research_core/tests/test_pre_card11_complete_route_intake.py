@@ -13,7 +13,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from research_core.json_support import canonical_json_bytes  # noqa: E402
-from research_core.qualification_controller import (  # noqa: E402
+from research_core.complete_route_intake import (  # noqa: E402
     package_purported_complete_route,
 )
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402

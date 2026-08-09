@@ -11,7 +11,7 @@
 - `systems/mathematical_research/contracts/schemas/research_state.schema.json` — JSON Schema defines the portable structural contract.
 - `systems/mathematical_research/packages/research_core/research_core/validator.py` — Code enforces cross-record and epistemic invariants.
 - `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — The RH state is the first contract-conforming instance.
-- `docs/systems/mathematical_research/Operations/Research_Protocol.md` — Protocol defines the human proof-audit rules behind machine gates.
+- `docs/systems/mathematical_research/Operations/Research_Protocol.md` — Protocol defines mathematical falsification, role-separated review, and Admission rules.
 - `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — The stable slot contains either one current campaign or an explicit idle boundary and cannot define claims or verdicts.
 - `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/packages/research_core/tests/test_validator.py`; `systems/mathematical_research/packages/research_core/tests/test_campaign_validator.py` — Tests exercise valid and adversarial state and campaign mutations.
 
@@ -99,152 +99,115 @@ Campaign Contract v4, or the whole-document canonical admission transaction.
 The Workbench Activation, Admission Pilot, and Orchestration Cutover gates
 (historical Migration Gates B through D) remain deferred.
 
-## Inactive Research Workspace package contract
+## Research Workspace contract
 
-Research Workspace Cards 1-10 extend the existing `research_core` package; they
-do not create another service, scheduler, writer, or source of mathematical
-truth. Every stateful API requires an explicit caller-supplied disposable
-`WorkspacePaths` root. No public CLI, default live root, provider adapter, or
-activation route is part of this contract.
+The Research Workspace extends `research_core`; it is not a second service,
+scheduler, writer, provider owner, or source of mathematical truth. Its
+persistent identities and Evidence remain non-authoritative until an exact
+Admission Decision is applied by the canonical writer.
 
-The SQLite contract permits one fenced writer epoch and snapshot readers.
-Immutable identity revisions, heads, project commits, transition journals,
-command results, reservations, settlements, alerts, holds, inactive inbox/
-outbox records, and Admission preparations pass through that writer boundary.
-Mission and operator layers submit typed values; they do not receive direct SQL
-authority. Duplicate commands replay only the same normalized result, and stale
-writers, revisions, views, controls, or authority vectors fail closed.
-Every issued revision-command authority additionally seals one exact physical
-workspace-root identity, which the store verifies before replay or mutation.
+### Foundation contract
 
-Mission and Attempt transitions additionally bind one append-only, store-owned
-complete Mission-bundle snapshot. The initial topology and every accepted
-transition append the exact canonical bundle document and digest in the same
-transaction as its projected identities and auxiliary rows. A sealed command
-must name the exact current before snapshot and complete after snapshot; the
-store verifies row integrity, full-bundle validity, current Reservation parity,
-and project-root binding before accepting it. Six matching identity heads do
-not substitute for this check because they omit authorization and accounting
-source meaning.
+One fenced SQLite writer owns immutable revisions, heads, project commits,
+writer epochs, command idempotency, auxiliary records, reservations, and
+exactly-once settlement. Typed domain layers do not receive direct SQL
+authority. Stale writers, revisions, controls, authority vectors, and
+workspace-root identities fail closed.
 
-The Evidence contract separates physical installation from semantic
-availability. A content-addressed blob may be durably
-`installed_pending_metadata` before the metadata transaction completes. It is
-not ordinarily readable at that state. Availability requires one committed
-Evidence revision and verified closure loaded from the workspace store; only an
-exact store-issued `VerifiedEvidenceReadHandle`, revalidated by the store at
-read time with the same required nonempty authorization mapping, authorizes CAS
-bytes. Deduplication never merges provenance or independence records. The
-package seals and checks exact authorization replay; it does not authenticate a
-live external principal, which remains a later activation boundary.
+Evidence installation and Evidence availability are distinct. Availability
+requires committed metadata and closure plus a store-issued verified-read
+handle revalidated against the same nonempty authorization mapping. Direct CAS
+reads, caller-created handles, missing closure, and missing, changed, corrupt,
+deleted, or quarantined blobs fail closed. Deduplication never merges
+provenance or independence.
 
-`research_session_execution_intent.schema.json` and
-`research_attempt_result_envelope.schema.json` are closed, versioned contracts
-for the inactive Workstation boundary. Workstation Control retains Attempt,
-transport, retry, cancellation, provider lifecycle, and raw telemetry
-ownership. The Mathematical Research package validates intent/result bindings,
-late and unknown effects, retry identity, and exactly-once semantic settlement;
-it cannot launch a provider attempt. Contract-valid envelope construction is
-not proof of Workstation origin; Cards 1-10 contain no native Attempt adapter or
-externally authenticated receipt lane.
+Backup and recovery bind the database, Evidence closure, canonical authority
+vector, schema/migration history, exact source, and external reconciliation
+state. Restore is side-by-side and read-only until an explicit takeover. It
+never auto-resumes a Mission or launches an Attempt.
 
-Mission/Campaign/Admission and operator contracts remain proof-neutral. Campaign
-v4 is observed and replayed one way and cannot be mutated. Admission preparation
-can preview an allowlisted delta in a disposable canonical copy and rebind an
-incumbent decision, but cannot decide or apply Admission. Commands use a closed
-kind/payload/role vocabulary and expose no `admit`, `promote`, `publish`, or
-mathematical `refute` capability. Alerts, holds, acknowledgement, handoff, and
-resolution remain distinct, and safe presentations contain typed allowlisted
-summaries or sensitive handles rather than proof bytes.
+### Mission authority contract
+
+Mission schema v4 requires:
+
+- `coordination_mode = bounded_autonomous_control`;
+- one stable `authority_source_ref`;
+- one authority mode from `owner_root`, `system_root`,
+  `owner_expansion`, `system_expansion`, or
+  `restrictive_descendant`;
+- finite objective, resource ceilings, expiry, providers, tools, network,
+  filesystem, interruption, and closeout fields; and
+- exact source and schema compatibility bindings.
+
+Owner-root and system-root authority may establish an envelope. Owner-expansion
+and system-expansion authority may expand only from an exact valid ancestor.
+A restrictive descendant may narrow but cannot add or restore rights.
+Autonomous mathematical work inside the effective envelope requires no
+case-by-case owner approval.
+
+Mission authorization is operational, not mathematical. It cannot admit,
+promote, refute, publish, mutate canonical state, or rank a Candidate as true.
+
+### Session and Attempt contract
+
+Mathematical Research owns the closed versioned
+`research_session_execution_intent` and
+`research_attempt_result_envelope` semantic contracts. Workstation
+Control owns concrete Attempt identity, transport, provider lifecycle, raw
+telemetry, cancellation, timeout, retry, reconciliation, and output sealing.
+
+Before provider effect, one Attempt must bind:
+
+- exact Mission revision and effective `authority_source_ref`;
+- Session id, semantic work unit, role, question, and output contract;
+- exact source revision and working location;
+- provider and model profile;
+- tool, network, filesystem, and resource policy;
+- input artifact identities and digests;
+- retry lineage and provider fence.
+
+The result envelope must bind the same identities, terminal state, effect
+certainty, sealed output artifacts, resource use, and provider receipt.
+Contract-valid bytes do not prove provider origin; Workstation Control's
+journal, source verifier, fence, and seal provide that operational evidence.
+
+Unknown, late, mismatched, or unverifiable output is Evidence at most. It
+cannot settle a Session, clear a hold, authorize retry, or enter Admission as
+accepted output. Recovery never launches. Retry creates a new Attempt identity
+for the same byte-identical Session intent; a semantic change creates a new
+Session.
+
+### Strategy, Context, synthesis, and Admission contract
+
+Strategy autonomously owns Branch attention and continuation inside the
+Mission envelope. Context records useful material, known omissions, permitted
+retrieval, and invalidation conditions. It may expand within the effective
+authority; selection limits are grounded in relevance, security, licensing,
+privacy, cost, or the finite task boundary.
+
+Session settlement records Evidence at its actual strength. Collision and
+synthesis may update a Candidate, Discovery Branch, open question, Exact
+Refutation proposal, No-Result, or next Strategy decision. None of those
+records writes canonical mathematics.
+
+Admission requires an exact case and role-separated autonomous review. The
+Candidate author cannot admit that Candidate. The case binds the Candidate,
+Evidence, objections, assumptions, dependencies, claimed scope, proposed
+canonical delta, and review record. Only the independent Admission Decision and
+successful canonical transaction may change mathematical truth.
+
+### Card 11 assurance boundary
 
 [Private operational or separate-project material omitted.]
 
-P11-A through P11-G are an additive package-contract version, not a new owner.
-Mission schema v2 remains readable and schema v3 adds the progressive Strategy
-capsule, ready-unit digest, positive unresolved-bundle ceiling, closed Session
-topology/function vocabulary, and exact requirement binding. The closed
-requirement kinds are normalization, collision, source, review, synthesis, and
-strategy, each mapped to its allowed mission-support function.
+### Current implementation boundary
 
-`resolution_requirement` is a typed Evidence relation with structured scope;
-only a later distinct Evidence resolver using the exact relation and target can
-satisfy it. The sole `WorkspaceStore` issues the pinned shared research-control
-snapshot consumed by v3 Session creation, inactive Attempt admission, operator
-presentation, and recovery. Custody modes, collision identities, arm seals,
-case barriers, and metadata-only reveal permits are closed proof-neutral
-contracts. Strict-external custody requires external attestation. Complete-
-route intake derives canonical Evidence/closure/alert/hold/delivery IDs,
-requires verified Evidence preservation before A1 planning, preserves the
-candidate and exact claimed scope in the Evidence subject, and requires the
-writer to rederive the exact complete task-only A1 scope before composing with
-the existing inactive alert owner.
-
-Cards 1-10 carry no live activation or mathematical authority. Cards 11 and
-later require their separate human gates; P11 does not weaken that boundary.
-
-## Card 13 A-F package contract
-
-C13-A adds closed schemas for Discovery-Fitness configuration, manifest,
-custody attestation, qualification receipt, and version-two research Session
-intent and Attempt-result envelopes. The original version-one intent/result
-schemas remain unchanged. Configuration and manifest digests are recomputed
-from canonical JSON and frozen together; every process-relevant change creates
-a successor configuration rather than a retry.
-
-The corpus contract requires exactly eight cases: one historical and one
-blinded case for each of the four decision classes, with at least three non-RH
-families across the blinded cases, at least two plausible actions per case, and
-one immutable reserve order. `corpus_content_digest` binds the configuration-
-independent content/index; `corpus_digest` additionally binds the exact
-configuration. Historical as-of and later-outcome material have separate
-digests. Packet and role/exposure validation prevent restricted-master,
-identity-locator, secret, and incompatible-role leakage.
-
-C13-B's concrete provider and Attempt journal remain owned by Workstation
-Control. The Mathematical Research `Card13AttemptBridge` validates exact
-configuration, manifest, semantic intent, arm, packet-file, source, resource,
-network, runtime, and provider-fence bindings before submitting an Attempt. The
-bridge currently accepts only `QualificationScope.NONSECRET`; `RESTRICTED` is a
-hard refusal, not a supported mode or a configuration flag.
-
-C13-C and C13-D provide one front-loaded, expiring authorization; separate
-Campaign and shadow-qualification coordination epochs; restrictive descendant
-capabilities; a canonical WorkspaceStore-backed lifecycle; exact replay;
-provider-fence reconciliation; complete-arm submission; monotone canonical
-qualification seals; and separate categorical readback dimensions. One
-integrated run must expose exactly 48 arm-stage Evidence references--three
-revisions for each of 16 arms--plus eight case-barrier Evidence references.
-Terminal Attempt admission must match the Workstation-sealed output-card and
-worker-evidence artifact identities, digests, and sizes. These contracts cannot
-activate Mission, select a successor, mutate Strategy, admit, promote, refute,
-publish, or write canonical mathematics.
-
-Restrictive lifecycle control composes with the existing OPERATOR rows rather
-than defining a Card-13 alert mechanism. Class D records the durable restrictive
-diagnostic and owns no hold. Nonclear reconciliation uses the existing A2 alert,
-inert task-only delivery intent, and exact hold; only a clear current-fence
-reconciliation may resolve it. The paired operator builder accepts only exact
-store-issued research-control and operator-control snapshots whose project,
-commit, root, canonical authority, current writer, and writer high-water fields
-all agree. It renders only task-local Now and Attention and has no external-
-delivery, Mission, proof, or public authority.
-
-Custody-attestation schema validation proves document shape only. Authenticity
-requires an injected external verifier, and reveal/adjudication additionally
-bind the exact barrier and canonical payload digest. A verifier's boolean claim
-cannot float free of those bindings. The ordinary C13-F fake source verifier
-leaves operational qualification inconclusive; its valid terminal contract is
-`card13_status = inconclusive`, `decision = remain_inconclusive_same_scale`,
-custody/blinded capability unavailable, Mission inactive, and every effect
-`none`. This contract does not satisfy C13-G, and no accepted A-F result can
-widen it. The exact-source target replaces only the fake
-source verifier with the Git-tree verifier after proving one clean pushed
-`origin/building` commit; its provider and custody remain fake and
-unauthenticated. That target passed operational verification at exact source
-`0000000000000000000000000000000000000000`; the
-[receipt](Operations/Receipts/Research_Workspace_Card13_Nonsecret_Qualification_2026-08-08.md)
-records `software_qualified_restricted_blocked` for finite A-F software
-composition only and leaves this C13-G refusal unchanged.
+Schema and package presence do not prove the complete autonomous loop. Current
+implementation and verification are reported in [Status](Status.md) and
+[Testing](Testing.md). Autonomous Strategy selection, Context construction,
+multi-Session scheduling, semantic synthesis, role-separated Admission,
+canonical mutation, and public effect remain unavailable until those current
+owners cite direct evidence.
 
 ## Claim contract
 
@@ -322,7 +285,7 @@ owns only:
 - one declared `research_posture` (`discovery` or `construction`) and, only for
   construction, an audited conditional architecture with a finite lemma ladder;
 - one run-specific research context containing an exact branch scope, a
-  manual transfer audit, prospective predictions or an explicit no-prediction
+  exact transfer audit, prospective predictions or an explicit no-prediction
   reason, a complete closeout decision table, and exact route-disposition
   semantics;
 - allowed/prohibited inputs and artifact-only worker scope;

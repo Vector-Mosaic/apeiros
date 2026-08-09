@@ -19,7 +19,7 @@ from typing import Any, Iterable, Mapping
 from .json_support import canonical_json_bytes, loads_strict_json_object
 
 
-APPLICATION_VERSION = "research-workspace-card11-inactive-v1"
+APPLICATION_VERSION = "research-workspace-mission-runtime-v1"
 SCHEMA_VERSION = 5
 DEFAULT_BUSY_TIMEOUT_MS = 5_000
 
@@ -218,6 +218,8 @@ REQUIRED_TABLES = frozenset(
         "attempt_reference",
         "outbox_intent",
         "inbox_receipt",
+        "session_attempt_binding",
+        "attempt_evidence_binding",
         "alert_event",
         "alert_scope",
         "alert_delivery_intent",
@@ -232,8 +234,6 @@ REQUIRED_TABLES = frozenset(
         "card11_activation_binding",
         "card11_campaign_observation",
         "card11_capability_consumption",
-        "card13_shadow_qualification_binding",
-        "card13_lifecycle_transition",
     }
 )
 
@@ -400,6 +400,17 @@ def _apply_migrations(
         raise WorkspaceSchemaError("genesis migration cannot update an existing schema")
 
     migrations = load_migrations()
+    rebuilds_runtime_parents = any(migration.version == 5 for migration in migrations)
+    if rebuilds_runtime_parents:
+        # Migration 0005 rebuilds parent tables while preserving every v4 row.
+        # SQLite requires FK enforcement to be suspended before the exclusive
+        # transaction; the complete graph is checked before commit and the
+        # connection is restored on every exit path.
+        connection.execute("PRAGMA foreign_keys = OFF")
+        if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0:
+            raise WorkspaceSchemaError(
+                "offline Mission runtime migration could not suspend FK enforcement"
+            )
     connection.execute("BEGIN EXCLUSIVE")
     try:
         applied = _applied_migrations(connection)
@@ -423,11 +434,24 @@ def _apply_migrations(
             )
             applied[migration.version] = expected
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        if rebuilds_runtime_parents:
+            violations = tuple(connection.execute("PRAGMA foreign_key_check"))
+            if violations:
+                raise WorkspaceSchemaError(
+                    "Mission runtime genesis produced a foreign-key violation"
+                )
         connection.execute("COMMIT")
     except BaseException:
         if connection.in_transaction:
             connection.execute("ROLLBACK")
         raise
+    finally:
+        if rebuilds_runtime_parents:
+            connection.execute("PRAGMA foreign_keys = ON")
+            if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
+                raise WorkspaceSchemaError(
+                    "Mission runtime genesis did not restore FK enforcement"
+                )
 
 
 def _apply_offline_migration_plan(
@@ -475,19 +499,14 @@ def _apply_offline_migration_plan(
         if registered_item is None or registered_item[:2] != (name, digest_sha256):
             raise WorkspaceSchemaError("offline migration suffix differs from package authority")
 
-    rebuilds_workspace_metadata = any(
+    rebuilds_runtime_parents = any(
         version == 5 for version, _name, _digest_sha256 in pending_migrations
     )
-    if rebuilds_workspace_metadata:
-        # Migration 0005 widens the persisted operating-mode/root-version
-        # constraints by rebuilding the parent metadata table.  The executor
-        # already owns an offline exclusive capability; disable FK enforcement
-        # only around that exact atomic rebuild, verify the complete graph
-        # before commit, and restore enforcement on every exit path.
+    if rebuilds_runtime_parents:
         connection.execute("PRAGMA foreign_keys = OFF")
         if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0:
             raise WorkspaceSchemaError(
-                "offline Card13 mode migration could not suspend FK enforcement"
+                "offline Mission runtime migration could not suspend FK enforcement"
             )
     connection.execute("BEGIN EXCLUSIVE")
     try:
@@ -550,11 +569,11 @@ def _apply_offline_migration_plan(
                     "target_schema_version": execution.target_schema_version,
                 },
             )
-        if rebuilds_workspace_metadata:
+        if rebuilds_runtime_parents:
             violations = tuple(connection.execute("PRAGMA foreign_key_check"))
             if violations:
                 raise WorkspaceSchemaError(
-                    "offline Card13 mode migration produced a foreign-key violation"
+                    "offline Mission runtime migration produced a foreign-key violation"
                 )
         connection.execute("COMMIT")
     except BaseException:
@@ -562,11 +581,11 @@ def _apply_offline_migration_plan(
             connection.execute("ROLLBACK")
         raise
     finally:
-        if rebuilds_workspace_metadata:
+        if rebuilds_runtime_parents:
             connection.execute("PRAGMA foreign_keys = ON")
             if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
                 raise WorkspaceSchemaError(
-                    "offline Card13 mode migration did not restore FK enforcement"
+                    "offline Mission runtime migration did not restore FK enforcement"
                 )
 
 

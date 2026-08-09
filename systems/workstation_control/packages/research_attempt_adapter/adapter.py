@@ -25,7 +25,6 @@ from .models import (
     OutputArtifact,
     ProviderObservation,
     ProviderState,
-    QualificationScope,
     TERMINAL_STATES,
     canonical_json_bytes,
     sha256_bytes,
@@ -170,19 +169,18 @@ class ResearchAttemptAdapter:
             enforcement.provider_id != record.intent.provider_id
             or enforcement.provider_profile != record.intent.provider_profile
             or enforcement.sandbox_policy is not record.intent.sandbox_policy
-            or not enforcement.sandbox_enforced
         ):
             raise AttemptBlockedError(
                 "provider_enforcement_mismatch",
                 "The provider cannot enforce the frozen provider/sandbox profile.",
             )
-        if (
-            record.intent.qualification_scope is QualificationScope.RESTRICTED
-            and not enforcement.hard_qualification_ready
-        ):
+        unmet = record.intent.execution_policy_requirements.unmet_categories(enforcement)
+        if unmet:
             raise AttemptBlockedError(
-                "restricted_hard_limits_unavailable",
-                "Restricted qualification requires hard enforcement of every resource ceiling.",
+                "execution_policy_requirements_unmet",
+                "Provider enforcement does not satisfy the frozen minimums: "
+                + ", ".join(unmet)
+                + ".",
             )
         self.journal.append_event(
             attempt_id=record.attempt_id,

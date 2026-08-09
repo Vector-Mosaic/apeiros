@@ -29,7 +29,7 @@ class SessionFunction(str, Enum):
     SYNTHESIS = "synthesis"
     STRATEGY_WORK = "strategy_work"
     ADMISSION_PREPARATION = "admission_preparation"
-    QUALIFICATION = "qualification"
+    VALIDATION = "validation"
     CALIBRATION = "calibration"
 
 
@@ -45,7 +45,7 @@ class ResolutionRequirementKind(str, Enum):
 class StrategyDecisionClass(str, Enum):
     ORDINARY_CONTINUATION = "ordinary_continuation"
     NO_UNIT = "no_unit"
-    QUALIFICATION = "qualification"
+    VALIDATION = "validation"
     REBALANCE = "rebalance"
     CONTESTED = "contested"
     CURSOR_CHANGE = "cursor_change"
@@ -95,4 +95,3 @@ def clears_requirement(
     except (TypeError, ValueError):
         return False
     return function in DEBT_CLEARING_FUNCTIONS[requirement]
-

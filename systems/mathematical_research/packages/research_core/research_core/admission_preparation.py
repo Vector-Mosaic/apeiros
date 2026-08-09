@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from .evidence_store import ClosureManifest
 
 
-ADMISSION_PREPARATION_VERSION = 1
+ADMISSION_PREPARATION_VERSION = 2
 INCUMBENT_ADMISSION_ADAPTER_ID = "research_state.incumbent_delta_transaction"
 INCUMBENT_ADMISSION_ADAPTER_VERSION = 1
 _INCUMBENT_ADMISSION_ADAPTER_SPEC = {
@@ -60,7 +60,6 @@ _CASE_KEYS = {
     "non_inferences",
     "canonical_baseline_sha256",
     "full_rh_case",
-    "human_boundary_ref",
     "decision_authority_kind",
     "decision_authority_ref",
     "mission_observer_refs",
@@ -361,27 +360,20 @@ def prepare_admission_case(document: Mapping[str, Any]) -> OperationResult[Admis
             raise _error("admission_case_invalid", "admission_case.full_rh_case", "must be boolean")
         if case["decision_authority_kind"] == "mission":
             raise _error("admission_authority_violation", "admission_case.decision_authority_kind", "Mission may observe but never decide Admission")
-        if case["decision_authority_kind"] not in {"human", "admission_panel"}:
-            raise _error("admission_authority_violation", "admission_case.decision_authority_kind", "must be human or admission_panel")
+        if case["decision_authority_kind"] != "autonomous_admission_agent":
+            raise _error(
+                "admission_authority_violation",
+                "admission_case.decision_authority_kind",
+                "must be autonomous_admission_agent",
+            )
         decision_authority_ref = _reference(
             case["decision_authority_ref"],
             "admission_case.decision_authority_ref",
         )
-        expected_decision_kind = (
-            "human"
-            if case["decision_authority_kind"] == "human"
-            else "admission_panel"
-        )
-        if decision_authority_ref["kind"] != expected_decision_kind:
+        if decision_authority_ref["kind"] != "admission_agent":
             raise _error("admission_authority_violation", "admission_case.decision_authority_ref", "does not match decision_authority_kind")
         if _reference_identity(decision_authority_ref) == _reference_identity(author_ref):
             raise _error("admission_authority_violation", "admission_case.decision_authority_ref", "decision authority must be identity-distinct from the author")
-        if case["full_rh_case"]:
-            _string(case["human_boundary_ref"], "admission_case.human_boundary_ref")
-            if case["decision_authority_kind"] != "human" or decision_authority_ref["kind"] != "human":
-                raise _error("admission_human_boundary_required", "admission_case.decision_authority_kind", "a full-RH case requires a human decision boundary")
-        elif case["human_boundary_ref"] is not None:
-            _string(case["human_boundary_ref"], "admission_case.human_boundary_ref")
         mission_observers = _references(case["mission_observer_refs"], "admission_case.mission_observer_refs")
         if any(item["kind"] != "mission" for item in mission_observers):
             raise _error("admission_authority_violation", "admission_case.mission_observer_refs", "contains a non-Mission observer identity")

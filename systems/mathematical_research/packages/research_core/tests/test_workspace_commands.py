@@ -390,7 +390,8 @@ class WorkspaceCommandTests(unittest.TestCase):
                 AlertEvent(
                     alert_id="alert:B:item", alert_class=AlertClass.B,
                     project_id="project:riemann_hypothesis", trigger_digest=DIGEST_A,
-                    scope=("mission:M1",), summary_code=AlertSummaryCode.HUMAN_OPTION_REQUIRED,
+                    scope=("mission:M1",),
+                    summary_code=AlertSummaryCode.OWNER_DECISION_REQUIRED,
                     closure_digest=None,
                 )
             )

@@ -3,7 +3,7 @@
 The exact :class:`Card11ActivationPlan` remains operation- and root-bound. This
 module freezes one invariant template plus three exact root-specific software
 plans before execution, then reconstructs the retained result from the three
-physical roots. It issues no human approval, exposes no operator or live-root
+physical roots. It issues no owner approval, exposes no operator or live-root
 route, and cannot complete C11-G or authorize C11-H.
 """
 
@@ -38,11 +38,11 @@ from .workspace_recovery import verify_backup_set
 from .workspace_store import WorkspaceStore
 
 
-_TEMPLATE_SCHEMA = "mathematical_research.card11_replica_template.v1"
-_COHORT_SCHEMA = "mathematical_research.card11_replica_cohort_manifest.v1"
+_TEMPLATE_SCHEMA = "mathematical_research.card11_replica_template.v2"
+_COHORT_SCHEMA = "mathematical_research.card11_replica_cohort_manifest.v2"
 _JOURNAL_SCHEMA = "mathematical_research.card11_replica_attempt_journal.v1"
 _JOURNAL_EVENT_SCHEMA = "mathematical_research.card11_replica_attempt_event.v1"
-_SET_SCHEMA = "mathematical_research.card11_replica_set_validation.v1"
+_SET_SCHEMA = "mathematical_research.card11_replica_set_validation.v2"
 _COHORT_ISSUER = object()
 _COHORT_KEY = secrets.token_bytes(32)
 _JOURNAL_ISSUER = object()
@@ -109,7 +109,7 @@ _REVIEW_INVARIANT_KEYS = (
     "import_manifest_digest",
     "coordinator_and_writer_epochs",
     "owned_resources_cost_and_retention",
-    "verification_and_independent_review",
+    "verification_and_readback",
     "backup_restore_and_failback",
     "unresolved_risks",
     "non_goals",
@@ -202,8 +202,6 @@ _COHORT_KEYS = frozenset(
         "execution_role",
         "execution_policy",
         "slots",
-        "separate_human_boundary_required",
-        "human_boundary_satisfied",
         "c11_g_qualified",
         "c11_h_authorized",
         "canonical_effect",
@@ -401,8 +399,6 @@ class Card11ReplicaCohortManifest:
             or document.get("replica_count") != 3
             or document.get("execution_role") != "software_replica"
             or deep_thaw(document.get("execution_policy")) != expected_policy
-            or document.get("separate_human_boundary_required") is not True
-            or document.get("human_boundary_satisfied") is not False
             or document.get("c11_g_qualified") is not False
             or document.get("c11_h_authorized") is not False
             or any(
@@ -974,8 +970,6 @@ def preregister_card11_replica_cohort(
             "retain_success_and_failure_evidence": True,
         },
         "slots": slots,
-        "separate_human_boundary_required": True,
-        "human_boundary_satisfied": False,
         "c11_g_qualified": False,
         "c11_h_authorized": False,
         "canonical_effect": "none",
@@ -1403,7 +1397,6 @@ class Card11ReplicaSetValidation:
             != "validated_preregistered_software_cohort_only"
             or document.get("replica_count") != 3
             or document.get("execution_role") != "software_replica"
-            or document.get("human_boundary_satisfied") is not False
             or document.get("c11_g_qualified") is not False
             or document.get("c11_h_authorized") is not False
             or any(
@@ -1875,8 +1868,6 @@ def validate_card11_replica_set(
         "sequential": True,
         "retained_status": "present_and_quiesced_at_validation",
         "retained_verified_at": verified_at,
-        "separate_human_boundary_required": True,
-        "human_boundary_satisfied": False,
         "c11_g_qualified": False,
         "c11_h_authorized": False,
         "canonical_effect": "none",

@@ -4,253 +4,147 @@
 
 ## Authority boundary
 
-`systems/mathematical_research/projects/riemann_hypothesis/research_state.json`
-remains the sole mathematical authority. Campaign Contract v4 remains the sole
-live coordination slot. Research Workspace data is non-authoritative
-operational and evidentiary data and cannot change claims, verdicts, theorem-DAG
-edges, proof programs, the Campaign slot, or RH status.
+Workspace data is non-authoritative. It may record research objectives,
+mathematical content, Candidates, Evidence, reviews, and proposed canonical
+deltas, but only the canonical RH writer can change mathematical truth after a
+valid Admission Decision.
 
-Cards 1-10 and P11-A through P11-G create data only below caller-supplied
-disposable roots. C11-H created one deterministic live-root/control-path
-generation at exact source `0000000000000000000000000000000000000000`.
-That generation is quiesced with no current writer, Mission, Strategy, or
-launch-capable records. Its bound backup, verified-read-only restore, and
-terminally consumed authority remain retained. No provider-owned store exists.
-Card 13 A-F creates only a caller-owned disposable qualification WorkspaceStore
-plus a Workstation-owned disposable Attempt journal and sealed provider output
-files. No Card-13 A-F run or receipt is retained as accepted qualification
-evidence yet.
+Workstation Control owns raw Attempt lifecycle, provider interaction, process
+telemetry, execution journals, and sealed result artifacts. The workspace
+stores only semantic bindings and Evidence interpretation.
 
 ## Physical layout
 
-One validated workspace root contains:
+One workspace root contains:
 
-```text
-workspace.sqlite3
-cas/sha256/<two-hex>/<sixty-two-hex>
-staging/<ingestion-id>/
-backups/<backup-id>/
-recovery/<readback-or-migration-id>/
-```
+- one SQLite database owned by a single fenced writer;
+- one Evidence content-addressed store with staging and quarantine;
+- task-owned backup, restore, recovery, and closeout material;
+- references to Workstation-owned Attempt journals and artifacts.
 
-SQLite WAL and SHM files remain beside the database while it is open. CAS
-staging and final paths remain on the same volume. Persisted records use logical
-paths and typed IDs, not host-specific absolute paths.
+Paths are canonicalized and bound to the workspace identity. Git worktrees,
+synchronized/network-like locations, `artifacts/**`, escapes, symlinks, and
+reparse points are rejected for state roots.
 
-## SQLite ownership
+The retained Card 11 observer root is quiesced and is not a Mission root.
 
-Schema migrations are digest-bound and recorded in `schema_migration`.
-`workspace_metadata`, `writer_epoch`, `project_commit`, `transition_journal`,
-and `command_result` bind one project, one physical writer epoch, the immutable
-head set, and idempotent command results.
+## Immutable identity families
 
-Every process-issued `RevisionCommandAuthority` also seals the exact physical
-workspace-root identity. The store checks that identity before replay or
-mutation, so two disposable roots with otherwise identical logical state
-cannot exchange command authority.
+The workspace stores immutable revisions and current heads for:
 
-Each of Mission, Branch, Strategy, Context, Session, and Candidate uses
-append-only revision rows plus a current-head row. The complete Mission-source
-snapshot is separately append-only and participates in the project-root digest
-so authorization and auxiliary transition meaning cannot be reconstructed or
-substituted by a caller.
+- Project;
+- Mission;
+- Proof Program;
+- Discovery Branch;
+- Strategy Item;
+- Context Manifest;
+- Research Session;
+- Candidate;
+- Evidence Item;
+- Admission Case and review role.
 
-The two Mission revision axes have different meanings:
+Revisions link exact predecessors. A projection or head is a current selector,
+not a replacement for immutable history.
 
-| Field | Meaning | Change rule |
-|---|---|---|
-| `authorization_revision` | Exact human authority or restrictive descendant | Changes only with an authority revision. |
-| authorization `control_revision` | Minimum control head at issuance | It is a floor; later operational changes do not rewrite it. |
-| Mission `control_revision` | Current monotone operational head | Advances on atomic Session creation, fencing, and settlement according to the closed transition model. |
-| Session `control_revision` | Frozen pre-transition head | Remains attached to the Session and is valid within the authorization-floor/current-head interval. |
+## Mission and authority records
 
-Context does not carry a control revision. Its stable identity, planned Session
-digest, Mission/Branch/Strategy revisions, program binding, canonical baseline,
-and Candidate bindings provide its frozen meaning.
+Mission schema v4 records:
 
-Mission v2 rows remain readable under their prior contract. Mission v3 stores
-the progressive Strategy capsule, ready-unit digest, positive unresolved-bundle
-ceiling, Session topology/function, and exact requirement binding in the
-existing append-only JSON revision rows. SQLite schema v3 adds only migration
-`0003_resolution_requirement.sql`, which admits the typed relation while
-preserving every existing v2 row exactly.
+| Field | Meaning |
+|---|---|
+| `coordination_mode` | Exactly `bounded_autonomous_control`. |
+| `authority_source_ref` | Stable identity of the effective owner or system authority source. |
+| `mode` | `owner_root`, `system_root`, `owner_expansion`, `system_expansion`, or `restrictive_descendant`. |
+| `parent_authorization_id` | Exact ancestor for expansions and restrictive descendants. |
+| `authorization_id` | Authorization selected by a Mission revision. |
+| `allowed_program_ids`, `allowed_branch_ids`, and `allowed_actions` | Mathematical and operational scope. |
+| `allowed_tools`, `allowed_providers`, and `allowed_network_scopes` | External execution envelope. |
+| `resource_ceilings` and `expires_at` | Finite resource and time envelope. |
 
-## Evidence and CAS data
+Authority ancestry is immutable. Effective rights derive from the whole valid
+chain. A restrictive descendant cannot add or restore a right.
 
-SQLite owns Blob metadata, Evidence revisions/heads, Blob roles, provenance,
-independence disclosures, relations, closure manifests, quarantine, deletion
-directives, and tombstones. The CAS owns verified bytes addressed by SHA-256.
-Shared bytes do not collapse distinct evidentiary acts or their provenance.
+## Context and Session records
 
-An installed object without committed metadata is an unavailable orphan. A
-committed Evidence reference without its required Blob is an integrity failure.
-Ordinary reads use store-issued, authorization-bound closure handles and cannot
-bypass the store through the CAS path.
+Context records:
 
-`resolution_requirement` relations store structured canonical scope: Session,
-closed requirement kind, authored trigger basis, and exact subject. A later
-distinct consumer-use edge targets the same requirement Evidence and relation
-ID. Resolved state, Mission occupancy, and backpressure are projections of
-those immutable rows; no resolved flag, decision-bundle row, or debt queue is
-stored.
+- exact included references and reasons;
+- known omissions and reasons;
+- allowed retrieval and expansion;
+- provenance and independence restrictions;
+- byte/reference budgets;
+- circularity and target-strength guards;
+- invalidation conditions and expansion history.
 
-## Accounting, Attempt, alert, and Admission data
+A Session record binds one semantic role and exact question to Mission,
+Strategy, Branch, Candidate, Context, output, resource, invalidation, and retry
+semantics. Settlement records the exact Evidence disposition and aggregate
+resource use once.
 
-Reservations are worst-case Mission allocations. Session settlement is a
-single semantic aggregate and is exactly-once even when Workstation Control has
-multiple operational Attempts. `attempt_reference` retains only typed IDs,
-digests, observed lifecycle, and reconciliation/settlement state; raw provider
-telemetry remains Workstation-owned.
+## Attempt bindings
 
-Alerts, scopes, delivery intents, alert acknowledgements, holds, and hold
-resolutions are append-only proof-neutral control records. Alert origination,
-acknowledgement, and resolution have separate command identities and rows. An
-acknowledgement retains the alert, principal, and command-request digest and
-does not mutate or resolve a hold. Delivery intents are inert; no notification
-transport is configured. Admission preparation and decision bindings are
-procedural records or projections of the incumbent canonical decision, never a
-second truth verdict or mathematical-strength classifier.
+The versioned Session intent and result envelope bind:
 
-## Operator snapshot data
+- Mission revision and `authority_source_ref`;
+- Session and semantic work-unit identity;
+- exact source and working location;
+- provider/model profile;
+- tools, network, filesystem, and resource policy;
+- input artifacts and expected outputs;
+- Workstation Attempt identity, provider fence, and retry lineage;
+- terminal state, effect certainty, sealed artifact identities, and resources.
 
-`OperatorControlSnapshot` is an immutable, store-issued value derived from
-one pinned SQLite snapshot. It binds project ID, project commit, project-root
-digest, canonical-authority digest, writer epoch/high-water mark, and the exact
-safe control rows used for presentation. Its hidden issuance tag is not stored
-as authority and is not an external identity credential.
+The workspace does not duplicate raw journal or provider state. It records the
+verified binding, current reconciliation disposition, and whether the result
+is eligible to settle the Session.
 
-`OperatorCommandCapability` is a second immutable, store-issued value used
-only at the pre-writer mutation boundary. It binds the exact control snapshot,
-current complete Mission snapshot, deterministic task-presentation digest,
-project/root/canonical vector, writer epoch, current target universe, complete
-open-hold set, one exact requested target, exact current authorization,
-authorization control floor, and Mission control head. Its digest is sealed into the accepted validation and
-the writer authority envelope. It is not persisted as a reusable credential,
-does not authenticate a person, and becomes stale after any non-replay project
-commit or writer-epoch change.
+## Evidence and Candidate records
 
-Operator views are deterministic derived values. They declare their exact
-source revisions and freshness and are not persisted as another decision or
-proof store.
+Evidence installation state and semantic availability are separate.
+`installed_pending_metadata` content is not ordinarily readable. Availability
+requires committed metadata and closure plus a store-issued verified-read
+handle rechecked at use time.
 
-`ResearchControlStoreSnapshot` adds no second truth store. It is a store-issued
-readback over one SQLite transaction, current complete Mission snapshot,
-relation rows, holds, reservations, A1 intake, canonical binding, and writer
-state. Consumers retain only its exact snapshot/projection digests.
+Evidence metadata includes subject, scope, strength, provenance, independence
+disclosures, limitations, and non-inferences. Equal content digests do not
+merge those meanings.
 
-Qualification-custody package values carry metadata-only digests, opaque
-attestation references, role/exposure bindings, excluded horizons, arm seals,
-case barriers, and reveal-permit readback. The qualification controller owns no
-store or persistence, authenticates no attestation, and establishes no external
-or human custody; actual restricted masters and answer keys remain outside it.
-Complete-route intake stores the ordinary CAS/Evidence closure plus the existing
-alert, inert task-only delivery intent, and hold rows; the incomplete crash
-window is derived rather than stored separately.
+Candidate records contain exact objects, statements, hypotheses,
+normalizations, dependencies, component Evidence, objections, gaps,
+circularity risks, smallest falsifiers, genealogy, and claimed scope.
+Candidate-local identities never become canonical by reference.
 
-## Card 13 qualification data
+## Control and recovery records
 
-The dedicated `card13_nonsecret_qualification` mode adds a canonical lifecycle
-transition chain to the existing WorkspaceStore rather than introducing another
-database or control ledger. The head binds the operation, authorization,
-posture, coordination epoch, allowed arms, provider fence generation, Attempt
-bindings, restrictive-alert marker, and state sequence. Exact replay returns the
-stored transition; a divergent replay or stale predecessor is rejected.
+Append-only auxiliary records include:
 
-The frozen Card-13 configuration, manifest, corpus, packets, role exposures,
-custody metadata, execution intents, and categorical result values are immutable
-digest-bound package values. The corpus content digest identifies the
-configuration-independent eight-case index and reserve order; the corpus
-instance digest additionally binds the exact configuration. Public/synthetic
-fixtures contain no restricted master, answer key, key material, or authenticated
-custody credential.
+- writer epochs and project commits;
+- command and idempotency results;
+- resource reservations and settlements;
+- alerts, holds, acknowledgements, and resolutions;
+- research-control and operator-control transitions;
+- backup, restore, recovery, migration, and closeout;
+- Campaign compatibility observation;
+- Admission preparation and canonical rebind evidence.
 
-Each of 16 arms uses one Evidence identity under the existing owner, with three
-canonical revisions: preselection, output, and post-disposition. Each of eight
-cases uses one barrier Evidence identity. The resulting 48 plus eight versioned
-references bind the exact canonical qualification seals. The Workstation
-journal separately owns the 16 Attempt records and terminal sealed artifact
-metadata. Each terminal
-set contains exactly one output card and one worker-evidence artifact; admission
-rereads and rehashes their path, digest, and size. Raw provider telemetry and
-artifact files do not become Mathematical Research state.
+Unknown-effect state remains explicit. Recovery reads and reconciles; it never
+launches. Retry records preserve lineage and use a new Attempt identity.
 
-Existing OPERATOR tables retain Card-13 class-D diagnostics, A2 alerts, inert
-task-only delivery intents, holds, and resolutions. D is raw diagnostic state
-and owns no hold. `ResearchControlStoreSnapshot` and `OperatorControlSnapshot`
-are issued from the same project/commit/root/canonical/writer revision and are
-composed only into a derived task view; lifecycle marker digests are not exposed
-in that view.
+## Retention and migration
 
-The ordinary harness records a fake source-verification result. The exact-source
-target records Git commit/tree verification for all 16 Attempts only after the
-clean-pushed preflight. Both use a fake provider and explicitly unauthenticated
-fake custody. No current data value can satisfy the C13-G custody or restricted-
-provider gate. The accepted A-F receipt retains only safe counts, digests, and
-assertions from the disposed exact-source qualification data.
+Canonical evidence references and Card 11 assurance records remain retained at
+their exact scope. A backup is not a live root. Restores remain side-by-side and
+read-only before explicit takeover.
 
-## Backup, restore, and migration data
+Any obsolete parallel data is inventoried across databases, backups, artifacts,
+and external consumers. Generically useful records are migrated into the
+families above. Obsolete records and their schemas, code, tests, targets,
+generated routes, artifacts, and caches are deleted; no disabled duplicate is
+retained.
 
-A backup manifest binds the database image, schema/application versions and
-migration digest, project and transition heads, canonical binding, writer epoch
-and high-water mark, required Evidence closure, and integrity/restore evidence.
-Active-writer backups carry the immutable classification
-`inspection_only_active_writer`. Only a quiesced generation may proceed as far
-as takeover planning, and no Cards 1-10 path issues a `TakeoverPermit`.
+## Current boundary
 
-Restores and migrations are side-by-side recovery artifacts. They remain
-verified read-only and never become a selected live root. Migration artifacts
-contain durable attempt receipts plus the database-owned
-`migration_execution` record. Recovery accepts only exact source or exact
-committed-target classifications; ambiguous state remains blocked for human
-inspection.
-
-Card 11's software-only qualification cohort has one external JSONL attempt
-journal outside every disposable base, workspace root, control root, and
-operation root. Module-issued preregistration create-exclusive writes its first
-record before effect. Each later record is flushed and fsynced into an
-authenticated hash chain binding the cohort, ordered slot, plan, permit,
-operation, root, and terminal result. Failure, interruption, or completion
-seals that exact cohort against another start. Validation reopens the journal
-and retained roots only for a point-in-time conclusion; the journal has no
-assurance-boundary, C11-G, C11-H, canonical, coordination, or proof authority.
-
-The separate C11-G parent authorization reference records its exact assurance
-mode. Task-explicit mode retains only a safe opaque task reference, the task-
-directive digest, exact parent/source/principal/root bindings, expiry, nonce,
-and explicit no-effect fields. It stores no raw task content or task-supplied
-identity data and cannot be reclassified as native approval. The retained
-general parent and operation evidence still contains the pre-existing local OS
-principal, SID, root, and absolute-path bindings required by C11-G.
-
-Each C11-H operation has one immutable token-free
-`preauthorization-reference.json` written before workspace effect and one
-distinct immutable `authorization-reference.json` written after `wcap3` and the
-Math permit are bound. Started and terminal receipts are separate again. The
-preauthorization reference embeds the exact parent and plan so activation never
-reconstructs authority from caller arguments. Closeout binds the two references
-to exact source/canonical digests, the released operation lease, the quiesced
-writer-epoch-one workspace, one bound backup, and one verified-read-only
-side-by-side restore. The local authenticated set detects partial deletion,
-tamper, and inconsistent restart state; it does not prevent a privileged
-coherent rollback of the entire authenticated artifact set to an earlier
-mutually valid snapshot. That stronger property requires an external monotonic
-witness and remains outside C11-H.
-
-## Retention and replication
-
-Git remains the source/canonical history and replication mechanism. The CAS is
-byte custody for selected Evidence, not a Git replacement. Cards 1-10 perform
-no automatic Evidence deletion, backup pruning, external replication, or
-canonical-state migration.
-
-Workspace data now consists of disposable qualification evidence plus the one
-retained inert C11-H observer generation and its verified backup/restore
-closure. Card 13 A-F adds only temporary disposable qualification state; its
-exact-source target passed and the accepted receipt retains only safe
-point-in-time digests and assertions from the disposed run.
-The accepted C11-H operational closeout establishes only its declared software
-effect, and no data artifact can itself establish a mathematical claim.
-
-The tracked Campaign-v4 historical replay corpus is a strict, digest-bound test
-fixture captured from Git history. It is not workspace state, live coordination
-state, or compatibility authority.
+Data models and bindings do not prove a complete autonomous runtime. Current
+implementation evidence lives in [Status](Status.md) and
+[Testing](Testing.md). No real RH Mission or autonomous Admission transaction
+is active.

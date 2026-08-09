@@ -3,13 +3,24 @@
 This internal Workstation Control package owns concrete research Attempt
 identity, lifecycle, provider references, cancellation, fencing, retry, and
 restart reconciliation. It is an execution adapter, not a research scheduler,
-Mission coordinator, mathematical evidence authority, or proof-state writer.
+Mission coordinator, mathematical Evidence authority, or proof-state writer.
 
-The SQLite journal is append-only. An Attempt is persisted before a provider
-can be called. Ambiguous launch or cancellation effects become `unknown`, block
-blind retry, and may only be inspected by reconciliation. A semantic retry is
-allowed only after a known failed or cancelled Attempt; it retains a
-byte-identical binding digest and receives a new Attempt ID and sequence.
+Intent binding `wc.research_attempt_intent_binding.v3` freezes exact ID and
+SHA-256 pairs for the Project, Mission, Branch, Strategy, Session, Context,
+semantic work unit, execution configuration, coordination authority, and
+authorization authority. It also freezes the provider/model profiles, sandbox,
+source commit/tree digest, requested vCPU, memory, disk, timeout and output
+ceilings, exact allowed-tool set, network policy/allowlist, cancellation policy,
+working directory, prompt, and output root. These values are operational
+bindings; the adapter does not interpret their research meaning.
+
+The SQLite journal schema is version 4 and append-only. An Attempt is persisted
+before a provider can be called. Ambiguous launch or cancellation effects become
+`unknown`, block blind retry, and may only be inspected by reconciliation. A
+semantic retry is allowed only after a known failed or cancelled Attempt; it
+retains a byte-identical binding digest and receives a new Attempt ID and
+sequence. Earlier journal schemas fail closed and are not migrated by this
+package.
 
 Provider observations and output are untrusted input. An observation must carry
 the frozen `provider_id`; its first legitimate `provider_ref` may bind under
@@ -26,23 +37,20 @@ traversal, single-hard-link regular-file identity before/during/after copy,
 declared size and SHA-256, and collision-safe publication. The exact sealed
 inventory is journaled. `verify_sealed_artifacts` accepts only that exact
 recorded inventory and reopens and rehashes the canonical seal bytes before an
-upstream semantic owner may admit them.
+upstream semantic owner may admit them as Evidence.
 
-Every Attempt binding freezes the provider profile, model profile, sandbox
-policy, source commit/tree digest, and requested vCPU, memory, disk, timeout,
-and output ceilings. It also binds the exact allowed-tool set, network policy
-and allowlist, plus the authorization/coordination-bound cancellation policy.
-An injected `SourceVerifier` must prove the exact launch
-worktree before the journal records `launch_requested` or a provider is called.
-`GitSourceVerifier` defines its source digest as SHA-256 over the raw
+An injected `SourceVerifier` must prove the exact launch worktree before the
+journal records `launch_requested` or a provider is called. `GitSourceVerifier`
+defines its source digest as SHA-256 over the raw
 `git ls-tree -r -z --full-tree HEAD` bytes; callers using another canonical
 source digest must inject a verifier implementing that exact algorithm.
 
-Providers return a typed `ResourceEnforcementReport`. Nonsecret work may use
-honestly declared best-effort or unsupported resource ceilings. Restricted
-qualification is fail-closed unless every requested resource ceiling and the
-sandbox are hard-enforced. Qualification/custody classification is not inferred
-by this package; it must come from an upstream authority that owns that meaning.
+Providers return a typed `ResourceEnforcementReport`. Each intent carries an
+`ExecutionPolicyRequirements` value with explicit minimum enforcement for
+resources, tools, network, and sandbox. Enforcement levels are ordered
+`unsupported < best_effort < hard`; dispatch fails before provider effect when
+any reported category is below its frozen minimum. The adapter does not infer
+minimums from data sensitivity, evaluation status, or any other semantic label.
 
 SQLite stores only bounded identifiers, safe lifecycle metadata, digests, and
 absolute paths. Prompt and provider-output bodies remain outside SQLite;
@@ -52,13 +60,9 @@ never launches work.
 `CodexExecProvider` invokes only the noninteractive CLI boundary using exact
 frozen `--model`, `--profile`, and `--sandbox` arguments plus JSON output and
 ephemeral state. Its wall-clock timeout and post-run output-size check are
-best-effort; vCPU, memory, and disk ceilings are unsupported by the bare local
-CLI provider. It therefore cannot execute restricted qualification. It never
-uses Desktop/UI automation or the dangerous sandbox bypass. Unit tests use the
-fake provider or subprocess stubs and never launch real Codex. Mathematical
-Research owns Card-13 semantic qualification; its implemented
-`WORKSPACE-CARD13-NONSECRET` target includes this package's full tests and
-passed at exact clean pushed commit
-`0000000000000000000000000000000000000000`. Nothing in
-this package establishes live-provider behavior, authenticated custody, C13-G,
-Card 14, or mathematical proof.
+best-effort; vCPU, memory, disk, tool, and network enforcement are unsupported
+by the bare local CLI provider. Callers must select compatible explicit minima.
+It never uses Desktop/UI automation or the dangerous sandbox bypass. Unit tests
+use the fake provider or subprocess stubs and never launch real Codex. Nothing
+in this package establishes live-provider behavior, mathematical correctness,
+Admission, publication authority, or proof.

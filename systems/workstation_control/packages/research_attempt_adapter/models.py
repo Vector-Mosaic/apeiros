@@ -147,11 +147,6 @@ class ProviderState(str, Enum):
     UNKNOWN = "unknown"
 
 
-class QualificationScope(str, Enum):
-    NONSECRET = "nonsecret"
-    RESTRICTED = "restricted"
-
-
 class SandboxPolicy(str, Enum):
     READ_ONLY = "read-only"
     WORKSPACE_WRITE = "workspace-write"
@@ -171,7 +166,7 @@ class EnforcementLevel(str, Enum):
 @dataclass(frozen=True)
 class CancellationPolicy:
     authorization_bound: bool = True
-    coordination_epoch_bound: bool = True
+    coordination_bound: bool = True
     on_pause: str = "request_cancel"
     on_revoke: str = "request_cancel"
     retry_on_unknown: bool = False
@@ -179,20 +174,20 @@ class CancellationPolicy:
     def __post_init__(self) -> None:
         if not (
             self.authorization_bound is True
-            and self.coordination_epoch_bound is True
+            and self.coordination_bound is True
             and self.on_pause == "request_cancel"
             and self.on_revoke == "request_cancel"
             and self.retry_on_unknown is False
         ):
             raise ContractError(
                 "invalid_cancellation_policy",
-                "cancellation_policy must match the fail-closed Card 13 lifecycle.",
+                "cancellation_policy must remain authorization- and coordination-bound.",
             )
 
     def as_dict(self) -> dict[str, bool | str]:
         return {
             "authorization_bound": self.authorization_bound,
-            "coordination_epoch_bound": self.coordination_epoch_bound,
+            "coordination_bound": self.coordination_bound,
             "on_pause": self.on_pause,
             "on_revoke": self.on_revoke,
             "retry_on_unknown": self.retry_on_unknown,
@@ -308,14 +303,6 @@ class ResourceEnforcementReport:
             for level in (self.tool_policy, self.network_policy)
         )
 
-    @property
-    def hard_qualification_ready(self) -> bool:
-        return (
-            self.all_resources_hard
-            and self.all_execution_policies_hard
-            and self.sandbox_enforced
-        )
-
     def as_dict(self) -> dict[str, Any]:
         return {
             "provider_id": self.provider_id,
@@ -329,16 +316,109 @@ class ResourceEnforcementReport:
             "network_policy": self.network_policy.value,
             "sandbox_policy": self.sandbox_policy.value,
             "sandbox_enforced": self.sandbox_enforced,
-            "hard_qualification_ready": self.hard_qualification_ready,
         }
 
     @property
     def digest(self) -> str:
         return sha256_bytes(
             canonical_json_bytes(
-                {"schema": "wc.research_attempt_resource_enforcement.v1", **self.as_dict()}
+                {"schema": "wc.research_attempt_resource_enforcement.v2", **self.as_dict()}
             )
         )
+
+
+_ENFORCEMENT_RANK = {
+    EnforcementLevel.UNSUPPORTED: 0,
+    EnforcementLevel.BEST_EFFORT: 1,
+    EnforcementLevel.HARD: 2,
+}
+
+
+@dataclass(frozen=True)
+class ExecutionPolicyRequirements:
+    """Minimum provider enforcement required for one concrete Attempt."""
+
+    resource_minimum: EnforcementLevel
+    tool_minimum: EnforcementLevel
+    network_minimum: EnforcementLevel
+    sandbox_minimum: EnforcementLevel
+
+    def __post_init__(self) -> None:
+        for field in (
+            "resource_minimum",
+            "tool_minimum",
+            "network_minimum",
+            "sandbox_minimum",
+        ):
+            try:
+                object.__setattr__(self, field, EnforcementLevel(getattr(self, field)))
+            except ValueError as exc:
+                raise ContractError(
+                    "invalid_execution_policy_requirements",
+                    f"{field} must be a validated EnforcementLevel.",
+                ) from exc
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "resource_minimum": self.resource_minimum.value,
+            "tool_minimum": self.tool_minimum.value,
+            "network_minimum": self.network_minimum.value,
+            "sandbox_minimum": self.sandbox_minimum.value,
+        }
+
+    @property
+    def digest(self) -> str:
+        return sha256_bytes(
+            canonical_json_bytes(
+                {
+                    "schema": "wc.research_attempt_execution_policy_requirements.v1",
+                    **self.as_dict(),
+                }
+            )
+        )
+
+    def unmet_categories(self, report: ResourceEnforcementReport) -> tuple[str, ...]:
+        if not isinstance(report, ResourceEnforcementReport):
+            raise ContractError(
+                "invalid_enforcement_report",
+                "report must be a validated ResourceEnforcementReport.",
+            )
+        actual_resource = min(
+            (
+                report.vcpu,
+                report.memory_mb,
+                report.disk_mb,
+                report.timeout_seconds,
+                report.max_output_bytes,
+            ),
+            key=_ENFORCEMENT_RANK.__getitem__,
+        )
+        sandbox_actual = (
+            EnforcementLevel.HARD
+            if report.sandbox_enforced
+            else EnforcementLevel.UNSUPPORTED
+        )
+        actual = {
+            "resource": actual_resource,
+            "tool": report.tool_policy,
+            "network": report.network_policy,
+            "sandbox": sandbox_actual,
+        }
+        required = {
+            "resource": self.resource_minimum,
+            "tool": self.tool_minimum,
+            "network": self.network_minimum,
+            "sandbox": self.sandbox_minimum,
+        }
+        return tuple(
+            category
+            for category in ("resource", "tool", "network", "sandbox")
+            if _ENFORCEMENT_RANK[actual[category]]
+            < _ENFORCEMENT_RANK[required[category]]
+        )
+
+    def is_satisfied_by(self, report: ResourceEnforcementReport) -> bool:
+        return not self.unmet_categories(report)
 
 
 @dataclass(frozen=True)
@@ -347,15 +427,25 @@ class AttemptIntent:
 
     intent_id: str
     intent_digest: str
+    project_id: str
+    project_digest: str
+    mission_id: str
+    mission_digest: str
+    branch_id: str
+    branch_digest: str
+    strategy_id: str
+    strategy_digest: str
+    session_id: str
+    session_digest: str
+    context_id: str
+    context_digest: str
+    semantic_work_unit_id: str
+    semantic_work_unit_digest: str
+    configuration_id: str
     configuration_digest: str
-    manifest_digest: str
-    case_id: str
-    case_digest: str
-    arm_id: str
-    arm_digest: str
-    coordination_epoch: str
-    coordination_epoch_digest: str
-    authorization_epoch: str
+    coordination_id: str
+    coordination_digest: str
+    authorization_id: str
     authorization_digest: str
     source_commit: str
     source_digest: str
@@ -368,7 +458,7 @@ class AttemptIntent:
     network_policy: NetworkPolicy
     network_allowlist: tuple[str, ...]
     cancellation_policy: CancellationPolicy
-    qualification_scope: QualificationScope
+    execution_policy_requirements: ExecutionPolicyRequirements
     working_directory: str
     prompt_path: str
     prompt_digest: str
@@ -377,10 +467,16 @@ class AttemptIntent:
     def __post_init__(self) -> None:
         for field in (
             "intent_id",
-            "case_id",
-            "arm_id",
-            "coordination_epoch",
-            "authorization_epoch",
+            "project_id",
+            "mission_id",
+            "branch_id",
+            "strategy_id",
+            "session_id",
+            "context_id",
+            "semantic_work_unit_id",
+            "configuration_id",
+            "coordination_id",
+            "authorization_id",
             "provider_id",
         ):
             require_id(getattr(self, field), field)
@@ -398,11 +494,15 @@ class AttemptIntent:
                 )
         for field in (
             "intent_digest",
+            "project_digest",
+            "mission_digest",
+            "branch_digest",
+            "strategy_digest",
+            "session_digest",
+            "context_digest",
+            "semantic_work_unit_digest",
             "configuration_digest",
-            "manifest_digest",
-            "case_digest",
-            "arm_digest",
-            "coordination_epoch_digest",
+            "coordination_digest",
             "authorization_digest",
             "source_digest",
             "prompt_digest",
@@ -412,15 +512,10 @@ class AttemptIntent:
         try:
             object.__setattr__(self, "sandbox_policy", SandboxPolicy(self.sandbox_policy))
             object.__setattr__(self, "network_policy", NetworkPolicy(self.network_policy))
-            object.__setattr__(
-                self,
-                "qualification_scope",
-                QualificationScope(self.qualification_scope),
-            )
         except ValueError as exc:
             raise ContractError(
                 "invalid_execution_policy",
-                "sandbox_policy, network_policy, or qualification_scope is invalid.",
+                "sandbox_policy or network_policy is invalid.",
             ) from exc
         if not isinstance(self.resource_request, ResourceRequest):
             raise ContractError(
@@ -431,6 +526,11 @@ class AttemptIntent:
             raise ContractError(
                 "invalid_cancellation_policy",
                 "cancellation_policy must be a validated CancellationPolicy.",
+            )
+        if not isinstance(self.execution_policy_requirements, ExecutionPolicyRequirements):
+            raise ContractError(
+                "invalid_execution_policy_requirements",
+                "execution_policy_requirements must be validated.",
             )
         if not isinstance(self.allowed_tools, (tuple, list)) or isinstance(
             self.allowed_tools, (str, bytes)
@@ -487,13 +587,20 @@ class AttemptIntent:
 
     def binding_payload(self) -> dict[str, Any]:
         return {
-            "schema": "wc.research_attempt_intent_binding.v2",
+            "schema": "wc.research_attempt_intent_binding.v3",
             **{
                 key: (
                     value.value
                     if isinstance(value, Enum)
                     else value.as_dict()
-                    if isinstance(value, (ResourceRequest, CancellationPolicy))
+                    if isinstance(
+                        value,
+                        (
+                            ResourceRequest,
+                            CancellationPolicy,
+                            ExecutionPolicyRequirements,
+                        ),
+                    )
                     else list(value)
                     if isinstance(value, tuple)
                     else value
@@ -511,9 +618,9 @@ class AttemptIntent:
 class ExecutionFence:
     fence_id: str
     provider_id: str
-    coordination_epoch: str
-    coordination_epoch_digest: str
-    authorization_epoch: str
+    coordination_id: str
+    coordination_digest: str
+    authorization_id: str
     authorization_digest: str
     source_commit: str
     source_digest: str
@@ -522,12 +629,12 @@ class ExecutionFence:
         for field in (
             "fence_id",
             "provider_id",
-            "coordination_epoch",
-            "authorization_epoch",
+            "coordination_id",
+            "authorization_id",
         ):
             require_id(getattr(self, field), field)
         for field in (
-            "coordination_epoch_digest",
+            "coordination_digest",
             "authorization_digest",
             "source_digest",
         ):
@@ -538,7 +645,7 @@ class ExecutionFence:
     def binding_digest(self) -> str:
         return sha256_bytes(
             canonical_json_bytes(
-                {"schema": "wc.research_attempt_provider_fence.v1", **self.__dict__}
+                {"schema": "wc.research_attempt_provider_fence.v2", **self.__dict__}
             )
         )
 
@@ -546,9 +653,9 @@ class ExecutionFence:
         return all(
             (
                 self.provider_id == intent.provider_id,
-                self.coordination_epoch == intent.coordination_epoch,
-                self.coordination_epoch_digest == intent.coordination_epoch_digest,
-                self.authorization_epoch == intent.authorization_epoch,
+                self.coordination_id == intent.coordination_id,
+                self.coordination_digest == intent.coordination_digest,
+                self.authorization_id == intent.authorization_id,
                 self.authorization_digest == intent.authorization_digest,
                 self.source_commit == intent.source_commit,
                 self.source_digest == intent.source_digest,

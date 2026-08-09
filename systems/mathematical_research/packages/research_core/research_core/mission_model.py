@@ -1,9 +1,8 @@
-"""Closed, proof-neutral Mission topology and accounting qualification model.
+"""Closed, proof-neutral Mission topology and accounting control model.
 
 This module deliberately has no repository writer, scheduler, provider adapter,
 or canonical-state authority.  It validates synthetic Mission documents and
-returns deeply immutable value objects so the approved lifecycle semantics can
-be exercised before any live activation decision.
+returns deeply immutable value objects for bounded autonomous research control.
 """
 
 from __future__ import annotations
@@ -28,8 +27,7 @@ from .research_semantics import (
 )
 
 
-MISSION_MODEL_SCHEMA_VERSION = 3
-LEGACY_MISSION_MODEL_SCHEMA_VERSION = 2
+MISSION_MODEL_SCHEMA_VERSION = 4
 _MISSION_TRANSITION_ISSUER_TOKEN = object()
 _MISSION_TRANSITION_ISSUER_SECRET = os.urandom(32)
 
@@ -62,7 +60,7 @@ _AUTHORIZATION_KEYS = {
     "control_revision",
     "mode",
     "parent_authorization_id",
-    "human_approval_ref",
+    "authority_source_ref",
     "allowed_program_ids",
     "allowed_branch_ids",
     "allowed_actions",
@@ -73,7 +71,7 @@ _AUTHORIZATION_KEYS = {
     "allow_no_program",
     "expires_at",
 }
-_MISSION_KEYS_V2 = {
+_MISSION_KEYS = {
     "mission_id",
     "revision",
     "project_id",
@@ -86,8 +84,8 @@ _MISSION_KEYS_V2 = {
     "autonomous",
     "effective",
     "strategy_ids",
+    "unresolved_decision_bundle_ceiling",
 }
-_MISSION_KEYS_V3 = _MISSION_KEYS_V2 | {"unresolved_decision_bundle_ceiling"}
 _BRANCH_KEYS = {
     "branch_id",
     "revision",
@@ -98,15 +96,13 @@ _BRANCH_KEYS = {
     "disposition_actor_kind",
     "lifecycle",
 }
-_STRATEGY_KEYS_V2 = {
+_STRATEGY_KEYS = {
     "strategy_id",
     "revision",
     "mission_id",
     "branch_id",
     "is_current",
     "lifecycle",
-}
-_STRATEGY_KEYS_V3 = _STRATEGY_KEYS_V2 | {
     "branch_revision",
     "attention_state",
     "decision_capsule",
@@ -136,7 +132,7 @@ _DECISION_CAPSULE_KEYS = {
     "eligibility_frontier",
     "successor_mapping",
 }
-_CONTEXT_KEYS_V2 = {
+_CONTEXT_KEYS = {
     "context_id",
     "revision",
     "project_id",
@@ -151,8 +147,6 @@ _CONTEXT_KEYS_V2 = {
     "mission_id",
     "mission_revision",
     "planned_session_digest",
-}
-_CONTEXT_KEYS_V3 = _CONTEXT_KEYS_V2 | {
     "topology",
     "session_function",
     "ready_unit_digest",
@@ -160,7 +154,7 @@ _CONTEXT_KEYS_V3 = _CONTEXT_KEYS_V2 | {
     "input_references",
     "resolution_requirement_ref",
 }
-_SESSION_KEYS_V2 = {
+_SESSION_KEYS = {
     "session_id",
     "revision",
     "context_id",
@@ -187,8 +181,6 @@ _SESSION_KEYS_V2 = {
     "explicit_no_candidate",
     "lifecycle",
     "attempt_refs",
-}
-_SESSION_KEYS_V3 = _SESSION_KEYS_V2 | {
     "topology",
     "session_function",
     "ready_unit_digest",
@@ -511,31 +503,42 @@ def _authorization(record: Mapping[str, Any], location: str) -> None:
     _positive_int(record["authorization_revision"], f"{location}.authorization_revision")
     _positive_int(record["control_revision"], f"{location}.control_revision")
     mode = record["mode"]
-    if mode not in {"human_root", "human_expansion", "restrictive_descendant"}:
+    root_modes = {"owner_root", "system_root"}
+    expansion_modes = {"owner_expansion", "system_expansion"}
+    if mode not in root_modes | expansion_modes | {"restrictive_descendant"}:
         raise _error("mission_authorization_invalid", f"{location}.mode", "unsupported authorization mode")
     parent = record["parent_authorization_id"]
-    approval = record["human_approval_ref"]
-    names_justin = (
-        isinstance(approval, str)
-        and approval.startswith("approval.research operator.")
-        and len(approval) > len("approval.research operator.")
+    authority_source = record["authority_source_ref"]
+    expected_prefix = (
+        "owner.authorization."
+        if mode.startswith("owner_")
+        else "system.policy."
     )
-    if mode == "human_root":
-        if parent is not None or not names_justin:
+    source_matches_mode = (
+        isinstance(authority_source, str)
+        and authority_source.startswith(expected_prefix)
+        and len(authority_source) > len(expected_prefix)
+    )
+    if mode in root_modes:
+        if parent is not None or not source_matches_mode:
             raise _error(
                 "mission_authorization_invalid",
                 location,
-                "human_root requires an exact research operator approval reference and no parent",
+                "root authorization requires an exact matching authority source and no parent",
             )
-    elif mode == "human_expansion":
-        if not isinstance(parent, str) or not parent or not names_justin:
+    elif mode in expansion_modes:
+        if not isinstance(parent, str) or not parent or not source_matches_mode:
             raise _error(
                 "mission_authorization_invalid",
                 location,
-                "human_expansion requires a parent and exact research operator approval reference",
+                "authorization expansion requires a parent and matching authority source",
             )
-    elif not isinstance(parent, str) or not parent or approval is not None:
-        raise _error("mission_authorization_invalid", location, "restrictive_descendant requires parent and no human approval")
+    elif not isinstance(parent, str) or not parent or authority_source is not None:
+        raise _error(
+            "mission_authorization_invalid",
+            location,
+            "restrictive_descendant requires parent and no new authority source",
+        )
     for key in (
         "allowed_program_ids",
         "allowed_branch_ids",
@@ -733,7 +736,7 @@ def _validate_strategy_v3(strategy: Mapping[str, Any], location: str) -> None:
         _string(item["basis"], f"{item_location}.basis")
     frontier_required = decision_class in {
         StrategyDecisionClass.NO_UNIT,
-        StrategyDecisionClass.QUALIFICATION,
+        StrategyDecisionClass.VALIDATION,
         StrategyDecisionClass.REBALANCE,
         StrategyDecisionClass.CONTESTED,
         StrategyDecisionClass.CURSOR_CHANGE,
@@ -938,12 +941,12 @@ def _validate_context_session(context: Mapping[str, Any], session: Mapping[str, 
         )
     _exact(
         context,
-        _CONTEXT_KEYS_V3 if is_v3 else _CONTEXT_KEYS_V2,
+        _CONTEXT_KEYS,
         f"{location}.context",
     )
     _exact(
         session,
-        _SESSION_KEYS_V3 if is_v3 else _SESSION_KEYS_V2,
+        _SESSION_KEYS,
         f"{location}.session",
     )
     _string(context["context_id"], f"{location}.context.context_id")
@@ -1066,7 +1069,7 @@ def _validate_context_session(context: Mapping[str, Any], session: Mapping[str, 
                 SessionFunction.SYNTHESIS,
                 SessionFunction.STRATEGY_WORK,
                 SessionFunction.ADMISSION_PREPARATION,
-                SessionFunction.QUALIFICATION,
+                SessionFunction.VALIDATION,
                 SessionFunction.CALIBRATION,
             }:
                 raise _error(
@@ -1133,9 +1136,11 @@ def validate_atomic_session_creation(
             raise _error("mission_accounting_invalid", "atomic_session_creation.reservation", "new Session requires an unassigned reserved allocation")
         if existing is not None:
             source = existing.document
-            source_is_v3 = source["schema_version"] == MISSION_MODEL_SCHEMA_VERSION
-            session_is_v3 = "topology" in session
-            if source_is_v3 != session_is_v3:
+            source_is_current = (
+                source["schema_version"] == MISSION_MODEL_SCHEMA_VERSION
+            )
+            session_is_current = "topology" in session
+            if source_is_current != session_is_current:
                 raise _error(
                     "mission_contract_invalid",
                     "atomic_session_creation.session",
@@ -1155,7 +1160,7 @@ def validate_atomic_session_creation(
             ]
             topology = (
                 SessionTopology(session["topology"])
-                if session_is_v3
+                if session_is_current
                 else SessionTopology.BRANCH_WORK
             )
             strategy_matches = (
@@ -1199,7 +1204,7 @@ def validate_atomic_session_creation(
                     or branch["current_strategy_id"] != strategy["strategy_id"]
                 ):
                     raise _error("mission_topology_invalid", "atomic_session_creation.session", "crosses its Strategy topology")
-                if source_is_v3:
+                if source_is_current:
                     selected = strategy["decision_capsule"]["selected_ready_unit"]
                     if (
                         selected is None
@@ -1359,13 +1364,20 @@ def validate_mission_bundle(document: Mapping[str, Any]) -> OperationResult[Miss
         root = _mapping(document, "mission_bundle")
         _exact(root, _BUNDLE_KEYS, "mission_bundle")
         schema_version = root["schema_version"]
-        if schema_version not in {
-            LEGACY_MISSION_MODEL_SCHEMA_VERSION,
-            MISSION_MODEL_SCHEMA_VERSION,
-        } or root["kind"] != "research_mission_bundle":
+        if (
+            schema_version != MISSION_MODEL_SCHEMA_VERSION
+            or root["kind"] != "research_mission_bundle"
+        ):
             raise _error("mission_contract_invalid", "mission_bundle", "unsupported schema or kind")
-        if root["authority_class"] != "non_authoritative" or root["coordination_mode"] != "synthetic_qualification":
-            raise _error("mission_authority_violation", "mission_bundle", "Mission qualification cannot claim live authority")
+        if (
+            root["authority_class"] != "non_authoritative"
+            or root["coordination_mode"] != "bounded_autonomous_control"
+        ):
+            raise _error(
+                "mission_authority_violation",
+                "mission_bundle",
+                "Mission control must remain proof-neutral and bounded",
+            )
         project_id = _string(root["project_id"], "mission_bundle.project_id")
         epoch = _string(root["coordination_epoch"], "mission_bundle.coordination_epoch")
         evaluated_at = _iso(root["evaluated_at"], "mission_bundle.evaluated_at")
@@ -1376,15 +1388,11 @@ def validate_mission_bundle(document: Mapping[str, Any]) -> OperationResult[Miss
             "mission_bundle.effective_authorization_id",
         )
         authorizations = _unique_records(root["authorizations"], location="mission_bundle.authorizations", keys=_AUTHORIZATION_KEYS, identity_key="authorization_id")
-        mission_keys = _MISSION_KEYS_V3 if schema_version == MISSION_MODEL_SCHEMA_VERSION else _MISSION_KEYS_V2
-        strategy_keys = _STRATEGY_KEYS_V3 if schema_version == MISSION_MODEL_SCHEMA_VERSION else _STRATEGY_KEYS_V2
-        context_keys = _CONTEXT_KEYS_V3 if schema_version == MISSION_MODEL_SCHEMA_VERSION else _CONTEXT_KEYS_V2
-        session_keys = _SESSION_KEYS_V3 if schema_version == MISSION_MODEL_SCHEMA_VERSION else _SESSION_KEYS_V2
-        missions = _unique_records(root["missions"], location="mission_bundle.missions", keys=mission_keys, identity_key="mission_id")
+        missions = _unique_records(root["missions"], location="mission_bundle.missions", keys=_MISSION_KEYS, identity_key="mission_id")
         branches = _unique_records(root["branches"], location="mission_bundle.branches", keys=_BRANCH_KEYS, identity_key="branch_id")
-        strategies = _unique_records(root["strategies"], location="mission_bundle.strategies", keys=strategy_keys, identity_key="strategy_id")
-        contexts = _unique_records(root["contexts"], location="mission_bundle.contexts", keys=context_keys, identity_key="context_id")
-        sessions = _unique_records(root["sessions"], location="mission_bundle.sessions", keys=session_keys, identity_key="session_id")
+        strategies = _unique_records(root["strategies"], location="mission_bundle.strategies", keys=_STRATEGY_KEYS, identity_key="strategy_id")
+        contexts = _unique_records(root["contexts"], location="mission_bundle.contexts", keys=_CONTEXT_KEYS, identity_key="context_id")
+        sessions = _unique_records(root["sessions"], location="mission_bundle.sessions", keys=_SESSION_KEYS, identity_key="session_id")
         candidates = _unique_records(root["candidates"], location="mission_bundle.candidates", keys=_CANDIDATE_KEYS, identity_key="candidate_id")
         reservations = _unique_records(root["reservations"], location="mission_bundle.reservations", keys=_RESERVATION_KEYS, identity_key="reservation_id")
         holds = _unique_records(root["holds"], location="mission_bundle.holds", keys=_HOLD_KEYS, identity_key="hold_id")
@@ -1408,7 +1416,7 @@ def validate_mission_bundle(document: Mapping[str, Any]) -> OperationResult[Miss
                 failure = restrictive_subset_failure(parent, authorization)
                 if failure is not None:
                     raise _error(failure.code, failure.location, failure.message)
-            elif authorization["mode"] == "human_expansion":
+            elif authorization["mode"] in {"owner_expansion", "system_expansion"}:
                 parent = auth_by_id.get(authorization["parent_authorization_id"])
                 if parent is None:
                     raise _error("mission_topology_invalid", f"mission_bundle.authorizations[{index}].parent_authorization_id", "is unresolved")
@@ -1416,11 +1424,11 @@ def validate_mission_bundle(document: Mapping[str, Any]) -> OperationResult[Miss
                     authorization[key] != parent[key]
                     for key in ("project_id", "coordination_epoch")
                 ):
-                    raise _error("mission_authorization_invalid", f"mission_bundle.authorizations[{index}]", "human expansion cannot cross project or coordination epoch")
+                    raise _error("mission_authorization_invalid", f"mission_bundle.authorizations[{index}]", "authorization expansion cannot cross project or coordination epoch")
                 if authorization["authorization_revision"] <= parent["authorization_revision"]:
-                    raise _error("mission_authorization_invalid", f"mission_bundle.authorizations[{index}].authorization_revision", "human expansion must advance the authorization revision")
+                    raise _error("mission_authorization_invalid", f"mission_bundle.authorizations[{index}].authorization_revision", "authorization expansion must advance the authorization revision")
                 if authorization["control_revision"] < parent["control_revision"]:
-                    raise _error("mission_authorization_invalid", f"mission_bundle.authorizations[{index}].control_revision", "human expansion cannot reset control revision")
+                    raise _error("mission_authorization_invalid", f"mission_bundle.authorizations[{index}].control_revision", "authorization expansion cannot reset control revision")
 
         effective_authorization = auth_by_id.get(effective_authorization_id)
         if effective_authorization is None:
@@ -1547,11 +1555,22 @@ def validate_mission_bundle(document: Mapping[str, Any]) -> OperationResult[Miss
             if schema_version == MISSION_MODEL_SCHEMA_VERSION:
                 _validate_strategy_v3(strategy, f"mission_bundle.strategies[{index}]")
                 branch = branch_by_id[strategy["branch_id"]]
-                if strategy["branch_revision"] != branch["revision"]:
+                if strategy["is_current"] and strategy["branch_revision"] != branch[
+                    "revision"
+                ]:
                     raise _error(
                         "mission_stale_control",
                         f"mission_bundle.strategies[{index}].branch_revision",
                         "does not bind the current Branch revision",
+                    )
+                if (
+                    not strategy["is_current"]
+                    and strategy["branch_revision"] > branch["revision"]
+                ):
+                    raise _error(
+                        "mission_stale_control",
+                        f"mission_bundle.strategies[{index}].branch_revision",
+                        "historical Strategy cannot bind a future Branch revision",
                     )
         for index, mission in enumerate(missions):
             declared = _unique_strings(mission["strategy_ids"], f"mission_bundle.missions[{index}].strategy_ids")
@@ -2232,7 +2251,11 @@ def settle_session_once(
             "reservation_ids": list(wanted_reservations),
             "attempt_id": result_document["attempt_id"],
             "execution_intent_id": intent_document["intent_id"],
-            "coordination_epoch": intent_document["coordination_epoch"],
+            "coordination_epoch": (
+                intent_document["coordination_id"]
+                if intent_document.get("schema_version") == 3
+                else intent_document["coordination_epoch"]
+            ),
             "authorization_revision": intent_document["authorization_revision"],
             "control_revision": intent_document["control_revision"],
             "mission_revision": intent_document["mission_revision"],
@@ -2302,7 +2325,7 @@ def revise_strategy(
             raise _error(
                 "mission_contract_invalid",
                 "strategy_revision",
-                "progressive Strategy revision requires Mission schema v3",
+                "progressive Strategy revision requires the current Mission schema",
             )
         wanted = _string(strategy_id, "strategy_id")
         expected_strategy = _positive_int(
@@ -2579,7 +2602,21 @@ def close_mission(bundle: MissionBundle, mission_id: str) -> OperationResult[Mis
             raise _error("mission_accounting_invalid", "mission_id", "cannot close Mission with outstanding reservations")
         for strategy in document["strategies"]:
             if strategy["mission_id"] == wanted:
-                strategy["lifecycle"] = "closed"
+                strategy["lifecycle"] = "dormant"
+                strategy["attention_state"] = "dormant"
+                strategy["decision_capsule"]["attention_transition"] = "pause"
+                strategy["decision_capsule_sha256"] = _strategy_capsule_digest(
+                    strategy["decision_capsule"]
+                )
+        owned_strategy_ids = {
+            item["strategy_id"]
+            for item in document["strategies"]
+            if item["mission_id"] == wanted
+        }
+        for branch in document["branches"]:
+            if branch["current_strategy_id"] in owned_strategy_ids:
+                branch["lifecycle"] = "dormant"
+                branch["current_disposition"] = "pause"
         for session in document["sessions"]:
             if session["mission_id"] == wanted:
                 session["lifecycle"] = "closed"
@@ -2689,7 +2726,10 @@ def issue_mission_state_transition(
                 ),
             )
         elif kind is MissionTransitionKind.CREATE_PLANNED_SESSION:
-            if before_mission.document["schema_version"] == 3:
+            if (
+                before_mission.document["schema_version"]
+                == MISSION_MODEL_SCHEMA_VERSION
+            ):
                 _exact(
                     values,
                     {
@@ -2870,7 +2910,7 @@ def validate_successor_session(
         previous_is_v3 = "topology" in previous
         _exact(
             previous,
-            _SESSION_KEYS_V3 if previous_is_v3 else _SESSION_KEYS_V2,
+            _SESSION_KEYS,
             "previous_session",
         )
         _validate_context_session(successor_context, successor, "successor")

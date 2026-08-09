@@ -338,9 +338,9 @@ def root_authorization():
         "coordination_epoch": "epoch.1",
         "authorization_revision": 1,
         "control_revision": 1,
-        "mode": "human_root",
+        "mode": "owner_root",
         "parent_authorization_id": None,
-        "human_approval_ref": "approval.research operator.1",
+        "authority_source_ref": "owner.authorization.research.1",
         "allowed_program_ids": ["program.theta"],
         "allowed_branch_ids": ["branch.theta"],
         "allowed_actions": ["prepare_session", "record_evidence", "execute_session"],
@@ -368,7 +368,7 @@ def child_authorization():
         "control_revision": 2,
         "mode": "restrictive_descendant",
         "parent_authorization_id": "auth.root.1",
-        "human_approval_ref": None,
+        "authority_source_ref": None,
         "allowed_actions": ["prepare_session", "execute_session"],
         "resource_ceilings": {
             "session_count": 1,
@@ -383,7 +383,43 @@ def child_authorization():
     }
 
 
+def branch_work_decision_capsule():
+    ready_unit = {
+        "unit_kind": "construction",
+        "exact_reference": "candidate.1@1:derive",
+        "question": "derive the frozen candidate identity",
+        "decisive_discriminator": (
+            "the exact identity either closes or leaves a named residual"
+        ),
+        "expected_decision_consequence": (
+            "continue construction or create a scoped falsification unit"
+        ),
+        "stop_or_reconsideration_condition": (
+            "stop at the first unjustified interchange"
+        ),
+        "output_contract_sha256": "d" * 64,
+        "resolution_requirement_ref": None,
+    }
+    return {
+        "decision_class": "ordinary_continuation",
+        "attention_transition": "continue",
+        "selected_action": "execute the selected construction unit",
+        "selected_ready_unit": ready_unit,
+        "exact_no_unit_reason": None,
+        "concise_rationale": (
+            "one exact derivation is the smallest current discriminator"
+        ),
+        "evidence_basis": ["evidence.baseline@1"],
+        "branch_fingerprint_sha256": "e" * 64,
+        "eligibility_frontier": [],
+        "successor_mapping": None,
+    }
+
+
 def session_and_context():
+    ready_unit_digest = hashlib.sha256(
+        canonical_json_bytes(branch_work_decision_capsule())
+    ).hexdigest()
     session = {
         "session_id": "session.1",
         "revision": 1,
@@ -411,6 +447,12 @@ def session_and_context():
         "explicit_no_candidate": False,
         "lifecycle": "active",
         "attempt_refs": [],
+        "topology": "branch_work",
+        "session_function": "construction",
+        "ready_unit_digest": ready_unit_digest,
+        "support_function": None,
+        "input_references": [],
+        "resolution_requirement_ref": None,
     }
     session["planned_session_digest"] = session_plan_digest(session)
     context = {
@@ -428,17 +470,23 @@ def session_and_context():
         "mission_id": "mission.1",
         "mission_revision": 1,
         "planned_session_digest": session["planned_session_digest"],
+        "topology": "branch_work",
+        "session_function": "construction",
+        "ready_unit_digest": ready_unit_digest,
+        "support_function": None,
+        "input_references": [],
+        "resolution_requirement_ref": None,
     }
     return session, context
 
 
-def mission_bundle_document():
+def _base_mission_bundle_document():
     session, context = session_and_context()
     return {
-        "schema_version": 2,
+        "schema_version": 4,
         "kind": "research_mission_bundle",
         "authority_class": "non_authoritative",
-        "coordination_mode": "synthetic_qualification",
+        "coordination_mode": "bounded_autonomous_control",
         "project_id": "project.rh",
         "coordination_epoch": "epoch.1",
         "evaluated_at": "2026-08-04T12:00:00+00:00",
@@ -468,7 +516,7 @@ def mission_bundle_document():
                 "coordination_epoch": "epoch.1",
                 "current_strategy_id": "strategy.theta.1",
                 "current_disposition": "continue",
-                "disposition_actor_kind": "human",
+                "disposition_actor_kind": "autonomous_strategy_controller",
                 "lifecycle": "active",
             }
         ],
@@ -515,35 +563,14 @@ def mission_bundle_document():
     }
 
 
-def mission_bundle_v3_document():
-    """Return one progressive branch-work bundle without rewriting v2 fixtures."""
+def mission_bundle_document():
+    """Return one current progressive branch-work Mission bundle."""
 
-    document = copy.deepcopy(mission_bundle_document())
-    document["schema_version"] = 3
+    document = copy.deepcopy(_base_mission_bundle_document())
+    document["schema_version"] = 4
     mission = document["missions"][0]
     mission["unresolved_decision_bundle_ceiling"] = 2
-    ready_unit = {
-        "unit_kind": "construction",
-        "exact_reference": "candidate.1@1:derive",
-        "question": "derive the frozen candidate identity",
-        "decisive_discriminator": "the exact identity either closes or leaves a named residual",
-        "expected_decision_consequence": "continue construction or create a scoped falsification unit",
-        "stop_or_reconsideration_condition": "stop at the first unjustified interchange",
-        "output_contract_sha256": "d" * 64,
-        "resolution_requirement_ref": None,
-    }
-    capsule = {
-        "decision_class": "ordinary_continuation",
-        "attention_transition": "continue",
-        "selected_action": "execute the selected construction unit",
-        "selected_ready_unit": ready_unit,
-        "exact_no_unit_reason": None,
-        "concise_rationale": "one exact derivation is the smallest current discriminator",
-        "evidence_basis": ["evidence.baseline@1"],
-        "branch_fingerprint_sha256": "e" * 64,
-        "eligibility_frontier": [],
-        "successor_mapping": None,
-    }
+    capsule = branch_work_decision_capsule()
     strategy = document["strategies"][0]
     strategy.update(
         {
@@ -582,10 +609,10 @@ def mission_bundle_v3_document():
     return document
 
 
-def mission_support_bundle_v3_document():
-    """Return a non-owning qualification Session under the same Mission."""
+def mission_support_bundle_document():
+    """Return one non-owning source-review Session under the same Mission."""
 
-    document = mission_bundle_v3_document()
+    document = mission_bundle_document()
     session = document["sessions"][0]
     context = document["contexts"][0]
     document["authorizations"][0]["allow_no_program"] = True
@@ -594,7 +621,7 @@ def mission_support_bundle_v3_document():
         record.update(
             {
                 "topology": "mission_support",
-                "session_function": "qualification",
+                "session_function": "source_work",
                 "program_revision": None,
                 "explicit_no_program": True,
                 "branch_id": None,
@@ -602,15 +629,15 @@ def mission_support_bundle_v3_document():
                 "strategy_id": None,
                 "strategy_revision": None,
                 "ready_unit_digest": None,
-                "support_function": "qualification",
+                "support_function": "source_work",
                 "input_references": [
                     {"kind": "branch", "identity": "branch.theta", "revision": 1}
                 ],
                 "resolution_requirement_ref": None,
             }
         )
-    session["role"] = "qualification_worker"
-    session["question"] = "evaluate the frozen discovery-fitness case"
+    session["role"] = "independent_source_review"
+    session["question"] = "verify the exact source dependency and its limitations"
     session["candidate_revisions"] = []
     session["explicit_no_candidate"] = True
     session["planned_session_digest"] = session_plan_digest(session)
@@ -646,6 +673,11 @@ def successor_mission_control_document(fenced_document):
     )
     previous_strategy["is_current"] = False
     previous_strategy["lifecycle"] = "dormant"
+    previous_strategy["attention_state"] = "dormant"
+    previous_strategy["decision_capsule"]["attention_transition"] = "pause"
+    previous_strategy["decision_capsule_sha256"] = hashlib.sha256(
+        canonical_json_bytes(previous_strategy["decision_capsule"])
+    ).hexdigest()
     branch = next(
         item
         for item in document["branches"]
@@ -653,16 +685,24 @@ def successor_mission_control_document(fenced_document):
     )
     branch["revision"] = 2
     branch["current_strategy_id"] = "strategy.theta.2"
-    document["strategies"].append(
+    successor_strategy = copy.deepcopy(previous_strategy)
+    successor_strategy.update(
         {
             "strategy_id": "strategy.theta.2",
             "revision": 1,
             "mission_id": "mission.2",
             "branch_id": "branch.theta",
+            "branch_revision": 2,
             "is_current": True,
             "lifecycle": "active",
+            "attention_state": "active",
         }
     )
+    successor_strategy["decision_capsule"]["attention_transition"] = "continue"
+    successor_strategy["decision_capsule_sha256"] = hashlib.sha256(
+        canonical_json_bytes(successor_strategy["decision_capsule"])
+    ).hexdigest()
+    document["strategies"].append(successor_strategy)
     document["missions"].append(
         {
             "mission_id": "mission.2",
@@ -677,6 +717,9 @@ def successor_mission_control_document(fenced_document):
             "autonomous": True,
             "effective": True,
             "strategy_ids": ["strategy.theta.2"],
+            "unresolved_decision_bundle_ceiling": document["missions"][0][
+                "unresolved_decision_bundle_ceiling"
+            ],
         }
     )
     return document
@@ -735,20 +778,30 @@ def multi_scope_mission_bundle_document():
             "coordination_epoch": "epoch.1",
             "current_strategy_id": "strategy.spectral.1",
             "current_disposition": "continue",
-            "disposition_actor_kind": "human",
+            "disposition_actor_kind": "autonomous_strategy_controller",
             "lifecycle": "active",
         }
     )
-    document["strategies"].append(
+    spectral_strategy = copy.deepcopy(document["strategies"][0])
+    spectral_strategy.update(
         {
             "strategy_id": "strategy.spectral.1",
-            "revision": 1,
             "mission_id": "mission.1",
             "branch_id": "branch.spectral",
-            "is_current": True,
-            "lifecycle": "active",
         }
     )
+    spectral_strategy["decision_capsule"]["selected_ready_unit"].update(
+        {
+            "unit_kind": "falsification",
+            "exact_reference": "candidate.spectral.1@1:falsify",
+            "question": "attack the spectral candidate with its smallest falsifier",
+        }
+    )
+    spectral_strategy["decision_capsule"]["branch_fingerprint_sha256"] = "9" * 64
+    spectral_strategy["decision_capsule_sha256"] = hashlib.sha256(
+        canonical_json_bytes(spectral_strategy["decision_capsule"])
+    ).hexdigest()
+    document["strategies"].append(spectral_strategy)
     document["candidates"].append(
         {
             "candidate_id": "candidate.spectral.1",
@@ -768,6 +821,8 @@ def multi_scope_mission_bundle_document():
             "strategy_id": "strategy.spectral.1",
             "role": "adversarial_falsification",
             "question": "attack the spectral candidate with its smallest falsifier",
+            "session_function": "falsification",
+            "ready_unit_digest": spectral_strategy["decision_capsule_sha256"],
             "candidate_revisions": [
                 {"candidate_id": "candidate.spectral.1", "revision": 1}
             ],
@@ -779,6 +834,8 @@ def multi_scope_mission_bundle_document():
             "program_revision": "program.spectral@1",
             "branch_id": "branch.spectral",
             "strategy_id": "strategy.spectral.1",
+            "session_function": "falsification",
+            "ready_unit_digest": spectral_strategy["decision_capsule_sha256"],
         }
     )
     refresh_pair(second_session, second_context)
@@ -997,9 +1054,10 @@ def admission_case_document():
         "non_inferences": ["finite diagnostics do not prove all-order positivity"],
         "canonical_baseline_sha256": admission_digest(before),
         "full_rh_case": True,
-        "human_boundary_ref": "human.approval.rh.1",
-        "decision_authority_kind": "human",
-        "decision_authority_ref": admission_ref("human", "person.decision.1"),
+        "decision_authority_kind": "autonomous_admission_agent",
+        "decision_authority_ref": admission_ref(
+            "admission_agent", "agent.admission.decision.1"
+        ),
         "mission_observer_refs": [admission_ref("mission", "mission.1")],
         "evidence_refs": [admission_ref("evidence", "evidence.derivation.1")],
         "review_bindings": [
@@ -1035,9 +1093,11 @@ def operator_authorization(*, child: bool = False) -> dict:
         "coordination_epoch": "epoch:inactive",
         "authorization_revision": 2 if child else 1,
         "control_revision": 2 if child else 1,
-        "mode": "restrictive_descendant" if child else "human_root",
+        "mode": "restrictive_descendant" if child else "owner_root",
         "parent_authorization_id": "authorization:root" if child else None,
-        "human_approval_ref": None if child else "approval.research operator.operator.1",
+        "authority_source_ref": (
+            None if child else "owner.authorization.operator.1"
+        ),
         "allowed_program_ids": ["program:rh"],
         "allowed_branch_ids": ["branch:B1"],
         "allowed_actions": ["derive"],
@@ -1052,7 +1112,7 @@ def operator_authorization(*, child: bool = False) -> dict:
 
 PRINCIPAL = AuthenticatedPrincipal(
     principal_id="principal:research operator",
-    role=OperatorRole.HUMAN_OWNER,
+    role=OperatorRole.OWNER,
     authentication_context_digest=DIGEST_D,
     permitted_kinds=tuple(CommandKind),
 )

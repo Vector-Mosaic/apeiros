@@ -50,7 +50,7 @@ The validator checks:
 - construction-program composition, verified anchors, audit basis, finite
   topological lemma ladder, and unique current milestone
 - exact one-time transfer coverage for selected claims and every active
-  counterexample, with nonempty manual bases
+  counterexample, with nonempty explicit bases
 - role-compatible lane inputs and structured prediction assignments
 - prediction/no-prediction XOR, canonical prediction dependencies, distinct
   outcome branches, and the fixed neutral inconclusive result
@@ -87,7 +87,7 @@ non-inferences. Session authorization is a closed Gate A vocabulary with no
 write authority and with every canonical-write, mathematical-admission,
 campaign-dispatch, provider-mutation, and public-proof action prohibited.
 
-Context rendering resolves only human-authored typed inclusions, omissions, and
+Context rendering resolves only manifest-authored typed inclusions, omissions, and
 restrictions. It renders deterministic `minimal`, `theta_route`, and
 `complete_applicable` packets, fails on stale authority or revision vectors and
 over-budget content, and never selects relevance, infers applicability, or
@@ -113,146 +113,58 @@ Migration Gate B is now named the Workbench Activation Gate; it, the Admission
 Pilot Gate, Orchestration Cutover Gate, canonical admission, and mathematical
 promotion remain separately unauthorized.
 
-## Inactive Research Workspace behavior
+## Research Workspace behavior
 
-`research_core` now contains the package-only implementation for Research
-Workspace Cards 1-10. A caller must supply a disposable state root explicitly;
-the package does not select or open a live project root. Path validation rejects
-Git worktrees, synchronized or network-like locations, `artifacts/**`, path
-escape, symlink, and reparse-point attacks.
+The current workspace foundation is non-authoritative. It preserves immutable
+Mission-related identities, one SQLite writer, project commits, compare-and-
+swap heads, append-only transition records, Evidence staging and
+content-addressed closure, resource accounting, typed controls, recovery,
+backup, restore, and compatibility projections. A caller-selected disposable
+root cannot become a live root by implication.
 
-[Private operational or separate-project material omitted.]
-
-Backup and recovery bind the database, CAS closure, canonical authority vector,
-schema and migration history, and external reconciliation state. Side-by-side
-restore is verified read-only and never auto-resumes a Mission. On Windows the
-read-only boundary uses a narrowly scoped current-principal `whoami`/`icacls`
-write denial, verifies the denial, and removes only its task-owned ACL during
-cleanup or an explicitly authorized takeover.
-
-[Private operational or separate-project material omitted.]
-
-The integrated three-repetition disposable-root scenario and focused fault,
-security, recovery, and non-mutation tests are registered under
-`WORKSPACE-INACTIVE`. Cards 1-10 are
-[qualified only at the inactive disposable-root scope](Operations/Receipts/Research_Workspace_Cards_1_10_Qualification_2026-08-05.md)
-and exact pushed commit `0000000000000000000000000000000000000000`.
-That Cards 1-10 qualification did not authorize live Card 11 or later
-activation behavior.
-
-The separate pre-Card-11 inactive slice P11-A through P11-G adds Mission-v3
-progressive Strategy/ready-unit and topology contracts, typed immutable
-resolution requirements with derived backpressure, and one pinned
-research-control projection shared by Session creation, inactive Attempt,
-operator presentation, and recovery. It also adds literal-only collision
-merging, metadata-only qualification custody/case barriers, and Evidence-first
-purported-complete-route intake composed with the existing task-only A1
-alert/hold. Mission v2 remains readable; the Cards 1-10 target and receipt do
-not change. `WORKSPACE-PRE-CARD11-INACTIVE` exercises only disposable roots and
-cannot reveal a restricted master, run a benchmark, dispatch, or authorize
-Card 11. P11-A through P11-G are
-[qualified inactive at exact commit `0000000000000000000000000000000000000000`](Operations/Receipts/Research_Workspace_Pre_Card_11_Inactive_Qualification_2026-08-06.md).
-That separate qualification does not extend Cards 1-10 and establishes no live
-workspace, Mission or Strategy coordination, provider action, dispatch,
-Attempt adapter, Campaign or canonical mutation, semantic Admission, benchmark
-result, authenticated external custody, public delivery, publication, proof,
-or mathematical effect. That P11 qualification did not authorize Card 11 live
-effect or Cards 12 through 16; `B0`, `B1`,
-`T-001`, the source-to-Stieltjes bridge, and RH remain open, and no RH-facing
-theorem-DAG edge moved.
-
-The Card 11 implementation includes the disposable-root path and a distinct
-C11-H path for the deterministic local `pre_cutover_observer` root.
-Schema migration 0004, exact OS-principal and
-Workstation approval bindings, one-use activation permit/grant/capability
-chains, the generalized parent-scope kernel lease, and store-enforced command
-families bound the deterministic root. One bounded writer epoch may persist
-only the exact eight-row Campaign observation
-and administrative closure, derive a Campaign-owned zero-Mission projection,
-quiesce, create and verify a bound backup and side-by-side read-only restore,
-and seal two agreeing fresh-process snapshots into a terminal closeout.
+Path validation rejects Git worktrees, synchronized or network-like locations,
+`artifacts/**`, path escape, symlinks, and reparse points. Evidence is
+available only after committed metadata and closure plus a store-issued
+verified-read handle. Direct CAS reads, caller-created handles, changed
+authorization replay, or missing, corrupt, deleted, or quarantined blobs fail
+closed.
 
 [Private operational or separate-project material omitted.]
 
-C11-H uses two distinct immutable Mathematical Research references under its
-operation control directory: `preauthorization-reference.json` is written
-before any root effect and embeds the exact parent and plan; the later
-`authorization-reference.json` binds the consumed Workstation capability and
-Math permit. The independent closeout verifier reopens both references, the
-exact Git/canonical/Research-Protocol source, released operation lease,
-workspace, backup, read-only restore, readback, and terminal closeout. Missing,
-tampered, partially deleted, or mutually inconsistent evidence remains retained
-and blocked. The local authenticated evidence chain does not by itself detect a
-privileged coherent rollback of the entire authenticated artifact set to an
-earlier mutually valid state; preventing that requires an external monotonic
-witness and is not claimed by C11-H.
+The replacement route uses Mission schema v4. An effective Mission has
+`coordination_mode = bounded_autonomous_control`, a stable
+`authority_source_ref`, and one of `owner_root`, `system_root`,
+`owner_expansion`, `system_expansion`, or
+`restrictive_descendant`. Owner-root or system-root authority establishes or
+expands the cost/effects envelope. A restrictive descendant may narrow but
+cannot restore rights. Autonomous Strategy may make ordinary mathematical
+decisions inside the effective envelope.
 
-## Card 13 nonsecret qualification behavior
+The generic Session-to-Attempt route is being integrated through versioned
+`research_session_execution_intent` and
+`research_attempt_result_envelope` contracts, the Mathematical
+Research `mission_attempt_runtime`, and Workstation Control's existing
+Research Attempt owner. Mathematical Research binds semantic intent and
+settles Evidence; Workstation Control persists the Attempt before provider
+effect and owns source, provider, tool, network, resource, journal, cancellation,
+result sealing, recovery, and reconciliation behavior.
 
-C13-A through C13-F are implemented as proof-neutral package composition in a
-dedicated caller-owned disposable/nonsecret workspace. The Card-13 contract
-owner freezes one exact configuration and manifest, validates version-two
-Session intent and Attempt-result envelopes, and validates custody and
-terminal-receipt shape without authenticating a signature. The canonical
-WorkspaceStore-backed lifecycle separates the incumbent Campaign premise from
-a bounded shadow-qualification epoch, binds one front-loaded authorization and
-restrictive descendants to the frozen arm set, and replays exact persisted
-transitions without creating Mission coordination.
+Unknown, late, mismatched, or unverifiable output remains Evidence at most. It
+cannot settle a Session, clear a hold, cause automatic retry, or enter
+Admission as accepted output. A retry requires a new Attempt identity linked to
+the same byte-identical Session; a changed semantic assignment requires a new
+Session.
 
-The qualification coordinator accepts only the complete preregistered
-`mission_support` arm set. It preserves preselection, output, post-disposition,
-and case-barrier order as canonical qualification Evidence: three revisions for
-each of 16 arms plus one revision for each of eight case barriers, for 56 unique
-Evidence references. It admits unknown or late results only at their declared
-evidence strength and returns separate categorical findings without a scalar
-score or successor selection. The Mathematical Research Attempt bridge binds
-each arm to its exact intent, source, configuration, manifest, packet bytes,
-runtime directory, provider fence, and Workstation-owned Attempt identity. The
-Workstation adapter owns launch, journal, source verification, terminal artifact
-sealing, readback, and rehash verification. The bridge accepts
-`QualificationScope.NONSECRET` only and rejects restricted scope before
-dispatch because the current provider boundary is not qualified to hard-enforce
-the restricted contract.
-
-Pause, stop, narrow, and revoke first persist the zero-launch lifecycle head and
-existing class-D diagnostic through the OPERATOR owner before a provider effect.
-Nonclear reconciliation persists the existing A2 alert and hold. Restart
-restores the exact lifecycle head, adopts exact replay, resolves A2 only from a
-clear fence-bound reconciliation, and never repeats a provider effect after a
-durable resolution. Paired same-revision research-control and operator-control
-snapshots render task-only Now plus Attention; class D remains diagnostic-only,
-an unresolved A2 is urgent, and a resolved A2 disappears. Explicit failback
-creates a new Campaign epoch and remains zero-launch.
-
-The C13-F harness builds the exact eight-case matrix--one public/synthetic
-historical and one synthetic prompt-withheld analogue in each of four decision
-classes--and two frozen Context arms per case. All 16 Attempts dispatch before
-semantic exposure; each terminal Attempt seals one output card and one worker-
-evidence artifact; and deterministic arm seals and case barriers close. The
-ordinary test harness uses a fake source verifier, fake provider, and fake
-custody verifier. Its historical, mandatory-capability, and operational
-findings remain inconclusive, so its receipt has status `inconclusive` and
-decision `remain_inconclusive_same_scale`; fake custody remains explicitly
-unauthenticated.
-
-The `WORKSPACE-CARD13-NONSECRET` target adds a fail-before-launch preflight
-requiring a clean repository whose HEAD, local `origin/building`, and remote
-`refs/heads/building` are one commit, then uses Git-tree source verification for
-all 16 Attempts. It passed at exact pushed source
-`0000000000000000000000000000000000000000` while deliberately keeping the fake
-provider and unauthenticated fake custody. The
-[accepted receipt](Operations/Receipts/Research_Workspace_Card13_Nonsecret_Qualification_2026-08-08.md)
-binds its `software_qualified_restricted_blocked` terminal only to that
-proof-neutral exact-source software composition. Neither harness creates a
-restricted master, authenticated custody, blinded-capability claim, live
-Mission, Strategy change, Campaign mutation, canonical write, public effect,
-or mathematical inference.
+The complete autonomous loop is not current. Autonomous Strategy selection,
+Context construction and expansion, multi-Session scheduling, mathematical
+collision and synthesis, role-separated Admission, canonical mutation, and
+public effect remain target-only. No real RH Mission is active.
 
 ## Campaign behavior
 
 The coordinator updates the single slot only between waves, validates and
 commits it, then freezes one revision before dispatch. Before that freeze, the
-coordinator manually audits how each selected claim and every active
+coordinator explicitly audits how each selected claim and every active
 counterexample applies to the exact branch, declares discovery or construction
 posture, and either states a prospective prediction with three outcomes or
 records why no honest prediction exists. A discovery revision may freeze a

@@ -17,11 +17,11 @@ from .models import (
     AttemptRecord,
     AttemptState,
     CancellationPolicy,
+    ExecutionPolicyRequirements,
     ExecutionFence,
     OutputArtifact,
     NetworkPolicy,
     ProviderState,
-    QualificationScope,
     ResourceRequest,
     SandboxPolicy,
     artifacts_json,
@@ -33,7 +33,7 @@ from .models import (
 )
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 RETRYABLE_STATES = {AttemptState.FAILED, AttemptState.CANCELLED}
 RECOVERABLE_STATES = {
     AttemptState.LAUNCH_REQUESTED,
@@ -45,7 +45,7 @@ RECOVERABLE_STATES = {
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS journal_meta (
-    schema_version INTEGER NOT NULL CHECK (schema_version = 3),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 4),
     created_at TEXT NOT NULL
 );
 
@@ -55,9 +55,9 @@ CREATE TABLE IF NOT EXISTS provider_fence_events (
     fence_id TEXT NOT NULL,
     action TEXT NOT NULL CHECK (action IN ('installed', 'revoked')),
     provider_id TEXT NOT NULL,
-    coordination_epoch TEXT NOT NULL,
-    coordination_epoch_digest TEXT NOT NULL,
-    authorization_epoch TEXT NOT NULL,
+    coordination_id TEXT NOT NULL,
+    coordination_digest TEXT NOT NULL,
+    authorization_id TEXT NOT NULL,
     authorization_digest TEXT NOT NULL,
     source_commit TEXT NOT NULL,
     source_digest TEXT NOT NULL,
@@ -76,15 +76,25 @@ CREATE TABLE IF NOT EXISTS attempts (
     intent_id TEXT NOT NULL,
     binding_digest TEXT NOT NULL,
     intent_digest TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    project_digest TEXT NOT NULL,
+    mission_id TEXT NOT NULL,
+    mission_digest TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    branch_digest TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    strategy_digest TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    session_digest TEXT NOT NULL,
+    context_id TEXT NOT NULL,
+    context_digest TEXT NOT NULL,
+    semantic_work_unit_id TEXT NOT NULL,
+    semantic_work_unit_digest TEXT NOT NULL,
+    configuration_id TEXT NOT NULL,
     configuration_digest TEXT NOT NULL,
-    manifest_digest TEXT NOT NULL,
-    case_id TEXT NOT NULL,
-    case_digest TEXT NOT NULL,
-    arm_id TEXT NOT NULL,
-    arm_digest TEXT NOT NULL,
-    coordination_epoch TEXT NOT NULL,
-    coordination_epoch_digest TEXT NOT NULL,
-    authorization_epoch TEXT NOT NULL,
+    coordination_id TEXT NOT NULL,
+    coordination_digest TEXT NOT NULL,
+    authorization_id TEXT NOT NULL,
     authorization_digest TEXT NOT NULL,
     source_commit TEXT NOT NULL,
     source_digest TEXT NOT NULL,
@@ -92,7 +102,6 @@ CREATE TABLE IF NOT EXISTS attempts (
     provider_profile TEXT NOT NULL,
     model_profile TEXT NOT NULL,
     sandbox_policy TEXT NOT NULL CHECK (sandbox_policy IN ('read-only', 'workspace-write')),
-    qualification_scope TEXT NOT NULL CHECK (qualification_scope IN ('nonsecret', 'restricted')),
     resource_vcpu INTEGER NOT NULL CHECK (resource_vcpu > 0),
     resource_memory_mb INTEGER NOT NULL CHECK (resource_memory_mb > 0),
     resource_disk_mb INTEGER NOT NULL CHECK (resource_disk_mb > 0),
@@ -217,6 +226,30 @@ class AttemptJournal:
         with self._lock:
             connection = self._connect()
             try:
+                existing_tables = {
+                    str(row["name"])
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                    )
+                }
+                if existing_tables:
+                    if "journal_meta" not in existing_tables:
+                        raise JournalConflictError(
+                            "journal_schema_conflict",
+                            "The existing Attempt journal has no schema authority.",
+                        )
+                    existing_rows = connection.execute(
+                        "SELECT schema_version FROM journal_meta"
+                    ).fetchall()
+                    if (
+                        len(existing_rows) != 1
+                        or existing_rows[0]["schema_version"] != SCHEMA_VERSION
+                    ):
+                        raise JournalConflictError(
+                            "journal_schema_conflict",
+                            "The Attempt journal schema version is incompatible.",
+                        )
                 connection.executescript(_SCHEMA_SQL)
                 rows = connection.execute(
                     "SELECT schema_version FROM journal_meta"
@@ -225,11 +258,6 @@ class AttemptJournal:
                     connection.execute(
                         "INSERT INTO journal_meta(schema_version, created_at) VALUES (?, ?)",
                         (SCHEMA_VERSION, self._now()),
-                    )
-                elif len(rows) != 1 or rows[0]["schema_version"] != SCHEMA_VERSION:
-                    raise JournalConflictError(
-                        "journal_schema_conflict",
-                        "The Attempt journal schema version is incompatible.",
                     )
                 connection.commit()
             finally:
@@ -289,8 +317,8 @@ class AttemptJournal:
         connection.execute(
             """
             INSERT INTO provider_fence_events(
-                event_id, fence_id, action, provider_id, coordination_epoch,
-                coordination_epoch_digest, authorization_epoch,
+                event_id, fence_id, action, provider_id, coordination_id,
+                coordination_digest, authorization_id,
                 authorization_digest, source_commit, source_digest,
                 binding_digest, recorded_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -300,9 +328,9 @@ class AttemptJournal:
                 fence.fence_id,
                 action,
                 fence.provider_id,
-                fence.coordination_epoch,
-                fence.coordination_epoch_digest,
-                fence.authorization_epoch,
+                fence.coordination_id,
+                fence.coordination_digest,
+                fence.authorization_id,
                 fence.authorization_digest,
                 fence.source_commit,
                 fence.source_digest,
@@ -315,9 +343,9 @@ class AttemptJournal:
         return ExecutionFence(
             fence_id=row["fence_id"],
             provider_id=row["provider_id"],
-            coordination_epoch=row["coordination_epoch"],
-            coordination_epoch_digest=row["coordination_epoch_digest"],
-            authorization_epoch=row["authorization_epoch"],
+            coordination_id=row["coordination_id"],
+            coordination_digest=row["coordination_digest"],
+            authorization_id=row["authorization_id"],
             authorization_digest=row["authorization_digest"],
             source_commit=row["source_commit"],
             source_digest=row["source_digest"],
@@ -414,16 +442,18 @@ class AttemptJournal:
             INSERT INTO attempts(
                 attempt_id, chain_id, attempt_sequence, previous_attempt_id,
                 fence_id, intent_id, binding_digest, intent_digest,
-                configuration_digest, manifest_digest, case_id, case_digest,
-                arm_id, arm_digest, coordination_epoch,
-                coordination_epoch_digest, authorization_epoch,
+                project_id, project_digest, mission_id, mission_digest,
+                branch_id, branch_digest, strategy_id, strategy_digest,
+                session_id, session_digest, context_id, context_digest,
+                semantic_work_unit_id, semantic_work_unit_digest,
+                configuration_id, configuration_digest,
+                coordination_id, coordination_digest, authorization_id,
                 authorization_digest, source_commit, source_digest, provider_id,
                 provider_profile, model_profile, sandbox_policy,
-                qualification_scope, resource_vcpu, resource_memory_mb,
-                resource_disk_mb, resource_max_output_bytes, working_directory,
-                execution_policy_json,
+                resource_vcpu, resource_memory_mb, resource_disk_mb,
+                resource_max_output_bytes, working_directory, execution_policy_json,
                 prompt_path, prompt_digest, output_root, timeout_seconds, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 attempt_id,
@@ -434,15 +464,25 @@ class AttemptJournal:
                 intent.intent_id,
                 intent.binding_digest,
                 intent.intent_digest,
+                intent.project_id,
+                intent.project_digest,
+                intent.mission_id,
+                intent.mission_digest,
+                intent.branch_id,
+                intent.branch_digest,
+                intent.strategy_id,
+                intent.strategy_digest,
+                intent.session_id,
+                intent.session_digest,
+                intent.context_id,
+                intent.context_digest,
+                intent.semantic_work_unit_id,
+                intent.semantic_work_unit_digest,
+                intent.configuration_id,
                 intent.configuration_digest,
-                intent.manifest_digest,
-                intent.case_id,
-                intent.case_digest,
-                intent.arm_id,
-                intent.arm_digest,
-                intent.coordination_epoch,
-                intent.coordination_epoch_digest,
-                intent.authorization_epoch,
+                intent.coordination_id,
+                intent.coordination_digest,
+                intent.authorization_id,
                 intent.authorization_digest,
                 intent.source_commit,
                 intent.source_digest,
@@ -450,7 +490,6 @@ class AttemptJournal:
                 intent.provider_profile,
                 intent.model_profile,
                 intent.sandbox_policy.value,
-                intent.qualification_scope.value,
                 intent.resource_request.vcpu,
                 intent.resource_request.memory_mb,
                 intent.resource_request.disk_mb,
@@ -458,10 +497,12 @@ class AttemptJournal:
                 intent.working_directory,
                 json.dumps(
                     {
+                        "schema": "wc.research_attempt_execution_policy.v2",
                         "allowed_tools": list(intent.allowed_tools),
                         "network_policy": intent.network_policy.value,
                         "network_allowlist": list(intent.network_allowlist),
                         "cancellation_policy": intent.cancellation_policy.as_dict(),
+                        "requirements": intent.execution_policy_requirements.as_dict(),
                     },
                     sort_keys=True,
                     separators=(",", ":"),
@@ -634,7 +675,10 @@ class AttemptJournal:
             cancellation_policy = CancellationPolicy(
                 **execution_policy["cancellation_policy"]
             )
-        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            if execution_policy.get("schema") != "wc.research_attempt_execution_policy.v2":
+                raise ValueError("execution policy schema mismatch")
+            requirements = ExecutionPolicyRequirements(**execution_policy["requirements"])
+        except (ContractError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise JournalConflictError(
                 "journal_execution_policy_invalid",
                 "The persisted execution policy is invalid.",
@@ -642,15 +686,25 @@ class AttemptJournal:
         return AttemptIntent(
             intent_id=row["intent_id"],
             intent_digest=row["intent_digest"],
+            project_id=row["project_id"],
+            project_digest=row["project_digest"],
+            mission_id=row["mission_id"],
+            mission_digest=row["mission_digest"],
+            branch_id=row["branch_id"],
+            branch_digest=row["branch_digest"],
+            strategy_id=row["strategy_id"],
+            strategy_digest=row["strategy_digest"],
+            session_id=row["session_id"],
+            session_digest=row["session_digest"],
+            context_id=row["context_id"],
+            context_digest=row["context_digest"],
+            semantic_work_unit_id=row["semantic_work_unit_id"],
+            semantic_work_unit_digest=row["semantic_work_unit_digest"],
+            configuration_id=row["configuration_id"],
             configuration_digest=row["configuration_digest"],
-            manifest_digest=row["manifest_digest"],
-            case_id=row["case_id"],
-            case_digest=row["case_digest"],
-            arm_id=row["arm_id"],
-            arm_digest=row["arm_digest"],
-            coordination_epoch=row["coordination_epoch"],
-            coordination_epoch_digest=row["coordination_epoch_digest"],
-            authorization_epoch=row["authorization_epoch"],
+            coordination_id=row["coordination_id"],
+            coordination_digest=row["coordination_digest"],
+            authorization_id=row["authorization_id"],
             authorization_digest=row["authorization_digest"],
             source_commit=row["source_commit"],
             source_digest=row["source_digest"],
@@ -669,7 +723,7 @@ class AttemptJournal:
             network_policy=NetworkPolicy(execution_policy["network_policy"]),
             network_allowlist=tuple(execution_policy["network_allowlist"]),
             cancellation_policy=cancellation_policy,
-            qualification_scope=QualificationScope(row["qualification_scope"]),
+            execution_policy_requirements=requirements,
             working_directory=row["working_directory"],
             prompt_path=row["prompt_path"],
             prompt_digest=row["prompt_digest"],

@@ -1025,7 +1025,7 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
             )
             principal = AuthenticatedPrincipal(
                 principal_id="principal.research operator",
-                role=OperatorRole.HUMAN_OWNER,
+                role=OperatorRole.OWNER,
                 authentication_context_digest="f" * 64,
                 permitted_kinds=(CommandKind.ACKNOWLEDGE_ALERT,),
             )

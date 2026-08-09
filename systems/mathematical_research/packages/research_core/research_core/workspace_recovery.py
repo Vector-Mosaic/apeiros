@@ -262,6 +262,174 @@ def derive_research_control_recovery_readback(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class MissionAttemptRecoveryReadback:
+    """Observation-only recovery position for one generic Session Attempt."""
+
+    project_id: str
+    session_id: str
+    project_commit: int
+    root_digest: str
+    classification: str
+    next_action: str
+    intent_id: str | None
+    intent_digest: str | None
+    attempt_id: str | None
+    workstation_state: str | None
+    result_receipt_id: str | None
+    result_digest: str | None
+    evidence_binding_id: str | None
+    settlement_id: str | None
+    blind_relaunch_permitted: bool = False
+    canonical_effect: str = "none"
+
+    def __post_init__(self) -> None:
+        actions = {
+            "not_started": "start_fresh_execution",
+            "intent_persisted": "inspect_workstation_intent_binding",
+            "prepared_not_dispatched": "explicit_dispatch_decision",
+            "result_persistence_pending": "reconcile_without_dispatch",
+            "awaiting_reconciliation": "reconcile_without_dispatch",
+            "blocked_unknown": "reconcile_without_dispatch",
+            "evidence_materialization_pending": "materialize_verified_evidence",
+            "settlement_pending": "settle_from_verified_evidence",
+            "evidence_only_complete": "none",
+            "settled": "none",
+        }
+        if self.classification not in actions or self.next_action != actions[
+            self.classification
+        ]:
+            raise ValueError("Mission Attempt recovery state is not canonical")
+        if (
+            self.project_commit < 0
+            or not SHA256_RE.fullmatch(self.root_digest)
+            or self.blind_relaunch_permitted
+            or self.canonical_effect != "none"
+        ):
+            raise ValueError("Mission Attempt recovery readback is not proof-neutral")
+        for digest in (self.intent_digest, self.result_digest):
+            if digest is not None and not SHA256_RE.fullmatch(digest):
+                raise ValueError("Mission Attempt recovery digest is invalid")
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            name: getattr(self, name)
+            for name in self.__dataclass_fields__
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_payload()))
+
+
+def derive_mission_attempt_recovery_readback(
+    store: WorkspaceStore,
+    *,
+    session_id: str,
+    workstation_journal: Any | None = None,
+) -> MissionAttemptRecoveryReadback:
+    """Classify persisted work without launching or mutating either owner."""
+
+    if type(store) is not WorkspaceStore:
+        raise TypeError("Mission Attempt recovery requires the owning WorkspaceStore")
+    snapshot = store.read_mission_attempt_snapshot(session_id=session_id)
+    intent = snapshot.intent
+    prepared = snapshot.prepared_binding
+    result_receipt = snapshot.result_receipts[-1] if snapshot.result_receipts else None
+    attempt_id = str(prepared["attempt_id"]) if prepared is not None else None
+    workstation_state = None
+    if workstation_journal is not None and attempt_id is not None:
+        try:
+            record = workstation_journal.get_attempt(attempt_id)
+        except Exception as exc:
+            raise RecoveryError(
+                "workstation_attempt_unavailable",
+                "persisted prepared binding is absent from the Workstation journal",
+            ) from exc
+        if (
+            record.attempt_id != attempt_id
+            or record.intent.intent_id != intent["intent_id"]
+            or record.intent.intent_digest != intent["envelope_digest"]
+        ):
+            raise RecoveryError(
+                "workstation_attempt_binding_mismatch",
+                "Workstation Attempt does not bind the persisted Session intent",
+            )
+        workstation_state = record.state.value
+
+    if intent is None:
+        classification = "not_started"
+    elif prepared is None:
+        classification = "intent_persisted"
+    elif result_receipt is None:
+        classification = (
+            "prepared_not_dispatched"
+            if workstation_state in {None, "prepared"}
+            else "result_persistence_pending"
+        )
+    else:
+        result = result_receipt["envelope"]
+        lifecycle = str(result["lifecycle"])
+        if lifecycle == "unknown":
+            classification = "blocked_unknown"
+        elif lifecycle not in {"succeeded", "failed", "cancelled"}:
+            classification = "awaiting_reconciliation"
+        elif snapshot.evidence_binding is None:
+            classification = "evidence_materialization_pending"
+        elif snapshot.settlement is not None:
+            classification = "settled"
+        elif bool(result["late"]):
+            classification = "evidence_only_complete"
+        else:
+            classification = "settlement_pending"
+    actions = {
+        "not_started": "start_fresh_execution",
+        "intent_persisted": "inspect_workstation_intent_binding",
+        "prepared_not_dispatched": "explicit_dispatch_decision",
+        "result_persistence_pending": "reconcile_without_dispatch",
+        "awaiting_reconciliation": "reconcile_without_dispatch",
+        "blocked_unknown": "reconcile_without_dispatch",
+        "evidence_materialization_pending": "materialize_verified_evidence",
+        "settlement_pending": "settle_from_verified_evidence",
+        "evidence_only_complete": "none",
+        "settled": "none",
+    }
+    return MissionAttemptRecoveryReadback(
+        project_id=snapshot.project_id,
+        session_id=session_id,
+        project_commit=snapshot.project_commit,
+        root_digest=snapshot.root_digest,
+        classification=classification,
+        next_action=actions[classification],
+        intent_id=str(intent["intent_id"]) if intent is not None else None,
+        intent_digest=(
+            str(intent["envelope_digest"]) if intent is not None else None
+        ),
+        attempt_id=attempt_id,
+        workstation_state=workstation_state,
+        result_receipt_id=(
+            str(result_receipt["receipt_id"])
+            if result_receipt is not None
+            else None
+        ),
+        result_digest=(
+            str(result_receipt["envelope_digest"])
+            if result_receipt is not None
+            else None
+        ),
+        evidence_binding_id=(
+            str(snapshot.evidence_binding["binding_id"])
+            if snapshot.evidence_binding is not None
+            else None
+        ),
+        settlement_id=(
+            str(snapshot.settlement["settlement_id"])
+            if snapshot.settlement is not None
+            else None
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class AppliedMigrationBinding:
     """One migration row derived from the backed-up database itself."""
@@ -1042,6 +1210,7 @@ class StoreBinding:
         if (self.operating_mode, self.root_digest_version) not in {
             ("inactive_foundation", 1),
             ("pre_cutover_observer", 2),
+            ("mission_runtime", 3),
         }:
             raise ValueError(
                 "store operating mode and root-digest version are not an authorized pair"

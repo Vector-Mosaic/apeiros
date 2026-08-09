@@ -792,6 +792,7 @@ class AttemptContractTests(unittest.TestCase):
                 after_mission=after,
                 intent=intent,
                 result=result,
+                evidence_binding=None,
                 settlement_id="settlement.1",
                 reservation_ids=reservation_ids,
                 transition_sha256=transition.transition_sha256,

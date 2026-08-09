@@ -25,23 +25,25 @@ from research_core.mission_model import (  # noqa: E402
 from research_core.research_semantics import SessionFunction, SessionTopology  # noqa: E402
 from research_core_test_support import (  # noqa: E402
     mission_bundle_document,
-    mission_bundle_v3_document,
-    mission_support_bundle_v3_document,
+    mission_support_bundle_document,
 )
 
 
 class PreCard11MissionModelTests(unittest.TestCase):
-    def test_v2_is_explicitly_preserved_and_v3_is_current(self) -> None:
-        legacy = validate_mission_bundle(mission_bundle_document())
-        current = validate_mission_bundle(mission_bundle_v3_document())
-        self.assertTrue(legacy.ok, legacy.failure)
+    def test_only_the_current_autonomous_contract_is_accepted(self) -> None:
+        current = validate_mission_bundle(mission_bundle_document())
         self.assertTrue(current.ok, current.failure)
-        self.assertEqual(MISSION_MODEL_SCHEMA_VERSION, 3)
-        self.assertEqual(legacy.value.document["schema_version"], 2)
-        self.assertEqual(current.value.document["schema_version"], 3)
+        self.assertEqual(MISSION_MODEL_SCHEMA_VERSION, 4)
+        self.assertEqual(current.value.document["schema_version"], 4)
+
+        retired = mission_bundle_document()
+        retired["schema_version"] = 3
+        rejected = validate_mission_bundle(retired)
+        self.assertFalse(rejected.ok)
+        self.assertEqual(rejected.failure.code, "mission_contract_invalid")
 
     def test_branch_work_binds_the_exact_progressive_capsule(self) -> None:
-        document = mission_bundle_v3_document()
+        document = mission_bundle_document()
         result = validate_mission_bundle(document)
         self.assertTrue(result.ok, result.failure)
         session = result.value.document["sessions"][0]
@@ -63,13 +65,13 @@ class PreCard11MissionModelTests(unittest.TestCase):
         self.assertEqual(rejected.failure.code, "mission_topology_invalid")
 
     def test_capsule_digest_and_bounded_frontier_are_enforced(self) -> None:
-        bad_digest = mission_bundle_v3_document()
+        bad_digest = mission_bundle_document()
         bad_digest["strategies"][0]["decision_capsule"]["concise_rationale"] = "changed"
         rejected = validate_mission_bundle(bad_digest)
         self.assertFalse(rejected.ok)
         self.assertEqual(rejected.failure.location, "mission_bundle.strategies[0].decision_capsule_sha256")
 
-        ceremonial_frontier = mission_bundle_v3_document()
+        ceremonial_frontier = mission_bundle_document()
         ceremonial_frontier["strategies"][0]["decision_capsule"]["eligibility_frontier"] = [
             {
                 "unit_kind": "review",
@@ -89,7 +91,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         self.assertIn("bounded-frontier", rejected.failure.message)
 
     def test_mission_support_has_no_owning_branch_strategy_or_ready_unit(self) -> None:
-        document = mission_support_bundle_v3_document()
+        document = mission_support_bundle_document()
         result = validate_mission_bundle(document)
         self.assertTrue(result.ok, result.failure)
         session = result.value.document["sessions"][0]
@@ -123,11 +125,11 @@ class PreCard11MissionModelTests(unittest.TestCase):
             "synthesis",
             "strategy_work",
             "admission_preparation",
-            "qualification",
+            "validation",
             "calibration",
         ):
             with self.subTest(function=function):
-                document = mission_support_bundle_v3_document()
+                document = mission_support_bundle_document()
                 for record in (document["sessions"][0], document["contexts"][0]):
                     record["session_function"] = function
                     record["support_function"] = function
@@ -140,7 +142,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
                 result = validate_mission_bundle(document)
                 self.assertTrue(result.ok, result.failure)
 
-        rejected_document = mission_support_bundle_v3_document()
+        rejected_document = mission_support_bundle_document()
         for record in (
             rejected_document["sessions"][0],
             rejected_document["contexts"][0],
@@ -157,7 +159,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         self.assertFalse(rejected.ok)
         self.assertEqual(rejected.failure.code, "mission_topology_invalid")
 
-        mismatched_debt = mission_support_bundle_v3_document()
+        mismatched_debt = mission_support_bundle_document()
         requirement = {
             "relation_id": "relation.requirement.normalization",
             "requirement_evidence_id": "evidence.requirement.normalization",
@@ -182,7 +184,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         self.assertEqual(rejected.failure.code, "mission_topology_invalid")
 
     def test_closed_session_function_is_not_role_alias(self) -> None:
-        document = mission_bundle_v3_document()
+        document = mission_bundle_document()
         for record in (document["sessions"][0], document["contexts"][0]):
             record["session_function"] = "independent_derivation"
         document["sessions"][0]["planned_session_digest"] = session_plan_digest(
@@ -196,7 +198,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         self.assertEqual(result.failure.code, "mission_contract_invalid")
 
     def test_atomic_v3_creation_rejects_schema_mix_and_accepts_exact_binding(self) -> None:
-        document = mission_bundle_v3_document()
+        document = mission_bundle_document()
         for authorization in document["authorizations"]:
             authorization["resource_ceilings"]["session_count"] = 2
         existing_result = validate_mission_bundle(document)
@@ -229,22 +231,36 @@ class PreCard11MissionModelTests(unittest.TestCase):
         )
         self.assertTrue(creation.ok, creation.failure)
 
-        legacy_session = copy.deepcopy(mission_bundle_document()["sessions"][0])
-        legacy_context = copy.deepcopy(mission_bundle_document()["contexts"][0])
-        legacy_session["session_id"] = "session.legacy"
-        legacy_session["context_id"] = "context.legacy"
-        legacy_context["context_id"] = "context.legacy"
-        legacy_session["lifecycle"] = "planned"
-        legacy_session["planned_session_digest"] = session_plan_digest(legacy_session)
-        legacy_context["planned_session_digest"] = legacy_session["planned_session_digest"]
+        incomplete_session = copy.deepcopy(mission_bundle_document()["sessions"][0])
+        incomplete_context = copy.deepcopy(mission_bundle_document()["contexts"][0])
+        incomplete_session["session_id"] = "session.incomplete"
+        incomplete_session["context_id"] = "context.incomplete"
+        incomplete_context["context_id"] = "context.incomplete"
+        incomplete_session["lifecycle"] = "planned"
+        for record in (incomplete_session, incomplete_context):
+            for key in (
+                "topology",
+                "session_function",
+                "ready_unit_digest",
+                "support_function",
+                "input_references",
+                "resolution_requirement_ref",
+            ):
+                del record[key]
+        incomplete_session["planned_session_digest"] = session_plan_digest(
+            incomplete_session
+        )
+        incomplete_context["planned_session_digest"] = incomplete_session[
+            "planned_session_digest"
+        ]
         mixed = validate_atomic_session_creation(
             {
-                "context": legacy_context,
-                "session": legacy_session,
+                "context": incomplete_context,
+                "session": incomplete_session,
                 "reservation": {
                     **reservation,
-                    "reservation_id": "reservation.legacy.vcpu",
-                    "session_id": "session.legacy",
+                    "reservation_id": "reservation.incomplete.vcpu",
+                    "session_id": "session.incomplete",
                 },
             },
             existing=existing_result.value,
@@ -253,7 +269,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         self.assertEqual(mixed.failure.code, "mission_contract_invalid")
 
     def test_debt_clearing_unit_requires_one_exact_requirement_binding(self) -> None:
-        document = mission_bundle_v3_document()
+        document = mission_bundle_document()
         requirement = {
             "relation_id": "relation.requirement.1",
             "requirement_evidence_id": "evidence.requirement.1",
@@ -316,7 +332,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         self.assertEqual(rejected.failure.code, "mission_topology_invalid")
 
     def test_strategy_pause_is_one_issued_atomic_strategy_branch_transition(self) -> None:
-        document = mission_bundle_v3_document()
+        document = mission_bundle_document()
         document["sessions"][0]["lifecycle"] = "closed"
         for reservation in document["reservations"]:
             reservation["status"] = "released"
@@ -370,7 +386,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         self.assertEqual(issued.value.mathematical_effect, "none")
 
     def test_strategy_attention_and_transition_cannot_disagree(self) -> None:
-        document = mission_bundle_v3_document()
+        document = mission_bundle_document()
         capsule = document["strategies"][0]["decision_capsule"]
         capsule["attention_transition"] = "pause"
 
@@ -384,7 +400,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.failure.code, "mission_topology_invalid")
 
-        before = validate_mission_bundle(mission_bundle_v3_document()).value
+        before = validate_mission_bundle(mission_bundle_document()).value
         revised = revise_strategy(
             before,
             "strategy.theta.1",
@@ -397,7 +413,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         self.assertEqual(revised.failure.code, "mission_topology_invalid")
 
     def test_strategy_attention_must_match_the_current_branch_disposition(self) -> None:
-        document = mission_bundle_v3_document()
+        document = mission_bundle_document()
         document["branches"][0]["current_disposition"] = "pause"
         result = validate_mission_bundle(document)
         self.assertFalse(result.ok)
@@ -406,7 +422,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
     def test_unresolved_bundle_ceiling_is_a_strictly_positive_integer(self) -> None:
         for invalid in (0, -1, True, 1.5):
             with self.subTest(invalid=invalid):
-                document = mission_bundle_v3_document()
+                document = mission_bundle_document()
                 document["missions"][0][
                     "unresolved_decision_bundle_ceiling"
                 ] = invalid

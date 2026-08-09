@@ -194,6 +194,14 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
             validation.document["status"],
             "validated_preregistered_software_cohort_only",
         )
+        self.assertEqual(
+            self.manifest.document["schema_version"],
+            "mathematical_research.card11_replica_cohort_manifest.v2",
+        )
+        self.assertEqual(
+            validation.document["schema_version"],
+            "mathematical_research.card11_replica_set_validation.v2",
+        )
         self.assertEqual(validation.document["replica_count"], 3)
         self.assertEqual(validation.document["execution_role"], "software_replica")
         self.assertEqual(
@@ -206,7 +214,6 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
             ],
             1,
         )
-        self.assertIs(validation.document["human_boundary_satisfied"], False)
         self.assertIs(validation.document["c11_g_qualified"], False)
         self.assertIs(validation.document["c11_h_authorized"], False)
         for effect in (
@@ -362,8 +369,19 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
             forged.verify_issued()
         self.assertEqual(raised.exception.code, "card11_replica_validation_forged")
 
-    def test_private_issuer_rejects_human_role_and_bad_names(self) -> None:
-        base = self.parent / "human-role-rejection"
+        retired = valid.to_mapping(include_digest=False)
+        retired["schema_version"] = (
+            "mathematical_research.card11_replica_set_validation.v1"
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported Card11 replica-set"):
+            replace(
+                valid,
+                document=retired,
+                digest_sha256=_sha256(canonical_json_bytes(retired)),
+            )
+
+    def test_private_issuer_rejects_owner_role_and_bad_names(self) -> None:
+        base = self.parent / "owner-role-rejection"
         base.mkdir()
         self.bases = (*self.bases, base)
         with patch("research_core.card11_qualification._verify_clean_worktree"):
@@ -372,14 +390,14 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
                 source_commit=self.source_binding.source_commit,
                 disposable_base=base,
                 principal_attestation=self.principal,
-                operation_id="card11.human.private-issuer-rejection",
-                execution_role="human_boundary_dry_run",
+                operation_id="card11.owner.private-issuer-rejection",
+                execution_role="owner_boundary_dry_run",
             )
         with self.assertRaises(Card11ActivationError) as raised:
             _issue_card11_activation_permit(
                 plan=plan,
                 principal_attestation_digest=self.principal.sha256,
-                approval_capability_digest=_sha256(b"not-human-proof"),
+                approval_capability_digest=_sha256(b"not-owner-proof"),
                 approval_checkpoint_ref="approval-checkpoint:software-test:wrong-role",
                 permit_id="permit.software-test.wrong-role",
             )
@@ -398,10 +416,10 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
             bad_name.exception.code, "card11_software_authority_name_invalid"
         )
 
-    def test_public_human_authorizer_consumes_checkpoint_and_issues_human_permit(
+    def test_public_owner_authorizer_consumes_checkpoint_and_issues_owner_permit(
         self,
     ) -> None:
-        base = self.parent / "human-authorizer-success"
+        base = self.parent / "owner-authorizer-success"
         base.mkdir()
         self.bases = (*self.bases, base)
         with patch("research_core.card11_qualification._verify_clean_worktree"):
@@ -410,19 +428,19 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
                 source_commit=self.source_binding.source_commit,
                 disposable_base=base,
                 principal_attestation=self.principal,
-                operation_id="card11.human.authorizer-success",
-                execution_role="human_boundary_dry_run",
+                operation_id="card11.owner.authorizer-success",
+                execution_role="owner_boundary_dry_run",
             )
         subject = ApprovalPacketSubject(
             packet_sha256=plan.document["approval_packet_digest"],
             source_commit=plan.document["source_commit"],
             host_principal_ref=f"principal-attestation:{self.principal.sha256}",
             expires_at=plan.document["expires_at"],
-            nonce="card11-human-auth-nonce",
+            nonce="card11-owner-auth-nonce",
         )
         client = ApprovalBrokerClient("http://127.0.0.1:4010", "test-secret")
         capability_id = "feedface-2106-17b5-12fa-012e424b5ceb"
-        request_id = "card11-human-auth-request"
+        request_id = "card11-owner-auth-request"
         token = f"wcap1.{capability_id}.{'A' * 43}"
 
         def descriptor(state: str, consumed_at: str | None) -> dict[str, object]:
@@ -458,17 +476,17 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
                 approval_client=client,
                 approval_capability=capability,
                 approval_subject=subject,
-                permit_id="permit.card11-human-authorizer-success",
+                permit_id="permit.card11-owner-authorizer-success",
             )
         permit.verify_issued()
         self.assertTrue(capability.consumed)
-        self.assertEqual(permit.actor_role, "local_human_operator")
+        self.assertEqual(permit.actor_role, "local_owner_operator")
         self.assertFalse(permit.permit_id.startswith("permit.software-test."))
 
-    def test_preauthorized_human_authorizer_consumes_one_strict_descendant(
+    def test_preauthorized_owner_authorizer_consumes_one_strict_descendant(
         self,
     ) -> None:
-        base = self.parent / "human-preauthorized-authorizer-success"
+        base = self.parent / "owner-preauthorized-authorizer-success"
         base.mkdir()
         self.bases = (*self.bases, base)
         with patch("research_core.card11_qualification._verify_clean_worktree"):
@@ -478,7 +496,7 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
                     source_commit=self.source_binding.source_commit,
                     disposable_base=base,
                     principal_attestation=self.principal,
-                    authorization_id="card11-preauthorization-human-test",
+                    authorization_id="card11-preauthorization-owner-test",
                     validity_minutes=120,
                 )
             )
@@ -487,8 +505,8 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
                 source_commit=self.source_binding.source_commit,
                 disposable_base=base,
                 principal_attestation=self.principal,
-                operation_id="card11.human.preauthorized-authorizer-success",
-                execution_role="human_boundary_dry_run",
+                operation_id="card11.owner.preauthorized-authorizer-success",
+                execution_role="owner_boundary_dry_run",
             )
         self.assertEqual(parent_paths, paths)
         parent_subject = Card11PreauthorizationSubject(
@@ -496,14 +514,14 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
             source_commit=plan.document["source_commit"],
             host_principal_ref=parent.document["principal_ref"],
             expires_at=parent.document["expires_at"],
-            nonce="card11-parent-human-auth-nonce",
+            nonce="card11-parent-owner-auth-nonce",
         )
         subject = ApprovalPacketSubject(
             packet_sha256=plan.document["approval_packet_digest"],
             source_commit=plan.document["source_commit"],
             host_principal_ref=f"principal-attestation:{self.principal.sha256}",
             expires_at=plan.document["expires_at"],
-            nonce="card11-human-descendant-auth-nonce",
+            nonce="card11-owner-descendant-auth-nonce",
         )
         math_proof = build_card11_qualification_descendant_proof(
             parent=parent,
@@ -522,7 +540,7 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
             Card11ActivationError, "not issued by the live Math builder"
         ):
             reconstructed_math_proof.verify_issued()
-        request_id = "approval.card11-human-preauthorization-test"
+        request_id = "approval.card11-owner-preauthorization-test"
         workstation_proof = Card11DescendantProof(
             parent_request_id=request_id,
             parent_envelope_sha256=parent.digest_sha256,
@@ -592,7 +610,7 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
                     approval_subject=subject,
                     math_descendant_proof=reconstructed_math_proof,
                     workstation_descendant_proof=workstation_proof,
-                    permit_id="permit.card11-human-reconstructed-proof",
+                    permit_id="permit.card11-owner-reconstructed-proof",
                 )
             self.assertFalse(capability.consumed)
             self.assertFalse(paths.workspace.root.exists())
@@ -615,7 +633,7 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
                     approval_subject=subject,
                     math_descendant_proof=math_proof,
                     workstation_descendant_proof=workstation_proof,
-                    permit_id="permit.card11-human-wrong-parent",
+                    permit_id="permit.card11-owner-wrong-parent",
                 )
             self.assertFalse(capability.consumed)
             self.assertFalse(paths.workspace.root.exists())
@@ -736,7 +754,7 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
                         approval_subject=subject,
                         math_descendant_proof=math_proof,
                         workstation_descendant_proof=case_projection,
-                        permit_id=f"permit.card11-human-{label}-tamper",
+                        permit_id=f"permit.card11-owner-{label}-tamper",
                     )
                 self.assertFalse(capability.consumed)
                 self.assertFalse(paths.workspace.root.exists())
@@ -752,11 +770,11 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
                 approval_subject=subject,
                 math_descendant_proof=math_proof,
                 workstation_descendant_proof=workstation_proof,
-                permit_id="permit.card11-human-preauthorized-authorizer-success",
+                permit_id="permit.card11-owner-preauthorized-authorizer-success",
             )
         permit.verify_issued()
         self.assertTrue(capability.consumed)
-        self.assertEqual(permit.actor_role, "local_human_operator")
+        self.assertEqual(permit.actor_role, "local_owner_operator")
         with self.assertRaisesRegex(Exception, "already consumed"):
             authorize_card11_preauthorized_disposable_qualification(
                 parent=parent,
@@ -768,7 +786,7 @@ class Card11ReplicaQualificationTests(unittest.TestCase):
                 approval_subject=subject,
                 math_descendant_proof=math_proof,
                 workstation_descendant_proof=workstation_proof,
-                permit_id="permit.card11-human-preauthorized-replay",
+                permit_id="permit.card11-owner-preauthorized-replay",
             )
 
     def test_preregistration_persists_external_journal_before_effect(self) -> None:

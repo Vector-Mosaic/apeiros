@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from .canonical_snapshot import (
     load_legacy_campaign_snapshot,
@@ -489,7 +489,7 @@ def build_strategy_workbench_view(
             raise _SnapshotAuthorityError(failure)
         document = workbench.document
         payload = {
-            "status": "synthetic_qualification_only",
+            "status": "proof_neutral_workbench",
             "branches": document.get("branches", ()),
             "strategies": document.get("strategies", ()),
             "contexts": document.get("contexts", ()),
@@ -582,7 +582,7 @@ def build_compact_current_view(
     ):
         next_actions.append("perform an independent construction-eligibility review")
     if not next_actions:
-        next_actions.append("retain proof-neutral qualification state")
+        next_actions.append("continue proof-neutral research")
     payload = {
         "project": {
             "id": state["project"]["id"],
@@ -605,7 +605,7 @@ def build_compact_current_view(
             "dag_edge_count": len(state["dag"]["edges"]),
         },
         "strategy": {
-            "workbench_status": "synthetic_qualification_only" if workbench_document else "not_activated",
+            "workbench_status": "proof_neutral_workbench" if workbench_document else "not_activated",
             "canonical_effect": "none",
             "branches": branches,
             "strategies": strategies,

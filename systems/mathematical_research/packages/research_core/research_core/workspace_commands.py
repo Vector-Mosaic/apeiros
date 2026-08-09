@@ -151,7 +151,7 @@ def _reject_forbidden_semantics(value: Any, *, path: str = "payload") -> None:
 
 
 class OperatorRole(str, Enum):
-    HUMAN_OWNER = "human_owner"
+    OWNER = "owner"
     SECURITY_REVIEWER = "security_reviewer"
     MISSION_COORDINATOR = "mission_coordinator"
 
@@ -175,7 +175,7 @@ class AuthenticatedPrincipal:
         if len(set(self.permitted_kinds)) != len(self.permitted_kinds):
             raise ValueError("principal command permissions cannot contain duplicates")
         role_ceiling = {
-            OperatorRole.HUMAN_OWNER: frozenset(CommandKind),
+            OperatorRole.OWNER: frozenset(CommandKind),
             OperatorRole.SECURITY_REVIEWER: frozenset(
                 {
                     CommandKind.READ_NOW,
@@ -310,7 +310,7 @@ class OperatorStateSnapshot:
             "control_revision",
             "mode",
             "parent_authorization_id",
-            "human_approval_ref",
+            "authority_source_ref",
             "allowed_program_ids",
             "allowed_branch_ids",
             "allowed_actions",
@@ -852,7 +852,7 @@ def validate_operator_command(
 class AlertSummaryCode(str, Enum):
     CANDIDATE_REVIEW_REQUIRED = "candidate_review_required"
     INTEGRITY_RECONCILIATION_REQUIRED = "integrity_reconciliation_required"
-    HUMAN_OPTION_REQUIRED = "human_option_required"
+    OWNER_DECISION_REQUIRED = "owner_decision_required"
     RESEARCH_UPDATE_AVAILABLE = "research_update_available"
     DIAGNOSTIC_RECORDED = "diagnostic_recorded"
 
@@ -1061,7 +1061,7 @@ def prepare_alert_bundle(event: AlertEvent, *, dependency_scope: Iterable[str] =
     expected_summary = {
         AlertClass.A1: AlertSummaryCode.CANDIDATE_REVIEW_REQUIRED,
         AlertClass.A2: AlertSummaryCode.INTEGRITY_RECONCILIATION_REQUIRED,
-        AlertClass.B: AlertSummaryCode.HUMAN_OPTION_REQUIRED,
+        AlertClass.B: AlertSummaryCode.OWNER_DECISION_REQUIRED,
         AlertClass.C: AlertSummaryCode.RESEARCH_UPDATE_AVAILABLE,
         AlertClass.D: AlertSummaryCode.DIAGNOSTIC_RECORDED,
     }[event.alert_class]

@@ -11,11 +11,11 @@ from systems.workstation_control.packages.research_attempt_adapter import (
     CodexExecProvider,
     ContractError,
     EnforcementLevel,
+    ExecutionPolicyRequirements,
     LaunchRequest,
     NetworkPolicy,
     ProviderRequest,
     ProviderState,
-    QualificationScope,
     ResourceEnforcementReport,
     ResourceRequest,
     SandboxPolicy,
@@ -71,20 +71,30 @@ class CodexExecProviderTests(unittest.TestCase):
         self.prompt.write_text("bounded prompt\n", encoding="utf-8")
         self.output = self.root / "output"
         self.intent = AttemptIntent(
-            intent_id="intent.codex",
+            intent_id="intent.codex.work-unit-a",
             intent_digest=_digest("1"),
-            configuration_digest=_digest("2"),
-            manifest_digest=_digest("3"),
-            case_id="case-codex",
-            case_digest=_digest("4"),
-            arm_id="arm-codex",
-            arm_digest=_digest("5"),
-            coordination_epoch="coord-1",
-            coordination_epoch_digest=_digest("6"),
-            authorization_epoch="auth-1",
-            authorization_digest=_digest("7"),
-            source_commit="8" * 40,
-            source_digest=_digest("9"),
+            project_id="project-codex",
+            project_digest=_digest("2"),
+            mission_id="mission-codex",
+            mission_digest=_digest("3"),
+            branch_id="branch-codex",
+            branch_digest=_digest("4"),
+            strategy_id="strategy-codex",
+            strategy_digest=_digest("5"),
+            session_id="session-codex",
+            session_digest=_digest("6"),
+            context_id="context-codex",
+            context_digest=_digest("7"),
+            semantic_work_unit_id="work-unit-codex",
+            semantic_work_unit_digest=_digest("8"),
+            configuration_id="configuration-codex",
+            configuration_digest=_digest("9"),
+            coordination_id="coordination-codex",
+            coordination_digest=_digest("a"),
+            authorization_id="authorization-codex",
+            authorization_digest=_digest("b"),
+            source_commit="c" * 40,
+            source_digest=_digest("d"),
             provider_id="codex_exec",
             provider_profile="codex-provider.v1",
             model_profile="gpt-test-frozen",
@@ -100,7 +110,12 @@ class CodexExecProviderTests(unittest.TestCase):
             network_policy=NetworkPolicy.DENIED,
             network_allowlist=(),
             cancellation_policy=CancellationPolicy(),
-            qualification_scope=QualificationScope.NONSECRET,
+            execution_policy_requirements=ExecutionPolicyRequirements(
+                resource_minimum=EnforcementLevel.UNSUPPORTED,
+                tool_minimum=EnforcementLevel.UNSUPPORTED,
+                network_minimum=EnforcementLevel.UNSUPPORTED,
+                sandbox_minimum=EnforcementLevel.HARD,
+            ),
             working_directory=str(self.work),
             prompt_path=str(self.prompt),
             prompt_digest=sha256_file(self.prompt),
@@ -138,7 +153,7 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertEqual(argv[output + 1], str(self.output / "final-message.txt"))
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
 
-    def test_enforcement_report_is_honest_and_not_restricted_ready(self) -> None:
+    def test_enforcement_report_is_honest_and_meets_explicit_minima(self) -> None:
         provider = CodexExecProvider(executable="codex-test", environment={})
         report = provider.enforcement_report(self.intent)
         self.assertEqual(report.vcpu, EnforcementLevel.UNSUPPORTED)
@@ -149,7 +164,7 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertEqual(report.tool_policy, EnforcementLevel.UNSUPPORTED)
         self.assertEqual(report.network_policy, EnforcementLevel.UNSUPPORTED)
         self.assertTrue(report.sandbox_enforced)
-        self.assertFalse(report.hard_qualification_ready)
+        self.assertTrue(self.intent.execution_policy_requirements.is_satisfied_by(report))
 
     def test_enforcement_report_rejects_untyped_levels(self) -> None:
         with self.assertRaises(ContractError) as raised:

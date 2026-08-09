@@ -94,6 +94,7 @@ from research_core.workspace_store import (  # noqa: E402
     _PreparedAuxiliary,
     _attempt_auxiliary_projection,
     _issue_revision_command_authority,
+    validate_atomic_session_creation_against_research_control,
 )
 from research_core.workspace_recovery import TakeoverPermit  # noqa: E402
 from research_core.workspace_commands import (  # noqa: E402
@@ -1957,6 +1958,10 @@ class WorkspaceStoreTests(unittest.TestCase):
 
     def test_parallel_ceiling_reservations_have_one_atomic_winner(self) -> None:
         base_document = mission_bundle_document()
+        base_document["project_id"] = self.store.project_id
+        for collection in ("authorizations", "missions", "branches"):
+            for record in base_document[collection]:
+                record["project_id"] = self.store.project_id
         base_document["contexts"] = []
         base_document["sessions"] = []
         base_document["reservations"] = []
@@ -2021,6 +2026,8 @@ class WorkspaceStoreTests(unittest.TestCase):
         commands = []
         for suffix in ("a", "b"):
             session, context = session_and_context()
+            session["project_id"] = self.store.project_id
+            context["project_id"] = self.store.project_id
             session.update(
                 {
                     "session_id": f"session.{suffix}",
@@ -2052,11 +2059,25 @@ class WorkspaceStoreTests(unittest.TestCase):
             )
             self.assertTrue(after_result.ok, after_result.failure)
             after = after_result.value
+            control_snapshot = self.store.read_research_control_snapshot()
+            control_bound = validate_atomic_session_creation_against_research_control(
+                creation_payload,
+                existing=base,
+                control_snapshot=control_snapshot,
+            )
+            self.assertTrue(control_bound.ok, control_bound.failure)
             issued = issue_mission_state_transition(
                 base,
                 after,
                 transition_kind=MissionTransitionKind.CREATE_PLANNED_SESSION,
-                parameters={"creation": creation_payload},
+                parameters={
+                    "creation": creation_payload,
+                    "research_control_snapshot_sha256": control_snapshot.digest_sha256,
+                    "research_control_projection_sha256": (
+                        control_snapshot.projection.digest_sha256
+                    ),
+                },
+                research_control_snapshot=control_snapshot,
             )
             self.assertTrue(issued.ok, issued.failure)
             certificate = issued.value
@@ -3690,6 +3711,7 @@ class WorkspaceStoreTests(unittest.TestCase):
                     "session_revision": intent.document["session_revision"],
                     "envelope_digest": intent.digest_sha256,
                     "envelope_json": deep_thaw(intent.document),
+                    "lifecycle": "inactive",
                 },
             ),
             AuxiliaryWrite(
@@ -3730,6 +3752,7 @@ class WorkspaceStoreTests(unittest.TestCase):
                     "attempt_id": attempt.document["attempt_id"],
                     "envelope_digest": attempt.digest_sha256,
                     "envelope_json": deep_thaw(attempt.document),
+                    "lifecycle": "inactive",
                 },
             ),
             AuxiliaryWrite(

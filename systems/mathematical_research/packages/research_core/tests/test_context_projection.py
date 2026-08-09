@@ -363,7 +363,7 @@ class ContextProjectionTests(unittest.TestCase):
         )
         self.assertEqual(
             calibration.measurement_ledger["comprehension"]["status"],
-            "unmeasured_requires_human_review",
+            "unmeasured",
         )
         self.assertEqual(
             set(calibration.prospective_outcomes),

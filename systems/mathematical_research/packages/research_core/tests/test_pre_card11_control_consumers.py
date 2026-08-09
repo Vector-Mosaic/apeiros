@@ -62,8 +62,8 @@ from research_core.workspace_store import (  # noqa: E402
     validate_atomic_session_creation_against_research_control,
 )
 from research_core_test_support import (  # noqa: E402
-    mission_bundle_v3_document,
-    mission_support_bundle_v3_document,
+    mission_bundle_document,
+    mission_support_bundle_document,
 )
 
 
@@ -212,7 +212,7 @@ class PreCard11ControlConsumerTests(unittest.TestCase):
         }
 
     def test_store_operator_attempt_and_recovery_share_one_projection(self) -> None:
-        store, _lease, bundle = self._seed(mission_bundle_v3_document())
+        store, _lease, bundle = self._seed(mission_bundle_document())
         snapshot = store.read_research_control_snapshot()
         snapshot.verify_issued()
         projection_sha256 = snapshot.projection.digest_sha256
@@ -281,7 +281,7 @@ class PreCard11ControlConsumerTests(unittest.TestCase):
             )
 
     def test_mission_support_is_admitted_without_branch_ownership(self) -> None:
-        store, _lease, bundle = self._seed(mission_support_bundle_v3_document())
+        store, _lease, bundle = self._seed(mission_support_bundle_document())
         snapshot = store.read_research_control_snapshot()
         admission = validate_inactive_attempt_admission(
             session_id="session.1",
@@ -290,10 +290,10 @@ class PreCard11ControlConsumerTests(unittest.TestCase):
         )
         self.assertTrue(admission.ok, admission.failure)
         self.assertEqual(admission.value.topology, "mission_support")
-        self.assertEqual(admission.value.session_function, "qualification")
+        self.assertEqual(admission.value.session_function, "source_work")
 
     def test_v3_atomic_transition_requires_exact_store_control_binding(self) -> None:
-        document = mission_bundle_v3_document()
+        document = mission_bundle_document()
         for authorization in document["authorizations"]:
             authorization["resource_ceilings"]["session_count"] = 3
         store, _lease, before = self._seed(document)
@@ -356,7 +356,7 @@ class PreCard11ControlConsumerTests(unittest.TestCase):
         self.assertEqual(wrong_digest.failure.code, "mission_transition_invalid")
 
     def test_canonical_rebind_marks_context_stale(self) -> None:
-        document = mission_bundle_v3_document()
+        document = mission_bundle_document()
         for record in (document["sessions"][0], document["contexts"][0]):
             record["canonical_baseline_sha256"] = "b" * 64
         document["sessions"][0]["planned_session_digest"] = session_plan_digest(
@@ -713,7 +713,7 @@ class PreCard11ControlConsumerTests(unittest.TestCase):
             "research_core.workspace_store._validate_resolution_relation_endpoints",
             wraps=_validate_resolution_relation_endpoints,
         ) as validator:
-            self._seed(mission_bundle_v3_document())
+            self._seed(mission_bundle_document())
         validator.assert_called_once()
 
 

@@ -47,7 +47,7 @@ def context(
         bound = {
             "project": "project@1",
             "mission": "mission:M1@1",
-            "support_function": "qualification",
+            "support_function": "validation",
         }
     current = dict(bound)
     if stale_key is not None:
@@ -88,7 +88,7 @@ def support_session(
     session_id: str = "session:support",
     *,
     context_id: str = "context:support",
-    session_function: str = "qualification",
+    session_function: str = "validation",
     requirement_id: str | None = None,
     lifecycle: str = "planned",
 ) -> dict[str, object]:
@@ -480,7 +480,7 @@ class ResearchControlTests(unittest.TestCase):
                 "mission_id": "mission:M1",
                 "session_id": None,
                 "status": "released",
-                "reason": "independent human review completed",
+                "reason": "independent validation completed",
             }
         ]
 

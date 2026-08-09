@@ -36,7 +36,7 @@ class SourceVerifier(Protocol):
 
 
 class FakeSourceVerifier:
-    """Injected verifier for deterministic tests and nonsecret software drills."""
+    """Injected verifier for deterministic tests without provider-side Git effects."""
 
     def __init__(self, *, reject: bool = False) -> None:
         self.reject = reject

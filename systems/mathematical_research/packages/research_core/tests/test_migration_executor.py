@@ -457,9 +457,30 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 for statement in _iter_statements(load_migrations()[0].sql)
                 if statement.startswith("CREATE TABLE evidence_relation ")
             )
+            baseline_table_ddl = {
+                table_name: next(
+                    statement
+                    for statement in _iter_statements(load_migrations()[0].sql)
+                    if statement.startswith(f"CREATE TABLE {table_name} ")
+                )
+                for table_name in (
+                    "session_settlement",
+                    "outbox_intent",
+                    "inbox_receipt",
+                )
+            }
             connection.execute("BEGIN EXCLUSIVE")
-            connection.execute("DROP TABLE card13_lifecycle_transition")
-            connection.execute("DROP TABLE card13_shadow_qualification_binding")
+            connection.execute("DROP TABLE attempt_evidence_binding")
+            connection.execute("DROP TABLE session_attempt_binding")
+            connection.execute("DROP TABLE session_settlement")
+            connection.execute("DROP TABLE outbox_intent")
+            connection.execute("DROP TABLE inbox_receipt")
+            for table_name in (
+                "session_settlement",
+                "outbox_intent",
+                "inbox_receipt",
+            ):
+                connection.execute(baseline_table_ddl[table_name])
             connection.execute("DROP TABLE card11_campaign_observation")
             connection.execute("DROP TABLE card11_activation_binding")
             connection.execute("DROP TABLE card11_activation_record")

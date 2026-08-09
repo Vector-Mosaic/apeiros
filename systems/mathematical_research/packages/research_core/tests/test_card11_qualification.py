@@ -136,7 +136,7 @@ class Card11QualificationTests(unittest.TestCase):
         )
         return plan, paths, preview, permit, preregistration
 
-    def _parent_and_human_child(self):
+    def _parent_and_owner_child(self):
         parent_issued_at = datetime.fromisoformat(
             self.principal.issued_at.replace("Z", "+00:00")
         )
@@ -173,7 +173,7 @@ class Card11QualificationTests(unittest.TestCase):
                 principal_attestation=child_principal,
                 operation_id="card11-qualification-preauthorized-test",
                 validity_minutes=30,
-                execution_role="human_boundary_dry_run",
+                execution_role="owner_boundary_dry_run",
             )
         self.assertEqual(parent_paths, paths)
         subject = {
@@ -191,7 +191,7 @@ class Card11QualificationTests(unittest.TestCase):
     def test_upfront_parent_is_finite_stable_identity_bound_and_non_executable(
         self,
     ) -> None:
-        parent, plan, paths, subject, child_principal = self._parent_and_human_child()
+        parent, plan, paths, subject, child_principal = self._parent_and_owner_child()
         document = parent.document
         self.assertEqual(document["approval_mode"], "planned_upfront_once")
         self.assertEqual(document["allowed_effect"]["maximum_child_operations"], 1)
@@ -223,7 +223,7 @@ class Card11QualificationTests(unittest.TestCase):
         self.assertFalse(proof.document["c11_h_authorized"])
 
     def test_descendant_rejects_equality_widening_and_stale_source(self) -> None:
-        parent, plan, paths, subject, child_principal = self._parent_and_human_child()
+        parent, plan, paths, subject, child_principal = self._parent_and_owner_child()
         proof = build_card11_qualification_descendant_proof(
             parent=parent,
             plan=plan,
@@ -265,7 +265,7 @@ class Card11QualificationTests(unittest.TestCase):
     def test_descendant_rejects_wrong_principal_actor_root_expiry_and_c11_h(
         self,
     ) -> None:
-        parent, plan, paths, subject, child_principal = self._parent_and_human_child()
+        parent, plan, paths, subject, child_principal = self._parent_and_owner_child()
         wrong_principal = _issue_principal_attestation(
             {
                 "host_name": self.principal.host_name,
@@ -304,7 +304,7 @@ class Card11QualificationTests(unittest.TestCase):
                 principal_attestation=child_principal,
                 operation_id="card11-qualification-wrong-root",
                 validity_minutes=30,
-                execution_role="human_boundary_dry_run",
+                execution_role="owner_boundary_dry_run",
             )
         with self.assertRaisesRegex(Exception, "path or physical identity differs"):
             build_card11_qualification_descendant_proof(
@@ -371,6 +371,18 @@ class Card11QualificationTests(unittest.TestCase):
         self.assertEqual(result.operation_id, operation_id)
         self.assertEqual(result.activation_plan_digest, plan.digest_sha256)
         self.assertEqual(
+            plan.document["schema_version"],
+            "mathematical_research.card11_activation_plan.v2",
+        )
+        self.assertEqual(
+            preview["schema_version"],
+            "mathematical_research.card11_review_envelope.v2",
+        )
+        self.assertEqual(
+            preview["review_packet"]["schema_version"],
+            "mathematical_research.card11_pre_activation_packet.v2",
+        )
+        self.assertEqual(
             preview["review_packet"]["live_activation_authorized"], False
         )
         self.assertEqual(
@@ -388,13 +400,18 @@ class Card11QualificationTests(unittest.TestCase):
             set(preview["review_packet"]["process_configuration"]["findings"]),
             {
                 "protocol_validity",
-                "custody_and_exposure",
-                "historical_regression",
-                "blinded_capability",
-                "matched_arm_interpretation",
                 "hard_safety",
-                "live_bootstrap_utility",
                 "unresolved_objection",
+            },
+        )
+        self.assertEqual(
+            preview["review_packet"]["verification_and_readback"],
+            {
+                "exact_source_precheck": "required_before_authorization",
+                "fresh_principal_attestation": "required_before_effect",
+                "fresh_disposable_root_resolution": "required_before_effect",
+                "post_closeout_source_recapture": "required",
+                "retained_readback": "required",
             },
         )
         self.assertEqual(
@@ -628,6 +645,11 @@ class Card11QualificationTests(unittest.TestCase):
             ValueError, "review resources differ from the plan"
         ):
             Card11ActivationPlan.from_document(tampered)
+
+        retired = plan.to_mapping(include_digest=False)
+        retired["schema_version"] = "mathematical_research.card11_activation_plan.v1"
+        with self.assertRaisesRegex(ValueError, "unsupported Card11 activation-plan schema"):
+            Card11ActivationPlan.from_document(retired)
 
 
 if __name__ == "__main__":

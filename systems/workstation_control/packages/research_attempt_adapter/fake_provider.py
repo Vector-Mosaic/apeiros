@@ -28,6 +28,7 @@ class FakeProviderBackend:
     on_launch: Callable[[LaunchRequest], None] | None = None
     hard_resource_enforcement: bool = True
     hard_execution_policy_enforcement: bool = True
+    sandbox_enforced: bool = True
 
 
 class FakeAttemptProvider:
@@ -69,7 +70,7 @@ class FakeAttemptProvider:
             tool_policy=policy_level,
             network_policy=policy_level,
             sandbox_policy=intent.sandbox_policy,
-            sandbox_enforced=True,
+            sandbox_enforced=self.backend.sandbox_enforced,
         )
 
     def launch(self, request: LaunchRequest) -> ProviderObservation:

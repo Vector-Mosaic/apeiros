@@ -131,7 +131,7 @@ class AdmissionPreparationTests(unittest.TestCase):
             )
         )
 
-    def test_mission_cannot_decide_and_full_rh_requires_human_boundary(self) -> None:
+    def test_mission_cannot_decide_and_admission_authority_is_independent(self) -> None:
         document = case_document()
         document["decision_authority_kind"] = "mission"
         result = prepare_admission_case(document)
@@ -139,10 +139,10 @@ class AdmissionPreparationTests(unittest.TestCase):
         self.assertEqual(result.failure.code, "admission_authority_violation")
 
         document = case_document()
-        document["human_boundary_ref"] = None
+        document["decision_authority_kind"] = "mission_controller"
         result = prepare_admission_case(document)
         self.assertFalse(result.ok)
-        self.assertEqual(result.failure.code, "admission_case_invalid")
+        self.assertEqual(result.failure.code, "admission_authority_violation")
 
         document = case_document()
         document["review_bindings"][0]["reviewer_ref"]["id"] = document[

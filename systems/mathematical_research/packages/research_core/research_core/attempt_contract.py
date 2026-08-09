@@ -1,7 +1,7 @@
-"""Inactive Session intent and Workstation-owned Attempt result contracts.
+"""Mission Session intent and Workstation-owned Attempt result contracts.
 
 The records here are transport-independent, proof-neutral value objects.  They
-do not enqueue, lease, launch, cancel, retry, or settle provider work.  Concrete
+do not themselves enqueue, launch, cancel, retry, or settle provider work.  Concrete
 Attempt lifecycle and raw telemetry remain owned by Workstation Control.
 """
 
@@ -10,24 +10,41 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
-from .mission_model import MissionBundle
+from .mission_model import MISSION_MODEL_SCHEMA_VERSION, MissionBundle, session_plan_digest
 from .research_model import OperationFailure, OperationResult, deep_freeze, deep_thaw
 from .validator import _schema_violations
 
 
-SESSION_EXECUTION_INTENT_SCHEMA_REPO_PATH = (
+LEGACY_SESSION_EXECUTION_INTENT_SCHEMA_REPO_PATH = (
     "systems/mathematical_research/contracts/schemas/"
     "research_session_execution_intent.schema.json"
 )
-ATTEMPT_RESULT_ENVELOPE_SCHEMA_REPO_PATH = (
+SESSION_EXECUTION_INTENT_V3_SCHEMA_REPO_PATH = (
+    "systems/mathematical_research/contracts/schemas/"
+    "research_session_execution_intent.v3.schema.json"
+)
+LEGACY_ATTEMPT_RESULT_ENVELOPE_SCHEMA_REPO_PATH = (
     "systems/mathematical_research/contracts/schemas/"
     "research_attempt_result_envelope.schema.json"
+)
+ATTEMPT_RESULT_ENVELOPE_V3_SCHEMA_REPO_PATH = (
+    "systems/mathematical_research/contracts/schemas/"
+    "research_attempt_result_envelope.v3.schema.json"
+)
+# Historical public constants remain the exact v1 contract locations.  The
+# generic runtime uses the explicit V3 names above.
+SESSION_EXECUTION_INTENT_SCHEMA_REPO_PATH = (
+    LEGACY_SESSION_EXECUTION_INTENT_SCHEMA_REPO_PATH
+)
+ATTEMPT_RESULT_ENVELOPE_SCHEMA_REPO_PATH = (
+    LEGACY_ATTEMPT_RESULT_ENVELOPE_SCHEMA_REPO_PATH
 )
 _SETTLEMENT_TRANSITION_ISSUER_TOKEN = object()
 _SETTLEMENT_TRANSITION_ISSUER_SECRET = os.urandom(32)
@@ -54,6 +71,152 @@ class ResearchAttemptResultEnvelope:
         object.__setattr__(self, "document", deep_freeze(self.document))
         if self.digest_sha256 != _sha256(canonical_json_bytes(self.document)):
             raise ValueError("Attempt result digest does not match its document")
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedAttemptBinding:
+    """Immutable MR reference to one Workstation-persisted prepared Attempt."""
+
+    binding_id: str
+    intent_id: str
+    intent_digest: str
+    project_id: str
+    mission_id: str
+    session_id: str
+    session_revision: int
+    attempt_id: str
+    attempt_chain_id: str
+    attempt_sequence: int
+    fence_id: str
+    fence_digest: str
+    coordination_id: str
+    coordination_digest: str
+    authorization_id: str
+    authorization_digest: str
+    prepared_record_digest: str
+    workstation_journal_schema_version: int = 4
+    workstation_attempt_state: str = "prepared"
+
+    def __post_init__(self) -> None:
+        for label in (
+            "binding_id",
+            "intent_id",
+            "project_id",
+            "mission_id",
+            "session_id",
+            "attempt_id",
+            "attempt_chain_id",
+            "fence_id",
+            "coordination_id",
+            "authorization_id",
+        ):
+            value = getattr(self, label)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{label} must be non-empty")
+        for label in (
+            "intent_digest",
+            "fence_digest",
+            "coordination_digest",
+            "authorization_digest",
+            "prepared_record_digest",
+        ):
+            value = getattr(self, label)
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError(f"{label} must be lowercase SHA-256")
+        if (
+            isinstance(self.session_revision, bool)
+            or self.session_revision < 1
+            or isinstance(self.attempt_sequence, bool)
+            or self.attempt_sequence < 1
+            or self.workstation_journal_schema_version != 4
+            or self.workstation_attempt_state != "prepared"
+        ):
+            raise ValueError("prepared Attempt binding revision/state is invalid")
+
+    def to_mapping(self) -> Mapping[str, Any]:
+        return {
+            "kind": "prepared_attempt_binding",
+            "binding_id": self.binding_id,
+            "intent_id": self.intent_id,
+            "intent_digest": self.intent_digest,
+            "project_id": self.project_id,
+            "mission_id": self.mission_id,
+            "session_id": self.session_id,
+            "session_revision": self.session_revision,
+            "attempt_id": self.attempt_id,
+            "attempt_chain_id": self.attempt_chain_id,
+            "attempt_sequence": self.attempt_sequence,
+            "fence_id": self.fence_id,
+            "fence_digest": self.fence_digest,
+            "coordination_id": self.coordination_id,
+            "coordination_digest": self.coordination_digest,
+            "authorization_id": self.authorization_id,
+            "authorization_digest": self.authorization_digest,
+            "prepared_record_digest": self.prepared_record_digest,
+            "workstation_journal_schema_version": (
+                self.workstation_journal_schema_version
+            ),
+            "workstation_attempt_state": self.workstation_attempt_state,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _sha256(canonical_json_bytes(self.to_mapping()))
+
+
+@dataclass(frozen=True, slots=True)
+class AttemptEvidenceBinding:
+    """Exact ordinary-Evidence closure required before a v3 result can settle."""
+
+    binding_id: str
+    attempt_id: str
+    result_receipt_id: str
+    result_digest: str
+    evidence_id: str
+    evidence_revision: int
+    evidence_payload_digest: str
+    closure_id: str
+    closure_digest: str
+
+    def __post_init__(self) -> None:
+        for label in (
+            "binding_id",
+            "attempt_id",
+            "result_receipt_id",
+            "evidence_id",
+            "closure_id",
+        ):
+            value = getattr(self, label)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{label} must be non-empty")
+        for label in (
+            "result_digest",
+            "evidence_payload_digest",
+            "closure_digest",
+        ):
+            value = getattr(self, label)
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError(f"{label} must be lowercase SHA-256")
+        if isinstance(self.evidence_revision, bool) or self.evidence_revision < 1:
+            raise ValueError("evidence_revision must be positive")
+
+    def to_mapping(self) -> Mapping[str, Any]:
+        return {
+            "kind": "attempt_evidence_binding",
+            "binding_id": self.binding_id,
+            "attempt_id": self.attempt_id,
+            "result_receipt_id": self.result_receipt_id,
+            "result_digest": self.result_digest,
+            "evidence_id": self.evidence_id,
+            "evidence_revision": self.evidence_revision,
+            "evidence_payload_digest": self.evidence_payload_digest,
+            "closure_id": self.closure_id,
+            "closure_digest": self.closure_digest,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _sha256(canonical_json_bytes(self.to_mapping()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,8 +309,72 @@ class ResearchControlAttemptAdmission:
 
 
 @dataclass(frozen=True, slots=True)
+class OperationalAttemptAdmission:
+    """Store-bound operational permission for one launch-eligible Session."""
+
+    project_id: str
+    mission_id: str
+    session_id: str
+    topology: str
+    session_function: str
+    mission_bundle_sha256: str
+    research_control_source_sha256: str
+    research_control_projection_sha256: str
+    launch_authorized: bool = True
+    mathematical_effect: str = "none"
+    _issuer_token: object = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._issuer_token is not _CONTROL_ADMISSION_ISSUER_TOKEN:
+            raise ValueError(
+                "operational Attempt admission must be issued by its validator"
+            )
+        for value in (
+            self.project_id,
+            self.mission_id,
+            self.session_id,
+            self.topology,
+            self.session_function,
+        ):
+            if not isinstance(value, str) or not value:
+                raise ValueError("operational Attempt admission identity is invalid")
+        for digest in (
+            self.mission_bundle_sha256,
+            self.research_control_source_sha256,
+            self.research_control_projection_sha256,
+        ):
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("operational Attempt admission digest is invalid")
+        if not self.launch_authorized or self.mathematical_effect != "none":
+            raise ValueError(
+                "operational Attempt admission is launch-only and proof-neutral"
+            )
+
+    def to_mapping(self) -> Mapping[str, Any]:
+        return {
+            "kind": "operational_attempt_admission",
+            "project_id": self.project_id,
+            "mission_id": self.mission_id,
+            "session_id": self.session_id,
+            "topology": self.topology,
+            "session_function": self.session_function,
+            "mission_bundle_sha256": self.mission_bundle_sha256,
+            "research_control_source_sha256": self.research_control_source_sha256,
+            "research_control_projection_sha256": (
+                self.research_control_projection_sha256
+            ),
+            "launch_authorized": self.launch_authorized,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _sha256(canonical_json_bytes(self.to_mapping()))
+
+
+@dataclass(frozen=True, slots=True)
 class AttemptSettlementTransition:
-    """Module-issued proof of one exact inactive Attempt settlement transition.
+    """Module-issued proof of one exact Attempt-to-Evidence settlement transition.
 
     The transition is not a command and grants no writer, provider, campaign,
     or mathematical authority.  It only binds a validated pre-state to the
@@ -158,6 +385,7 @@ class AttemptSettlementTransition:
     after_mission: MissionBundle
     intent: ResearchSessionExecutionIntent
     result: ResearchAttemptResultEnvelope
+    evidence_binding: AttemptEvidenceBinding | None
     settlement_id: str
     reservation_ids: tuple[str, ...]
     transition_sha256: str
@@ -214,9 +442,32 @@ class AttemptSettlementTransition:
             raise ValueError(
                 "reservation_ids must be a non-empty unique sequence"
             )
-        if self.mathematical_effect != "none" or self.adapter_state != "inactive":
+        expected_adapter_state = (
+            "active" if self.intent.document.get("schema_version") == 3 else "inactive"
+        )
+        if (
+            self.mathematical_effect != "none"
+            or self.adapter_state != expected_adapter_state
+        ):
             raise ValueError(
-                "Attempt settlement transitions remain inactive and proof-neutral"
+                "Attempt settlement transition mode is stale or non-neutral"
+            )
+        if self.intent.document.get("schema_version") == 3:
+            if type(self.evidence_binding) is not AttemptEvidenceBinding:
+                raise ValueError(
+                    "generic Attempt settlement requires an exact Evidence binding"
+                )
+            if (
+                self.evidence_binding.attempt_id
+                != self.result.document["attempt_id"]
+                or self.evidence_binding.result_digest != self.result.digest_sha256
+            ):
+                raise ValueError(
+                    "Attempt Evidence binding does not bind the exact result"
+                )
+        elif self.evidence_binding is not None:
+            raise ValueError(
+                "historical Attempt settlement cannot acquire a generic Evidence binding"
             )
 
     def to_mapping(self) -> Mapping[str, Any]:
@@ -225,6 +476,7 @@ class AttemptSettlementTransition:
             after_mission=self.after_mission,
             intent=self.intent,
             result=self.result,
+            evidence_binding=self.evidence_binding,
             settlement_id=self.settlement_id,
             reservation_ids=self.reservation_ids,
             mathematical_effect=self.mathematical_effect,
@@ -286,6 +538,7 @@ def _settlement_transition_mapping(
     after_mission: MissionBundle,
     intent: ResearchSessionExecutionIntent,
     result: ResearchAttemptResultEnvelope,
+    evidence_binding: AttemptEvidenceBinding | None,
     settlement_id: str,
     reservation_ids: tuple[str, ...],
     mathematical_effect: str,
@@ -297,6 +550,12 @@ def _settlement_transition_mapping(
         "after_mission_sha256": after_mission.digest_sha256,
         "intent_sha256": intent.digest_sha256,
         "result_sha256": result.digest_sha256,
+        "evidence_binding_id": (
+            evidence_binding.binding_id if evidence_binding is not None else None
+        ),
+        "evidence_binding_sha256": (
+            evidence_binding.digest_sha256 if evidence_binding is not None else None
+        ),
         "mission_id": intent.document["mission_id"],
         "session_id": intent.document["session_id"],
         "intent_id": intent.document["intent_id"],
@@ -331,6 +590,174 @@ def session_semantic_intent_digest(document: Mapping[str, Any]) -> str:
         if key != "semantic_intent_sha256"
     }
     return _sha256(canonical_json_bytes(material))
+
+
+def execution_configuration_digest(document: Mapping[str, Any]) -> str:
+    """Digest the complete operational configuration projected to Workstation."""
+
+    keys = (
+        "configuration_id",
+        "source_commit",
+        "source_tree_sha256",
+        "provider_id",
+        "provider_profile",
+        "model_profile",
+        "sandbox_policy",
+        "resource_request",
+        "allowed_tools",
+        "network_policy",
+        "network_allowlist",
+        "cancellation_policy",
+        "execution_policy_requirements",
+        "working_directory",
+        "prompt_path",
+        "prompt_digest",
+        "output_root",
+        "result_schema_version",
+    )
+    return _sha256(
+        canonical_json_bytes({key: deep_thaw(document[key]) for key in keys})
+    )
+
+
+def sealed_artifact_set_digest(
+    artifacts: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """Digest the exact ordered Workstation seal inventory, or none when empty."""
+
+    if not artifacts:
+        return None
+    return _sha256(
+        canonical_json_bytes(
+            {"sealed_artifacts": [deep_thaw(item) for item in artifacts]}
+        )
+    )
+
+
+def execution_policy_requirements_digest(document: Mapping[str, Any]) -> str:
+    """Match the Workstation v1 digest for the frozen enforcement minima."""
+
+    return _sha256(
+        canonical_json_bytes(
+            {
+                "schema": "wc.research_attempt_execution_policy_requirements.v1",
+                **deep_thaw(document["execution_policy_requirements"]),
+            }
+        )
+    )
+
+
+def _schema_path_for_version(
+    document: Mapping[str, Any],
+    *,
+    legacy: str,
+    current: str,
+    contract_name: str,
+) -> tuple[str | None, OperationResult[Any] | None]:
+    version = document.get("schema_version")
+    if version == 1:
+        return legacy, None
+    if version == 3:
+        return current, None
+    return None, _failure(
+        "attempt_contract_version_unsupported",
+        f"{contract_name}.schema_version",
+        "only historical v1 and generic Mission runtime v3 are supported",
+    )
+
+
+def derive_mission_intent_bindings(
+    mission_bundle: MissionBundle,
+    session_id: str,
+) -> OperationResult[Mapping[str, Any]]:
+    """Derive exact generic Workstation identity digests from one Session."""
+
+    if type(mission_bundle) is not MissionBundle:
+        return _failure(
+            "attempt_mission_scope_invalid",
+            "mission_bundle",
+            "requires an exact validated MissionBundle",
+        )
+    document = mission_bundle.document
+    if document.get("schema_version") != MISSION_MODEL_SCHEMA_VERSION:
+        return _failure(
+            "attempt_mission_scope_invalid",
+            "mission_bundle.schema_version",
+            "generic execution requires the current Mission schema",
+        )
+    if not isinstance(session_id, str) or not session_id:
+        return _failure(
+            "attempt_mission_scope_invalid",
+            "session_id",
+            "must be a non-empty Session identity",
+        )
+    sessions = [item for item in document["sessions"] if item["session_id"] == session_id]
+    if len(sessions) != 1:
+        return _failure(
+            "attempt_mission_scope_invalid",
+            "session_id",
+            "does not identify one Session",
+        )
+    session = sessions[0]
+
+    def one(collection: str, key: str, value: str) -> Mapping[str, Any] | None:
+        matches = [item for item in document[collection] if item[key] == value]
+        return matches[0] if len(matches) == 1 else None
+
+    mission = one("missions", "mission_id", str(session["mission_id"]))
+    branch = one("branches", "branch_id", str(session["branch_id"]))
+    strategy = one("strategies", "strategy_id", str(session["strategy_id"]))
+    context = one("contexts", "context_id", str(session["context_id"]))
+    authorization = one(
+        "authorizations", "authorization_id", str(session["authorization_id"])
+    )
+    if any(value is None for value in (mission, branch, strategy, context, authorization)):
+        return _failure(
+            "attempt_mission_scope_invalid",
+            "session_id",
+            "Session topology or authorization is unresolved",
+        )
+    exact = {
+        "project_id": document["project_id"],
+        "project_digest": _sha256(
+            canonical_json_bytes(
+                {
+                    "project_id": document["project_id"],
+                    "coordination_id": document["coordination_epoch"],
+                    "canonical_baseline_sha256": session[
+                        "canonical_baseline_sha256"
+                    ],
+                }
+            )
+        ),
+        "coordination_id": document["coordination_epoch"],
+        "coordination_digest": _sha256(
+            canonical_json_bytes(
+                {
+                    "project_id": document["project_id"],
+                    "coordination_id": document["coordination_epoch"],
+                    "mission_id": session["mission_id"],
+                    "mission_revision": session["mission_revision"],
+                    "control_revision": session["control_revision"],
+                }
+            )
+        ),
+        "mission_id": session["mission_id"],
+        "mission_digest": _sha256(canonical_json_bytes(mission)),
+        "branch_id": session["branch_id"],
+        "branch_digest": _sha256(canonical_json_bytes(branch)),
+        "strategy_id": session["strategy_id"],
+        "strategy_digest": _sha256(canonical_json_bytes(strategy)),
+        "context_id": session["context_id"],
+        "context_digest": _sha256(canonical_json_bytes(context)),
+        "session_id": session["session_id"],
+        "session_digest": session_plan_digest(session),
+        "semantic_work_unit_id": f"session-work.{session['session_id']}",
+        "semantic_work_unit_digest": session_plan_digest(session),
+        "authorization_id": session["authorization_id"],
+        "authorization_digest": _sha256(canonical_json_bytes(authorization)),
+    }
+    return OperationResult(value=deep_freeze(exact))
 
 
 def _failure(code: str, location: str, message: str) -> OperationResult[Any]:
@@ -383,14 +810,26 @@ def _validate_schema(
 def validate_session_execution_intent(
     document: Mapping[str, Any], *, repo_root: Path | str
 ) -> OperationResult[ResearchSessionExecutionIntent]:
-    """Validate a strict inactive intent; this never creates an outbox job."""
+    """Validate one strict historical-v1 or generic Mission-runtime-v3 intent."""
 
     if not isinstance(document, Mapping):
         return _failure("attempt_contract_invalid", "execution_intent", "must be an object")
+    relative, version_failure = _schema_path_for_version(
+        document,
+        legacy=LEGACY_SESSION_EXECUTION_INTENT_SCHEMA_REPO_PATH,
+        current=SESSION_EXECUTION_INTENT_V3_SCHEMA_REPO_PATH,
+        contract_name="execution_intent",
+    )
+    if version_failure is not None or relative is None:
+        return version_failure or _failure(
+            "attempt_contract_version_unsupported",
+            "execution_intent.schema_version",
+            "contract version cannot be resolved",
+        )
     failed = _validate_schema(
         document,
         repo_root=repo_root,
-        relative=SESSION_EXECUTION_INTENT_SCHEMA_REPO_PATH,
+        relative=relative,
         contract_name="execution_intent",
     )
     if failed is not None:
@@ -418,6 +857,16 @@ def validate_session_execution_intent(
             "execution_intent.network_allowlist",
             "allowlisted network policy requires at least one exact destination",
         )
+    if (
+        document["schema_version"] == 3
+        and document["configuration_digest"]
+        != execution_configuration_digest(document)
+    ):
+        return _failure(
+            "attempt_contract_invalid",
+            "execution_intent.configuration_digest",
+            "does not bind the complete operational configuration",
+        )
     expected_semantic_digest = session_semantic_intent_digest(document)
     if document["semantic_intent_sha256"] != expected_semantic_digest:
         return _failure(
@@ -428,7 +877,13 @@ def validate_session_execution_intent(
     material = deep_thaw(document)
     digest = _sha256(canonical_json_bytes(material))
     value = ResearchSessionExecutionIntent(material, digest)
-    return OperationResult(value=value, metrics={"dispatch_authorized": False})
+    return OperationResult(
+        value=value,
+        metrics={
+            "schema_version": int(document["schema_version"]),
+            "generic_runtime_intent": document["schema_version"] == 3,
+        },
+    )
 
 
 def validate_inactive_attempt_admission(
@@ -437,7 +892,7 @@ def validate_inactive_attempt_admission(
     mission_bundle: MissionBundle,
     control_snapshot: object,
 ) -> OperationResult[ResearchControlAttemptAdmission]:
-    """Bind one Mission-v3 Session to the sole shared store projection.
+    """Bind one historical inactive Session to the sole shared store projection.
 
     ``adapter_not_active`` and the Cards-1-to-10 active-Session lifecycle are
     expected inactive boundary reasons.  Every mathematical/control reason
@@ -478,14 +933,14 @@ def validate_inactive_attempt_admission(
         )
     bundle = mission_bundle.document
     if (
-        bundle.get("schema_version") != 3
+        bundle.get("schema_version") != MISSION_MODEL_SCHEMA_VERSION
         or mission_bundle.digest_sha256 != control_snapshot.mission_bundle_sha256
         or bundle.get("project_id") != control_snapshot.project_id
     ):
         return _failure(
             "attempt_control_stale",
             "attempt_admission.mission_bundle",
-            "does not bind the snapshot's exact Mission-v3 source",
+            "does not bind the snapshot's exact current Mission source",
         )
     sessions = [
         item for item in bundle["sessions"] if item["session_id"] == session_id
@@ -550,28 +1005,150 @@ def validate_inactive_attempt_admission(
     )
 
 
+def validate_operational_attempt_admission(
+    *,
+    session_id: str,
+    mission_bundle: MissionBundle,
+    control_snapshot: object,
+) -> OperationResult[OperationalAttemptAdmission]:
+    """Issue launch-only admission from the exact active store projection."""
+
+    from .workspace_store import (
+        ResearchControlStoreSnapshot,
+        WorkspaceIntegrityError,
+    )
+
+    if type(mission_bundle) is not MissionBundle:
+        return _failure(
+            "attempt_control_invalid",
+            "attempt_admission.mission_bundle",
+            "requires an exact MissionBundle",
+        )
+    if type(control_snapshot) is not ResearchControlStoreSnapshot:
+        return _failure(
+            "attempt_control_invalid",
+            "attempt_admission.control_snapshot",
+            "requires an exact store-issued research-control snapshot",
+        )
+    try:
+        control_snapshot.verify_issued()
+    except (TypeError, ValueError, WorkspaceIntegrityError) as exc:
+        return _failure(
+            "attempt_control_invalid",
+            "attempt_admission.control_snapshot",
+            str(exc),
+        )
+    bundle = mission_bundle.document
+    if (
+        bundle.get("schema_version") != MISSION_MODEL_SCHEMA_VERSION
+        or bundle.get("coordination_mode") != "bounded_autonomous_control"
+        or mission_bundle.digest_sha256 != control_snapshot.mission_bundle_sha256
+        or bundle.get("project_id") != control_snapshot.project_id
+    ):
+        return _failure(
+            "attempt_control_stale",
+            "attempt_admission.mission_bundle",
+            "does not bind the snapshot's exact current Mission source",
+        )
+    sessions = [
+        item for item in bundle["sessions"] if item["session_id"] == session_id
+    ]
+    eligibility = [
+        item
+        for item in control_snapshot.projection.payload["session_eligibility"]
+        if item["session_id"] == session_id
+    ]
+    if len(sessions) != 1 or len(eligibility) != 1:
+        return _failure(
+            "attempt_control_invalid",
+            "attempt_admission.session_id",
+            "does not identify one projection-bound Session",
+        )
+    source = control_snapshot.source_snapshot.document
+    launch_control = source.get("launch_control")
+    session = sessions[0]
+    reasons = set(eligibility[0]["ineligibility_reasons"])
+    # The shared projection historically selected planned Sessions.  The
+    # generic execution boundary receives the exact already-activated Session,
+    # so this one lifecycle reason is consumed here; every substantive control
+    # reason remains blocking.
+    if session["lifecycle"] == "active":
+        reasons.discard("session_not_planned")
+    if (
+        not isinstance(launch_control, Mapping)
+        or launch_control.get("adapter_state") != "active"
+        or control_snapshot.projection.payload["ambiguity"]["present"]
+        or reasons
+    ):
+        blocked = sorted(
+            set(reasons)
+            | (
+                set(control_snapshot.projection.payload["zero_launch_reasons"])
+                - {"no_launch_eligible_session"}
+            )
+        )
+        return _failure(
+            "attempt_control_blocked",
+            "attempt_admission.control_snapshot",
+            "Session is not launch-eligible: " + ",".join(blocked),
+        )
+    value = OperationalAttemptAdmission(
+        project_id=control_snapshot.project_id,
+        mission_id=str(session["mission_id"]),
+        session_id=session_id,
+        topology=str(session["topology"]),
+        session_function=str(session["session_function"]),
+        mission_bundle_sha256=mission_bundle.digest_sha256,
+        research_control_source_sha256=(
+            control_snapshot.source_snapshot.digest_sha256
+        ),
+        research_control_projection_sha256=(
+            control_snapshot.projection.digest_sha256
+        ),
+        _issuer_token=_CONTROL_ADMISSION_ISSUER_TOKEN,
+    )
+    return OperationResult(
+        value=value,
+        metrics={
+            "launch_authorized": True,
+            "research_control_projection_sha256": (
+                control_snapshot.projection.digest_sha256
+            ),
+        },
+    )
+
+
 def validate_intent_against_research_control(
     intent: ResearchSessionExecutionIntent,
     mission_bundle: MissionBundle,
     *,
     control_snapshot: object,
 ) -> OperationResult[ResearchSessionExecutionIntent]:
-    """Add the P11-D control binding to the unchanged legacy branch intent."""
+    """Bind an intent to inactive historical or active generic control."""
 
     scoped = validate_intent_against_mission(intent, mission_bundle)
     if not scoped.ok or scoped.value is None:
         return scoped
-    admitted = validate_inactive_attempt_admission(
-        session_id=str(intent.document["session_id"]),
-        mission_bundle=mission_bundle,
-        control_snapshot=control_snapshot,
+    is_v3 = intent.document.get("schema_version") == 3
+    admitted = (
+        validate_operational_attempt_admission(
+            session_id=str(intent.document["session_id"]),
+            mission_bundle=mission_bundle,
+            control_snapshot=control_snapshot,
+        )
+        if is_v3
+        else validate_inactive_attempt_admission(
+            session_id=str(intent.document["session_id"]),
+            mission_bundle=mission_bundle,
+            control_snapshot=control_snapshot,
+        )
     )
     if not admitted.ok:
         return OperationResult(value=None, failure=admitted.failure)
     return OperationResult(
         value=intent,
         metrics={
-            "dispatch_authorized": False,
+            "dispatch_authorized": is_v3,
             "research_control_projection_sha256": (
                 admitted.value.research_control_projection_sha256
             ),
@@ -589,10 +1166,22 @@ def validate_attempt_result_envelope(
 
     if not isinstance(document, Mapping):
         return _failure("attempt_contract_invalid", "attempt_result", "must be an object")
+    relative, version_failure = _schema_path_for_version(
+        document,
+        legacy=LEGACY_ATTEMPT_RESULT_ENVELOPE_SCHEMA_REPO_PATH,
+        current=ATTEMPT_RESULT_ENVELOPE_V3_SCHEMA_REPO_PATH,
+        contract_name="attempt_result",
+    )
+    if version_failure is not None or relative is None:
+        return version_failure or _failure(
+            "attempt_contract_version_unsupported",
+            "attempt_result.schema_version",
+            "contract version cannot be resolved",
+        )
     failed = _validate_schema(
         document,
         repo_root=repo_root,
-        relative=ATTEMPT_RESULT_ENVELOPE_SCHEMA_REPO_PATH,
+        relative=relative,
         contract_name="attempt_result",
     )
     if failed is not None:
@@ -602,7 +1191,13 @@ def validate_attempt_result_envelope(
     if document["terminal"] != (lifecycle in terminal_lifecycles):
         return _failure("attempt_lifecycle_invalid", "attempt_result.terminal", "does not match lifecycle")
     if lifecycle == "unknown":
-        if not document["unknown_effect"] or document["settlement_state"] != "reserved":
+        expected_unknown_state = (
+            "blocked_unknown" if document["schema_version"] == 3 else "reserved"
+        )
+        if (
+            not document["unknown_effect"]
+            or document["settlement_state"] != expected_unknown_state
+        ):
             return _failure("attempt_unknown_blocks", "attempt_result", "unknown outcome must preserve reservation and block semantic settlement")
     elif document["unknown_effect"]:
         return _failure("attempt_lifecycle_invalid", "attempt_result.unknown_effect", "is allowed only for unknown lifecycle")
@@ -611,7 +1206,20 @@ def validate_attempt_result_envelope(
             return _failure("attempt_late_result_invalid", "attempt_result", "late result must be terminal evidence-only")
     elif lifecycle in terminal_lifecycles and document["settlement_state"] != "eligible":
         return _failure("attempt_settlement_invalid", "attempt_result.settlement_state", "on-time terminal result may only be marked eligible for semantic settlement")
-    elif lifecycle in {"planned", "leased", "running", "unknown"} and document["settlement_state"] != "reserved":
+    elif lifecycle in {
+        "planned",
+        "leased",
+        "prepared",
+        "launch_requested",
+        "running",
+        "cancel_requested",
+        "unknown",
+        "fenced",
+    } and document["settlement_state"] not in {
+        "reserved",
+        "evidence_only",
+        "blocked_unknown",
+    }:
         return _failure("attempt_settlement_invalid", "attempt_result.settlement_state", "nonterminal or unknown result must preserve reservation")
     started, started_failure = _timestamp(
         document["started_at"], "attempt_result.started_at", nullable=True
@@ -625,11 +1233,11 @@ def validate_attempt_result_envelope(
         return finished_failure
     output = document["output_artifact_sha256"]
     receipt = document["receipt_sha256"]
-    if lifecycle in {"planned", "leased"} and any(
+    if lifecycle in {"planned", "leased", "prepared"} and any(
         value is not None for value in (started, finished, output, receipt)
     ):
         return _failure("attempt_lifecycle_invalid", "attempt_result", "planned/leased result cannot claim start, finish, output, or receipt")
-    if lifecycle == "running" and (
+    if lifecycle in {"launch_requested", "running", "cancel_requested"} and (
         started is None
         or finished is not None
         or output is not None
@@ -647,9 +1255,62 @@ def validate_attempt_result_envelope(
             return _failure("attempt_timestamp_invalid", "attempt_result.finished_at", "precedes started_at")
         if lifecycle == "succeeded" and output is None:
             return _failure("attempt_lifecycle_invalid", "attempt_result.output_artifact_sha256", "successful result requires output")
+    if document["schema_version"] == 3:
+        artifacts = document["sealed_artifacts"]
+        if document["output_artifact_sha256"] != sealed_artifact_set_digest(
+            artifacts
+        ):
+            return _failure(
+                "attempt_artifact_binding_invalid",
+                "attempt_result.output_artifact_sha256",
+                "does not bind the exact Workstation-sealed artifact inventory",
+            )
+        if lifecycle == "succeeded" and not artifacts:
+            return _failure(
+                "attempt_artifact_binding_invalid",
+                "attempt_result.sealed_artifacts",
+                "successful Attempt requires at least one verified sealed artifact",
+            )
+        if lifecycle == "fenced" and (
+            document["provider_effect"] != "none"
+            or document["settlement_state"] != "evidence_only"
+        ):
+            return _failure(
+                "attempt_lifecycle_invalid",
+                "attempt_result",
+                "fenced Attempt is proof-neutral evidence-only with no provider effect",
+            )
+        expected_provider_effect = (
+            "unknown"
+            if lifecycle == "unknown"
+            else "known_terminal"
+            if lifecycle in terminal_lifecycles
+            else "none"
+        )
+        if document["provider_effect"] != expected_provider_effect:
+            return _failure(
+                "attempt_lifecycle_invalid",
+                "attempt_result.provider_effect",
+                "does not match the observed Workstation lifecycle",
+            )
+        if intent is not None and document[
+            "execution_policy_requirements_sha256"
+        ] != execution_policy_requirements_digest(intent.document):
+            return _failure(
+                "attempt_intent_mismatch",
+                "attempt_result.execution_policy_requirements_sha256",
+                "does not bind the Workstation enforcement minima",
+            )
     if document["attempt_sequence"] == 1:
-        if document["retry_of_attempt_id"] is not None or document["attempt_chain_id"] != document["attempt_id"]:
-            return _failure("attempt_retry_invalid", "attempt_result", "first Attempt must root its own chain with no retry parent")
+        if document["retry_of_attempt_id"] is not None or (
+            document["schema_version"] == 1
+            and document["attempt_chain_id"] != document["attempt_id"]
+        ):
+            return _failure(
+                "attempt_retry_invalid",
+                "attempt_result",
+                "first Attempt must have no retry parent and obey its versioned chain identity",
+            )
     elif document["retry_of_attempt_id"] is None:
         return _failure("attempt_retry_invalid", "attempt_result.retry_of_attempt_id", "retry sequence requires a parent Attempt")
     if intent is not None:
@@ -659,6 +1320,31 @@ def validate_attempt_result_envelope(
             "session_id": expected["session_id"],
             "semantic_intent_sha256": expected["semantic_intent_sha256"],
         }
+        if document["schema_version"] == 3:
+            if expected.get("schema_version") != 3:
+                return _failure(
+                    "attempt_intent_mismatch",
+                    "attempt_result.schema_version",
+                    "v3 result requires a v3 Mission Session intent",
+                )
+            comparisons.update(
+                {
+                    "project_id": expected["project_id"],
+                    "mission_id": expected["mission_id"],
+                    "branch_id": expected["branch_id"],
+                    "strategy_id": expected["strategy_id"],
+                    "context_id": expected["context_id"],
+                    "semantic_work_unit_id": expected["semantic_work_unit_id"],
+                    "configuration_id": expected["configuration_id"],
+                    "coordination_id": expected["coordination_id"],
+                    "coordination_digest": expected["coordination_digest"],
+                    "authorization_id": expected["authorization_id"],
+                    "authorization_digest": expected["authorization_digest"],
+                    "provider_fence_id": expected["provider_fence_id"],
+                    "provider_id": expected["provider_id"],
+                    "input_artifact_sha256": expected["source_tree_sha256"],
+                }
+            )
         for key, value in comparisons.items():
             if document[key] != value:
                 return _failure("attempt_intent_mismatch", f"attempt_result.{key}", "does not match the frozen Session intent")
@@ -675,6 +1361,7 @@ def validate_attempt_result_envelope(
     return OperationResult(
         value=value,
         metrics={
+            "schema_version": int(document["schema_version"]),
             "terminal": document["terminal"],
             "late": document["late"],
             "unknown_effect": document["unknown_effect"],
@@ -724,10 +1411,11 @@ def validate_intent_against_mission(
     *,
     _require_forward_authority: bool = True,
 ) -> OperationResult[ResearchSessionExecutionIntent]:
-    """Prove that an inactive intent is a restrictive projection of Mission authority."""
+    """Prove that an intent is a restrictive projection of Mission authority."""
 
     document = intent.document
     bundle = mission_bundle.document
+    is_v3 = document.get("schema_version") == 3
     missions = [item for item in bundle["missions"] if item["mission_id"] == document["mission_id"]]
     strategies = [item for item in bundle["strategies"] if item["strategy_id"] == document["strategy_id"]]
     branches = [item for item in bundle["branches"] if item["branch_id"] == document["branch_id"]]
@@ -738,6 +1426,19 @@ def validate_intent_against_mission(
     mission, strategy, branch, context, session = (
         missions[0], strategies[0], branches[0], contexts[0], sessions[0]
     )
+    if is_v3:
+        bindings = derive_mission_intent_bindings(
+            mission_bundle, str(document["session_id"])
+        )
+        if not bindings.ok or bindings.value is None:
+            return OperationResult(value=None, failure=bindings.failure)
+        for key, expected in bindings.value.items():
+            if document[key] != expected:
+                return _failure(
+                    "attempt_mission_scope_invalid",
+                    f"execution_intent.{key}",
+                    "does not bind the exact current Mission identity",
+                )
     forward_binding_failed = (
         _require_forward_authority
         and (
@@ -769,11 +1470,14 @@ def validate_intent_against_mission(
             "execution_intent.session_id",
             "Session, Strategy, and Mission do not satisfy the required current or frozen binding",
         )
+    intent_coordination = (
+        document["coordination_id"] if is_v3 else document["coordination_epoch"]
+    )
     if (
         document["project_id"] != bundle["project_id"]
-        or document["coordination_epoch"] != bundle["coordination_epoch"]
+        or intent_coordination != bundle["coordination_epoch"]
         or session["project_id"] != document["project_id"]
-        or session["coordination_epoch"] != document["coordination_epoch"]
+        or session["coordination_epoch"] != intent_coordination
     ):
         return _failure("attempt_mission_scope_invalid", "execution_intent.project_id", "does not bind the exact Session project and coordination epoch")
     revisions = {
@@ -822,7 +1526,11 @@ def validate_intent_against_mission(
         return _failure("attempt_mission_scope_invalid", "execution_intent.requested_action", "exceeds Mission action authority")
     if not set(document["allowed_tools"]).issubset(set(authorization["allowed_tools"])):
         return _failure("attempt_mission_scope_invalid", "execution_intent.allowed_tools", "exceeds Mission tool authority")
-    provider = document["provider_profile"].split(".", 1)[0]
+    provider = (
+        document["provider_id"]
+        if is_v3
+        else document["provider_profile"].split(".", 1)[0]
+    )
     if provider not in authorization["allowed_providers"]:
         return _failure("attempt_mission_scope_invalid", "execution_intent.provider_profile", "exceeds Mission provider authority")
     if document["network_policy"] == "denied":
@@ -832,11 +1540,25 @@ def validate_intent_against_mission(
         return _failure("attempt_mission_scope_invalid", "execution_intent.network_allowlist", "exceeds Mission network authority")
     resource_request = document["resource_request"]
     for key, requested in resource_request.items():
+        if key == "max_output_bytes" and is_v3:
+            disk_ceiling = authorization["resource_ceilings"].get("disk_mb")
+            if (
+                disk_ceiling is None
+                or requested > int(disk_ceiling) * 1024 * 1024
+            ):
+                return _failure(
+                    "attempt_mission_scope_invalid",
+                    "execution_intent.resource_request.max_output_bytes",
+                    "exceeds the authorized disk-byte ceiling",
+                )
+            continue
         ceiling = authorization["resource_ceilings"].get(key)
         if ceiling is None or requested > ceiling:
             return _failure("attempt_mission_scope_invalid", f"execution_intent.resource_request.{key}", "exceeds Mission resource authority")
     required_resources: dict[str, float] = {
-        key: float(value) for key, value in resource_request.items()
+        key: float(value)
+        for key, value in resource_request.items()
+        if key != "max_output_bytes"
     }
     required_resources["vcpu_hours"] = (
         float(resource_request["vcpu"])
@@ -1065,10 +1787,11 @@ def issue_attempt_settlement_transition(
     intent: ResearchSessionExecutionIntent,
     result: ResearchAttemptResultEnvelope,
     *,
+    evidence_binding: AttemptEvidenceBinding | None = None,
     settlement_id: str,
     reservation_ids: Sequence[str],
 ) -> OperationResult[AttemptSettlementTransition]:
-    """Issue proof of the sole allowed inactive Attempt settlement composition.
+    """Issue proof of the sole allowed Attempt settlement composition.
 
     The caller supplies both Mission endpoints, but the post-state is accepted
     only when it is exactly the value independently derived by appending the
@@ -1124,6 +1847,29 @@ def issue_attempt_settlement_transition(
             "attempt_settlement_transition_invalid",
             "settlement_transition.settlement_id",
             "must be a non-empty settlement identity",
+        )
+    is_v3 = intent.document.get("schema_version") == 3
+    if is_v3:
+        if type(evidence_binding) is not AttemptEvidenceBinding:
+            return _failure(
+                "attempt_evidence_binding_required",
+                "settlement_transition.evidence_binding",
+                "generic settlement requires exact ordinary-Evidence materialization",
+            )
+        if (
+            evidence_binding.attempt_id != result.document["attempt_id"]
+            or evidence_binding.result_digest != result.digest_sha256
+        ):
+            return _failure(
+                "attempt_evidence_binding_invalid",
+                "settlement_transition.evidence_binding",
+                "does not bind the exact Workstation result",
+            )
+    elif evidence_binding is not None:
+        return _failure(
+            "attempt_evidence_binding_invalid",
+            "settlement_transition.evidence_binding",
+            "historical v1 settlement has no generic Evidence binding",
         )
     try:
         wanted_reservations = tuple(reservation_ids)
@@ -1205,10 +1951,11 @@ def issue_attempt_settlement_transition(
         after_mission=after_mission,
         intent=intent,
         result=result,
+        evidence_binding=evidence_binding,
         settlement_id=settlement_id,
         reservation_ids=wanted_reservations,
         mathematical_effect="none",
-        adapter_state="inactive",
+        adapter_state="active" if is_v3 else "inactive",
     )
     transition_sha256 = _sha256(canonical_json_bytes(mapping))
     transition = AttemptSettlementTransition(
@@ -1216,16 +1963,18 @@ def issue_attempt_settlement_transition(
         after_mission=after_mission,
         intent=intent,
         result=result,
+        evidence_binding=evidence_binding,
         settlement_id=settlement_id,
         reservation_ids=wanted_reservations,
         transition_sha256=transition_sha256,
+        adapter_state="active" if is_v3 else "inactive",
         _issuer_token=_SETTLEMENT_TRANSITION_ISSUER_TOKEN,
         _issuer_seal=_settlement_transition_seal(mapping, transition_sha256),
     )
     return OperationResult(
         value=transition,
         metrics={
-            "adapter_state": "inactive",
+            "adapter_state": "active" if is_v3 else "inactive",
             "mathematical_effect": "none",
             "settlement_transition_verified": True,
         },
