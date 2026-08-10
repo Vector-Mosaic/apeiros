@@ -73,6 +73,40 @@ several incomplete proof programs and many non-authoritative branches. The
 architecture therefore rejects both a destructive clean-slate rewrite and an
 incremental assumption that every current field or workflow must survive.
 
+### Adaptive executive and subordinate control
+
+The primary or coordinating Codex task is the long-lived logical adaptive
+Mission executive and the normal semantic control surface for Mission
+orchestration. `Long-lived` describes continuity of the logical role across a
+Mission; it does not select a daemon, service, process, restart, or state-handoff
+design.
+
+The coordinating task embodies the autonomous Strategy function. It reads
+current canonical, Mission, Strategy, Context, Session, Candidate, and Evidence
+state; authors or revises non-authoritative Strategy and Context judgments;
+delegates research, criticism, falsification, review, and synthesis assignments
+to Codex workers; interprets their outputs; and chooses continuation,
+redirection, pause, or closeout inside the effective Mission envelope. It
+requests state and external-effect operations through typed owning boundaries.
+
+The Mission state-transition capability, called the Mission Controller in
+architecture prose, is subordinate to that executive. It validates
+authorization, budgets, lifecycle, invariants, and typed Mission or Strategy
+transitions and routes accepted mutations through the sole workspace writer. It
+may reject an invalid request. It cannot manage Codex cognition, originate
+Strategy, select mathematical Context, delegate workers, interpret Evidence,
+synthesize mathematics, or choose semantic continuation.
+
+Workstation Control remains the subordinate owner of concrete Attempt effects,
+journaling, cancellation, retry mechanics, reconciliation, and recovery.
+Providers supply compute only. Neither the executive, its workers, nor either
+controller acquires canonical mathematical authority. Raw worker or provider
+output remains untrusted until its envelope and artifacts are verified and it
+is explicitly ingested. Any resulting Candidate, Evidence, Strategy, or other
+workbench state remains non-authoritative; only exact mathematics crossing
+valid role-separated Admission may change canonical truth, and a Candidate
+author cannot admit that Candidate.
+
 ### Preservation-first evolution
 
 Every incumbent mechanism must be classified as retain, move, simplify or
@@ -614,9 +648,12 @@ applicability require review. There is zero unexplained loss.
    retrieval;
 5. qualify the replacement on disposable roots, including restart, unknown
    provider state, late output, migration, backup, restore, and failback;
-6. implement and verify autonomous Strategy selection, Context construction,
-   semantic ingestion, synthesis, continuation, and Admission; and
-7. run one bounded real RH Mission only after the preceding replacement and
+6. implement and verify the coordinating Codex executive's autonomous Strategy
+   selection, Context construction, worker delegation, semantic ingestion,
+   synthesis, and continuation over the subordinate Mission and Workstation
+   boundaries;
+7. independently implement and verify role-separated Admission; and
+8. run one bounded real RH Mission only after the preceding replacement and
    verification gates pass.
 
 There is never dual proof authority. The incumbent whole-document canonical
@@ -648,6 +685,11 @@ Candidate, Evidence, collision, synthesis, and Admission semantics. Its
 workspace writer is the sole non-authoritative persistence path; the incumbent
 canonical transaction remains the sole mathematical writer.
 
+The coordinating Codex task exercises adaptive Mission orchestration over
+those semantic owners. The Mission Controller validates and routes typed
+decisions, and the workspace writer persists accepted transitions; neither can
+invent them or bypass their required authority and identity bindings.
+
 Before exclusive cutover, Campaign v4 remains the only research coordinator.
 The quiesced Card 11 `pre_cutover_observer` permits no Mission, Strategy,
 Session, provider, canonical, public, or proof effect. Its backup and restore
@@ -659,14 +701,19 @@ artifacts. Providers supply compute only. Protocol Runner is not a parallel
 Mission executor and owns no Session creation, Strategy, Context, synthesis,
 Candidate, Evidence interpretation, Admission, or proof meaning.
 
+A Codex-based Attempt provider is one worker lane under this split; it is not
+the coordinating Codex task and cannot replace the adaptive executive.
+
 Git owns code/canonical history and replication. The Evidence CAS owns immutable
 bytes but not their mathematical meaning. Public disclosure remains an
 owner-governed boundary and is never an Admission side effect.
 
-## Current implementation delta (as-of 2026-08-09)
+## Current implementation delta (as-of 2026-08-10)
 
 The repository has a substantial reusable research foundation, but the complete
-autonomous loop is not implemented. Current code provides canonical-state
+autonomous loop and its coordinating Codex executive are not implemented. No
+production orchestrator caller currently drives the lower-level Mission runtime
+primitives. Current code provides canonical-state
 validation, immutable snapshots and projections, non-authoritative workbench
 identities, SQLite single-writer persistence, Evidence CAS, Mission and Session
 models, operator controls, backup/restore and migration machinery, Campaign-v4
@@ -693,11 +740,13 @@ inventory retained data, regenerate retrieval outputs, and prove lifecycle,
 fencing, reconciliation, artifact, recovery, and failback behavior on
 disposable state.
 
-The missing target capabilities are autonomous Strategy and Context generation,
-multi-Session scheduling, retry selection, semantic synthesis, and
-role-separated autonomous Admission. Until those capabilities and the bounded
-runtime's recovery behavior pass disposable verification, no real RH Mission is
-authorized.
+The missing target capabilities include integration of the coordinating Codex
+executive through typed owning boundaries; autonomous Strategy and Context
+generation; multi-Session continuation; retry selection; semantic synthesis;
+worker-proposal/orchestrator-decision separation; and role-separated autonomous
+Admission. Hosting, process lifetime, restart, and state handoff remain
+unresolved. Until those capabilities and the bounded runtime's recovery
+behavior pass disposable verification, no real RH Mission is authorized.
 
 Current software checks, worker agreement, remote execution, and historical
 receipts prove only their exact technical claims. They do not move a theorem-DAG
@@ -717,8 +766,8 @@ Mission schema v4 binds
 `authority_source_ref`, and the closed modes `owner_root`, `system_root`,
 `owner_expansion`, `system_expansion`, and
 `restrictive_descendant`. Owner or exact system policy establishes or expands
-the cost/effects envelope; autonomous Strategy controls mathematical work
-inside it.
+the cost/effects envelope; the coordinating Codex task exercises autonomous
+Strategy and controls mathematical work inside it.
 
 The generic execution boundary uses versioned
 `research_session_execution_intent` and
@@ -728,9 +777,15 @@ provider/model, tool, network, filesystem, resource, path, input, output, and
 provider-fence identities. Recovery reconciles durable state and never launches.
 
 The complete autonomous loop is not accepted as implemented until current
-testing proves Strategy selection, useful Context construction and expansion,
-multi-Session continuation, collision, synthesis, Candidate behavior,
-Candidate-author/admitter separation, and atomic Admission on disposable state.
+testing proves that the coordinating Codex executive, rather than deterministic
+state/effect code, originates semantic decisions; invalid typed requests remain
+rejectable; controller rejection cannot be overridden by model confidence; an
+Attempt provider cannot substitute for the executive; worker Strategy output
+cannot apply itself without an orchestrator-authored or -approved decision; and
+executive or worker agreement cannot bypass Admission. Testing must also prove
+useful Context construction and expansion, multi-Session continuation,
+collision, synthesis, Candidate behavior, Candidate-author/admitter separation,
+and atomic Admission on disposable state.
 No real Mission, daemon, public CLI, public-release workflow, or canonical
 change follows from this architecture alone.
 

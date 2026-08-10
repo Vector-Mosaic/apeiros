@@ -317,11 +317,19 @@ controlled shorthand in the workbench context. When work is selected, Strategy
 also owns one typed ready-unit capsule; downstream Context, Session, dispatch,
 and views bind its digest rather than reauthoring its meaning.
 
+The coordinating Codex task is the adaptive actor that authors and revises
+Strategy judgments. Strategy revisions, not task transcript, model memory,
+controller state, or provider output, remain the durable non-authoritative
+semantic owner of those decisions. A worker Strategy output is a proposal until
+the coordinating Codex authors or explicitly approves the Strategy revision.
+
 **Truth and non-claim boundary.** Strategy cannot define or change a Branch's
 mathematical content, canonical verdict, admitted applicability, or proof
 frontier. Active does not mean true or promising. Dormant means mathematically
 open, preserved, and not currently allocated. Supersession changes attention,
-not the older mathematics's truth.
+not the older mathematics's truth. A state-transition capability may validate
+and persist an authored Strategy transition, but it cannot originate the
+transition's mathematical judgment.
 
 **Distinctions and relationships.** Branch owns identity and leverage;
 Strategy owns attention. A Certified Frontier derives from canonical program
@@ -341,8 +349,8 @@ qualified synthetic Strategy subset. The
 owns inactive persistence and control application.
 
 **Intentionally deferred.** This entry establishes no scoring formula,
-proof-progress percentage, permanent allocation ratio, or live autonomous
-Strategy mechanism.
+proof-progress percentage, permanent allocation ratio, or live coordinating
+Codex executive and autonomous Strategy mechanism.
 
 ### Candidate
 
@@ -388,21 +396,23 @@ is established by this entry.
 reproducible, and invalidatable without treating a rendered packet as
 authority or intentionally starving research of useful material.
 
-**Definition and scope.** A Context Manifest is the autonomous coordinator's or
-Strategy function's record of exact included references and reasons, known
-omissions and reasons, permitted retrieval and expansion, provenance,
-authority and write boundaries, circularity and target-strength restrictions,
-byte/reference budgets, and invalidation conditions for one bounded
-assignment. **Context** is a controlled shorthand when it clearly denotes this
-identity.
+**Definition and scope.** A Context Manifest records Strategy and Context
+judgments authored by the coordinating Codex task: exact included references
+and reasons, known omissions and reasons, permitted retrieval and expansion,
+provenance, authority and write boundaries, circularity and target-strength
+restrictions, byte/reference budgets, and invalidation conditions for one
+bounded assignment. **Context** is a controlled shorthand when it clearly
+denotes this identity.
 
 **Truth and non-claim boundary.** Inclusion is exposure, not mathematical
 applicability or proof. Omission is not refutation. Context is selected and
 expanded for research usefulness; limits come from relevance, security,
 licensing, privacy, cost, or the finite task boundary. Rendering is mechanical:
 it cannot infer relevance, applicability, or authority, and it cannot silently
-truncate. A stale Context blocks its dependent research or Admission use but
-does not mutate canonical mathematics.
+truncate. A deterministic catalog, projection, renderer, controller, or
+provider may constrain or materialize an authored Context decision but cannot
+substitute for that judgment. A stale Context blocks its dependent research or
+Admission use but does not mutate canonical mathematics.
 
 **Distinctions and relationships.** The manifest owns selection, known
 omissions, and expansion history; a Context packet is its derived payload.
@@ -493,6 +503,12 @@ Workstation Control owns Attempts; Admission owns the promotion membrane.
 Campaign v4 remains the incumbent coordinator until an explicit exclusive
 cutover.
 
+The coordinating Codex task exercises Strategy inside the Mission envelope.
+`Mission Controller` in applying architecture prose denotes the subordinate
+capability that validates and routes typed Mission or Strategy state
+transitions through the writer; it is not the Mission, the Strategy function,
+an adaptive research executive, or a supervisor of Codex cognition.
+
 **Applying owners.** [Architecture](Architecture.md) owns the logical Mission
 identity and authority-source rule. The
 [Research Workspace subsystem](Subsystems/research_workspace/INDEX.md) and its
@@ -501,8 +517,10 @@ package and staged-activation application. [Status](Status.md) and the
 [workspace Status](Subsystems/research_workspace/Status.md) own current
 qualification and activation truth.
 
-**Intentionally deferred.** A complete generic Mission controller, autonomous
-continuation loop, and first real RH Mission are not current. The inert C11-H
+**Intentionally deferred.** A complete live coordinating Codex executive, its
+subordinate Mission state-transition capability, the autonomous continuation
+loop, and the first real RH Mission are not current. This entry selects no
+hosting, process-lifetime, restart, or state-handoff mechanism. The inert C11-H
 pre-cutover observer root remains reusable assurance evidence but is not an
 effective Mission root.
 

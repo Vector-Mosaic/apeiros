@@ -22,10 +22,10 @@ for autonomous work on RH. It must:
 
 1. bind one finite Mission to an exact owner-rooted or system-rooted
    cost/effects envelope;
-2. let autonomous Strategy select and continue mathematical work inside that
-   envelope;
-3. construct useful, expandable Context rather than intentionally incomplete
-   packets;
+2. let the coordinating Codex task embody autonomous Strategy and select and
+   continue mathematical work inside that envelope;
+3. let that executive author useful, expandable Context judgments rather than
+   intentionally incomplete packets;
 4. dispatch bounded Sessions through one generic Workstation-owned Attempt
    route;
 5. preserve exact Evidence, objections, failures, resource use, and recovery;
@@ -51,6 +51,10 @@ The target does not:
 - establish RH or assign proof probability;
 - let worker agreement, tests, execution success, or numerical evidence become
   mathematical truth;
+- let deterministic state machinery, Workstation Control, or an Attempt worker
+  originate Strategy, Context, synthesis, or continuation decisions;
+- treat a noninteractive `codex exec` Attempt as the coordinating Codex
+  executive;
 - give Workstation Control Strategy, Candidate, Admission, or proof authority;
 - create a parallel theorem ledger, provider path, scheduler, or public route;
 - require case-by-case owner intervention for mathematics inside an effective
@@ -72,6 +76,31 @@ Mathematical Research owns:
 - exactly-once Session settlement and Mission resource accounting;
 - mathematical collision, synthesis, continuation, and role separation;
 - the sole preparation route into canonical Admission.
+
+### Coordinating Codex and subordinate control
+
+The target has one long-lived logical coordinating Codex task as the adaptive
+Mission executive. It authors or approves Strategy transitions, chooses and
+revises Context, delegates bounded Sessions to worker Codex tasks, interprets
+and synthesizes Evidence, and decides continuation, redirection, pause, and
+closeout. `Long-lived` identifies Mission-level logical continuity and does not
+select a process host, daemon, restart, or state-handoff mechanism. Worker
+output is untrusted result content. After envelope and artifact verification,
+it may be ingested at its actual strength as Evidence or treated as a proposal;
+it never becomes an automatic Strategy transition.
+
+The deterministic Mission Controller is subordinate. It validates a
+Codex-authored request against durable state and the effective envelope and
+routes accepted typed transitions through the sole workspace writer. It
+enforces idempotency, lifecycle, Mission accounting, holds, and Mission-state
+reconciliation; the writer owns persistence, and Workstation Control owns
+Attempt recovery. The controller may reject an invalid request, and the
+coordinating Codex cannot override that rejection. It must not select or revise
+Strategy, choose Context, delegate work, synthesize mathematics, or choose the
+next semantic or mathematical work. Workstation Control is subordinate at the
+concrete Attempt/effect boundary. Admission remains role-separated: the
+coordinator may prepare or request a case but cannot admit its own Candidate or
+bypass independent review.
 
 ### Workstation Control
 
@@ -109,6 +138,8 @@ complete RH result. System policy cannot silently manufacture those rights.
 The target uses existing owners rather than parallel mechanisms:
 
 - the canonical RH state and validator remain the only mathematical authority;
+- one coordinating Codex task is the target adaptive Mission executive and
+  normal semantic control surface;
 - `research_core` owns Mission-through-Admission semantics;
 - one WorkspaceStore owns non-authoritative Mission state;
 - one content-addressed Evidence store owns immutable artifacts;
@@ -170,10 +201,13 @@ mathematics.
 
 ### Select, contextualize, and dispatch
 
-1. Strategy selects an eligible mathematical unit from current canonical state,
-   Evidence, collision data, and opportunity cost.
-2. Context records useful included material, known omissions, permitted
-   retrieval, and invalidation rules.
+1. The coordinating Codex task, exercising Strategy, selects an eligible
+   mathematical unit from current canonical state, Evidence, collision data,
+   and opportunity cost.
+2. The coordinating Codex authors the Context decision: useful included
+   material, known omissions, permitted retrieval, and invalidation rules.
+   Deterministic cataloging and rendering materialize that decision without
+   inventing relevance or mathematical direction.
 3. The Session intent binds the exact semantic assignment and output contract.
 4. Mathematical Research requests one generic Attempt from Workstation
    Control.
@@ -192,10 +226,15 @@ remain valid; artificial deprivation for scoring does not.
 3. Settle the Session and resource aggregate exactly once.
 4. Detect collisions with existing canonical items, Candidates, Branches,
    Evidence, and prior failed mechanisms.
-5. Synthesize the result into a Candidate update, Branch update, new question,
-   Exact Refutation proposal, No-Result, or another Strategy decision.
-6. Continue autonomously while useful work remains inside the effective
-   envelope.
+5. The coordinating Codex interprets and synthesizes the result into a
+   Candidate update, Branch update, new question, Exact Refutation proposal,
+   No-Result, or another Strategy decision.
+6. The coordinating Codex chooses whether to continue, redirect, pause, or
+   close while useful work remains inside the effective envelope.
+
+A worker-produced Strategy-shaped result remains a proposal and cannot revise
+Strategy until the coordinating Codex authors or explicitly approves the
+durable Strategy decision through the typed Mission boundary.
 
 Late, unknown-effect, mismatched, or unverifiable output is Evidence at most.
 It cannot settle the Session, clear a hold, trigger an automatic retry, or
@@ -243,6 +282,10 @@ Research-control operations may pause, resume, narrow, revoke, or close
 semantic work. Operator-control operations may cancel processes, disable a
 provider, preserve artifacts, or invoke emergency failback. Their identities,
 effects, and audit records remain distinct.
+
+Those controls constrain and apply requested operations; they do not manage
+Codex cognition or originate the semantic decisions that select Strategy,
+Context, delegation, synthesis, or continuation.
 
 Normal Mission operation must be possible without an owner in the mathematical
 loop. A new authority source is required before any expansion beyond effective
@@ -317,6 +360,16 @@ The replacement must prove, on disposable state:
 - content-addressed sealing and admission-time rehash;
 - exactly-once Session settlement and Mission accounting;
 - crash recovery, restart reconciliation, backup, restore, and failback;
+- one logical coordinating Codex Mission identity with continuity across
+  durable state readback, bounded worker delegation, result interpretation, and
+  continuation;
+- coordinating-Codex origination of Strategy and Context judgments and
+  synthesis and continuation decisions rather than deterministic state/effect
+  code;
+- worker Strategy proposals that cannot apply themselves without an
+  orchestrator-authored or -approved decision;
+- rejectable invalid requests that model confidence cannot override, and proof
+  that an Attempt provider cannot substitute for the executive;
 - useful Context expansion and invalidation;
 - Strategy selection, collision detection, synthesis, and continuation;
 - author/admitter separation and canonical atomicity;
@@ -336,6 +389,9 @@ The intended generic contract names are
 status is reported only in [workspace Status](Status.md) and
 [workspace Testing](Testing.md).
 
-Autonomous Strategy selection, Context construction, multi-Session scheduling,
-semantic synthesis, autonomous Admission, canonical mutation, and public effect
-remain target-only until current docs cite passing implementation evidence.
+The coordinating Codex executive and its integration through existing typed
+owning boundaries are target-only and unimplemented. Hosting, process lifetime,
+restart, and state handoff remain unresolved. Autonomous Strategy selection,
+Context construction, multi-Session continuation, semantic synthesis,
+autonomous Admission, canonical mutation, and public effect remain target-only
+until current docs cite passing implementation evidence.
