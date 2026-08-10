@@ -567,12 +567,15 @@ release, a named external client, or a stable compatibility/support decision.
 `IFACE-FAST` and `IFACE-CI` are report-only evidence aggregates for the exact
 four lines. There is no `IFACE-FULL`, stable-support, named-host, deployment,
 release, readiness, or compliance claim. A passing local aggregate remains
-nonqualifying and cannot promote phase or evidence strength. At enrollment,
-the focused remote research-verification CLI coverage proves usage and unsafe
-path rejection but does not execute a positive synthetic collected-evidence
-case through the wrapper. That missing positive CLI case is bounded
-report-only CI evidence debt; historical live remote acceptance cannot
-substitute for current focused interface evidence.
+nonqualifying and cannot promote phase or evidence strength. Current focused
+evidence now drives a synthetic source-bound collected-Evidence case through
+the real remote research-verification wrapper and canonical core, the child-
+process adapter, and the MCP server, while proving a minimized proof-neutral
+result and byte-identical disposable inputs. It also negotiates with the built
+stdio process through the official SDK, discovers exactly two tools, and calls
+fixed canonical authority validation. These local tests close the earlier
+positive-wrapper and process-boundary evidence gaps only; historical live
+remote acceptance, repeatable qualifying CI, and burn-in remain separate.
 
 ## CLI contract
 
