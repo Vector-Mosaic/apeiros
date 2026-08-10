@@ -11,6 +11,9 @@
 - `docs/systems/mathematical_research/Contracts.md`; `systems/mathematical_research/contracts/schemas/research_state.schema.json` — Contracts define accepted state and result semantics.
 - `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/verification.manifest.json` — Tests and targets prove the described read-only behavior.
 
+- [Local stdio MCP ADR](../../adr/20260810_mathematical_research_local_stdio_mcp.md)
+  owns the accepted first-slice curation and trust-boundary rationale.
+
 ## Current interfaces
 
 The stable entrypoint is:
@@ -29,7 +32,7 @@ creating another validation entrypoint.
 
 ## Interface Readiness current behavior
 
-Mathematical Research has exactly three admitted application interfaces in its
+Mathematical Research has exactly four admitted application interfaces in its
 current `report_only` Interface Readiness profile:
 
 - `if.mathematical_research.state_validator_cli` projects
@@ -37,18 +40,25 @@ current `report_only` Interface Readiness profile:
   `scripts/tools/validate_mathematical_research.py`;
 - `if.mathematical_research.rh_remote_qualification_cli` projects
   `cap.mathematical_research.remote_qualification_interpretation` through
-  `scripts/tools/rh_remote_qualification.py`; and
+  `scripts/tools/rh_remote_qualification.py`;
 - `if.mathematical_research.rh_remote_research_verification_cli` projects
   `cap.mathematical_research.remote_research_verification` through
-  `scripts/tools/rh_remote_research_verification.py`.
+  `scripts/tools/rh_remote_research_verification.py`; and
+- `if.mathematical_research.local_operator_mcp` projects the curated
+  authority-validation and remote-attempt-validation workflows through
+  `systems/mathematical_research/services/mathematical-research-mcp/` on
+  contract line `math.mcp.local_operator`.
 
-Each interface is an active, experimental Tool Handshake v1 contract line. Its
-code-first usage projection and corresponding native-clean tool-catalog entry
-describe the existing wrapper; enrollment creates no second handler, schema,
-state store, authorization path, or business mechanism. The catalog's
-`stability: stable` value means that the Tool Handshake entrypoint is maintained
-and native-clean under the tool standard. It is not an Interface Readiness
-stable-compatibility, named-consumer, support, readiness, or release claim.
+The three CLI interfaces are active, experimental Tool Handshake v1 contract
+lines. Their code-first usage projections and corresponding native-clean tool-
+catalog entries describe the existing wrappers; enrollment creates no second
+handler, schema, state store, authorization path, or business mechanism. The
+MCP line is likewise active and experimental, but its machine-readable contract
+is the Math-owned code-first MCP authority and normalized snapshot rather than
+Tool Handshake. Tool-catalog `stability: stable` means only that each cataloged
+CLI entrypoint is maintained and native-clean under the tool standard. It is
+not an Interface Readiness stable-compatibility, named-consumer, support,
+readiness, or release claim.
 
 The state validator and routine remote research interpreter are read-only and
 network-free. The qualification wrapper may write only canonical ignored
@@ -62,16 +72,68 @@ Mathematical Research exposes no HTTP server. Card 11's outbound loopback
 Approval Broker client consumes a Workstation-owned boundary and is not a
 Math-owned HTTP surface. The completed Card 11 operator is a bounded
 repository-bootstrap and assurance tool under Tool Handshake, not one of the
-three admitted application interfaces and not part of current MCP coverage.
+four admitted application interfaces and not part of current MCP coverage.
 Its runbook's retry, reuse, later-Mission, or MCP-host reassessment triggers
 remain controlling.
 
 The system assessment classifies the admitted semantic workflows as meaningful
-agent capabilities, but no curated MCP interface currently covers them. Empty
-MCP references therefore remain an intentional, non-green report-only debt;
-they are not literal-empty evidence. No CLI, Interface Readiness receipt,
-remote pass, or tool count changes proof state or establishes support,
-readiness, compliance, qualification transfer, a theorem, or RH.
+agent capabilities. The curated MCP interface makes the reference set
+nonempty and removes only the former empty-reference structural finding.
+Remote qualification interpretation remains meaningful but unprojected
+semantic MCP debt because it includes canonical ignored artifact writes and
+requires a separate safe preview/confirmation/concurrency design. No CLI, MCP
+call, Interface Readiness receipt, remote pass, or tool count changes proof
+state or establishes support, readiness, compliance, qualification transfer,
+a theorem, or RH.
+
+## Local stdio MCP behavior
+
+[Private operational or separate-project material omitted.]
+
+The server registers exactly two tools:
+
+- `mathematical_research.validate_authority` accepts only optional `scope` =
+  `all|state|campaign`. It runs the existing canonical validation wrapper over
+  fixed repository-derived inputs. A valid invocation returns a minimized
+  result containing `valid`, `scope`, bounded finding/error counts, an
+  allowlisted subset of authority counts, `mathematical_effect = none`, and
+  `may_change_proof_state = false`. Invalid authority is a successful semantic
+  result with `valid = false`, not a transport or tool failure.
+- `mathematical_research.validate_remote_attempt` accepts one canonical
+  `rca-` attempt identity and runs the existing read-only remote
+  research-verification interpreter. Coherent passed or failed finite evidence
+  is a successful result with `verification_outcome = passed|failed`,
+  `evidence_class = software_and_finite_calculations_only`,
+  `mathematical_effect = none`, `may_promote_claim = false`, and
+  `may_change_proof_state = false`. A coherent failed run is valid finite
+  Evidence and is not a mathematical refutation. Missing, unsafe, changed, or
+  contract-invalid evidence is a fixed tool error and is not projected as a
+  semantic result.
+
+The adapter launches a fixed Python executable token with `-I` and `-B`,
+`shell = false`, a fixed repository working directory, fixed argv suffixes,
+and a closed environment. It derives every source path from the repository,
+preflights required inputs as bounded regular non-symlink files, binds their
+digests before execution, and verifies the same inputs again afterward. It
+permits one in-flight call, fails fast when busy, applies a ten-second timeout
+and one-mebibyte stdout bound, and performs no retry, fallback, network access,
+or file write. Callers cannot select an executable, command, repository root,
+path, environment, evidence directory, output, provider, selector, or
+qualification operation.
+
+The provider returns only the closed DTOs above. It does not forward child
+stdout/stderr, findings, arbitrary exception text, source or Evidence bytes,
+proof content, private paths, or operational receipts. Unknown tools and
+invalid arguments are rejected before handler dispatch with fixed public error
+content. The response envelope still uses the caller's JSON-RPC id for
+same-caller protocol correlation, while audit output never records that raw
+value.
+
+Remote qualification is deliberately absent. A possible future identifier-
+only preview may be reconsidered only after bounded referenced-Evidence
+handling is established. Any qualification artifact write would additionally
+require canonical digest-bound preview confirmation and proven concurrency
+semantics. Card 11 remains excluded from this MCP contract.
 
 ## Validation behavior
 

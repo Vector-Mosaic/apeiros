@@ -1,0 +1,25 @@
+{
+  "name": "@mathematical-research/mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Curated local stdio MCP validation for Mathematical Research.",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "tsc -p tsconfig.json && node dist/main.js",
+    "contract:generate": "tsc -p tsconfig.json && node dist/mcp-contract-snapshot.js generate",
+    "contract:check": "tsc -p tsconfig.json && node dist/mcp-contract-snapshot.js check",
+    "test": "tsc -p tsconfig.json && node --test dist/adapter.test.js dist/server.test.js dist/transport.test.js dist/mcp-contract-snapshot.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "typescript": "~5.8.3"
+  }
+}

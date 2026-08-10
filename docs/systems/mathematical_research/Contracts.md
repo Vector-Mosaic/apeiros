@@ -20,6 +20,9 @@
   `systems/mathematical_research/verification.manifest.json` - The standard
   owns Interface Readiness meaning while the manifests own the current
   report-only declarations and exact aggregate commands.
+- [Local stdio MCP ADR](../../adr/20260810_mathematical_research_local_stdio_mcp.md)
+  owns the accepted first-slice contract, partition, exclusions, and reversal
+  rationale.
 
 ## Canonical state contract
 
@@ -482,15 +485,17 @@ versioned profile—not by supplying its file path at runtime.
 
 ## Interface Readiness contract inventory
 
-The current system profile admits exactly three logical interfaces. All three
-have kind `other_machine_interface`, kind detail `Tool Handshake CLI`, and one
-Tool Handshake v1 contract line:
+The current system profile admits exactly four logical interfaces. Three have
+kind `other_machine_interface`, kind detail `Tool Handshake CLI`, and one Tool
+Handshake v1 contract line. The fourth has kind `mcp`, kind detail
+`local_child_process_stdio`, and contract line `math.mcp.local_operator`:
 
 | Interface | Contract line | Contract artifact | Provider | Capability | Wrapper |
 |---|---|---|---|---|---|
 | `if.mathematical_research.state_validator_cli` | `math.cli.state_validator` | `artifact.mathematical_research.cli.state_validator.authority` | `provider.mathematical_research.state_validator_cli` | `cap.mathematical_research.canonical_state_validation` | `scripts/tools/validate_mathematical_research.py` |
 | `if.mathematical_research.rh_remote_qualification_cli` | `math.cli.rh_remote_qualification` | `artifact.mathematical_research.cli.rh_remote_qualification.authority` | `provider.mathematical_research.rh_remote_qualification_cli` | `cap.mathematical_research.remote_qualification_interpretation` | `scripts/tools/rh_remote_qualification.py` |
 | `if.mathematical_research.rh_remote_research_verification_cli` | `math.cli.rh_remote_research_verification` | `artifact.mathematical_research.cli.rh_remote_research_verification.authority` | `provider.mathematical_research.rh_remote_research_verification_cli` | `cap.mathematical_research.remote_research_verification` | `scripts/tools/rh_remote_research_verification.py` |
+| `if.mathematical_research.local_operator_mcp` | `math.mcp.local_operator` | `artifact.mathematical_research.mcp_contract_authority`; `artifact.mathematical_research.mcp_snapshot.local_stdio_os_user` | `provider.mathematical_research.mcp_stdio_service` | `cap.mathematical_research.canonical_state_validation`; `cap.mathematical_research.remote_research_verification` | `systems/mathematical_research/services/mathematical-research-mcp/` |
 
 The corresponding declared consumers are
 `consumer.mathematical_research.state_maintainers_and_repo_agents`,
@@ -499,6 +504,14 @@ and
 `consumer.mathematical_research.remote_research_verification_operators_and_repo_agents`.
 They identify current consumption classes for dependency selection; they are
 not named-host, external-client, or support claims.
+
+The MCP declarations add
+`consumer.mathematical_research.approved_local_mcp_hosts` for the bounded local
+host class and
+`consumer.mathematical_research.mcp_stdio_cli_adapters` for the provider's
+fixed existing-CLI composition. These are dependency-selection identities,
+not evidence that any named host, client version, workstation build, or
+deployment is supported.
 
 The cataloged `scripts/tools/rh_workspace_card11.py` surface is intentionally
 absent from this inventory. Its completed one-use live route and disposable
@@ -516,7 +529,7 @@ the wrappers remain adapters. The tool catalog is the maintained discovery
 surface, not a second business authority. Each catalog entry receives its own
 artifact identity above even though the entries share one catalog file.
 
-All three Interface Readiness contract lines are `experimental`, `active`, and
+All four Interface Readiness contract lines are `experimental`, `active`, and
 `report_only`; their support-claim arrays are empty. Tool-catalog
 `stability: stable` means the cataloged Tool Handshake entrypoint is maintained
 and `native_clean` under the repository tool standard. It does not mean that
@@ -527,9 +540,11 @@ explicit compatibility decision and every applicable `IFACE-FULL` obligation.
 
 The system-level assessments are exact:
 
-- MCP coverage is `meaningful_agent_capability` with no current MCP interface
-  references. This is an explicit non-green report-only coverage debt, never a
-  literal-empty or supported disposition.
+- MCP coverage is `meaningful_agent_capability` with one current MCP interface
+  reference. Its two-tool read-only projection removes only the former
+  empty-reference structural finding. Remote qualification interpretation
+  remains meaningful unprojected semantic debt, never a literal-empty or
+  supported disposition.
 - HTTP posture is `no_http_surface`. The Card 11 wrapper's outbound loopback
   call consumes the Workstation Approval Broker and exposes no Math-owned HTTP
   operation.
@@ -550,7 +565,7 @@ Card 11 or later-workspace operation, MCP-host consumption, an external
 release, a named external client, or a stable compatibility/support decision.
 
 `IFACE-FAST` and `IFACE-CI` are report-only evidence aggregates for the exact
-three lines. There is no `IFACE-FULL`, stable-support, named-host, deployment,
+four lines. There is no `IFACE-FULL`, stable-support, named-host, deployment,
 release, readiness, or compliance claim. A passing local aggregate remains
 nonqualifying and cannot promote phase or evidence strength. At enrollment,
 the focused remote research-verification CLI coverage proves usage and unsafe
@@ -591,3 +606,57 @@ The state validator and remote research-verification interpreter write no file
 and access no network. Qualification writes only its canonical ignored derived
 artifacts and accesses no network. No command promotes a claim, changes proof
 state, operates a provider, or establishes RH.
+
+## Local stdio MCP contract
+
+[Private operational or separate-project material omitted.]
+
+The discoverable catalog contains exactly:
+
+- `mathematical_research.validate_authority` with optional closed `scope` =
+  `all|state|campaign`; and
+- `mathematical_research.validate_remote_attempt` with one canonical attempt
+  identity matching `rca-` plus twenty lowercase hexadecimal characters.
+
+The first tool delegates only to
+`scripts/tools/validate_mathematical_research.py` over fixed repository-derived
+authority inputs. Its result is a closed object containing `valid`, `scope`,
+`finding_count`, `error_count`, a strict allowlisted `counts` object,
+`mathematical_effect = none`, and `may_change_proof_state = false`. Structural
+or semantic invalidity in the canonical authority is a successful
+`valid = false` result because the validation job completed.
+
+The second tool delegates only to
+`scripts/tools/rh_remote_research_verification.py` for already-collected
+canonical attempt evidence. A coherent passed or failed run returns a closed
+object containing the canonical attempt identity, `valid = true`,
+`verification_outcome = passed|failed`,
+`evidence_class = software_and_finite_calculations_only`,
+`mathematical_effect = none`, `may_promote_claim = false`, and
+`may_change_proof_state = false`. Coherent failed evidence is valid finite
+Evidence and is not an Exact Refutation. Invalid or unavailable evidence is a
+fixed tool error and exposes no underlying path, finding, exception, or child
+stream.
+
+Both adapters use the same fixed non-shell isolated-Python launch boundary,
+fixed repository working directory and argv, closed environment,
+repository-derived bounded regular non-symlink inputs, pre/post input-digest
+consistency, one in-flight request, a ten-second timeout, and a one-mebibyte
+stdout limit. They perform no retry, fallback, network access, or file write.
+No caller-controlled executable, command, path, root, environment, output,
+provider, evidence location, selector, or arbitrary CLI argument enters the
+child process.
+
+Remote qualification is intentionally not projected. An identifier-only
+preview may be reconsidered only after bounded referenced-Evidence handling;
+any artifact-producing qualification tool additionally requires a canonical
+digest-bound preview confirmation and proven concurrency semantics. Card 11,
+provider operation, remote execution, fetch, collection, retry, Admission,
+canonical mutation, and proof promotion remain outside the MCP contract.
+
+The normalized committed MCP snapshot at
+`systems/mathematical_research/contracts/mcp/mathematical-research-mcp-v1.stdio-2025-11.local-os-user.default.json`
+is derived from one code-first contract authority and binds the
+source/provenance inputs used by registration. It is contract evidence only.
+It does not establish runtime conformance, named-host acceptance, deployment,
+support, readiness, compliance, or mathematical truth.

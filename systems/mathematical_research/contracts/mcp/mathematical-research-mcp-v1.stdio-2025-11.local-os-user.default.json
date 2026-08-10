@@ -1,0 +1,320 @@
+{
+  "artifact_id": "artifact.mathematical_research.mcp_snapshot.local_stdio_os_user",
+  "artifact_role": "derived_evidence",
+  "catalog": {
+    "tool_count": 2,
+    "tools": [
+      {
+        "_meta": {
+          "mr/catalogProfileId": "catalog.mathematical_research.local_stdio_os_user.default",
+          "mr/clientClass": "unauthenticated_local_mcp_host",
+          "mr/contractLineId": "math.mcp.local_operator",
+          "mr/delegationPosture": "fixed_read_only_validators",
+          "mr/interfaceId": "if.mathematical_research.local_operator_mcp",
+          "mr/mathematicalEffect": "none",
+          "mr/partitionId": "partition.mathematical_research.local_stdio_os_user",
+          "mr/principalClass": "local_os_user",
+          "securitySchemes": [
+            {
+              "type": "noauth"
+            }
+          ]
+        },
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Validate the fixed canonical Mathematical Research state, campaign slot, or both and return only bounded counts and validity. An invalid authority state is an observational result and never changes proof state.",
+        "execution": {
+          "taskSupport": "forbidden"
+        },
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "additionalProperties": false,
+          "properties": {
+            "scope": {
+              "default": "all",
+              "enum": [
+                "all",
+                "state",
+                "campaign"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "name": "mathematical_research.validate_authority",
+        "outputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "additionalProperties": false,
+          "properties": {
+            "counts": {
+              "additionalProperties": false,
+              "properties": {
+                "active_campaigns": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "campaign_lanes": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "campaign_predictions": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "campaign_revision": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "campaign_transfer_entries": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "claims": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "counterexamples": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "dag_edges": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "dag_nodes": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "receipts": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "sources": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "error_count": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "finding_count": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "mathematical_effect": {
+              "const": "none",
+              "type": "string"
+            },
+            "may_change_proof_state": {
+              "const": false,
+              "type": "boolean"
+            },
+            "scope": {
+              "enum": [
+                "all",
+                "state",
+                "campaign"
+              ],
+              "type": "string"
+            },
+            "valid": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "valid",
+            "scope",
+            "finding_count",
+            "error_count",
+            "counts",
+            "mathematical_effect",
+            "may_change_proof_state"
+          ],
+          "type": "object"
+        },
+        "title": "Validate Mathematical Research authority"
+      },
+      {
+        "_meta": {
+          "mr/catalogProfileId": "catalog.mathematical_research.local_stdio_os_user.default",
+          "mr/clientClass": "unauthenticated_local_mcp_host",
+          "mr/contractLineId": "math.mcp.local_operator",
+          "mr/delegationPosture": "fixed_read_only_validators",
+          "mr/interfaceId": "if.mathematical_research.local_operator_mcp",
+          "mr/mathematicalEffect": "none",
+          "mr/partitionId": "partition.mathematical_research.local_stdio_os_user",
+          "mr/principalClass": "local_os_user",
+          "securitySchemes": [
+            {
+              "type": "noauth"
+            }
+          ]
+        },
+        "annotations": {
+          "destructiveHint": false,
+          "idempotentHint": true,
+          "openWorldHint": false,
+          "readOnlyHint": true
+        },
+        "description": "Validate one canonical collected remote-attempt identity through the fixed finite-evidence interpreter. Passed and coherent failed runs have no mathematical effect and cannot promote a claim or change proof state.",
+        "execution": {
+          "taskSupport": "forbidden"
+        },
+        "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "additionalProperties": false,
+          "properties": {
+            "attempt_id": {
+              "pattern": "^rca-[0-9a-f]{20}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "attempt_id"
+          ],
+          "type": "object"
+        },
+        "name": "mathematical_research.validate_remote_attempt",
+        "outputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
+          "additionalProperties": false,
+          "properties": {
+            "attempt_id": {
+              "pattern": "^rca-[0-9a-f]{20}$",
+              "type": "string"
+            },
+            "evidence_class": {
+              "const": "software_and_finite_calculations_only",
+              "type": "string"
+            },
+            "mathematical_effect": {
+              "const": "none",
+              "type": "string"
+            },
+            "may_change_proof_state": {
+              "const": false,
+              "type": "boolean"
+            },
+            "may_promote_claim": {
+              "const": false,
+              "type": "boolean"
+            },
+            "valid": {
+              "const": true,
+              "type": "boolean"
+            },
+            "verification_outcome": {
+              "enum": [
+                "passed",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "attempt_id",
+            "valid",
+            "verification_outcome",
+            "evidence_class",
+            "mathematical_effect",
+            "may_promote_claim",
+            "may_change_proof_state"
+          ],
+          "type": "object"
+        },
+        "title": "Validate remote Mathematical Research evidence"
+      }
+    ]
+  },
+  "configuration": {
+    "auth_mode": "none",
+    "catalog_profile_id": "catalog.mathematical_research.local_stdio_os_user.default",
+    "client_class": "unauthenticated_local_mcp_host",
+    "delegation": "fixed_read_only_python_validators",
+    "input_policy": "fixed_contained_regular_nonsymlink_pre_post_digest",
+    "mathematical_effect": "none",
+    "mcp_http_listener": false,
+    "partition_id": "partition.mathematical_research.local_stdio_os_user",
+    "principal_class": "local_os_user",
+    "subprocess_concurrency": "one_in_flight_fail_fast",
+    "subprocess_stdout_limit_bytes": 1048576,
+    "subprocess_timeout_ms": 10000,
+    "transport": "stdio"
+  },
+  "contract_authority_artifact_id": "artifact.mathematical_research.mcp_contract_authority",
+  "contract_line_id": "math.mcp.local_operator",
+  "derivation": {
+    "adapter_source": "systems/mathematical_research/services/mathematical-research-mcp/src/adapter.ts",
+    "audit_source": "systems/mathematical_research/services/mathematical-research-mcp/src/audit.ts",
+    "contract_schema_source": "systems/mathematical_research/services/mathematical-research-mcp/src/mcp-contract.ts",
+    "digest_inputs": "normalized declared source inputs plus normalized live SDK catalog; no live research state or collected attempt evidence",
+    "generator": "systems/mathematical_research/services/mathematical-research-mcp/src/mcp-contract-snapshot.ts",
+    "live_evidence_included": false,
+    "live_secrets_required": false,
+    "live_state_included": false,
+    "network_access": false,
+    "normalization_profile": "mathematical-research-mcp-live-sdk-discovery-v1",
+    "registration_source": "systems/mathematical_research/services/mathematical-research-mcp/src/server.ts",
+    "schema_library": "zod@4.4.3",
+    "sdk": "@modelcontextprotocol/sdk@1.29.0",
+    "source_inputs": [
+      "repo_platform/tooling/tool_handshake.py",
+      "scripts/tools/rh_remote_research_verification.py",
+      "scripts/tools/validate_mathematical_research.py",
+      "systems/mathematical_research/contracts/rh_remote_execution_qualification_profile.v1.json",
+      "systems/mathematical_research/contracts/rh_remote_research_verification_profile.v1.json",
+      "systems/mathematical_research/contracts/schemas/research_state.schema.json",
+      "systems/mathematical_research/packages/research_core/research_core/campaign_contract.py",
+      "systems/mathematical_research/packages/research_core/research_core/campaign_discovery_validator.py",
+      "systems/mathematical_research/packages/research_core/research_core/campaign_validator.py",
+      "systems/mathematical_research/packages/research_core/research_core/json_support.py",
+      "systems/mathematical_research/packages/research_core/research_core/remote_research_verification_contract.py",
+      "systems/mathematical_research/packages/research_core/research_core/validator.py",
+      "systems/mathematical_research/services/mathematical-research-mcp/package.json",
+      "systems/mathematical_research/services/mathematical-research-mcp/src/adapter.ts",
+      "systems/mathematical_research/services/mathematical-research-mcp/src/audit.ts",
+      "systems/mathematical_research/services/mathematical-research-mcp/src/mcp-contract.ts",
+      "systems/mathematical_research/services/mathematical-research-mcp/src/mcp-contract-snapshot.ts",
+      "systems/mathematical_research/services/mathematical-research-mcp/src/main.ts",
+      "systems/mathematical_research/services/mathematical-research-mcp/src/server.ts",
+      "systems/mathematical_research/services/mathematical-research-mcp/src/transport.ts",
+      "systems/workstation_control/contracts/remote-compute-artifact-manifest.v2.schema.json",
+      "systems/workstation_control/contracts/remote-compute-collection-attestation.v2.schema.json",
+      "systems/workstation_control/contracts/remote-compute-job.v2.schema.json",
+      "systems/workstation_control/contracts/remote-compute-receipt.v2.schema.json",
+      "docs/systems/mathematical_research/Operations/Research_Protocol.md",
+      "normalized-live-catalog"
+    ],
+    "source_sha256": "60c939a518cf7ae18e5499290f1d6e9b9717c80b186a484d9599a02e91e42844",
+    "version_gate_source": "systems/mathematical_research/services/mathematical-research-mcp/src/transport.ts"
+  },
+  "interface_id": "if.mathematical_research.local_operator_mcp",
+  "protocol": {
+    "era": "stdio-2025-11",
+    "supported_revisions": [
+      "2025-11-25"
+    ]
+  },
+  "schema_version": "mathematical-research-mcp-contract-snapshot.v1"
+}

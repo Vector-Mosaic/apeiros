@@ -15,6 +15,10 @@
   - Defines direct autonomous RH research, role-separated autonomous
   Admission, owner/system-rooted operational governance, and the replacement
   boundary.
+- [Local stdio MCP ADR](../../adr/20260810_mathematical_research_local_stdio_mcp.md)
+  defines the first curated Mathematical Research MCP projection, its local
+  OS-user trust partition, and the intentionally excluded qualification/write
+  boundary.
 - `docs/systems/mathematical_research/Subsystems/research_workspace/Architecture.md`
   - Defines the target implementation blueprint for the incomplete autonomous
   research workspace.
@@ -659,6 +663,13 @@ artifacts. Providers supply compute only. Protocol Runner is not a parallel
 Mission executor and owns no Session creation, Strategy, Context, synthesis,
 Candidate, Evidence interpretation, Admission, or proof meaning.
 
+Mathematical Research owns one logical local-operator MCP contract. Its first
+partition projects only authority validation and already-collected remote
+attempt interpretation through fixed isolated CLI adapters. It acquires no
+Attempt, provider, transport, fetch, collection, artifact-write, retry,
+Admission, or proof authority. The MCP boundary is another adapter over the
+existing Mathematical Research semantics, not a parallel research runtime.
+
 Git owns code/canonical history and replication. The Evidence CAS owns immutable
 bytes but not their mathematical meaning. Public disclosure remains an
 owner-governed boundary and is never an Admission side effect.
@@ -704,6 +715,15 @@ receipts prove only their exact technical claims. They do not move a theorem-DAG
 edge or establish RH. RH, the theta/Fourier-to-Stieltjes bridge, and the current
 named obligations remain open.
 
+The current repository also contains one Math-owned local child-process stdio
+MCP provider at
+`systems/mathematical_research/services/mathematical-research-mcp/`. It exposes
+exactly two read-only validation tools through the existing CLIs, uses no
+network listener, and does not expand the autonomous Mission implementation
+boundary. Its report-only contract and tests establish only the exact local
+adapter slice; they do not establish named-host, deployment, readiness,
+support, or mathematical claims.
+
 ## Accepted implementation boundary
 
 The Research Workspace extends `research_core` and preserves one
@@ -733,6 +753,14 @@ multi-Session continuation, collision, synthesis, Candidate behavior,
 Candidate-author/admitter separation, and atomic Admission on disposable state.
 No real Mission, daemon, public CLI, public-release workflow, or canonical
 change follows from this architecture alone.
+
+The local stdio MCP provider is not a daemon and creates no new semantic
+handler. It launches only fixed repository-owned Python validation commands in
+isolated mode, with closed inputs, bounded time/output, one in-flight call,
+pre/post input consistency, and minimized proof-neutral results. It cannot be
+used to qualify a worker, write qualification artifacts, fetch Evidence,
+operate a provider, select an arbitrary path or command, or mutate canonical
+state.
 
 Physical separation of canonical state, distributed persistence, numerical
 ceilings, notification transports, and owner-governed public-release machinery
