@@ -15,6 +15,12 @@
 - `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — The stable slot contains either one current campaign or an explicit idle boundary and cannot define claims or verdicts.
 - `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/packages/research_core/tests/test_validator.py`; `systems/mathematical_research/packages/research_core/tests/test_campaign_validator.py` — Tests exercise valid and adversarial state and campaign mutations.
 
+- `docs/instructions/engineering_standards/interface_readiness_standard_v1.md`;
+  `systems/mathematical_research/system.manifest.json`;
+  `systems/mathematical_research/verification.manifest.json` - The standard
+  owns Interface Readiness meaning while the manifests own the current
+  report-only declarations and exact aggregate commands.
+
 ## Canonical state contract
 
 Each project state is one JSON object with:
@@ -474,14 +480,114 @@ property, or prove RH. A campaign-specific checker becomes eligible only by
 entering the canonical exact/SYS-FULL closure or a separately reviewed,
 versioned profile—not by supplying its file path at runtime.
 
+## Interface Readiness contract inventory
+
+The current system profile admits exactly three logical interfaces. All three
+have kind `other_machine_interface`, kind detail `Tool Handshake CLI`, and one
+Tool Handshake v1 contract line:
+
+| Interface | Contract line | Contract artifact | Provider | Capability | Wrapper |
+|---|---|---|---|---|---|
+| `if.mathematical_research.state_validator_cli` | `math.cli.state_validator` | `artifact.mathematical_research.cli.state_validator.authority` | `provider.mathematical_research.state_validator_cli` | `cap.mathematical_research.canonical_state_validation` | `scripts/tools/validate_mathematical_research.py` |
+| `if.mathematical_research.rh_remote_qualification_cli` | `math.cli.rh_remote_qualification` | `artifact.mathematical_research.cli.rh_remote_qualification.authority` | `provider.mathematical_research.rh_remote_qualification_cli` | `cap.mathematical_research.remote_qualification_interpretation` | `scripts/tools/rh_remote_qualification.py` |
+| `if.mathematical_research.rh_remote_research_verification_cli` | `math.cli.rh_remote_research_verification` | `artifact.mathematical_research.cli.rh_remote_research_verification.authority` | `provider.mathematical_research.rh_remote_research_verification_cli` | `cap.mathematical_research.remote_research_verification` | `scripts/tools/rh_remote_research_verification.py` |
+
+The corresponding declared consumers are
+`consumer.mathematical_research.state_maintainers_and_repo_agents`,
+`consumer.mathematical_research.remote_qualification_operators_and_repo_agents`,
+and
+`consumer.mathematical_research.remote_research_verification_operators_and_repo_agents`.
+They identify current consumption classes for dependency selection; they are
+not named-host, external-client, or support claims.
+
+The cataloged `scripts/tools/rh_workspace_card11.py` surface is intentionally
+absent from this inventory. Its completed one-use live route and disposable
+assurance route remain bounded repository-bootstrap maintenance under Tool
+Handshake. The Card 11 runbooks, consumed authority, mandatory stop, and
+reassessment triggers remain authoritative. Exclusion from this inventory does
+not weaken its approval, confirmation, redaction, no-retry, or readback rules.
+
+## Interface Readiness authority and compatibility
+
+The wrappers' code-first `tool_usage.v1` projections and their exact entries in
+`scripts/tool_catalog.manifest.json` describe the existing launch grammar and
+effects. `research_core` remains the canonical semantic implementation owner;
+the wrappers remain adapters. The tool catalog is the maintained discovery
+surface, not a second business authority. Each catalog entry receives its own
+artifact identity above even though the entries share one catalog file.
+
+All three Interface Readiness contract lines are `experimental`, `active`, and
+`report_only`; their support-claim arrays are empty. Tool-catalog
+`stability: stable` means the cataloged Tool Handshake entrypoint is maintained
+and `native_clean` under the repository tool standard. It does not mean that
+the Interface Readiness line has an accepted stable compatibility promise or
+current FULL/support evidence. Moving a line to `stable`, adding a named
+consumer or support tuple, or declaring release/deployment support requires an
+explicit compatibility decision and every applicable `IFACE-FULL` obligation.
+
+The system-level assessments are exact:
+
+- MCP coverage is `meaningful_agent_capability` with no current MCP interface
+  references. This is an explicit non-green report-only coverage debt, never a
+  literal-empty or supported disposition.
+- HTTP posture is `no_http_surface`. The Card 11 wrapper's outbound loopback
+  call consumes the Workstation Approval Broker and exposes no Math-owned HTTP
+  operation.
+- Durable event or message boundary is not applicable because the current
+  Session-intent/result-envelope composition is a direct internal package
+  adapter, not an independently operated asynchronous boundary.
+- Independently operated peer agent is not applicable because no independent
+  agent identity or A2A boundary is operated.
+- Externally distributed artifact is not applicable because the current
+  package and CLI outputs are repository-local and no external release is
+  offered.
+- Stable external SDK consumer need is not applicable because no named external
+  SDK consumer is supported.
+
+Assessment triggers include a new server or transport, distributed or
+event-driven Session/Attempt exchange, a real autonomous Mission, reusable
+Card 11 or later-workspace operation, MCP-host consumption, an external
+release, a named external client, or a stable compatibility/support decision.
+
+`IFACE-FAST` and `IFACE-CI` are report-only evidence aggregates for the exact
+three lines. There is no `IFACE-FULL`, stable-support, named-host, deployment,
+release, readiness, or compliance claim. A passing local aggregate remains
+nonqualifying and cannot promote phase or evidence strength. At enrollment,
+the focused remote research-verification CLI coverage proves usage and unsafe
+path rejection but does not execute a positive synthetic collected-evidence
+case through the wrapper. That missing positive CLI case is bounded
+report-only CI evidence debt; historical live remote acceptance cannot
+substitute for current focused interface evidence.
+
 ## CLI contract
 
-- no args or `usage`: read-only usage handshake, exit zero
-- `validate --root <path>`: validate the default state and campaign slot
-- `--scope all|state|campaign`: choose the validation surface; default `all`
-- `--state <path>`: select another state document
-- `--campaign <path>`: select another campaign-slot document
-- `--format text|json` and `--json`: stable output formats
-- validation failure: nonzero with all deterministic findings
+All three admitted wrappers use no arguments or `usage` as a zero-risk usage
+handshake and support text or JSON Tool Handshake envelopes.
 
-No command writes repo state, accesses the network, or promotes a claim.
+State validation:
+
+- `validate --root <path>` validates the default state and campaign slot;
+- `--scope all|state|campaign` chooses the validation surface, default `all`;
+- `--state <path>` and `--campaign <path>` select exact inputs; and
+- validation failure is nonzero with all deterministic findings.
+
+Remote qualification interpretation:
+
+- `build-aggregate --workstation-receipt <path>` and `build-set --aggregate
+  <path>` build only canonical ignored Math qualification artifacts;
+- `--dry-run` fully validates and computes the canonical path and digest without
+  writing; and
+- `validate --path <path>` revalidates an aggregate or set and its bound
+  evidence.
+
+Remote research-verification interpretation:
+
+- `validate --attempt-id <rca-id>` accepts one canonical attempt identity, not
+  an arbitrary evidence path; and
+- exit `0` means valid `passed` finite evidence, exit `1` means coherent failed
+  finite evidence, and exit `2` means invalid evidence.
+
+The state validator and remote research-verification interpreter write no file
+and access no network. Qualification writes only its canonical ignored derived
+artifacts and accesses no network. No command promotes a claim, changes proof
+state, operates a provider, or establishes RH.

@@ -27,6 +27,52 @@ slot, then returns text or a standard JSON result envelope. `--scope
 state|campaign|all`, `--state`, and `--campaign` support targeted review without
 creating another validation entrypoint.
 
+## Interface Readiness current behavior
+
+Mathematical Research has exactly three admitted application interfaces in its
+current `report_only` Interface Readiness profile:
+
+- `if.mathematical_research.state_validator_cli` projects
+  `cap.mathematical_research.canonical_state_validation` through
+  `scripts/tools/validate_mathematical_research.py`;
+- `if.mathematical_research.rh_remote_qualification_cli` projects
+  `cap.mathematical_research.remote_qualification_interpretation` through
+  `scripts/tools/rh_remote_qualification.py`; and
+- `if.mathematical_research.rh_remote_research_verification_cli` projects
+  `cap.mathematical_research.remote_research_verification` through
+  `scripts/tools/rh_remote_research_verification.py`.
+
+Each interface is an active, experimental Tool Handshake v1 contract line. Its
+code-first usage projection and corresponding native-clean tool-catalog entry
+describe the existing wrapper; enrollment creates no second handler, schema,
+state store, authorization path, or business mechanism. The catalog's
+`stability: stable` value means that the Tool Handshake entrypoint is maintained
+and native-clean under the tool standard. It is not an Interface Readiness
+stable-compatibility, named-consumer, support, readiness, or release claim.
+
+The state validator and routine remote research interpreter are read-only and
+network-free. The qualification wrapper may write only canonical ignored
+qualification artifacts after the same semantic validation used by its dry-run;
+an existing artifact with different bytes is rejected. Workstation Control
+continues to own remote Attempts, transport, provider state, collection, raw
+telemetry, and operational receipts. Mathematical Research interprets only the
+bounded semantic evidence described by its existing contracts.
+
+Mathematical Research exposes no HTTP server. Card 11's outbound loopback
+Approval Broker client consumes a Workstation-owned boundary and is not a
+Math-owned HTTP surface. The completed Card 11 operator is a bounded
+repository-bootstrap and assurance tool under Tool Handshake, not one of the
+three admitted application interfaces and not part of current MCP coverage.
+Its runbook's retry, reuse, later-Mission, or MCP-host reassessment triggers
+remain controlling.
+
+The system assessment classifies the admitted semantic workflows as meaningful
+agent capabilities, but no curated MCP interface currently covers them. Empty
+MCP references therefore remain an intentional, non-green report-only debt;
+they are not literal-empty evidence. No CLI, Interface Readiness receipt,
+remote pass, or tool count changes proof state or establishes support,
+readiness, compliance, qualification transfer, a theorem, or RH.
+
 ## Validation behavior
 
 The validator checks:
