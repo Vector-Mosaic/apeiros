@@ -127,12 +127,14 @@ The replacement is one bounded workstream:
    autonomous Admission contracts;
 4. port valid dispatch, fencing, reconciliation, artifact, recovery, alert,
    hold, readback, and failback mechanics into their generic owners;
-5. redirect callers and verification to the generic route;
-6. delete evaluation-specific code, schemas, persistence, tests, targets,
-   documents, indexes, generated retrieval, and local caches; and
-7. qualify the coordinating Codex executive, subordinate Mission and
-   Workstation capabilities, and role-separated Admission on disposable state
-   before one bounded real RH Mission.
+5. implement and qualify the finite Goal-epoch coordinating Codex route and
+   the subordinate Mission boundaries needed for noncanonical research;
+6. redirect coordination exclusively only after disposable qualification,
+   preserving Campaign v4 until the replacement route is proven; and
+7. delete evaluation-specific or superseded code, schemas, persistence, tests,
+   targets, documents, indexes, generated retrieval, and local caches only
+   after caller, retained-data, rollback, and evidence tracing proves removal
+   safe.
 
 No disabled duplicate, indefinite compatibility lane, active historical
 routing, or optional in-system evaluation product is permitted. A temporary
@@ -147,11 +149,17 @@ remain available at Git commit
 ### Activation boundary
 
 The current repository contains substantial reusable foundation and a
-quiesced observer workspace, but not the complete autonomous loop. No real RH
-Mission may run until replacement deletion, generic contract integration,
-disposable recovery verification, a coordinating Codex executive with proven
-Strategy/Context/delegation/synthesis/continuation behavior, and role-separated
-Admission verification are complete.
+quiesced observer workspace, but not the complete autonomous loop. Activation
+is governed by the three independent gates in
+[ADR-20260811-mathematical_research_goal_epoch_activation_architecture](20260811_mathematical_research_goal_epoch_activation_architecture.md).
+
+[Private operational or separate-project material omitted.]
+
+Campaign v4 remains incumbent until the noncanonical route passes disposable
+qualification and one explicit exclusive cutover. Replacement deletion is
+dependency-driven and cannot be used to preserve an overlapping coordinator,
+but unfinished deletion of a noncalled later-gate surface does not by itself
+block the first Mission.
 
 The first real Mission is bounded research, not a proof claim. Its result may
 be progress, a refutation, a valid partial lemma, a no-result, or a new open
@@ -178,27 +186,12 @@ rules.
 
 ## Consequences
 
-- Active authority has one purpose and one research execution route.
-- Ordinary mathematical reasoning and role-separated Admission proceed
-  autonomously inside the active operational envelope.
-- The coordinating Codex is the adaptive Mission executive; Mission state and
-  Workstation controllers are subordinate typed capabilities, and a Codex
-  Attempt provider is only a delegated worker lane.
-- A new owner or system authority source remains mandatory wherever resources
-  or external effects leave the authorized envelope.
-- Runtime and verification surfaces converge on the generic Mission/Attempt
-  contracts and one current execution job.
-- Current software evidence remains useful only for the exact generic
-  invariants it actually exercised; it is not evidence that the autonomous
-  loop or RH is complete.
-- This decision fixes logical decision ownership but does not choose the
-  coordinating Codex task's process hosting, lifetime, restart, or state-handoff
-  mechanism.
-- Git history is the sole historical record for superseded current-tree files.
+[Private operational or separate-project material omitted.]
 
 ## Links
 
 - [Mathematical Research Architecture](../systems/mathematical_research/Architecture.md)
+- [Goal-Epoch Mission Hosting And Independent Activation Gates](20260811_mathematical_research_goal_epoch_activation_architecture.md)
 - [Mathematical Research Vocabulary](../systems/mathematical_research/Vocabulary.md)
 - [Research Workspace Architecture](../systems/mathematical_research/Subsystems/research_workspace/Architecture.md)
 - [Research Protocol](../systems/mathematical_research/Operations/Research_Protocol.md)

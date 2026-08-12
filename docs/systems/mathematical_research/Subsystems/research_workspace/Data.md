@@ -34,6 +34,8 @@ The workspace stores immutable revisions and current heads for:
 
 - Project;
 - Mission;
+- Executive Epoch;
+- Continuation Checkpoint;
 - Proof Program;
 - Discovery Branch;
 - Strategy Item;
@@ -64,6 +66,26 @@ Mission schema v4 records:
 Authority ancestry is immutable. Effective rights derive from the whole valid
 chain. A restrictive descendant cannot add or restore a right.
 
+The workspace owns the stable semantic Executive Epoch id and authority
+record. An epoch binds the Mission revision, predecessor checkpoint, bounded
+objective and non-goals, validation and stopping conditions, hard limits,
+coordinating Codex Goal/thread identity, opening disposition, and terminal
+fact. Workstation Control binds that id to local Goal/thread/process, lease,
+wake, and lifecycle observations; it does not own or reinterpret the semantic
+epoch record.
+
+A Continuation Checkpoint is an immutable CAS-backed ledger revision whose
+revision binds the SHA-256 digest of one canonical checkpoint document;
+transport copies and transcript summaries cannot replace those bytes. It binds
+the authoring epoch, Strategy and rationale, rejected alternatives, Branch and
+failed-mechanism posture, strongest Evidence and objections, proof obligations,
+Candidates and holds, material Context and provenance, resource posture,
+unresolved risks, next reassessment, and invalidation conditions. A successor
+records `adopt`, `revise`, or `stop` after reconstruction without requiring the
+predecessor transcript.
+These two record families are selected target data and are not yet implemented
+or qualified.
+
 ## Context and Session records
 
 Context records:
@@ -81,6 +103,13 @@ Strategy, Branch, Candidate, Context, output, resource, invalidation, and retry
 semantics. Settlement records the exact Evidence disposition and aggregate
 resource use once.
 
+An open Session reserves its full resource vector. Final settlement retains
+only charged cumulative use, releases peak capacity and unused cumulative
+budget, and cannot double-count either reservation or charge. Prepared Attempt
+identity, result observation, Evidence installation, terminal disposition,
+Session settlement, and coordinating-Codex semantic selection remain separate
+records; none is inferred from another merely because it exists.
+
 ## Attempt bindings
 
 The versioned Session intent and result envelope bind:
@@ -97,6 +126,12 @@ The versioned Session intent and result envelope bind:
 The workspace does not duplicate raw journal or provider state. It records the
 verified binding, current reconciliation disposition, and whether the result
 is eligible to settle the Session.
+
+Workstation `PreparedAttemptReceipt` and `AttemptTerminationObservation`
+references are fact/observation inputs only. Terminal disposition and any retry
+eligibility require a live issuer-sealed Workstation termination fact; unknown
+or late observations do not release resources, settle the Session, or acquire
+semantic authority.
 
 ## Evidence and Candidate records
 

@@ -21,6 +21,15 @@ snapshot in the same transaction as projections and auxiliary rows. Matching
 heads cannot substitute for that snapshot when authorization or accounting
 meaning is absent.
 
+A new Mission-runtime Store can be created only from an exact loader-issued
+`LIVE_CANONICAL` snapshot. The Store verifies the snapshot's issuer binding and
+re-reads every bound live authority surface before any filesystem effect, then
+repeats that verification immediately before the genesis commit. It persists
+the complete authority vector under fixed `mission_runtime` and root-digest-v3
+semantics. The operational Store `project_id` remains an explicit independent
+identity; callers cannot supply a substitute authority mapping or select the
+operating mode or root-digest version.
+
 Snapshot readers are read-only. Derived views are regenerated from owning
 records and never become a second source of truth.
 

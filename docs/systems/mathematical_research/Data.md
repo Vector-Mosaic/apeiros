@@ -24,9 +24,10 @@ The transaction boundary is the whole document. A dependency, verdict,
 citation, or target edit must leave every cross-reference valid in the same
 change.
 
-## Gate A qualification data
+## Read-Only Reference-Model Gate A qualification data
 
-Gate A adds no live mathematical or orchestration datastore. Its tracked data
+Read-Only Reference-Model Gate A adds no live mathematical or orchestration
+datastore. Its tracked data
 is qualification evidence under the existing `research_core/tests` tree:
 
 - a 557-row preservation-parity ledger covering the document, project, status
@@ -37,7 +38,8 @@ is qualification evidence under the existing `research_core/tests` tree:
   and the complete Campaign 015 pre/post state transition; and
 - one complete synthetic workbench fixture with one branch, strategy, context,
   session, and full-proof candidate; and
-- one evidence-only A-L scenario ledger whose executable Gate A portions are
+- one evidence-only A-L scenario ledger whose executable Read-Only
+  Reference-Model Gate A portions are
   tested while every authoritative or live-write portion is explicitly
   deferred and every overall scenario remains `partial_deferred`.
 
@@ -79,7 +81,7 @@ root by inference.
 
 The workspace persists immutable revisions or append-only records for:
 
-- Project and Mission;
+- Project, Mission, Executive Epoch, and Continuation Checkpoint;
 - Proof Program, Discovery Branch, and Strategy Item;
 - Context Manifest and rendered Context reference;
 - Research Session and semantic settlement;
@@ -112,6 +114,29 @@ are derived from the full chain, never copied from a caller-authored summary.
 
 The authority source governs cost and external effects. It is not proof
 Evidence and cannot appear as an Admission vote.
+
+### Executive Epoch and continuation data
+
+Mathematical Research owns the stable semantic Executive Epoch identity and
+its authority record. Each epoch binds one Mission revision, any predecessor
+Continuation Checkpoint, the coordinating Codex Goal/thread identity, bounded
+objective and non-goals, validation and stopping conditions, hard limits,
+opening disposition, and terminal fact. Workstation Control owns only the
+runtime binding of that semantic identity to a local Goal/thread/process,
+lease, wake, and lifecycle observation.
+
+A Continuation Checkpoint is an immutable, CAS-backed Mission-ledger revision.
+Its revision binds the SHA-256 digest of one canonical checkpoint document;
+transport copies and transcript summaries cannot replace those bytes. It binds
+the authoring epoch, current Strategy and rationale, rejected
+alternatives, Branch posture, failed mechanisms, strongest Evidence and
+objections, proof obligations, Candidates and holds, material Context and
+provenance references, resource posture, unresolved risks, next
+reassessment, and invalidation conditions. A successor epoch must reconstruct
+from these records without requiring the predecessor transcript and record
+`adopt`, `revise`, or `stop`. Transcript history is provenance only.
+These Executive Epoch and Continuation Checkpoint record families are selected
+target data and are not yet implemented or qualified.
 
 ### Session and Attempt data
 

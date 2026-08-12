@@ -39,7 +39,8 @@ record-level authority aliases are rejected.
 
 ## Read-only reference-model qualification contract
 
-`contracts/schemas/research_workbench.schema.json` defines the Gate A synthetic
+`contracts/schemas/research_workbench.schema.json` defines the Read-Only
+Reference-Model Gate A synthetic
 workbench. It is structurally closed with `additionalProperties = false` and
 keeps the `branch.*`, `strategy.*`, `context.*`, `session.*`, and `candidate.*`
 namespaces distinct. Candidate-local domains, objects, hypotheses, statements,
@@ -72,7 +73,8 @@ initial fixture.
 
 Session authorization is not free text: it declares
 `authority_class = non_authoritative`, `write_authority = none`, chooses only
-from the closed Gate A action vocabulary, and contains the complete mandatory
+from the closed Read-Only Reference-Model Gate A action vocabulary, and
+contains the complete mandatory
 prohibition set. Candidate-local identities are owned by exactly one candidate;
 cross-candidate references and cycles in either a candidate or the aggregate
 candidate graph are invalid. `construction_eligibility.status = eligible`

@@ -4,31 +4,7 @@
 
 ## Navigation
 
-- `docs/systems/mathematical_research/INDEX.md` - Routes readers to the
-  canonical system docs and implementation.
-- `docs/systems/mathematical_research/Vocabulary.md` - Owns accepted
-  system-wide term meaning and truth/non-claim distinctions applied by this
-  target architecture.
-- `docs/north_star/Project_Charter_Mathematical_Research.md` - Defines the
-  durable purpose, success conditions, non-goals, and epistemic invariants.
-- `docs/adr/20260809_mathematical_research_autonomous_mission_architecture.md`
-  - Defines direct autonomous RH research, role-separated autonomous
-  Admission, owner/system-rooted operational governance, and the replacement
-  boundary.
-- `docs/systems/mathematical_research/Subsystems/research_workspace/Architecture.md`
-  - Defines the target implementation blueprint for the incomplete autonomous
-  research workspace.
-- `docs/systems/mathematical_research/Reference_Model_Qualification.md` -
-  Records the completed read-only reference-model preservation and zero-mutation
-  assurance.
-- `docs/systems/mathematical_research/{Status,Behavior,Contracts,Data,Testing}.md`
-  - Define current implementation truth. This target document does not claim
-  that unimplemented objects already exist.
-- `docs/systems/mathematical_research/Operations/Research_Protocol.md` - Defines
-  the current proof-audit and campaign procedure.
-- `systems/mathematical_research/projects/riemann_hypothesis/research_state.json`
-  - Remains the canonical RH mathematical state until an explicitly approved,
-  parity-preserving cutover.
+[Private operational or separate-project material omitted.]
 
 ## Purpose, scope, and authority horizon
 
@@ -36,6 +12,8 @@ Mathematical Research is a durable environment for serious theorem research.
 It must make creative exploration possible while making it technically
 impossible for worker confidence, campaign completion, computation, polished
 prose, or repeated agreement to masquerade as proof.
+
+[Private operational or separate-project material omitted.]
 
 This document defines the target architecture. It generalizes epistemic and
 coordination mechanics only. Mathematical objects, proof obligations,
@@ -75,11 +53,13 @@ incremental assumption that every current field or workflow must survive.
 
 ### Adaptive executive and subordinate control
 
-The primary or coordinating Codex task is the long-lived logical adaptive
-Mission executive and the normal semantic control surface for Mission
-orchestration. `Long-lived` describes continuity of the logical role across a
-Mission; it does not select a daemon, service, process, restart, or state-handoff
-design.
+The coordinating Codex is the long-lived logical adaptive Mission executive
+and the normal semantic control surface for Mission orchestration. `Long-lived`
+means continuity of one logical role across finite, replaceable
+**Executive Epochs**, not an immortal transcript or process. One epoch holds
+semantic executive authority at a time.
+
+[Private operational or separate-project material omitted.]
 
 The coordinating task embodies the autonomous Strategy function. It reads
 current canonical, Mission, Strategy, Context, Session, Candidate, and Evidence
@@ -106,6 +86,46 @@ is explicitly ingested. Any resulting Candidate, Evidence, Strategy, or other
 workbench state remains non-authoritative; only exact mathematics crossing
 valid role-separated Admission may change canonical truth, and a Candidate
 author cannot admit that Candidate.
+
+### Mission Host and durable continuation
+
+The **Mission Host** is a closed nonsemantic lifecycle supervisor around the
+coordinating Codex. It may start, resume, wake, checkpoint, stop, or roll an
+already-authorized Executive Epoch; bind its Mathematical Research-owned
+semantic id to Goal/thread/process, lease, and wake identities; enforce hard
+budgets, reconcile processes and effects; and expose factual operational
+state. It cannot select Context, originate or rank Strategy,
+construct mathematical worker assignments, interpret Evidence, summarize a new
+research direction, choose continuation, or declare conclusions.
+
+Each epoch reads the durable Mission, Strategy, Context, Evidence, Candidate,
+objection, resource, and predecessor-checkpoint state. It writes a concise
+**Continuation Checkpoint** containing the Mission connection, Strategy and
+rationale, rejected alternatives, live and dormant branches, strongest
+Evidence and objections, failed mechanisms, Context and provenance references,
+resource posture, stopping conditions, and the next reassessment. A fresh
+successor reconstructs from that ledger without requiring the predecessor
+transcript and explicitly adopts, revises, or stops the prior Strategy.
+
+[Private operational or separate-project material omitted.]
+
+### Adaptive workforce and conditional Attempts
+
+Native Codex subagents are the default adaptive cognitive workforce. The
+executive dynamically chooses exploration, construction, falsification,
+source-audit, computation, formalization, reconstruction, synthesis, and review
+assignments according to the mathematical frontier. Ordinary native delegation
+is executive-internal cognition, not automatically a persisted Research
+Session or recoverable Workstation Attempt. Material conclusions, sources,
+objections, and artifacts enter the Mission ledger at their actual strength.
+
+The formal Workstation Attempt lane is used only when isolation, frozen input,
+exact-source or artifact custody, external effects, alternate environment or
+model configuration, independent replay, or recoverable process ownership
+justifies it. Every such Attempt retains all established identity, Context,
+resource, termination, retry, unknown-effect, recovery, and provenance
+invariants. One-shot `codex exec` is a worker provider only and never the
+executive.
 
 ### Preservation-first evolution
 
@@ -286,6 +306,18 @@ circularity map, target composition, applicable restrictions, and derived
 frontier. Programs reuse shared canonical claims instead of copying them. A
 challenge to a shared item freezes every dependent program at the affected
 edge.
+
+### One thin Mission ledger
+
+Mathematical Research owns one non-authoritative Mission ledger for the
+immutable Mission and non-goals, effective authority and caps, current Strategy
+and rationale, material Context selections and provenance, claims and proof
+obligations, Evidence and objections, branch state, Candidates and review
+state, resource use, holds, Executive Epoch identities, and Continuation
+Checkpoints. It is thin because it preserves the semantic frontier and exact
+evidence needed for reconstruction rather than every thought or transcript.
+
+[Private operational or separate-project material omitted.]
 
 ### Program, frontier, cursor, branch, and session
 
@@ -636,25 +668,7 @@ applicability require review. There is zero unexplained loss.
 
 ### Sequence
 
-1. preserve the incumbent canonical state and Campaign-v4 evidence while the
-   generic workspace replacement is completed;
-2. define generic Mission, Session, Attempt, Evidence, lifecycle, and
-   role-separated Admission contracts;
-3. port exact-source dispatch, provider fencing, settlement, reconciliation,
-   artifact verification, recovery, alerts, holds, readback, and failback into
-   those generic owners;
-4. redirect every caller, manifest, test, and current document to the generic
-   route, then delete the retired parallel paths and generated
-   retrieval;
-5. qualify the replacement on disposable roots, including restart, unknown
-   provider state, late output, migration, backup, restore, and failback;
-6. implement and verify the coordinating Codex executive's autonomous Strategy
-   selection, Context construction, worker delegation, semantic ingestion,
-   synthesis, and continuation over the subordinate Mission and Workstation
-   boundaries;
-7. independently implement and verify role-separated Admission; and
-8. run one bounded real RH Mission only after the preceding replacement and
-   verification gates pass.
+[Private operational or separate-project material omitted.]
 
 There is never dual proof authority. The incumbent whole-document canonical
 transaction remains the sole mathematical writer unless a later accepted
@@ -663,20 +677,24 @@ epoch.
 
 ### Gates and rollback
 
-Exclusive Mission cutover requires semantic coherence, preservation parity,
-authority isolation, generic contract verification, autonomous-loop behavior,
-operational reliability, tested rollback, durable authority promotion, and an
-exact owner-root or system-root authority source for the resulting resource and
-external-effect envelope. Documentation, green tests, worker agreement, elapsed
-time, or one successful artifact cannot cross that boundary.
+The three gates are independent:
 
-Before cutover, Campaign v4 remains the only coordinator and rollback leaves
-canonical state unchanged. Disposable replacement roots are deleted; the
-quiesced Card 11 observer remains retained only at its exact assurance scope. A
-schema migration rolls back schema, validators, tests, state, docs, tools,
-manifests, and projections together. No incumbent surface is deleted until its
-consumers migrate, evidence is preserved, rollback no longer requires it, and
-dependency tracing proves removal safe.
+[Private operational or separate-project material omitted.]
+
+Documentation, green tests, worker agreement, elapsed time, resumed task IDs,
+or one successful artifact cannot cross any gate. Each gate requires its exact
+observable evidence and proves only its stated scope.
+
+Before the noncanonical cutover, Campaign v4 remains the only coordinator and
+rollback leaves canonical state unchanged. Disposable replacement roots are
+deleted; the quiesced Card 11 observer remains retained only at its exact
+assurance scope. A schema migration rolls back schema, validators, tests,
+state, docs, tools, manifests, and projections together. No incumbent surface
+is deleted until its consumers migrate, evidence is preserved, rollback no
+longer requires it, and dependency tracing proves removal safe. A later-gate
+surface may remain preserved and inactive without blocking noncanonical
+research when caller/data tracing proves it cannot overlap coordination or
+effects.
 
 ## System ownership boundaries
 
@@ -689,6 +707,8 @@ The coordinating Codex task exercises adaptive Mission orchestration over
 those semantic owners. The Mission Controller validates and routes typed
 decisions, and the workspace writer persists accepted transitions; neither can
 invent them or bypass their required authority and identity bindings.
+
+[Private operational or separate-project material omitted.]
 
 Before exclusive cutover, Campaign v4 remains the only research coordinator.
 The quiesced Card 11 `pre_cutover_observer` permits no Mission, Strategy,
@@ -703,12 +723,15 @@ Candidate, Evidence interpretation, Admission, or proof meaning.
 
 A Codex-based Attempt provider is one worker lane under this split; it is not
 the coordinating Codex task and cannot replace the adaptive executive.
+Ordinary native-subagent cognition does not enter this Attempt boundary merely
+because it is delegated; the executive promotes only material research
+products into the Mission ledger.
 
 Git owns code/canonical history and replication. The Evidence CAS owns immutable
 bytes but not their mathematical meaning. Public disclosure remains an
 owner-governed boundary and is never an Admission side effect.
 
-## Current implementation delta (as-of 2026-08-10)
+## Current implementation delta (as-of 2026-08-11)
 
 The repository has a substantial reusable research foundation, but the complete
 autonomous loop and its coordinating Codex executive are not implemented. No
@@ -720,15 +743,16 @@ models, operator controls, backup/restore and migration machinery, Campaign-v4
 compatibility, Admission preparation, exact-source remote compute, and a
 Workstation-owned Research Attempt adapter.
 
-The bounded generic runtime includes
-`research_core.mission_attempt_runtime` for one caller-authored
-`branch_work` Session flow. `execute_mission_session_attempt` composes the
-versioned intent, Workstation Attempt, result, Evidence, and settlement path;
-`reconcile_mission_session_attempt` reconciles durable state without
-dispatch. Workspace schema v5 persists pending intent, prepared
-`session_attempt_binding`, received result, ordinary Evidence closure,
-`attempt_evidence_binding`, settlement, and readback. This tranche still
-requires complete direct test evidence before real use.
+The committed base includes `research_core.mission_attempt_runtime` and
+workspace schema v5 for one caller-authored `branch_work` Session flow.
+`execute_mission_session_attempt` composes the versioned intent, Workstation
+Attempt, result, Evidence, and settlement path;
+`reconcile_mission_session_attempt` reconciles durable state without dispatch.
+The preserved uncommitted integration WIP declares workspace schema v7 and
+root-contract v4 through migrations `0006_autonomous_mission.sql` and
+`0007_session_attempt_chain.sql`, adding generic Mission/Admission and plural
+Attempt-chain foundations. That schema-v7 WIP remains unqualified, has no
+production executive caller, and is not an active Mission runtime.
 
 The one retained project workspace is quiesced at schema version 4. It has no
 effective Mission, Strategy, Session, provider dispatch, canonical write, or
@@ -740,13 +764,7 @@ inventory retained data, regenerate retrieval outputs, and prove lifecycle,
 fencing, reconciliation, artifact, recovery, and failback behavior on
 disposable state.
 
-The missing target capabilities include integration of the coordinating Codex
-executive through typed owning boundaries; autonomous Strategy and Context
-generation; multi-Session continuation; retry selection; semantic synthesis;
-worker-proposal/orchestrator-decision separation; and role-separated autonomous
-Admission. Hosting, process lifetime, restart, and state handoff remain
-unresolved. Until those capabilities and the bounded runtime's recovery
-behavior pass disposable verification, no real RH Mission is authorized.
+[Private operational or separate-project material omitted.]
 
 Current software checks, worker agreement, remote execution, and historical
 receipts prove only their exact technical claims. They do not move a theorem-DAG
@@ -776,18 +794,23 @@ persisted before effect and bound to exact Mission, Session, source,
 provider/model, tool, network, filesystem, resource, path, input, output, and
 provider-fence identities. Recovery reconciles durable state and never launches.
 
-The complete autonomous loop is not accepted as implemented until current
-testing proves that the coordinating Codex executive, rather than deterministic
-state/effect code, originates semantic decisions; invalid typed requests remain
-rejectable; controller rejection cannot be overridden by model confidence; an
-Attempt provider cannot substitute for the executive; worker Strategy output
-cannot apply itself without an orchestrator-authored or -approved decision; and
-executive or worker agreement cannot bypass Admission. Testing must also prove
-useful Context construction and expansion, multi-Session continuation,
-collision, synthesis, Candidate behavior, Candidate-author/admitter separation,
-and atomic Admission on disposable state.
-No real Mission, daemon, public CLI, public-release workflow, or canonical
-change follows from this architecture alone.
+The Noncanonical Research Activation route is not accepted as implemented
+until current testing proves that the coordinating Codex executive, rather than
+deterministic state/effect code, originates Strategy, Context, delegation
+meaning, interpretation, synthesis, and continuation; invalid typed requests
+remain rejectable; controller rejection cannot be overridden by model
+confidence; an Attempt provider cannot substitute for the executive; worker
+Strategy output cannot apply itself; material native-subagent output enters the
+ledger at its actual strength; one finite epoch writes a sufficient checkpoint;
+and a fresh epoch reconstructs and explicitly adopts, revises, or stops the
+prior Strategy. The route must also prove hard resource/effect limits,
+immediate owner stop, actual RH-facing value, and zero canonical or public
+effect on disposable state.
+
+Candidate-author/admitter separation and atomic Admission remain mandatory for
+the later Canonical Admission Enablement Gate, not the noncanonical research
+gate. No real Mission, unattended-service claim, public-release workflow, or
+canonical change follows from this architecture alone.
 
 Physical separation of canonical state, distributed persistence, numerical
 ceilings, notification transports, and owner-governed public-release machinery

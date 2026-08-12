@@ -63,7 +63,8 @@ The tool performs no network access and writes no file.
 
 ## Read-only reference-model qualification behavior
 
-The existing `research_core` package now also implements the Gate A
+The existing `research_core` package now also implements the Read-Only
+Reference-Model Gate A
 qualification slice defined by `Reference_Model_Qualification.md`. Package APIs
 strictly capture the one authorized canonical state and Campaign/protocol
 buffers, recursively freeze them, bind all derived output to a complete
@@ -83,7 +84,8 @@ revalidated by replaying, its exact pure record transition or literal-duplicate
 merge chain. Candidate-local references cannot cross candidate ownership, the
 combined candidate graph must remain acyclic, and an `eligible` construction
 record requires an independent reviewer, evidence references, and explicit
-non-inferences. Session authorization is a closed Gate A vocabulary with no
+non-inferences. Session authorization is a closed Read-Only Reference-Model
+Gate A vocabulary with no
 write authority and with every canonical-write, mathematical-admission,
 campaign-dispatch, provider-mutation, and public-proof action prohibited.
 
@@ -110,8 +112,10 @@ Campaign, protocol, and canonical-state buffers before deriving a view.
 
 This behavior has no public CLI and creates no live workbench. The historical
 Migration Gate B is now named the Workbench Activation Gate; it, the Admission
-Pilot Gate, Orchestration Cutover Gate, canonical admission, and mathematical
-promotion remain separately unauthorized.
+Pilot Gate, exclusive coordination cutover, canonical admission, and
+mathematical promotion remain separately unauthorized. Exclusive coordination
+cutover is an owner-authorized action after the Noncanonical Research
+Activation Gate passes, not another activation gate.
 
 ## Research Workspace behavior
 

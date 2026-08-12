@@ -49,7 +49,8 @@ The terms form three connected groups:
 1. **Mathematical authority:** Canonical Mathematical Item, Proof Program,
    Admission, Evidence Item, Exact Refutation, and No-Result.
 2. **Non-authoritative research work:** Discovery Branch, Strategy Item,
-   Candidate, Context Manifest, Research Session, and Mission.
+   Candidate, Context Manifest, Research Session, Mission, Executive Epoch,
+   and Mission Host.
 3. **Incumbent coordination:** Native Research Campaign, whose current
    Campaign-v4 authority remains distinct from the accepted Mission model.
 
@@ -450,7 +451,10 @@ non-authoritative until exact mathematics crosses Admission. Session completion,
 resource consumption, worker agreement, or operational success changes no
 canonical verdict. A worker run is not a mathematical route merely because it
 executed, and an ordinary interactive subagent call is not retroactively a
-persisted Research Session or recoverable Attempt.
+persisted Research Session or recoverable Attempt. Material output from native
+subagent cognition is preserved as Evidence, an objection, a source reference,
+a Candidate proposal, or another exact ledger object at its actual strength;
+the delegation transcript itself does not become Mission truth.
 
 **Distinctions and relationships.** A Session performs one branch-relative or
 Mission-support assignment. Multiple operational retries remain one Session
@@ -483,8 +487,9 @@ with one finite objective, `coordination_mode = bounded_autonomous_control`,
 one effective `authority_source_ref`, providers, permissions, resource
 ceilings, expiry, delegation, interruption policy, and closeout conditions. It
 may span several authorized Proof Programs, Discovery Branches, and Research
-Sessions. At most one effective autonomous Mission may be active for a project
-and coordination epoch. Authority modes are `owner_root`, `system_root`,
+Sessions and several finite Executive Epochs. At most one effective autonomous
+Mission may be active for a project and coordination epoch. Authority modes are
+`owner_root`, `system_root`,
 `owner_expansion`, `system_expansion`, and `restrictive_descendant`.
 
 **Truth and non-claim boundary.** Mission is not a scheduler, proof ledger,
@@ -517,12 +522,69 @@ package and staged-activation application. [Status](Status.md) and the
 [workspace Status](Subsystems/research_workspace/Status.md) own current
 qualification and activation truth.
 
-**Intentionally deferred.** A complete live coordinating Codex executive, its
-subordinate Mission state-transition capability, the autonomous continuation
-loop, and the first real RH Mission are not current. This entry selects no
-hosting, process-lifetime, restart, or state-handoff mechanism. The inert C11-H
-pre-cutover observer root remains reusable assurance evidence but is not an
-effective Mission root.
+[Private operational or separate-project material omitted.]
+
+### Executive Epoch
+
+**Purpose.** Preserve one logical coordinating Codex role across finite task
+and transcript boundaries without making a process, transcript, or summary the
+Mission's brain.
+
+[Private operational or separate-project material omitted.]
+
+A Continuation Checkpoint is the durable semantic handoff containing the
+Mission connection, Strategy and rationale, rejected alternatives, live and
+dormant branches, strongest Evidence and objections, failed mechanisms,
+Context and provenance references, resource posture, stopping conditions, and
+the next reassessment. A successor epoch reconstructs from the ledger and
+explicitly adopts, revises, or stops the predecessor Strategy.
+
+**Truth and non-claim boundary.** An epoch is not the Mission, a proof object,
+an Admission role, a process-health guarantee, or a transcript identity.
+Completing, resuming, or replacing an epoch changes no canonical mathematics.
+The predecessor transcript is provenance and is not required continuation
+Context.
+
+**Distinctions and relationships.** Mission owns the durable objective and
+operational envelope; the Executive Epoch temporarily exercises semantic
+control; Strategy owns attention; the Continuation Checkpoint carries the
+reconstructable frontier; Mission Host owns only lifecycle mechanics.
+
+**Applying owners.** [Architecture](Architecture.md) owns semantic authority
+and continuity. The [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
+owns identity, ledger, checkpoint, and qualification application. [Status](Status.md)
+owns implementation truth.
+
+**Intentionally deferred.** No live epoch host, programmatic Goal equivalence,
+automatic rollover, or real Mission is established by this term.
+
+### Mission Host
+
+**Purpose.** Give the coordinating Codex a durable body and heartbeat without
+creating a deterministic mathematical strategist.
+
+**Definition and scope.** A Mission Host is the closed nonsemantic lifecycle
+supervisor for Executive Epochs. It may start, resume, wake, checkpoint, stop,
+or roll an already-authorized epoch; bind the Mathematical Research-owned
+semantic epoch id to local Goal/thread/process, lease, and wake identities;
+enforce hard budgets, reconcile processes and effects; and expose factual
+health and progress state through the canonical Workstation boundary.
+
+**Truth and non-claim boundary.** A Mission Host cannot select mathematical
+Context, originate or rank Strategy, construct semantic worker assignments,
+interpret Evidence, summarize a new research direction, choose continuation,
+or declare conclusions. A deterministic successor-prompt loop is not a Mission
+Host. Process health, token movement, or unattended uptime is not mathematical
+progress.
+
+**Distinctions and relationships.** The coordinating Codex is the executive;
+the Mission Host is its lifecycle substrate; Mission Controller validates
+typed state transitions; Workstation Control owns concrete Attempts; Admission
+owns canonical promotion. These roles must not collapse into one controller.
+
+[Private operational or separate-project material omitted.]
+
+[Private operational or separate-project material omitted.]
 
 ### Native Research Campaign
 

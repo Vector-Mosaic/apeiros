@@ -4,16 +4,7 @@
 
 ## Navigation and authority
 
-- [Mathematical Research Vocabulary](../../Vocabulary.md) owns the accepted
-  meanings applied here.
-- [Mathematical Research Architecture](../../Architecture.md) owns the
-  mathematical constitution and cross-system boundaries.
-- [Autonomous Mission ADR](../../../../adr/20260809_mathematical_research_autonomous_mission_architecture.md)
-  owns the replacement decision.
-- [Workstation Control Architecture](../../../workstation_control/Architecture.md)
-  owns raw Attempt execution and provider effects.
-- [Status](Status.md) owns current implementation truth. This target document
-  must not be read as proof that the complete loop exists.
+[Private operational or separate-project material omitted.]
 
 ## Intended outcome
 
@@ -22,17 +13,24 @@ for autonomous work on RH. It must:
 
 1. bind one finite Mission to an exact owner-rooted or system-rooted
    cost/effects envelope;
-2. let the coordinating Codex task embody autonomous Strategy and select and
-   continue mathematical work inside that envelope;
+2. let one finite Goal-mode coordinating Codex Executive Epoch embody
+   autonomous Strategy and select and continue mathematical work inside that
+   envelope;
 3. let that executive author useful, expandable Context judgments rather than
    intentionally incomplete packets;
-4. dispatch bounded Sessions through one generic Workstation-owned Attempt
-   route;
-5. preserve exact Evidence, objections, failures, resource use, and recovery;
-6. synthesize Session results into Candidates and further Strategy decisions;
-7. prepare role-separated autonomous Admission without becoming a second
+4. use native Codex subagents as the default adaptive workforce and preserve
+   their material conclusions, sources, objections, and artifacts in one thin
+   Mission ledger;
+5. use the generic Workstation-owned Attempt route only when isolation, frozen
+   input, exact-source/artifact custody, external effects, alternate runtime,
+   replay, or recoverable process ownership is required;
+6. preserve exact Evidence, objections, failures, resource use, and
+   Continuation Checkpoints across replaceable executive epochs;
+7. synthesize results into Candidates and further Codex-authored Strategy
+   decisions;
+8. prepare role-separated autonomous Admission without becoming a second
    mathematical authority; and
-8. fail closed before any unbound provider, network, canonical, destructive,
+9. fail closed before any unbound provider, network, canonical, destructive,
    public, or other external effect.
 
 The unit of work is one autonomous Mission. A build card, verification target,
@@ -57,6 +55,9 @@ The target does not:
   executive;
 - give Workstation Control Strategy, Candidate, Admission, or proof authority;
 - create a parallel theorem ledger, provider path, scheduler, or public route;
+- create a second App Server owner, task registry, state store, phone UI, or
+  deterministic successor-prompt loop for Mission hosting;
+- require ordinary native-subagent cognition to become a Workstation Attempt;
 - require case-by-case owner intervention for mathematics inside an effective
   Mission envelope; or
 - claim that a real RH Mission is active.
@@ -79,15 +80,7 @@ Mathematical Research owns:
 
 ### Coordinating Codex and subordinate control
 
-The target has one long-lived logical coordinating Codex task as the adaptive
-Mission executive. It authors or approves Strategy transitions, chooses and
-revises Context, delegates bounded Sessions to worker Codex tasks, interprets
-and synthesizes Evidence, and decides continuation, redirection, pause, and
-closeout. `Long-lived` identifies Mission-level logical continuity and does not
-select a process host, daemon, restart, or state-handoff mechanism. Worker
-output is untrusted result content. After envelope and artifact verification,
-it may be ingested at its actual strength as Evidence or treated as a proposal;
-it never becomes an automatic Strategy transition.
+[Private operational or separate-project material omitted.]
 
 The deterministic Mission Controller is subordinate. It validates a
 Codex-authored request against durable state and the effective envelope and
@@ -101,6 +94,16 @@ next semantic or mathematical work. Workstation Control is subordinate at the
 concrete Attempt/effect boundary. Admission remains role-separated: the
 coordinator may prepare or request a case but cannot admit its own Candidate or
 bypass independent review.
+
+The Mission Host is a second subordinate capability with a closed nonsemantic
+action set. Mathematical Research owns the stable semantic Executive Epoch id
+and authority record; the host owns its local Goal/thread/process binding,
+lifecycle, wake/lease identity, hard budgets, process reconciliation,
+checkpoint prompting, immediate stop, and factual monitoring through the
+existing Workstation Codex runtime boundary. It cannot select Context,
+originate Strategy, define worker meaning,
+interpret Evidence, author continuation, or construct a mathematical successor
+prompt.
 
 ### Workstation Control
 
@@ -140,10 +143,14 @@ The target uses existing owners rather than parallel mechanisms:
 - the canonical RH state and validator remain the only mathematical authority;
 - one coordinating Codex task is the target adaptive Mission executive and
   normal semantic control surface;
+- finite Goal-mode Executive Epochs carry that role, while one nonsemantic
+  Mission Host reuses the existing Workstation Codex runtime boundary;
 - `research_core` owns Mission-through-Admission semantics;
 - one WorkspaceStore owns non-authoritative Mission state;
 - one content-addressed Evidence store owns immutable artifacts;
-- Workstation Control's Research Attempt adapter owns provider execution;
+- native Codex subagents are the default adaptive workforce;
+- Workstation Control's Research Attempt adapter owns conditional isolated
+  provider execution;
 - the existing remote-compute route remains the only source-bound heavy-compute
   path;
 - ordinary logging and receipts remain evidence, never proof authority.
@@ -168,6 +175,31 @@ A Mission revision binds at least:
 - resource ceilings, expiry, pause/revocation state, and notification policy;
 - exact source and schema compatibility requirements.
 
+An Executive Epoch binds at least:
+
+- one stable epoch id and coordinating Codex thread/Goal identity;
+- its Mission revision and predecessor Continuation Checkpoint when any;
+- bounded objective, explicit non-goals, validation criteria, stopping
+  conditions, and hard token/time/concurrency/compute/effect limits;
+- status, lifecycle lease/wake identity, start and end observations, and the
+  actor identity authorized to author semantic decisions;
+- one final Continuation Checkpoint or an explicit failed-before-checkpoint
+  terminal fact.
+
+A Continuation Checkpoint binds at least:
+
+- the Mission and authoring Executive Epoch;
+- current Strategy ids/digests and rationale;
+- rejected alternatives, live and dormant Branches, and failed mechanisms;
+- strongest Evidence, objections, proof obligations, Candidates, and holds;
+- material Context/provenance references and resource posture;
+- stopping conditions and the next independent reassessment;
+- a content digest and predecessor checkpoint when any.
+
+The checkpoint contains semantic state, not a transcript dump. A successor
+must record `adopt`, `revise`, or `stop` against it before becoming the
+effective executive.
+
 A Research Session binds at least:
 
 - one semantic role and exact question;
@@ -189,30 +221,47 @@ mathematical meaning or sufficiency.
 
 ### Establish and activate
 
-1. Resolve an owner-root or system-root authority source.
-2. Validate exact source, schema compatibility, resource ceilings, providers,
+1. Load and reverify the exact issuer-sealed live canonical snapshot, then
+   create the Mission Store under its complete authority vector and fixed
+   Mission-runtime genesis binding.
+2. Resolve an owner-root or system-root operational authority source.
+3. Validate exact source, schema compatibility, resource ceilings, providers,
    tools, network, paths, expiry, and emergency controls.
-3. Reconcile prior journal state and prove no conflicting coordinator lease.
-4. Create the Mission revision and its initial Strategy portfolio atomically.
-5. Activate only after durable readback reproduces the effective envelope.
+4. Reconcile prior journal state and prove no conflicting coordinator lease.
+5. Create the Mission revision, initial Strategy portfolio, first Executive
+   Epoch authorization, and hard-disabled canonical/public/expansion/
+   credential/destructive effect posture atomically.
+6. Start or bind one finite Goal-mode Codex epoch through the canonical
+   Workstation Codex runtime boundary or the operator-started Goal facility
+   qualified for the current gate.
+7. Activate only after durable readback reproduces the effective envelope,
+   epoch identity, limits, stop path, and effect denials.
 
 Activation grants operational capacity only. It changes no canonical
 mathematics.
 
 ### Select, contextualize, and dispatch
 
-1. The coordinating Codex task, exercising Strategy, selects an eligible
+1. The coordinating Codex, exercising Strategy, selects an eligible
    mathematical unit from current canonical state, Evidence, collision data,
    and opportunity cost.
 2. The coordinating Codex authors the Context decision: useful included
    material, known omissions, permitted retrieval, and invalidation rules.
-   Deterministic cataloging and rendering materialize that decision without
-   inventing relevance or mathematical direction.
-3. The Session intent binds the exact semantic assignment and output contract.
-4. Mathematical Research requests one generic Attempt from Workstation
-   Control.
-5. Workstation Control persists the Attempt before any provider effect and
-   returns only through the versioned result envelope.
+   Deterministic cataloging may enumerate source handles and rendering may
+   materialize the authored selection, but neither may infer relevance or
+   mathematical direction.
+3. The executive dynamically chooses a native subagent assignment by default.
+   Material returned conclusions, sources, objections, and artifacts enter the
+   ledger through typed Evidence or proposal ingestion; ordinary subagent
+   cognition does not become an Attempt merely because it was delegated.
+4. If the work needs isolation, frozen input, exact-source/artifact custody,
+   external effects, alternate environment/model configuration, replay, or
+   recoverable process ownership, the executive authors a Research Session and
+   selects the formal Attempt lane.
+5. For that conditional lane, the Session intent binds the exact semantic
+   assignment and output contract; Mathematical Research requests one generic
+   Attempt from Workstation Control; Workstation persists the Attempt before
+   effect and returns only through the versioned result envelope.
 
 Context may expand during legitimate research within the Mission envelope.
 Security, licensing, privacy, cost, relevance, and finite-scope restrictions
@@ -220,17 +269,24 @@ remain valid; artificial deprivation for scoring does not.
 
 ### Ingest, synthesize, and continue
 
-1. Verify the result envelope, Attempt identity, source, fences, and sealed
-   artifacts.
-2. Ingest output as Evidence with its actual strength and limitations.
-3. Settle the Session and resource aggregate exactly once.
+1. For a formal Attempt, verify the result envelope, Attempt identity, source,
+   fences, termination fact, and sealed artifacts. For native cognition, bind
+   the executive/subagent identity and exact material artifact or statement.
+2. Ingest material output as Evidence, objection, source, Candidate proposal,
+   or No-Result with its actual strength and limitations.
+3. Settle any formal Session and resource aggregate exactly once; native
+   delegation receives factual epoch resource accounting without fabricating a
+   Session/Attempt chain.
 4. Detect collisions with existing canonical items, Candidates, Branches,
    Evidence, and prior failed mechanisms.
-5. The coordinating Codex interprets and synthesizes the result into a
+5. The coordinating Codex interprets and synthesizes the material into a
    Candidate update, Branch update, new question, Exact Refutation proposal,
    No-Result, or another Strategy decision.
 6. The coordinating Codex chooses whether to continue, redirect, pause, or
    close while useful work remains inside the effective envelope.
+7. Before the epoch ends, the coordinating Codex writes the required
+   Continuation Checkpoint. The next epoch cannot silently inherit Strategy;
+   it must reconstruct and record `adopt`, `revise`, or `stop`.
 
 A worker-produced Strategy-shaped result remains a proposal and cannot revise
 Strategy until the coordinating Codex authors or explicitly approves the
@@ -349,36 +405,25 @@ migration-and-delete trigger.
 
 ## Verification and activation gates
 
-The replacement must prove, on disposable state:
+### Noncanonical Research Activation Gate
 
-- schema closure and immutable identity;
-- owner-root and system-root authority resolution;
-- expansion and restrictive-descendant monotonicity;
-- exact-source, provider, model, tool, network, resource, and path fencing;
-- persist-before-effect Attempt journaling;
-- cancellation, timeout, late-output, unknown-effect, and retry behavior;
-- content-addressed sealing and admission-time rehash;
-- exactly-once Session settlement and Mission accounting;
-- crash recovery, restart reconciliation, backup, restore, and failback;
-- one logical coordinating Codex Mission identity with continuity across
-  durable state readback, bounded worker delegation, result interpretation, and
-  continuation;
-- coordinating-Codex origination of Strategy and Context judgments and
-  synthesis and continuation decisions rather than deterministic state/effect
-  code;
-- worker Strategy proposals that cannot apply themselves without an
-  orchestrator-authored or -approved decision;
-- rejectable invalid requests that model confidence cannot override, and proof
-  that an Attempt provider cannot substitute for the executive;
-- useful Context expansion and invalidation;
-- Strategy selection, collision detection, synthesis, and continuation;
-- author/admitter separation and canonical atomicity;
-- zero canonical, public, or other external effect during qualification.
+This is the only gate that blocks the first bounded real RH research Mission.
+On disposable state it must prove:
 
-Only after replacement deletion and disposable verification may one bounded
-real RH Mission be activated. Its result may be useful progress, an Exact
-Refutation, a partial lemma, a No-Result, or a newly exposed gap. None of those
-outcomes establishes RH without valid Admission.
+[Private operational or separate-project material omitted.]
+
+Green infrastructure, a completed Goal, worker agreement, remote-compute
+success, task-id resumption, or unattended uptime does not pass this gate.
+
+[Private operational or separate-project material omitted.]
+
+[Private operational or separate-project material omitted.]
+
+### Canonical Admission Enablement Gate
+
+[Private operational or separate-project material omitted.]
+
+[Private operational or separate-project material omitted.]
 
 ## Current implementation boundary
 
@@ -389,9 +434,4 @@ The intended generic contract names are
 status is reported only in [workspace Status](Status.md) and
 [workspace Testing](Testing.md).
 
-The coordinating Codex executive and its integration through existing typed
-owning boundaries are target-only and unimplemented. Hosting, process lifetime,
-restart, and state handoff remain unresolved. Autonomous Strategy selection,
-Context construction, multi-Session continuation, semantic synthesis,
-autonomous Admission, canonical mutation, and public effect remain target-only
-until current docs cite passing implementation evidence.
+[Private operational or separate-project material omitted.]

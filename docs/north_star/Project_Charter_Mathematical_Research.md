@@ -17,6 +17,8 @@ claim is independently auditable, its dependencies are explicit, failed routes
 remain visible, literature hypotheses are pinned, and computation cannot be
 mistaken for proof.
 
+[Private operational or separate-project material omitted.]
+
 The first and currently only implemented project is the Riemann Hypothesis.
 The system boundary is general enough to host another theorem project, but no
 generic proof engine or cross-project abstraction is claimed until a second
@@ -24,6 +26,10 @@ real project establishes that need.
 
 ## Success definition
 
+- The ultimate outcome is a correct proof or disproof of RH whose exact
+  statement, dependencies, derivation, assumptions, and verification package
+  can withstand independent reconstruction. No architecture or software gate
+  makes that outcome likely or claims it has occurred.
 - A future researcher can identify the first open dependency without rereading
   assistant-generated working notes.
 - Exact statements, hypotheses, verdicts, citations, and downstream usability
@@ -34,15 +40,13 @@ real project establishes that need.
   with their actual proof strength.
 - Raw prompts, model drafts, virtual environments, and run logs never become
   mathematical authority merely because they are archived.
+- One durable Mission can survive replacement of a Codex task or transcript
+  through concise semantic checkpoints, while each fresh executive remains
+  free to revise or abandon the inherited Strategy.
 
 ## Non-goals
 
-- Claiming a theorem from finite moments, bounded-degree tests, floating-point
-  evidence, model agreement, or a green verification target.
-- Reusing PatchProof's code-patch semantics or Vulnerability Remediation's
-  dependency-security proof harness.
-- Owning public answer synthesis, repo retrieval, or Protocol Runner execution.
-- Treating the system as an automated theorem prover.
+[Private operational or separate-project material omitted.]
 
 ## Epistemic invariants
 
