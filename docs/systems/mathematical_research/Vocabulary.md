@@ -179,12 +179,24 @@ scope, strength, limitations, provenance, independence disclosures, and
 non-inferences. Distinct reviews or executions may remain distinct Evidence
 Items even when they share the same bytes.
 
+Exact explicit native assignments and outputs may enter this lineage before
+their mathematical significance is interpreted. Such material is preserved as
+an untrusted, uninterpreted proposal with only mechanically established custody
+and provenance. Later executive interpretations attach append-only scoped
+meaning and Mission use to the same immutable material rather than copying it
+into a second Evidence object.
+
 **Truth and non-claim boundary.** Evidence never promotes itself. Its strength
 remains what was actually established: heuristic, numerical diagnostic, exact
 finite identity, rigorous bounded result, conditional theorem, general theorem,
 formal certificate, or exact counterexample as applicable. Repetition,
 precision, compute scale, worker agreement, confidence, qualification, or
 deduplication cannot upgrade that strength.
+Capture proves only that exact material was observed under the recorded
+mechanical circumstances; it does not prove correctness, assignment
+fulfillment, independence, Strategy consequence, Candidate status, Gate
+qualification, Admission, or canonical truth. Uninterpreted means not yet
+semantically judged, not absent, invalid, or worthless.
 
 **Distinctions and relationships.** Evidence may support a Canonical
 Mathematical Item, Admission Case, Candidate, Session, Campaign closeout, or
@@ -393,33 +405,41 @@ is established by this entry.
 
 ### Context Manifest
 
-**Purpose.** Make research context selection and expansion explicit,
-reproducible, and invalidatable without treating a rendered packet as
-authority or intentionally starving research of useful material.
+**Purpose.** Give each model-bearing role the broadest useful access and active
+view for its mathematical job without treating a rendered packet as authority,
+forcing exhaustive accounting, or intentionally starving research of useful
+material.
 
-**Definition and scope.** A Context Manifest records Strategy and Context
-judgments authored by the coordinating Codex task: exact included references
-and reasons, known omissions and reasons, permitted retrieval and expansion,
-provenance, authority and write boundaries, circularity and target-strength
-restrictions, byte/reference budgets, and invalidation conditions for one
-bounded assignment. **Context** is a controlled shorthand when it clearly
-denotes this identity.
+**Definition and scope.** Context is a lossless access relationship to the
+authorized research corpus and retrieval routes, expressed through role-optimal
+active working views. A Context Manifest records the coordinating executive's
+consequential judgments for one assignment or decision: what material grounds,
+changes, limits, or interprets it; applicable restrictions and proof-strength
+boundaries; materially known omissions; exact access paths to underlying
+material; and dependency-local invalidation conditions. It need not enumerate
+every available, viewed, included, or omitted record. **Context** remains a
+controlled shorthand when it clearly denotes this identity.
 
-**Truth and non-claim boundary.** Inclusion is exposure, not mathematical
-applicability or proof. Omission is not refutation. Context is selected and
-expanded for research usefulness; limits come from relevance, security,
-licensing, privacy, cost, or the finite task boundary. Rendering is mechanical:
-it cannot infer relevance, applicability, or authority, and it cannot silently
-truncate. A deterministic catalog, projection, renderer, controller, or
-provider may constrain or materialize an authored Context decision but cannot
-substitute for that judgment. A stale Context blocks its dependent research or
-Admission use but does not mutate canonical mathematics.
+**Truth and non-claim boundary.** Material that is available, active in
+attention, actually inspected, or genuinely depended upon occupies four
+different relations. Exposure is not applicability or proof, and omission is
+not refutation. Context is selected and expanded for research usefulness;
+limits come from a specific relevance, independence, finite-attention,
+security, licensing, privacy, cost, provider, or effect reason and last no
+longer than that reason. Rendering is mechanical: it cannot infer relevance,
+applicability, or authority, and it cannot silently truncate or label a partial
+view complete. A stale dependency blocks only the reasoning or Admission use
+that relies on it unless wider contamination is established.
 
-**Distinctions and relationships.** The manifest owns selection, known
-omissions, and expansion history; a Context packet is its derived payload.
-Research Session owns actual consumption and retrieval deviations. Candidate,
-canonical, authority, or renderer changes invalidate a Context only according
-to its recorded rules; they never silently retarget it.
+**Distinctions and relationships.** The manifest owns consequential Context
+judgments, not an item-by-item consumption or negative-accounting ledger. A
+packet, panorama, index, capsule, or search result is a derived orientation or
+presentation over exact retrievable material. Retrieval that deepens the same
+assignment is ordinary autonomous cognition; a material change to question,
+Branch, Strategy purpose, requested proof strength, independence design,
+resource allocation, or authorized envelope returns to the executive for
+reframing. Historical Context remains immutable at its established scope while
+linked corrections or current views may narrow or restore applicability.
 
 **Applying owners.** [Architecture](Architecture.md) owns context authority,
 anchoring, and invalidation principles. [Reference Model Qualification](Reference_Model_Qualification.md)
@@ -429,7 +449,8 @@ and its [Data model](Subsystems/research_workspace/Data.md) own inactive exact
 revision bindings.
 
 **Intentionally deferred.** The complete live Context selection, retrieval,
-deduplication, and invalidation service is not current.
+deduplication, and invalidation service is not current. This term chooses no
+exact paging, packet, index, API, or storage mechanism.
 
 ### Research Session
 
@@ -532,6 +553,12 @@ Mission's brain.
 
 [Private operational or separate-project material omitted.]
 
+Each epoch begins from an organized Mission panorama spanning the mathematical
+frontier, Strategy, strongest Evidence and objections, serious alternatives,
+resources, holds, and material uncertainties, with lossless access to complete
+underlying research material. The panorama is an orientation layer, not a
+minimum packet or undifferentiated archive dump.
+
 A Continuation Checkpoint is the durable semantic handoff containing the
 Mission connection, Strategy and rationale, rejected alternatives, live and
 dormant branches, strongest Evidence and objections, failed mechanisms,
@@ -542,8 +569,9 @@ explicitly adopts, revises, or stops the predecessor Strategy.
 **Truth and non-claim boundary.** An epoch is not the Mission, a proof object,
 an Admission role, a process-health guarantee, or a transcript identity.
 Completing, resuming, or replacing an epoch changes no canonical mathematics.
-The predecessor transcript is provenance and is not required continuation
-Context.
+The predecessor transcript is provenance and is excluded from the successor's
+initial independent disposition; after the successor records `adopt`, `revise`,
+or `stop`, it may retrieve that transcript when useful to later research.
 
 **Distinctions and relationships.** Mission owns the durable objective and
 operational envelope; the Executive Epoch temporarily exercises semantic
@@ -564,11 +592,13 @@ automatic rollover, or real Mission is established by this term.
 creating a deterministic mathematical strategist.
 
 **Definition and scope.** A Mission Host is the closed nonsemantic lifecycle
-supervisor for Executive Epochs. It may start, resume, wake, checkpoint, stop,
-or roll an already-authorized epoch; bind the Mathematical Research-owned
-semantic epoch id to local Goal/thread/process, lease, and wake identities;
-enforce hard budgets, reconcile processes and effects; and expose factual
-health and progress state through the canonical Workstation boundary.
+supervisor for Executive Epochs. It may start, resume, wake, stop, or roll an
+already-authorized epoch; observe and mechanically persist an
+executive-authored checkpoint; bind the Mathematical Research-owned semantic
+epoch id to local Goal/thread/process, lease, and wake identities; enforce hard
+budgets, reconcile processes and effects; and expose factual health and
+progress state through the canonical Workstation boundary. It cannot author or
+repair checkpoint meaning.
 
 **Truth and non-claim boundary.** A Mission Host cannot select mathematical
 Context, originate or rank Strategy, construct semantic worker assignments,

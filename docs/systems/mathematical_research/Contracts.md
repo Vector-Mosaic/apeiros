@@ -130,7 +130,7 @@ never auto-resumes a Mission or launches an Attempt.
 
 ### Mission authority contract
 
-Mission schema v4 requires:
+Mission schema v6 requires:
 
 - `coordination_mode = bounded_autonomous_control`;
 - one stable `authority_source_ref`;
@@ -153,17 +153,26 @@ promote, refute, publish, mutate canonical state, or rank a Candidate as true.
 ### Session and Attempt contract
 
 Mathematical Research owns the closed versioned
-`research_session_execution_intent` and
-`research_attempt_result_envelope` semantic contracts. Workstation
+`research_session_execution_intent.v5` and
+`research_attempt_result_envelope.v5` semantic contracts. Workstation
 Control owns concrete Attempt identity, transport, provider lifecycle, raw
 telemetry, cancellation, timeout, retry, reconciliation, and output sealing.
+
+The canonical `rh_cognitive_execution_policy.v1` contract is the sole model
+policy for RH cognition. Its closed current projection binds provider
+`openai`, model `gpt-5.6-sol`, Codex session reasoning effort `ultra`, pinned
+App Server and native multi-agent versions, and a forbidden native spawn
+override policy. Mission authorization profiles, Session intents, Attempt
+bindings, provider-safe specs, process receipts, and Goal model attestations
+must bind the same policy. Provider-wire effort `max` is derived from the
+pinned Codex policy and is recorded as not runtime-observed.
 
 Before provider effect, one Attempt must bind:
 
 - exact Mission revision and effective `authority_source_ref`;
 - Session id, semantic work unit, role, question, and output contract;
 - exact source revision and working location;
-- provider and model profile;
+- provider, model profile, and reasoning effort;
 - tool, network, filesystem, and resource policy;
 - input artifact identities and digests;
 - retry lineage and provider fence.
@@ -182,10 +191,14 @@ Session.
 ### Strategy, Context, synthesis, and Admission contract
 
 Strategy autonomously owns Branch attention and continuation inside the
-Mission envelope. Context records useful material, known omissions, permitted
-retrieval, and invalidation conditions. It may expand within the effective
-authority; selection limits are grounded in relevance, security, licensing,
-privacy, cost, or the finite task boundary.
+Mission envelope. Native Context is a lossless access relationship to the
+authorized corpus through role-optimal active views. It records consequential
+grounding, restrictions, materially known omissions, exact access paths, and
+dependency-local invalidation; it does not require exhaustive inclusion,
+omission, lookup, or consumption accounting. Retrieval that deepens the same
+assignment is ordinary autonomous cognition inside effective authority.
+Selection limits require a specific relevance, independence, finite-attention,
+security, licensing, privacy, cost, provider, or effect basis.
 
 Session settlement records Evidence at its actual strength. Collision and
 synthesis may update a Candidate, Discovery Branch, open question, Exact
@@ -198,6 +211,47 @@ Evidence, objections, assumptions, dependencies, claimed scope, proposed
 canonical delta, and review record. Only the independent Admission Decision and
 successful canonical transaction may change mathematical truth.
 
+### Accepted Mission operation contract boundary
+
+The accepted target has one Mathematical Research-owned machine-readable
+Mission operation contract at the application boundary. It composes existing
+Mission, Executive Epoch, Strategy, Context, Evidence, Candidate, transition,
+and writer invariants rather than cloning their internal schemas. The
+model-facing and CLI surfaces are authorized projections of this one contract;
+filtering may remove capabilities but cannot redefine operation meaning,
+preconditions, effect class, owner-fact injection, or property-strength error
+meaning.
+
+The corresponding semantic console exposes six distinct executive judgments:
+orient, retrieve, record Strategy, record Context judgment, interpret already
+preserved material, and checkpoint with a continuation disposition. Opening and
+binding an epoch, exact native-material capture, identities, current revisions,
+clocks, hashes, encodings, custody handles, observed model facts, resource
+measurements, emergency fencing, and concrete stopping remain owner-derived
+mechanics rather than model-authored semantic input.
+
+Every explicit native assignment and output crossing the controlled boundary
+is preserved before executive classification through one Evidence-owned
+lineage. Capture establishes exact observed material and mechanically known
+provenance only. Append-only executive interpretation establishes scoped
+subject, strength, limitations, omissions, dependencies, objections,
+non-inferences, and Mission use without overwriting the material or creating a
+second ledger.
+
+No-effect request rejection is call-local. A materially changed correction may
+proceed when it addresses the cause and authority and limits remain valid;
+unchanged cause remains blocked. Systemic interface defects stop the affected
+operation, Goal-local failure terminates that Goal while preserving committed
+and captured state, and Mission fencing is reserved for shared or uncertain
+effect, authority, identity, writer, credential, security, or containment risk.
+Recovery never interprets, fabricates a checkpoint, inherits authority, or
+dispatches.
+
+This section is accepted target contract authority. It does not assert that the
+canonical machine contract, semantic console, automatic capture handoff, or
+property-local failure route is implemented or qualified, and it chooses no
+exact API names, request fields, paging scheme, schema layout, or error envelope.
+
 ### Card 11 assurance boundary
 
 [Private operational or separate-project material omitted.]
@@ -206,10 +260,12 @@ successful canonical transaction may change mathematical truth.
 
 Schema and package presence do not prove the complete autonomous loop. Current
 implementation and verification are reported in [Status](Status.md) and
-[Testing](Testing.md). Autonomous Strategy selection, Context construction,
-multi-Session scheduling, semantic synthesis, role-separated Admission,
-canonical mutation, and public effect remain unavailable until those current
-owners cite direct evidence.
+[Testing](Testing.md). The accepted Mission operation contract, semantic
+console, role-optimal Context route, automatic preserve-first native Evidence,
+and property-local failure and salvage semantics are not current behavior until
+those owners cite direct evidence. Autonomous Strategy selection, multi-Session
+scheduling, semantic synthesis, role-separated Admission, canonical mutation,
+and public effect likewise remain unavailable.
 
 ## Claim contract
 

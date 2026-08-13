@@ -97,6 +97,11 @@ silently truncates. Historical replay verifies six byte-bound cases and the
 complete five-pointer Campaign 015 admission delta. Every operation is
 read-only and reports `mathematical_effect = none`.
 
+That renderer and its exact partition are current reference-model behavior for
+frozen packets; they are not the accepted ordinary native executive Context
+path. The target native route uses role-optimal active views and lossless
+retrieval without requiring every available item to be classified.
+
 `complete_applicable` is complete only for an explicitly attested bounded
 materiality universe. Every member is classified exactly once as included or
 intentionally omitted, and every target-strength guard must belong to that
@@ -135,7 +140,7 @@ closed.
 
 [Private operational or separate-project material omitted.]
 
-The replacement route uses Mission schema v4. An effective Mission has
+The replacement route uses Mission schema v6. An effective Mission has
 `coordination_mode = bounded_autonomous_control`, a stable
 `authority_source_ref`, and one of `owner_root`, `system_root`,
 `owner_expansion`, `system_expansion`, or
@@ -159,10 +164,18 @@ Admission as accepted output. A retry requires a new Attempt identity linked to
 the same byte-identical Session; a changed semantic assignment requires a new
 Session.
 
-The complete autonomous loop is not current. Autonomous Strategy selection,
-Context construction and expansion, multi-Session scheduling, mathematical
+The complete autonomous loop is not current. The accepted target has one
+Mathematical Research-owned operation contract projected into a thin semantic
+console; role-optimal panorama and lossless Context access; automatic
+preservation of explicit native assignment and output material before executive
+interpretation; property-local call, Goal, Mission, and qualification failure;
+and fresh-successor disposition of a failed epoch's committed or captured
+interval. Current behavior does not yet provide or qualify that integrated
+route. Autonomous Strategy selection, multi-Session scheduling, mathematical
 collision and synthesis, role-separated Admission, canonical mutation, and
-public effect remain target-only. No real RH Mission is active.
+public effect remain target-only. The existing Gate-A plan and bundle encode
+the superseded exhaustive mechanical workflow and must not launch. No real RH
+Mission is active.
 
 ## Campaign behavior
 

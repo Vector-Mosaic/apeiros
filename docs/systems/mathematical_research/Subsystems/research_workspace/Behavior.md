@@ -35,7 +35,7 @@ records and never become a second source of truth.
 
 ## Mission authority behavior
 
-Mission schema v4 binds
+Mission schema v6 binds
 `coordination_mode = bounded_autonomous_control`, a stable
 `authority_source_ref`, and one of:
 
@@ -58,10 +58,14 @@ effective envelope.
 
 ## Context and Session behavior
 
-Context records useful included material, known omissions, permitted retrieval
-and expansion, provenance, budgets, and invalidation conditions. Rendering is
-deterministic and cannot silently truncate or infer proof authority. Retrieval
-may expand Context when relevant and allowed by the Mission envelope.
+The current preactivation Context path records an exhaustive included/omitted
+catalog partition and expansion metadata. That behavior is code-backed but is
+not the accepted ordinary-exploration contract: it is too broad for creative
+attention and has not been behavior-qualified. The accepted target instead
+distinguishes material available to retrieve, actively supplied, actually
+inspected, and depended on, with lossless retrieval and only consequential
+known omissions or invalidation facts persisted. That target is not yet
+implemented.
 
 A Research Session is one semantic assignment. Its intent binds the exact
 Mission revision, authority source, Strategy/Branch/Candidate references as
@@ -106,6 +110,13 @@ content fails closed.
 Evidence retains actual strength, provenance, independence disclosures,
 limitations, and non-inferences. Process success, repetition, scale, or worker
 agreement cannot upgrade that strength.
+
+The current Goal boundary records native-delegation identity and digests, while
+the coordinating model later resubmits assignment/output bytes and semantic
+classification through the Mission interface. It does not yet automatically
+preserve exact readable native material before classification. The accepted
+preserve-first handoff and append-only later interpretation remain target
+behavior.
 
 After settlement, collision and synthesis may:
 
@@ -156,7 +167,13 @@ artifacts, caches, and generated routing. No fallback selects it.
 ## Current limitation
 
 Mission/Attempt replacement mechanics do not establish the complete autonomous
-loop. Strategy selection, Context construction and expansion, multi-Session
-scheduling, mathematical synthesis, role-separated Admission, canonical
-mutation, and public effect remain unavailable until current tests prove them.
-No real RH Mission is active.
+loop. The current preactivation Mission interface, CLI, qualification runner,
+and Host consumer also carry parallel operation catalogs, fixed qualification
+choreography, and a shared ordinary-rejection quota. They are experimental and
+are not a durable supported Mission-operation contract. The installed bundle
+that contains this behavior is not launch-authoritative after the accepted
+redesign. Strategy selection, the role-optimal Context path, automatic native
+material custody, property-local correction and failure, mathematical
+synthesis, role-separated Admission, canonical mutation, and public effect
+remain unavailable until current tests prove them. No real RH Mission is
+active.

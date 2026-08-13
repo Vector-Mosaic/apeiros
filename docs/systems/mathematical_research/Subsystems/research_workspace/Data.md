@@ -50,7 +50,7 @@ not a replacement for immutable history.
 
 ## Mission and authority records
 
-Mission schema v4 records:
+Mission schema v6 records:
 
 | Field | Meaning |
 |---|---|
@@ -88,15 +88,19 @@ or qualified.
 
 ## Context and Session records
 
-Context records:
+Native executive Context records only consequential semantic judgments:
 
-- exact included references and reasons;
-- known omissions and reasons;
-- allowed retrieval and expansion;
-- provenance and independence restrictions;
-- byte/reference budgets;
-- circularity and target-strength guards;
-- invalidation conditions and expansion history.
+- the role, question, and active view when material selection matters;
+- material known omissions and reasons, when any;
+- allowed lossless retrieval and source/provenance restrictions;
+- independence, circularity, and target-strength treatment; and
+- dependencies whose change invalidates the affected reasoning.
+
+Available, actively supplied, inspected, and actually depended-on material are
+distinct facts. Ordinary exploration does not persist an exhaustive catalog
+partition or per-expansion knowledge delta. A genuinely frozen formal Session/
+Attempt retains its exact complete Context identity, budgets, and no-truncation
+contract as a separate applying lane.
 
 A Session record binds one semantic role and exact question to Mission,
 Strategy, Branch, Candidate, Context, output, resource, invalidation, and retry
@@ -135,14 +139,14 @@ semantic authority.
 
 ## Evidence and Candidate records
 
-Evidence installation state and semantic availability are separate.
-`installed_pending_metadata` content is not ordinarily readable. Availability
-requires committed metadata and closure plus a store-issued verified-read
-handle rechecked at use time.
-
-Evidence metadata includes subject, scope, strength, provenance, independence
-disclosures, limitations, and non-inferences. Equal content digests do not
-merge those meanings.
+Evidence installation state and semantic interpretation are separate. Exact
+native assignment/output material may first be installed as readable captured
+material with mechanical provenance and no asserted mathematical strength.
+Later append-only interpretations add subject, scope, strength, independence
+disclosures, limitations, and non-inferences without replacing the captured
+bytes. Availability still requires committed closure plus a store-issued
+verified-read handle rechecked at use time. Equal content digests do not merge
+interpretation, provenance, or Evidence lineage.
 
 Candidate records contain exact objects, statements, hypotheses,
 normalizations, dependencies, component Evidence, objections, gaps,
