@@ -528,6 +528,7 @@ type StartedQualificationThreadEnvelope = {
   sessionId: string
   existingThreadIds: ReadonlySet<string>
   existingLoadedThreadIds: ReadonlySet<string>
+  runtimeWorkspaceRootCount: 1
   mcpInventoryPageCount: number
   exposedMcpCapabilities: 0
   appInventoryPageCount: number
@@ -790,8 +791,8 @@ function normalizeMcpServerNames(values: readonly string[]): string[] {
 }
 
 function normalizeDynamicTools(values: readonly DynamicToolSpec[]): DynamicToolSpec[] {
-  if (!Array.isArray(values) || values.length < 1 || values.length > MAX_DYNAMIC_TOOLS) {
-    throw new Error(`dynamicTools must contain from 1 through ${MAX_DYNAMIC_TOOLS} curated tools`)
+  if (!Array.isArray(values) || values.length > MAX_DYNAMIC_TOOLS) {
+    throw new Error(`dynamicTools must contain from 0 through ${MAX_DYNAMIC_TOOLS} curated tools`)
   }
   const normalized = values.map((value) => {
     if (!value || value.type !== 'function' || !DYNAMIC_TOOL_NAME.test(value.name)) {
@@ -3176,7 +3177,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     if (this.options.restartOnUnexpectedExit !== false) {
       throw new Error('bounded Goal qualification must disable automatic App Server restart')
     }
-    if (!this.options.dynamicToolHandler) {
+    if (dynamicTools.length > 0 && !this.options.dynamicToolHandler) {
       throw new Error('bounded Goal qualification requires the curated dynamic tool handler')
     }
     if (!this.options.onGoalTermination && !this.options.beforeGoalStop) {
@@ -3250,9 +3251,8 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       reasoningEffort,
       dynamicTools,
       workspaceRoot,
-      readOnlyRoots,
     } = request
-    const runtimeWorkspaceRoots = [workspaceRoot, ...readOnlyRoots]
+    const runtimeWorkspaceRoots = [workspaceRoot]
     const disabledMcpServers = Object.fromEntries(
       disabledMcpServerNames.map((name: string) => [name, { enabled: false }]),
     )
@@ -3397,7 +3397,12 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       const observedAdditionalWritableRoots = startResult.sandbox.writableRoots
         .map((value: unknown) => path.resolve(String(value)))
         .sort()
-      if (observedAdditionalWritableRoots.length !== 0) {
+      const writableRootKey = (value: string) =>
+        process.platform === 'win32' ? value.toLowerCase() : value
+      const effectiveWritableRoots = new Set(
+        [workspaceRoot, ...observedAdditionalWritableRoots].map(writableRootKey),
+      )
+      if (effectiveWritableRoots.size !== 1 || !effectiveWritableRoots.has(writableRootKey(workspaceRoot))) {
         throw new Error('qualification permission profile exposed a writable root beyond the implicit Goal cwd')
       }
       if (
@@ -3506,6 +3511,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
         sessionId: startedThread.sessionId,
         existingThreadIds: existingThreadInventory.threadIds,
         existingLoadedThreadIds,
+        runtimeWorkspaceRootCount: 1,
         mcpInventoryPageCount,
         exposedMcpCapabilities: 0,
         appInventoryPageCount,
@@ -4766,7 +4772,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       permissionProfileId: request.permissionProfileId,
       threadStartResponseValidated: true,
       instructionSourceCount: request.instructionSources.length,
-      runtimeWorkspaceRootCount: request.readOnlyRoots.length + 1,
+      runtimeWorkspaceRootCount: envelope.runtimeWorkspaceRootCount,
       readOnlyRoots: [...request.readOnlyRoots],
       mcpInventoryPageCount: envelope.mcpInventoryPageCount,
       disabledMcpServerNames: [...request.disabledMcpServerNames],

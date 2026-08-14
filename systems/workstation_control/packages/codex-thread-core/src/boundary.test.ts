@@ -28,6 +28,7 @@ type FakeBehavior = {
   threadStartPersistsThread?: boolean
   threadStartCreatesMultipleThreads?: boolean
   threadStartAdditionalWritableRoots?: string[]
+  omitDynamicToolHandler?: boolean
   threadStartExcludeTmpdirEnvVar?: boolean
   threadStartExcludeSlashTmp?: boolean
   goalSetError?: Error
@@ -176,7 +177,7 @@ test('read authority, writable Goal root, and root-to-leaf instruction inheritan
   assert.deepEqual(handle.limits.readOnlyRoots, [canonicalReadRoot])
   assert.equal(handle.limits.nativeSubagentsInheritInstructionSources, true)
   const threadStart = boundary.calls.find((call) => call.method === 'thread/start')!
-  assert.deepEqual(threadStart.params.runtimeWorkspaceRoots, [workspaceRoot, canonicalReadRoot])
+  assert.deepEqual(threadStart.params.runtimeWorkspaceRoots, [workspaceRoot])
   const rendered = String(threadStart.params.developerInstructions)
   const rootIndex = rendered.indexOf('ROOT INSTRUCTION')
   const systemIndex = rendered.indexOf('SYSTEM INSTRUCTION')
@@ -274,7 +275,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
         policyCanonicalSha256: POLICY_CANONICAL_SHA256,
         readOnlyRoots: behavior.readOnlyRoots,
       },
-      dynamicToolHandler: handler,
+      ...(behavior.omitDynamicToolHandler ? {} : { dynamicToolHandler: handler }),
       ...(behavior.useScopedStopCallbacks
         ? {
             onGoalTermination: async (context) => {
@@ -1263,6 +1264,59 @@ test('bounded Goal uses exact Goal state and a closed nonsemantic execution enve
     },
   })
   assert.equal(boundary.serverResponses.at(-1)?.result.success, false)
+  await boundary.stop()
+})
+
+test('bounded Goal admits a zero-tool role without a handler and rejects every tool call', async () => {
+  const workspaceRoot = path.resolve('artifacts', 'disposable', 'goal-boundary-zero-tool-test')
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    undefined,
+    { omitDynamicToolHandler: true },
+  )
+  const handle = await boundary.startBoundedGoalEpoch(request({ dynamicTools: [] }))
+  assert.equal(handle.limits.dynamicTools, 0)
+  assert.deepEqual(
+    boundary.calls.find((call) => call.method === 'thread/start')?.params.dynamicTools,
+    [],
+  )
+
+  const rejections: any[] = []
+  boundary.on('dynamic-tool-call-rejected', (event) => rejections.push(event))
+  await boundary.dispatchServerRequest({
+    jsonrpc: '2.0',
+    id: 100,
+    method: 'item/tool/call',
+    params: {
+      threadId: handle.threadId,
+      turnId: handle.turnId,
+      callId: 'call.zero-tool-rejected',
+      tool: 'rh_mission',
+      namespace: null,
+      arguments: { operation: 'status' },
+    },
+  })
+  assert.equal(boundary.serverResponses.at(-1)?.result.success, false)
+  assert.equal(rejections.at(-1)?.category, 'uncurated_tool')
+
+  await boundary.stopBoundedGoalEpoch(handle.threadId, 'operator_stop')
+  await boundary.stop()
+})
+
+test('bounded Goal still requires a handler for a nonempty curated tool inventory', async () => {
+  const workspaceRoot = path.resolve('artifacts', 'disposable', 'goal-boundary-missing-tool-handler-test')
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    undefined,
+    { omitDynamicToolHandler: true },
+  )
+  await assert.rejects(
+    boundary.startBoundedGoalEpoch(request()),
+    /requires the curated dynamic tool handler/,
+  )
+  assert.equal(boundary.calls.length, 0)
   await boundary.stop()
 })
 
@@ -3443,6 +3497,25 @@ test('provider-free thread-envelope probe validates the exact start surface and 
   await boundary.stop()
 })
 
+test('provider-free thread-envelope accepts a redundant explicit projection of the Goal cwd', async () => {
+  const workspaceRoot = path.resolve('artifacts', 'disposable', 'goal-boundary-redundant-cwd-test')
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { threadStartAdditionalWritableRoots: [workspaceRoot] },
+  )
+
+  const probe = await boundary.probeQualificationThreadEnvelope(request())
+  assert.equal(probe.threadStartResponseValidated, true)
+  assert.equal(probe.runtimeWorkspaceRootCount, 1)
+  assert.deepEqual(
+    boundary.calls.find((call) => call.method === 'thread/start')?.params.runtimeWorkspaceRoots,
+    [workspaceRoot],
+  )
+  await boundary.stop()
+})
+
 test('provider-free thread-envelope probe rejects any legacy writable root beyond the implicit Goal cwd', async () => {
   const workspaceRoot = path.resolve('artifacts', 'disposable', 'goal-boundary-extra-writable-root-test')
   const boundary = new FakeGoalBoundary(
@@ -3459,6 +3532,32 @@ test('provider-free thread-envelope probe rejects any legacy writable root beyon
   })
   assert.equal(boundary.calls.some((call) => call.method === 'thread/archive'), false)
   assert.match(boundary.getReadyReason() ?? '', /dedicated App Server terminated/)
+  await boundary.stop()
+})
+
+test('provider-free thread-envelope rejects a read-only repository root projected as writable', async () => {
+  const workspaceRoot = path.resolve('artifacts', 'disposable', 'goal-boundary-read-root-write-test')
+  const readOnlyRoot = fs.realpathSync.native(path.resolve('.'))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    {
+      readOnlyRoots: [readOnlyRoot],
+      threadStartAdditionalWritableRoots: [readOnlyRoot],
+    },
+  )
+  const probeRequest = request({ readOnlyRoots: [readOnlyRoot] })
+
+  await assert.rejects(boundary.probeQualificationThreadEnvelope(probeRequest), (error: any) => {
+    assert.equal(error.qualificationStage, 'thread_start_response_validation')
+    assert.match(error.message, /writable root beyond the implicit Goal cwd/)
+    return true
+  })
+  assert.deepEqual(
+    boundary.calls.find((call) => call.method === 'thread/start')?.params.runtimeWorkspaceRoots,
+    [workspaceRoot],
+  )
   await boundary.stop()
 })
 
