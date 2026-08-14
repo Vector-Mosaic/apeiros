@@ -282,6 +282,18 @@ Mission/qualification consequences, and fresh-successor disposition of a
 failed epoch's committed or captured interval. Owner facts and direct mutation
 remain behind the Host bridge; direct CLI mutation is preview-only.
 
+Provider-cohort launch readiness uses two separate closed Host reads from that
+same owner: `mission_projection` for the effective Mission, authorization
+runtime, expected Store state, and Mission-bundle identity; and `reconstruct`
+for the unchanged nested Mission frontier. The runner cross-binds those reads
+to the exact bootstrap receipt, root-bound current Strategy and Branch,
+pristine continuity, and dormant no-unit seed before any permission or thread
+probe. It does not flatten reconstruction or synthesize authorization facts.
+After a predecessor checkpoint, the runner retains the one successful semantic
+Evidence handle and correlates its typed identity and revision to the current
+Continuation Checkpoint; the owner remains responsible for the authoritative
+Evidence-payload-digest check when opening the successor.
+
 This source behavior is covered by the focused provider-free Gate-A source
 target only; it is not an exact pushed-building full-system `SYS-CI`
 qualification. Gate-A activation artifacts v1 through v8 and the previously

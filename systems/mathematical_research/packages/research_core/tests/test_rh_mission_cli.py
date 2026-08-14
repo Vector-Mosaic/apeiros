@@ -518,6 +518,11 @@ class RhMissionCliTests(unittest.TestCase):
                 return orient_result
 
             @staticmethod
+            def mission_projection() -> dict[str, object]:
+                calls.append(("mission_projection", None))
+                return {"state": "projected"}
+
+            @staticmethod
             def reconstruct() -> dict[str, object]:
                 calls.append(("reconstruct", None))
                 return {"state": "reconstructed"}
@@ -626,6 +631,11 @@ class RhMissionCliTests(unittest.TestCase):
                 orient_result,
             ),
             (
+                "mission_projection",
+                {"qualificationId": "qualification.ga-r6", "role": "preflight"},
+                {"state": "projected"},
+            ),
+            (
                 "reconstruct",
                 {"qualificationId": "qualification.ga-r6", "role": "host"},
                 {"state": "reconstructed"},
@@ -672,6 +682,7 @@ class RhMissionCliTests(unittest.TestCase):
             [
                 ("open", open_payload),
                 ("execute", semantic_request),
+                ("mission_projection", None),
                 ("reconstruct", None),
                 ("capture", observation),
                 ("terminate", context),
@@ -743,6 +754,20 @@ class RhMissionCliTests(unittest.TestCase):
 
         old_storage_action = _bridge_request("execute_storage_operation", {})
         exit_code, result = self._run_bridge(old_storage_action, facade)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            result["errors"][0]["code"], "mission_host_bridge_request_invalid"
+        )
+
+        projected_with_phase = _bridge_request(
+            "mission_projection",
+            {
+                "qualificationId": "qualification.ga-r6",
+                "role": "preflight",
+                "phase": "predecessor_complete",
+            },
+        )
+        exit_code, result = self._run_bridge(projected_with_phase, facade)
         self.assertEqual(exit_code, 1)
         self.assertEqual(
             result["errors"][0]["code"], "mission_host_bridge_request_invalid"

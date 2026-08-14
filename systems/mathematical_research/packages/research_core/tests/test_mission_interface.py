@@ -631,22 +631,35 @@ class MissionInterfaceTests(unittest.TestCase):
         predecessor_checkpoint_handle = predecessor_checkpoint["record_handle"]
 
         successor_thread = "thread.successor.manifest"
+        successor_binding = {
+            "qualificationId": qualification_id,
+            "role": "fresh_successor",
+            "openingDisposition": "undecided",
+            "rootThreadId": successor_thread,
+            "rootTurnId": None,
+            "objective": "Independently reconstruct and disposition the predecessor frontier.",
+            "tokenBudget": 5_000,
+            "wallClockMs": 1_800_000,
+            "maxConcurrentSubagents": 1,
+            "workspaceRoot": str(self.store.paths.root),
+            "predecessorCheckpointHandle": predecessor_checkpoint_handle,
+            "predecessorTranscriptSupplied": False,
+            "predecessorWorkspaceSupplied": False,
+        }
+        prefix, _digest = predecessor_checkpoint_handle.rsplit("/", 1)
+        forged_digest_handle = f"{prefix}/{'0' * 64}"
+        with self.assertRaisesRegex(
+            StaleCommandError,
+            "predecessor handle differs from durable continuity head",
+        ):
+            self.interface.open_executive_epoch_from_owner(
+                {
+                    **successor_binding,
+                    "predecessorCheckpointHandle": forged_digest_handle,
+                }
+            )
         successor = self.interface.open_executive_epoch_from_owner(
-            {
-                "qualificationId": qualification_id,
-                "role": "fresh_successor",
-                "openingDisposition": "undecided",
-                "rootThreadId": successor_thread,
-                "rootTurnId": None,
-                "objective": "Independently reconstruct and disposition the predecessor frontier.",
-                "tokenBudget": 5_000,
-                "wallClockMs": 1_800_000,
-                "maxConcurrentSubagents": 1,
-                "workspaceRoot": str(self.store.paths.root),
-                "predecessorCheckpointHandle": predecessor_checkpoint_handle,
-                "predecessorTranscriptSupplied": False,
-                "predecessorWorkspaceSupplied": False,
-            }
+            successor_binding
         )
         successor_output = self.interface.capture_native_material_observation(
             {

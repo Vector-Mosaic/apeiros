@@ -87,6 +87,10 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
             "boundaryEventOrdinal",
         },
     },
+    "mission_projection": {
+        "owner_method": "mission_projection",
+        "payload_keys": {"qualificationId", "role"},
+    },
     "reconstruct": {
         "owner_method": "reconstruct",
         "payload_keys": {"qualificationId", "role"},
@@ -772,14 +776,18 @@ def _parse_host_bridge_request(
         )
         payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
         payload["binding"] = deep_thaw(causal)
-    elif action == "reconstruct":
+    elif action in {"mission_projection", "reconstruct"}:
         if payload["qualificationId"] != qualification_id:
             raise MissionInterfaceError(
                 "mission_host_bridge_binding_mismatch",
-                "reconstruction qualification differs from the outer Host binding.",
+                f"{action} qualification differs from the outer Host binding.",
             )
         _require_host_role(payload["role"], location="payload.role")
-        if "phase" in payload and payload["phase"] != "predecessor_complete":
+        if (
+            action == "reconstruct"
+            and "phase" in payload
+            and payload["phase"] != "predecessor_complete"
+        ):
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
                 "reconstruction phase is unsupported.",
@@ -849,7 +857,7 @@ def _run_host_bridge(
         result = method(payload["observation"])
     elif action in {"terminate_goal", "fence_mission", "record_failed_executive_epoch"}:
         result = method(payload["context"])
-    elif action == "reconstruct":
+    elif action in {"mission_projection", "reconstruct"}:
         result = method()
     else:
         result = method(payload)

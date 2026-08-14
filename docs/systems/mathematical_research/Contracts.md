@@ -262,7 +262,16 @@ dispatches.
 This is the current source contract. `MissionInterface` owns
 `execute_semantic_operation` and `preview_semantic_operation`; the CLI,
 bootstrap qualifier, runner, and Host consume exact owner projections. The
-contract is exercised by the focused provider-free Gate-A source target, but
+internal Host bridge exposes `mission_projection` and `reconstruct` as distinct
+closed owner reads. `mission_projection` supplies launch-significant Mission,
+authorization-runtime, bundle, and expected-state facts; `reconstruct` retains
+its canonical nested frontier shape without flat aliases. Runner readiness must
+cross-bind both reads to the exact bootstrap root and current Strategy/Branch
+references before provider-free probes. Cross-domain predecessor handoff maps
+the successful semantic Evidence handle to the current Continuation Checkpoint
+by kind, identity, and revision, passes that handle unchanged, and leaves the
+authoritative Evidence payload-digest comparison to successor epoch-open.
+The contract is exercised by the focused provider-free Gate-A source target, but
 that target does not establish an exact pushed-building full-system `SYS-CI`
 qualification. The contract remains `preactivation_only`: it does not establish
 a fresh v12 source-bound Host bundle or protected preflight, pass Gate A,
