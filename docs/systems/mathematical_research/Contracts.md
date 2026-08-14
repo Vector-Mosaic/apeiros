@@ -211,10 +211,13 @@ Evidence, objections, assumptions, dependencies, claimed scope, proposed
 canonical delta, and review record. Only the independent Admission Decision and
 successful canonical transaction may change mathematical truth.
 
-### Accepted Mission operation contract boundary
+### Current Mission operation contract boundary
 
-The accepted target has one Mathematical Research-owned machine-readable
-Mission operation contract at the application boundary. It composes existing
+`research_core.mission_operation_contract` is the single Mathematical
+Research-owned machine-readable Mission operation contract at the application
+boundary. Its current schema identity is
+`mathematical_research.mission_operation_contract.v1`, with experimental
+preactivation stability. It composes existing
 Mission, Executive Epoch, Strategy, Context, Evidence, Candidate, transition,
 and writer invariants rather than cloning their internal schemas. The
 model-facing and CLI surfaces are authorized projections of this one contract;
@@ -247,10 +250,13 @@ effect, authority, identity, writer, credential, security, or containment risk.
 Recovery never interprets, fabricates a checkpoint, inherits authority, or
 dispatches.
 
-This section is accepted target contract authority. It does not assert that the
-canonical machine contract, semantic console, automatic capture handoff, or
-property-local failure route is implemented or qualified, and it chooses no
-exact API names, request fields, paging scheme, schema layout, or error envelope.
+This is the current source contract. `MissionInterface` owns
+`execute_semantic_operation` and `preview_semantic_operation`; the CLI,
+bootstrap qualifier, runner, and Host consume exact owner projections. The
+contract is exercised by the focused provider-free Gate-A source target, but
+that target does not establish full Mathematical Research `SYS-CI`
+qualification. The contract remains `preactivation_only`: it does not establish a fresh Host bundle or preflight,
+pass Gate A, authorize a real Mission, or enable canonical/public effects.
 
 ### Card 11 assurance boundary
 
@@ -260,12 +266,13 @@ exact API names, request fields, paging scheme, schema layout, or error envelope
 
 Schema and package presence do not prove the complete autonomous loop. Current
 implementation and verification are reported in [Status](Status.md) and
-[Testing](Testing.md). The accepted Mission operation contract, semantic
-console, role-optimal Context route, automatic preserve-first native Evidence,
-and property-local failure and salvage semantics are not current behavior until
-those owners cite direct evidence. Autonomous Strategy selection, multi-Session
-scheduling, semantic synthesis, role-separated Admission, canonical mutation,
-and public effect likewise remain unavailable.
+[Testing](Testing.md). The Mission operation contract, semantic console,
+role-optimal Context route, automatic preserve-first native Evidence, and
+property-local failure and salvage semantics are current preactivation source
+behavior covered by the focused provider-free Gate-A source target.
+Provider-backed executive
+judgment, a real Mission, broad multi-Session scheduling, role-separated
+Admission, canonical mutation, and public effect remain unavailable.
 
 ## Claim contract
 

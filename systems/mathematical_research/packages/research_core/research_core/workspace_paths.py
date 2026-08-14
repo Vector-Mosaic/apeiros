@@ -305,6 +305,28 @@ def verify_principal_attestation(attestation: PrincipalAttestation) -> None:
         raise WorkspacePathError("principal attestation is not bound to this process")
 
 
+def stable_principal_owner_binding(attestation: PrincipalAttestation) -> str:
+    """Derive one process- and session-independent writer-owner identity.
+
+    The attestation remains fresh, issuer-sealed evidence from the current
+    process.  Only the stable OS identity fields enter the durable binding;
+    process ID, session ID, issuance time, and the mutable display name are
+    deliberately excluded.  The host remains part of the identity so writer
+    custody cannot silently move to another workstation that happens to
+    observe the same principal SID.
+    """
+
+    verify_principal_attestation(attestation)
+    material = {
+        "schema_version": "mathematical_research.principal_owner_binding.v1",
+        "platform_family": attestation.platform_family,
+        "host_name": attestation.host_name.casefold(),
+        "principal_sid": attestation.principal_sid.casefold(),
+    }
+    digest = hashlib.sha256(canonical_json_bytes(material)).hexdigest()
+    return f"os-principal-owner:sha256:{digest}"
+
+
 def _windows_local_app_data_known_folder() -> Path:
     """Resolve Local AppData through SHGetKnownFolderPath, never environment text."""
 

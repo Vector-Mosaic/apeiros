@@ -17,12 +17,12 @@ import sqlite3
 import stat
 import subprocess
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from .canonical_snapshot import CANONICAL_STATE_REPO_PATH, validation_contract_digest
 from .evidence_store import (
@@ -45,17 +45,24 @@ from .observability import (
     WorkspaceObserver,
     emit_event_safely,
 )
+from .research_model import deep_freeze, deep_thaw
 from .workspace_schema import (
+    APPLICATION_VERSION,
     load_migrations,
     open_snapshot_connection,
     schema_object_digest,
 )
 from .workspace_paths import WorkspacePaths
+from .workspace_operation_lease import HeldKernelLease, KernelLeaseError, acquire_kernel_lease
 from .workspace_store import (
     ResearchControlStoreSnapshot,
     WorkspaceBackupReport,
     WorkspaceIntegrityError,
     WorkspaceStore,
+    _HISTORICAL_SCHEMA6_IMMUTABLE_SNAPSHOT_AUTHORITY,
+    _HISTORICAL_SCHEMA7_IMMUTABLE_SNAPSHOT_AUTHORITY,
+    _issue_recovery_backup_integrity_scope,
+    _validated_persisted_closure_authority_at_write,
 )
 
 
@@ -336,7 +343,16 @@ def derive_mission_attempt_recovery_readback(
     intent = snapshot.intent
     prepared = snapshot.prepared_binding
     result_receipt = snapshot.result_receipts[-1] if snapshot.result_receipts else None
-    attempt_id = str(prepared["attempt_id"]) if prepared is not None else None
+    if prepared is None:
+        attempt_id = None
+    else:
+        from .attempt_contract import PreparedAttemptBinding
+
+        attempt_id = (
+            prepared.attempt_id
+            if type(prepared) is PreparedAttemptBinding
+            else str(prepared["attempt_id"])
+        )
     workstation_state = None
     if workstation_journal is not None and attempt_id is not None:
         try:
@@ -1014,7 +1030,7 @@ def _verify_sqlite_store_binding(
         persisted_canonical = CanonicalBinding(
             path=str(authority["canonical_state_path"]),
             sha256=str(authority["canonical_state_sha256"]),
-            source_commit=str(authority["source_commit"]),
+            source_commit=canonical.source_commit,
             validation_contract_sha256=str(authority["validation_contract_sha256"]),
             authority_vector=authority,
         )
@@ -1130,16 +1146,29 @@ class CanonicalBinding:
         _require_digest(self.validation_contract_sha256, "validation contract sha256")
         if not re.fullmatch(r"[0-9a-f]{40,64}", self.source_commit):
             raise ValueError("canonical binding requires an exact source commit")
-        authority = dict(self.authority_vector)
+        authority = deep_thaw(self.authority_vector)
+        if not isinstance(authority, dict):
+            raise ValueError("canonical authority vector must be an object")
         required = {
             "canonical_state_path": self.path,
             "canonical_state_sha256": self.sha256,
-            "source_commit": self.source_commit,
             "validation_contract_sha256": self.validation_contract_sha256,
         }
         if any(authority.get(key) != value for key, value in required.items()):
             raise ValueError("canonical authority vector differs from its exact source fields")
-        object.__setattr__(self, "authority_vector", MappingProxyType(authority))
+        if "source_class" not in authority or "source_commit" not in authority:
+            raise ValueError("canonical authority vector lacks exact source provenance fields")
+        if authority["source_class"] != "live_canonical":
+            raise ValueError("recovery requires exact live canonical authority")
+        authority_source_commit = authority["source_commit"]
+        if (
+            authority_source_commit is not None
+            and authority_source_commit != self.source_commit
+        ):
+            raise ValueError(
+                "canonical authority source commit differs from backup repository provenance"
+            )
+        object.__setattr__(self, "authority_vector", deep_freeze(authority))
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -1147,11 +1176,14 @@ class CanonicalBinding:
             "sha256": self.sha256,
             "source_commit": self.source_commit,
             "validation_contract_sha256": self.validation_contract_sha256,
-            "authority_vector": dict(self.authority_vector),
+            "authority_vector": deep_thaw(self.authority_vector),
         }
 
     def authority_payload(self) -> dict[str, Any]:
-        return dict(self.authority_vector)
+        authority = deep_thaw(self.authority_vector)
+        if not isinstance(authority, dict):
+            raise ValueError("canonical authority vector must be an object")
+        return authority
 
 
 @dataclass(frozen=True)
@@ -1211,9 +1243,20 @@ class StoreBinding:
             ("inactive_foundation", 1),
             ("pre_cutover_observer", 2),
             ("mission_runtime", 3),
+            ("mission_runtime", 4),
         }:
             raise ValueError(
                 "store operating mode and root-digest version are not an authorized pair"
+            )
+        if self.operating_mode == "mission_runtime" and (
+            (self.root_digest_version == 3 and self.schema_version > 6)
+            or (
+                self.root_digest_version == 4
+                and self.schema_version not in {7, 8}
+            )
+        ):
+            raise ValueError(
+                "Mission Store schema and root-digest generations disagree"
             )
         expected_versions = tuple(range(1, self.schema_version + 1))
         if tuple(item.version for item in self.migration_history) != expected_versions:
@@ -1360,6 +1403,20 @@ class BackupManifest:
         if self.store.operating_mode == "pre_cutover_observer":
             return "inspection_only_card11_observer"
         if (
+            self.store.operating_mode == "mission_runtime"
+            and (
+                (
+                    self.store.schema_version == 6
+                    and self.store.root_digest_version == 3
+                )
+                or (
+                    self.store.schema_version == 7
+                    and self.store.root_digest_version == 4
+                )
+            )
+        ):
+            return "inspection_only_historical_migration_bridge"
+        if (
             self.store.current_writer_epoch is not None
             or self.store.writer_lifecycle == RecoveryLifecycle.ACTIVE.value
         ):
@@ -1371,6 +1428,217 @@ class BackupManifest:
 class BackupSet:
     path: Path
     manifest: BackupManifest
+
+
+def _is_current_takeover_contract(manifest: BackupManifest) -> bool:
+    store = manifest.store
+    return (
+        store.schema_version == 8
+        and store.application_version == APPLICATION_VERSION
+        and (store.operating_mode, store.root_digest_version)
+        in {
+            ("inactive_foundation", 1),
+            ("pre_cutover_observer", 2),
+            ("mission_runtime", 4),
+        }
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _VerifiedBackupIntegrityAuthority:
+    """Process authority for one disk-reverified BackupSet snapshot.
+
+    Recovery issues this value only after the public structural/disk verifier
+    has re-read the source BackupSet and, when present, the migration executor
+    has reverified the exact closed result artifact against that source.
+    """
+
+    backup_path: Path
+    database: Path
+    cas_root: Path
+    closure: ClosureManifest
+    inventory: tuple[BlobRecord, ...]
+    source_backup_manifest_sha256: str
+    migration_result_sha256: str | None
+    database_sha256: str
+    database_length: int
+    snapshot_tree_sha256: str
+    migration_lease_path: str | None
+    migration_lease_id: str | None
+    rebackup_lease_path: str | None
+    rebackup_lease_id: str | None
+    _issuer_token: object = field(default=None, repr=False, compare=False)
+    _issuer_seal: str = field(default="", repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "backup_path", self.backup_path.resolve(strict=True))
+        object.__setattr__(self, "database", self.database.resolve(strict=True))
+        object.__setattr__(self, "cas_root", self.cas_root.resolve(strict=True))
+        if (
+            self._issuer_token is not _RECOVERY_ISSUER_TOKEN
+            or type(self.closure) is not ClosureManifest
+            or type(self.inventory) is not tuple
+            or any(type(item) is not BlobRecord for item in self.inventory)
+            or tuple(item.sha256 for item in self.inventory)
+            != tuple(sorted(set(item.sha256 for item in self.inventory)))
+            or set(item.sha256 for item in self.inventory)
+            != set(self.closure.blob_sha256s)
+        ):
+            raise ValueError("verified backup integrity authority is malformed")
+        _require_digest(
+            self.source_backup_manifest_sha256,
+            "verified backup source manifest",
+        )
+        if self.migration_result_sha256 is not None:
+            _require_digest(
+                self.migration_result_sha256,
+                "verified backup migration result",
+            )
+        _require_digest(self.database_sha256, "verified backup database")
+        if type(self.database_length) is not int or self.database_length < 0:
+            raise ValueError("verified backup database length is invalid")
+        _require_digest(self.snapshot_tree_sha256, "verified backup snapshot tree")
+        lease_fields = (
+            self.migration_lease_path,
+            self.migration_lease_id,
+            self.rebackup_lease_path,
+            self.rebackup_lease_id,
+        )
+        if self.migration_result_sha256 is None:
+            if any(value is not None for value in lease_fields):
+                raise ValueError("ordinary backup authority cannot bind migration leases")
+        elif any(not isinstance(value, str) or not value for value in lease_fields):
+            raise ValueError("migrated backup authority requires both exact live leases")
+        if not hmac.compare_digest(
+            self._issuer_seal,
+            _verified_backup_integrity_authority_seal(
+                backup_path=self.backup_path,
+                database=self.database,
+                cas_root=self.cas_root,
+                closure=self.closure,
+                inventory=self.inventory,
+                source_backup_manifest_sha256=self.source_backup_manifest_sha256,
+                migration_result_sha256=self.migration_result_sha256,
+                database_sha256=self.database_sha256,
+                database_length=self.database_length,
+                snapshot_tree_sha256=self.snapshot_tree_sha256,
+                migration_lease_path=self.migration_lease_path,
+                migration_lease_id=self.migration_lease_id,
+                rebackup_lease_path=self.rebackup_lease_path,
+                rebackup_lease_id=self.rebackup_lease_id,
+            ),
+        ):
+            raise ValueError("verified backup integrity authority seal is stale")
+
+    def verify_issued(self) -> None:
+        if (
+            type(self) is not _VerifiedBackupIntegrityAuthority
+            or self._issuer_token is not _RECOVERY_ISSUER_TOKEN
+            or not hmac.compare_digest(
+                self._issuer_seal,
+                _verified_backup_integrity_authority_seal(
+                    backup_path=self.backup_path,
+                    database=self.database,
+                    cas_root=self.cas_root,
+                    closure=self.closure,
+                    inventory=self.inventory,
+                    source_backup_manifest_sha256=(
+                        self.source_backup_manifest_sha256
+                    ),
+                    migration_result_sha256=self.migration_result_sha256,
+                    database_sha256=self.database_sha256,
+                    database_length=self.database_length,
+                    snapshot_tree_sha256=self.snapshot_tree_sha256,
+                    migration_lease_path=self.migration_lease_path,
+                    migration_lease_id=self.migration_lease_id,
+                    rebackup_lease_path=self.rebackup_lease_path,
+                    rebackup_lease_id=self.rebackup_lease_id,
+                ),
+            )
+        ):
+            raise RecoveryError(
+                "backup_integrity_authority_unissued",
+                "backup semantic verification requires exact Recovery authority",
+            )
+
+
+def _verified_backup_integrity_authority_payload(
+    *,
+    backup_path: Path,
+    database: Path,
+    cas_root: Path,
+    closure: ClosureManifest,
+    inventory: tuple[BlobRecord, ...],
+    source_backup_manifest_sha256: str,
+    migration_result_sha256: str | None,
+    database_sha256: str,
+    database_length: int,
+    snapshot_tree_sha256: str,
+    migration_lease_path: str | None,
+    migration_lease_id: str | None,
+    rebackup_lease_path: str | None,
+    rebackup_lease_id: str | None,
+) -> dict[str, Any]:
+    return {
+        "backup_path": str(backup_path),
+        "database": str(database),
+        "cas_root": str(cas_root),
+        "closure": closure.to_payload(),
+        "inventory": [item.to_payload() for item in inventory],
+        "source_backup_manifest_sha256": source_backup_manifest_sha256,
+        "migration_result_sha256": migration_result_sha256,
+        "database_sha256": database_sha256,
+        "database_length": database_length,
+        "snapshot_tree_sha256": snapshot_tree_sha256,
+        "migration_lease_path": migration_lease_path,
+        "migration_lease_id": migration_lease_id,
+        "rebackup_lease_path": rebackup_lease_path,
+        "rebackup_lease_id": rebackup_lease_id,
+    }
+
+
+def _verified_backup_integrity_authority_seal(
+    *,
+    backup_path: Path,
+    database: Path,
+    cas_root: Path,
+    closure: ClosureManifest,
+    inventory: tuple[BlobRecord, ...],
+    source_backup_manifest_sha256: str,
+    migration_result_sha256: str | None,
+    database_sha256: str,
+    database_length: int,
+    snapshot_tree_sha256: str,
+    migration_lease_path: str | None,
+    migration_lease_id: str | None,
+    rebackup_lease_path: str | None,
+    rebackup_lease_id: str | None,
+) -> str:
+    return hmac.new(
+        _RECOVERY_ISSUER_SECRET,
+        canonical_json_bytes(
+            {
+                "domain": "workspace_recovery.verified_backup_integrity.v1",
+                "authority": _verified_backup_integrity_authority_payload(
+                    backup_path=backup_path,
+                    database=database,
+                    cas_root=cas_root,
+                    closure=closure,
+                    inventory=inventory,
+                    source_backup_manifest_sha256=source_backup_manifest_sha256,
+                    migration_result_sha256=migration_result_sha256,
+                    database_sha256=database_sha256,
+                    database_length=database_length,
+                    snapshot_tree_sha256=snapshot_tree_sha256,
+                    migration_lease_path=migration_lease_path,
+                    migration_lease_id=migration_lease_id,
+                    rebackup_lease_path=rebackup_lease_path,
+                    rebackup_lease_id=rebackup_lease_id,
+                ),
+            }
+        ),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -1682,13 +1950,20 @@ def transition_recovery(
     )
 
 
-def _canonical_binding_from_metadata(metadata: Mapping[str, Any]) -> CanonicalBinding:
+def _canonical_binding_from_metadata(
+    metadata: Mapping[str, Any],
+    *,
+    source_commit: str,
+) -> CanonicalBinding:
     try:
-        authority = loads_strict_json_object(str(metadata["canonical_authority_json"]))
+        authority_raw = str(metadata["canonical_authority_json"]).encode("utf-8")
+        authority = loads_strict_json_object(authority_raw)
+        if canonical_json_bytes(authority) != authority_raw:
+            raise ValueError("stored canonical authority is not exact canonical JSON")
         binding = CanonicalBinding(
             path=str(authority["canonical_state_path"]),
             sha256=str(authority["canonical_state_sha256"]),
-            source_commit=str(authority["source_commit"]),
+            source_commit=source_commit,
             validation_contract_sha256=str(authority["validation_contract_sha256"]),
             authority_vector=authority,
         )
@@ -1697,18 +1972,27 @@ def _canonical_binding_from_metadata(metadata: Mapping[str, Any]) -> CanonicalBi
             "workspace_canonical_binding_invalid",
             f"WorkspaceStore lacks an exact canonical authority vector: {exc}",
         ) from exc
-    if str(metadata["canonical_authority_digest"]) != _digest(
-        canonical_json_bytes(authority)
-    ):
+    if str(metadata["canonical_authority_digest"]) != _digest(authority_raw):
         raise RecoveryError("workspace_canonical_binding_invalid", "stored authority digest mismatch")
     return binding
 
 
-def _canonical_binding_from_store(store: WorkspaceStore) -> CanonicalBinding:
-    return _canonical_binding_from_metadata(store.read_metadata())
+def _canonical_binding_from_store(
+    store: WorkspaceStore,
+    *,
+    source_commit: str,
+) -> CanonicalBinding:
+    return _canonical_binding_from_metadata(
+        store.read_metadata(),
+        source_commit=source_commit,
+    )
 
 
-def _canonical_binding_from_database(database: Path) -> CanonicalBinding:
+def _canonical_binding_from_database(
+    database: Path,
+    *,
+    source_commit: str,
+) -> CanonicalBinding:
     connection = open_snapshot_connection(database)
     try:
         metadata = connection.execute(
@@ -1719,7 +2003,10 @@ def _canonical_binding_from_database(database: Path) -> CanonicalBinding:
                 "workspace_canonical_binding_invalid",
                 "copied WorkspaceStore metadata is absent",
             )
-        return _canonical_binding_from_metadata(metadata)
+        return _canonical_binding_from_metadata(
+            metadata,
+            source_commit=source_commit,
+        )
     finally:
         connection.close()
 
@@ -1930,6 +2217,22 @@ def _load_persisted_backup_evidence(
         if closure_row is None:
             raise RecoveryError("persisted_closure_absent", "selected closure is not persisted")
         closure = _closure_from_persisted_row(closure_row)
+        try:
+            closure_origin = _validated_persisted_closure_authority_at_write(
+                connection,
+                closure_id=closure_id,
+            )
+        except WorkspaceIntegrityError as exc:
+            raise RecoveryError("backup_closure_invalid", str(exc)) from exc
+        if (
+            closure_origin.closure_id != closure.closure_id
+            or closure_origin.closure_digest != closure.manifest_sha256
+            or closure_origin.canonical_effect != "none"
+        ):
+            raise RecoveryError(
+                "backup_closure_invalid",
+                "persisted closure differs from its exact authority-at-write binding",
+            )
         member_by_key = {member.key: member for member in closure.members}
         evidence_refs = {
             (member.member_id, int(member.revision))
@@ -2164,9 +2467,529 @@ def _load_persisted_backup_evidence(
     )
 
 
+def _derive_external_reconciliation_v7(
+    connection: sqlite3.Connection,
+) -> ExternalReconciliation:
+    """Reconcile the root-v4 Attempt tables for historical v7 or current v8."""
+    intents = tuple(
+        connection.execute("SELECT * FROM outbox_intent ORDER BY intent_id")
+    )
+    attempts = tuple(connection.execute("SELECT * FROM attempt_reference ORDER BY attempt_id"))
+    allocations = tuple(
+        connection.execute(
+            "SELECT * FROM session_attempt_allocation ORDER BY allocation_id"
+        )
+    )
+    bindings = tuple(
+        connection.execute(
+            "SELECT * FROM session_attempt_binding "
+            "ORDER BY session_id, session_revision, attempt_sequence, attempt_id"
+        )
+    )
+    prepared_receipts = tuple(
+        connection.execute(
+            "SELECT * FROM prepared_attempt_receipt ORDER BY attempt_id"
+        )
+    )
+    receipts = tuple(
+        connection.execute(
+            "SELECT * FROM inbox_receipt "
+            "ORDER BY attempt_id, observation_sequence, receipt_id"
+        )
+    )
+    dispositions = tuple(
+        connection.execute(
+            "SELECT * FROM session_attempt_disposition_transition "
+            "ORDER BY session_id, session_revision, transition_sequence"
+        )
+    )
+    evidence_bindings = tuple(
+        connection.execute(
+            "SELECT * FROM attempt_evidence_binding ORDER BY binding_id"
+        )
+    )
+    reservations = tuple(
+        connection.execute("SELECT * FROM reservation ORDER BY reservation_id")
+    )
+    settlements = tuple(
+        connection.execute("SELECT * FROM session_settlement ORDER BY settlement_id")
+    )
+
+    def invalid(message: str) -> None:
+        raise RecoveryError("external_reconciliation_invalid", message)
+
+    intent_by_id = {str(row["intent_id"]): row for row in intents}
+    attempt_by_id = {str(row["attempt_id"]): row for row in attempts}
+    allocation_by_id = {str(row["allocation_id"]): row for row in allocations}
+    binding_by_attempt = {str(row["attempt_id"]): row for row in bindings}
+    prepared_by_attempt = {str(row["attempt_id"]): row for row in prepared_receipts}
+    receipt_by_id = {str(row["receipt_id"]): row for row in receipts}
+    disposition_by_id = {str(row["disposition_id"]): row for row in dispositions}
+    if any(
+        len(mapping) != len(rows)
+        for mapping, rows in (
+            (intent_by_id, intents),
+            (attempt_by_id, attempts),
+            (allocation_by_id, allocations),
+            (binding_by_attempt, bindings),
+            (prepared_by_attempt, prepared_receipts),
+            (receipt_by_id, receipts),
+            (disposition_by_id, dispositions),
+        )
+    ):
+        invalid("plural Attempt persistence contains duplicate identities")
+
+    receipts_by_attempt: dict[str, list[sqlite3.Row]] = {}
+    late_attempt_ids: set[str] = set()
+    observed_unknown_attempt_ids: set[str] = set()
+    for receipt in receipts:
+        attempt_id = str(receipt["attempt_id"])
+        receipts_by_attempt.setdefault(attempt_id, []).append(receipt)
+        contract_version = int(receipt["receipt_contract_version"])
+        envelope = _json_value(
+            receipt["envelope_json"],
+            "inbox_receipt.envelope_json",
+        )
+        if (
+            not isinstance(envelope, Mapping)
+            or _digest(canonical_json_bytes(envelope))
+            != str(receipt["envelope_digest"])
+            or str(envelope.get("attempt_id")) != attempt_id
+        ):
+            invalid("Attempt receipt envelope is not exact or is cross-wired")
+        if contract_version == 7:
+            attempt = attempt_by_id.get(attempt_id)
+            reference_contract_version = (
+                int(attempt["reference_contract_version"])
+                if attempt is not None
+                else None
+            )
+            expected_result_generation = {
+                7: (4, "wc.research_attempt_termination_observation.v1"),
+                8: (5, "wc.research_attempt_termination_observation.v2"),
+            }.get(reference_contract_version)
+            if expected_result_generation is None:
+                invalid(
+                    "Attempt receipt lacks its exact historical or current identity generation"
+                )
+            expected_result_schema, expected_observation_contract = (
+                expected_result_generation
+            )
+            lifecycle = envelope.get("lifecycle")
+            terminal_lifecycles = {
+                "succeeded",
+                "failed",
+                "cancelled",
+                "unknown",
+                "fenced",
+            }
+            nonterminal_lifecycles = {
+                "prepared",
+                "launch_requested",
+                "running",
+                "cancel_requested",
+            }
+            terminal = envelope.get("terminal") is True
+            observation = envelope.get("termination_observation")
+            observation_sha256 = envelope.get("termination_observation_sha256")
+            if (
+                envelope.get("schema_version") != expected_result_schema
+                or envelope.get("termination_observation_contract")
+                != expected_observation_contract
+                or (
+                    terminal
+                    and (
+                        lifecycle not in terminal_lifecycles
+                        or not isinstance(observation, Mapping)
+                        or observation_sha256
+                        != receipt["termination_observation_sha256"]
+                    )
+                )
+                or (
+                    not terminal
+                    and (
+                        lifecycle not in nonterminal_lifecycles
+                        or observation is not None
+                        or observation_sha256 is not None
+                        or receipt["termination_observation_sha256"] is not None
+                    )
+                )
+            ):
+                invalid(
+                    "Attempt receipt lacks its generation-exact observation binding"
+                )
+            if terminal:
+                assert isinstance(observation, Mapping)
+                try:
+                    from research_attempt_adapter import (
+                        canonical_json_bytes as workstation_canonical_json_bytes,
+                    )
+                except ImportError as exc:  # pragma: no cover - package wiring failure
+                    raise RecoveryError(
+                        "external_reconciliation_invalid",
+                        "Workstation observation digest verifier is unavailable",
+                    ) from exc
+                if observation_sha256 != _digest(
+                    workstation_canonical_json_bytes(
+                        {
+                            "schema": expected_observation_contract,
+                            **dict(observation),
+                        }
+                    )
+                ):
+                    invalid(
+                        "Attempt receipt observation digest differs from its exact fact"
+                    )
+            if envelope.get("late") is True:
+                late_attempt_ids.add(attempt_id)
+            if lifecycle == "unknown":
+                if (
+                    envelope.get("unknown_effect") is not True
+                    or envelope.get("provider_effect") != "unknown"
+                    or not isinstance(observation, Mapping)
+                    or observation.get("termination_class") != "unknown_effect"
+                    or observation.get("provider_effect_certainty") != "unknown"
+                ):
+                    invalid("UNKNOWN receipt does not retain unknown-effect authority")
+                observed_unknown_attempt_ids.add(attempt_id)
+        elif contract_version != 1:
+            invalid("Attempt receipt contract version is unsupported")
+
+    dispositions_by_session: dict[tuple[str, int], list[sqlite3.Row]] = {}
+    latest_disposition_by_attempt: dict[str, sqlite3.Row] = {}
+    for disposition in dispositions:
+        session_key = (
+            str(disposition["session_id"]),
+            int(disposition["session_revision"]),
+        )
+        chain = dispositions_by_session.setdefault(session_key, [])
+        expected_sequence = len(chain) + 1
+        predecessor = chain[-1] if chain else None
+        if (
+            int(disposition["transition_sequence"]) != expected_sequence
+            or (
+                predecessor is None
+                and (
+                    disposition["predecessor_disposition_id"] is not None
+                    or disposition["predecessor_disposition_sha256"] is not None
+                )
+            )
+            or (
+                predecessor is not None
+                and (
+                    str(disposition["predecessor_disposition_id"])
+                    != str(predecessor["disposition_id"])
+                    or str(disposition["predecessor_disposition_sha256"])
+                    != str(predecessor["disposition_sha256"])
+                )
+            )
+            or str(disposition["result_receipt_id"]) not in receipt_by_id
+            or str(
+                receipt_by_id[str(disposition["result_receipt_id"])]["attempt_id"]
+            )
+            != str(disposition["attempt_id"])
+        ):
+            invalid("Session disposition chain is noncontiguous or cross-wired")
+        chain.append(disposition)
+        latest_disposition_by_attempt[str(disposition["attempt_id"])] = disposition
+
+    settlement_by_session: dict[tuple[str, int], sqlite3.Row] = {}
+    legacy_settled_attempt_ids: set[str] = set()
+    settlement_references: dict[str, tuple[str, ...]] = {}
+    for settlement in settlements:
+        references = _json_value(
+            settlement["attempt_references_json"],
+            "session_settlement.attempt_references",
+        )
+        if (
+            not isinstance(references, list)
+            or any(not isinstance(item, str) or not item for item in references)
+            or len(set(references)) != len(references)
+        ):
+            invalid("settlement Attempt references are not one exact ID chain")
+        settlement_id = str(settlement["settlement_id"])
+        settlement_references[settlement_id] = tuple(references)
+        contract_version = int(settlement["settlement_contract_version"])
+        if contract_version == 1:
+            legacy_settled_attempt_ids.update(references)
+        elif contract_version == 7:
+            key = (
+                str(settlement["session_id"]),
+                int(settlement["session_revision"]),
+            )
+            if key in settlement_by_session:
+                invalid("current Session has more than one final settlement")
+            settlement_by_session[key] = settlement
+        else:
+            invalid("Session settlement contract version is unsupported")
+
+    current_attempts_by_chain: dict[
+        tuple[str, int, str, str], list[sqlite3.Row]
+    ] = {}
+    for attempt in attempts:
+        if int(attempt["reference_contract_version"]) in {7, 8}:
+            key = (
+                str(attempt["session_id"]),
+                int(attempt["session_revision"]),
+                str(attempt["execution_intent_id"]),
+                str(attempt["attempt_chain_id"]),
+            )
+            current_attempts_by_chain.setdefault(key, []).append(attempt)
+    for chain in current_attempts_by_chain.values():
+        chain.sort(key=lambda row: int(row["attempt_sequence"]))
+        for index, attempt in enumerate(chain, start=1):
+            previous = chain[index - 2] if index > 1 else None
+            if (
+                int(attempt["attempt_sequence"]) != index
+                or (
+                    previous is None
+                    and attempt["previous_attempt_id"] is not None
+                )
+                or (
+                    previous is not None
+                    and str(attempt["previous_attempt_id"])
+                    != str(previous["attempt_id"])
+                )
+            ):
+                invalid("current Attempt identity lineage is noncontiguous")
+
+    unresolved: set[str] = set()
+    unknown: set[str] = set(observed_unknown_attempt_ids)
+    for attempt_id, binding in binding_by_attempt.items():
+        if attempt_id in attempt_by_id:
+            continue
+        if int(binding["binding_contract_version"]) == 6:
+            # Retain the pre-v7 prepared-only recovery interpretation exactly.
+            continue
+        allocation_id = str(binding["allocation_id"])
+        allocation = allocation_by_id.get(allocation_id)
+        intent_id = str(binding["intent_id"])
+        intent = intent_by_id.get(intent_id)
+        prepared = prepared_by_attempt.get(attempt_id)
+        if (
+            int(binding["binding_contract_version"]) != 8
+            or int(binding["workstation_journal_schema_version"]) != 6
+            or allocation is None
+            or str(allocation["intent_id"]) != intent_id
+            or str(allocation["session_id"]) != str(binding["session_id"])
+            or int(allocation["session_revision"])
+            != int(binding["session_revision"])
+            or intent is None
+            or str(intent["envelope_digest"]) != str(binding["intent_digest"])
+            or prepared is None
+            or int(prepared["receipt_contract_version"]) != 2
+            or str(prepared["binding_id"]) != str(binding["binding_id"])
+            or str(prepared["receipt_sha256"])
+            != str(binding["prepared_receipt_sha256"])
+        ):
+            invalid(
+                "current PREPARED Attempt lacks its exact allocation/binding/receipt"
+            )
+        unresolved.add(attempt_id)
+    consumed_retry_dispositions = {
+        str(row["retry_authorization_disposition_id"])
+        for row in bindings
+        if row["retry_authorization_disposition_id"] is not None
+    }
+    legacy_terminal = {"succeeded", "failed", "cancelled", "fenced"}
+    for attempt in attempts:
+        attempt_id = str(attempt["attempt_id"])
+        contract_version = int(attempt["reference_contract_version"])
+        projection = (
+            attempt["result_digest"],
+            attempt["observed_lifecycle"],
+            attempt["settlement_state"],
+            attempt["unknown_effect"],
+        )
+        if contract_version in {1, 6}:
+            if all(value is None for value in projection):
+                if contract_version != 6:
+                    invalid("legacy Attempt identity lacks its result projection")
+                unresolved.add(attempt_id)
+                continue
+            if any(value is None for value in projection):
+                invalid("legacy Attempt result projection is partial")
+            lifecycle = str(attempt["observed_lifecycle"])
+            unknown_effect = bool(int(attempt["unknown_effect"]))
+            if unknown_effect or lifecycle == "unknown":
+                unknown.add(attempt_id)
+            if str(attempt["settlement_state"]) == "evidence_only":
+                late_attempt_ids.add(attempt_id)
+            elif (
+                lifecycle not in legacy_terminal
+                or attempt_id not in legacy_settled_attempt_ids
+            ):
+                unresolved.add(attempt_id)
+            continue
+        if contract_version not in {7, 8} or any(
+            value is not None for value in projection
+        ):
+            invalid("current Attempt identity carries a legacy result projection")
+        binding = binding_by_attempt.get(attempt_id)
+        prepared = prepared_by_attempt.get(attempt_id)
+        allocation_id = str(attempt["allocation_id"])
+        expected_journal_version = 5 if contract_version == 7 else 6
+        expected_prepared_receipt_version = 1 if contract_version == 7 else 2
+        if (
+            binding is None
+            or int(binding["binding_contract_version"]) != contract_version
+            or int(binding["workstation_journal_schema_version"])
+            != expected_journal_version
+            or int(attempt["journal_schema_version"]) != expected_journal_version
+            or str(binding["allocation_id"]) != allocation_id
+            or str(binding["intent_id"]) != str(attempt["execution_intent_id"])
+            or str(attempt["execution_intent_id"]) not in intent_by_id
+            or str(
+                intent_by_id[str(attempt["execution_intent_id"])]["envelope_digest"]
+            )
+            != str(attempt["intent_sha256"])
+            or str(binding["attempt_chain_id"]) != str(attempt["attempt_chain_id"])
+            or int(binding["attempt_sequence"]) != int(attempt["attempt_sequence"])
+            or binding["previous_attempt_id"] != attempt["previous_attempt_id"]
+            or allocation_id not in allocation_by_id
+            or prepared is None
+            or int(prepared["receipt_contract_version"])
+            != expected_prepared_receipt_version
+            or str(prepared["binding_id"]) != str(binding["binding_id"])
+            or str(prepared["receipt_sha256"])
+            != str(attempt["prepared_receipt_sha256"])
+        ):
+            invalid("current Attempt lacks its exact allocation/prepared identity")
+        disposition = latest_disposition_by_attempt.get(attempt_id)
+        if disposition is None:
+            unresolved.add(attempt_id)
+            continue
+        action = str(disposition["action"])
+        if action == "blocked_unknown":
+            unresolved.add(attempt_id)
+            unknown.add(attempt_id)
+        elif action == "retry_authorized":
+            if str(disposition["disposition_id"]) not in consumed_retry_dispositions:
+                unresolved.add(attempt_id)
+        elif action in {"semantic_pending", "terminal_operational"}:
+            session_key = (
+                str(attempt["session_id"]),
+                int(attempt["session_revision"]),
+            )
+            settlement = settlement_by_session.get(session_key)
+            chain_key = (
+                session_key[0],
+                session_key[1],
+                str(attempt["execution_intent_id"]),
+                str(attempt["attempt_chain_id"]),
+            )
+            chain_ids = tuple(
+                str(item["attempt_id"])
+                for item in current_attempts_by_chain.get(chain_key, ())
+            )
+            if (
+                settlement is None
+                or str(settlement["final_attempt_id"]) != attempt_id
+                or str(settlement["disposition_head_id"])
+                != str(disposition["disposition_id"])
+                or settlement_references[str(settlement["settlement_id"])]
+                != chain_ids
+                or not chain_ids
+                or chain_ids[-1] != attempt_id
+            ):
+                unresolved.add(attempt_id)
+        else:
+            invalid("current Attempt disposition action is unsupported")
+
+    unsettled_reservations = tuple(
+        str(row["reservation_id"])
+        for row in reservations
+        if str(row["lifecycle"]) not in {"settled", "released"}
+    )
+    persisted_payload = {
+        "intents": [
+            _normalized_row(
+                "outbox_intent",
+                row,
+                json_columns=("envelope_json",),
+            )
+            for row in intents
+        ],
+        "attempts": [_normalized_row("attempt_reference", row) for row in attempts],
+        "allocations": [
+            _normalized_row(
+                "session_attempt_allocation",
+                row,
+                json_columns=(
+                    "attempt_policy_json",
+                    "reservation_vector_json",
+                    "resource_envelope_json",
+                    "resource_enforcement_json",
+                ),
+            )
+            for row in allocations
+        ],
+        "bindings": [
+            _normalized_row("session_attempt_binding", row) for row in bindings
+        ],
+        "prepared_receipts": [
+            _normalized_row(
+                "prepared_attempt_receipt",
+                row,
+                json_columns=("receipt_json",),
+            )
+            for row in prepared_receipts
+        ],
+        "receipts": [
+            _normalized_row(
+                "inbox_receipt",
+                row,
+                json_columns=("envelope_json",),
+            )
+            for row in receipts
+        ],
+        "dispositions": [
+            _normalized_row("session_attempt_disposition_transition", row)
+            for row in dispositions
+        ],
+        "evidence_bindings": [
+            _normalized_row("attempt_evidence_binding", row)
+            for row in evidence_bindings
+        ],
+        "reservations": [
+            _normalized_row("reservation", row, json_columns=("ceiling_json",))
+            for row in reservations
+        ],
+        "settlements": [
+            _normalized_row(
+                "session_settlement",
+                row,
+                json_columns=(
+                    "attempt_references_json",
+                    "charge_basis_json",
+                    "release_conversion_json",
+                ),
+            )
+            for row in settlements
+        ],
+    }
+    return ExternalReconciliation(
+        unresolved_attempt_ids=tuple(unresolved),
+        unknown_effect_attempt_ids=tuple(unknown),
+        late_result_ids=tuple(late_attempt_ids),
+        unsettled_reservation_ids=unsettled_reservations,
+        persisted_state_sha256=_digest(canonical_json_bytes(persisted_payload)),
+    )
+
+
 def _derive_external_reconciliation(database: Path) -> ExternalReconciliation:
     connection = open_snapshot_connection(database)
     try:
+        metadata = connection.execute(
+            "SELECT schema_version FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is None:
+            raise RecoveryError(
+                "external_reconciliation_invalid",
+                "workspace metadata is absent",
+            )
+        if int(metadata["schema_version"]) in {7, 8}:
+            return _derive_external_reconciliation_v7(connection)
         attempts = tuple(connection.execute("SELECT * FROM attempt_reference ORDER BY attempt_id"))
         reservations = tuple(
             connection.execute("SELECT * FROM reservation ORDER BY reservation_id")
@@ -2235,25 +3058,17 @@ def _derive_external_reconciliation(database: Path) -> ExternalReconciliation:
     )
 
 
-def _store_binding(
+def _store_binding_from_verified_snapshot(
     store: WorkspaceStore,
-    backup_report: WorkspaceBackupReport,
-    backup_database: Path,
+    connection: sqlite3.Connection,
+    integrity: Any,
 ) -> StoreBinding:
-    connection = open_snapshot_connection(backup_database)
-    try:
-        integrity = store.verify_integrity(
-            _connection_override=connection,
-            _allow_sealed_delete=True,
-        )
-        metadata = connection.execute(
-            "SELECT * FROM workspace_metadata WHERE singleton = 1"
-        ).fetchone()
-        if metadata is None:
-            raise RecoveryError("workspace_store_changed", "backup metadata is absent")
-        history = _migration_history(connection)
-    finally:
-        connection.close()
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise RecoveryError("workspace_store_changed", "backup metadata is absent")
+    history = _migration_history(connection)
     integrity_payload = {
         "project_id": integrity.project_id,
         "schema_version": integrity.schema_version,
@@ -2269,11 +3084,6 @@ def _store_binding(
         canonical_json_bytes([item.to_payload() for item in history])
     )
     history_set_digest = _history_set_digest(history)
-    if history_set_digest != backup_report.migration_digest:
-        raise RecoveryError(
-            "workspace_store_changed",
-            "WorkspaceStore backup report differs from persisted migration history",
-        )
     binding = StoreBinding(
         project_id=str(metadata["project_id"]),
         root_identity=str(metadata["root_identity"]),
@@ -2284,14 +3094,18 @@ def _store_binding(
         migration_digest=history_set_digest,
         migration_history=history,
         migration_history_sha256=history_sha256,
-        schema_object_digest=backup_report.schema_object_digest,
+        schema_object_digest=schema_object_digest(connection),
         canonical_authority_digest=str(metadata["canonical_authority_digest"]),
         current_writer_epoch=(
             int(metadata["current_writer_epoch"])
             if metadata["current_writer_epoch"] is not None
             else None
         ),
-        writer_epoch_high_watermark=backup_report.writer_epoch_high_watermark,
+        writer_epoch_high_watermark=int(
+            connection.execute(
+                "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+            ).fetchone()[0]
+        ),
         writer_lifecycle=str(metadata["lifecycle"]),
         project_commit_id=int(metadata["current_project_commit"]),
         project_root_digest=str(metadata["current_root_digest"]),
@@ -2304,6 +3118,27 @@ def _store_binding(
     )
     if binding.project_id != store.project_id:
         raise RecoveryError("workspace_store_changed", "store project identity changed")
+    return binding
+
+
+def _store_binding(
+    store: WorkspaceStore,
+    backup_report: WorkspaceBackupReport,
+    backup_database: Path,
+) -> StoreBinding:
+    connection = open_snapshot_connection(backup_database)
+    try:
+        integrity = store.verify_integrity(
+            _connection_override=connection,
+            _allow_sealed_delete=True,
+        )
+        binding = _store_binding_from_verified_snapshot(
+            store,
+            connection,
+            integrity,
+        )
+    finally:
+        connection.close()
     report_binding = (
         backup_report.project_id,
         backup_report.root_identity,
@@ -2315,6 +3150,9 @@ def _store_binding(
         backup_report.schema_version,
         backup_report.operating_mode,
         backup_report.root_digest_version,
+        backup_report.migration_digest,
+        backup_report.schema_object_digest,
+        backup_report.writer_epoch_high_watermark,
     )
     snapshot_binding = (
         binding.project_id,
@@ -2327,6 +3165,9 @@ def _store_binding(
         binding.schema_version,
         binding.operating_mode,
         binding.root_digest_version,
+        binding.migration_digest,
+        binding.schema_object_digest,
+        binding.writer_epoch_high_watermark,
     )
     if report_binding != snapshot_binding:
         raise RecoveryError(
@@ -2360,6 +3201,34 @@ def _tree_digest(root: Path, relative_files: Iterable[str]) -> str:
         digest, length = _sha256_file(path)
         entries.append({"path": relative, "sha256": digest, "length": length})
     return _digest(canonical_json_bytes(entries))
+
+
+def _snapshot_tree_digest(
+    root: Path,
+    inventory: Sequence[BlobRecord],
+) -> str:
+    """Bind the exact copied database and scoped CAS tree, excluding its manifest."""
+
+    resolved_root = root.resolve(strict=True)
+    _assert_plain_tree(resolved_root, code="backup_integrity_authority_invalid")
+    relative_files = {
+        "workspace.sqlite3",
+        *(record.logical_path for record in inventory),
+    }
+    actual_files = {
+        item.relative_to(resolved_root).as_posix()
+        for item in resolved_root.rglob("*")
+        if item.is_file()
+    }
+    allowed_files = set(relative_files)
+    if (resolved_root / "manifest.json").is_file():
+        allowed_files.add("manifest.json")
+    if actual_files != allowed_files:
+        raise RecoveryError(
+            "backup_integrity_authority_invalid",
+            "backup snapshot tree contains unbound or missing files",
+        )
+    return _tree_digest(resolved_root, relative_files)
 
 
 def _execute_restore_copy(
@@ -2440,6 +3309,226 @@ def _restore_test_record(verification: RestoreVerification) -> RestoreTestRecord
     return RestoreTestRecord(**body, receipt_sha256=_digest(canonical_json_bytes(body)))
 
 
+def _publish_bound_backup_stage(
+    *,
+    stage: Path,
+    final: Path,
+    backup_root: Path,
+    recovery_root: Path,
+    restore_test_root: Path,
+    backup_id: str,
+    store_binding: StoreBinding,
+    canonical: CanonicalBinding,
+    persisted: _PersistedBackupEvidence,
+    sqlite_sha256: str,
+    sqlite_length: int,
+    fault_hook: Any | None,
+) -> BackupSet:
+    """Restore-test, seal, and publish the sole bound-backup representation."""
+
+    closure = persisted.closure
+    inventory = tuple(persisted.blobs[digest] for digest in closure.blob_sha256s)
+    restore_verification = _execute_restore_copy(
+        source_root=stage,
+        target_root=restore_test_root,
+        owned_parent=recovery_root,
+        sqlite_sha256=sqlite_sha256,
+        sqlite_length=sqlite_length,
+        inventory=inventory,
+        directives=persisted.deletion_directives,
+        tombstones=persisted.tombstones,
+    )
+    restore_test = _restore_test_record(restore_verification)
+    _remove_tree(restore_test_root, owned_parent=recovery_root)
+    evidence_root = _digest(
+        canonical_json_bytes([item.to_payload() for item in inventory])
+    )
+    provisional = BackupManifest(
+        backup_id=backup_id,
+        created_at=_now(),
+        store=store_binding,
+        canonical=canonical,
+        closure=closure,
+        sqlite_relative_path="workspace.sqlite3",
+        sqlite_sha256=sqlite_sha256,
+        sqlite_length=sqlite_length,
+        evidence_inventory=inventory,
+        evidence_root_sha256=evidence_root,
+        evidence_metadata_sha256=persisted.metadata_sha256,
+        deletion_directives=persisted.deletion_directives,
+        tombstones=persisted.tombstones,
+        integrity_result="passed",
+        restore_test=restore_test,
+        complete=True,
+        manifest_sha256="0" * 64,
+    )
+    manifest = BackupManifest(
+        **{
+            **provisional.__dict__,
+            "manifest_sha256": _digest(
+                canonical_json_bytes(provisional.body_payload())
+            ),
+        }
+    )
+    _write_exclusive(stage / "manifest.json", canonical_json_bytes(manifest.to_payload()))
+    _protect_closed_tree(stage, deny_delete=False)
+    if fault_hook is not None:
+        fault_hook("before_publish", stage, manifest)
+    _verify_backup_set_semantic(verify_backup_set(stage))
+    if final.exists():
+        raise RecoveryError(
+            "backup_exists",
+            "backup publish target appeared concurrently",
+        )
+    os.rename(stage, final)
+    _fsync_directory(backup_root)
+    result = _verify_backup_set_semantic(verify_backup_set(final))
+    if fault_hook is not None:
+        fault_hook("after_publish", final, manifest)
+    return result
+
+
+@contextmanager
+def _acquire_rebackup_lease(
+    paths: WorkspacePaths,
+    *,
+    backup_id: str,
+    source_manifest_sha256: str,
+    migration_result_sha256: str,
+) -> Iterator[HeldKernelLease]:
+    lock_path = paths.recovery / f".rebackup-{backup_id}.lock"
+    try:
+        with acquire_kernel_lease(
+            lock_path,
+            format_name="research-workspace-rebackup-lock-v1",
+            scope={
+                "backup_id": backup_id,
+                "source_manifest_sha256": source_manifest_sha256,
+                "migration_result_sha256": migration_result_sha256,
+            },
+        ) as lease:
+            yield lease
+    except KernelLeaseError as exc:
+        code = (
+            "rebackup_busy"
+            if exc.code == "kernel_lease_busy"
+            else "rebackup_lock_unsafe"
+        )
+        raise RecoveryError(code, str(exc)) from exc
+
+
+_REBACKUP_STAGE_RECEIPT = ".rebackup-stage.json"
+
+
+def _rebackup_stage_document(
+    *,
+    backup_id: str,
+    source_manifest_sha256: str,
+    migration_result_sha256: str,
+) -> dict[str, Any]:
+    body = {
+        "format": "research-workspace-rebackup-stage-v1",
+        "backup_id": backup_id,
+        "source_manifest_sha256": source_manifest_sha256,
+        "migration_result_sha256": migration_result_sha256,
+    }
+    return {**body, "binding_sha256": _digest(canonical_json_bytes(body))}
+
+
+def _rebackup_stage_path(
+    paths: WorkspacePaths,
+    *,
+    stage_document: Mapping[str, Any],
+) -> Path:
+    backup_id = str(stage_document["backup_id"])
+    binding_sha256 = str(stage_document["binding_sha256"])
+    candidate = paths.backups / f".stage-{backup_id}-{binding_sha256[:32]}"
+    if _is_reparse_point(candidate):
+        raise RecoveryError(
+            "rebackup_stage_invalid",
+            "rebackup stage identity is a reparse point",
+        )
+    resolved = _contained(paths.backups, candidate)
+    if (
+        resolved.parent != paths.backups.resolve(strict=True)
+        or resolved.name != candidate.name
+    ):
+        raise RecoveryError(
+            "rebackup_stage_invalid",
+            "rebackup stage is not one direct owning child",
+        )
+    return resolved
+
+
+def _existing_rebackup_stage(
+    paths: WorkspacePaths,
+    *,
+    backup_id: str,
+    expected_stage: Path,
+    stage_document: Mapping[str, Any],
+    inventory: Sequence[BlobRecord],
+) -> str | None:
+    prefix = f".stage-{backup_id}-"
+    candidates = tuple(
+        item
+        for item in paths.backups.iterdir()
+        if item.name.startswith(prefix)
+    )
+    if not candidates:
+        return None
+    if len(candidates) != 1 or candidates[0] != expected_stage:
+        raise RecoveryError(
+            "rebackup_stage_collision",
+            "foreign or multiple rebackup stages share the requested identity",
+        )
+    if _is_reparse_point(expected_stage) or not expected_stage.is_dir():
+        raise RecoveryError(
+            "rebackup_stage_invalid",
+            "rebackup stage is not a plain owned directory",
+        )
+    _assert_plain_tree(expected_stage, code="rebackup_stage_invalid")
+    receipt = expected_stage / _REBACKUP_STAGE_RECEIPT
+    manifest = expected_stage / "manifest.json"
+    if receipt.exists():
+        if receipt.is_symlink() or not receipt.is_file():
+            raise RecoveryError(
+                "rebackup_stage_invalid",
+                "rebackup stage receipt is not a regular file",
+            )
+        try:
+            observed = loads_strict_json_bytes(receipt.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise RecoveryError(
+                "rebackup_stage_invalid",
+                "rebackup stage receipt cannot be verified",
+            ) from exc
+        if observed != stage_document or manifest.exists():
+            raise RecoveryError(
+                "rebackup_stage_collision",
+                "rebackup stage receipt belongs to another stage state",
+            )
+        return "partial"
+    if manifest.exists():
+        return "sealed"
+    actual_files = {
+        item.relative_to(expected_stage).as_posix()
+        for item in expected_stage.rglob("*")
+        if item.is_file()
+    }
+    expected_files = {
+        "workspace.sqlite3",
+        *(record.logical_path for record in inventory),
+    }
+    if not actual_files:
+        return "partial"
+    if actual_files != expected_files:
+        raise RecoveryError(
+            "rebackup_stage_collision",
+            "receipt-free rebackup stage is not one exact copied result tree",
+        )
+    return "copied"
+
+
 def create_bound_backup(
     *,
     store: WorkspaceStore,
@@ -2492,87 +3581,40 @@ def create_bound_backup(
             )
         if fault_hook is not None:
             fault_hook("after_sqlite_snapshot", stage, backup_report)
-        canonical = _canonical_binding_from_database(db_target)
-        verify_live_canonical_binding(canonical, authority_repo_root)
+        authority_root = Path(authority_repo_root).resolve()
+        backup_head = _git_head(authority_root)
+        canonical = _canonical_binding_from_database(
+            db_target,
+            source_commit=backup_head,
+        )
+        verify_live_canonical_binding(canonical, authority_root)
         persisted = _load_persisted_backup_evidence(
             db_target,
             closure_id=closure_id,
             cas=cas,
         )
-        if canonical_json_bytes(persisted.closure.canonical_pre_state) != canonical_json_bytes(
-            canonical.authority_payload()
-        ):
-            raise RecoveryError(
-                "backup_closure_invalid",
-                "closure canonical pre-state is not the copied WorkspaceStore authority binding",
-            )
         closure = persisted.closure
         inventory = tuple(persisted.blobs[digest] for digest in closure.blob_sha256s)
-        deletion_directives = persisted.deletion_directives
-        tombstones = persisted.tombstones
         store_binding = _store_binding(store, backup_report, db_target)
         for record in inventory:
             source = cas.path_for_digest(record.sha256)
             target = _contained(stage, stage / record.logical_path)
             _copy_verified(source, target, record.sha256, record.length, read_only=True)
-        verify_live_canonical_binding(canonical, authority_repo_root)
-        restore_verification = _execute_restore_copy(
-            source_root=stage,
-            target_root=restore_test_root,
-            owned_parent=recovery_root,
-            sqlite_sha256=sqlite_sha256,
-            sqlite_length=sqlite_length,
-            inventory=inventory,
-            directives=deletion_directives,
-            tombstones=tombstones,
-        )
-        restore_test = _restore_test_record(restore_verification)
-        _remove_tree(restore_test_root, owned_parent=recovery_root)
-        evidence_root = _digest(
-            canonical_json_bytes([item.to_payload() for item in inventory])
-        )
-        created_at = _now()
-        provisional = BackupManifest(
+        verify_live_canonical_binding(canonical, authority_root)
+        return _publish_bound_backup_stage(
+            stage=stage,
+            final=final,
+            backup_root=root,
+            recovery_root=recovery_root,
+            restore_test_root=restore_test_root,
             backup_id=backup_id,
-            created_at=created_at,
-            store=store_binding,
+            store_binding=store_binding,
             canonical=canonical,
-            closure=closure,
-            sqlite_relative_path="workspace.sqlite3",
+            persisted=persisted,
             sqlite_sha256=sqlite_sha256,
             sqlite_length=sqlite_length,
-            evidence_inventory=inventory,
-            evidence_root_sha256=evidence_root,
-            evidence_metadata_sha256=persisted.metadata_sha256,
-            deletion_directives=tuple(deletion_directives),
-            tombstones=tuple(tombstones),
-            integrity_result="passed",
-            restore_test=restore_test,
-            complete=True,
-            manifest_sha256="0" * 64,
+            fault_hook=fault_hook,
         )
-        manifest = BackupManifest(
-            **{
-                **provisional.__dict__,
-                "manifest_sha256": _digest(canonical_json_bytes(provisional.body_payload())),
-            }
-        )
-        _write_exclusive(stage / "manifest.json", canonical_json_bytes(manifest.to_payload()))
-        # Published backups reject mutation and unbound additions.  Deletion
-        # remains an owning-root lifecycle operation so disposable roots and
-        # explicit retention cleanup do not require a hidden ACL bypass.
-        _protect_closed_tree(stage, deny_delete=False)
-        if fault_hook is not None:
-            fault_hook("before_publish", stage, manifest)
-        verify_backup_set(stage)
-        if final.exists():
-            raise RecoveryError("backup_exists", "backup publish target appeared concurrently")
-        os.rename(stage, final)
-        _fsync_directory(root)
-        result = verify_backup_set(final)
-        if fault_hook is not None:
-            fault_hook("after_publish", final, manifest)
-        return result
     except Exception:
         _remove_tree(stage, owned_parent=root, ignore_errors=True)
         _remove_tree(
@@ -2581,6 +3623,399 @@ def create_bound_backup(
             ignore_errors=True,
         )
         raise
+
+
+def _reconcile_existing_migrated_backup(
+    *,
+    final: Path,
+    backup_id: str,
+    source_backup: BackupSet,
+    migration_result: object,
+    migration_plan: OfflineMigrationPlan,
+    migration_lease: HeldKernelLease,
+    rebackup_lease: HeldKernelLease,
+    authority_repo_root: Path,
+) -> BackupSet:
+    from .migration_executor import OfflineMigrationResult
+
+    if type(migration_result) is not OfflineMigrationResult:
+        raise RecoveryError(
+            "migration_result_invalid",
+            "rebackup reconciliation requires the exact executor result",
+        )
+    existing = _verify_backup_set_semantic(verify_backup_set(final))
+    if (
+        existing.path.name != backup_id
+        or existing.manifest.backup_id != backup_id
+        or final.name != backup_id
+    ):
+        raise RecoveryError(
+            "rebackup_collision",
+            "existing backup path and manifest do not match the requested identity",
+        )
+    binding = _verify_migrated_snapshot_semantics(
+        source_backup=source_backup,
+        migration_result=migration_result,
+        migration_plan=migration_plan,
+        snapshot_root=existing.path,
+        backup_id=backup_id,
+        migration_lease=migration_lease,
+        rebackup_lease=rebackup_lease,
+    )
+    _require_migrated_backup_match(
+        backup=existing,
+        binding=binding,
+        source_backup=source_backup,
+        migration_result=migration_result,
+    )
+    verify_live_canonical_binding(source_backup.manifest.canonical, authority_repo_root)
+    verify_live_canonical_binding(existing.manifest.canonical, authority_repo_root)
+    fresh = _verify_backup_set_semantic(verify_backup_set(final))
+    if fresh != existing:
+        raise RecoveryError(
+            "rebackup_collision",
+            "existing backup changed during lost-reply reconciliation",
+        )
+    verify_live_canonical_binding(source_backup.manifest.canonical, authority_repo_root)
+    verify_live_canonical_binding(fresh.manifest.canonical, authority_repo_root)
+    return fresh
+
+
+def _require_migrated_backup_match(
+    *,
+    backup: BackupSet,
+    binding: StoreBinding,
+    source_backup: BackupSet,
+    migration_result: object,
+) -> None:
+    from .migration_executor import OfflineMigrationResult
+
+    if type(migration_result) is not OfflineMigrationResult:
+        raise RecoveryError(
+            "migration_result_invalid",
+            "migrated backup comparison requires the exact executor result",
+        )
+    result_sha256, result_length = _sha256_file(migration_result.database)
+    source_manifest = source_backup.manifest
+    manifest = backup.manifest
+    if (
+        manifest.store != binding
+        or manifest.store.schema_version != migration_result.target_schema_version
+        or manifest.store.project_id != source_manifest.store.project_id
+        or manifest.store.root_identity != source_manifest.store.root_identity
+        or manifest.store.canonical_authority_digest
+        != source_manifest.store.canonical_authority_digest
+        or manifest.canonical != source_manifest.canonical
+        or manifest.closure != source_manifest.closure
+        or manifest.evidence_inventory != source_manifest.evidence_inventory
+        or manifest.evidence_metadata_sha256
+        != source_manifest.evidence_metadata_sha256
+        or manifest.deletion_directives != source_manifest.deletion_directives
+        or manifest.tombstones != source_manifest.tombstones
+        or (manifest.sqlite_sha256, manifest.sqlite_length)
+        != (result_sha256, result_length)
+    ):
+        raise RecoveryError(
+            "rebackup_collision",
+            "existing backup ID belongs to another migration result or source",
+        )
+
+
+def rebackup_verified_offline_migration(
+    *,
+    source_backup: BackupSet,
+    migration_result: object,
+    backup_id: str,
+    authority_repo_root: Path | str,
+    fault_hook: Any | None = None,
+) -> BackupSet:
+    """Publish one migrated image through the existing bound-backup mechanism."""
+
+    from .migration_executor import (
+        OfflineMigrationResult,
+        _acquire_migration_lease,
+        _verify_issued_offline_migration_result,
+    )
+
+    if type(source_backup) is not BackupSet:
+        raise RecoveryError(
+            "verified_backup_required",
+            "rebackup requires the exact source BackupSet",
+        )
+    if type(migration_result) is not OfflineMigrationResult:
+        raise RecoveryError(
+            "migration_result_invalid",
+            "rebackup requires the exact executor result",
+        )
+    if not BACKUP_ID_RE.fullmatch(backup_id):
+        raise RecoveryError("invalid_backup_id", "backup ID is not portable")
+    migration_result.verify_issued()
+    result_digest = _digest(canonical_json_bytes(migration_result.to_payload()))
+    verified_source = _verify_backup_for_trust_transition(source_backup)
+    source_store = verified_source.manifest.store
+    migration_pair = (
+        source_store.schema_version,
+        migration_result.target_schema_version,
+    )
+    source_generation_matches = (
+        migration_pair in {(5, 6), (6, 7)}
+        and source_store.root_digest_version == 3
+    ) or (
+        migration_pair == (7, 8)
+        and source_store.root_digest_version == 4
+    )
+    if (
+        migration_pair not in {(5, 6), (6, 7), (7, 8)}
+        or source_store.operating_mode != "mission_runtime"
+        or not source_generation_matches
+        or source_store.current_writer_epoch is not None
+        or source_store.writer_lifecycle
+        not in {RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value}
+    ):
+        raise RecoveryError(
+            "migration_history_unsupported",
+            "rebackup supports only exact quiesced Mission/root3 5-to-6 or "
+            "6-to-7, and Mission/root4 7-to-8",
+        )
+    plan = prepare_offline_migration(
+        backup=verified_source,
+        target_schema_version=migration_result.target_schema_version,
+        lifecycle=RecoveryLifecycle(source_store.writer_lifecycle),
+    )
+    paths = _workspace_paths_for_backup(
+        verified_source.path,
+        verified_source.manifest.backup_id,
+    )
+    final_candidate = paths.backups / backup_id
+    if _is_reparse_point(final_candidate):
+        raise RecoveryError(
+            "rebackup_collision",
+            "requested backup identity is a reparse point",
+        )
+    final = _contained(paths.backups, final_candidate)
+    if final.parent != paths.backups.resolve(strict=True) or final.name != backup_id:
+        raise RecoveryError(
+            "rebackup_collision",
+            "requested backup identity is not one direct owning child",
+        )
+    authority_root = Path(authority_repo_root).resolve(strict=True)
+    verify_live_canonical_binding(verified_source.manifest.canonical, authority_root)
+    stage_document = _rebackup_stage_document(
+        backup_id=backup_id,
+        source_manifest_sha256=verified_source.manifest.manifest_sha256,
+        migration_result_sha256=result_digest,
+    )
+    stage = _rebackup_stage_path(
+        paths,
+        stage_document=stage_document,
+    )
+    with _acquire_rebackup_lease(
+        paths,
+        backup_id=backup_id,
+        source_manifest_sha256=verified_source.manifest.manifest_sha256,
+        migration_result_sha256=result_digest,
+    ) as rebackup_lease:
+        with _acquire_migration_lease(
+            paths,
+            migration_id=migration_result.migration_id,
+            actor="workspace_recovery.rebackup",
+            fault_hook=None,
+        ) as migration_lease:
+            verified_source = _verify_backup_for_trust_transition(source_backup)
+            current_plan = prepare_offline_migration(
+                backup=verified_source,
+                target_schema_version=migration_result.target_schema_version,
+                lifecycle=RecoveryLifecycle(
+                    verified_source.manifest.store.writer_lifecycle
+                ),
+            )
+            if current_plan != plan:
+                raise RecoveryError(
+                    "migration_result_invalid",
+                    "migration source or plan changed under the rebackup lease",
+                )
+            _verify_issued_offline_migration_result(
+                migration_result,
+                plan=plan,
+                backup=verified_source,
+            )
+            stage_state = _existing_rebackup_stage(
+                paths,
+                backup_id=backup_id,
+                expected_stage=stage,
+                stage_document=stage_document,
+                inventory=verified_source.manifest.evidence_inventory,
+            )
+            if final.exists() or final.is_symlink():
+                if stage_state is not None:
+                    raise RecoveryError(
+                        "rebackup_stage_collision",
+                        "published backup has an unexpected residual stage",
+                    )
+                return _reconcile_existing_migrated_backup(
+                    final=final,
+                    backup_id=backup_id,
+                    source_backup=verified_source,
+                    migration_result=migration_result,
+                    migration_plan=plan,
+                    migration_lease=migration_lease,
+                    rebackup_lease=rebackup_lease,
+                    authority_repo_root=authority_root,
+                )
+            if stage_state == "partial":
+                _remove_tree(stage, owned_parent=paths.backups)
+                stage_state = None
+            if stage_state == "sealed":
+                staged = _verify_backup_set_semantic(verify_backup_set(stage))
+                staged_binding = _verify_migrated_snapshot_semantics(
+                    source_backup=verified_source,
+                    migration_result=migration_result,
+                    migration_plan=plan,
+                    snapshot_root=stage,
+                    backup_id=backup_id,
+                    migration_lease=migration_lease,
+                    rebackup_lease=rebackup_lease,
+                )
+                _require_migrated_backup_match(
+                    backup=staged,
+                    binding=staged_binding,
+                    source_backup=verified_source,
+                    migration_result=migration_result,
+                )
+                verify_live_canonical_binding(staged.manifest.canonical, authority_root)
+                os.rename(stage, final)
+                _fsync_directory(paths.backups)
+                return _reconcile_existing_migrated_backup(
+                    final=final,
+                    backup_id=backup_id,
+                    source_backup=verified_source,
+                    migration_result=migration_result,
+                    migration_plan=plan,
+                    migration_lease=migration_lease,
+                    rebackup_lease=rebackup_lease,
+                    authority_repo_root=authority_root,
+                )
+            restore_test_root = _contained(
+                paths.recovery,
+                paths.recovery
+                / f".restore-test-{backup_id}-{uuid.uuid4().hex}",
+            )
+            if stage_state is None:
+                stage.mkdir(mode=0o700)
+                if fault_hook is not None:
+                    fault_hook("after_rebackup_stage_mkdir", stage, migration_result)
+                _write_exclusive(
+                    stage / _REBACKUP_STAGE_RECEIPT,
+                    canonical_json_bytes(stage_document),
+                    read_only=True,
+                )
+                _fsync_directory(stage)
+                _fsync_directory(paths.backups)
+                if fault_hook is not None:
+                    fault_hook("after_rebackup_stage_created", stage, migration_result)
+            try:
+                source_database_sha256, source_database_length = _sha256_file(
+                    migration_result.database
+                )
+                if stage_state is None:
+                    _copy_verified(
+                        migration_result.database,
+                        stage / "workspace.sqlite3",
+                        source_database_sha256,
+                        source_database_length,
+                        read_only=True,
+                    )
+                    source_cas = EvidenceCAS(
+                        WorkspacePaths.from_root(verified_source.path)
+                    )
+                    for record in verified_source.manifest.evidence_inventory:
+                        _copy_verified(
+                            source_cas.path_for_digest(record.sha256),
+                            _contained(stage, stage / record.logical_path),
+                            record.sha256,
+                            record.length,
+                            read_only=True,
+                        )
+                    if fault_hook is not None:
+                        fault_hook("after_rebackup_copy", stage, migration_result)
+                    _make_owner_writable(stage / _REBACKUP_STAGE_RECEIPT)
+                    (stage / _REBACKUP_STAGE_RECEIPT).unlink()
+                    _fsync_directory(stage)
+                    if fault_hook is not None:
+                        fault_hook("after_rebackup_copy_bound", stage, migration_result)
+                store_binding = _verify_migrated_snapshot_semantics(
+                    source_backup=verified_source,
+                    migration_result=migration_result,
+                    migration_plan=plan,
+                    snapshot_root=stage,
+                    backup_id=backup_id,
+                    migration_lease=migration_lease,
+                    rebackup_lease=rebackup_lease,
+                )
+                canonical = _canonical_binding_from_database(
+                    stage / "workspace.sqlite3",
+                    source_commit=verified_source.manifest.canonical.source_commit,
+                )
+                if canonical != verified_source.manifest.canonical:
+                    raise RecoveryError(
+                        "workspace_canonical_binding_invalid",
+                        "migrated Store changed its canonical authority",
+                    )
+                verify_live_canonical_binding(canonical, authority_root)
+                stage_cas = EvidenceCAS(WorkspacePaths.from_root(stage))
+                persisted = _load_persisted_backup_evidence(
+                    stage / "workspace.sqlite3",
+                    closure_id=verified_source.manifest.closure.closure_id,
+                    cas=stage_cas,
+                )
+                source_manifest = verified_source.manifest
+                if (
+                    persisted.closure != source_manifest.closure
+                    or tuple(persisted.blobs[digest] for digest in persisted.closure.blob_sha256s)
+                    != source_manifest.evidence_inventory
+                    or persisted.deletion_directives
+                    != source_manifest.deletion_directives
+                    or persisted.tombstones != source_manifest.tombstones
+                    or persisted.metadata_sha256
+                    != source_manifest.evidence_metadata_sha256
+                    or store_binding.schema_version
+                    != migration_result.target_schema_version
+                    or store_binding.project_id != source_store.project_id
+                    or store_binding.root_identity != source_store.root_identity
+                    or store_binding.canonical_authority_digest
+                    != source_store.canonical_authority_digest
+                ):
+                    raise RecoveryError(
+                        "rebackup_source_changed",
+                        "migrated snapshot differs from its source authority",
+                    )
+                verify_live_canonical_binding(canonical, authority_root)
+                return _publish_bound_backup_stage(
+                    stage=stage,
+                    final=final,
+                    backup_root=paths.backups,
+                    recovery_root=paths.recovery,
+                    restore_test_root=restore_test_root,
+                    backup_id=backup_id,
+                    store_binding=store_binding,
+                    canonical=canonical,
+                    persisted=persisted,
+                    sqlite_sha256=source_database_sha256,
+                    sqlite_length=source_database_length,
+                    fault_hook=fault_hook,
+                )
+            except Exception:
+                _remove_tree(
+                    stage,
+                    owned_parent=paths.backups,
+                    ignore_errors=True,
+                )
+                _remove_tree(
+                    restore_test_root,
+                    owned_parent=paths.recovery,
+                    ignore_errors=True,
+                )
+                raise
 
 
 def _expect_keys(value: Mapping[str, Any], keys: set[str], label: str) -> None:
@@ -2874,13 +4309,6 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
         raise RecoveryError("backup_incomplete", "backup is incomplete or not proof-neutral")
     if _digest(canonical_json_bytes(manifest.body_payload())) != manifest.manifest_sha256:
         raise RecoveryError("backup_manifest_corrupt", "backup manifest digest mismatch")
-    if canonical_json_bytes(manifest.closure.canonical_pre_state) != canonical_json_bytes(
-        manifest.canonical.authority_payload()
-    ):
-        raise RecoveryError(
-            "backup_closure_invalid",
-            "backup closure canonical pre-state differs from its canonical binding",
-        )
     restore = manifest.restore_test
     if (
         restore.status != "passed"
@@ -3015,6 +4443,428 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
     return BackupSet(path=root, manifest=manifest)
 
 
+def _issue_verified_backup_integrity_authority(
+    backup: BackupSet,
+    *,
+    migration_result: object | None = None,
+    migration_plan: OfflineMigrationPlan | None = None,
+    snapshot_root: Path | None = None,
+    migration_lease: HeldKernelLease | None = None,
+    rebackup_lease: HeldKernelLease | None = None,
+    rebackup_id: str | None = None,
+) -> _VerifiedBackupIntegrityAuthority:
+    """Issue one scope only from re-read disk and an exact live result seal."""
+
+    if type(backup) is not BackupSet:
+        raise RecoveryError(
+            "verified_backup_required",
+            "backup integrity authority requires an exact BackupSet",
+        )
+    verified = verify_backup_set(backup.path)
+    if verified != backup:
+        raise RecoveryError(
+            "stale_backup",
+            "BackupSet object differs from its current disk witness",
+        )
+    result_sha256: str | None = None
+    if migration_result is None:
+        if (
+            migration_plan is not None
+            or snapshot_root is not None
+            or migration_lease is not None
+            or rebackup_lease is not None
+            or rebackup_id is not None
+        ):
+            raise RecoveryError(
+                "migration_result_invalid",
+                "migration plan cannot authorize a non-migrated backup snapshot",
+            )
+        database = verified.path / verified.manifest.sqlite_relative_path
+    else:
+        from .migration_executor import (
+            MigrationExecutionError,
+            OfflineMigrationResult,
+            _verify_offline_migration_result_copy,
+            _verify_issued_offline_migration_result,
+        )
+
+        if type(migration_result) is not OfflineMigrationResult:
+            raise RecoveryError(
+                "migration_result_invalid",
+                "backup integrity authority requires the exact executor result",
+            )
+        if type(migration_plan) is not OfflineMigrationPlan:
+            raise RecoveryError(
+                "migration_result_invalid",
+                "migration result requires its exact Recovery migration plan",
+            )
+        try:
+            _verify_issued_offline_migration_result(
+                migration_result,
+                plan=migration_plan,
+                backup=verified,
+            )
+        except MigrationExecutionError as exc:
+            raise RecoveryError("migration_result_invalid", str(exc)) from exc
+        if (
+            migration_result.backup_manifest_sha256
+            != verified.manifest.manifest_sha256
+            or migration_result.source_schema_version
+            != migration_plan.current_schema_version
+            or migration_result.target_schema_version
+            != migration_plan.target_schema_version
+        ):
+            raise RecoveryError(
+                "migration_result_invalid",
+                "migration result differs from its exact source BackupSet or plan",
+            )
+        if (
+            type(migration_lease) is not HeldKernelLease
+            or type(rebackup_lease) is not HeldKernelLease
+            or not isinstance(rebackup_id, str)
+            or BACKUP_ID_RE.fullmatch(rebackup_id) is None
+        ):
+            raise RecoveryError(
+                "migration_result_invalid",
+                "migrated snapshot requires both exact held leases and backup ID",
+            )
+        try:
+            migration_lease.assert_held()
+            rebackup_lease.assert_held()
+        except KernelLeaseError as exc:
+            raise RecoveryError("migration_result_invalid", str(exc)) from exc
+        owning_paths = _workspace_paths_for_backup(
+            verified.path,
+            verified.manifest.backup_id,
+        )
+        expected_lease_path = (
+            owning_paths.recovery
+            / f".migration-{migration_result.migration_id}.executor.lock"
+        ).resolve(strict=True)
+        if migration_lease.path.resolve(strict=True) != expected_lease_path:
+            raise RecoveryError(
+                "migration_result_invalid",
+                "migration result lease belongs to another artifact",
+            )
+        expected_rebackup_path = (
+            owning_paths.recovery / f".rebackup-{rebackup_id}.lock"
+        ).resolve(strict=True)
+        if rebackup_lease.path.resolve(strict=True) != expected_rebackup_path:
+            raise RecoveryError(
+                "migration_result_invalid",
+                "rebackup lease belongs to another backup identity",
+            )
+        if snapshot_root is None:
+            raise RecoveryError(
+                "migration_result_invalid",
+                "migrated authority requires one copied snapshot root",
+            )
+        cas_root = Path(snapshot_root).resolve(strict=True)
+        if (
+            cas_root.parent != owning_paths.backups.resolve(strict=True)
+            or cas_root == verified.path
+            or cas_root.name not in {rebackup_id}
+            and not cas_root.name.startswith(f".stage-{rebackup_id}-")
+        ):
+            raise RecoveryError(
+                "migration_result_invalid",
+                "migrated snapshot root is outside its exact owning backup identity",
+            )
+        _assert_plain_tree(cas_root, code="migration_result_invalid")
+        database = (cas_root / "workspace.sqlite3").resolve(strict=True)
+        try:
+            _verify_offline_migration_result_copy(
+                migration_result,
+                plan=migration_plan,
+                backup=verified,
+                database=database,
+            )
+            snapshot_cas = EvidenceCAS(WorkspacePaths.from_root(cas_root))
+            for record in verified.manifest.evidence_inventory:
+                snapshot_cas.verify_record(record)
+            verify_closure_manifest(
+                verified.manifest.closure,
+                blobs={
+                    item.sha256: item
+                    for item in verified.manifest.evidence_inventory
+                },
+                cas=snapshot_cas,
+                deletion_directives=verified.manifest.deletion_directives,
+                tombstones=verified.manifest.tombstones,
+            )
+            _assert_plain_tree(cas_root, code="migration_result_invalid")
+        except (MigrationExecutionError, EvidenceStoreError) as exc:
+            raise RecoveryError("migration_result_invalid", str(exc)) from exc
+        result_sha256 = _digest(
+            canonical_json_bytes(migration_result.to_payload())
+        )
+
+    backup_path = verified.path.resolve(strict=True)
+    database = Path(database).resolve(strict=True)
+    if migration_result is None:
+        cas_root = backup_path
+    inventory = tuple(verified.manifest.evidence_inventory)
+    database_sha256, database_length = _sha256_file(database)
+    snapshot_tree_sha256 = _snapshot_tree_digest(cas_root, inventory)
+    migration_lease_path = (
+        str(migration_lease.path.resolve(strict=True))
+        if migration_lease is not None
+        else None
+    )
+    migration_lease_id = migration_lease.lease_id if migration_lease is not None else None
+    rebackup_lease_path = (
+        str(rebackup_lease.path.resolve(strict=True))
+        if rebackup_lease is not None
+        else None
+    )
+    rebackup_lease_id = rebackup_lease.lease_id if rebackup_lease is not None else None
+    seal = _verified_backup_integrity_authority_seal(
+        backup_path=backup_path,
+        database=database,
+        cas_root=cas_root,
+        closure=verified.manifest.closure,
+        inventory=inventory,
+        source_backup_manifest_sha256=verified.manifest.manifest_sha256,
+        migration_result_sha256=result_sha256,
+        database_sha256=database_sha256,
+        database_length=database_length,
+        snapshot_tree_sha256=snapshot_tree_sha256,
+        migration_lease_path=migration_lease_path,
+        migration_lease_id=migration_lease_id,
+        rebackup_lease_path=rebackup_lease_path,
+        rebackup_lease_id=rebackup_lease_id,
+    )
+    return _VerifiedBackupIntegrityAuthority(
+        backup_path=backup_path,
+        database=database,
+        cas_root=cas_root,
+        closure=verified.manifest.closure,
+        inventory=inventory,
+        source_backup_manifest_sha256=verified.manifest.manifest_sha256,
+        migration_result_sha256=result_sha256,
+        database_sha256=database_sha256,
+        database_length=database_length,
+        snapshot_tree_sha256=snapshot_tree_sha256,
+        migration_lease_path=migration_lease_path,
+        migration_lease_id=migration_lease_id,
+        rebackup_lease_path=rebackup_lease_path,
+        rebackup_lease_id=rebackup_lease_id,
+        _issuer_token=_RECOVERY_ISSUER_TOKEN,
+        _issuer_seal=seal,
+    )
+
+
+def _verify_recovery_snapshot_semantics(
+    authority: _VerifiedBackupIntegrityAuthority,
+    *,
+    migration_lease: HeldKernelLease | None = None,
+    rebackup_lease: HeldKernelLease | None = None,
+) -> StoreBinding:
+    """Run the one Store-owned semantic verifier over an immutable backup view."""
+
+    if type(authority) is not _VerifiedBackupIntegrityAuthority:
+        raise RecoveryError(
+            "backup_integrity_authority_unissued",
+            "semantic verification requires exact Recovery authority",
+        )
+    authority.verify_issued()
+    database_identity_before = _sha256_file(authority.database)
+    tree_identity_before = _snapshot_tree_digest(
+        authority.cas_root,
+        authority.inventory,
+    )
+    if (
+        database_identity_before
+        != (authority.database_sha256, authority.database_length)
+        or tree_identity_before != authority.snapshot_tree_sha256
+    ):
+        raise RecoveryError(
+            "backup_integrity_authority_stale",
+            "backup snapshot changed after integrity authority issuance",
+        )
+    source = verify_backup_set(authority.backup_path)
+    if (
+        source.manifest.manifest_sha256
+        != authority.source_backup_manifest_sha256
+        or source.manifest.closure != authority.closure
+        or source.manifest.evidence_inventory != authority.inventory
+        or (
+            authority.migration_result_sha256 is None
+            and source.path != authority.cas_root
+        )
+    ):
+        raise RecoveryError(
+            "stale_backup",
+            "semantic verification authority differs from current backup disk",
+        )
+    if authority.migration_result_sha256 is not None:
+        if (
+            type(migration_lease) is not HeldKernelLease
+            or type(rebackup_lease) is not HeldKernelLease
+        ):
+            raise RecoveryError(
+                "migration_result_invalid",
+                "migrated Store verification requires both exact held leases",
+            )
+        try:
+            migration_lease.assert_held()
+            rebackup_lease.assert_held()
+        except KernelLeaseError as exc:
+            raise RecoveryError("migration_result_invalid", str(exc)) from exc
+        if (
+            str(migration_lease.path.resolve(strict=True))
+            != authority.migration_lease_path
+            or migration_lease.lease_id != authority.migration_lease_id
+            or str(rebackup_lease.path.resolve(strict=True))
+            != authority.rebackup_lease_path
+            or rebackup_lease.lease_id != authority.rebackup_lease_id
+        ):
+            raise RecoveryError(
+                "migration_result_invalid",
+                "migrated Store verification received foreign live leases",
+            )
+    elif migration_lease is not None or rebackup_lease is not None:
+        raise RecoveryError(
+            "migration_result_invalid",
+            "ordinary BackupSet verification cannot consume migration leases",
+        )
+    owning_paths = _workspace_paths_for_backup(
+        source.path,
+        source.manifest.backup_id,
+    )
+    store = WorkspaceStore(
+        owning_paths,
+        source.manifest.store.project_id,
+    )
+    scope = _issue_recovery_backup_integrity_scope(
+        verified_backup_authority=authority,
+    )
+    connection = open_snapshot_connection(authority.database)
+    try:
+        target_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if target_version == 6:
+            historical_schema6_authority: object | None = (
+                _HISTORICAL_SCHEMA6_IMMUTABLE_SNAPSHOT_AUTHORITY
+            )
+            historical_schema7_authority: object | None = None
+        elif target_version == 7:
+            historical_schema6_authority = None
+            historical_schema7_authority = (
+                _HISTORICAL_SCHEMA7_IMMUTABLE_SNAPSHOT_AUTHORITY
+            )
+        elif target_version == 8:
+            historical_schema6_authority = None
+            historical_schema7_authority = None
+        else:
+            raise RecoveryError(
+                "backup_semantic_schema_unsupported",
+                "strong backup semantics support only schema6/root3, "
+                "historical schema7/root4, or current schema8/root4",
+            )
+        integrity = store.verify_integrity(
+            _connection_override=connection,
+            _backup_scope_override=scope,
+            _historical_schema6_authority=historical_schema6_authority,
+            _historical_schema7_authority=historical_schema7_authority,
+            _allow_sealed_delete=True,
+        )
+        binding = _store_binding_from_verified_snapshot(store, connection, integrity)
+        if migration_lease is not None:
+            try:
+                migration_lease.assert_held()
+                assert rebackup_lease is not None
+                rebackup_lease.assert_held()
+            except KernelLeaseError as exc:
+                raise RecoveryError("migration_result_invalid", str(exc)) from exc
+        if (
+            _sha256_file(authority.database) != database_identity_before
+            or _snapshot_tree_digest(authority.cas_root, authority.inventory)
+            != tree_identity_before
+        ):
+            raise RecoveryError(
+                "backup_integrity_authority_stale",
+                "backup snapshot changed during semantic verification",
+            )
+        return binding
+    except WorkspaceIntegrityError as exc:
+        raise RecoveryError("backup_semantic_integrity_failed", str(exc)) from exc
+    finally:
+        connection.close()
+
+
+def _verify_migrated_snapshot_semantics(
+    *,
+    source_backup: BackupSet,
+    migration_result: object,
+    migration_plan: OfflineMigrationPlan,
+    snapshot_root: Path,
+    backup_id: str,
+    migration_lease: HeldKernelLease,
+    rebackup_lease: HeldKernelLease,
+) -> StoreBinding:
+    """Verify one copied result without allowing its authority to escape the leases."""
+
+    try:
+        migration_lease.assert_held()
+        rebackup_lease.assert_held()
+    except KernelLeaseError as exc:
+        raise RecoveryError("migration_result_invalid", str(exc)) from exc
+    authority = _issue_verified_backup_integrity_authority(
+        source_backup,
+        migration_result=migration_result,
+        migration_plan=migration_plan,
+        snapshot_root=snapshot_root,
+        migration_lease=migration_lease,
+        rebackup_lease=rebackup_lease,
+        rebackup_id=backup_id,
+    )
+    binding = _verify_recovery_snapshot_semantics(
+        authority,
+        migration_lease=migration_lease,
+        rebackup_lease=rebackup_lease,
+    )
+    try:
+        migration_lease.assert_held()
+        rebackup_lease.assert_held()
+    except KernelLeaseError as exc:
+        raise RecoveryError("migration_result_invalid", str(exc)) from exc
+    return binding
+
+
+def _verify_backup_set_semantic(backup: BackupSet) -> BackupSet:
+    """Strongly verify one supported BackupSet at a recovery trust boundary."""
+
+    authority = _issue_verified_backup_integrity_authority(backup)
+    binding = _verify_recovery_snapshot_semantics(authority)
+    verified = verify_backup_set(backup.path)
+    if binding != verified.manifest.store:
+        raise RecoveryError(
+            "backup_store_binding_invalid",
+            "full Store integrity report differs from the BackupSet binding",
+        )
+    return verified
+
+
+def _verify_backup_for_trust_transition(backup: BackupSet) -> BackupSet:
+    """Use strong semantics for current v8 and exact quiesced bridge snapshots."""
+
+    verified = verify_backup_set(backup.path)
+    store = verified.manifest.store
+    historical_bridge = (
+        store.operating_mode == "mission_runtime"
+        and store.current_writer_epoch is None
+        and store.writer_lifecycle
+        in {RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value}
+        and (
+            (store.schema_version == 6 and store.root_digest_version == 3)
+            or (store.schema_version == 7 and store.root_digest_version == 4)
+        )
+    )
+    if store.schema_version == 8 or historical_bridge:
+        return _verify_backup_set_semantic(verified)
+    return verified
+
+
 def prepare_side_by_side_restore(
     *,
     backup: BackupSet,
@@ -3026,7 +4876,7 @@ def prepare_side_by_side_restore(
 ) -> RestoredWorkspace:
     if not isinstance(backup, BackupSet):
         raise RecoveryError("verified_backup_required", "restore requires a verified BackupSet")
-    verified = verify_backup_set(backup.path)
+    verified = _verify_backup_for_trust_transition(backup)
     if verified.manifest.manifest_sha256 != backup.manifest.manifest_sha256:
         raise RecoveryError("stale_backup", "BackupSet object is stale")
     verify_live_canonical_binding(verified.manifest.canonical, authority_repo_root)
@@ -3084,7 +4934,7 @@ def prepare_side_by_side_restore(
 
 
 def verify_restored_workspace(restored: RestoredWorkspace) -> None:
-    verified_backup = verify_backup_set(restored.backup.path)
+    verified_backup = _verify_backup_for_trust_transition(restored.backup)
     if verified_backup.manifest.manifest_sha256 != restored.backup.manifest.manifest_sha256:
         raise RecoveryError("stale_takeover_plan", "source backup changed")
     manifest = verified_backup.manifest
@@ -3264,10 +5114,16 @@ def prepare_takeover(
     if restored.lifecycle is not RecoveryLifecycle.VERIFIED_READ_ONLY:
         raise RecoveryError("restore_not_verified_read_only", "takeover requires verified read-only restore")
     verify_restored_workspace(restored)
+    if not _is_current_takeover_contract(restored.backup.manifest):
+        raise RecoveryError(
+            "backup_inspection_only",
+            "historical-schema backups remain read-only recovery evidence",
+        )
     classification = restored.backup.manifest.takeover_classification
     if classification in {
         "inspection_only_active_writer",
         "inspection_only_card11_observer",
+        "inspection_only_historical_migration_bridge",
     }:
         reason = (
             "Card-11 observer backups remain read-only inspection evidence and "
@@ -3332,6 +5188,11 @@ def confirm_explicit_takeover(
     if WorkspacePaths.from_root(plan.restored_root).root_identity != plan.target_root_identity:
         raise RecoveryError("stale_takeover_plan", "takeover target identity changed")
     verify_restored_workspace(restored)
+    if not _is_current_takeover_contract(restored.backup.manifest):
+        raise RecoveryError(
+            "stale_takeover_plan",
+            "takeover target is no longer a current Store contract",
+        )
     persisted_epoch, persisted_owner = _verify_persisted_writer_fence(
         restored,
         WriterFenceProof(
@@ -3428,11 +5289,24 @@ def _unseal_restored_for_takeover(paths: WorkspacePaths, permit: TakeoverPermit)
     connection = open_snapshot_connection(paths.database)
     try:
         metadata = connection.execute(
-            "SELECT root_identity, canonical_authority_digest FROM workspace_metadata "
+            "SELECT root_identity, canonical_authority_digest, application_version, "
+            "schema_version, operating_mode, root_digest_version FROM workspace_metadata "
             "WHERE singleton = 1"
         ).fetchone()
         if (
             metadata is None
+            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 8
+            or str(metadata["application_version"]) != APPLICATION_VERSION
+            or int(metadata["schema_version"]) != 8
+            or (
+                str(metadata["operating_mode"]),
+                int(metadata["root_digest_version"]),
+            )
+            not in {
+                ("inactive_foundation", 1),
+                ("pre_cutover_observer", 2),
+                ("mission_runtime", 4),
+            }
             or str(metadata["root_identity"]) != plan.source_root_identity
             or str(metadata["canonical_authority_digest"])
             != _digest(canonical_json_bytes(plan.canonical.authority_payload()))
@@ -3635,7 +5509,7 @@ def prepare_offline_migration(
 ) -> OfflineMigrationPlan:
     if not isinstance(backup, BackupSet):
         raise RecoveryError("verified_backup_required", "migration requires a verified BackupSet")
-    verified = verify_backup_set(backup.path)
+    verified = _verify_backup_for_trust_transition(backup)
     if verified.manifest.manifest_sha256 != backup.manifest.manifest_sha256:
         raise RecoveryError("verified_backup_required", "BackupSet binding is stale")
     current_schema_version = verified.manifest.store.schema_version
@@ -3666,6 +5540,36 @@ def prepare_offline_migration(
         raise RecoveryError(
             "migration_target_unregistered",
             "migration target exceeds the registered migration head",
+        )
+    if target_schema_version == 7 and (
+        current_schema_version != 6
+        or verified.manifest.store.operating_mode != "mission_runtime"
+        or verified.manifest.store.root_digest_version != 3
+        or verified.manifest.store.current_writer_epoch is not None
+        or verified.manifest.store.writer_lifecycle
+        not in {
+            RecoveryLifecycle.OFFLINE.value,
+            RecoveryLifecycle.QUIESCED.value,
+        }
+    ):
+        raise RecoveryError(
+            "migration_history_unsupported",
+            "schema 7 requires an exact quiesced schema-6 Mission/root3 source",
+        )
+    if target_schema_version == 8 and (
+        current_schema_version != 7
+        or verified.manifest.store.operating_mode != "mission_runtime"
+        or verified.manifest.store.root_digest_version != 4
+        or verified.manifest.store.current_writer_epoch is not None
+        or verified.manifest.store.writer_lifecycle
+        not in {
+            RecoveryLifecycle.OFFLINE.value,
+            RecoveryLifecycle.QUIESCED.value,
+        }
+    ):
+        raise RecoveryError(
+            "migration_history_unsupported",
+            "schema 8 requires an exact quiesced schema-7 Mission/root4 source",
         )
     pending = tuple(
         (item.version, item.name, item.digest_sha256)

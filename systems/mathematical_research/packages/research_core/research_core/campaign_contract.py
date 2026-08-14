@@ -9,7 +9,6 @@ from .json_support import (
     DuplicateKeyError,
     NonFiniteJSONError,
     loads_strict_json,
-    unique_json_object,
 )
 from .validator import Finding
 

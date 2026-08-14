@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -11,19 +12,50 @@ from jsonschema import Draft202012Validator
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[5]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-if str(Path(__file__).resolve().parent) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+WORKSTATION_PACKAGES = REPO_ROOT / "systems" / "workstation_control" / "packages"
+for value in (PACKAGE_ROOT, WORKSTATION_PACKAGES, Path(__file__).resolve().parent):
+    if str(value) not in sys.path:
+        sys.path.insert(0, str(value))
+
+from research_attempt_adapter import (  # noqa: E402
+    AttemptIntent,
+    AttemptJournal,
+    AttemptTerminationClass,
+    AttemptTerminationObservation,
+    CancellationPolicy,
+    EnforcementLevel,
+    ExecutionFence,
+    ExecutionPolicyRequirements,
+    FakeAttemptProvider,
+    FakeProviderBackend,
+    FakeSourceVerifier,
+    NetworkPolicy,
+    OutputArtifact,
+    ProviderObservation,
+    ProviderState,
+    ResearchAttemptAdapter,
+    ResourceRequest,
+    SandboxPolicy,
+    sha256_file,
+)
 
 from research_core.attempt_contract import (  # noqa: E402
     ATTEMPT_RESULT_ENVELOPE_SCHEMA_REPO_PATH,
+    ATTEMPT_RESULT_ENVELOPE_V5_SCHEMA_REPO_PATH,
+    CURRENT_TERMINATION_OBSERVATION_CONTRACT,
     SESSION_EXECUTION_INTENT_SCHEMA_REPO_PATH,
     AttemptSettlementTransition,
+    LegacyPreparedAttemptBinding,
     ResearchAttemptResultEnvelope,
+    ResearchSessionExecutionIntent,
+    decode_prepared_attempt_binding,
+    derive_session_attempt_disposition_binding,
+    execution_configuration_digest,
+    execution_policy_requirements_digest,
     inactive_inbox_record,
     inactive_outbox_record,
     issue_attempt_settlement_transition,
+    sealed_artifact_set_digest,
     session_semantic_intent_digest,
     validate_attempt_result_envelope,
     validate_attempt_timing_against_mission,
@@ -55,6 +87,498 @@ from research_core_test_support import (  # noqa: E402
 )
 
 
+class _CurrentAttemptFixture:
+    """Issue exact v5 intent/result facts through the real fake Workstation lane."""
+
+    _PRE_EFFECT_CLASSES = {
+        AttemptTerminationClass.CANCELLED_BEFORE_EFFECT,
+        AttemptTerminationClass.PROVIDER_REJECTED_BEFORE_EFFECT,
+        AttemptTerminationClass.FENCED_BEFORE_EFFECT,
+    }
+
+    def __init__(self, test_case: unittest.TestCase, root: Path, name: str) -> None:
+        self.test_case = test_case
+        self.root = root / name
+        self.root.mkdir()
+        self.work = self.root / "work"
+        self.work.mkdir()
+        self.output = self.root / "output"
+        self.prompt = self.root / "prompt.txt"
+        self.prompt.write_bytes(b"exact current attempt prompt\n")
+        self.backend = FakeProviderBackend()
+        self.provider = FakeAttemptProvider(self.backend)
+        self.journal = AttemptJournal(self.root / "attempts.sqlite")
+        self.adapter = ResearchAttemptAdapter(
+            self.journal,
+            [self.provider],
+            source_verifier=FakeSourceVerifier(),
+        )
+        capability = self.provider.input_capability(
+            "fake-provider.v1",
+            "fake-model.v1",
+        )
+        self.intent_document = self._intent_document(capability.digest)
+        validated = validate_session_execution_intent(
+            self.intent_document,
+            repo_root=REPO_ROOT,
+        )
+        test_case.assertTrue(validated.ok, validated.failure)
+        self.intent = validated.value
+        self.workstation_intent = AttemptIntent(
+            intent_id=self.intent_document["intent_id"],
+            intent_digest=self.intent.digest_sha256,
+            project_id=self.intent_document["project_id"],
+            project_digest=self.intent_document["project_digest"],
+            mission_id=self.intent_document["mission_id"],
+            mission_digest=self.intent_document["mission_digest"],
+            branch_id=self.intent_document["branch_id"],
+            branch_digest=self.intent_document["branch_digest"],
+            strategy_id=self.intent_document["strategy_id"],
+            strategy_digest=self.intent_document["strategy_digest"],
+            session_id=self.intent_document["session_id"],
+            session_digest=self.intent_document["session_digest"],
+            context_id=self.intent_document["context_id"],
+            context_digest=self.intent_document["context_digest"],
+            semantic_work_unit_id=self.intent_document["semantic_work_unit_id"],
+            semantic_work_unit_digest=self.intent_document[
+                "semantic_work_unit_digest"
+            ],
+            configuration_id=self.intent_document["configuration_id"],
+            configuration_digest=self.intent_document["configuration_digest"],
+            coordination_id=self.intent_document["coordination_id"],
+            coordination_digest=self.intent_document["coordination_digest"],
+            authorization_id=self.intent_document["authorization_id"],
+            authorization_digest=self.intent_document["authorization_digest"],
+            source_commit=self.intent_document["source_commit"],
+            source_digest=self.intent_document["source_tree_sha256"],
+            provider_id=self.intent_document["provider_id"],
+            provider_profile=self.intent_document["provider_profile"],
+            model_profile=self.intent_document["model_profile"],
+            reasoning_effort=self.intent_document["reasoning_effort"],
+            sandbox_policy=SandboxPolicy.READ_ONLY,
+            resource_request=ResourceRequest(
+                **self.intent_document["resource_request"]
+            ),
+            allowed_tools=tuple(self.intent_document["allowed_tools"]),
+            network_policy=NetworkPolicy.DENIED,
+            network_allowlist=(),
+            cancellation_policy=CancellationPolicy(),
+            execution_policy_requirements=ExecutionPolicyRequirements(
+                resource_minimum=EnforcementLevel.HARD,
+                tool_minimum=EnforcementLevel.HARD,
+                network_minimum=EnforcementLevel.HARD,
+                sandbox_minimum=EnforcementLevel.HARD,
+            ),
+            execution_policy_sha256=self.intent_document[
+                "execution_policy_sha256"
+            ],
+            context_composition_policy_sha256=self.intent_document[
+                "context_composition_policy_sha256"
+            ],
+            provider_input_capability_sha256=self.intent_document[
+                "provider_input_capability_sha256"
+            ],
+            source_attachments=(),
+            working_directory=str(self.work),
+            prompt_path=str(self.prompt),
+            prompt_digest=self.intent_document["prompt_digest"],
+            output_root=str(self.output),
+        )
+        self.fence = ExecutionFence(
+            fence_id=self.intent_document["provider_fence_id"],
+            provider_id=self.intent_document["provider_id"],
+            coordination_id=self.intent_document["coordination_id"],
+            coordination_digest=self.intent_document["coordination_digest"],
+            authorization_id=self.intent_document["authorization_id"],
+            authorization_digest=self.intent_document["authorization_digest"],
+            source_commit=self.intent_document["source_commit"],
+            source_digest=self.intent_document["source_tree_sha256"],
+        )
+        self.adapter.install_fence(self.fence)
+
+    @staticmethod
+    def _digest(label: str) -> str:
+        return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+    def _intent_document(self, capability_digest: str) -> dict:
+        label = self.root.name
+        document = {
+            "schema_version": 5,
+            "kind": "research_session_execution_intent",
+            "intent_id": f"intent.{label}",
+            "project_id": "project.rh",
+            "project_digest": self._digest(f"{label}.project"),
+            "coordination_id": f"coordination.{label}",
+            "coordination_digest": self._digest(f"{label}.coordination"),
+            "mission_id": f"mission.{label}",
+            "mission_digest": self._digest(f"{label}.mission"),
+            "mission_revision": 1,
+            "authorization_id": f"authorization.{label}",
+            "authorization_digest": self._digest(f"{label}.authorization"),
+            "authorization_revision": 1,
+            "control_revision": 1,
+            "topology": "branch_work",
+            "session_function": "independent_derivation",
+            "input_references": [],
+            "strategy_id": f"strategy.{label}",
+            "strategy_digest": self._digest(f"{label}.strategy"),
+            "strategy_revision": 1,
+            "branch_id": f"branch.{label}",
+            "branch_digest": self._digest(f"{label}.branch"),
+            "branch_revision": 1,
+            "context_id": f"context.{label}",
+            "context_digest": self._digest(f"{label}.context"),
+            "context_revision": 1,
+            "session_id": f"session.{label}",
+            "session_digest": self._digest(f"{label}.session"),
+            "session_revision": 1,
+            "semantic_work_unit_id": f"work-unit.{label}",
+            "semantic_work_unit_digest": self._digest(f"{label}.work-unit"),
+            "configuration_id": f"configuration.{label}",
+            "configuration_digest": "0" * 64,
+            "candidate_revisions": [
+                {"candidate_id": f"candidate.{label}", "revision": 1}
+            ],
+            "explicit_no_candidate": False,
+            "source_commit": "c" * 40,
+            "source_tree_sha256": self._digest(f"{label}.source"),
+            "semantic_intent_sha256": "0" * 64,
+            "requested_action": "execute_session",
+            "role": "independent_derivation",
+            "question": "exercise the exact current Attempt contract",
+            "output_contract_sha256": self._digest(f"{label}.output-contract"),
+            "provider_fence_id": f"fence.{label}",
+            "provider_id": "fake_provider",
+            "provider_profile": "fake-provider.v1",
+            "model_profile": "fake-model.v1",
+            "reasoning_effort": "not_applicable",
+            "sandbox_policy": "read-only",
+            "resource_request": {
+                "vcpu": 1,
+                "memory_mb": 512,
+                "disk_mb": 1024,
+                "timeout_seconds": 60,
+                "max_output_bytes": 1024 * 1024,
+            },
+            "allowed_tools": ["python"],
+            "network_policy": "denied",
+            "network_allowlist": [],
+            "cancellation_policy": {
+                "authorization_bound": True,
+                "coordination_bound": True,
+                "on_pause": "request_cancel",
+                "on_revoke": "request_cancel",
+                "retry_on_unknown": False,
+            },
+            "execution_policy_requirements": {
+                "resource_minimum": "hard",
+                "tool_minimum": "hard",
+                "network_minimum": "hard",
+                "sandbox_minimum": "hard",
+            },
+            "execution_policy_sha256": self._digest(f"{label}.policy"),
+            "context_composition_policy_sha256": self._digest(
+                f"{label}.context-policy"
+            ),
+            "provider_input_capability_sha256": capability_digest,
+            "source_attachments": [],
+            "working_directory": str(self.work),
+            "prompt_path": str(self.prompt),
+            "prompt_digest": sha256_file(self.prompt),
+            "output_root": str(self.output),
+            "result_schema_version": 5,
+            "created_at": "2026-01-01T00:00:00Z",
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+            "strategy_effect": "none",
+        }
+        document["configuration_digest"] = execution_configuration_digest(document)
+        document["semantic_intent_sha256"] = session_semantic_intent_digest(document)
+        return document
+
+    def prepare(self):
+        return self.adapter.prepare(
+            self.workstation_intent,
+            fence_id=self.fence.fence_id,
+        )
+
+    def terminate(self, termination_class: AttemptTerminationClass):
+        prepared = self.prepare()
+        if termination_class is AttemptTerminationClass.CANCELLED_BEFORE_EFFECT:
+            record = self.adapter.cancel(prepared.attempt_id)
+        elif termination_class is AttemptTerminationClass.FENCED_BEFORE_EFFECT:
+            record = next(
+                item
+                for item in self.adapter.revoke_fence(self.fence.fence_id)
+                if item.attempt_id == prepared.attempt_id
+            )
+        else:
+            if termination_class is (
+                AttemptTerminationClass.PROVIDER_REJECTED_BEFORE_EFFECT
+            ):
+                self.backend.next_launch_error = "rejected"
+            record = self.adapter.dispatch(prepared.attempt_id)
+            if termination_class in {
+                AttemptTerminationClass.PROVIDER_SUCCEEDED,
+                AttemptTerminationClass.PROVIDER_FAILED,
+            }:
+                artifacts = ()
+                if termination_class is AttemptTerminationClass.PROVIDER_SUCCEEDED:
+                    output = Path(self.adapter.output_directory(record)) / "result.txt"
+                    output.write_bytes(b"verified output\n")
+                    artifacts = (
+                        OutputArtifact(
+                            name="result",
+                            path=str(output),
+                            sha256=sha256_file(output),
+                            size_bytes=output.stat().st_size,
+                            media_type="text/plain",
+                            encoding="utf-8",
+                        ),
+                    )
+                provider_state = (
+                    ProviderState.SUCCEEDED
+                    if termination_class is AttemptTerminationClass.PROVIDER_SUCCEEDED
+                    else ProviderState.FAILED
+                )
+                self.provider.set_observation(
+                    record.attempt_id,
+                    ProviderObservation(
+                        provider_id=self.provider.provider_id,
+                        provider_ref=f"fake:{record.attempt_id}",
+                        state=provider_state,
+                        detail_code=f"fake_{provider_state.value}",
+                        exit_code=(0 if provider_state is ProviderState.SUCCEEDED else 1),
+                        artifacts=artifacts,
+                    ),
+                )
+                record = self.adapter.reconcile(record.attempt_id)
+            elif termination_class is AttemptTerminationClass.PROVIDER_CANCELLED:
+                record = self.adapter.cancel(record.attempt_id)
+            elif termination_class is AttemptTerminationClass.FENCED_AFTER_EFFECT:
+                record = next(
+                    item
+                    for item in self.adapter.revoke_fence(self.fence.fence_id)
+                    if item.attempt_id == record.attempt_id
+                )
+            elif termination_class is AttemptTerminationClass.UNKNOWN_EFFECT:
+                self.backend.next_cancel_error = "unknown"
+                record = self.adapter.cancel(record.attempt_id)
+        observation = self.adapter.issue_attempt_termination_observation(
+            record.attempt_id
+        )
+        self.test_case.assertIs(observation.termination_class, termination_class)
+        return observation
+
+    def fail_prepared(self, prepared):
+        running = self.adapter.dispatch(prepared.attempt_id)
+        self.provider.set_observation(
+            running.attempt_id,
+            ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{running.attempt_id}",
+                state=ProviderState.FAILED,
+                detail_code="fake_failed",
+                exit_code=1,
+            ),
+        )
+        failed = self.adapter.reconcile(running.attempt_id)
+        return self.adapter.issue_attempt_termination_observation(failed.attempt_id)
+
+    def result_document(self, observation=None, *, record=None) -> dict:
+        events = ()
+        selected = None
+        lifecycle_digest = None
+        raw_measurement_refs = []
+        started_at = None
+        finished_at = None
+        receipt_sha256 = None
+        if observation is None:
+            if record is None:
+                record = self.prepare()
+            lifecycle = record.state.value
+            termination_class = None
+            observation_material = None
+            observation_digest = None
+            provider_effect = "none"
+            terminal = False
+            late = False
+        else:
+            record = self.journal.get_attempt(observation.attempt_id)
+            events = tuple(self.journal.events(observation.attempt_id))
+            by_sequence = {event.sequence: event for event in events}
+            termination = by_sequence[observation.termination_event_sequence]
+            selected = (
+                by_sequence[observation.late_observation_sequence]
+                if observation.late_observation_sequence is not None
+                else by_sequence[observation.primary_observation_sequence]
+                if observation.primary_observation_sequence is not None
+                else termination
+            )
+            event_payload = [
+                {
+                    "sequence": event.sequence,
+                    "attempt_id": event.attempt_id,
+                    "operation_key": event.operation_key,
+                    "event_type": event.event_type,
+                    "state": event.state.value,
+                    "recorded_at": event.recorded_at,
+                    "provider_ref": event.provider_ref,
+                    "provider_state": (
+                        event.provider_state.value
+                        if event.provider_state is not None
+                        else None
+                    ),
+                    "detail_code": event.detail_code,
+                    "evidence_only": event.evidence_only,
+                    "exit_code": event.exit_code,
+                    "artifacts": [item.as_dict() for item in event.artifacts],
+                }
+                for event in events
+            ]
+            lifecycle_bytes = canonical_json_bytes(
+                {
+                    "schema": (
+                        "mathematical_research.workstation_lifecycle_evidence.v1"
+                    ),
+                    "attempt_id": observation.attempt_id,
+                    "events": event_payload,
+                }
+            )
+            lifecycle_digest = hashlib.sha256(lifecycle_bytes).hexdigest()
+            lifecycle = observation.attempt_state.value
+            termination_class = observation.termination_class
+            observation_material = observation.as_dict()
+            observation_digest = observation.digest
+            provider_effect = {
+                "none": "none",
+                "known": "known_terminal",
+                "unknown": "unknown",
+            }[observation.provider_effect_certainty.value]
+            terminal = True
+            late = observation.late_observation_sequence is not None
+        pre_effect = termination_class in self._PRE_EFFECT_CLASSES
+        artifacts = (
+            [item.as_dict() for item in selected.artifacts]
+            if selected is not None
+            else []
+        )
+        if observation is not None:
+            raw_measurement_refs = [
+                {
+                    "kind": "events",
+                    "uri": f"workstation-journal://{record.attempt_id}/events",
+                    "sha256": lifecycle_digest,
+                    "byte_length": len(lifecycle_bytes),
+                },
+                *(
+                    {
+                        "kind": "final_output",
+                        "uri": (
+                            "workstation-artifact://"
+                            f"{record.attempt_id}/{artifact.sha256}"
+                        ),
+                        "sha256": artifact.sha256,
+                        "byte_length": artifact.size_bytes,
+                    }
+                    for artifact in selected.artifacts
+                ),
+            ]
+            launch_event = next(
+                (event for event in events if event.event_type == "launch_requested"),
+                None,
+            )
+            started_at = (
+                None
+                if pre_effect
+                else launch_event.recorded_at
+                if launch_event is not None
+                else None
+            )
+            finished_at = termination.recorded_at
+            receipt_sha256 = hashlib.sha256(
+                canonical_json_bytes(
+                    {
+                        "attempt_id": record.attempt_id,
+                        "lifecycle": lifecycle,
+                        "lifecycle_evidence_sha256": lifecycle_digest,
+                        "sealed_artifacts": artifacts,
+                    }
+                )
+            ).hexdigest()
+        if lifecycle == "unknown":
+            settlement_state = "blocked_unknown"
+        elif lifecycle == "fenced" or late:
+            settlement_state = "evidence_only"
+        elif terminal:
+            settlement_state = "eligible"
+        else:
+            settlement_state = "reserved"
+        return {
+            "schema_version": 5,
+            "kind": "research_attempt_result_envelope",
+            "attempt_owner": "workstation_control",
+            "attempt_id": record.attempt_id,
+            "attempt_chain_id": record.chain_id,
+            "attempt_sequence": record.attempt_sequence,
+            "retry_of_attempt_id": record.previous_attempt_id,
+            "execution_intent_id": self.intent_document["intent_id"],
+            "project_id": self.intent_document["project_id"],
+            "mission_id": self.intent_document["mission_id"],
+            "branch_id": self.intent_document["branch_id"],
+            "strategy_id": self.intent_document["strategy_id"],
+            "context_id": self.intent_document["context_id"],
+            "session_id": self.intent_document["session_id"],
+            "semantic_work_unit_id": self.intent_document[
+                "semantic_work_unit_id"
+            ],
+            "configuration_id": self.intent_document["configuration_id"],
+            "coordination_id": self.intent_document["coordination_id"],
+            "coordination_digest": self.intent_document["coordination_digest"],
+            "authorization_id": self.intent_document["authorization_id"],
+            "authorization_digest": self.intent_document["authorization_digest"],
+            "provider_fence_id": self.fence.fence_id,
+            "provider_fence_digest": self.fence.binding_digest,
+            "provider_id": self.intent_document["provider_id"],
+            "provider_profile": self.intent_document["provider_profile"],
+            "model_profile": self.intent_document["model_profile"],
+            "reasoning_effort": self.intent_document["reasoning_effort"],
+            "provider_attempt_ref": (
+                selected.provider_ref if selected is not None else record.provider_ref
+            ),
+            "termination_observation_contract": (
+                CURRENT_TERMINATION_OBSERVATION_CONTRACT
+            ),
+            "termination_observation": observation_material,
+            "termination_observation_sha256": observation_digest,
+            "lifecycle": lifecycle,
+            "terminal": terminal,
+            "late": late,
+            "unknown_effect": lifecycle == "unknown",
+            "provider_effect": provider_effect,
+            "input_artifact_sha256": self.intent_document["source_tree_sha256"],
+            "output_artifact_sha256": sealed_artifact_set_digest(artifacts),
+            "receipt_sha256": receipt_sha256,
+            "raw_measurement_refs": raw_measurement_refs,
+            "sealed_artifacts": artifacts,
+            "lifecycle_evidence_sha256": (
+                lifecycle_digest or self._digest(f"{record.attempt_id}.prepared")
+            ),
+            "execution_policy_requirements_sha256": (
+                execution_policy_requirements_digest(self.intent_document)
+            ),
+            "semantic_intent_sha256": self.intent_document[
+                "semantic_intent_sha256"
+            ],
+            "started_at": started_at,
+            "finished_at": finished_at,
+            "settlement_state": settlement_state,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+            "strategy_effect": "none",
+        }
+
+
 class AttemptContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -64,8 +588,671 @@ class AttemptContractTests(unittest.TestCase):
         cls.result_schema = loads_strict_json_object(
             (REPO_ROOT / ATTEMPT_RESULT_ENVELOPE_SCHEMA_REPO_PATH).read_bytes()
         )
+        cls.current_result_schema = loads_strict_json_object(
+            (REPO_ROOT / ATTEMPT_RESULT_ENVELOPE_V5_SCHEMA_REPO_PATH).read_bytes()
+        )
         Draft202012Validator.check_schema(cls.intent_schema)
         Draft202012Validator.check_schema(cls.result_schema)
+        Draft202012Validator.check_schema(cls.current_result_schema)
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.current_root = Path(self.temporary.name).resolve()
+
+    def current_fixture(self, name: str) -> _CurrentAttemptFixture:
+        return _CurrentAttemptFixture(self, self.current_root, name)
+
+    def test_legacy_prepared_binding_has_one_explicit_nonretry_decoder(self) -> None:
+        document = {
+            "kind": "prepared_attempt_binding",
+            "binding_id": "binding.legacy.1",
+            "intent_id": "intent.legacy.1",
+            "intent_digest": "1" * 64,
+            "project_id": "project.rh",
+            "mission_id": "mission.legacy.1",
+            "session_id": "session.legacy.1",
+            "session_revision": 1,
+            "attempt_id": "attempt.legacy.1",
+            "attempt_chain_id": "chain.legacy.1",
+            "attempt_sequence": 1,
+            "fence_id": "fence.legacy.1",
+            "fence_digest": "2" * 64,
+            "coordination_id": "coordination.legacy.1",
+            "coordination_digest": "3" * 64,
+            "authorization_id": "authorization.legacy.1",
+            "authorization_digest": "4" * 64,
+            "prepared_record_digest": "5" * 64,
+            "workstation_journal_schema_version": 4,
+            "workstation_attempt_state": "prepared",
+        }
+
+        decoded = decode_prepared_attempt_binding(document)
+
+        self.assertIs(type(decoded), LegacyPreparedAttemptBinding)
+        self.assertEqual(deep_thaw(decoded.to_mapping()), document)
+        partial_current = dict(document)
+        partial_current["prepared_receipt_sha256"] = "6" * 64
+        with self.assertRaisesRegex(ValueError, "neither the exact legacy-v6"):
+            decode_prepared_attempt_binding(partial_current)
+
+    def test_current_v5_result_schema_requires_exact_all_or_none_discriminator(
+        self,
+    ) -> None:
+        fixture = self.current_fixture("schema_union")
+        observation = fixture.terminate(AttemptTerminationClass.PROVIDER_FAILED)
+        document = fixture.result_document(observation)
+        validator = Draft202012Validator(self.current_result_schema)
+
+        self.assertEqual(
+            document["termination_observation_contract"],
+            CURRENT_TERMINATION_OBSERVATION_CONTRACT,
+        )
+        self.assertFalse(list(validator.iter_errors(document)))
+        accepted = validate_attempt_result_envelope(
+            document,
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=observation,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertTrue(accepted.ok, accepted.failure)
+
+        for omitted in (
+            "termination_observation_contract",
+            "termination_observation",
+            "termination_observation_sha256",
+        ):
+            with self.subTest(omitted=omitted):
+                partial = dict(document)
+                partial.pop(omitted)
+                self.assertTrue(list(validator.iter_errors(partial)))
+
+        wrong_discriminator = dict(document)
+        wrong_discriminator["termination_observation_contract"] = (
+            "wc.research_attempt_termination_observation.v1"
+        )
+        self.assertTrue(list(validator.iter_errors(wrong_discriminator)))
+
+        legacy_route = dict(document)
+        for key in (
+            "termination_observation_contract",
+            "termination_observation",
+            "termination_observation_sha256",
+        ):
+            legacy_route.pop(key)
+        self.assertFalse(list(validator.iter_errors(legacy_route)))
+        legacy = validate_attempt_result_envelope(
+            legacy_route,
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+        )
+        self.assertTrue(legacy.ok, legacy.failure)
+
+    def test_current_nonterminal_result_has_discriminator_and_null_fact(self) -> None:
+        fixture = self.current_fixture("nonterminal_null")
+        prepared = fixture.prepare()
+        document = fixture.result_document(record=prepared)
+
+        self.assertEqual(document["lifecycle"], "prepared")
+        self.assertFalse(document["terminal"])
+        self.assertIsNone(document["termination_observation"])
+        self.assertIsNone(document["termination_observation_sha256"])
+        self.assertFalse(
+            list(Draft202012Validator(self.current_result_schema).iter_errors(document))
+        )
+        accepted = validate_attempt_result_envelope(
+            document,
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+        )
+        self.assertTrue(accepted.ok, accepted.failure)
+
+        wrong_authority = validate_attempt_result_envelope(
+            document,
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertFalse(wrong_authority.ok)
+        self.assertEqual(
+            wrong_authority.failure.code,
+            "attempt_termination_observation_invalid",
+        )
+
+    def test_current_terminal_result_requires_exact_intent_adapter_and_observation(
+        self,
+    ) -> None:
+        fixture = self.current_fixture("exact_authority")
+        observation = fixture.terminate(AttemptTerminationClass.PROVIDER_FAILED)
+        document = fixture.result_document(observation)
+
+        omitted_intent = validate_attempt_result_envelope(
+            document,
+            repo_root=REPO_ROOT,
+            termination_observation=observation,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertFalse(omitted_intent.ok)
+        self.assertEqual(omitted_intent.failure.code, "attempt_intent_mismatch")
+
+        wrong_type = validate_attempt_result_envelope(
+            document,
+            repo_root=REPO_ROOT,
+            intent=object(),
+            termination_observation=observation,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertFalse(wrong_type.ok)
+        self.assertEqual(wrong_type.failure.code, "attempt_intent_mismatch")
+
+        wrong_fixture = self.current_fixture("wrong_exact_intent")
+        wrong_issued_intent = validate_attempt_result_envelope(
+            document,
+            repo_root=REPO_ROOT,
+            intent=wrong_fixture.intent,
+            termination_observation=observation,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertFalse(wrong_issued_intent.ok)
+        self.assertEqual(
+            wrong_issued_intent.failure.code,
+            "attempt_termination_observation_invalid",
+        )
+
+        omitted_adapter = validate_attempt_result_envelope(
+            document,
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=observation,
+        )
+        self.assertFalse(omitted_adapter.ok)
+        self.assertEqual(
+            omitted_adapter.failure.code,
+            "attempt_termination_observation_not_issued",
+        )
+
+        accepted = validate_attempt_result_envelope(
+            document,
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=observation,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertTrue(accepted.ok, accepted.failure)
+
+    def test_current_observation_is_closed_complete_and_tamper_evident(self) -> None:
+        fixture = self.current_fixture("observation_tamper")
+        observation = fixture.terminate(AttemptTerminationClass.PROVIDER_FAILED)
+        document = fixture.result_document(observation)
+        validator = Draft202012Validator(self.current_result_schema)
+
+        for omitted in observation.as_dict():
+            with self.subTest(omitted=omitted):
+                incomplete = dict(document)
+                incomplete_observation = dict(observation.as_dict())
+                incomplete_observation.pop(omitted)
+                incomplete["termination_observation"] = incomplete_observation
+                self.assertTrue(list(validator.iter_errors(incomplete)))
+
+        extra = dict(document)
+        extra_observation = dict(observation.as_dict())
+        extra_observation["derived_retry_authority"] = True
+        extra["termination_observation"] = extra_observation
+        self.assertTrue(list(validator.iter_errors(extra)))
+
+        structural = AttemptTerminationObservation(**observation.as_dict())
+        structural_result = validate_attempt_result_envelope(
+            fixture.result_document(structural),
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=structural,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertFalse(structural_result.ok)
+        self.assertEqual(
+            structural_result.failure.code,
+            "attempt_termination_observation_not_issued",
+        )
+
+        altered = replace(observation, event_history_sha256="0" * 64)
+        altered_result = validate_attempt_result_envelope(
+            fixture.result_document(altered),
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=altered,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertFalse(altered_result.ok)
+        self.assertEqual(
+            altered_result.failure.code,
+            "attempt_termination_observation_not_issued",
+        )
+
+    def test_all_current_terminal_classes_bind_exact_operational_semantics(
+        self,
+    ) -> None:
+        terminal_classes = tuple(AttemptTerminationClass)
+        self.assertEqual(len(terminal_classes), 8)
+        pre_effect = {
+            AttemptTerminationClass.CANCELLED_BEFORE_EFFECT,
+            AttemptTerminationClass.PROVIDER_REJECTED_BEFORE_EFFECT,
+            AttemptTerminationClass.FENCED_BEFORE_EFFECT,
+        }
+
+        for termination_class in terminal_classes:
+            with self.subTest(termination_class=termination_class.value):
+                fixture = self.current_fixture(
+                    f"terminal_{termination_class.value}"
+                )
+                observation = fixture.terminate(termination_class)
+                document = fixture.result_document(observation)
+                accepted = validate_attempt_result_envelope(
+                    document,
+                    repo_root=REPO_ROOT,
+                    intent=fixture.intent,
+                    termination_observation=observation,
+                    attempt_adapter=fixture.adapter,
+                )
+                self.assertTrue(accepted.ok, accepted.failure)
+                self.assertTrue(accepted.value.document["terminal"])
+                self.assertEqual(
+                    accepted.value.document["lifecycle"],
+                    observation.attempt_state.value,
+                )
+                self.assertEqual(
+                    accepted.value.document["termination_observation"][
+                        "termination_class"
+                    ],
+                    termination_class.value,
+                )
+
+                if termination_class in pre_effect:
+                    self.assertIsNone(document["started_at"])
+                    self.assertIsNone(document["provider_attempt_ref"])
+                    substituted_start = dict(document)
+                    substituted_start["started_at"] = document["finished_at"]
+                    blocked = validate_attempt_result_envelope(
+                        substituted_start,
+                        repo_root=REPO_ROOT,
+                        intent=fixture.intent,
+                        termination_observation=observation,
+                        attempt_adapter=fixture.adapter,
+                    )
+                    self.assertFalse(blocked.ok)
+                    substituted_provider_ref = dict(document)
+                    substituted_provider_ref["provider_attempt_ref"] = (
+                        f"fake:{observation.attempt_id}"
+                    )
+                    blocked = validate_attempt_result_envelope(
+                        substituted_provider_ref,
+                        repo_root=REPO_ROOT,
+                        intent=fixture.intent,
+                        termination_observation=observation,
+                        attempt_adapter=fixture.adapter,
+                    )
+                    self.assertFalse(blocked.ok)
+
+    def test_current_result_rejects_journal_evidence_artifact_and_timing_substitution(
+        self,
+    ) -> None:
+        fixture = self.current_fixture("evidence_projection")
+        observation = fixture.terminate(AttemptTerminationClass.PROVIDER_SUCCEEDED)
+        document = fixture.result_document(observation)
+        accepted = validate_attempt_result_envelope(
+            document,
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=observation,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertTrue(accepted.ok, accepted.failure)
+
+        substituted_artifact = dict(document)
+        forged_artifact = dict(document["sealed_artifacts"][0])
+        forged_artifact["name"] = "substituted"
+        substituted_artifact["sealed_artifacts"] = [forged_artifact]
+        substituted_artifact["output_artifact_sha256"] = (
+            sealed_artifact_set_digest(substituted_artifact["sealed_artifacts"])
+        )
+
+        substituted_timing = dict(document)
+        substituted_timing["started_at"] = document["finished_at"]
+
+        substituted_evidence = dict(document)
+        substituted_evidence["lifecycle_evidence_sha256"] = "0" * 64
+        substituted_evidence["raw_measurement_refs"] = [
+            dict(item) for item in document["raw_measurement_refs"]
+        ]
+        substituted_evidence["raw_measurement_refs"][0]["sha256"] = "0" * 64
+        substituted_evidence["receipt_sha256"] = hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "attempt_id": document["attempt_id"],
+                    "lifecycle": document["lifecycle"],
+                    "lifecycle_evidence_sha256": "0" * 64,
+                    "sealed_artifacts": document["sealed_artifacts"],
+                }
+            )
+        ).hexdigest()
+
+        for name, substituted in (
+            ("artifact", substituted_artifact),
+            ("timing", substituted_timing),
+            ("evidence", substituted_evidence),
+        ):
+            with self.subTest(substitution=name):
+                blocked = validate_attempt_result_envelope(
+                    substituted,
+                    repo_root=REPO_ROOT,
+                    intent=fixture.intent,
+                    termination_observation=observation,
+                    attempt_adapter=fixture.adapter,
+                )
+                self.assertFalse(blocked.ok)
+                self.assertEqual(
+                    blocked.failure.code,
+                    "attempt_result_evidence_mismatch",
+                )
+
+    def test_current_unknown_with_late_provider_fact_stays_unknown_and_blocked(
+        self,
+    ) -> None:
+        fixture = self.current_fixture("unknown_late")
+        before_late = fixture.terminate(AttemptTerminationClass.UNKNOWN_EFFECT)
+        before_document = fixture.result_document(before_late)
+        before = validate_attempt_result_envelope(
+            before_document,
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=before_late,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertTrue(before.ok, before.failure)
+        self.assertEqual(
+            inactive_inbox_record(before.value).semantic_settlement,
+            "blocked_unknown",
+        )
+        blocked_disposition = derive_session_attempt_disposition_binding(
+            before_late,
+            attempt_adapter=fixture.adapter,
+            attempt_policy={
+                "schema_version": 1,
+                "max_attempts": 2,
+                "retryable_termination_classes": ["provider_failed"],
+            },
+            execution_chain_entry={
+                "attempt_id": before_late.attempt_id,
+                "current_disposition": None,
+            },
+            disposition_id="disposition.unknown",
+            transition_sequence=1,
+        )
+        self.assertTrue(blocked_disposition.ok, blocked_disposition.failure)
+        self.assertEqual(blocked_disposition.value["action"], "blocked_unknown")
+
+        fixture.provider.set_observation(
+            before_late.attempt_id,
+            ProviderObservation(
+                provider_id=fixture.provider.provider_id,
+                provider_ref=f"fake:{before_late.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                exit_code=0,
+            ),
+        )
+        fixture.adapter.reconcile(before_late.attempt_id)
+        after_late = fixture.adapter.issue_attempt_termination_observation(
+            before_late.attempt_id
+        )
+
+        stale = validate_attempt_result_envelope(
+            before_document,
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=before_late,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertFalse(stale.ok)
+        self.assertEqual(
+            stale.failure.code,
+            "attempt_termination_observation_not_issued",
+        )
+
+        after_document = fixture.result_document(after_late)
+        after = validate_attempt_result_envelope(
+            after_document,
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=after_late,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertTrue(after.ok, after.failure)
+        self.assertEqual(after.value.document["lifecycle"], "unknown")
+        self.assertTrue(after.value.document["terminal"])
+        self.assertTrue(after.value.document["late"])
+        self.assertTrue(after.value.document["unknown_effect"])
+        self.assertEqual(after.value.document["provider_effect"], "unknown")
+        self.assertEqual(
+            after.value.document["settlement_state"],
+            "blocked_unknown",
+        )
+        retry = validate_retry_result(before.value, before.value)
+        self.assertFalse(retry.ok)
+        self.assertEqual(retry.failure.code, "attempt_unknown_blocks")
+        recovered_disposition = derive_session_attempt_disposition_binding(
+            after_late,
+            attempt_adapter=fixture.adapter,
+            attempt_policy={
+                "schema_version": 1,
+                "max_attempts": 2,
+                "retryable_termination_classes": ["provider_failed"],
+            },
+            execution_chain_entry={
+                "attempt_id": after_late.attempt_id,
+                "current_disposition": None,
+            },
+            disposition_id="disposition.unknown.recovered",
+            transition_sequence=2,
+        )
+        self.assertTrue(recovered_disposition.ok, recovered_disposition.failure)
+        self.assertEqual(recovered_disposition.value["action"], "blocked_unknown")
+        self.assertTrue(
+            recovered_disposition.metrics["late_observation_evidence_only"]
+        )
+
+        late_disposition = derive_session_attempt_disposition_binding(
+            after_late,
+            attempt_adapter=fixture.adapter,
+            attempt_policy={
+                "schema_version": 1,
+                "max_attempts": 2,
+                "retryable_termination_classes": ["provider_failed"],
+            },
+            execution_chain_entry={
+                "attempt_id": after_late.attempt_id,
+                "current_disposition": blocked_disposition.value,
+            },
+            disposition_id="disposition.unknown.late",
+            transition_sequence=3,
+        )
+        self.assertIsNone(late_disposition.failure)
+        self.assertIsNone(late_disposition.value)
+        self.assertTrue(late_disposition.metrics["late_observation_evidence_only"])
+
+        mismatched_entry = derive_session_attempt_disposition_binding(
+            after_late,
+            attempt_adapter=fixture.adapter,
+            attempt_policy={
+                "schema_version": 1,
+                "max_attempts": 2,
+                "retryable_termination_classes": ["provider_failed"],
+            },
+            execution_chain_entry={
+                "attempt_id": "attempt.different",
+                "current_disposition": None,
+            },
+            disposition_id="disposition.unknown.mismatched",
+            transition_sequence=3,
+        )
+        self.assertFalse(mismatched_entry.ok)
+        self.assertEqual(
+            mismatched_entry.failure.code,
+            "attempt_disposition_invalid",
+        )
+
+        malformed_entry = derive_session_attempt_disposition_binding(
+            after_late,
+            attempt_adapter=fixture.adapter,
+            attempt_policy={
+                "schema_version": 1,
+                "max_attempts": 2,
+                "retryable_termination_classes": ["provider_failed"],
+            },
+            execution_chain_entry={
+                "attempt_id": after_late.attempt_id,
+                "current_disposition": {"action": "blocked_unknown"},
+            },
+            disposition_id="disposition.unknown.malformed",
+            transition_sequence=3,
+        )
+        self.assertFalse(malformed_entry.ok)
+        self.assertEqual(
+            malformed_entry.failure.code,
+            "attempt_disposition_invalid",
+        )
+
+        conflicting_disposition = dict(recovered_disposition.value)
+        conflicting_disposition["action"] = "retry_authorized"
+        conflicting_entry = derive_session_attempt_disposition_binding(
+            after_late,
+            attempt_adapter=fixture.adapter,
+            attempt_policy={
+                "schema_version": 1,
+                "max_attempts": 2,
+                "retryable_termination_classes": ["provider_failed"],
+            },
+            execution_chain_entry={
+                "attempt_id": after_late.attempt_id,
+                "current_disposition": conflicting_disposition,
+            },
+            disposition_id="disposition.unknown.conflict",
+            transition_sequence=3,
+        )
+        self.assertFalse(conflicting_entry.ok)
+        self.assertEqual(
+            conflicting_entry.failure.code,
+            "attempt_disposition_conflict",
+        )
+
+    def test_current_retry_is_failed_only_and_disposition_enforces_ceiling(
+        self,
+    ) -> None:
+        fixture = self.current_fixture("retry_policy")
+        first_observation = fixture.terminate(
+            AttemptTerminationClass.PROVIDER_FAILED
+        )
+        first = validate_attempt_result_envelope(
+            fixture.result_document(first_observation),
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=first_observation,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertTrue(first.ok, first.failure)
+        policy = {
+            "schema_version": 1,
+            "max_attempts": 2,
+            "retryable_termination_classes": ["provider_failed"],
+        }
+        retry_disposition = derive_session_attempt_disposition_binding(
+            first_observation,
+            attempt_adapter=fixture.adapter,
+            attempt_policy=policy,
+            execution_chain_entry={
+                "attempt_id": first_observation.attempt_id,
+                "current_disposition": None,
+            },
+            disposition_id="disposition.retry.1",
+            transition_sequence=1,
+        )
+        self.assertTrue(retry_disposition.ok, retry_disposition.failure)
+        self.assertEqual(retry_disposition.value["action"], "retry_authorized")
+
+        retry_prepared = fixture.adapter.retry(first_observation.attempt_id)
+        prepared_retry = validate_attempt_result_envelope(
+            fixture.result_document(record=retry_prepared),
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+        )
+        self.assertTrue(prepared_retry.ok, prepared_retry.failure)
+        validated_retry = validate_retry_result(first.value, prepared_retry.value)
+        self.assertTrue(validated_retry.ok, validated_retry.failure)
+
+        second_observation = fixture.fail_prepared(retry_prepared)
+        self.assertEqual(second_observation.attempt_sequence, 2)
+        second = validate_attempt_result_envelope(
+            fixture.result_document(second_observation),
+            repo_root=REPO_ROOT,
+            intent=fixture.intent,
+            termination_observation=second_observation,
+            attempt_adapter=fixture.adapter,
+        )
+        self.assertTrue(second.ok, second.failure)
+        validated_terminal_retry = validate_retry_result(first.value, second.value)
+        self.assertTrue(validated_terminal_retry.ok, validated_terminal_retry.failure)
+
+        at_ceiling = derive_session_attempt_disposition_binding(
+            second_observation,
+            attempt_adapter=fixture.adapter,
+            attempt_policy=policy,
+            execution_chain_entry={
+                "attempt_id": second_observation.attempt_id,
+                "current_disposition": None,
+            },
+            disposition_id="disposition.retry.2",
+            transition_sequence=2,
+        )
+        self.assertTrue(at_ceiling.ok, at_ceiling.failure)
+        self.assertEqual(at_ceiling.value["action"], "terminal_operational")
+
+        over_ceiling = derive_session_attempt_disposition_binding(
+            second_observation,
+            attempt_adapter=fixture.adapter,
+            attempt_policy={
+                "schema_version": 1,
+                "max_attempts": 1,
+                "retryable_termination_classes": [],
+            },
+            execution_chain_entry={
+                "attempt_id": second_observation.attempt_id,
+                "current_disposition": None,
+            },
+            disposition_id="disposition.over-ceiling",
+            transition_sequence=2,
+        )
+        self.assertFalse(over_ceiling.ok)
+        self.assertEqual(over_ceiling.failure.code, "attempt_policy_invalid")
+
+        cancelled_fixture = self.current_fixture("retry_cancelled")
+        cancelled_observation = cancelled_fixture.terminate(
+            AttemptTerminationClass.PROVIDER_CANCELLED
+        )
+        cancelled = validate_attempt_result_envelope(
+            cancelled_fixture.result_document(cancelled_observation),
+            repo_root=REPO_ROOT,
+            intent=cancelled_fixture.intent,
+            termination_observation=cancelled_observation,
+            attempt_adapter=cancelled_fixture.adapter,
+        )
+        self.assertTrue(cancelled.ok, cancelled.failure)
+        rejected_retry = validate_retry_result(cancelled.value, prepared_retry.value)
+        self.assertFalse(rejected_retry.ok)
+        self.assertEqual(rejected_retry.failure.code, "attempt_retry_invalid")
+        self.assertEqual(
+            rejected_retry.failure.location,
+            "original_attempt.termination_observation.termination_class",
+        )
 
     def test_inactive_intent_is_strict_and_non_dispatching(self) -> None:
         result = validate_session_execution_intent(intent_document(), repo_root=REPO_ROOT)
@@ -75,6 +1262,12 @@ class AttemptContractTests(unittest.TestCase):
         self.assertFalse(outbox.delivery_allowed)
         self.assertFalse(result.value.document["dispatch_authorized"])
         self.assertEqual(result.value.document["coordination_mode"], "campaign_v4_incumbent")
+        result.value.verify_issued()
+        with self.assertRaisesRegex(ValueError, "explicit-source validation"):
+            ResearchSessionExecutionIntent(
+                result.value.document,
+                result.value.digest_sha256,
+            )
 
         extra = intent_document()
         extra["provider_launch"] = True
@@ -302,6 +1495,7 @@ class AttemptContractTests(unittest.TestCase):
         self.assertEqual(result.value.document["mathematical_effect"], "none")
         self.assertEqual(result.value.document["strategy_effect"], "none")
         self.assertNotIn("telemetry", result.value.document["raw_measurement_refs"][0])
+        result.value.verify_issued()
         inbox = inactive_inbox_record(result.value)
         self.assertFalse(inbox.delivery_allowed)
         self.assertEqual(inbox.semantic_settlement, "eligible")
@@ -804,22 +1998,14 @@ class AttemptContractTests(unittest.TestCase):
 
         forged_document = result_document()
         forged_document["unvalidated_source_claim"] = "workstation_control"
-        forged_result = ResearchAttemptResultEnvelope(
-            forged_document,
-            hashlib.sha256(canonical_json_bytes(forged_document)).hexdigest(),
-        )
-        blocked = issue_attempt_settlement_transition(
-            before,
-            after,
-            intent,
-            forged_result,
-            settlement_id="settlement.1",
-            reservation_ids=reservation_ids,
-        )
-        self.assertFalse(blocked.ok)
-        self.assertEqual(
-            blocked.failure.code, "attempt_settlement_transition_invalid"
-        )
+        with self.assertRaisesRegex(
+            ValueError,
+            "explicit-source validation",
+        ):
+            ResearchAttemptResultEnvelope(
+                forged_document,
+                hashlib.sha256(canonical_json_bytes(forged_document)).hexdigest(),
+            )
 
         object.__setattr__(transition, "settlement_id", "settlement.tampered")
         with self.assertRaises(ValueError):

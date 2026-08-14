@@ -60,7 +60,6 @@ class CommandKind(str, Enum):
     DRAIN_THEN_PAUSE = "drain_then_pause"
     STOP_NOW = "stop_now"
     NARROW_SCOPE = "narrow_scope"
-    RESOLVE_A1_HOLD = "resolve_a1_hold"
     RESOLVE_A2_HOLD = "resolve_a2_hold"
     RESOLVE_B_HOLD = "resolve_b_hold"
     RESUME = "resume"
@@ -90,7 +89,6 @@ class CommandKind(str, Enum):
     @property
     def resolves_hold_class(self) -> "AlertClass | None":
         return {
-            self.RESOLVE_A1_HOLD: AlertClass.A1,
             self.RESOLVE_A2_HOLD: AlertClass.A2,
             self.RESOLVE_B_HOLD: AlertClass.B,
         }.get(self)
@@ -315,7 +313,8 @@ class OperatorStateSnapshot:
             "allowed_branch_ids",
             "allowed_actions",
             "allowed_tools",
-            "allowed_providers",
+            "allowed_execution_profiles",
+            "allowed_security_classifications",
             "allowed_network_scopes",
             "resource_ceilings",
             "allow_no_program",
@@ -433,14 +432,6 @@ _PAYLOAD_SCHEMAS: Mapping[CommandKind, Mapping[str, Any]] = {
     CommandKind.DRAIN_THEN_PAUSE: {"reason_code": _enum(_REASON_CODES)},
     CommandKind.STOP_NOW: {"reason_code": _enum(_REASON_CODES)},
     CommandKind.NARROW_SCOPE: {"reason_code": _enum(_REASON_CODES)},
-    CommandKind.RESOLVE_A1_HOLD: {
-        "hold_id": _string_id,
-        "alert_id": _string_id,
-        "target_scope": _scope,
-        "closure_digest": _string_digest,
-        "review_context_id": _string_id,
-        "resolution_authorization_digest": _string_digest,
-    },
     CommandKind.RESOLVE_A2_HOLD: {
         "hold_id": _string_id,
         "alert_id": _string_id,

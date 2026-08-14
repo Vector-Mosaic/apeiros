@@ -47,7 +47,7 @@ def context(
         bound = {
             "project": "project@1",
             "mission": "mission:M1@1",
-            "support_function": "validation",
+            "support_function": "synthesis",
         }
     current = dict(bound)
     if stale_key is not None:
@@ -80,6 +80,7 @@ def branch_session(
         "strategy_id": "strategy:ST1",
         "ready_unit_digest": DIGEST_A,
         "bound_requirement_id": requirement_id,
+        "input_references": [],
         "lifecycle": lifecycle,
     }
 
@@ -88,7 +89,7 @@ def support_session(
     session_id: str = "session:support",
     *,
     context_id: str = "context:support",
-    session_function: str = "validation",
+    session_function: str = "synthesis",
     requirement_id: str | None = None,
     lifecycle: str = "planned",
 ) -> dict[str, object]:
@@ -102,6 +103,9 @@ def support_session(
         "strategy_id": None,
         "ready_unit_digest": None,
         "bound_requirement_id": requirement_id,
+        "input_references": [
+            {"kind": "program", "identity": "program:admission", "revision": 1}
+        ],
         "lifecycle": lifecycle,
     }
 
@@ -124,7 +128,7 @@ def requirement(
 
 def source_document() -> dict[str, object]:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "kind": "research_control_source_snapshot",
         "authority_class": "non_authoritative",
         "mathematical_effect": "none",
@@ -183,6 +187,7 @@ def source_document() -> dict[str, object]:
             },
         ],
         "a1_intakes": [],
+        "admission_a1_routes": [],
         "launch_control": {
             "adapter_state": "active",
             "recovery_mode": False,
@@ -201,6 +206,104 @@ def bind(document: dict[str, object]) -> ResearchControlSourceSnapshot:
 
 
 class ResearchControlTests(unittest.TestCase):
+    def test_only_exact_candidate_bound_admission_session_bypasses_its_a1_hold(self) -> None:
+        source = source_document()
+        admission = support_session(
+            session_id="session:admission-case",
+            context_id="context:admission-case",
+            session_function="admission_case",
+            lifecycle="active",
+        )
+        admission["input_references"] = [
+            {"kind": "candidate", "identity": "candidate:C1", "revision": 1}
+        ]
+        admission_context = context(
+            "context:admission-case",
+            "session:admission-case",
+            "mission_support",
+        )
+        admission_context["bound_heads"]["support_function"] = (
+            "admission_case"
+        )
+        admission_context["current_heads"]["support_function"] = (
+            "admission_case"
+        )
+        source["sessions"] = [admission]
+        source["contexts"] = [admission_context]
+        source["reservations"] = [
+            {
+                "reservation_id": "reservation:admission-case",
+                "session_id": "session:admission-case",
+                "resource_kind": "worker_minutes",
+                "amount": 8,
+                "status": "reserved",
+            }
+        ]
+        source["holds"] = [
+            {
+                "hold_id": "hold:a1:C1",
+                "mission_id": "mission:M1",
+                "session_id": None,
+                "status": "active",
+                "reason": "alert:A1",
+            }
+        ]
+        source["a1_intakes"] = [
+            {
+                "intake_id": "intake:C1",
+                "evidence_commit_sha256": DIGEST_B,
+                "expected_hold_id": "hold:a1:C1",
+            }
+        ]
+        source["admission_a1_routes"] = [
+            {
+                "candidate_input": {
+                    "kind": "candidate",
+                    "identity": "candidate:C1",
+                    "revision": 1,
+                },
+                "candidate_digest": DIGEST_A,
+                "hold_id": "hold:a1:C1",
+                "a1_binding_sha256": DIGEST_C,
+                "case_id": None,
+                "case_input": None,
+                "declared_review_roles": [],
+                "review_inputs": [],
+            }
+        ]
+
+        projection = derive_research_control(bind(source))
+        self.assertTrue(projection.ok, projection.failure)
+        eligibility = projection.value.payload["session_eligibility"][0]
+        self.assertTrue(eligibility["admission_a1_exception_eligible"])
+        self.assertTrue(eligibility["launch_eligible"])
+
+        wrong_candidate = deepcopy(source)
+        wrong_candidate["sessions"][0]["input_references"][0]["identity"] = (
+            "candidate:C2"
+        )
+        blocked = derive_research_control(bind(wrong_candidate))
+        self.assertTrue(blocked.ok, blocked.failure)
+        blocked_eligibility = blocked.value.payload["session_eligibility"][0]
+        self.assertFalse(blocked_eligibility["admission_a1_exception_eligible"])
+        self.assertIn("active_hold", blocked_eligibility["ineligibility_reasons"])
+
+        unrelated_hold = deepcopy(source)
+        unrelated_hold["holds"].append(
+            {
+                "hold_id": "hold:a2:foreign",
+                "mission_id": "mission:M1",
+                "session_id": None,
+                "status": "active",
+                "reason": "alert:A2",
+            }
+        )
+        blocked = derive_research_control(bind(unrelated_hold))
+        self.assertTrue(blocked.ok, blocked.failure)
+        blocked_eligibility = blocked.value.payload["session_eligibility"][0]
+        self.assertFalse(blocked_eligibility["admission_a1_exception_eligible"])
+        self.assertIn("active_hold", blocked_eligibility["ineligibility_reasons"])
+
     def test_branch_and_support_topologies_share_one_deterministic_projection(self) -> None:
         source = source_document()
         snapshot = bind(source)
@@ -218,13 +321,21 @@ class ResearchControlTests(unittest.TestCase):
             [item["topology"] for item in payload["session_eligibility"]],
             ["branch_work", "mission_support"],
         )
-        self.assertTrue(all(item["launch_eligible"] for item in payload["session_eligibility"]))
+        self.assertTrue(
+            all(item["activation_eligible"] for item in payload["session_eligibility"])
+        )
+        self.assertTrue(
+            all(not item["launch_eligible"] for item in payload["session_eligibility"])
+        )
         self.assertEqual(payload["context_freshness"][0]["status"], "fresh")
         self.assertEqual(payload["context_freshness"][1]["status"], "fresh")
         self.assertEqual(payload["mission"]["unresolved_decision_bundle_occupancy"], 0)
         self.assertTrue(payload["mission"]["broad_generation_allowed"])
         self.assertEqual(payload["reservations"]["open_totals"], {"worker_minutes": 12.0})
-        self.assertEqual(payload["zero_launch_reasons"], ())
+        self.assertEqual(
+            payload["zero_launch_reasons"],
+            ("no_launch_eligible_session",),
+        )
         self.assertEqual(projection.mathematical_effect, "none")
 
     def test_saturation_groups_once_per_settled_session_and_allows_exact_debt(self) -> None:
@@ -288,8 +399,12 @@ class ResearchControlTests(unittest.TestCase):
         eligibility = {item["session_id"]: item for item in payload["session_eligibility"]}
         self.assertFalse(eligibility["session:branch"]["selection_eligible"])
         self.assertTrue(eligibility["session:debt"]["debt_clearing_eligible"])
-        self.assertTrue(eligibility["session:debt"]["launch_eligible"])
-        self.assertEqual(payload["zero_launch_reasons"], ())
+        self.assertTrue(eligibility["session:debt"]["activation_eligible"])
+        self.assertFalse(eligibility["session:debt"]["launch_eligible"])
+        self.assertEqual(
+            payload["zero_launch_reasons"],
+            ("broad_generation_backpressure", "no_launch_eligible_session"),
+        )
 
     def test_frozen_debt_map_rejects_a_mismatched_function(self) -> None:
         source = source_document()
@@ -488,7 +603,7 @@ class ResearchControlTests(unittest.TestCase):
         self.assertFalse(payload["a1_intake_incomplete"]["present"])
         self.assertNotIn("active_hold", payload["zero_launch_reasons"])
         self.assertTrue(
-            any(item["launch_eligible"] for item in payload["session_eligibility"])
+            any(item["activation_eligible"] for item in payload["session_eligibility"])
         )
 
     def test_source_and_projection_are_digest_bound_and_deeply_immutable(self) -> None:

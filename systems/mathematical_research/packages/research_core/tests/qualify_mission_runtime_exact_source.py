@@ -35,12 +35,20 @@ from research_attempt_adapter import (  # noqa: E402
 )
 from research_core.mission_attempt_runtime import (  # noqa: E402
     MissionAttemptExecutionConfiguration,
-    execute_mission_session_attempt,
+    dispatch_prepared_mission_session_attempt,
+    prepare_mission_session_attempt,
     reconcile_mission_session_attempt,
 )
-from research_core.mission_model import (  # noqa: E402
-    session_plan_digest,
-    validate_mission_bundle,
+from research_core.canonical_snapshot import (  # noqa: E402
+    load_canonical_snapshot,
+)
+from research_core.mission_runtime import (  # noqa: E402
+    BranchWorkSessionRequest,
+    plan_and_activate_branch_work_session,
+)
+from research_core.mission_model import validate_mission_bundle  # noqa: E402
+from research_core.research_projections import (  # noqa: E402
+    project_autonomous_context,
 )
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_recovery import (  # noqa: E402
@@ -48,7 +56,13 @@ from research_core.workspace_recovery import (  # noqa: E402
 )
 from research_core.workspace_schema import IdentityKind, TypedWorkspaceId  # noqa: E402
 from research_core.workspace_store import WorkspaceStore  # noqa: E402
-from research_core_test_support import mission_bundle_document  # noqa: E402
+from research_core_test_support import (  # noqa: E402
+    autonomous_loop_compose_store_context,
+    autonomous_loop_fake_provider_input_capability,
+    current_attempt_reservations,
+    current_single_attempt_policy,
+    mission_runtime_bootstrap_document,
+)
 
 
 SCHEMA_VERSION = "mr.mission_runtime_exact_source_qualification.v1"
@@ -193,11 +207,31 @@ def _run_qualification(repo_root: Path, source: ExactSource) -> dict[str, Any]:
         / "research_state.json"
     )
     canonical_before = _sha256(canonical_path.read_bytes())
+    loaded_canonical = load_canonical_snapshot(repo_root)
+    _require(
+        loaded_canonical.ok and loaded_canonical.value is not None,
+        "canonical_snapshot_invalid",
+        "The exact source cannot issue its canonical mathematical snapshot.",
+    )
+    canonical_snapshot = loaded_canonical.value
+    authority_vector = canonical_snapshot.authority_vector
     canonical_authority = {
-        "source_class": "exact_source_qualification_fixture",
-        "canonical_state_sha256": canonical_before,
-        "canonical_schema_version": 2,
+        "source_class": authority_vector.source_class.value,
+        "canonical_state_sha256": authority_vector.canonical_state_sha256,
+        "canonical_schema_version": authority_vector.canonical_schema_version,
     }
+    _require(
+        canonical_authority["canonical_state_sha256"] == canonical_before,
+        "canonical_snapshot_source_mismatch",
+        "The issued canonical snapshot differs from the exact source bytes.",
+    )
+    projected = project_autonomous_context(canonical_snapshot)
+    _require(
+        projected.ok and projected.value is not None,
+        "autonomous_projection_invalid",
+        "The exact canonical snapshot cannot issue autonomous projections.",
+    )
+    projections = projected.value
 
     with tempfile.TemporaryDirectory(prefix="mr-mission-runtime-") as raw_root:
         external_root = Path(raw_root).resolve()
@@ -210,7 +244,7 @@ def _run_qualification(repo_root: Path, source: ExactSource) -> dict[str, Any]:
         store = WorkspaceStore.initialize_mission_runtime(
             paths,
             project_id="project.rh",
-            canonical_authority=canonical_authority,
+            canonical_snapshot=canonical_snapshot,
             actor="mission-runtime-qualifier",
         )
         lease = store.claim_writer(
@@ -219,30 +253,63 @@ def _run_qualification(repo_root: Path, source: ExactSource) -> dict[str, Any]:
             **_preconditions(store),
         )
 
-        document = mission_bundle_document()
-        for authorization in document["authorizations"]:
-            authorization["allowed_providers"] = ["fake_provider"]
-        session = document["sessions"][0]
-        context = document["contexts"][0]
-        session["canonical_baseline_sha256"] = canonical_before
-        session["planned_session_digest"] = session_plan_digest(session)
-        context["canonical_baseline_sha256"] = canonical_before
-        context["planned_session_digest"] = session["planned_session_digest"]
+        document = mission_runtime_bootstrap_document()
+        document["contexts"] = []
+        document["sessions"] = []
+        document["reservations"] = []
         validated = validate_mission_bundle(document)
         _require(
             validated.ok and validated.value is not None,
             "mission_fixture_invalid",
-            "The caller-authored branch-work Mission is invalid.",
+            "The caller-authored autonomous Mission is invalid.",
         )
-        mission = validated.value
-        mission_digest_before = mission.digest_sha256
         store.persist_mission_runtime_bundle(
-            mission,
+            validated.value,
             lease=lease,
             command_id="mission-runtime-qualification.bootstrap",
             actor="mission-runtime-qualifier",
             **_preconditions(store),
         )
+        capability = autonomous_loop_fake_provider_input_capability()
+        output_root = external_root / "provider-output"
+        journal_path = external_root / "workstation-attempts.sqlite"
+        backend = FakeProviderBackend()
+        provider = FakeAttemptProvider(backend, input_capability=capability)
+        planning_adapter = ResearchAttemptAdapter(
+            AttemptJournal(external_root / "planning-attempts.sqlite"),
+            [provider],
+            source_verifier=GitSourceVerifier(),
+        )
+        composed_context = autonomous_loop_compose_store_context(
+            store=store,
+            canonical_snapshot=canonical_snapshot,
+            projections=projections,
+            topology="branch_work",
+            session_id=SESSION_ID,
+            context_id="context.exact-source.1",
+            semantic_output_kind="research_synthesis_outcome",
+            strategy_id="strategy.theta.1",
+            program_revision="program.theta@1",
+            provider_input_capability=capability,
+            repo_root=repo_root,
+        )
+        plan_and_activate_branch_work_session(
+            store,
+            adapter=planning_adapter,
+            lease=lease,
+            canonical_snapshot=canonical_snapshot,
+            projections=projections,
+            request=BranchWorkSessionRequest(
+                composed_context=composed_context,
+                resource_reservations=current_attempt_reservations(
+                    identity_prefix="reservation.exact-source.1",
+                ),
+                attempt_policy=current_single_attempt_policy(),
+            ),
+            actor="mission-runtime-qualifier",
+        )
+        mission = store.read_mission_runtime_snapshot().mission_bundle
+        mission_digest_before = mission.digest_sha256
         strategy_id = str(mission.document["strategies"][0]["strategy_id"])
         strategy_key = TypedWorkspaceId(IdentityKind.STRATEGY, strategy_id)
         strategy_before = store.get_head(strategy_key)
@@ -252,13 +319,6 @@ def _run_qualification(repo_root: Path, source: ExactSource) -> dict[str, Any]:
             "The caller-authored Strategy head was not persisted.",
         )
 
-        prompt = external_root / "prompt.md"
-        prompt.write_text(
-            "Execute the exact bounded branch-work unit and retain the result as evidence.\n",
-            encoding="utf-8",
-        )
-        output_root = external_root / "provider-output"
-        journal_path = external_root / "workstation-attempts.sqlite"
         configuration = MissionAttemptExecutionConfiguration(
             configuration_id="configuration.exact-source.1",
             source_commit=source.commit,
@@ -266,6 +326,7 @@ def _run_qualification(repo_root: Path, source: ExactSource) -> dict[str, Any]:
             provider_id="fake_provider",
             provider_profile="fake-provider.v1",
             model_profile="fake-model.v1",
+            reasoning_effort="not_applicable",
             sandbox_policy="read-only",
             resource_request={
                 "vcpu": 4,
@@ -291,17 +352,12 @@ def _run_qualification(repo_root: Path, source: ExactSource) -> dict[str, Any]:
                 "sandbox_minimum": "hard",
             },
             working_directory=str(repo_root),
-            prompt_path=str(prompt),
-            prompt_digest=_sha256(prompt.read_bytes()),
             output_root=str(output_root),
             created_at="2026-08-09T12:00:00Z",
         )
 
-        backend = FakeProviderBackend()
-        provider = FakeAttemptProvider(backend)
-
         def complete(request: Any) -> None:
-            output = Path(request.output_directory) / "result.txt"
+            output = Path(request.execution_spec.output_directory) / "result.txt"
             output.write_text("exact bounded provider result\n", encoding="utf-8")
             backend.observations[request.attempt_id] = ProviderObservation(
                 provider_id=provider.provider_id,
@@ -315,6 +371,8 @@ def _run_qualification(repo_root: Path, source: ExactSource) -> dict[str, Any]:
                         path=str(output),
                         sha256=sha256_file(output),
                         size_bytes=output.stat().st_size,
+                        media_type="text/plain",
+                        encoding="utf-8",
                     ),
                 ),
             )
@@ -333,13 +391,22 @@ def _run_qualification(repo_root: Path, source: ExactSource) -> dict[str, Any]:
             failure_injector=crash_after_launch,
         )
         try:
-            execute_mission_session_attempt(
+            prepare_mission_session_attempt(
                 store=store,
                 lease=lease,
                 adapter=crashing_adapter,
                 mission_bundle=mission,
                 session_id=SESSION_ID,
                 configuration=configuration,
+                repo_root=repo_root,
+                actor="mission-runtime-qualifier",
+            )
+            dispatch_prepared_mission_session_attempt(
+                store=store,
+                lease=lease,
+                adapter=crashing_adapter,
+                mission_bundle=mission,
+                session_id=SESSION_ID,
                 repo_root=repo_root,
                 actor="mission-runtime-qualifier",
             )
@@ -373,7 +440,7 @@ def _run_qualification(repo_root: Path, source: ExactSource) -> dict[str, Any]:
         reopened_journal = AttemptJournal(journal_path)
         reopened_adapter = ResearchAttemptAdapter(
             reopened_journal,
-            [FakeAttemptProvider(backend)],
+            [FakeAttemptProvider(backend, input_capability=capability)],
             source_verifier=GitSourceVerifier(),
         )
         outcome = reconcile_mission_session_attempt(

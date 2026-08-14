@@ -28,8 +28,8 @@ from .research_semantics import (
 )
 
 
-RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION = 1
-RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION = 1
+RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION = 2
+RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION = 2
 CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION = 2
 CARD11_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION = 2
 
@@ -54,6 +54,7 @@ _SOURCE_KEYS = {
     "a1_intakes",
     "launch_control",
 }
+_MISSION_SOURCE_KEYS = _SOURCE_KEYS | {"admission_a1_routes"}
 _CARD11_SOURCE_KEYS = _SOURCE_KEYS | {
     "coordination_owner",
     "operating_mode",
@@ -112,6 +113,7 @@ _SESSION_KEYS = {
     "strategy_id",
     "ready_unit_digest",
     "bound_requirement_id",
+    "input_references",
     "lifecycle",
 }
 _SETTLEMENT_KEYS = {"settlement_id", "session_id"}
@@ -145,6 +147,28 @@ _LAUNCH_CONTROL_KEYS = {
     "recovery_mode",
     "explicit_resume_authorized",
 }
+_ADMISSION_A1_ROUTE_KEYS = {
+    "candidate_input",
+    "candidate_digest",
+    "hold_id",
+    "a1_binding_sha256",
+    "case_id",
+    "case_input",
+    "declared_review_roles",
+    "review_inputs",
+}
+_ADMISSION_REVIEW_INPUT_KEYS = {"review_id", "review_role", "input_reference"}
+_ORDINARY_INPUT_KEYS = {"kind", "identity", "revision"}
+_EVIDENCE_INPUT_KEYS = {
+    "kind",
+    "identity",
+    "revision",
+    "digest_sha256",
+    "closure_id",
+    "closure_digest",
+    "blob_sha256",
+    "blob_byte_length",
+}
 
 _SESSION_LIFECYCLES = {"planned", "active", "held", "closed"}
 _STRATEGY_LIFECYCLES = {"planned", "active", "dormant", "closed"}
@@ -158,6 +182,118 @@ _MISSION_LIFECYCLES = {"planned", "active", "held", "closed"}
 _HOLD_STATUSES = {"active", "released"}
 _RESERVATION_STATUSES = {"reserved", "held", "settled", "released"}
 _ADAPTER_STATES = {"inactive", "shadow", "active"}
+
+
+def _validate_ordinary_input_reference(
+    value: Any,
+    location: str,
+    *,
+    required_kind: str | None = None,
+) -> Mapping[str, Any]:
+    reference = _mapping(value, location)
+    _exact(reference, _ORDINARY_INPUT_KEYS, location)
+    kind = _string(reference["kind"], f"{location}.kind")
+    if kind not in {"program", "branch", "candidate"} or (
+        required_kind is not None and kind != required_kind
+    ):
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.kind",
+            "is not the required ordinary input kind",
+        )
+    _string(reference["identity"], f"{location}.identity")
+    revision = reference["revision"]
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.revision",
+            "must be a positive integer",
+        )
+    return reference
+
+
+def _validate_evidence_input_reference(
+    value: Any,
+    location: str,
+) -> Mapping[str, Any]:
+    reference = _mapping(value, location)
+    _exact(reference, _EVIDENCE_INPUT_KEYS, location)
+    if reference["kind"] != "evidence":
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.kind",
+            "must be evidence",
+        )
+    _string(reference["identity"], f"{location}.identity")
+    revision = reference["revision"]
+    byte_length = reference["blob_byte_length"]
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.revision",
+            "must be a positive integer",
+        )
+    if (
+        isinstance(byte_length, bool)
+        or not isinstance(byte_length, int)
+        or byte_length < 0
+    ):
+        raise _error(
+            "research_control_source_invalid",
+            f"{location}.blob_byte_length",
+            "must be a nonnegative integer",
+        )
+    for key in (
+        "digest_sha256",
+        "closure_digest",
+        "blob_sha256",
+    ):
+        _sha(reference[key], f"{location}.{key}")
+    _string(reference["closure_id"], f"{location}.closure_id")
+    return reference
+
+
+def _admission_a1_session_exempt_hold(
+    session: Mapping[str, Any],
+    routes: Sequence[Mapping[str, Any]],
+) -> str | None:
+    """Return the sole exact A1 hold this Admission Session may work under."""
+
+    if session.get("topology") != SessionTopology.MISSION_SUPPORT.value:
+        return None
+    function = session.get("session_function")
+    inputs = [deep_thaw(item) for item in session.get("input_references", ())]
+    matches: list[str] = []
+    for route in routes:
+        expected: list[Mapping[str, Any]] | None = None
+        if function == SessionFunction.ADMISSION_CASE.value:
+            if route["case_id"] is None:
+                expected = [deep_thaw(route["candidate_input"])]
+        elif function == SessionFunction.ADMISSION_REVIEW.value:
+            if route["case_input"] is not None:
+                expected = [deep_thaw(route["case_input"])]
+        elif function == SessionFunction.ADMISSION_DECISION.value:
+            roles = tuple(route["declared_review_roles"])
+            reviews = tuple(route["review_inputs"])
+            if (
+                route["case_input"] is not None
+                and tuple(item["review_role"] for item in reviews) == roles
+            ):
+                expected = [deep_thaw(route["case_input"])] + [
+                    deep_thaw(item["input_reference"]) for item in reviews
+                ]
+                expected.sort(
+                    key=lambda item: (
+                        str(item["kind"]),
+                        str(item["identity"]),
+                        int(item["revision"]),
+                    )
+                )
+        if expected is not None and canonical_json_bytes(inputs) == canonical_json_bytes(
+            expected
+        ):
+            matches.append(str(route["hold_id"]))
+    return matches[0] if len(matches) == 1 else None
 
 
 class _ResearchControlError(ValueError):
@@ -267,7 +403,7 @@ def derive_research_control(
         payload = _derive_payload(source)
         projection_schema_version = (
             CARD11_RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
-            if source["schema_version"] == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
+            if source.get("coordination_owner") == "campaign_v4"
             else RESEARCH_CONTROL_PROJECTION_SCHEMA_VERSION
         )
         material = {
@@ -304,7 +440,7 @@ def derive_research_control(
 
 
 def _derive_payload(source: Mapping[str, Any]) -> dict[str, Any]:
-    if source["schema_version"] == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION:
+    if source.get("coordination_owner") == "campaign_v4":
         return _derive_card11_campaign_payload(source)
     return _derive_mission_payload(source)
 
@@ -477,17 +613,18 @@ def _derive_mission_payload(source: Mapping[str, Any]) -> dict[str, Any]:
     )
     launch_control = source["launch_control"]
     mission_actionable = mission["lifecycle"] == "active" and mission["effective"]
-    global_launch_reasons: list[str] = []
+    global_activation_reasons: list[str] = []
     if not mission_actionable:
-        global_launch_reasons.append("mission_not_effective_active")
+        global_activation_reasons.append("mission_not_effective_active")
+    if active_hold_ids:
+        global_activation_reasons.append("active_hold")
+    if incomplete_a1:
+        global_activation_reasons.append("a1_intake_incomplete")
+    global_launch_reasons = list(global_activation_reasons)
     if launch_control["adapter_state"] != "active":
         global_launch_reasons.append("adapter_not_active")
     if launch_control["recovery_mode"] and not launch_control["explicit_resume_authorized"]:
         global_launch_reasons.append("recovery_resume_required")
-    if active_hold_ids:
-        global_launch_reasons.append("active_hold")
-    if incomplete_a1:
-        global_launch_reasons.append("a1_intake_incomplete")
 
     session_eligibility = _derive_session_eligibility(
         sessions,
@@ -496,17 +633,34 @@ def _derive_mission_payload(source: Mapping[str, Any]) -> dict[str, Any]:
         saturated=saturated,
         requirement_by_id=requirement_by_id,
         satisfied_ids=satisfied_ids,
+        global_activation_reasons=global_activation_reasons,
         global_launch_reasons=global_launch_reasons,
         ambiguity_reasons=ambiguity_reasons,
+        active_hold_ids=active_hold_ids,
+        admission_a1_routes=source["admission_a1_routes"],
     )
     if ambiguity_reasons:
         global_launch_reasons.append("research_control_ambiguity")
         for item in session_eligibility:
+            if item["activation_eligible"]:
+                item["activation_eligible"] = False
+                item["activation_ineligibility_reasons"] = sorted(
+                    set(
+                        item["activation_ineligibility_reasons"]
+                        + ["research_control_ambiguity"]
+                    )
+                )
             if item["launch_eligible"]:
                 item["launch_eligible"] = False
-                item["ineligibility_reasons"] = sorted(
-                    set(item["ineligibility_reasons"] + ["research_control_ambiguity"])
+                item["launch_ineligibility_reasons"] = sorted(
+                    set(
+                        item["launch_ineligibility_reasons"]
+                        + ["research_control_ambiguity"]
+                    )
                 )
+                item["ineligibility_reasons"] = item[
+                    "launch_ineligibility_reasons"
+                ]
 
     launch_eligible = [item for item in session_eligibility if item["launch_eligible"]]
     zero_launch_reasons: list[str] = []
@@ -727,8 +881,11 @@ def _derive_session_eligibility(
     saturated: bool,
     requirement_by_id: Mapping[str, Mapping[str, Any]],
     satisfied_ids: set[str],
+    global_activation_reasons: Sequence[str],
     global_launch_reasons: Sequence[str],
     ambiguity_reasons: set[str],
+    active_hold_ids: set[str],
+    admission_a1_routes: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     strategy_by_id = {item["strategy_id"]: item for item in strategies}
     results: list[dict[str, Any]] = []
@@ -743,8 +900,6 @@ def _derive_session_eligibility(
                 requirement["requirement_kind"], session["session_function"]
             )
         )
-        if session["lifecycle"] != "planned":
-            reasons.append("session_not_planned")
         context_status = context_status_by_id.get(session["context_id"])
         if context_status is None:
             reasons.append("context_missing")
@@ -774,20 +929,49 @@ def _derive_session_eligibility(
                     or ready["digest_sha256"] != session["ready_unit_digest"]
                 ):
                     reasons.append("strategy_ready_binding_stale")
-        reasons.extend(global_launch_reasons)
-        reasons = sorted(set(reasons))
-        selection_reasons = {
-            "session_not_planned",
-            "context_missing",
-            "context_ambiguous",
-            "context_stale",
-            "bound_requirement_missing",
-            "bound_requirement_satisfied",
-            "requirement_function_mismatch",
-            "decision_bundle_ceiling_saturated",
-            "strategy_missing",
-            "strategy_ready_binding_stale",
-        }
+        substantive_reasons = sorted(set(reasons))
+        exempt_hold_id = _admission_a1_session_exempt_hold(
+            session,
+            admission_a1_routes,
+        )
+        effective_global_activation_reasons = list(global_activation_reasons)
+        effective_global_launch_reasons = list(global_launch_reasons)
+        if (
+            exempt_hold_id is not None
+            and active_hold_ids == {exempt_hold_id}
+        ):
+            effective_global_activation_reasons = [
+                reason
+                for reason in effective_global_activation_reasons
+                if reason != "active_hold"
+            ]
+            effective_global_launch_reasons = [
+                reason
+                for reason in effective_global_launch_reasons
+                if reason != "active_hold"
+            ]
+        activation_reasons = sorted(
+            set(
+                substantive_reasons
+                + effective_global_activation_reasons
+                + (
+                    []
+                    if session["lifecycle"] == "planned"
+                    else ["session_not_planned"]
+                )
+            )
+        )
+        launch_reasons = sorted(
+            set(
+                substantive_reasons
+                + effective_global_launch_reasons
+                + (
+                    []
+                    if session["lifecycle"] == "active"
+                    else ["session_not_active"]
+                )
+            )
+        )
         results.append(
             {
                 "session_id": session["session_id"],
@@ -796,9 +980,16 @@ def _derive_session_eligibility(
                 "lifecycle": session["lifecycle"],
                 "bound_requirement_id": requirement_id,
                 "debt_clearing_eligible": debt_eligible,
-                "selection_eligible": not any(item in selection_reasons for item in reasons),
-                "launch_eligible": not reasons,
-                "ineligibility_reasons": reasons,
+                "admission_a1_exception_eligible": (
+                    exempt_hold_id is not None
+                    and active_hold_ids == {exempt_hold_id}
+                ),
+                "selection_eligible": not substantive_reasons,
+                "activation_eligible": not activation_reasons,
+                "launch_eligible": not launch_reasons,
+                "activation_ineligibility_reasons": activation_reasons,
+                "launch_ineligibility_reasons": launch_reasons,
+                "ineligibility_reasons": launch_reasons,
             }
         )
     return results
@@ -844,14 +1035,14 @@ def _derive_reservations(
 
 
 def _validate_source(source: Mapping[str, Any]) -> None:
-    if source.get("schema_version") == CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION:
+    if source.get("coordination_owner") == "campaign_v4":
         _validate_card11_campaign_source(source)
         return
     _validate_mission_source(source)
 
 
 def _validate_mission_source(source: Mapping[str, Any]) -> None:
-    _exact(source, _SOURCE_KEYS, "research_control_source")
+    _exact(source, _MISSION_SOURCE_KEYS, "research_control_source")
     if (
         source["schema_version"] != RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION
         or source["kind"] != "research_control_source_snapshot"
@@ -870,6 +1061,63 @@ def _validate_mission_source(source: Mapping[str, Any]) -> None:
         source["canonical_authority_digest"],
         "research_control_source.canonical_authority_digest",
     )
+    routes = _records(
+        source["admission_a1_routes"],
+        location="research_control_source.admission_a1_routes",
+        keys=_ADMISSION_A1_ROUTE_KEYS,
+        identity_key="candidate_digest",
+    )
+    for index, route in enumerate(routes):
+        location = f"research_control_source.admission_a1_routes[{index}]"
+        _validate_ordinary_input_reference(
+            route["candidate_input"],
+            f"{location}.candidate_input",
+            required_kind="candidate",
+        )
+        _sha(route["candidate_digest"], f"{location}.candidate_digest")
+        _string(route["hold_id"], f"{location}.hold_id")
+        _sha(route["a1_binding_sha256"], f"{location}.a1_binding_sha256")
+        _optional_string(route["case_id"], f"{location}.case_id")
+        case_input = route["case_input"]
+        if case_input is not None:
+            _validate_evidence_input_reference(
+                case_input,
+                f"{location}.case_input",
+            )
+        roles = _string_sequence(
+            route["declared_review_roles"],
+            f"{location}.declared_review_roles",
+        )
+        review_inputs = _records(
+            route["review_inputs"],
+            location=f"{location}.review_inputs",
+            keys=_ADMISSION_REVIEW_INPUT_KEYS,
+            identity_key="review_id",
+        )
+        review_roles: list[str] = []
+        for review_index, review in enumerate(review_inputs):
+            review_location = f"{location}.review_inputs[{review_index}]"
+            _string(review["review_id"], f"{review_location}.review_id")
+            review_roles.append(
+                _string(review["review_role"], f"{review_location}.review_role")
+            )
+            _validate_evidence_input_reference(
+                review["input_reference"],
+                f"{review_location}.input_reference",
+            )
+        if (
+            (route["case_id"] is None) != (case_input is None)
+            or (route["case_id"] is None and (roles or review_inputs))
+            or len(review_roles) != len(set(review_roles))
+            or any(role not in set(roles) for role in review_roles)
+            or tuple(review_roles)
+            != tuple(role for role in roles if role in set(review_roles))
+        ):
+            raise _error(
+                "research_control_source_invalid",
+                location,
+                "Admission A1 route Case and Review state is not exact",
+            )
 
     mission = _mapping(source["mission"], "research_control_source.mission")
     _exact(mission, _MISSION_KEYS, "research_control_source.mission")
@@ -964,6 +1212,36 @@ def _validate_mission_source(source: Mapping[str, Any]) -> None:
         topology = _enum(SessionTopology, session["topology"], f"{location}.topology")
         _enum(SessionFunction, session["session_function"], f"{location}.session_function")
         _optional_string(session["bound_requirement_id"], f"{location}.bound_requirement_id")
+        input_references = _sequence(
+            session["input_references"],
+            f"{location}.input_references",
+        )
+        input_keys: list[tuple[str, str, int]] = []
+        for input_index, reference in enumerate(input_references):
+            input_location = f"{location}.input_references[{input_index}]"
+            if isinstance(reference, Mapping) and reference.get("kind") == "evidence":
+                validated_reference = _validate_evidence_input_reference(
+                    reference,
+                    input_location,
+                )
+            else:
+                validated_reference = _validate_ordinary_input_reference(
+                    reference,
+                    input_location,
+                )
+            input_keys.append(
+                (
+                    str(validated_reference["kind"]),
+                    str(validated_reference["identity"]),
+                    int(validated_reference["revision"]),
+                )
+            )
+        if input_keys != sorted(input_keys) or len(input_keys) != len(set(input_keys)):
+            raise _error(
+                "research_control_source_invalid",
+                f"{location}.input_references",
+                "must be exact, unique, and canonically sorted",
+            )
         if session["lifecycle"] not in _SESSION_LIFECYCLES:
             raise _error("research_control_source_invalid", f"{location}.lifecycle", "unsupported lifecycle")
         if topology is SessionTopology.BRANCH_WORK:
@@ -1234,7 +1512,7 @@ def _source_record_count(source: Mapping[str, Any]) -> int:
             "reservations",
             "a1_intakes",
         )
-    )
+    ) + len(source.get("admission_a1_routes", ()))
 
 
 def _records(

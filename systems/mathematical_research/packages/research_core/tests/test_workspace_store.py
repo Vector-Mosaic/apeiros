@@ -7,22 +7,33 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[5]
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
-if str(Path(__file__).resolve().parent) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+WORKSTATION_PACKAGES = REPO_ROOT / "systems" / "workstation_control" / "packages"
+for value in (PACKAGE_ROOT, WORKSTATION_PACKAGES, Path(__file__).resolve().parent):
+    if str(value) not in sys.path:
+        sys.path.insert(0, str(value))
 
-from research_core.canonical_snapshot import CANONICAL_STATE_REPO_PATH  # noqa: E402
+from research_attempt_adapter import (  # noqa: E402
+    AttemptJournal,
+    FakeAttemptProvider,
+    FakeProviderBackend,
+    FakeSourceVerifier,
+    ResearchAttemptAdapter,
+)
+
+from research_core.canonical_snapshot import (  # noqa: E402
+    CANONICAL_STATE_REPO_PATH,
+    load_canonical_snapshot,
+)
 from research_core.attempt_contract import (  # noqa: E402
-    inactive_inbox_record,
     issue_attempt_settlement_transition,
     validate_attempt_result_envelope,
     validate_session_execution_intent,
@@ -39,7 +50,12 @@ from research_core.evidence_store import (  # noqa: E402
 )
 from research_core.json_support import (  # noqa: E402
     canonical_json_bytes,
+    loads_strict_json,
     loads_strict_json_object,
+)
+from research_core.mission_executive import (  # noqa: E402
+    commit_executive_epoch,
+    prepare_executive_epoch_record,
 )
 from research_core.mission_model import (  # noqa: E402
     MissionBundle,
@@ -47,7 +63,6 @@ from research_core.mission_model import (  # noqa: E402
     MissionStateTransitionCertificate,
     MissionTransitionKind,
     activate_planned_session,
-    apply_atomic_session_creation,
     append_workstation_attempt_reference,
     close_mission,
     fence_mission,
@@ -56,6 +71,10 @@ from research_core.mission_model import (  # noqa: E402
     settle_session_once,
     validate_atomic_session_creation,
     validate_mission_bundle,
+)
+from research_core.mission_runtime import (  # noqa: E402
+    BranchWorkSessionRequest,
+    plan_and_activate_branch_work_session,
 )
 from research_core.observability import (  # noqa: E402
     CaptureWorkspaceObserver,
@@ -70,6 +89,7 @@ from research_core.operator_views import (  # noqa: E402
     build_task_presentation_from_control_snapshot,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
+from research_core.research_projections import project_autonomous_context  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_schema import (  # noqa: E402
     REQUIRED_TABLES,
@@ -91,10 +111,16 @@ from research_core.workspace_store import (  # noqa: E402
     StaleWriterError,
     WorkspaceIntegrityError,
     WorkspaceStore,
+    _AUXILIARY_SPECS,
     _PreparedAuxiliary,
+    _REVISION_DIGEST_COLUMNS,
+    _ValidatedTransitionJournalRow,
     _attempt_auxiliary_projection,
     _issue_revision_command_authority,
-    validate_atomic_session_creation_against_research_control,
+    _load_canonical_hold_scope,
+    _load_current_mission_bundle_snapshot,
+    _row_digest,
+    _validated_persisted_closure_authority_at_write,
 )
 from research_core.workspace_recovery import TakeoverPermit  # noqa: E402
 from research_core.workspace_commands import (  # noqa: E402
@@ -105,15 +131,19 @@ from research_core.workspace_commands import (  # noqa: E402
     CommandTarget,
     prepare_alert_bundle,
     safe_alert_presentation,
-    validate_command_against_state,
     validate_operator_command,
 )
 from research_core_test_support import (  # noqa: E402
+    autonomous_loop_compose_store_context,
+    autonomous_loop_fake_provider_input_capability,
+    current_attempt_reservations,
+    current_single_attempt_policy,
     intent_document,
     mission_bundle_document,
+    mission_runtime_bootstrap_document,
     operator_command as operator_command_fixture,
     result_document,
-    session_and_context,
+    refresh_pair,
 )
 
 
@@ -147,6 +177,405 @@ class WorkspaceStoreTests(unittest.TestCase):
         self._command_preconditions = {}
         self._generic_command_sources = {}
         self._generic_latest_mission = None
+
+    def test_persisted_hold_scopes_require_exact_canonical_id_sequences(self) -> None:
+        invalid = {
+            "empty": [],
+            "blank": [""],
+            "whitespace": [" "],
+            "duplicate": ["scope:a", "scope:a"],
+            "unsorted": ["scope:b", "scope:a"],
+        }
+        for label, scope in invalid.items():
+            with self.subTest(label=label):
+                with self.assertRaises(WorkspaceIntegrityError):
+                    _load_canonical_hold_scope(
+                        canonical_json_bytes(scope).decode("utf-8"),
+                        label="persisted unresolved hold scope",
+                    )
+
+        candidate_scope = {"scope:a"}
+        disjoint = _load_canonical_hold_scope(
+            canonical_json_bytes(["scope:b"]).decode("utf-8"),
+            label="A2 hold scope",
+        )
+        intersecting = _load_canonical_hold_scope(
+            canonical_json_bytes(["scope:a", "scope:b"]).decode("utf-8"),
+            label="A2 hold scope",
+        )
+        self.assertFalse(candidate_scope.intersection(disjoint))
+        self.assertEqual(candidate_scope.intersection(intersecting), {"scope:a"})
+
+    def test_canonical_stage_journal_requires_revision_and_exact_row(self) -> None:
+        transaction_id = "canonical-txn:" + "a" * 64
+        timestamp = "2026-08-09T00:00:00Z"
+        spec = _AUXILIARY_SPECS[AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION]
+        transaction = {column: None for column in spec.columns}
+        transaction.update(
+            {
+                "transaction_id": transaction_id,
+                "decision_id": "decision.fixture",
+                "decision_digest": "a" * 64,
+                "case_id": "case.fixture",
+                "candidate_id": "candidate.fixture",
+                "candidate_revision": 1,
+                "candidate_digest": "b" * 64,
+                "mission_id": "mission.fixture",
+                "mission_close_transition_digest": "c" * 64,
+                "intent_json": "{}",
+                "intent_digest": hashlib.sha256(b"{}").hexdigest(),
+                "successor_json": "{}",
+                "successor_digest": hashlib.sha256(b"{}").hexdigest(),
+                "canonical_pre_digest": "d" * 64,
+                "canonical_post_digest": hashlib.sha256(b"{}").hexdigest(),
+                "lifecycle": "rebound",
+                "receipt_json": "{}",
+                "receipt_digest": hashlib.sha256(b"{}").hexdigest(),
+                "workspace_rebind_json": "{}",
+                "workspace_rebind_digest": hashlib.sha256(b"{}").hexdigest(),
+                "canonical_effect": "exact_authorized_delta",
+                "created_at": timestamp,
+                "updated_at": timestamp,
+            }
+        )
+        auxiliary = [
+            {
+                "table": AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION.value,
+                "primary_key": {"transaction_id": transaction_id},
+                "row_digest": _row_digest(
+                    AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION.value,
+                    transaction,
+                ),
+            }
+        ]
+        auxiliary_bytes = canonical_json_bytes(auxiliary)
+        before_record = {
+            "mission_id": "mission.fixture",
+            "revision": 1,
+            "lifecycle": "active",
+        }
+        after_record = {
+            "mission_id": "mission.fixture",
+            "revision": 1,
+            "lifecycle": "closed",
+        }
+        expected_changed_records = {
+            "mission:mission.fixture": (before_record, after_record)
+        }
+        changed_heads = ["mission:mission.fixture@2"]
+        advances_bytes = canonical_json_bytes([])
+        authorization_bytes = canonical_json_bytes({})
+        journal_body = {
+            "sequence_no": 1,
+            "project_id": self.store.project_id,
+            "project_commit_no": 1,
+            "command_id": "command.rebind.fixture",
+            "command_kind": "complete_admission_canonical_rebind",
+            "request_digest": "e" * 64,
+            "actor": "fixture",
+            "writer_epoch": 1,
+            "changed_heads": changed_heads,
+            "auxiliary_writes_digest": hashlib.sha256(auxiliary_bytes).hexdigest(),
+            "evidence_head_advances_digest": hashlib.sha256(advances_bytes).hexdigest(),
+            "authorization_digest": hashlib.sha256(authorization_bytes).hexdigest(),
+            "canonical_effect": "exact_authorized_delta",
+            "predecessor_digest": None,
+            "created_at": timestamp,
+        }
+        journal_digest = hashlib.sha256(
+            canonical_json_bytes(journal_body)
+        ).hexdigest()
+        journal = {
+            **journal_body,
+            "changed_heads_json": canonical_json_bytes(changed_heads).decode("utf-8"),
+            "auxiliary_writes_json": auxiliary_bytes.decode("utf-8"),
+            "authorization_json": authorization_bytes.decode("utf-8"),
+            "evidence_head_advances_json": advances_bytes.decode("utf-8"),
+            "digest_sha256": journal_digest,
+        }
+        commit = {
+            "project_id": self.store.project_id,
+            "root_digest": "f" * 64,
+            "canonical_authority_digest": "0" * 64,
+            "transition_head_digest": journal_digest,
+            "command_id": "command.rebind.fixture",
+        }
+        result_document = {
+            "result": {
+                "accepted": True,
+                "stage": "complete_admission_canonical_rebind",
+                "canonical_effect": "exact_authorized_delta",
+                "mathematical_effect": "none",
+                "strategy_effect": "none",
+            },
+            "project_commit": 1,
+            "root_digest": "f" * 64,
+            "transition_digest": journal_digest,
+            "changed_heads": changed_heads,
+            "auxiliary_writes_digest": hashlib.sha256(auxiliary_bytes).hexdigest(),
+            "evidence_head_advances_digest": hashlib.sha256(
+                advances_bytes
+            ).hexdigest(),
+            "auxiliary_write_count": 1,
+            "canonical_effect": "exact_authorized_delta",
+        }
+        result_bytes = canonical_json_bytes(result_document)
+        result = {
+            "request_digest": "e" * 64,
+            "writer_epoch": 1,
+            "project_commit_no": 1,
+            "result_json": result_bytes.decode("utf-8"),
+            "result_digest": hashlib.sha256(result_bytes).hexdigest(),
+        }
+
+        def revision_row(
+            *,
+            physical_revision: int,
+            payload: dict[str, object],
+            predecessor_revision: int | None,
+        ) -> dict[str, object]:
+            payload_bytes = canonical_json_bytes(payload)
+            values = {
+                "object_id": "mission.fixture",
+                "revision": physical_revision,
+                "payload_json": payload_bytes.decode("utf-8"),
+                "payload_digest": hashlib.sha256(payload_bytes).hexdigest(),
+                "predecessor_revision": predecessor_revision,
+                "created_actor": "fixture",
+                "created_session_id": None,
+                "created_evidence_id": None,
+                "authorization_json": "{}",
+                "terminal_history_json": "{}",
+                "created_at": timestamp,
+            }
+            return {
+                **values,
+                "row_digest": _row_digest("mission_revision", values),
+            }
+
+        revision_rows = {
+            ("mission.fixture", 1): revision_row(
+                physical_revision=1,
+                payload=before_record,
+                predecessor_revision=None,
+            ),
+            ("mission.fixture", 2): revision_row(
+                physical_revision=2,
+                payload=after_record,
+                predecessor_revision=1,
+            ),
+        }
+
+        class Rows(list):
+            def fetchone(self):
+                return self[0] if self else None
+
+        class Connection:
+            def execute(self, query, parameters):
+                if "FROM transition_journal" in query:
+                    return Rows([journal])
+                if "FROM mission_revision" in query:
+                    row = revision_rows.get(tuple(parameters))
+                    return Rows([] if row is None else [row])
+                if "FROM project_commit" in query:
+                    return Rows([commit])
+                if "FROM command_result" in query:
+                    return Rows([result])
+                raise AssertionError(query)
+
+        connection = Connection()
+        issued = self.store._admission_canonical_stage_journal(
+            connection,
+            row=transaction,
+            command_kind="complete_admission_canonical_rebind",
+            lifecycle="rebound",
+            receipt={},
+            rebind={},
+            canonical_effect="exact_authorized_delta",
+            expected_changed_records=expected_changed_records,
+        )
+        self.assertEqual(int(issued["project_commit_no"]), 1)
+
+        original_changed_heads_json = journal["changed_heads_json"]
+        journal["changed_heads_json"] = canonical_json_bytes(
+            ["branch:branch.fixture@2", *changed_heads]
+        ).decode("utf-8")
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "changed objects"):
+            self.store._admission_canonical_stage_journal(
+                connection,
+                row=transaction,
+                command_kind="complete_admission_canonical_rebind",
+                lifecycle="rebound",
+                receipt={},
+                rebind={},
+                canonical_effect="exact_authorized_delta",
+                expected_changed_records=expected_changed_records,
+            )
+        journal["changed_heads_json"] = canonical_json_bytes([]).decode("utf-8")
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "changed objects"):
+            self.store._admission_canonical_stage_journal(
+                connection,
+                row=transaction,
+                command_kind="complete_admission_canonical_rebind",
+                lifecycle="rebound",
+                receipt={},
+                rebind={},
+                canonical_effect="exact_authorized_delta",
+                expected_changed_records=expected_changed_records,
+            )
+        journal["changed_heads_json"] = canonical_json_bytes(
+            ["mission:mission.fixture@3"]
+        ).decode("utf-8")
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "does not prove"):
+            self.store._admission_canonical_stage_journal(
+                connection,
+                row=transaction,
+                command_kind="complete_admission_canonical_rebind",
+                lifecycle="rebound",
+                receipt={},
+                rebind={},
+                canonical_effect="exact_authorized_delta",
+                expected_changed_records=expected_changed_records,
+            )
+        journal["changed_heads_json"] = original_changed_heads_json
+        original_revision = revision_rows[("mission.fixture", 2)]
+        wrong_predecessor = dict(original_revision)
+        wrong_predecessor["predecessor_revision"] = 0
+        wrong_predecessor["row_digest"] = _row_digest(
+            "mission_revision",
+            {
+                column: wrong_predecessor[column]
+                for column in _REVISION_DIGEST_COLUMNS
+            },
+        )
+        revision_rows[("mission.fixture", 2)] = wrong_predecessor
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "does not prove"):
+            self.store._admission_canonical_stage_journal(
+                connection,
+                row=transaction,
+                command_kind="complete_admission_canonical_rebind",
+                lifecycle="rebound",
+                receipt={},
+                rebind={},
+                canonical_effect="exact_authorized_delta",
+                expected_changed_records=expected_changed_records,
+            )
+        revision_rows[("mission.fixture", 2)] = original_revision
+        with self.assertRaises(WorkspaceIntegrityError):
+            self.store._admission_canonical_stage_journal(
+                connection,
+                row=transaction,
+                command_kind="complete_admission_canonical_rebind",
+                lifecycle="rebound",
+                receipt={},
+                rebind={},
+                canonical_effect="exact_authorized_delta",
+                expected_changed_records={},
+            )
+        changed_close = dict(transaction)
+        changed_close["mission_close_transition_digest"] = "1" * 64
+        with self.assertRaises(WorkspaceIntegrityError):
+            self.store._admission_canonical_stage_journal(
+                connection,
+                row=changed_close,
+                command_kind="complete_admission_canonical_rebind",
+                lifecycle="rebound",
+                receipt={},
+                rebind={},
+                canonical_effect="exact_authorized_delta",
+                expected_changed_records=expected_changed_records,
+            )
+
+    def test_integrity_routes_mutable_canonical_transaction_through_stage_history(
+        self,
+    ) -> None:
+        transaction_id = "canonical-txn:" + "a" * 64
+        reference = {
+            "table": AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION.value,
+            "primary_key": {"transaction_id": transaction_id},
+            "row_digest": "b" * 64,
+        }
+
+        def journal(command_kind: str, *, references=(reference,)):
+            return _ValidatedTransitionJournalRow(
+                row={"command_kind": command_kind},  # type: ignore[arg-type]
+                changed_heads=(),
+                auxiliary_writes=tuple(references),
+                evidence_head_advances=(),
+            )
+
+        stages = (
+            journal("persist_admission_canonical_intent"),
+            journal("persist_admission_canonical_receipt"),
+            journal("complete_admission_canonical_rebind"),
+        )
+
+        class Connection:
+            def __init__(self, persisted_ids=(transaction_id,)):
+                self.persisted_ids = persisted_ids
+
+            def execute(self, query):
+                if "SELECT transaction_id FROM admission_canonical_transaction" in query:
+                    return [
+                        {"transaction_id": persisted_id}
+                        for persisted_id in self.persisted_ids
+                    ]
+                raise AssertionError(query)
+
+        issued = object()
+        for count, lifecycle in enumerate(("pending", "applied", "rebound"), start=1):
+            with self.subTest(lifecycle=lifecycle), patch.object(
+                self.store,
+                "_admission_canonical_transaction_record_from_connection",
+                return_value=issued,
+            ) as exact_validator:
+                validated = self.store._validated_admission_transactions_for_integrity(
+                    Connection(),  # type: ignore[arg-type]
+                    validated_journals=stages[:count],
+                )
+                self.assertIs(validated[transaction_id], issued)
+                exact_validator.assert_called_once_with(
+                    ANY,
+                    transaction_id=transaction_id,
+                    cas=None,
+                    auxiliary_specs=ANY,
+                    physical_closure_ids=None,
+                )
+
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "ambiguous"):
+            self.store._validated_admission_transactions_for_integrity(
+                Connection(),  # type: ignore[arg-type]
+                validated_journals=(journal("forged-stage-command"),),
+            )
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "ambiguous"):
+            self.store._validated_admission_transactions_for_integrity(
+                Connection(),  # type: ignore[arg-type]
+                validated_journals=(
+                    journal(
+                        "persist_admission_canonical_intent",
+                        references=(reference, {"table": "blob"}),
+                    ),
+                ),
+            )
+        malformed_reference = {
+            **reference,
+            "primary_key": {"transaction_id": ""},
+        }
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "identity"):
+            self.store._validated_admission_transactions_for_integrity(
+                Connection(),  # type: ignore[arg-type]
+                validated_journals=(
+                    journal(
+                        "persist_admission_canonical_intent",
+                        references=(malformed_reference,),
+                    ),
+                ),
+            )
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "journaled history"):
+            self.store._validated_admission_transactions_for_integrity(
+                Connection(persisted_ids=()),  # type: ignore[arg-type]
+                validated_journals=(stages[0],),
+            )
 
     def tearDown(self) -> None:
         self.assertEqual(self.canonical_path.read_bytes(), self.canonical_before)
@@ -187,21 +616,13 @@ class WorkspaceStoreTests(unittest.TestCase):
         *,
         expected_revision: int | None,
     ) -> tuple[RevisionWrite, ...]:
-        records = (
-            (IdentityKind.MISSION, "mission_id", bundle.document["missions"][0]),
-            (IdentityKind.BRANCH, "branch_id", bundle.document["branches"][0]),
-            (
-                IdentityKind.STRATEGY,
-                "strategy_id",
-                bundle.document["strategies"][0],
-            ),
-            (IdentityKind.CONTEXT, "context_id", bundle.document["contexts"][0]),
-            (IdentityKind.SESSION, "session_id", bundle.document["sessions"][0]),
-            (
-                IdentityKind.CANDIDATE,
-                "candidate_id",
-                bundle.document["candidates"][0],
-            ),
+        collections = (
+            (IdentityKind.MISSION, "missions", "mission_id"),
+            (IdentityKind.BRANCH, "branches", "branch_id"),
+            (IdentityKind.STRATEGY, "strategies", "strategy_id"),
+            (IdentityKind.CONTEXT, "contexts", "context_id"),
+            (IdentityKind.SESSION, "sessions", "session_id"),
+            (IdentityKind.CANDIDATE, "candidates", "candidate_id"),
         )
         return tuple(
             RevisionWrite(
@@ -210,7 +631,8 @@ class WorkspaceStoreTests(unittest.TestCase):
                 expected_revision=expected_revision,
                 authorization={"basis": "fixture-only"},
             )
-            for kind, identity_key, record in records
+            for kind, collection, identity_key in collections
+            for record in bundle.document[collection]
         )
 
     @staticmethod
@@ -275,9 +697,7 @@ class WorkspaceStoreTests(unittest.TestCase):
             for record in document[collection]:
                 record["project_id"] = self.store.project_id
         document["missions"][0]["control_revision"] = mission_control_revision
-        planned_digest = session_plan_digest(document["sessions"][0])
-        document["sessions"][0]["planned_session_digest"] = planned_digest
-        document["contexts"][0]["planned_session_digest"] = planned_digest
+        refresh_pair(document["sessions"][0], document["contexts"][0])
         validated = validate_mission_bundle(document)
         if not validated.ok or validated.value is None:
             raise AssertionError(validated.failure)
@@ -801,7 +1221,7 @@ class WorkspaceStoreTests(unittest.TestCase):
                 canonical_authority_root=REPO_ROOT,
             )
 
-    def _commit_verified_evidence(self):
+    def _commit_verified_evidence(self, *, append_followup_command: bool = False):
         cas = EvidenceCAS(self.paths)
         installed = cas.ingest_bytes(
             b"store-bound exact Evidence",
@@ -1022,6 +1442,8 @@ class WorkspaceStoreTests(unittest.TestCase):
             result={"accepted": True, "canonical_effect": "none"},
             **self._preconditions(),
         )
+        if append_followup_command:
+            self._write(lease, command_id="cmd-after-evidence")
         handle = self.store.issue_evidence_read_handle(
             cas=cas,
             closure_id=closure.closure_id,
@@ -1447,6 +1869,94 @@ class WorkspaceStoreTests(unittest.TestCase):
                 expected_project_commit=1,
             )
 
+    def test_warm_semantic_cache_cannot_mask_mission_snapshot_corruption(self) -> None:
+        lease = self._claim()
+        self._write(lease, command_id="cmd-warm-cache-snapshot")
+
+        def load_current() -> None:
+            connection = sqlite3.connect(self.paths.database)
+            connection.row_factory = sqlite3.Row
+            try:
+                _load_current_mission_bundle_snapshot(
+                    connection,
+                    project_id=self.store.project_id,
+                )
+            finally:
+                connection.close()
+
+        # This read ensures the exact valid Mission bytes are already warm.
+        load_current()
+        connection = sqlite3.connect(self.paths.database)
+        connection.row_factory = sqlite3.Row
+        try:
+            original_row = connection.execute(
+                "SELECT * FROM mission_bundle_snapshot"
+            ).fetchone()
+        finally:
+            connection.close()
+        assert original_row is not None
+        original = dict(original_row)
+        digest_columns = (
+            "project_commit_no",
+            "project_id",
+            "bundle_digest",
+            "bundle_json",
+            "source_kind",
+            "created_at",
+        )
+
+        def replace_snapshot(*, row_digest: str | None = None, **changes) -> None:
+            values = {column: original[column] for column in digest_columns}
+            values.update(changes)
+            exact_row_digest = row_digest or _row_digest(
+                "mission_bundle_snapshot", values
+            )
+            connection = sqlite3.connect(self.paths.database)
+            try:
+                connection.execute(
+                    "UPDATE mission_bundle_snapshot SET project_commit_no = ?, "
+                    "project_id = ?, bundle_digest = ?, bundle_json = ?, "
+                    "source_kind = ?, created_at = ?, row_digest = ?",
+                    tuple(values[column] for column in digest_columns)
+                    + (exact_row_digest,),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+        corruptions = (
+            (
+                "row",
+                {"row_digest": "0" * 64},
+                "full-row digest mismatch",
+            ),
+            (
+                "payload",
+                {"bundle_json": str(original["bundle_json"]) + " "},
+                "payload/project binding is invalid",
+            ),
+            (
+                "digest",
+                {"bundle_digest": "1" * 64},
+                "payload/project binding is invalid",
+            ),
+            (
+                "project",
+                {"project_id": "another-project"},
+                "payload/project binding is invalid",
+            ),
+        )
+        try:
+            for label, changes, message in corruptions:
+                with self.subTest(label=label):
+                    replace_snapshot(**changes)
+                    with self.assertRaisesRegex(WorkspaceIntegrityError, message):
+                        load_current()
+                    replace_snapshot()
+                    load_current()
+        finally:
+            replace_snapshot()
+
     def test_open_never_repairs_or_migrates_a_damaged_history(self) -> None:
         connection = sqlite3.connect(self.paths.database)
         try:
@@ -1561,7 +2071,17 @@ class WorkspaceStoreTests(unittest.TestCase):
         self,
     ) -> None:
         document = mission_bundle_document()
+        document["project_id"] = self.store.project_id
+        for collection in ("authorizations", "missions", "branches"):
+            for record in document[collection]:
+                record["project_id"] = self.store.project_id
+        document["sessions"][0]["project_id"] = self.store.project_id
+        document["contexts"][0]["project_id"] = self.store.project_id
         document["sessions"][0]["lifecycle"] = "planned"
+        document["sessions"][0]["candidate_revisions"] = []
+        document["sessions"][0]["explicit_no_candidate"] = True
+        document["candidates"] = []
+        refresh_pair(document["sessions"][0], document["contexts"][0])
         validated = validate_mission_bundle(document)
         self.assertTrue(validated.ok, validated.failure)
         planned = validated.value
@@ -1627,6 +2147,7 @@ class WorkspaceStoreTests(unittest.TestCase):
         )
         forged_authority_after = forged_authority_after_result.value
         assert forged_authority_after is not None
+        control_snapshot = self.store.read_research_control_snapshot()
         forged_authority_issue = issue_mission_state_transition(
             forged_authority_before,
             forged_authority_after,
@@ -1634,40 +2155,18 @@ class WorkspaceStoreTests(unittest.TestCase):
             parameters={
                 "session_id": "session.1",
                 "expected_session_revision": 1,
-            },
-        )
-        self.assertTrue(forged_authority_issue.ok, forged_authority_issue.failure)
-        forged_authority_certificate = forged_authority_issue.value
-        assert forged_authority_certificate is not None
-        with self.assertRaises(StaleCommandError):
-            self._apply_authorized(
-                family=RevisionCommandFamily.MISSION,
-                source=forged_authority_certificate,
-                lease=lease,
-                command_id="cmd-mission-forged-authorization",
-                actor="coordinator",
-                command_kind="mission_state_transition",
-                request={
-                    "transition_digest": (
-                        forged_authority_certificate.transition_sha256
-                    ),
-                    "before_mission_sha256": (
-                        forged_authority_certificate.before_mission.digest_sha256
-                    ),
-                    "after_mission_sha256": (
-                        forged_authority_certificate.after_mission.digest_sha256
-                    ),
-                    "transition_kind": (
-                        forged_authority_certificate.transition_kind.value
-                    ),
-                },
-                writes=self._mission_projection_writes(
-                    forged_authority_after,
-                    expected_revision=1,
+                "research_control_snapshot_sha256": control_snapshot.digest_sha256,
+                "research_control_projection_sha256": (
+                    control_snapshot.projection.digest_sha256
                 ),
-                result={"accepted": True, "canonical_effect": "none"},
-                **self._preconditions(),
-            )
+            },
+            research_control_snapshot=control_snapshot,
+        )
+        self.assertFalse(forged_authority_issue.ok)
+        self.assertEqual(
+            forged_authority_issue.failure.code,
+            "research_control_binding_stale",
+        )
 
         activated_result = activate_planned_session(
             planned,
@@ -1684,7 +2183,12 @@ class WorkspaceStoreTests(unittest.TestCase):
             parameters={
                 "session_id": "session.1",
                 "expected_session_revision": 1,
+                "research_control_snapshot_sha256": control_snapshot.digest_sha256,
+                "research_control_projection_sha256": (
+                    control_snapshot.projection.digest_sha256
+                ),
             },
+            research_control_snapshot=control_snapshot,
         )
         self.assertTrue(issued.ok, issued.failure)
         certificate = issued.value
@@ -1957,186 +2461,160 @@ class WorkspaceStoreTests(unittest.TestCase):
         self.assertTrue(replay.replayed)
 
     def test_parallel_ceiling_reservations_have_one_atomic_winner(self) -> None:
-        base_document = mission_bundle_document()
-        base_document["project_id"] = self.store.project_id
-        for collection in ("authorizations", "missions", "branches"):
-            for record in base_document[collection]:
-                record["project_id"] = self.store.project_id
+        loaded = load_canonical_snapshot(REPO_ROOT)
+        self.assertTrue(loaded.ok, loaded.failure)
+        assert loaded.value is not None
+        canonical = loaded.value
+        projected = project_autonomous_context(canonical)
+        self.assertTrue(projected.ok, projected.failure)
+        assert projected.value is not None
+        paths = WorkspacePaths.from_root(
+            Path(self.temporary.name) / "parallel-mission-runtime"
+        )
+        store = WorkspaceStore.initialize_mission_runtime(
+            paths,
+            project_id="project.rh",
+            canonical_snapshot=canonical,
+            actor="parallel-ceiling-test",
+        )
+        metadata = store.read_metadata()
+        lease = store.claim_writer(
+            owner="parallel-ceiling-test",
+            creation_basis="public-create-race",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+        )
+        base_document = mission_runtime_bootstrap_document()
         base_document["contexts"] = []
         base_document["sessions"] = []
         base_document["reservations"] = []
-        base_result = validate_mission_bundle(base_document)
-        self.assertTrue(base_result.ok, base_result.failure)
-        base = base_result.value
-        assert base is not None
-
-        def projection(bundle, *, new_ids=()):
-            new_ids = set(new_ids)
-            records = (
-                (IdentityKind.MISSION, "missions", "mission_id"),
-                (IdentityKind.BRANCH, "branches", "branch_id"),
-                (IdentityKind.STRATEGY, "strategies", "strategy_id"),
-                (IdentityKind.CONTEXT, "contexts", "context_id"),
-                (IdentityKind.SESSION, "sessions", "session_id"),
-                (IdentityKind.CANDIDATE, "candidates", "candidate_id"),
-            )
-            return tuple(
-                RevisionWrite(
-                    TypedWorkspaceId(kind, str(record[identity_key])),
-                    record,
-                    expected_revision=(
-                        None if str(record[identity_key]) in new_ids else 1
-                    ),
-                    authorization={"basis": "parallel-ceiling-fixture"},
-                )
-                for kind, collection, identity_key in records
-                for record in bundle.document[collection]
-            )
-
-        lease = self._claim()
-        self._apply_authorized(
-            family=RevisionCommandFamily.MISSION,
-            source=base,
+        validated = validate_mission_bundle(base_document)
+        self.assertTrue(validated.ok, validated.failure)
+        assert validated.value is not None
+        metadata = store.read_metadata()
+        store.persist_mission_runtime_bundle(
+            validated.value,
             lease=lease,
-            command_id="cmd-ceiling-base",
-            actor="coordinator",
-            command_kind="persist_validated_inactive_topology",
-            request={"bundle_digest": base.digest_sha256},
-            writes=tuple(
-                RevisionWrite(
-                    TypedWorkspaceId(kind, str(record[identity_key])),
-                    record,
-                    expected_revision=None,
-                    authorization={"basis": "parallel-ceiling-fixture"},
-                )
-                for kind, collection, identity_key in (
-                    (IdentityKind.MISSION, "missions", "mission_id"),
-                    (IdentityKind.BRANCH, "branches", "branch_id"),
-                    (IdentityKind.STRATEGY, "strategies", "strategy_id"),
-                    (IdentityKind.CANDIDATE, "candidates", "candidate_id"),
-                )
-                for record in base.document[collection]
+            command_id="parallel-ceiling.bootstrap",
+            actor="parallel-ceiling-test",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
             ),
-            auxiliary_writes=(),
-            result={"accepted": True, "canonical_effect": "none"},
-            **self._preconditions(),
         )
-        preconditions = self._preconditions()
+        cas = EvidenceCAS(store.paths)
+        epoch = prepare_executive_epoch_record(
+            store,
+            cas=cas,
+            mission_id="mission.1",
+            executive_epoch_id="epoch.parallel-ceiling.1",
+            objective="Test atomic reservation-ceiling enforcement.",
+            non_goals=("Do not produce mathematical conclusions.",),
+            resource_limits={
+                "token_budget": 100_000,
+                "elapsed_time_seconds": 7_200,
+                "native_subagent_concurrency": 3,
+                "formal_attempt_limit": 2,
+                "remote_compute_job_limit": 0,
+                "allowed_network_scopes": [],
+                "allowed_filesystem_scopes": ["disposable_workspace"],
+                "allowed_effects": ["noncanonical_research_state"],
+            },
+            validation_criteria=("Exactly one competing reservation wins.",),
+            stopping_conditions=("Stop after the atomic race is observed.",),
+            goal_thread_id="goal-thread:parallel-ceiling",
+            opening_disposition="initial",
+            strategy_id="strategy.theta.1",
+            opened_at="2026-08-12T04:00:00Z",
+        )
+        committed_epoch = commit_executive_epoch(
+            store,
+            cas=cas,
+            record=epoch,
+            lease=lease,
+            command_id="parallel-ceiling.open-epoch",
+            actor="parallel-ceiling-test",
+        )
+        self.assertIsNotNone(committed_epoch.authority)
+        backend = FakeProviderBackend()
+        provider = FakeAttemptProvider(
+            backend,
+            input_capability=autonomous_loop_fake_provider_input_capability(),
+        )
+        adapter = ResearchAttemptAdapter(
+            AttemptJournal(Path(self.temporary.name) / "parallel-attempts.sqlite"),
+            [provider],
+            source_verifier=FakeSourceVerifier(),
+        )
 
+        class CapturedCreate(RuntimeError):
+            pass
+
+        real_apply = store.apply_mission_state_transition
         commands = []
+
+        def capture_create(certificate, **kwargs):
+            if (
+                certificate.transition_kind
+                is MissionTransitionKind.CREATE_PLANNED_SESSION
+            ):
+                commands.append((certificate, kwargs))
+                raise CapturedCreate()
+            return real_apply(certificate, **kwargs)
+
         for suffix in ("a", "b"):
-            session, context = session_and_context()
-            session["project_id"] = self.store.project_id
-            context["project_id"] = self.store.project_id
-            session.update(
-                {
-                    "session_id": f"session.{suffix}",
-                    "context_id": f"context.{suffix}",
-                    "lifecycle": "planned",
-                }
-            )
-            context["context_id"] = f"context.{suffix}"
-            session["planned_session_digest"] = session_plan_digest(session)
-            context["planned_session_digest"] = session["planned_session_digest"]
-            creation_payload = {
-                "context": context,
-                "session": session,
-                "reservation": {
-                    "reservation_id": f"reservation.memory.{suffix}",
-                    "session_id": session["session_id"],
-                    "resource_kind": "memory_mb",
-                    "amount": 16384,
-                    "status": "reserved",
-                    "attempt_id": None,
-                },
-            }
-            creation_result = validate_atomic_session_creation(
-                creation_payload, existing=base
-            )
-            self.assertTrue(creation_result.ok, creation_result.failure)
-            after_result = apply_atomic_session_creation(
-                base, creation_result.value
-            )
-            self.assertTrue(after_result.ok, after_result.failure)
-            after = after_result.value
-            control_snapshot = self.store.read_research_control_snapshot()
-            control_bound = validate_atomic_session_creation_against_research_control(
-                creation_payload,
-                existing=base,
-                control_snapshot=control_snapshot,
-            )
-            self.assertTrue(control_bound.ok, control_bound.failure)
-            issued = issue_mission_state_transition(
-                base,
-                after,
-                transition_kind=MissionTransitionKind.CREATE_PLANNED_SESSION,
-                parameters={
-                    "creation": creation_payload,
-                    "research_control_snapshot_sha256": control_snapshot.digest_sha256,
-                    "research_control_projection_sha256": (
-                        control_snapshot.projection.digest_sha256
-                    ),
-                },
-                research_control_snapshot=control_snapshot,
-            )
-            self.assertTrue(issued.ok, issued.failure)
-            certificate = issued.value
-            command_id = f"cmd-ceiling-{suffix}"
-            request = {
-                "transition_digest": certificate.transition_sha256,
-                "before_mission_sha256": base.digest_sha256,
-                "after_mission_sha256": after.digest_sha256,
-                "transition_kind": certificate.transition_kind.value,
-            }
-            auxiliary = (
-                AuxiliaryWrite(
-                    AuxiliaryTable.RESERVATION,
-                    {
-                        "reservation_id": f"reservation.memory.{suffix}",
-                        "mission_id": "mission.1",
-                        "mission_revision": 1,
-                        "session_id": f"session.{suffix}",
-                        "ceiling_json": {
-                            "resource_kind": "memory_mb",
-                            "amount": 16384,
-                        },
-                        "lifecycle": "reserved",
-                        "command_id": command_id,
-                    },
+            composed = autonomous_loop_compose_store_context(
+                store=store,
+                canonical_snapshot=canonical,
+                projections=projected.value,
+                topology="branch_work",
+                session_id=f"session.{suffix}",
+                context_id=f"context.{suffix}",
+                semantic_output_kind="research_synthesis_outcome",
+                strategy_id="strategy.theta.1",
+                program_revision="program.theta@1",
+                provider_input_capability=provider.input_capability(
+                    "fake-provider.v1",
+                    "fake-model.v1",
                 ),
+                repo_root=REPO_ROOT,
             )
-            envelope = dict(
-                command_id=command_id,
-                actor="coordinator",
-                command_kind="mission_state_transition",
-                request=request,
-                writes=projection(
-                    after,
-                    new_ids=(f"session.{suffix}", f"context.{suffix}"),
-                ),
-                auxiliary_writes=auxiliary,
-                result={"accepted": True, "canonical_effect": "none"},
-                **preconditions,
+            reservations = current_attempt_reservations(
+                identity_prefix=f"reservation.{suffix}",
+                memory_mb=16384,
             )
-            authority = _issue_revision_command_authority(
-                family=RevisionCommandFamily.MISSION,
-                source=certificate,
-                project_id=self.store.project_id,
-                root_identity=self.store.paths.root_identity,
-                **envelope,
+            request = BranchWorkSessionRequest(
+                composed_context=composed,
+                resource_reservations=reservations,
+                attempt_policy=current_single_attempt_policy(),
             )
-            commands.append((authority, envelope))
+            with patch.object(
+                store,
+                "apply_mission_state_transition",
+                side_effect=capture_create,
+            ):
+                with self.assertRaises(CapturedCreate):
+                    plan_and_activate_branch_work_session(
+                        store,
+                        adapter=adapter,
+                        lease=lease,
+                        canonical_snapshot=canonical,
+                        projections=projected.value,
+                        request=request,
+                        actor="parallel-ceiling-test",
+                    )
+        self.assertEqual(len(commands), 2)
 
         barrier = threading.Barrier(2)
 
         def submit(item):
-            authority, envelope = item
+            certificate, kwargs = item
             barrier.wait(timeout=5)
-            return self.store.apply_revision_command(
-                lease=lease,
-                command_authority=authority,
-                **envelope,
-            )
+            return real_apply(certificate, **kwargs)
 
         outcomes = []
         failures = []
@@ -2144,70 +2622,63 @@ class WorkspaceStoreTests(unittest.TestCase):
             futures = [executor.submit(submit, item) for item in commands]
             for future in futures:
                 try:
-                    outcomes.append(future.result(timeout=15))
+                    outcomes.append(future.result(timeout=30))
                 except StaleCommandError as exc:
                     failures.append(exc)
         self.assertEqual(len(outcomes), 1)
         self.assertEqual(len(failures), 1)
-        with self.store.snapshot_connection() as connection:
+        with store.snapshot_connection() as connection:
             reserved = tuple(
                 connection.execute(
-                    "SELECT session_id, ceiling_json FROM reservation"
+                    "SELECT reservation_id, session_id, ceiling_json FROM reservation"
                 )
             )
-        self.assertEqual(len(reserved), 1)
-        self.assertEqual(
-            loads_strict_json_object(str(reserved[0]["ceiling_json"]))["amount"],
-            16384,
+        expected_vector = current_attempt_reservations(
+            identity_prefix="reservation.expected",
+            memory_mb=16384,
         )
-        self.assertIn(str(reserved[0]["session_id"]), {"session.a", "session.b"})
+        self.assertEqual(len(reserved), len(expected_vector))
+        winner_sessions = {str(row["session_id"]) for row in reserved}
+        self.assertEqual(len(winner_sessions), 1)
+        winner_session = next(iter(winner_sessions))
+        self.assertIn(winner_session, {"session.a", "session.b"})
+        winner_suffix = winner_session.removeprefix("session.")
+        self.assertEqual(
+            {str(row["reservation_id"]) for row in reserved},
+            {
+                reservation_id
+                for _kind, reservation_id, _amount in current_attempt_reservations(
+                    identity_prefix=f"reservation.{winner_suffix}",
+                    memory_mb=16384,
+                )
+            },
+        )
+        self.assertEqual(
+            {
+                ceiling["resource_kind"]: ceiling["amount"]
+                for ceiling in (
+                    loads_strict_json_object(str(row["ceiling_json"]))
+                    for row in reserved
+                )
+            },
+            {kind: amount for kind, _reservation_id, amount in expected_vector},
+        )
 
         winner = outcomes[0]
-        winner_authority = next(
-            authority
-            for authority, envelope in commands
-            if envelope["command_id"] == winner.command_id
+        loser_certificate = next(
+            certificate
+            for certificate, kwargs in commands
+            if kwargs["command_id"] != winner.command_id
         )
-        assert winner_authority.mission_snapshot_after_json is not None
-        winner_bundle_result = validate_mission_bundle(
-            loads_strict_json_object(winner_authority.mission_snapshot_after_json)
-        )
-        self.assertTrue(winner_bundle_result.ok, winner_bundle_result.failure)
-        winner_bundle = winner_bundle_result.value
-        assert winner_bundle is not None
-        loser_suffix = "b" if str(reserved[0]["session_id"]) == "session.a" else "a"
-        loser_session, loser_context = session_and_context()
-        loser_session.update(
-            {
-                "session_id": f"session.{loser_suffix}",
-                "context_id": f"context.{loser_suffix}",
-                "lifecycle": "planned",
-            }
-        )
-        loser_context["context_id"] = f"context.{loser_suffix}"
-        loser_session["planned_session_digest"] = session_plan_digest(loser_session)
-        loser_context["planned_session_digest"] = loser_session[
-            "planned_session_digest"
-        ]
+        winner_bundle = store.read_mission_runtime_snapshot().mission_bundle
         rebased_loser = validate_atomic_session_creation(
-            {
-                "context": loser_context,
-                "session": loser_session,
-                "reservation": {
-                    "reservation_id": f"reservation.memory.{loser_suffix}",
-                    "session_id": loser_session["session_id"],
-                    "resource_kind": "memory_mb",
-                    "amount": 16384,
-                    "status": "reserved",
-                    "attempt_id": None,
-                },
-            },
+            deep_thaw(loser_certificate.parameters["creation"]),
             existing=winner_bundle,
         )
         self.assertFalse(rebased_loser.ok)
         assert rebased_loser.failure is not None
         self.assertEqual(rebased_loser.failure.code, "mission_accounting_invalid")
-        self.store.verify_integrity()
+        store.verify_integrity()
 
     def test_ordinary_evidence_read_requires_store_committed_verified_closure(self) -> None:
         cas = EvidenceCAS(self.paths)
@@ -2272,6 +2743,7 @@ class WorkspaceStoreTests(unittest.TestCase):
             ),
             b"store-bound exact Evidence",
         )
+
         with self.assertRaises(EvidenceStoreError) as missing_authorization:
             cas.read_bytes(handle, store=self.store)
         self.assertEqual(
@@ -2407,6 +2879,127 @@ class WorkspaceStoreTests(unittest.TestCase):
         self.assertEqual(
             fake_subclass_error.exception.code,
             "workspace_store_required",
+        )
+
+    def test_closure_origin_is_exact_and_chain_anchored(self) -> None:
+        cas, _installed, _committed, _evidence, closure, _handle = (
+            self._commit_verified_evidence(append_followup_command=True)
+        )
+        with closing(sqlite3.connect(self.paths.database)) as connection:
+            with connection:
+                journal = connection.execute(
+                    "SELECT project_commit_no, auxiliary_writes_json, "
+                    "auxiliary_writes_digest FROM transition_journal "
+                    "WHERE command_id = 'cmd-commit-evidence'"
+                ).fetchone()
+                assert journal is not None
+                origin_commit = connection.execute(
+                    "SELECT canonical_authority_digest FROM project_commit "
+                    "WHERE commit_no = ?",
+                    (int(journal[0]),),
+                ).fetchone()
+                assert origin_commit is not None
+
+        persisted = self.store.load_verified_closure_bundle(
+            cas=cas,
+            closure_id=closure.closure_id,
+        )
+        self.assertEqual(
+            persisted.manifest.manifest_sha256,
+            closure.manifest_sha256,
+        )
+        with self.store.snapshot_connection() as connection:
+            authority_at_write = _validated_persisted_closure_authority_at_write(
+                connection,
+                closure_id=closure.closure_id,
+            )
+        self.assertEqual(authority_at_write.closure_digest, closure.manifest_sha256)
+        self.assertEqual(authority_at_write.project_commit_no, int(journal[0]))
+        self.assertEqual(authority_at_write.command_id, "cmd-commit-evidence")
+        self.assertEqual(authority_at_write.canonical_effect, "none")
+        self.assertEqual(self.store.verify_integrity().current_project_commit, 2)
+
+        with closing(sqlite3.connect(self.paths.database)) as connection:
+            with connection:
+                connection.execute(
+                    "UPDATE project_commit SET canonical_authority_digest = ? "
+                    "WHERE commit_no = ?",
+                    ("f" * 64, int(journal[0])),
+                )
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "ordinary project commit changed canonical authority",
+        ):
+            self.store.verify_integrity()
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "authority-at-write",
+        ):
+            self.store.load_verified_closure_bundle(
+                cas=cas,
+                closure_id=closure.closure_id,
+            )
+        with self.store.snapshot_connection() as connection:
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "authority-at-write",
+            ):
+                _validated_persisted_closure_authority_at_write(
+                    connection,
+                    closure_id=closure.closure_id,
+                )
+
+        with closing(sqlite3.connect(self.paths.database)) as connection:
+            with connection:
+                connection.execute(
+                    "UPDATE project_commit SET canonical_authority_digest = ? "
+                    "WHERE commit_no = ?",
+                    (origin_commit[0], int(journal[0])),
+                )
+                auxiliary = loads_strict_json(str(journal[1]))
+                closure_reference = next(
+                    item
+                    for item in auxiliary
+                    if item["table"] == "closure_manifest"
+                    and item["primary_key"] == {"closure_id": closure.closure_id}
+                )
+                closure_reference["row_digest"] = "f" * 64
+                connection.execute(
+                    "UPDATE transition_journal SET auxiliary_writes_json = ? "
+                    "WHERE command_id = 'cmd-commit-evidence'",
+                    (canonical_json_bytes(auxiliary).decode("utf-8"),),
+                )
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "transition journal",
+        ):
+            self.store.load_verified_closure_bundle(
+                cas=cas,
+                closure_id=closure.closure_id,
+            )
+        with self.store.snapshot_connection() as connection:
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "transition journal",
+            ):
+                _validated_persisted_closure_authority_at_write(
+                    connection,
+                    closure_id=closure.closure_id,
+                )
+
+        with closing(sqlite3.connect(self.paths.database)) as connection:
+            with connection:
+                connection.execute(
+                    "UPDATE transition_journal SET auxiliary_writes_json = ?, "
+                    "auxiliary_writes_digest = ? WHERE command_id = 'cmd-commit-evidence'",
+                    (journal[1], journal[2]),
+                )
+        self.assertEqual(
+            self.store.load_verified_closure_bundle(
+                cas=cas,
+                closure_id=closure.closure_id,
+            ).manifest.manifest_sha256,
+            closure.manifest_sha256,
         )
 
     def test_evidence_read_handle_rejects_missing_cas_bytes(self) -> None:
@@ -2770,7 +3363,7 @@ class WorkspaceStoreTests(unittest.TestCase):
             snapshot.holds,
         )
 
-    def test_persisted_operator_state_controls_acknowledgement_and_resolution(self) -> None:
+    def test_persisted_operator_acknowledgement_cannot_resolve_a1(self) -> None:
         lease = self._claim()
         bundle = prepare_alert_bundle(
             AlertEvent(
@@ -2942,89 +3535,9 @@ class WorkspaceStoreTests(unittest.TestCase):
                 **self._preconditions(),
             )
 
-        hold_target = CommandTarget("hold", bundle.hold.hold_id, 1)
-        resolution_capability, _ = self._operator_capability(target=hold_target)
-        valid_payload = dict(
-            operator_command_fixture(CommandKind.RESOLVE_A1_HOLD).payload
-        )
-        valid_payload["target_scope"] = ["candidate:stored"]
-        valid_command = self._bound_operator_command(
-            CommandKind.RESOLVE_A1_HOLD,
-            capability=resolution_capability,
-            command_id="command:resolve-a1:stored",
-            target=hold_target,
-            payload=valid_payload,
-        )
-        unbound_validation = validate_command_against_state(
-            valid_command,
-            state=resolution_capability.state,
-        )
-        self.assertTrue(unbound_validation.accepted)
-        self.assertIsNone(unbound_validation.operator_capability_digest)
-        with self.assertRaisesRegex(
-            TypeError,
-            "command/validation/capability tuple",
-        ):
-            _issue_revision_command_authority(
-                family=RevisionCommandFamily.OPERATOR,
-                source=(valid_command, unbound_validation),
-                project_id=self.store.project_id,
-                root_identity=self.paths.root_identity,
-                command_id=valid_command.command_id,
-                actor=valid_command.principal.principal_id,
-                command_kind=valid_command.kind.value,
-                request=valid_command.to_mapping(),
-                writes=(),
-                auxiliary_writes=(),
-                result={"accepted": True, "canonical_effect": "none"},
-                authorization=deep_thaw(
-                    resolution_capability.state.current_authorization
-                ),
-                **self._preconditions(),
-            )
-        self.assertEqual(self.store.read_operator_control_snapshot().resolutions, ())
-        valid_validation = validate_operator_command(
-            valid_command,
-            capability=resolution_capability,
-        )
-        self.assertTrue(valid_validation.accepted)
-        self._apply_authorized(
-            family=RevisionCommandFamily.OPERATOR,
-            source=(valid_command, valid_validation, resolution_capability),
-            lease=lease,
-            command_id=valid_command.command_id,
-            actor=valid_command.principal.principal_id,
-            command_kind=valid_command.kind.value,
-            request=valid_command.to_mapping(),
-            writes=(),
-            auxiliary_writes=(
-                AuxiliaryWrite(
-                    AuxiliaryTable.HOLD_RESOLUTION,
-                    {
-                        "resolution_id": f"resolution:{valid_command.command_id}",
-                        "hold_id": valid_validation.resolved_hold_id,
-                        "authorization_json": {
-                            "command_request_digest": valid_command.request_digest,
-                            "principal_id": valid_command.principal.principal_id,
-                        },
-                        "resolution_json": {
-                            "reason_code": valid_validation.reason_code,
-                            "remaining_hold_ids": list(
-                                valid_validation.remaining_hold_ids
-                            ),
-                        },
-                    },
-                ),
-            ),
-            result={"accepted": True, "canonical_effect": "none"},
-            authorization=deep_thaw(
-                resolution_capability.state.current_authorization
-            ),
-            **self._preconditions(),
-        )
-        resolved = self.store.read_operator_control_snapshot()
-        self.assertTrue(resolved.holds[0]["resolved"])
-        self.assertEqual(len(resolved.resolutions), 1)
+        still_held = self.store.read_operator_control_snapshot()
+        self.assertFalse(still_held.holds[0]["resolved"])
+        self.assertEqual(still_held.resolutions, ())
 
     def test_operator_capability_binds_outer_envelope_and_stales_after_commit(self) -> None:
         lease = self._claim()
@@ -3378,72 +3891,6 @@ class WorkspaceStoreTests(unittest.TestCase):
         self.assertEqual(snapshot.acknowledgements, ())
         self.assertEqual(snapshot.holds, ())
 
-    def test_persisted_a2_omitted_from_caller_state_still_blocks_a1_resolution(self) -> None:
-        lease = self._claim()
-        for alert_class, summary_code, trigger_digest in (
-            (
-                AlertClass.A1,
-                AlertSummaryCode.CANDIDATE_REVIEW_REQUIRED,
-                "a" * 64,
-            ),
-            (
-                AlertClass.A2,
-                AlertSummaryCode.INTEGRITY_RECONCILIATION_REQUIRED,
-                "b" * 64,
-            ),
-        ):
-            bundle = prepare_alert_bundle(
-                AlertEvent(
-                    alert_id=f"alert:{alert_class.value}:item",
-                    alert_class=alert_class,
-                    project_id=self.store.project_id,
-                    trigger_digest=trigger_digest,
-                    scope=("candidate:C1",),
-                    summary_code=summary_code,
-                    closure_digest="a" * 64,
-                )
-            )
-            self._apply_authorized(
-                family=RevisionCommandFamily.OPERATOR,
-                source=bundle,
-                lease=lease,
-                command_id=f"command:persist-alert:{alert_class.value}",
-                actor="coordinator",
-                command_kind="persist_alert_bundle",
-                request={
-                    "alert_bundle_digest": hashlib.sha256(
-                        canonical_json_bytes(bundle.to_mapping())
-                    ).hexdigest()
-                },
-                writes=(),
-                auxiliary_writes=self._alert_bundle_auxiliary_writes(bundle),
-                result={"accepted": True, "canonical_effect": "none"},
-                **self._preconditions(),
-            )
-        self._persist_operator_mission(lease)
-        hold_target = CommandTarget("hold", "hold:alert:A1:item", 1)
-        capability, _ = self._operator_capability(target=hold_target)
-        command = self._bound_operator_command(
-            CommandKind.RESOLVE_A1_HOLD,
-            capability=capability,
-            command_id="command:resolve-a1:omitted-a2",
-            target=hold_target,
-        )
-        validation = validate_operator_command(
-            command,
-            capability=capability,
-        )
-        self.assertFalse(validation.accepted)
-        self.assertEqual(validation.reason_code, "a2_contamination_precedence")
-        self.assertEqual(
-            set(validation.remaining_hold_ids),
-            {"hold:alert:A1:item", "hold:alert:A2:item"},
-        )
-        snapshot = self.store.read_operator_control_snapshot()
-        self.assertEqual(snapshot.resolutions, ())
-        self.assertEqual(len(snapshot.holds), 2)
-        self.assertTrue(all(not hold["resolved"] for hold in snapshot.holds))
-
     def test_operator_control_read_is_one_pinned_sqlite_snapshot(self) -> None:
         class InterleavingStore(WorkspaceStore):
             injected = False
@@ -3562,7 +4009,10 @@ class WorkspaceStoreTests(unittest.TestCase):
             connection.commit()
         finally:
             connection.close()
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "writer epoch row digest"):
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "writer epoch chain is not contiguous",
+        ):
             other.verify_integrity()
 
     def test_complete_command_envelope_is_idempotency_bound(self) -> None:
@@ -3697,88 +4147,13 @@ class WorkspaceStoreTests(unittest.TestCase):
         )
         self.assertTrue(transition_result.ok, transition_result.failure)
         transition = transition_result.value
-        reference = settled.value.document["attempt_references"][0]
-        settlement = settled.value.document["settlements"][0]
-        mission = settled.value.document["missions"][0]
-        inbox = inactive_inbox_record(attempt)
         command_id = "command.authority-test"
         rows = [
-            AuxiliaryWrite(
-                AuxiliaryTable.OUTBOX_INTENT,
-                {
-                    "intent_id": intent.document["intent_id"],
-                    "session_id": intent.document["session_id"],
-                    "session_revision": intent.document["session_revision"],
-                    "envelope_digest": intent.digest_sha256,
-                    "envelope_json": deep_thaw(intent.document),
-                    "lifecycle": "inactive",
-                },
-            ),
-            AuxiliaryWrite(
-                AuxiliaryTable.ATTEMPT_REFERENCE,
-                {
-                    "attempt_id": reference["attempt_id"],
-                    "session_id": reference["session_id"],
-                    "session_revision": reference["session_revision"],
-                    "intent_digest": reference["intent_sha256"],
-                    "result_digest": reference["result_envelope_sha256"],
-                    "observed_lifecycle": reference["observed_lifecycle"],
-                    "settlement_state": attempt.document["settlement_state"],
-                    "unknown_effect": False,
-                },
-            ),
-            *(
-                AuxiliaryWrite(
-                    AuxiliaryTable.RESERVATION,
-                    {
-                        "reservation_id": reservation["reservation_id"],
-                        "mission_id": mission["mission_id"],
-                        "mission_revision": mission["revision"],
-                        "session_id": reservation["session_id"],
-                        "ceiling_json": {
-                            "resource_kind": reservation["resource_kind"],
-                            "amount": reservation["amount"],
-                        },
-                        "lifecycle": reservation["status"],
-                        "command_id": command_id,
-                    },
-                )
-                for reservation in settled.value.document["reservations"]
-            ),
-            AuxiliaryWrite(
-                AuxiliaryTable.INBOX_RECEIPT,
-                {
-                    "receipt_id": inbox.record_id,
-                    "attempt_id": attempt.document["attempt_id"],
-                    "envelope_digest": attempt.digest_sha256,
-                    "envelope_json": deep_thaw(attempt.document),
-                    "lifecycle": "inactive",
-                },
-            ),
-            AuxiliaryWrite(
-                AuxiliaryTable.SESSION_SETTLEMENT,
-                {
-                    "settlement_id": settlement["settlement_id"],
-                    "session_id": settlement["session_id"],
-                    "session_revision": settlement["session_revision"],
-                    "attempt_references_json": [settlement["attempt_id"]],
-                    "charge_basis_json": {
-                        "reservation_ids": list(settlement["reservation_ids"])
-                    },
-                    "release_conversion_json": {
-                        key: deep_thaw(value)
-                        for key, value in settlement.items()
-                        if key
-                        not in {
-                            "settlement_id",
-                            "session_id",
-                            "session_revision",
-                            "reservation_ids",
-                        }
-                    },
-                    "command_id": command_id,
-                },
-            ),
+            AuxiliaryWrite(table, values)
+            for (table, _identity), values in _attempt_auxiliary_projection(
+                transition,
+                command_id=command_id,
+            ).items()
         ]
         envelope = {
             "project_id": self.store.project_id,
@@ -3818,10 +4193,15 @@ class WorkspaceStoreTests(unittest.TestCase):
             **envelope,
         )
 
+        reference_index = next(
+            index
+            for index, row in enumerate(rows)
+            if row.table is AuxiliaryTable.ATTEMPT_REFERENCE
+        )
         forged_lifecycle = list(rows)
-        values = deep_thaw(forged_lifecycle[1].values)
+        values = deep_thaw(forged_lifecycle[reference_index].values)
         values["observed_lifecycle"] = "unknown"
-        forged_lifecycle[1] = AuxiliaryWrite(
+        forged_lifecycle[reference_index] = AuxiliaryWrite(
             AuxiliaryTable.ATTEMPT_REFERENCE, values
         )
         with self.assertRaisesRegex(ValueError, "exact typed-source projection"):
@@ -3831,10 +4211,15 @@ class WorkspaceStoreTests(unittest.TestCase):
                 **{**envelope, "auxiliary_writes": tuple(forged_lifecycle)},
             )
 
+        settlement_index = next(
+            index
+            for index, row in enumerate(rows)
+            if row.table is AuxiliaryTable.SESSION_SETTLEMENT
+        )
         forged_settlement = list(rows)
-        values = deep_thaw(forged_settlement[-1].values)
+        values = deep_thaw(forged_settlement[settlement_index].values)
         values["release_conversion_json"]["outcome"] = "failed"
-        forged_settlement[-1] = AuxiliaryWrite(
+        forged_settlement[settlement_index] = AuxiliaryWrite(
             AuxiliaryTable.SESSION_SETTLEMENT, values
         )
         with self.assertRaisesRegex(ValueError, "exact typed-source projection"):
@@ -4158,9 +4543,7 @@ class WorkspaceStoreTests(unittest.TestCase):
         second_session["planned_session_digest"] = session_plan_digest(second_session)
         second_context = deep_thaw(document["contexts"][0])
         second_context["context_id"] = "context.2"
-        second_context["planned_session_digest"] = second_session[
-            "planned_session_digest"
-        ]
+        refresh_pair(second_session, second_context)
         document["sessions"].append(second_session)
         document["contexts"].append(second_context)
         first_reservations = tuple(deep_thaw(document["reservations"]))

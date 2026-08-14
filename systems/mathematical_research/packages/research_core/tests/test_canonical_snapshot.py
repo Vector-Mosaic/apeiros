@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import copy
 import hashlib
+import pickle
 import subprocess
 import sys
 import tempfile
@@ -32,7 +34,15 @@ from research_core.canonical_snapshot import (  # noqa: E402
     validation_contract_digest,
     verify_snapshot_current,
 )
-from research_core.research_model import SourceClass, TypedReference, deep_thaw  # noqa: E402
+from research_core.research_model import (  # noqa: E402
+    AuthorityVector,
+    CanonicalStateSnapshot,
+    SourceClass,
+    TypedReference,
+    deep_freeze,
+    deep_thaw,
+)
+from research_core.validator import Finding, ValidationResult  # noqa: E402
 
 
 def _git(root: Path, *arguments: str) -> bytes:
@@ -88,6 +98,8 @@ class CanonicalSnapshotTests(unittest.TestCase):
         self.assertTrue(result.ok, result.failure)
         snapshot = result.value
         assert snapshot is not None
+        self.assertIs(type(snapshot), CanonicalStateSnapshot)
+        snapshot.verify_issued()
         state_path = (REPO_ROOT / CANONICAL_STATE_REPO_PATH).resolve()
         self.assertEqual(snapshot.authorized_path, state_path)
         self.assertEqual(snapshot.raw_sha256, hashlib.sha256(state_path.read_bytes()).hexdigest())
@@ -106,19 +118,170 @@ class CanonicalSnapshotTests(unittest.TestCase):
         self.assertFalse(hasattr(snapshot, "write"))
         self.assertFalse(hasattr(snapshot, "save"))
 
-    def test_recomputed_forged_snapshot_meaning_cannot_launder_live_authority(self) -> None:
+    def test_snapshot_issuance_rejects_construction_replacement_and_tamper(self) -> None:
         loaded = load_canonical_snapshot(REPO_ROOT)
         self.assertTrue(loaded.ok, loaded.failure)
+        snapshot = loaded.value
+        assert snapshot is not None
+        with self.assertRaisesRegex(ValueError, "issued only by the canonical loader"):
+            CanonicalStateSnapshot(
+                authority_vector=snapshot.authority_vector,
+                authorized_path=snapshot.authorized_path,
+                raw_sha256=snapshot.raw_sha256,
+                schema_version=snapshot.schema_version,
+                validation_contract_sha256=snapshot.validation_contract_sha256,
+                state=snapshot.state,
+                validation=snapshot.validation,
+                normalized_digest=snapshot.normalized_digest,
+                repo_root=snapshot.repo_root,
+            )
+
         document = deep_thaw(loaded.value.state)
         document["project"]["proof_status"] = "proved"
-        forged = replace(
-            loaded.value,
-            state=document,
-            normalized_digest=normalized_state_digest(document),
-        )
-        failure = verify_snapshot_current(forged)
+        with self.assertRaisesRegex(ValueError, "issued only by the canonical loader"):
+            replace(
+                loaded.value,
+                state=document,
+                normalized_digest=normalized_state_digest(document),
+            )
+        with self.assertRaisesRegex(ValueError, "issued only by the canonical loader"):
+            replace(loaded.value)
+
+        object.__setattr__(snapshot, "normalized_digest", "0" * 64)
+        with self.assertRaisesRegex(ValueError, "issuer seal is stale"):
+            snapshot.verify_issued()
+        failure = verify_snapshot_current(snapshot)
         self.assertIsNotNone(failure)
-        self.assertEqual(failure.code, "canonical_snapshot_mutated")
+        self.assertEqual(failure.code, "canonical_source_not_authoritative")
+
+    def test_behavioral_lookalikes_fail_before_live_currentness_branching(self) -> None:
+        loaded = load_canonical_snapshot(REPO_ROOT)
+        self.assertTrue(loaded.ok, loaded.failure)
+        snapshot = loaded.value
+        assert snapshot is not None
+
+        class ShadowAuthorityVector:
+            def __init__(self, original: AuthorityVector) -> None:
+                self.original = original
+
+            @property
+            def source_class(self) -> SourceClass:
+                return SourceClass.SYNTHETIC_FIXTURE
+
+            def __getattr__(self, name: str) -> object:
+                return getattr(self.original, name)
+
+            def to_mapping(self) -> dict[str, object]:
+                return self.original.to_mapping()
+
+        shadow_vector = ShadowAuthorityVector(snapshot.authority_vector)
+        with self.assertRaisesRegex(ValueError, "issued only by the canonical loader"):
+            replace(snapshot, authority_vector=shadow_vector)  # type: ignore[arg-type]
+
+        forged_vector = copy.copy(snapshot)
+        object.__setattr__(forged_vector, "authority_vector", shadow_vector)
+        with self.assertRaisesRegex(TypeError, "exact AuthorityVector"):
+            forged_vector.verify_issued()
+        vector_failure = verify_snapshot_current(forged_vector)
+        self.assertIsNotNone(vector_failure)
+        self.assertEqual(vector_failure.code, "canonical_source_not_authoritative")
+        self.assertIn("exact AuthorityVector", vector_failure.message)
+
+        class ShadowValidationResult:
+            def __init__(self, original: ValidationResult) -> None:
+                self.findings = original.findings
+                self.counts = original.counts
+
+        shadow_validation = ShadowValidationResult(snapshot.validation)
+        with self.assertRaisesRegex(ValueError, "issued only by the canonical loader"):
+            replace(snapshot, validation=shadow_validation)
+
+        forged_validation = copy.copy(snapshot)
+        object.__setattr__(forged_validation, "validation", shadow_validation)
+        with self.assertRaisesRegex(TypeError, "validation is not exact"):
+            forged_validation.verify_issued()
+        validation_failure = verify_snapshot_current(forged_validation)
+        self.assertIsNotNone(validation_failure)
+        self.assertEqual(validation_failure.code, "canonical_source_not_authoritative")
+
+    def test_nested_type_mutation_and_copy_cannot_preserve_issuance(self) -> None:
+        loaded = load_canonical_snapshot(REPO_ROOT)
+        self.assertTrue(loaded.ok, loaded.failure)
+        snapshot = loaded.value
+        assert snapshot is not None
+
+        class ShadowSourceClass:
+            value = SourceClass.LIVE_CANONICAL.value
+
+        vector_copy = replace(snapshot.authority_vector)
+        forged_vector = copy.copy(snapshot)
+        object.__setattr__(forged_vector, "authority_vector", vector_copy)
+        forged_vector.verify_issued()
+        object.__setattr__(vector_copy, "source_class", ShadowSourceClass())
+        with self.assertRaisesRegex(TypeError, "source class is not exact"):
+            forged_vector.verify_issued()
+        self.assertIsNotNone(verify_snapshot_current(forged_vector))
+
+        validation_copy = ValidationResult(
+            findings=snapshot.validation.findings,
+            counts=snapshot.validation.counts,
+        )
+        forged_validation = copy.copy(snapshot)
+        object.__setattr__(forged_validation, "validation", validation_copy)
+        forged_validation.verify_issued()
+        object.__setattr__(validation_copy, "counts", dict(validation_copy.counts))
+        with self.assertRaisesRegex(TypeError, "counts are not immutable"):
+            forged_validation.verify_issued()
+
+        class ShadowFinding(Finding):
+            pass
+
+        forged_finding = copy.copy(snapshot)
+        object.__setattr__(
+            forged_finding,
+            "validation",
+            ValidationResult(
+                findings=(ShadowFinding("INFO", "test", "behavioral lookalike"),),
+                counts=snapshot.validation.counts,
+            ),
+        )
+        with self.assertRaisesRegex(TypeError, "validation finding is not exact"):
+            forged_finding.verify_issued()
+
+        class ShadowText(str):
+            pass
+
+        document = deep_thaw(snapshot.state)
+        document["project"]["id"] = ShadowText(document["project"]["id"])
+        forged_state = copy.copy(snapshot)
+        object.__setattr__(forged_state, "state", deep_freeze(document))
+        with self.assertRaisesRegex(TypeError, "value is not exact JSON"):
+            forged_state.verify_issued()
+
+        forged_mapping = copy.copy(snapshot)
+        object.__setattr__(forged_mapping, "state", dict(snapshot.state))
+        with self.assertRaisesRegex(TypeError, "state value is not exact JSON"):
+            forged_mapping.verify_issued()
+
+    def test_snapshot_copy_and_serialization_do_not_bypass_issuer_checks(self) -> None:
+        loaded = load_canonical_snapshot(REPO_ROOT)
+        self.assertTrue(loaded.ok, loaded.failure)
+        snapshot = loaded.value
+        assert snapshot is not None
+
+        shallow_copy = copy.copy(snapshot)
+        self.assertIsNot(shallow_copy, snapshot)
+        shallow_copy.verify_issued()
+        self.assertIsNone(verify_snapshot_current(shallow_copy))
+        object.__setattr__(shallow_copy, "raw_sha256", "0" * 64)
+        with self.assertRaisesRegex(ValueError, "issuer seal is stale"):
+            shallow_copy.verify_issued()
+        snapshot.verify_issued()
+
+        with self.assertRaises(TypeError):
+            copy.deepcopy(snapshot)
+        with self.assertRaises(TypeError):
+            pickle.dumps(snapshot)
 
     def test_live_source_rejects_alternate_path_but_fixture_classes_do_not_launder(self) -> None:
         canonical = (REPO_ROOT / CANONICAL_STATE_REPO_PATH).read_bytes()

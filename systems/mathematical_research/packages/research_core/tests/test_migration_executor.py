@@ -12,6 +12,7 @@ import unittest
 from dataclasses import replace
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -33,6 +34,7 @@ from research_core.evidence_store import (  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.migration_executor import (  # noqa: E402
     MigrationExecutionError,
+    _inspect_database,
     execute_offline_migration,
 )
 from research_core.observability import (  # noqa: E402
@@ -41,6 +43,9 @@ from research_core.observability import (  # noqa: E402
     ObservationEnvironment,
 )
 from research_core.workspace_recovery import (  # noqa: E402
+    BackupSet,
+    OfflineMigrationPlan,
+    RecoveryError,
     RecoveryLifecycle,
     _protect_closed_tree,
     _remove_tree,
@@ -51,17 +56,32 @@ from research_core.workspace_recovery import (  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_schema import (  # noqa: E402
     APPLICATION_VERSION,
+    REQUIRED_TABLES,
+    SCHEMA_VERSION,
+    WorkspaceSchemaError,
+    _MigrationCapability,
+    _OfflineMigrationExecution,
+    _apply_offline_migration_plan,
+    _connect_workspace,
+    _expected_schema_object_digest_for_version,
+    _offline_migration_capability,
+    expected_schema_object_digest,
     _iter_statements,
     load_migrations,
+    migration_set_digest,
     schema_object_digest,
+    verify_schema,
 )
 from research_core.workspace_store import (  # noqa: E402
     AuxiliaryTable,
     AuxiliaryWrite,
     EvidenceHeadAdvance,
     RevisionCommandFamily,
+    WorkspaceIntegrityError,
     WorkspaceStore,
     _issue_revision_command_authority,
+    _validated_schema_v7_root_transition,
+    _workspace_root_digest_for_connection,
 )
 from research_core_test_support import resolve_verified_test_source_commit  # noqa: E402
 
@@ -99,6 +119,2146 @@ def _run_crash_worker() -> None:
             fault_hook=crash,
         )
     os._exit(87)
+
+
+class SchemaV7MigrationTests(unittest.TestCase):
+    """Exercise the pure DDL/legacy-preservation checkpoint before root v4."""
+
+    @staticmethod
+    def _apply_through(
+        connection: sqlite3.Connection,
+        target: int,
+    ) -> None:
+        for migration in load_migrations()[:target]:
+            for statement in _iter_statements(migration.sql):
+                connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migration("
+                "version, name, digest_sha256, applied_at"
+                ") VALUES (?, ?, ?, ?)",
+                (
+                    migration.version,
+                    migration.name,
+                    migration.digest_sha256,
+                    "2026-08-10T12:00:00Z",
+                ),
+            )
+
+    @staticmethod
+    def _insert_revision(
+        connection: sqlite3.Connection,
+        *,
+        session_id: str,
+        payload_json: str,
+    ) -> None:
+        connection.execute(
+            "INSERT INTO session_revision("
+            "object_id, revision, payload_json, payload_digest, "
+            "predecessor_revision, created_actor, created_session_id, "
+            "created_evidence_id, authorization_json, terminal_history_json, "
+            "created_at, row_digest"
+            ") VALUES (?, 1, ?, ?, NULL, 'test.schema-v7', NULL, NULL, "
+            "'{}', '[]', ?, ?)",
+            (
+                session_id,
+                payload_json,
+                digest(payload_json.encode("utf-8")),
+                "2026-08-10T12:00:00Z",
+                digest((session_id + ".row").encode("utf-8")),
+            ),
+        )
+
+    @classmethod
+    def _v6_connection(
+        cls,
+        database: str | Path = ":memory:",
+        *,
+        root_identity: str = "1" * 64,
+    ) -> sqlite3.Connection:
+        connection = (
+            sqlite3.connect(":memory:", isolation_level=None)
+            if str(database) == ":memory:"
+            else _connect_workspace(Path(database))
+        )
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = OFF")
+        cls._apply_through(connection, 6)
+        connection.execute(
+            "INSERT INTO workspace_metadata("
+            "singleton, project_id, application_version, schema_version, "
+            "root_identity, lifecycle, canonical_authority_json, "
+            "canonical_authority_digest, current_writer_epoch, "
+            "current_project_commit, current_root_digest, "
+            "transition_head_digest, created_at, updated_at, operating_mode, "
+            "root_digest_version"
+            ") VALUES (1, 'riemann_hypothesis', ?, 6, ?, 'quiesced', '{}', "
+            "?, NULL, 0, ?, NULL, ?, ?, 'mission_runtime', 3)",
+            (
+                APPLICATION_VERSION,
+                root_identity,
+                "2" * 64,
+                "3" * 64,
+                "2026-08-10T12:00:00Z",
+                "2026-08-10T12:00:00Z",
+            ),
+        )
+        return connection
+
+    @staticmethod
+    def _seal_v6_genesis(connection: sqlite3.Connection) -> None:
+        authority_digest = digest(b"{}")
+        root_digest = _workspace_root_digest_for_connection(
+            connection,
+            project_id="riemann_hypothesis",
+            canonical_authority_digest=authority_digest,
+            root_digest_version=3,
+            operating_mode="mission_runtime",
+        )
+        connection.execute(
+            "UPDATE workspace_metadata SET canonical_authority_digest = ?, "
+            "current_root_digest = ?, current_project_commit = 0, "
+            "transition_head_digest = NULL WHERE singleton = 1",
+            (authority_digest, root_digest),
+        )
+        connection.execute(
+            "INSERT INTO project_commit("
+            "commit_no, project_id, root_digest, canonical_authority_digest, "
+            "transition_head_digest, command_id, created_by, created_at"
+            ") VALUES (0, 'riemann_hypothesis', ?, ?, NULL, NULL, "
+            "'test.schema-v7', '2026-08-10T12:00:00Z')",
+            (root_digest, authority_digest),
+        )
+        connection.execute("PRAGMA user_version = 6")
+        connection.execute("PRAGMA foreign_keys = ON")
+
+    @classmethod
+    def _v7_transition_fixture(
+        cls,
+        database: Path,
+        *,
+        suffix: str,
+        root_identity: str = "1" * 64,
+        populated: bool = True,
+    ) -> tuple[
+        sqlite3.Connection,
+        _OfflineMigrationExecution,
+        _MigrationCapability,
+        tuple[tuple[int, str, str], ...],
+        tuple[tuple[str, object], ...],
+    ]:
+        connection = cls._v6_connection(database, root_identity=root_identity)
+        if populated:
+            result_backed = cls._insert_v6_prepared(
+                connection,
+                suffix=f"{suffix}-result",
+                with_result_reference=True,
+            )
+            cls._insert_v6_result_dependents(
+                connection,
+                fixture=result_backed,
+                suffix=f"{suffix}-result",
+            )
+            cls._insert_v6_prepared(
+                connection,
+                suffix=f"{suffix}-prepared",
+                with_result_reference=False,
+            )
+        cls._seal_v6_genesis(connection)
+        source_metadata_row = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        source_metadata = tuple(
+            (key, source_metadata_row[key]) for key in source_metadata_row.keys()
+        )
+        history_payload = [
+            {
+                "version": int(row["version"]),
+                "name": str(row["name"]),
+                "digest_sha256": str(row["digest_sha256"]),
+                "applied_at": str(row["applied_at"]),
+            }
+            for row in connection.execute(
+                "SELECT version, name, digest_sha256, applied_at "
+                "FROM schema_migration ORDER BY version"
+            )
+        ]
+        execution = _OfflineMigrationExecution(
+            execution_id=f"migration.schema-v7-{suffix}",
+            attempt_id=f"schema-v7-{suffix}.attempt.0001",
+            source_schema_version=6,
+            target_schema_version=7,
+            verified_backup_manifest_sha256=digest(
+                f"backup.schema-v7-{suffix}".encode("utf-8")
+            ),
+            applied_history_sha256=digest(canonical_json_bytes(history_payload)),
+            plan_sha256=digest(f"plan.schema-v7-{suffix}".encode("utf-8")),
+            started_at="2026-08-10T12:02:00Z",
+            completed_at="2026-08-10T12:03:00Z",
+        )
+        migration = load_migrations()[6]
+        capability = _offline_migration_capability(
+            database,
+            root_identity=root_identity,
+        )
+        return (
+            connection,
+            execution,
+            capability,
+            ((migration.version, migration.name, migration.digest_sha256),),
+            source_metadata,
+        )
+
+    @classmethod
+    def _insert_v6_prepared(
+        cls,
+        connection: sqlite3.Connection,
+        *,
+        suffix: str,
+        with_result_reference: bool,
+    ) -> dict[str, str]:
+        session_id = f"session.{suffix}"
+        intent_id = f"intent.{suffix}"
+        attempt_id = f"attempt.{suffix}"
+        payload_json = json.dumps(
+            {"kind": "legacy_session", "suffix": suffix},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        cls._insert_revision(
+            connection,
+            session_id=session_id,
+            payload_json=payload_json,
+        )
+        intent_digest = digest((intent_id + ".envelope").encode("utf-8"))
+        intent_json = json.dumps(
+            {"intent_id": intent_id}, sort_keys=True, separators=(",", ":")
+        )
+        created_at = "2026-08-10T12:01:00Z"
+        connection.execute(
+            "INSERT INTO outbox_intent("
+            "intent_id, session_id, session_revision, envelope_digest, "
+            "envelope_json, lifecycle, created_at"
+            ") VALUES (?, ?, 1, ?, ?, 'pending', ?)",
+            (intent_id, session_id, intent_digest, intent_json, created_at),
+        )
+        connection.execute(
+            "INSERT INTO session_attempt_binding("
+            "binding_id, intent_id, intent_digest, project_id, mission_id, "
+            "session_id, session_revision, attempt_id, attempt_chain_id, "
+            "attempt_sequence, workstation_journal_schema_version, "
+            "workstation_attempt_state, fence_id, fence_digest, "
+            "coordination_id, coordination_digest, authorization_id, "
+            "authorization_digest, prepared_record_digest, created_at"
+            ") VALUES (?, ?, ?, 'riemann_hypothesis', 'mission.v6', ?, 1, ?, "
+            "?, 1, 5, 'prepared', ?, ?, 'coordination.v6', ?, "
+            "'authorization.v6', ?, ?, ?)",
+            (
+                f"binding.{suffix}",
+                intent_id,
+                intent_digest,
+                session_id,
+                attempt_id,
+                f"chain.{suffix}",
+                f"fence.{suffix}",
+                digest((suffix + ".fence").encode("utf-8")),
+                digest(b"coordination.v6"),
+                digest(b"authorization.v6"),
+                digest((suffix + ".record").encode("utf-8")),
+                created_at,
+            ),
+        )
+        if with_result_reference:
+            connection.execute(
+                "INSERT INTO attempt_reference("
+                "attempt_id, session_id, session_revision, intent_digest, "
+                "result_digest, observed_lifecycle, settlement_state, "
+                "unknown_effect"
+                ") VALUES (?, ?, 1, ?, ?, 'succeeded', 'settled', 0)",
+                (
+                    attempt_id,
+                    session_id,
+                    intent_digest,
+                    digest((suffix + ".result").encode("utf-8")),
+                ),
+            )
+        return {
+            "session_id": session_id,
+            "payload_json": payload_json,
+            "intent_id": intent_id,
+            "intent_json": intent_json,
+            "intent_digest": intent_digest,
+            "attempt_id": attempt_id,
+            "result_digest": digest((suffix + ".result").encode("utf-8")),
+        }
+
+    @staticmethod
+    def _insert_v6_result_dependents(
+        connection: sqlite3.Connection,
+        *,
+        fixture: dict[str, str],
+        suffix: str,
+    ) -> None:
+        receipt_id = f"receipt.{suffix}"
+        evidence_id = f"evidence.{suffix}"
+        closure_id = f"closure.{suffix}"
+        evidence_binding_id = f"evidence-binding.{suffix}"
+        created_at = "2026-08-10T12:01:30Z"
+        envelope_json = json.dumps(
+            {"attempt_id": fixture["attempt_id"], "result": suffix},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        connection.execute(
+            "INSERT INTO inbox_receipt("
+            "receipt_id, attempt_id, envelope_digest, envelope_json, lifecycle, "
+            "created_at) VALUES (?, ?, ?, ?, 'received', ?)",
+            (
+                receipt_id,
+                fixture["attempt_id"],
+                fixture["result_digest"],
+                envelope_json,
+                created_at,
+            ),
+        )
+        evidence_payload_digest = digest((suffix + ".evidence").encode("utf-8"))
+        connection.execute(
+            "INSERT INTO evidence_item_revision("
+            "evidence_id, revision, subtype, subject_json, exact_scope_json, "
+            "rigor, limitations_json, non_inferences_json, security_json, "
+            "retention_json, availability_state, canonical_effect, "
+            "payload_digest, created_at) VALUES (?, 1, 'research_attempt_result', "
+            "'{}', '{}', 'bounded', '[]', '[]', '{}', '{}', "
+            "'verified_available', 'none', ?, ?)",
+            (evidence_id, evidence_payload_digest, created_at),
+        )
+        closure_digest = digest((suffix + ".closure").encode("utf-8"))
+        connection.execute(
+            "INSERT INTO closure_manifest("
+            "closure_id, root_kind, root_digest, members_json, contract_json, "
+            "created_at) VALUES (?, 'evidence_item', ?, '[]', '{}', ?)",
+            (closure_id, closure_digest, created_at),
+        )
+        connection.execute(
+            "INSERT INTO attempt_evidence_binding("
+            "binding_id, attempt_id, result_receipt_id, result_digest, "
+            "evidence_id, evidence_revision, evidence_payload_digest, "
+            "closure_id, closure_digest, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+            (
+                evidence_binding_id,
+                fixture["attempt_id"],
+                receipt_id,
+                fixture["result_digest"],
+                evidence_id,
+                evidence_payload_digest,
+                closure_id,
+                closure_digest,
+                created_at,
+            ),
+        )
+        connection.execute(
+            "INSERT INTO session_settlement("
+            "settlement_id, session_id, session_revision, "
+            "attempt_references_json, charge_basis_json, "
+            "release_conversion_json, evidence_binding_id, command_id, "
+            "created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)",
+            (
+                f"settlement.{suffix}",
+                fixture["session_id"],
+                json.dumps([fixture["attempt_id"]], separators=(",", ":")),
+                '{"vcpu_hours":1}',
+                '{"vcpu_hours":0}',
+                evidence_binding_id,
+                f"command.settlement.{suffix}",
+                created_at,
+            ),
+        )
+
+    @staticmethod
+    def _apply_v7(connection: sqlite3.Connection) -> None:
+        migration = load_migrations()[6]
+        for statement in _iter_statements(migration.sql):
+            connection.execute(statement)
+        connection.execute(
+            "INSERT INTO schema_migration("
+            "version, name, digest_sha256, applied_at"
+            ") VALUES (?, ?, ?, ?)",
+            (
+                migration.version,
+                migration.name,
+                migration.digest_sha256,
+                "2026-08-10T12:02:00Z",
+            ),
+        )
+
+    @classmethod
+    def _insert_v7_attempt(
+        cls,
+        connection: sqlite3.Connection,
+        *,
+        suffix: str,
+    ) -> dict[str, str]:
+        session_id = f"session.v7.{suffix}"
+        intent_id = f"intent.v7.{suffix}"
+        allocation_id = f"allocation.v7.{suffix}"
+        attempt_id = f"attempt.v7.{suffix}"
+        chain_id = f"chain.v7.{suffix}"
+        binding_id = f"binding.v7.{suffix}"
+        receipt_id = f"receipt.v7.{suffix}.1"
+        disposition_id = f"disposition.v7.{suffix}.1"
+        created_at = "2026-08-10T12:04:00Z"
+        cls._insert_revision(
+            connection,
+            session_id=session_id,
+            payload_json=json.dumps(
+                {"kind": "current_session", "suffix": suffix},
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+        intent_digest = digest((suffix + ".intent").encode("utf-8"))
+        connection.execute(
+            "INSERT INTO outbox_intent("
+            "intent_id, session_id, session_revision, envelope_digest, "
+            "envelope_json, lifecycle, created_at) "
+            "VALUES (?, ?, 1, ?, '{}', 'pending', ?)",
+            (intent_id, session_id, intent_digest, created_at),
+        )
+        allocation_sha256 = digest((suffix + ".allocation").encode("utf-8"))
+        digest_values = [
+            digest((suffix + label).encode("utf-8"))
+            for label in (
+                ".plan",
+                ".policy",
+                ".authorization",
+                ".reservation",
+                ".resource-envelope",
+                ".resource-enforcement",
+                ".allocation-row",
+            )
+        ]
+        connection.execute(
+            "INSERT INTO session_attempt_allocation("
+            "allocation_id, allocation_contract_version, intent_id, session_id, "
+            "session_revision, planned_session_digest, attempt_policy_json, "
+            "attempt_policy_sha256, authorization_id, authorization_sha256, "
+            "reservation_vector_json, reservation_vector_sha256, "
+            "resource_envelope_json, resource_envelope_sha256, "
+            "resource_enforcement_json, resource_enforcement_sha256, "
+            "allocation_sha256, created_at, row_digest) "
+            "VALUES (?, 1, ?, ?, 1, ?, '{}', ?, ?, ?, '{}', ?, '{}', ?, "
+            "'{}', ?, ?, ?, ?)",
+            (
+                allocation_id,
+                intent_id,
+                session_id,
+                digest_values[0],
+                digest_values[1],
+                f"authorization.v7.{suffix}",
+                digest_values[2],
+                digest_values[3],
+                digest_values[4],
+                digest_values[5],
+                allocation_sha256,
+                created_at,
+                digest_values[6],
+            ),
+        )
+        fence_id = f"fence.v7.{suffix}"
+        fence_sha256 = digest((suffix + ".fence").encode("utf-8"))
+        intent_binding_digest = digest((suffix + ".intent-binding").encode("utf-8"))
+        journal_record_sha256 = digest((suffix + ".journal").encode("utf-8"))
+        staged_inventory_sha256 = digest((suffix + ".staged").encode("utf-8"))
+        prepared_receipt_sha256 = digest((suffix + ".prepared").encode("utf-8"))
+        connection.execute(
+            "INSERT INTO attempt_reference("
+            "attempt_id, reference_contract_version, session_id, session_revision, "
+            "execution_intent_id, intent_sha256, allocation_id, allocation_sha256, "
+            "attempt_chain_id, attempt_sequence, previous_attempt_id, fence_id, "
+            "fence_sha256, intent_binding_digest, journal_record_sha256, "
+            "staged_inventory_sha256, prepared_receipt_sha256, "
+            "journal_schema_version, attempt_owner, result_digest, "
+            "observed_lifecycle, settlement_state, unknown_effect, created_at) "
+            "VALUES (?, 7, ?, 1, ?, ?, ?, ?, ?, 1, NULL, ?, ?, ?, ?, ?, ?, 5, "
+            "'workstation_control', NULL, NULL, NULL, NULL, ?)",
+            (
+                attempt_id,
+                session_id,
+                intent_id,
+                intent_digest,
+                allocation_id,
+                allocation_sha256,
+                chain_id,
+                fence_id,
+                fence_sha256,
+                intent_binding_digest,
+                journal_record_sha256,
+                staged_inventory_sha256,
+                prepared_receipt_sha256,
+                created_at,
+            ),
+        )
+        connection.execute(
+            "INSERT INTO session_attempt_binding("
+            "binding_id, binding_contract_version, intent_id, intent_digest, "
+            "allocation_id, project_id, mission_id, session_id, session_revision, "
+            "attempt_id, attempt_chain_id, attempt_sequence, previous_attempt_id, "
+            "retry_authorization_disposition_id, retry_authorization_action, "
+            "workstation_journal_schema_version, workstation_attempt_state, "
+            "fence_id, fence_digest, intent_binding_digest, journal_record_sha256, "
+            "staged_inventory_sha256, prepared_receipt_sha256, coordination_id, "
+            "coordination_digest, authorization_id, authorization_digest, created_at) "
+            "VALUES (?, 7, ?, ?, ?, 'riemann_hypothesis', 'mission.v7', ?, 1, ?, ?, "
+            "1, NULL, NULL, NULL, 5, 'prepared', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                binding_id,
+                intent_id,
+                intent_digest,
+                allocation_id,
+                session_id,
+                attempt_id,
+                chain_id,
+                fence_id,
+                fence_sha256,
+                intent_binding_digest,
+                journal_record_sha256,
+                staged_inventory_sha256,
+                prepared_receipt_sha256,
+                f"coordination.v7.{suffix}",
+                digest((suffix + ".coordination").encode("utf-8")),
+                f"authorization.v7.{suffix}",
+                digest((suffix + ".binding-authorization").encode("utf-8")),
+                created_at,
+            ),
+        )
+        connection.execute(
+            "INSERT INTO prepared_attempt_receipt("
+            "attempt_id, binding_id, receipt_contract_version, receipt_json, "
+            "receipt_sha256, created_at, row_digest) VALUES (?, ?, 1, '{}', ?, ?, ?)",
+            (
+                attempt_id,
+                binding_id,
+                prepared_receipt_sha256,
+                created_at,
+                digest((suffix + ".prepared-row").encode("utf-8")),
+            ),
+        )
+        result_digest = digest((suffix + ".result").encode("utf-8"))
+        observation_sha256 = digest((suffix + ".observation").encode("utf-8"))
+        connection.execute(
+            "INSERT INTO inbox_receipt("
+            "receipt_id, receipt_contract_version, attempt_id, execution_intent_id, "
+            "attempt_chain_id, attempt_sequence, observation_sequence, "
+            "predecessor_receipt_id, predecessor_receipt_sha256, envelope_digest, "
+            "envelope_json, termination_observation_sha256, lifecycle, created_at) "
+            "VALUES (?, 7, ?, ?, ?, 1, 1, NULL, NULL, ?, '{}', ?, 'received', ?)",
+            (
+                receipt_id,
+                attempt_id,
+                intent_id,
+                chain_id,
+                result_digest,
+                observation_sha256,
+                created_at,
+            ),
+        )
+        disposition_sha256 = digest((suffix + ".disposition").encode("utf-8"))
+        connection.execute(
+            "INSERT INTO session_attempt_disposition_transition("
+            "disposition_id, disposition_contract_version, session_id, "
+            "session_revision, attempt_id, transition_sequence, "
+            "predecessor_disposition_id, predecessor_disposition_sha256, "
+            "result_receipt_id, result_digest, termination_observation_sha256, "
+            "action, normalized_reason, disposition_sha256, created_at, row_digest) "
+            "VALUES (?, 1, ?, 1, ?, 1, NULL, NULL, ?, ?, ?, "
+            "'terminal_operational', 'provider_failed', ?, ?, ?)",
+            (
+                disposition_id,
+                session_id,
+                attempt_id,
+                receipt_id,
+                result_digest,
+                observation_sha256,
+                disposition_sha256,
+                created_at,
+                digest((suffix + ".disposition-row").encode("utf-8")),
+            ),
+        )
+        return {
+            "session_id": session_id,
+            "intent_id": intent_id,
+            "intent_digest": intent_digest,
+            "allocation_id": allocation_id,
+            "allocation_sha256": allocation_sha256,
+            "attempt_id": attempt_id,
+            "chain_id": chain_id,
+            "binding_id": binding_id,
+            "prepared_receipt_sha256": prepared_receipt_sha256,
+            "receipt_id": receipt_id,
+            "result_digest": result_digest,
+            "observation_sha256": observation_sha256,
+            "disposition_id": disposition_id,
+            "disposition_sha256": disposition_sha256,
+        }
+
+    def test_fresh_schema_parses_to_exact_v8_table_set(self) -> None:
+        self.assertEqual(SCHEMA_VERSION, 8)
+        self.assertEqual(
+            tuple(item.version for item in load_migrations()),
+            (1, 2, 3, 4, 5, 6, 7, 8),
+        )
+        connection = sqlite3.connect(":memory:", isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        self.addCleanup(connection.close)
+        connection.execute("PRAGMA foreign_keys = OFF")
+        self._apply_through(connection, 8)
+        tables = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        self.assertEqual(tables, REQUIRED_TABLES)
+        self.assertEqual(schema_object_digest(connection), expected_schema_object_digest())
+        transition_columns = {
+            str(row[1])
+            for row in connection.execute(
+                "PRAGMA table_info(workspace_root_contract_transition)"
+            )
+        }
+        self.assertTrue(
+            {
+                "command_id",
+                "writer_epoch",
+                "canonical_authority_digest",
+            }.issubset(transition_columns)
+        )
+        connection.execute("PRAGMA foreign_keys = ON")
+        self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
+
+    def test_schema7_to8_refresh_preserves_legacy_attempt_rows_exactly(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "workspace.sqlite3"
+            connection, execution7, capability7, pending7, _metadata = (
+                self._v7_transition_fixture(database, suffix="schema8-retained")
+            )
+            self.addCleanup(connection.close)
+            _apply_offline_migration_plan(
+                connection,
+                pending_migrations=pending7,
+                execution=execution7,
+                capability=capability7,
+            )
+            retained_tables = (
+                "attempt_reference",
+                "session_attempt_binding",
+                "prepared_attempt_receipt",
+            )
+            before = {
+                table: tuple(
+                    tuple(row)
+                    for row in connection.execute(
+                        f"SELECT * FROM {table} ORDER BY 1"
+                    )
+                )
+                for table in retained_tables
+            }
+            history_payload = [
+                {
+                    "version": int(row["version"]),
+                    "name": str(row["name"]),
+                    "digest_sha256": str(row["digest_sha256"]),
+                    "applied_at": str(row["applied_at"]),
+                }
+                for row in connection.execute(
+                    "SELECT * FROM schema_migration ORDER BY version"
+                )
+            ]
+            execution8 = _OfflineMigrationExecution(
+                execution_id="migration.schema-v8-retained",
+                attempt_id="schema-v8-retained.attempt.0001",
+                source_schema_version=7,
+                target_schema_version=8,
+                verified_backup_manifest_sha256="a" * 64,
+                applied_history_sha256=digest(
+                    canonical_json_bytes(history_payload)
+                ),
+                plan_sha256="b" * 64,
+                started_at="2026-08-13T00:00:00Z",
+                completed_at="2026-08-13T00:01:00Z",
+            )
+            migration8 = load_migrations()[7]
+            _apply_offline_migration_plan(
+                connection,
+                pending_migrations=((
+                    migration8.version,
+                    migration8.name,
+                    migration8.digest_sha256,
+                ),),
+                execution=execution8,
+                capability=_offline_migration_capability(
+                    database,
+                    root_identity=capability7.root_identity,
+                ),
+            )
+            after = {
+                table: tuple(
+                    tuple(row)
+                    for row in connection.execute(
+                        f"SELECT * FROM {table} ORDER BY 1"
+                    )
+                )
+                for table in retained_tables
+            }
+            self.assertEqual(after, before)
+            self.assertEqual(
+                int(connection.execute("PRAGMA user_version").fetchone()[0]),
+                8,
+            )
+            metadata = connection.execute(
+                "SELECT schema_version, root_digest_version, "
+                "current_project_commit FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            self.assertEqual(tuple(metadata), (8, 4, 2))
+            self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
+            self.assertEqual(verify_schema(connection).schema_version, 8)
+            connection.close()
+
+    def test_v6_rows_migrate_byte_exact_without_v7_authority_synthesis(self) -> None:
+        connection = self._v6_connection()
+        self.addCleanup(connection.close)
+        with_result = self._insert_v6_prepared(
+            connection,
+            suffix="result",
+            with_result_reference=True,
+        )
+        self._insert_v6_result_dependents(
+            connection,
+            fixture=with_result,
+            suffix="result",
+        )
+        prepared_only = self._insert_v6_prepared(
+            connection,
+            suffix="prepared",
+            with_result_reference=False,
+        )
+        self._insert_revision(
+            connection,
+            session_id="session.legacy-only",
+            payload_json='{"kind":"legacy-only"}',
+        )
+        connection.execute(
+            "INSERT INTO attempt_reference("
+            "attempt_id, session_id, session_revision, intent_digest, "
+            "result_digest, observed_lifecycle, settlement_state, unknown_effect"
+            ") VALUES ('attempt.legacy-only', 'session.legacy-only', 1, ?, ?, "
+            "'failed', 'unsettled', 0)",
+            (digest(b"legacy.intent"), digest(b"legacy.result")),
+        )
+        before_sessions = tuple(
+            connection.execute(
+                "SELECT object_id, revision, payload_json, payload_digest, row_digest "
+                "FROM session_revision ORDER BY object_id, revision"
+            )
+        )
+        before_intents = tuple(
+            connection.execute(
+                "SELECT intent_id, envelope_json, envelope_digest "
+                "FROM outbox_intent ORDER BY intent_id"
+            )
+        )
+        legacy_tables = (
+            "inbox_receipt",
+            "attempt_evidence_binding",
+            "session_settlement",
+        )
+        legacy_columns = {
+            table: tuple(
+                str(row[1])
+                for row in connection.execute(f"PRAGMA table_info({table})")
+            )
+            for table in legacy_tables
+        }
+        legacy_rows_before = {
+            table: tuple(
+                tuple(row)
+                for row in connection.execute(
+                    f"SELECT {', '.join(legacy_columns[table])} FROM {table} "
+                    f"ORDER BY {legacy_columns[table][0]}"
+                )
+            )
+            for table in legacy_tables
+        }
+
+        self._apply_v7(connection)
+
+        after_sessions = tuple(
+            connection.execute(
+                "SELECT object_id, revision, payload_json, payload_digest, row_digest "
+                "FROM session_revision ORDER BY object_id, revision"
+            )
+        )
+        after_intents = tuple(
+            connection.execute(
+                "SELECT intent_id, envelope_json, envelope_digest "
+                "FROM outbox_intent ORDER BY intent_id"
+            )
+        )
+        self.assertEqual(after_sessions, before_sessions)
+        self.assertEqual(after_intents, before_intents)
+        for table in legacy_tables:
+            self.assertEqual(
+                tuple(
+                    tuple(row)
+                    for row in connection.execute(
+                        f"SELECT {', '.join(legacy_columns[table])} FROM {table} "
+                        f"ORDER BY {legacy_columns[table][0]}"
+                    )
+                ),
+                legacy_rows_before[table],
+            )
+        rows = {
+            str(row["attempt_id"]): dict(row)
+            for row in connection.execute(
+                "SELECT * FROM attempt_reference ORDER BY attempt_id"
+            )
+        }
+        self.assertEqual(rows[with_result["attempt_id"]]["reference_contract_version"], 6)
+        self.assertEqual(rows[prepared_only["attempt_id"]]["reference_contract_version"], 6)
+        self.assertIsNone(rows[prepared_only["attempt_id"]]["result_digest"])
+        self.assertIsNone(rows[prepared_only["attempt_id"]]["observed_lifecycle"])
+        self.assertIsNone(rows[prepared_only["attempt_id"]]["settlement_state"])
+        self.assertIsNone(rows[prepared_only["attempt_id"]]["unknown_effect"])
+        self.assertEqual(rows["attempt.legacy-only"]["reference_contract_version"], 1)
+        self.assertEqual(
+            rows[with_result["attempt_id"]]["intent_sha256"],
+            with_result["intent_digest"],
+        )
+        for table in (
+            "session_attempt_allocation",
+            "prepared_attempt_receipt",
+            "session_attempt_disposition_transition",
+            "workspace_root_contract_transition",
+        ):
+            self.assertEqual(
+                connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0],
+                0,
+            )
+        connection.execute("PRAGMA foreign_keys = ON")
+        self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
+
+    def test_v7_legacy_projection_preserves_the_exact_root3_digest(self) -> None:
+        connection = self._v6_connection()
+        self.addCleanup(connection.close)
+        result_backed = self._insert_v6_prepared(
+            connection,
+            suffix="root3-result",
+            with_result_reference=True,
+        )
+        self._insert_v6_result_dependents(
+            connection,
+            fixture=result_backed,
+            suffix="root3-result",
+        )
+        prepared_only = self._insert_v6_prepared(
+            connection,
+            suffix="root3-prepared",
+            with_result_reference=False,
+        )
+        self._insert_revision(
+            connection,
+            session_id="session.root3-contract1",
+            payload_json='{"kind":"root3-contract1"}',
+        )
+        connection.execute(
+            "INSERT INTO attempt_reference("
+            "attempt_id, session_id, session_revision, intent_digest, "
+            "result_digest, observed_lifecycle, settlement_state, unknown_effect"
+            ") VALUES ('attempt.root3-contract1', 'session.root3-contract1', 1, "
+            "?, ?, 'failed', 'unsettled', 0)",
+            (digest(b"root3.contract1.intent"), digest(b"root3.contract1.result")),
+        )
+        metadata = connection.execute(
+            "SELECT project_id, canonical_authority_digest "
+            "FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        assert metadata is not None
+        source_root3 = _workspace_root_digest_for_connection(
+            connection,
+            project_id=str(metadata["project_id"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            root_digest_version=3,
+            operating_mode="mission_runtime",
+        )
+        connection.execute(
+            "UPDATE workspace_metadata SET current_root_digest = ? WHERE singleton = 1",
+            (source_root3,),
+        )
+
+        self._apply_v7(connection)
+
+        projected_root3 = _workspace_root_digest_for_connection(
+            connection,
+            project_id=str(metadata["project_id"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            root_digest_version=3,
+            operating_mode="mission_runtime",
+        )
+        self.assertEqual(projected_root3, source_root3)
+        self.assertEqual(
+            connection.execute(
+                "SELECT current_root_digest FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()[0],
+            source_root3,
+        )
+        projected_attempts = tuple(
+            (str(row["attempt_id"]), int(row["reference_contract_version"]))
+            for row in connection.execute(
+                "SELECT attempt_id, reference_contract_version "
+                "FROM attempt_reference WHERE reference_contract_version = 1 "
+                "OR (reference_contract_version = 6 AND result_digest IS NOT NULL) "
+                "ORDER BY attempt_id"
+            )
+        )
+        self.assertEqual(
+            projected_attempts,
+            tuple(
+                sorted(
+                    (
+                        (result_backed["attempt_id"], 6),
+                        ("attempt.root3-contract1", 1),
+                    )
+                )
+            ),
+        )
+        prepared_projection = connection.execute(
+            "SELECT reference_contract_version, result_digest "
+            "FROM attempt_reference WHERE attempt_id = ?",
+            (prepared_only["attempt_id"],),
+        ).fetchone()
+        assert prepared_projection is not None
+        self.assertEqual(int(prepared_projection["reference_contract_version"]), 6)
+        self.assertIsNone(prepared_projection["result_digest"])
+        self.assertNotIn(
+            prepared_only["attempt_id"],
+            {attempt_id for attempt_id, _version in projected_attempts},
+        )
+
+    def test_v7_private_transition_commits_one_exact_root4_origin(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
+            database = Path(temporary) / "workspace.sqlite3"
+            connection = self._v6_connection(database)
+            self.addCleanup(connection.close)
+            result_backed = self._insert_v6_prepared(
+                connection,
+                suffix="transition-result",
+                with_result_reference=True,
+            )
+            self._insert_v6_result_dependents(
+                connection,
+                fixture=result_backed,
+                suffix="transition-result",
+            )
+            self._insert_v6_prepared(
+                connection,
+                suffix="transition-prepared",
+                with_result_reference=False,
+            )
+            self._seal_v6_genesis(connection)
+            source_root = str(
+                connection.execute(
+                    "SELECT current_root_digest FROM workspace_metadata WHERE singleton = 1"
+                ).fetchone()[0]
+            )
+            history_payload = [
+                {
+                    "version": int(row["version"]),
+                    "name": str(row["name"]),
+                    "digest_sha256": str(row["digest_sha256"]),
+                    "applied_at": str(row["applied_at"]),
+                }
+                for row in connection.execute(
+                    "SELECT version, name, digest_sha256, applied_at "
+                    "FROM schema_migration ORDER BY version"
+                )
+            ]
+            execution = _OfflineMigrationExecution(
+                execution_id="migration.schema-v7-private",
+                attempt_id="schema-v7-private.attempt.0001",
+                source_schema_version=6,
+                target_schema_version=7,
+                verified_backup_manifest_sha256=digest(b"backup.schema-v7-private"),
+                applied_history_sha256=digest(canonical_json_bytes(history_payload)),
+                plan_sha256=digest(b"plan.schema-v7-private"),
+                started_at="2026-08-10T12:02:00Z",
+                completed_at="2026-08-10T12:03:00Z",
+            )
+            migration = load_migrations()[6]
+            capability = _offline_migration_capability(
+                database,
+                root_identity="1" * 64,
+            )
+
+            _apply_offline_migration_plan(
+                connection,
+                pending_migrations=(
+                    (migration.version, migration.name, migration.digest_sha256),
+                ),
+                execution=execution,
+                capability=capability,
+            )
+
+            validated = _validated_schema_v7_root_transition(
+                connection,
+                execution=execution,
+            )
+            metadata = connection.execute(
+                "SELECT * FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            transition = connection.execute(
+                "SELECT * FROM workspace_root_contract_transition"
+            ).fetchone()
+            self.assertEqual(
+                int(connection.execute("PRAGMA user_version").fetchone()[0]),
+                7,
+            )
+            self.assertEqual(
+                int(connection.execute("PRAGMA foreign_keys").fetchone()[0]),
+                1,
+            )
+            self.assertEqual(int(metadata["schema_version"]), 7)
+            self.assertEqual(int(metadata["root_digest_version"]), 4)
+            self.assertEqual(int(metadata["current_project_commit"]), 1)
+            self.assertEqual(str(transition["source_root_digest"]), source_root)
+            self.assertEqual(validated.project_commit_no, 1)
+            self.assertEqual(validated.root_digest, str(metadata["current_root_digest"]))
+            authorization = json.loads(
+                str(
+                    connection.execute(
+                        "SELECT authorization_json FROM transition_journal "
+                        "WHERE command_kind = 'workspace_schema_root_transition'"
+                    ).fetchone()[0]
+                )
+            )
+            self.assertEqual(
+                authorization["migration_started_at"],
+                execution.started_at,
+            )
+            self.assertEqual(
+                authorization["applied_history_sha256"],
+                execution.applied_history_sha256,
+            )
+            self.assertEqual(
+                authorization["source_migration_set_digest"],
+                migration_set_digest(load_migrations()[:6]),
+            )
+            self.assertEqual(
+                authorization["source_schema_object_digest"],
+                _expected_schema_object_digest_for_version(6),
+            )
+            self.assertEqual(
+                int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM workspace_root_contract_transition"
+                    ).fetchone()[0]
+                ),
+                1,
+            )
+            self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
+            connection.close()
+
+    def test_v7_transition_faults_roll_back_and_retry_once(self) -> None:
+        fault_points = (
+            "after_v7_ddl",
+            "after_schema_v7_history",
+            "after_schema_v7_migration_execution",
+            "after_schema_v7_user_version",
+            "after_schema_v7_writer_epoch",
+            "after_schema_v7_transition_row",
+            "after_schema_v7_commit_placeholder",
+            "after_schema_v7_journal",
+            "after_schema_v7_root_computed",
+            "after_schema_v7_command_result",
+            "after_schema_v7_metadata",
+            "before_migration_commit",
+        )
+        migration = load_migrations()[6]
+        last_statement = len(tuple(_iter_statements(migration.sql)))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
+            for index, selected_point in enumerate(fault_points, start=1):
+                with self.subTest(fault_point=selected_point):
+                    database = Path(temporary) / f"fault-{index}.sqlite3"
+                    (
+                        connection,
+                        execution,
+                        capability,
+                        pending,
+                        source_metadata,
+                    ) = self._v7_transition_fixture(
+                        database,
+                        suffix=f"fault-{index}",
+                    )
+                    try:
+
+                        def inject(point, details):
+                            is_final_ddl = (
+                                selected_point == "after_v7_ddl"
+                                and point == "after_migration_statement"
+                                and int(details["statement_index"]) == last_statement
+                            )
+                            if point == selected_point or is_final_ddl:
+                                raise RuntimeError(f"injected fault: {selected_point}")
+
+                        with self.assertRaisesRegex(RuntimeError, "injected fault"):
+                            _apply_offline_migration_plan(
+                                connection,
+                                pending_migrations=pending,
+                                execution=execution,
+                                capability=capability,
+                                fault_hook=inject,
+                            )
+                        metadata = connection.execute(
+                            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+                        ).fetchone()
+                        self.assertEqual(
+                            tuple((key, metadata[key]) for key in metadata.keys()),
+                            source_metadata,
+                        )
+                        self.assertEqual(
+                            int(connection.execute("PRAGMA user_version").fetchone()[0]),
+                            6,
+                        )
+                        self.assertEqual(
+                            int(connection.execute("PRAGMA foreign_keys").fetchone()[0]),
+                            1,
+                        )
+                        self.assertEqual(
+                            tuple(
+                                int(row[0])
+                                for row in connection.execute(
+                                    "SELECT version FROM schema_migration ORDER BY version"
+                                )
+                            ),
+                            (1, 2, 3, 4, 5, 6),
+                        )
+                        self.assertIsNone(
+                            connection.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                                "AND name='workspace_root_contract_transition'"
+                            ).fetchone()
+                        )
+                        for table, expected_count in (
+                            ("project_commit", 1),
+                            ("writer_epoch", 0),
+                            ("transition_journal", 0),
+                            ("command_result", 0),
+                            ("migration_execution", 0),
+                        ):
+                            self.assertEqual(
+                                int(
+                                    connection.execute(
+                                        f"SELECT COUNT(*) FROM {table}"
+                                    ).fetchone()[0]
+                                ),
+                                expected_count,
+                            )
+
+                        _apply_offline_migration_plan(
+                            connection,
+                            pending_migrations=pending,
+                            execution=execution,
+                            capability=capability,
+                        )
+                        validated = _validated_schema_v7_root_transition(
+                            connection,
+                            execution=execution,
+                        )
+                        self.assertEqual(validated.project_commit_no, 1)
+                        self.assertEqual(
+                            int(
+                                connection.execute(
+                                    "SELECT COUNT(*) FROM workspace_root_contract_transition"
+                                ).fetchone()[0]
+                            ),
+                            1,
+                        )
+                    finally:
+                        connection.close()
+
+    def test_migrated_root4_store_requires_one_linked_transition_pair(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
+            root = Path(temporary) / "workspace"
+            root.mkdir()
+            paths = WorkspacePaths.from_root(root)
+            (
+                connection,
+                execution,
+                capability,
+                pending,
+                _source_metadata,
+            ) = self._v7_transition_fixture(
+                paths.database,
+                suffix="integrity",
+                root_identity=paths.root_identity,
+                populated=False,
+            )
+            try:
+                _apply_offline_migration_plan(
+                    connection,
+                    pending_migrations=pending,
+                    execution=execution,
+                    capability=capability,
+                )
+                history_payload = [
+                    {
+                        "version": int(row["version"]),
+                        "name": str(row["name"]),
+                        "digest_sha256": str(row["digest_sha256"]),
+                        "applied_at": str(row["applied_at"]),
+                    }
+                    for row in connection.execute(
+                        "SELECT version, name, digest_sha256, applied_at "
+                        "FROM schema_migration ORDER BY version"
+                    )
+                ]
+                migration8 = load_migrations()[7]
+                execution8 = _OfflineMigrationExecution(
+                    execution_id="migration.schema-v8-integrity",
+                    attempt_id="schema-v8-integrity.attempt.0001",
+                    source_schema_version=7,
+                    target_schema_version=8,
+                    verified_backup_manifest_sha256=digest(b"schema-v8.backup"),
+                    applied_history_sha256=digest(
+                        canonical_json_bytes(history_payload)
+                    ),
+                    plan_sha256=digest(b"schema-v8.plan"),
+                    started_at="2026-08-13T12:00:00Z",
+                    completed_at="2026-08-13T12:01:00Z",
+                )
+                _apply_offline_migration_plan(
+                    connection,
+                    pending_migrations=((
+                        migration8.version,
+                        migration8.name,
+                        migration8.digest_sha256,
+                    ),),
+                    execution=execution8,
+                    capability=_offline_migration_capability(
+                        paths.database,
+                        root_identity=paths.root_identity,
+                    ),
+                )
+            finally:
+                connection.close()
+
+            store = WorkspaceStore(paths, "riemann_hypothesis")
+            report = store.verify_integrity()
+            self.assertEqual(report.schema_version, 8)
+            self.assertEqual(report.current_project_commit, 2)
+            baseline_connection = _connect_workspace(paths.database)
+            try:
+                baseline_transition = _validated_schema_v7_root_transition(
+                    baseline_connection
+                )
+            finally:
+                baseline_connection.close()
+            self.assertEqual(baseline_transition.writer_epoch, 1)
+            metadata = store.read_metadata()
+            later_lease = store.claim_writer(
+                owner="test.schema-v7-later-writer",
+                creation_basis="post-migration history validation",
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+            )
+            active_metadata = store.read_metadata()
+            store.release_writer(
+                later_lease,
+                expected_project_commit=int(active_metadata["current_project_commit"]),
+                expected_root_digest=str(active_metadata["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    active_metadata["canonical_authority_digest"]
+                ),
+            )
+            later_report = store.verify_integrity()
+            self.assertEqual(later_report.current_project_commit, 2)
+
+            connection = _connect_workspace(paths.database)
+            try:
+                later_transition = _validated_schema_v7_root_transition(connection)
+                self.assertEqual(later_transition, baseline_transition)
+                transition_created_at = str(
+                    connection.execute(
+                        "SELECT created_at FROM workspace_root_contract_transition"
+                    ).fetchone()[0]
+                )
+                original_started_at = str(
+                    connection.execute(
+                        "SELECT started_at FROM migration_execution "
+                        "WHERE target_schema_version = 7"
+                    ).fetchone()[0]
+                )
+                original_source_applied_at = str(
+                    connection.execute(
+                        "SELECT applied_at FROM schema_migration WHERE version = 1"
+                    ).fetchone()[0]
+                )
+                original_history_sha256 = str(
+                    connection.execute(
+                        "SELECT applied_history_sha256 FROM migration_execution "
+                        "WHERE target_schema_version = 7"
+                    ).fetchone()[0]
+                )
+
+                connection.execute(
+                    "UPDATE schema_migration SET applied_at = ? WHERE version = 7",
+                    ("2026-08-10T12:03:01Z",),
+                )
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "target migration history is stale",
+                ):
+                    store.verify_integrity()
+                connection.execute(
+                    "UPDATE schema_migration SET applied_at = ? WHERE version = 7",
+                    (transition_created_at,),
+                )
+
+                connection.execute(
+                    "UPDATE migration_execution SET started_at = ? "
+                    "WHERE target_schema_version = 7",
+                    ("2026-08-10T12:02:01Z",),
+                )
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "transition journal dependencies are stale",
+                ):
+                    store.verify_integrity()
+                connection.execute(
+                    "UPDATE migration_execution SET started_at = ? "
+                    "WHERE target_schema_version = 7",
+                    (original_started_at,),
+                )
+
+                connection.execute(
+                    "UPDATE schema_migration SET applied_at = ? WHERE version = 1",
+                    ("2026-08-10T12:00:01Z",),
+                )
+                changed_history = [
+                    {
+                        "version": int(row["version"]),
+                        "name": str(row["name"]),
+                        "digest_sha256": str(row["digest_sha256"]),
+                        "applied_at": str(row["applied_at"]),
+                    }
+                    for row in connection.execute(
+                        "SELECT version, name, digest_sha256, applied_at "
+                        "FROM schema_migration WHERE version <= 6 ORDER BY version"
+                    )
+                ]
+                connection.execute(
+                    "UPDATE migration_execution SET applied_history_sha256 = ? "
+                    "WHERE target_schema_version = 7",
+                    (digest(canonical_json_bytes(changed_history)),),
+                )
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "transition journal dependencies are stale",
+                ):
+                    store.verify_integrity()
+                connection.execute(
+                    "UPDATE schema_migration SET applied_at = ? WHERE version = 1",
+                    (original_source_applied_at,),
+                )
+                connection.execute(
+                    "UPDATE migration_execution SET applied_history_sha256 = ? "
+                    "WHERE target_schema_version = 7",
+                    (original_history_sha256,),
+                )
+                self.assertEqual(store.verify_integrity().schema_version, 8)
+
+                connection.execute(
+                    "INSERT INTO migration_execution("
+                    "execution_id, attempt_id, source_schema_version, "
+                    "target_schema_version, verified_backup_manifest_sha256, "
+                    "applied_history_sha256, plan_sha256, started_at, completed_at, "
+                    "status, canonical_effect) VALUES ("
+                    "'migration.extra-schema7', 'extra-schema7.attempt.0001', 6, 7, "
+                    "?, ?, ?, '2026-08-10T12:04:00Z', '2026-08-10T12:05:00Z', "
+                    "'applied', 'none')",
+                    (digest(b"extra.backup"), digest(b"extra.history"), digest(b"extra.plan")),
+                )
+            finally:
+                connection.close()
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "transition is absent, extra, or unlinked",
+            ):
+                store.verify_integrity()
+
+    def test_v7_guards_reject_ambiguous_or_orphaned_v6_state(self) -> None:
+        cases = (
+            "metadata_source",
+            "duplicate_intent",
+            "duplicate_settlement",
+            "retry_lineage",
+            "duplicate_chain",
+            "binding_intent_mismatch",
+            "reference_binding_mismatch",
+            "partial_result",
+            "orphan_receipt",
+            "orphan_evidence",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                connection = self._v6_connection()
+                try:
+                    fixture = self._insert_v6_prepared(
+                        connection,
+                        suffix=case,
+                        with_result_reference=case
+                        in {"reference_binding_mismatch", "partial_result"},
+                    )
+                    if case == "metadata_source":
+                        connection.execute(
+                            "UPDATE workspace_metadata SET root_digest_version = 2"
+                        )
+                    elif case == "duplicate_intent":
+                        connection.execute(
+                            "INSERT INTO outbox_intent("
+                            "intent_id, session_id, session_revision, "
+                            "envelope_digest, envelope_json, lifecycle, created_at"
+                            ") VALUES ('intent.duplicate', ?, 1, ?, '{}', "
+                            "'pending', '2026-08-10T12:03:00Z')",
+                            (fixture["session_id"], digest(b"duplicate")),
+                        )
+                    elif case == "duplicate_settlement":
+                        for ordinal in (1, 2):
+                            connection.execute(
+                                "INSERT INTO session_settlement("
+                                "settlement_id, session_id, session_revision, "
+                                "attempt_references_json, charge_basis_json, "
+                                "release_conversion_json, evidence_binding_id, "
+                                "command_id, created_at) VALUES (?, ?, 1, '[]', "
+                                "'{}', '{}', NULL, ?, '2026-08-10T12:03:00Z')",
+                                (
+                                    f"settlement.duplicate.{ordinal}",
+                                    fixture["session_id"],
+                                    f"command.duplicate.{ordinal}",
+                                ),
+                            )
+                    elif case == "retry_lineage":
+                        connection.execute(
+                            "UPDATE session_attempt_binding "
+                            "SET attempt_sequence = 2 WHERE attempt_id = ?",
+                            (fixture["attempt_id"],),
+                        )
+                    elif case == "duplicate_chain":
+                        second = self._insert_v6_prepared(
+                            connection,
+                            suffix="duplicate-chain-second",
+                            with_result_reference=False,
+                        )
+                        connection.execute(
+                            "UPDATE session_attempt_binding SET attempt_chain_id = ? "
+                            "WHERE attempt_id = ?",
+                            (f"chain.{case}", second["attempt_id"]),
+                        )
+                    elif case == "binding_intent_mismatch":
+                        connection.execute(
+                            "UPDATE outbox_intent SET envelope_digest = ? "
+                            "WHERE intent_id = ?",
+                            (digest(b"mismatch"), fixture["intent_id"]),
+                        )
+                    elif case == "reference_binding_mismatch":
+                        connection.execute(
+                            "UPDATE attempt_reference SET intent_digest = ? "
+                            "WHERE attempt_id = ?",
+                            (digest(b"reference-mismatch"), fixture["attempt_id"]),
+                        )
+                    elif case == "partial_result":
+                        connection.execute(
+                            "UPDATE attempt_reference SET result_digest = NULL "
+                            "WHERE attempt_id = ?",
+                            (fixture["attempt_id"],),
+                        )
+                    elif case == "orphan_receipt":
+                        connection.execute(
+                            "INSERT INTO inbox_receipt("
+                            "receipt_id, attempt_id, envelope_digest, envelope_json, "
+                            "lifecycle, created_at"
+                            ") VALUES ('receipt.orphan', 'attempt.orphan', ?, '{}', "
+                            "'received', '2026-08-10T12:03:00Z')",
+                            (digest(b"orphan"),),
+                        )
+                    else:
+                        connection.execute(
+                            "INSERT INTO attempt_evidence_binding("
+                            "binding_id, attempt_id, result_receipt_id, "
+                            "result_digest, evidence_id, evidence_revision, "
+                            "evidence_payload_digest, closure_id, closure_digest, "
+                            "created_at) VALUES ('binding.orphan', ?, "
+                            "'receipt.orphan', ?, 'evidence.orphan', 1, ?, "
+                            "'closure.orphan', ?, '2026-08-10T12:03:00Z')",
+                            (
+                                fixture["attempt_id"],
+                                digest(b"result.orphan"),
+                                digest(b"evidence.orphan"),
+                                digest(b"closure.orphan"),
+                            ),
+                        )
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        self._apply_v7(connection)
+                finally:
+                    connection.close()
+
+    def test_v7_composite_foreign_keys_reject_cross_wired_authority(self) -> None:
+        connection = sqlite3.connect(":memory:", isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        self.addCleanup(connection.close)
+        connection.execute("PRAGMA foreign_keys = OFF")
+        self._apply_through(connection, 7)
+        connection.execute("PRAGMA foreign_keys = ON")
+        first = self._insert_v7_attempt(connection, suffix="first")
+        second = self._insert_v7_attempt(connection, suffix="second")
+
+        def insert_second_receipt(fixture: dict[str, str], suffix: str) -> str:
+            receipt_id = f"receipt.v7.{suffix}.2"
+            connection.execute(
+                "INSERT INTO inbox_receipt("
+                "receipt_id, receipt_contract_version, attempt_id, "
+                "execution_intent_id, attempt_chain_id, attempt_sequence, "
+                "observation_sequence, predecessor_receipt_id, "
+                "predecessor_receipt_sha256, envelope_digest, envelope_json, "
+                "termination_observation_sha256, lifecycle, created_at) "
+                "VALUES (?, 7, ?, ?, ?, 1, 2, ?, ?, ?, '{}', ?, 'received', "
+                "'2026-08-10T12:05:00Z')",
+                (
+                    receipt_id,
+                    fixture["attempt_id"],
+                    fixture["intent_id"],
+                    fixture["chain_id"],
+                    fixture["receipt_id"],
+                    digest((suffix + ".receipt-1").encode("utf-8")),
+                    digest((suffix + ".result-2").encode("utf-8")),
+                    digest((suffix + ".observation-2").encode("utf-8")),
+                ),
+            )
+            return receipt_id
+
+        first_receipt_2 = insert_second_receipt(first, "first")
+        second_receipt_2 = insert_second_receipt(second, "second")
+        first_disposition_2 = "disposition.v7.first.2"
+        connection.execute(
+            "INSERT INTO session_attempt_disposition_transition("
+            "disposition_id, disposition_contract_version, session_id, "
+            "session_revision, attempt_id, transition_sequence, "
+            "predecessor_disposition_id, predecessor_disposition_sha256, "
+            "result_receipt_id, result_digest, termination_observation_sha256, "
+            "action, normalized_reason, disposition_sha256, created_at, row_digest) "
+            "VALUES (?, 1, ?, 1, ?, 2, ?, ?, ?, ?, ?, 'terminal_operational', "
+            "'provider_failed', ?, '2026-08-10T12:05:00Z', ?)",
+            (
+                first_disposition_2,
+                first["session_id"],
+                first["attempt_id"],
+                first["disposition_id"],
+                first["disposition_sha256"],
+                first_receipt_2,
+                digest(b"first.result-2"),
+                digest(b"first.observation-2"),
+                digest(b"first.disposition-2"),
+                digest(b"first.disposition-row-2"),
+            ),
+        )
+
+        mutations = {
+            "attempt_allocation_scope": (
+                "UPDATE attempt_reference SET allocation_id = ?, "
+                "allocation_sha256 = ? WHERE attempt_id = ?",
+                (
+                    second["allocation_id"],
+                    second["allocation_sha256"],
+                    first["attempt_id"],
+                ),
+            ),
+            "receipt_attempt_identity": (
+                "UPDATE inbox_receipt SET execution_intent_id = ?, "
+                "attempt_chain_id = ? WHERE receipt_id = ?",
+                (second["intent_id"], second["chain_id"], first["receipt_id"]),
+            ),
+            "receipt_predecessor_attempt": (
+                "UPDATE inbox_receipt SET predecessor_receipt_id = ? "
+                "WHERE receipt_id = ?",
+                (second["receipt_id"], first_receipt_2),
+            ),
+            "disposition_attempt_scope": (
+                "UPDATE session_attempt_disposition_transition SET attempt_id = ? "
+                "WHERE disposition_id = ?",
+                (second["attempt_id"], first["disposition_id"]),
+            ),
+            "disposition_result_attempt": (
+                "UPDATE session_attempt_disposition_transition "
+                "SET result_receipt_id = ? WHERE disposition_id = ?",
+                (second_receipt_2, first["disposition_id"]),
+            ),
+            "disposition_predecessor_session": (
+                "UPDATE session_attempt_disposition_transition "
+                "SET predecessor_disposition_id = ? WHERE disposition_id = ?",
+                (second["disposition_id"], first_disposition_2),
+            ),
+            "binding_allocation_scope": (
+                "UPDATE session_attempt_binding SET allocation_id = ? "
+                "WHERE binding_id = ?",
+                (second["allocation_id"], first["binding_id"]),
+            ),
+        }
+        for label, (statement, parameters) in mutations.items():
+            with self.subTest(label=label):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    connection.execute(statement, parameters)
+
+        connection.execute("SAVEPOINT prepared_receipt_cross_wire")
+        try:
+            connection.execute(
+                "DELETE FROM prepared_attempt_receipt WHERE attempt_id = ?",
+                (second["attempt_id"],),
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    "UPDATE prepared_attempt_receipt SET attempt_id = ? "
+                    "WHERE attempt_id = ?",
+                    (second["attempt_id"], first["attempt_id"]),
+                )
+        finally:
+            connection.execute("ROLLBACK TO prepared_receipt_cross_wire")
+            connection.execute("RELEASE prepared_receipt_cross_wire")
+
+        evidence_id = "evidence.v7.cross-wire"
+        closure_id = "closure.v7.cross-wire"
+        connection.execute(
+            "INSERT INTO evidence_item_revision("
+            "evidence_id, revision, subtype, subject_json, exact_scope_json, rigor, "
+            "limitations_json, non_inferences_json, security_json, retention_json, "
+            "availability_state, canonical_effect, payload_digest, created_at) "
+            "VALUES (?, 1, 'research_attempt_result', '{}', '{}', 'bounded', "
+            "'[]', '[]', '{}', '{}', 'verified_available', 'none', ?, "
+            "'2026-08-10T12:05:00Z')",
+            (evidence_id, digest(b"evidence.v7.cross-wire")),
+        )
+        connection.execute(
+            "INSERT INTO closure_manifest("
+            "closure_id, root_kind, root_digest, members_json, contract_json, "
+            "created_at) VALUES (?, 'evidence_item', ?, '[]', '{}', "
+            "'2026-08-10T12:05:00Z')",
+            (closure_id, digest(b"closure.v7.cross-wire")),
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO attempt_evidence_binding("
+                "binding_id, binding_contract_version, attempt_id, "
+                "result_receipt_id, result_digest, evidence_id, evidence_revision, "
+                "evidence_payload_digest, closure_id, closure_digest, created_at) "
+                "VALUES ('evidence-binding.v7.cross-wire', 7, ?, ?, ?, ?, 1, ?, ?, ?, "
+                "'2026-08-10T12:05:00Z')",
+                (
+                    first["attempt_id"],
+                    second["receipt_id"],
+                    second["result_digest"],
+                    evidence_id,
+                    digest(b"evidence.v7.cross-wire"),
+                    closure_id,
+                    digest(b"closure.v7.cross-wire"),
+                ),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO session_settlement("
+                "settlement_id, settlement_contract_version, session_id, "
+                "session_revision, attempt_references_json, attempt_chain_sha256, "
+                "final_attempt_id, allocation_id, disposition_head_id, "
+                "disposition_head_sha256, charge_basis_json, charge_basis_sha256, "
+                "release_conversion_json, release_conversion_sha256, "
+                "evidence_binding_id, command_id, created_at) "
+                "VALUES ('settlement.v7.cross-wire', 7, ?, 1, '[]', ?, ?, ?, ?, ?, "
+                "'{}', ?, '{}', ?, NULL, 'command.v7.cross-wire', "
+                "'2026-08-10T12:05:00Z')",
+                (
+                    first["session_id"],
+                    digest(b"chain.cross-wire"),
+                    first["attempt_id"],
+                    second["allocation_id"],
+                    first["disposition_id"],
+                    first["disposition_sha256"],
+                    digest(b"charge.cross-wire"),
+                    digest(b"release.cross-wire"),
+                ),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO inbox_receipt("
+                "receipt_id, receipt_contract_version, attempt_id, "
+                "execution_intent_id, attempt_chain_id, attempt_sequence, "
+                "observation_sequence, predecessor_receipt_id, "
+                "predecessor_receipt_sha256, envelope_digest, envelope_json, "
+                "termination_observation_sha256, lifecycle, created_at) "
+                "VALUES ('receipt.v7.legacy-orphan', 1, 'attempt.missing', NULL, "
+                "NULL, NULL, NULL, NULL, NULL, ?, '{}', NULL, 'received', "
+                "'2026-08-10T12:05:00Z')",
+                (digest(b"legacy-orphan-receipt"),),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO session_settlement("
+                "settlement_id, settlement_contract_version, session_id, "
+                "session_revision, attempt_references_json, attempt_chain_sha256, "
+                "final_attempt_id, allocation_id, disposition_head_id, "
+                "disposition_head_sha256, charge_basis_json, charge_basis_sha256, "
+                "release_conversion_json, release_conversion_sha256, "
+                "evidence_binding_id, command_id, created_at) "
+                "VALUES ('settlement.v7.legacy-orphan-evidence', 1, ?, 1, '[]', "
+                "NULL, NULL, NULL, NULL, NULL, '{}', NULL, '{}', NULL, "
+                "'evidence-binding.missing', 'command.v7.legacy-orphan-evidence', "
+                "'2026-08-10T12:05:00Z')",
+                (first["session_id"],),
+            )
+        connection.execute(
+            "INSERT INTO workspace_metadata("
+            "singleton, project_id, application_version, schema_version, "
+            "root_identity, lifecycle, canonical_authority_json, "
+            "canonical_authority_digest, current_writer_epoch, "
+            "current_project_commit, current_root_digest, transition_head_digest, "
+            "created_at, updated_at, operating_mode, root_digest_version) "
+            "VALUES (1, 'riemann_hypothesis', ?, 7, ?, 'quiesced', '{}', ?, "
+            "NULL, 0, ?, NULL, '2026-08-10T12:05:00Z', "
+            "'2026-08-10T12:05:00Z', 'mission_runtime', 4)",
+            (APPLICATION_VERSION, "1" * 64, "2" * 64, "3" * 64),
+        )
+        connection.execute(
+            "INSERT INTO writer_epoch("
+            "epoch, project_id, owner, lifecycle, creation_basis, "
+            "predecessor_epoch, takeover_evidence_json, created_at, closed_at, "
+            "row_digest) VALUES (1, 'riemann_hypothesis', 'migration.v7', "
+            "'quiesced', 'migration', NULL, NULL, '2026-08-10T12:05:00Z', "
+            "'2026-08-10T12:05:00Z', ?)",
+            (digest(b"writer.v7"),),
+        )
+        connection.execute(
+            "INSERT INTO project_commit("
+            "commit_no, project_id, root_digest, canonical_authority_digest, "
+            "transition_head_digest, command_id, created_by, created_at) "
+            "VALUES (0, 'riemann_hypothesis', ?, ?, NULL, NULL, 'migration.v7', "
+            "'2026-08-10T12:05:00Z')",
+            ("3" * 64, "2" * 64),
+        )
+        for ordinal in (1, 2):
+            connection.execute(
+                "INSERT INTO migration_execution("
+                "execution_id, attempt_id, source_schema_version, "
+                "target_schema_version, verified_backup_manifest_sha256, "
+                "applied_history_sha256, plan_sha256, started_at, completed_at, "
+                "status, canonical_effect) VALUES (?, ?, 6, 7, ?, ?, ?, "
+                "'2026-08-10T12:05:00Z', '2026-08-10T12:05:00Z', "
+                "'applied', 'none')",
+                (
+                    f"migration.execution.{ordinal}",
+                    f"migration.attempt.{ordinal}",
+                    digest(f"backup.{ordinal}".encode("utf-8")),
+                    digest(f"history.{ordinal}".encode("utf-8")),
+                    digest(f"plan.{ordinal}".encode("utf-8")),
+                ),
+            )
+        root_transition_sql = (
+            "INSERT INTO workspace_root_contract_transition("
+            "transition_id, command_id, writer_epoch, migration_execution_id, "
+            "migration_attempt_id, plan_sha256, "
+            "verified_backup_manifest_sha256, source_project_commit, "
+            "source_root_digest, source_transition_head_digest, "
+            "canonical_authority_digest, source_schema_version, "
+            "target_schema_version, source_root_digest_version, "
+            "target_root_digest_version, target_migration_set_digest, "
+            "target_schema_object_digest, canonical_effect, created_at, "
+            "row_digest) VALUES (?, ?, 1, ?, ?, ?, ?, 0, ?, ?, ?, 6, 7, 3, 4, "
+            "?, ?, 'none', '2026-08-10T12:05:00Z', ?)"
+        )
+        common_root_values = (
+            digest(b"root-transition.plan"),
+            digest(b"root-transition.backup"),
+            "3" * 64,
+            "2" * 64,
+            digest(b"root-transition.migration-set"),
+            digest(b"root-transition.schema"),
+            digest(b"root-transition.row"),
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            connection.execute(
+                root_transition_sql,
+                (
+                    "root-transition.cross-execution",
+                    "command.root-transition.cross-execution",
+                    "migration.execution.1",
+                    "migration.attempt.2",
+                    common_root_values[0],
+                    common_root_values[1],
+                    common_root_values[2],
+                    None,
+                    common_root_values[3],
+                    common_root_values[4],
+                    common_root_values[5],
+                    common_root_values[6],
+                ),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            connection.execute(
+                root_transition_sql,
+                (
+                    "root-transition.bad-head",
+                    "command.root-transition.bad-head",
+                    "migration.execution.1",
+                    "migration.attempt.1",
+                    common_root_values[0],
+                    common_root_values[1],
+                    common_root_values[2],
+                    "not-a-digest",
+                    common_root_values[3],
+                    common_root_values[4],
+                    common_root_values[5],
+                    common_root_values[6],
+                ),
+            )
+        self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
+
+    def test_v7_offline_apply_requires_exact_schema6_suffix(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="codex-schema-v7-apply-") as temporary:
+            database = Path(temporary) / "workspace.sqlite3"
+            connection = sqlite3.connect(database, isolation_level=None)
+            try:
+                self._apply_through(connection, 1)
+                migrations = load_migrations()
+                pending = tuple(
+                    (item.version, item.name, item.digest_sha256)
+                    for item in migrations
+                    if 1 < item.version <= 7
+                )
+                execution = _OfflineMigrationExecution(
+                    execution_id="migration.invalid-v1-v7",
+                    attempt_id="migration.invalid-v1-v7.attempt.1",
+                    source_schema_version=1,
+                    target_schema_version=7,
+                    verified_backup_manifest_sha256=digest(b"backup"),
+                    applied_history_sha256=digest(b"history"),
+                    plan_sha256=digest(b"plan"),
+                    started_at="2026-08-10T12:06:00Z",
+                    completed_at="2026-08-10T12:06:01Z",
+                )
+                capability = _offline_migration_capability(
+                    database,
+                    root_identity=digest(b"root"),
+                )
+                with self.assertRaises(WorkspaceSchemaError):
+                    _apply_offline_migration_plan(
+                        connection,
+                        pending_migrations=pending,
+                        execution=execution,
+                        capability=capability,
+                    )
+                self.assertEqual(
+                    connection.execute("PRAGMA user_version").fetchone()[0], 0
+                )
+                self.assertEqual(
+                    tuple(
+                        row[0]
+                        for row in connection.execute(
+                            "SELECT version FROM schema_migration ORDER BY version"
+                        )
+                    ),
+                    (1,),
+                )
+            finally:
+                connection.close()
+
+    def test_public_plan_rejects_non_v6_source_targeting_schema7(self) -> None:
+        migration = load_migrations()[0]
+        manifest = SimpleNamespace(
+            manifest_sha256=digest(b"manifest"),
+            store=SimpleNamespace(
+                schema_version=1,
+                migration_history=(
+                    SimpleNamespace(
+                        version=1,
+                        name=migration.name,
+                        digest_sha256=migration.digest_sha256,
+                    ),
+                ),
+                migration_history_sha256=digest(b"history"),
+                operating_mode="inactive_foundation",
+                root_digest_version=1,
+                current_writer_epoch=None,
+                writer_lifecycle=RecoveryLifecycle.OFFLINE.value,
+            ),
+        )
+        backup = BackupSet(path=Path("synthetic-v1-backup"), manifest=manifest)
+        with patch(
+            "research_core.workspace_recovery.verify_backup_set",
+            return_value=backup,
+        ):
+            with self.assertRaises(RecoveryError) as captured:
+                prepare_offline_migration(
+                    backup=backup,
+                    target_schema_version=7,
+                    lifecycle=RecoveryLifecycle.OFFLINE,
+                )
+        self.assertEqual(captured.exception.code, "migration_history_unsupported")
+
+    def test_target7_public_preflight_rejects_nonmission_sources_before_artifacts(
+        self,
+    ) -> None:
+        migrations = load_migrations()
+        history = tuple(
+            SimpleNamespace(
+                version=item.version,
+                name=item.name,
+                digest_sha256=item.digest_sha256,
+            )
+            for item in migrations[:6]
+        )
+        pending = (
+            (
+                migrations[6].version,
+                migrations[6].name,
+                migrations[6].digest_sha256,
+            ),
+        )
+        cases = {
+            "inactive_root1": {
+                "operating_mode": "inactive_foundation",
+                "root_digest_version": 1,
+                "current_writer_epoch": None,
+                "writer_lifecycle": RecoveryLifecycle.OFFLINE.value,
+            },
+            "mission_wrong_root1": {
+                "operating_mode": "mission_runtime",
+                "root_digest_version": 1,
+                "current_writer_epoch": None,
+                "writer_lifecycle": RecoveryLifecycle.OFFLINE.value,
+            },
+            "non_mission_observer": {
+                "operating_mode": "pre_cutover_observer",
+                "root_digest_version": 2,
+                "current_writer_epoch": None,
+                "writer_lifecycle": RecoveryLifecycle.QUIESCED.value,
+            },
+            "current_writer": {
+                "operating_mode": "mission_runtime",
+                "root_digest_version": 3,
+                "current_writer_epoch": 1,
+                "writer_lifecycle": RecoveryLifecycle.ACTIVE.value,
+            },
+        }
+        with tempfile.TemporaryDirectory(
+            prefix="codex-schema-v7-preflight-"
+        ) as temporary:
+            owner = Path(temporary)
+            for name, values in cases.items():
+                with self.subTest(source=name):
+                    history_sha256 = digest(f"history.{name}".encode("utf-8"))
+                    manifest_sha256 = digest(f"manifest.{name}".encode("utf-8"))
+                    store_binding = SimpleNamespace(
+                        schema_version=6,
+                        migration_history=history,
+                        migration_history_sha256=history_sha256,
+                        **values,
+                    )
+                    backup = BackupSet(
+                        path=owner / name / "backups" / "backup-source",
+                        manifest=SimpleNamespace(
+                            manifest_sha256=manifest_sha256,
+                            store=store_binding,
+                        ),
+                    )
+                    plan = OfflineMigrationPlan(
+                        current_schema_version=6,
+                        target_schema_version=7,
+                        verified_backup_manifest_sha256=manifest_sha256,
+                        applied_history_sha256=history_sha256,
+                        pending_migrations=pending,
+                        lifecycle=RecoveryLifecycle.OFFLINE,
+                    )
+                    with patch(
+                        "research_core.workspace_recovery.verify_backup_set",
+                        return_value=backup,
+                    ):
+                        with self.assertRaises(RecoveryError):
+                            prepare_offline_migration(
+                                backup=backup,
+                                target_schema_version=7,
+                                lifecycle=RecoveryLifecycle.OFFLINE,
+                            )
+                    with patch(
+                        "research_core.workspace_recovery."
+                        "_verify_backup_for_trust_transition",
+                        return_value=backup,
+                    ):
+                        with self.assertRaises(MigrationExecutionError):
+                            execute_offline_migration(
+                                plan=plan,
+                                backup=backup,
+                                migration_id=f"preflight-{name}",
+                                actor="test.schema-v7-preflight",
+                            )
+                    self.assertFalse((owner / name / "recovery").exists())
+
+    def test_v7_postinspection_rejects_a_stale_root_transition(self) -> None:
+        with tempfile.TemporaryDirectory(
+            prefix="codex-schema-v7-inspection-",
+            ignore_cleanup_errors=True,
+        ) as temporary:
+            database = Path(temporary) / "workspace.sqlite3"
+            (
+                connection,
+                execution,
+                capability,
+                pending,
+                source_metadata_items,
+            ) = self._v7_transition_fixture(
+                database,
+                suffix="inspection",
+                populated=False,
+            )
+            source_metadata = dict(source_metadata_items)
+            source_history = tuple(
+                SimpleNamespace(
+                    version=int(row["version"]),
+                    name=str(row["name"]),
+                    digest_sha256=str(row["digest_sha256"]),
+                )
+                for row in connection.execute(
+                    "SELECT version, name, digest_sha256 FROM schema_migration "
+                    "WHERE version <= 6 ORDER BY version"
+                )
+            )
+            _apply_offline_migration_plan(
+                connection,
+                pending_migrations=pending,
+                execution=execution,
+                capability=capability,
+            )
+            plan = OfflineMigrationPlan(
+                current_schema_version=6,
+                target_schema_version=7,
+                verified_backup_manifest_sha256=(
+                    execution.verified_backup_manifest_sha256
+                ),
+                applied_history_sha256=execution.applied_history_sha256,
+                pending_migrations=pending,
+                lifecycle=RecoveryLifecycle.QUIESCED,
+            )
+            source_store = SimpleNamespace(
+                project_id="riemann_hypothesis",
+                root_identity=str(source_metadata["root_identity"]),
+                application_version=str(source_metadata["application_version"]),
+                schema_version=6,
+                operating_mode="mission_runtime",
+                root_digest_version=3,
+                migration_history=source_history,
+                migration_history_sha256=execution.applied_history_sha256,
+                canonical_authority_digest=str(
+                    source_metadata["canonical_authority_digest"]
+                ),
+                current_writer_epoch=None,
+                writer_epoch_high_watermark=0,
+                writer_lifecycle=str(source_metadata["lifecycle"]),
+                project_commit_id=int(source_metadata["current_project_commit"]),
+                project_root_digest=str(source_metadata["current_root_digest"]),
+                transition_head=source_metadata["transition_head_digest"],
+            )
+            verified = BackupSet(
+                path=Path(temporary) / "backup-source",
+                manifest=SimpleNamespace(
+                    manifest_sha256=execution.verified_backup_manifest_sha256,
+                    store=source_store,
+                ),
+            )
+            state = {
+                "migration_id": execution.execution_id.removeprefix("migration."),
+                "source_logical_sha256": digest(b"unused-source-logical"),
+            }
+            exact = _inspect_database(
+                connection,
+                state=state,
+                plan=plan,
+                verified=verified,
+                plan_sha256=execution.plan_sha256,
+            )
+            self.assertEqual(exact.classification, "exact_commit")
+
+            for field, wrong_value in (
+                ("project_id", "foreign_project"),
+                ("root_identity", "f" * 64),
+                ("canonical_authority_digest", "e" * 64),
+                ("project_commit_id", 1),
+                ("project_root_digest", "d" * 64),
+                ("transition_head", "c" * 64),
+                ("writer_epoch_high_watermark", 1),
+                ("writer_lifecycle", RecoveryLifecycle.OFFLINE.value),
+            ):
+                with self.subTest(stale_source_field=field):
+                    stale_store = SimpleNamespace(
+                        **{
+                            **vars(source_store),
+                            field: wrong_value,
+                        }
+                    )
+                    stale_verified = BackupSet(
+                        path=verified.path,
+                        manifest=SimpleNamespace(
+                            manifest_sha256=execution.verified_backup_manifest_sha256,
+                            store=stale_store,
+                        ),
+                    )
+                    stale_source = _inspect_database(
+                        connection,
+                        state=state,
+                        plan=plan,
+                        verified=stale_verified,
+                        plan_sha256=execution.plan_sha256,
+                    )
+                    self.assertEqual(stale_source.classification, "ambiguous")
+
+            connection.execute(
+                "UPDATE workspace_metadata SET application_version = 'stale-version' "
+                "WHERE singleton = 1"
+            )
+            stale_application = _inspect_database(
+                connection,
+                state=state,
+                plan=plan,
+                verified=verified,
+                plan_sha256=execution.plan_sha256,
+            )
+            self.assertEqual(stale_application.classification, "ambiguous")
+            connection.execute(
+                "UPDATE workspace_metadata SET application_version = ? "
+                "WHERE singleton = 1",
+                (APPLICATION_VERSION,),
+            )
+
+            connection.execute(
+                "UPDATE workspace_root_contract_transition SET plan_sha256 = ?",
+                (digest(b"stale-transition-plan"),),
+            )
+            stale = _inspect_database(
+                connection,
+                state=state,
+                plan=plan,
+                verified=verified,
+                plan_sha256=execution.plan_sha256,
+            )
+            self.assertEqual(stale.classification, "ambiguous")
+            connection.close()
 
 
 class OfflineMigrationExecutorTests(unittest.TestCase):
@@ -457,6 +2617,37 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 for statement in _iter_statements(load_migrations()[0].sql)
                 if statement.startswith("CREATE TABLE evidence_relation ")
             )
+            transition_rows = tuple(
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM transition_journal ORDER BY sequence_no"
+                )
+            )
+            transition_ddl = next(
+                statement
+                for statement in _iter_statements(load_migrations()[0].sql)
+                if statement.startswith("CREATE TABLE transition_journal ")
+            )
+            transition_columns = (
+                "sequence_no",
+                "project_id",
+                "project_commit_no",
+                "command_id",
+                "command_kind",
+                "request_digest",
+                "actor",
+                "writer_epoch",
+                "changed_heads_json",
+                "auxiliary_writes_json",
+                "auxiliary_writes_digest",
+                "evidence_head_advances_json",
+                "evidence_head_advances_digest",
+                "authorization_json",
+                "canonical_effect",
+                "predecessor_digest",
+                "digest_sha256",
+                "created_at",
+            )
             baseline_table_ddl = {
                 table_name: next(
                     statement
@@ -467,11 +2658,57 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                     "session_settlement",
                     "outbox_intent",
                     "inbox_receipt",
+                    "attempt_reference",
+                )
+            }
+            historical_admission_table_ddl = {
+                table_name: next(
+                    statement
+                    for statement in _iter_statements(load_migrations()[0].sql)
+                    if statement.startswith(f"CREATE TABLE {table_name} ")
+                )
+                for table_name in (
+                    "admission_case_preparation",
+                    "admission_objection",
+                    "admission_review_binding",
+                    "admission_decision_binding",
                 )
             }
             connection.execute("BEGIN EXCLUSIVE")
-            connection.execute("DROP TABLE attempt_evidence_binding")
-            connection.execute("DROP TABLE session_attempt_binding")
+            connection.execute("DROP TABLE transition_journal")
+            connection.execute(transition_ddl)
+            connection.executemany(
+                "INSERT INTO transition_journal ("
+                + ", ".join(transition_columns)
+                + ") VALUES ("
+                + ", ".join("?" for _ in transition_columns)
+                + ")",
+                tuple(
+                    tuple(row[column] for column in transition_columns)
+                    for row in transition_rows
+                ),
+            )
+            connection.execute("DROP TABLE admission_canonical_transaction")
+            connection.execute("DROP TABLE admission_decision")
+            connection.execute("DROP TABLE admission_review")
+            connection.execute("DROP TABLE admission_case")
+            for table_name in (
+                "admission_case_preparation",
+                "admission_objection",
+                "admission_review_binding",
+                "admission_decision_binding",
+            ):
+                connection.execute(historical_admission_table_ddl[table_name])
+            for table_name in (
+                "workspace_root_contract_transition",
+                "prepared_attempt_receipt",
+                "session_attempt_disposition_transition",
+                "attempt_evidence_binding",
+                "session_attempt_binding",
+                "attempt_reference",
+                "session_attempt_allocation",
+            ):
+                connection.execute(f"DROP TABLE {table_name}")
             connection.execute("DROP TABLE session_settlement")
             connection.execute("DROP TABLE outbox_intent")
             connection.execute("DROP TABLE inbox_receipt")
@@ -479,6 +2716,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 "session_settlement",
                 "outbox_intent",
                 "inbox_receipt",
+                "attempt_reference",
             ):
                 connection.execute(baseline_table_ddl[table_name])
             connection.execute("DROP TABLE card11_campaign_observation")
@@ -521,6 +2759,8 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             if target_schema_version == 1:
                 connection.execute("DROP TABLE alert_acknowledgement")
                 connection.execute("DROP TABLE migration_execution")
+            else:
+                connection.execute("DROP INDEX migration_execution_exact_attempt")
             connection.execute(
                 "DELETE FROM schema_migration WHERE version > ?",
                 (target_schema_version,),
@@ -728,6 +2968,436 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         self.assertFalse(state["mission_auto_resume"])
         self.assertEqual(state["canonical_effect"], "none")
         return state
+
+    def test_v6_transition_journal_upgrade_is_atomic_and_closed(self) -> None:
+        with closing(sqlite3.connect(self.paths.database)) as fresh:
+            fresh.execute("PRAGMA foreign_keys = ON")
+            fresh_ddl = str(
+                fresh.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' "
+                    "AND name='transition_journal'"
+                ).fetchone()[0]
+            )
+            self.assertIn("'none', 'exact_authorized_delta'", fresh_ddl)
+            self.assertEqual(tuple(fresh.execute("PRAGMA foreign_key_check")), ())
+
+        database = self.owner / "transition-journal-v5.sqlite3"
+        migrations = load_migrations()
+        self.assertEqual(
+            tuple(item.version for item in migrations),
+            (1, 2, 3, 4, 5, 6, 7, 8),
+        )
+        with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute("BEGIN EXCLUSIVE")
+            try:
+                for migration in migrations[:5]:
+                    for statement in _iter_statements(migration.sql):
+                        connection.execute(statement)
+                    connection.execute(
+                        "INSERT INTO schema_migration("
+                        "version, name, digest_sha256, applied_at"
+                        ") VALUES (?, ?, ?, ?)",
+                        (
+                            migration.version,
+                            migration.name,
+                            migration.digest_sha256,
+                            "2026-08-09T12:00:00Z",
+                        ),
+                    )
+                connection.execute(
+                    "INSERT INTO workspace_metadata("
+                    "singleton, project_id, application_version, schema_version, "
+                    "root_identity, lifecycle, canonical_authority_json, "
+                    "canonical_authority_digest, current_writer_epoch, "
+                    "current_project_commit, current_root_digest, "
+                    "transition_head_digest, created_at, updated_at, "
+                    "operating_mode, root_digest_version"
+                    ") VALUES (1, ?, ?, 5, ?, 'offline', '{}', ?, 1, 1, ?, ?, "
+                    "?, ?, 'inactive_foundation', 2)",
+                    (
+                        "riemann_hypothesis",
+                        "research-workspace-inactive-v1",
+                        "1" * 64,
+                        "2" * 64,
+                        "3" * 64,
+                        "4" * 64,
+                        "2026-08-09T12:00:00Z",
+                        "2026-08-09T12:00:00Z",
+                    ),
+                )
+                connection.execute(
+                    "INSERT INTO writer_epoch("
+                    "epoch, project_id, owner, lifecycle, creation_basis, "
+                    "predecessor_epoch, takeover_evidence_json, created_at, "
+                    "closed_at, row_digest"
+                    ") VALUES (1, ?, 'test.migration', 'quiesced', "
+                    "'v5 transition journal fixture', NULL, NULL, ?, ?, ?)",
+                    (
+                        "riemann_hypothesis",
+                        "2026-08-09T12:00:00Z",
+                        "2026-08-09T12:00:00Z",
+                        "5" * 64,
+                    ),
+                )
+                connection.execute(
+                    "INSERT INTO transition_journal("
+                    "sequence_no, project_id, project_commit_no, command_id, "
+                    "command_kind, request_digest, actor, writer_epoch, "
+                    "changed_heads_json, auxiliary_writes_json, "
+                    "auxiliary_writes_digest, evidence_head_advances_json, "
+                    "evidence_head_advances_digest, authorization_json, "
+                    "canonical_effect, predecessor_digest, digest_sha256, created_at"
+                    ") VALUES (1, ?, 1, 'command.v5', 'fixture', ?, "
+                    "'test.migration', 1, '[]', '[]', ?, '[]', ?, '{}', "
+                    "'none', NULL, ?, ?)",
+                    (
+                        "riemann_hypothesis",
+                        "6" * 64,
+                        "7" * 64,
+                        "8" * 64,
+                        "9" * 64,
+                        "2026-08-09T12:00:00Z",
+                    ),
+                )
+                connection.execute("PRAGMA user_version = 5")
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.execute("PRAGMA foreign_keys = ON")
+
+            journal_columns = tuple(
+                str(row[1]) for row in connection.execute("PRAGMA table_info(transition_journal)")
+            )
+            source_row = tuple(
+                connection.execute(
+                    "SELECT " + ", ".join(journal_columns) + " FROM transition_journal"
+                ).fetchone()
+            )
+            source_ddl = str(
+                connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' "
+                    "AND name='transition_journal'"
+                ).fetchone()[0]
+            )
+            self.assertNotIn("exact_authorized_delta", source_ddl)
+            self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
+
+            migration = migrations[5]
+            pending = ((migration.version, migration.name, migration.digest_sha256),)
+            execution = _OfflineMigrationExecution(
+                execution_id="migration.transition-journal-v6",
+                attempt_id="migration.transition-journal-v6.attempt.0001",
+                source_schema_version=5,
+                target_schema_version=6,
+                verified_backup_manifest_sha256="a" * 64,
+                applied_history_sha256="b" * 64,
+                plan_sha256="c" * 64,
+                started_at="2026-08-09T12:01:00Z",
+                completed_at="2026-08-09T12:02:00Z",
+            )
+            capability = _offline_migration_capability(
+                database,
+                root_identity="1" * 64,
+            )
+            statements = tuple(_iter_statements(migration.sql))
+            fault_index = next(
+                index
+                for index, statement in enumerate(statements, start=1)
+                if statement == "DROP TABLE transition_journal;"
+            )
+
+            def fail_after_old_journal_drop(point, details):
+                if (
+                    point == "after_migration_statement"
+                    and details["version"] == 6
+                    and details["statement_index"] == fault_index
+                ):
+                    raise RuntimeError("injected after incumbent journal drop")
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "injected after incumbent journal drop",
+            ):
+                _apply_offline_migration_plan(
+                    connection,
+                    pending_migrations=pending,
+                    execution=execution,
+                    capability=capability,
+                    fault_hook=fail_after_old_journal_drop,
+                )
+
+            self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(
+                tuple(
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT version FROM schema_migration ORDER BY version"
+                    )
+                ),
+                (1, 2, 3, 4, 5),
+            )
+            self.assertEqual(
+                tuple(
+                    connection.execute(
+                        "SELECT " + ", ".join(journal_columns) + " FROM transition_journal"
+                    ).fetchone()
+                ),
+                source_row,
+            )
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='transition_journal_v6'"
+                ).fetchone()
+            )
+            self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
+
+            _apply_offline_migration_plan(
+                connection,
+                pending_migrations=pending,
+                execution=execution,
+                capability=capability,
+            )
+            self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(
+                tuple(
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT version FROM schema_migration ORDER BY version"
+                    )
+                ),
+                (1, 2, 3, 4, 5, 6),
+            )
+            self.assertEqual(
+                tuple(
+                    connection.execute(
+                        "SELECT " + ", ".join(journal_columns) + " FROM transition_journal"
+                    ).fetchone()
+                ),
+                source_row,
+            )
+            target_ddl = str(
+                connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' "
+                    "AND name='transition_journal'"
+                ).fetchone()[0]
+            )
+            self.assertIn("'none', 'exact_authorized_delta'", target_ddl)
+            self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
+
+            insert_sql = (
+                "INSERT INTO transition_journal("
+                + ", ".join(journal_columns)
+                + ") VALUES ("
+                + ", ".join("?" for _ in journal_columns)
+                + ")"
+            )
+            exact_delta_row = dict(zip(journal_columns, source_row, strict=True))
+            exact_delta_row.update(
+                {
+                    "sequence_no": 2,
+                    "project_commit_no": 2,
+                    "command_id": "command.v6.exact-delta",
+                    "request_digest": "d" * 64,
+                    "canonical_effect": "exact_authorized_delta",
+                    "predecessor_digest": "9" * 64,
+                    "digest_sha256": "e" * 64,
+                }
+            )
+            connection.execute(
+                insert_sql,
+                tuple(exact_delta_row[column] for column in journal_columns),
+            )
+            invalid_row = dict(exact_delta_row)
+            invalid_row.update(
+                {
+                    "sequence_no": 3,
+                    "project_commit_no": 3,
+                    "command_id": "command.v6.invalid-effect",
+                    "request_digest": "f" * 64,
+                    "canonical_effect": "arbitrary_effect",
+                    "digest_sha256": "0" * 64,
+                }
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                connection.execute(
+                    insert_sql,
+                    tuple(invalid_row[column] for column in journal_columns),
+                )
+            self.assertEqual(
+                tuple(
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT canonical_effect FROM transition_journal "
+                        "ORDER BY sequence_no"
+                    )
+                ),
+                ("none", "exact_authorized_delta"),
+            )
+            self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
+
+    def test_retained_v4_schema_applies_the_exact_historical_target_six_suffix(
+        self,
+    ) -> None:
+        database = self.owner / "retained-v4.sqlite3"
+        migrations = load_migrations()
+        self.assertEqual(
+            tuple(item.version for item in migrations),
+            (1, 2, 3, 4, 5, 6, 7, 8),
+        )
+        with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute("BEGIN EXCLUSIVE")
+            try:
+                for migration in migrations[:4]:
+                    for statement in _iter_statements(migration.sql):
+                        connection.execute(statement)
+                    connection.execute(
+                        "INSERT INTO schema_migration("
+                        "version, name, digest_sha256, applied_at"
+                        ") VALUES (?, ?, ?, ?)",
+                        (
+                            migration.version,
+                            migration.name,
+                            migration.digest_sha256,
+                            "2026-08-09T12:00:00Z",
+                        ),
+                    )
+                connection.execute(
+                    "INSERT INTO workspace_metadata("
+                    "singleton, project_id, application_version, schema_version, "
+                    "root_identity, lifecycle, canonical_authority_json, "
+                    "canonical_authority_digest, current_writer_epoch, "
+                    "current_project_commit, current_root_digest, "
+                    "transition_head_digest, created_at, updated_at, "
+                    "operating_mode, root_digest_version"
+                    ") VALUES (1, ?, ?, 4, ?, 'offline', ?, ?, NULL, 0, ?, NULL, "
+                    "?, ?, 'inactive_foundation', 2)",
+                    (
+                        "riemann_hypothesis",
+                        "research-workspace-inactive-v1",
+                        "1" * 64,
+                        canonical_json_bytes(
+                            {
+                                "source_class": "retained_v4_fixture",
+                                "canonical_state_sha256": "2" * 64,
+                                "canonical_schema_version": 2,
+                            }
+                        ).decode("utf-8"),
+                        "3" * 64,
+                        "4" * 64,
+                        "2026-08-09T12:00:00Z",
+                        "2026-08-09T12:00:00Z",
+                    ),
+                )
+                connection.execute("PRAGMA user_version = 4")
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+            retained_card11_sql = str(
+                connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'card11_activation_record'"
+                ).fetchone()[0]
+            )
+            connection.execute("BEGIN EXCLUSIVE")
+            try:
+                for migration in migrations[4:6]:
+                    for statement in _iter_statements(migration.sql):
+                        connection.execute(statement)
+                    connection.execute(
+                        "INSERT INTO schema_migration("
+                        "version, name, digest_sha256, applied_at"
+                        ") VALUES (?, ?, ?, ?)",
+                        (
+                            migration.version,
+                            migration.name,
+                            migration.digest_sha256,
+                            "2026-08-09T12:01:00Z",
+                        ),
+                    )
+                connection.execute(
+                    "UPDATE workspace_metadata SET schema_version = 6, "
+                    "application_version = ? WHERE singleton = 1",
+                    (APPLICATION_VERSION,),
+                )
+                connection.execute("PRAGMA user_version = 6")
+                violations = tuple(connection.execute("PRAGMA foreign_key_check"))
+                self.assertEqual(violations, ())
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.execute("PRAGMA foreign_keys = ON")
+
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 6)
+            self.assertEqual(
+                tuple(
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT version FROM schema_migration ORDER BY version"
+                    )
+                ),
+                (1, 2, 3, 4, 5, 6),
+            )
+            metadata = connection.execute(
+                "SELECT project_id, schema_version, application_version, "
+                "operating_mode, root_digest_version FROM workspace_metadata "
+                "WHERE singleton = 1"
+            ).fetchone()
+            self.assertEqual(
+                tuple(metadata),
+                (
+                    "riemann_hypothesis",
+                    6,
+                    APPLICATION_VERSION,
+                    "inactive_foundation",
+                    2,
+                ),
+            )
+            current_card11_sql = str(
+                connection.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'card11_activation_record'"
+                ).fetchone()[0]
+            )
+            self.assertEqual(current_card11_sql, retained_card11_sql)
+            tables = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            self.assertTrue(
+                {
+                    "session_attempt_binding",
+                    "attempt_evidence_binding",
+                    "admission_case",
+                    "admission_review",
+                    "admission_decision",
+                    "admission_canonical_transaction",
+                }.issubset(tables)
+            )
+            self.assertTrue(
+                {
+                    "admission_case_preparation",
+                    "admission_objection",
+                    "admission_review_binding",
+                    "admission_decision_binding",
+                }.isdisjoint(tables)
+            )
 
     def test_v2_to_v3_preserves_existing_relations_and_expands_only_the_closed_kind(self) -> None:
         backup = self._create_v2_backup()
@@ -939,14 +3609,14 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 ).fetchone()[0],
                 3,
             )
-        with self.assertRaises(MigrationExecutionError) as replay:
-            execute_offline_migration(
-                plan=plan,
-                backup=backup,
-                migration_id="v1-to-v3",
-                actor="test.migration",
-            )
-        self.assertEqual(replay.exception.code, "migration_already_succeeded")
+        replay = execute_offline_migration(
+            plan=plan,
+            backup=backup,
+            migration_id="v1-to-v3",
+            actor="test.migration",
+        )
+        self.assertEqual(replay.to_payload(), result.to_payload())
+        replay.verify_issued()
         self.assertEqual(
             (backup.path / "workspace.sqlite3").read_bytes(), source_before
         )
@@ -1088,6 +3758,59 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 ).fetchone()[0],
                 1,
             )
+
+    def test_passed_state_before_tree_protection_reissues_same_attempt(self) -> None:
+        backup = self._downgrade_backup_to_v1()
+        plan = self._plan(backup)
+        migration_id = "passed-before-protect"
+
+        def fail_after_passed_state(point, details):
+            if point == "after_migration_passed_state":
+                raise RuntimeError(f"injected after {details['attempt_id']}")
+
+        with self.assertRaises(MigrationExecutionError) as captured:
+            execute_offline_migration(
+                plan=plan,
+                backup=backup,
+                migration_id=migration_id,
+                actor="test.pass-before-protect",
+                fault_hook=fail_after_passed_state,
+            )
+        self.assertEqual(
+            captured.exception.code,
+            "migration_result_finalization_interrupted",
+        )
+        artifact = self._artifact(migration_id)
+        state_before = json.loads(
+            (artifact / "migration_state.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(state_before["status"], "passed")
+        self.assertEqual(state_before["attempt_count"], 1)
+        self.assertEqual(
+            state_before["successful_attempt_id"],
+            f"{migration_id}.attempt.0001",
+        )
+
+        result = execute_offline_migration(
+            plan=plan,
+            backup=backup,
+            migration_id=migration_id,
+            actor="test.pass-before-protect.reissue",
+        )
+
+        self.assertEqual(result.attempt_id, f"{migration_id}.attempt.0001")
+        self.assertEqual(
+            tuple(path.name for path in artifact.glob("attempt-*.started.json")),
+            ("attempt-0001.started.json",),
+        )
+        self.assertEqual(
+            json.loads(
+                (artifact / "migration_state.json").read_text(encoding="utf-8")
+            )["attempt_count"],
+            1,
+        )
+        for path in (artifact, *artifact.rglob("*")):
+            self.assertFalse(stat.S_IMODE(path.stat().st_mode) & stat.S_IWUSR)
 
     def test_process_exit_after_outcome_repairs_state_from_commit_witness(self) -> None:
         backup = self._downgrade_backup_to_v1()

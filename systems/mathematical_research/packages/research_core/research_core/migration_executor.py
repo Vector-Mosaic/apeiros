@@ -9,15 +9,15 @@ owning workspace's recovery directory, applies only the suffix named by the
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import re
 import shutil
 import sqlite3
 import stat
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
@@ -41,9 +41,9 @@ from .workspace_recovery import (
     OfflineMigrationPlan,
     RecoveryError,
     RecoveryLifecycle,
-    verify_backup_set,
 )
 from .workspace_schema import (
+    APPLICATION_VERSION,
     SCHEMA_VERSION,
     SchemaVerification,
     WorkspaceSchemaError,
@@ -51,10 +51,12 @@ from .workspace_schema import (
     _applied_migrations,
     _apply_offline_migration_plan,
     _connect_workspace,
-    _iter_statements,
+    connection_profile,
+    _expected_schema_object_digest_for_version,
     _offline_migration_capability,
     load_migrations,
     migration_set_digest,
+    open_snapshot_connection,
     schema_object_digest,
     verify_connection_profile,
     verify_schema,
@@ -64,6 +66,8 @@ from .workspace_schema import (
 _MIGRATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ATTEMPT_FILE_RE = re.compile(r"^attempt-(?P<number>[0-9]{4})\.started\.json$")
 _OUTCOME_FILE_RE = re.compile(r"^attempt-(?P<number>[0-9]{4})\.outcome\.json$")
+_MIGRATION_RESULT_ISSUER_TOKEN = object()
+_MIGRATION_RESULT_ISSUER_SECRET = os.urandom(32)
 
 
 class MigrationExecutionError(RuntimeError):
@@ -94,6 +98,99 @@ class OfflineMigrationResult:
     selected_live_root: bool = False
     mission_auto_resume: bool = False
     canonical_effect: str = "none"
+    _issuer_token: object = field(default=None, repr=False, compare=False)
+    _issuer_seal: str = field(default="", repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        artifact = Path(self.artifact).resolve(strict=False)
+        database = Path(self.database).resolve(strict=False)
+        object.__setattr__(self, "artifact", artifact)
+        object.__setattr__(self, "database", database)
+        if (
+            not _MIGRATION_ID_RE.fullmatch(self.migration_id)
+            or database.parent != artifact
+            or database.name != "workspace.sqlite3"
+            or re.fullmatch(
+                re.escape(self.migration_id) + r"\.attempt\.[0-9]{4}",
+                self.attempt_id,
+            )
+            is None
+        ):
+            raise ValueError("offline migration result identity or path is invalid")
+        integers = (
+            self.source_schema_version,
+            self.target_schema_version,
+            self.migration_history_count,
+        )
+        if (
+            any(isinstance(value, bool) or not isinstance(value, int) for value in integers)
+            or self.source_schema_version < 1
+            or self.target_schema_version <= self.source_schema_version
+            or self.migration_history_count != self.target_schema_version
+        ):
+            raise ValueError("offline migration result schema history is invalid")
+        for value in (
+            self.plan_sha256,
+            self.backup_manifest_sha256,
+            self.pre_logical_sha256,
+            self.post_logical_sha256,
+        ):
+            if re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError("offline migration result digest is invalid")
+        if (
+            self.lifecycle is not RecoveryLifecycle.VERIFIED_READ_ONLY
+            or self.selected_live_root
+            or self.mission_auto_resume
+            or self.canonical_effect != "none"
+        ):
+            raise ValueError("offline migration result is not verified read-only")
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "migration_id": self.migration_id,
+            "artifact": str(self.artifact),
+            "database": str(self.database),
+            "attempt_id": self.attempt_id,
+            "source_schema_version": self.source_schema_version,
+            "target_schema_version": self.target_schema_version,
+            "plan_sha256": self.plan_sha256,
+            "backup_manifest_sha256": self.backup_manifest_sha256,
+            "pre_logical_sha256": self.pre_logical_sha256,
+            "post_logical_sha256": self.post_logical_sha256,
+            "migration_history_count": self.migration_history_count,
+            "lifecycle": self.lifecycle.value,
+            "selected_live_root": self.selected_live_root,
+            "mission_auto_resume": self.mission_auto_resume,
+            "canonical_effect": self.canonical_effect,
+        }
+
+    def verify_issued(self) -> None:
+        if (
+            type(self) is not OfflineMigrationResult
+            or self._issuer_token is not _MIGRATION_RESULT_ISSUER_TOKEN
+            or not hmac.compare_digest(
+                self._issuer_seal,
+                _offline_migration_result_seal(self.to_payload()),
+            )
+        ):
+            raise MigrationExecutionError(
+                "migration_result_not_issued",
+                "offline migration result was not issued by the migration executor",
+                artifact=self.artifact,
+            )
+
+
+def _offline_migration_result_seal(payload: Mapping[str, Any]) -> str:
+    return hmac.new(
+        _MIGRATION_RESULT_ISSUER_SECRET,
+        canonical_json_bytes(
+            {
+                "domain": "research_workspace_offline_migration_result.v1",
+                "payload": payload,
+            }
+        ),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def _now() -> str:
@@ -278,7 +375,9 @@ def _validate_plan(
             "verified_backup_required", "executor requires BackupSet"
         )
     try:
-        verified = verify_backup_set(backup.path)
+        from .workspace_recovery import _verify_backup_for_trust_transition
+
+        verified = _verify_backup_for_trust_transition(backup)
     except RecoveryError as exc:
         raise MigrationExecutionError(exc.code, str(exc), artifact=backup.path) from exc
     if verified.manifest.manifest_sha256 != backup.manifest.manifest_sha256:
@@ -324,6 +423,36 @@ def _validate_plan(
         raise MigrationExecutionError(
             "migration_target_invalid",
             "plan target is outside registered forward authority",
+        )
+    if plan.target_schema_version == 7 and (
+        plan.current_schema_version != 6
+        or store.operating_mode != "mission_runtime"
+        or store.root_digest_version != 3
+        or store.current_writer_epoch is not None
+        or store.writer_lifecycle
+        not in {
+            RecoveryLifecycle.OFFLINE.value,
+            RecoveryLifecycle.QUIESCED.value,
+        }
+    ):
+        raise MigrationExecutionError(
+            "migration_target_invalid",
+            "schema 7 requires an exact quiesced schema-6 Mission/root3 source",
+        )
+    if plan.target_schema_version == 8 and (
+        plan.current_schema_version != 7
+        or store.operating_mode != "mission_runtime"
+        or store.root_digest_version != 4
+        or store.current_writer_epoch is not None
+        or store.writer_lifecycle
+        not in {
+            RecoveryLifecycle.OFFLINE.value,
+            RecoveryLifecycle.QUIESCED.value,
+        }
+    ):
+        raise MigrationExecutionError(
+            "migration_target_invalid",
+            "schema 8 requires an exact quiesced schema-7 Mission/root4 source",
         )
     registered = {item.version: item for item in load_migrations()}
     expected_pending = tuple(
@@ -497,17 +626,12 @@ def _prepare_artifact(
             "artifact lacks its exact source logical digest",
             artifact=artifact,
         )
-    if state.get("status") == "passed":
-        raise MigrationExecutionError(
-            "migration_already_succeeded",
-            "migration artifact already passed",
-            artifact=artifact,
-        )
     if state.get("status") not in {
         "ready",
         "running",
         "retryable",
         "reconciliation_required",
+        "passed",
     }:
         raise MigrationExecutionError(
             "migration_reconciliation_required",
@@ -574,18 +698,89 @@ def _attempt_receipts(
                 "attempt receipt differs from the exact plan or no-effect boundary",
                 artifact=artifact,
             )
-        if started_match is not None and (
-            payload.get("status") != "started"
-            or not isinstance(payload.get("actor"), str)
-            or not payload.get("actor")
-            or not isinstance(payload.get("started_at"), str)
-            or not payload.get("started_at")
-        ):
-            raise MigrationExecutionError(
-                "migration_reconciliation_required",
-                "started receipt is not a complete immutable attempt witness",
-                artifact=artifact,
+        started_keys = {
+            *expected,
+            "actor",
+            "started_at",
+            "status",
+        }
+        if started_match is not None:
+            if (
+                set(payload) != started_keys
+                or payload.get("status") != "started"
+                or not isinstance(payload.get("actor"), str)
+                or not payload.get("actor")
+                or not isinstance(payload.get("started_at"), str)
+                or not payload.get("started_at")
+            ):
+                raise MigrationExecutionError(
+                    "migration_reconciliation_required",
+                    "started receipt is not a complete immutable attempt witness",
+                    artifact=artifact,
+                )
+        else:
+            status = payload.get("status")
+            common_outcome_keys = {
+                *started_keys,
+                "completed_at",
+                "pre_logical_sha256",
+                "post_logical_sha256",
+                "schema_version",
+            }
+            expected_outcome_keys = (
+                {
+                    *common_outcome_keys,
+                    "schema_object_sha256",
+                    "migration_history_count",
+                }
+                if status == "passed"
+                else {
+                    *common_outcome_keys,
+                    "error_code",
+                    "error_type",
+                    "rollback_exact",
+                }
             )
+            if (
+                status not in {"passed", "failed", "interrupted_before_commit"}
+                or set(payload) != expected_outcome_keys
+                or not isinstance(payload.get("completed_at"), str)
+                or not payload.get("completed_at")
+                or any(
+                    re.fullmatch(r"[0-9a-f]{64}", str(payload.get(key, "")))
+                    is None
+                    for key in ("pre_logical_sha256", "post_logical_sha256")
+                )
+                or isinstance(payload.get("schema_version"), bool)
+                or not isinstance(payload.get("schema_version"), int)
+                or (
+                    status == "passed"
+                    and (
+                        re.fullmatch(
+                            r"[0-9a-f]{64}",
+                            str(payload.get("schema_object_sha256", "")),
+                        )
+                        is None
+                        or isinstance(payload.get("migration_history_count"), bool)
+                        or not isinstance(payload.get("migration_history_count"), int)
+                    )
+                )
+                or (
+                    status != "passed"
+                    and (
+                        not isinstance(payload.get("error_code"), str)
+                        or not payload.get("error_code")
+                        or not isinstance(payload.get("error_type"), str)
+                        or not payload.get("error_type")
+                        or payload.get("rollback_exact") is not True
+                    )
+                )
+            ):
+                raise MigrationExecutionError(
+                    "migration_reconciliation_required",
+                    "outcome receipt is not one exact closed attempt witness",
+                    artifact=artifact,
+                )
         target = started if started_match is not None else outcomes
         target[number] = payload
     if tuple(sorted(started)) != tuple(range(1, len(started) + 1)):
@@ -624,36 +819,25 @@ class _DatabaseReconciliation:
     execution: Mapping[str, Any] | None = None
 
 
-@lru_cache(maxsize=None)
 def _expected_target_schema_object_digest(target_schema_version: int) -> str:
-    """Build the exact registered schema prefix for one historical target."""
+    """Use the schema owner's exact registered historical object contract."""
 
-    migrations = tuple(
-        item for item in load_migrations() if item.version <= target_schema_version
-    )
-    if not migrations or migrations[-1].version != target_schema_version:
-        raise WorkspaceSchemaError("migration target is not registered")
-    connection = sqlite3.connect(":memory:", isolation_level=None)
-    connection.row_factory = sqlite3.Row
-    try:
-        connection.execute("PRAGMA foreign_keys = ON")
-        for migration in migrations:
-            for statement in _iter_statements(migration.sql):
-                connection.execute(statement)
-        return schema_object_digest(connection)
-    finally:
-        connection.close()
+    return _expected_schema_object_digest_for_version(target_schema_version)
 
 
 def _verify_target_schema(
     connection: sqlite3.Connection,
     *,
     target_schema_version: int,
+    allow_sealed_delete: bool = False,
 ) -> SchemaVerification:
     """Verify an exact registered migration target, including historical ones."""
 
     if target_schema_version == SCHEMA_VERSION:
-        return verify_schema(connection)
+        return verify_schema(
+            connection,
+            allow_sealed_delete=allow_sealed_delete,
+        )
     migrations = tuple(
         item for item in load_migrations() if item.version <= target_schema_version
     )
@@ -669,7 +853,20 @@ def _verify_target_schema(
     version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     if version != target_schema_version:
         raise WorkspaceSchemaError("workspace user_version does not match migration target")
-    profile = verify_connection_profile(connection)
+    if allow_sealed_delete:
+        profile = connection_profile(connection)
+        if (
+            not profile.foreign_keys
+            or profile.journal_mode != "delete"
+            or profile.synchronous != 2
+            or profile.busy_timeout_ms <= 0
+            or profile.trusted_schema
+        ):
+            raise WorkspaceSchemaError(
+                "sealed migration target connection profile is invalid"
+            )
+    else:
+        profile = verify_connection_profile(connection)
     actual_object_digest = schema_object_digest(connection)
     if actual_object_digest != _expected_target_schema_object_digest(
         target_schema_version
@@ -700,6 +897,7 @@ def _inspect_database(
     plan: OfflineMigrationPlan,
     verified: BackupSet,
     plan_sha256: str,
+    allow_sealed_delete: bool = False,
 ) -> _DatabaseReconciliation:
     integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
     violations = tuple(connection.execute("PRAGMA foreign_key_check"))
@@ -708,9 +906,11 @@ def _inspect_database(
     logical_sha256 = _logical_database_digest(connection)
     user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     metadata_row = connection.execute(
-        "SELECT schema_version FROM workspace_metadata WHERE singleton = 1"
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
     ).fetchone()
-    metadata_version = int(metadata_row[0]) if metadata_row is not None else -1
+    metadata_version = (
+        int(metadata_row["schema_version"]) if metadata_row is not None else -1
+    )
     history = _applied_migrations(connection)
     source_history, target_history = _expected_histories(verified, plan)
     execution_rows: tuple[sqlite3.Row, ...] = ()
@@ -755,7 +955,93 @@ def _inspect_database(
             verification = _verify_target_schema(
                 connection,
                 target_schema_version=plan.target_schema_version,
+                allow_sealed_delete=allow_sealed_delete,
             )
+            if plan.target_schema_version == 7:
+                from .workspace_store import _validated_schema_v7_root_transition
+
+                persisted_execution = _OfflineMigrationExecution(
+                    execution_id=str(row["execution_id"]),
+                    attempt_id=str(row["attempt_id"]),
+                    source_schema_version=int(row["source_schema_version"]),
+                    target_schema_version=int(row["target_schema_version"]),
+                    verified_backup_manifest_sha256=str(
+                        row["verified_backup_manifest_sha256"]
+                    ),
+                    applied_history_sha256=str(row["applied_history_sha256"]),
+                    plan_sha256=str(row["plan_sha256"]),
+                    started_at=str(row["started_at"]),
+                    completed_at=str(row["completed_at"]),
+                )
+                transition = _validated_schema_v7_root_transition(
+                    connection,
+                    execution=persisted_execution,
+                )
+                source_store = verified.manifest.store
+                if metadata_row is None or (
+                    transition.migration_execution_id
+                    != persisted_execution.execution_id
+                    or transition.migration_attempt_id
+                    != persisted_execution.attempt_id
+                    or transition.project_commit_no
+                    != int(metadata_row["current_project_commit"])
+                    or transition.root_digest
+                    != str(metadata_row["current_root_digest"])
+                    or str(metadata_row["project_id"]) != source_store.project_id
+                    or str(metadata_row["root_identity"])
+                    != source_store.root_identity
+                    or str(metadata_row["application_version"])
+                    != APPLICATION_VERSION
+                    or str(metadata_row["lifecycle"])
+                    != source_store.writer_lifecycle
+                    or str(metadata_row["lifecycle"])
+                    not in {
+                        RecoveryLifecycle.OFFLINE.value,
+                        RecoveryLifecycle.QUIESCED.value,
+                    }
+                    or metadata_row["current_writer_epoch"] is not None
+                    or str(metadata_row["canonical_authority_digest"])
+                    != source_store.canonical_authority_digest
+                    or str(metadata_row["operating_mode"]) != "mission_runtime"
+                    or int(metadata_row["root_digest_version"]) != 4
+                    or str(metadata_row["transition_head_digest"])
+                    != transition.transition_digest
+                    or str(metadata_row["updated_at"])
+                    != persisted_execution.completed_at
+                    or transition.source_project_commit
+                    != source_store.project_commit_id
+                    or transition.source_root_digest
+                    != source_store.project_root_digest
+                    or transition.source_transition_head_digest
+                    != source_store.transition_head
+                    or transition.canonical_authority_digest
+                    != source_store.canonical_authority_digest
+                    or transition.writer_epoch
+                    != source_store.writer_epoch_high_watermark + 1
+                ):
+                    raise WorkspaceSchemaError(
+                        "schema7 root-transition witness differs from the committed Store"
+                    )
+            elif plan.target_schema_version == 8:
+                from .workspace_store import _validated_schema_v8_root_refresh
+
+                persisted_execution = _OfflineMigrationExecution(
+                    execution_id=str(row["execution_id"]),
+                    attempt_id=str(row["attempt_id"]),
+                    source_schema_version=int(row["source_schema_version"]),
+                    target_schema_version=int(row["target_schema_version"]),
+                    verified_backup_manifest_sha256=str(
+                        row["verified_backup_manifest_sha256"]
+                    ),
+                    applied_history_sha256=str(row["applied_history_sha256"]),
+                    plan_sha256=str(row["plan_sha256"]),
+                    started_at=str(row["started_at"]),
+                    completed_at=str(row["completed_at"]),
+                )
+                _validated_schema_v8_root_refresh(
+                    connection,
+                    execution=persisted_execution,
+                )
         except Exception:
             return _DatabaseReconciliation("ambiguous", logical_sha256, len(history))
         return _DatabaseReconciliation(
@@ -766,6 +1052,72 @@ def _inspect_database(
             row,
         )
     return _DatabaseReconciliation("ambiguous", logical_sha256, len(history))
+
+
+def _validated_exact_commit_receipt(
+    *,
+    migration_id: str,
+    state: Mapping[str, Any],
+    plan: OfflineMigrationPlan,
+    started_receipts: Mapping[int, Mapping[str, Any]],
+    outcome_receipts: Mapping[int, Mapping[str, Any]],
+    inspection: _DatabaseReconciliation,
+    require_outcome: bool,
+) -> tuple[int, str, Mapping[str, Any], Mapping[str, Any] | None]:
+    marker = dict(inspection.execution or {})
+    attempt_id = str(marker.get("attempt_id", ""))
+    attempt_match = re.fullmatch(
+        re.escape(migration_id) + r"\.attempt\.(?P<number>[0-9]{4})",
+        attempt_id,
+    )
+    attempt_number = int(attempt_match.group("number")) if attempt_match else -1
+    started = started_receipts.get(attempt_number)
+    exact_receipt = bool(
+        started is not None
+        and attempt_number == len(started_receipts)
+        and started.get("started_at") == marker.get("started_at")
+    )
+    exact_receipt = exact_receipt and all(
+        number in outcome_receipts
+        and outcome_receipts[number].get("status")
+        in {"failed", "interrupted_before_commit"}
+        and outcome_receipts[number].get("rollback_exact") is True
+        and outcome_receipts[number].get("pre_logical_sha256")
+        == state["source_logical_sha256"]
+        and outcome_receipts[number].get("post_logical_sha256")
+        == state["source_logical_sha256"]
+        and outcome_receipts[number].get("schema_version")
+        == plan.current_schema_version
+        for number in range(1, attempt_number)
+    )
+    outcome = outcome_receipts.get(attempt_number)
+    if outcome is not None:
+        exact_receipt = exact_receipt and all(
+            (
+                outcome.get("status") == "passed",
+                outcome.get("completed_at") == marker.get("completed_at"),
+                outcome.get("pre_logical_sha256")
+                == state["source_logical_sha256"],
+                outcome.get("post_logical_sha256") == inspection.logical_sha256,
+                outcome.get("schema_version") == plan.target_schema_version,
+                inspection.verification is not None,
+                outcome.get("schema_object_sha256")
+                == (
+                    None
+                    if inspection.verification is None
+                    else inspection.verification.schema_object_digest
+                ),
+                outcome.get("migration_history_count") == inspection.history_count,
+            )
+        )
+    if require_outcome and outcome is None:
+        exact_receipt = False
+    if not exact_receipt or started is None:
+        raise MigrationExecutionError(
+            "migration_reconciliation_required",
+            "committed database lacks one exact matching attempt witness",
+        )
+    return attempt_number, attempt_id, started, outcome
 
 
 def _seal_database(connection: sqlite3.Connection, *, artifact: Path) -> None:
@@ -794,19 +1146,274 @@ def _result_from_values(
     post_logical_sha256: str,
     history_count: int,
 ) -> OfflineMigrationResult:
+    values = {
+        "migration_id": migration_id,
+        "artifact": artifact,
+        "database": database,
+        "attempt_id": attempt_id,
+        "source_schema_version": plan.current_schema_version,
+        "target_schema_version": plan.target_schema_version,
+        "plan_sha256": plan_sha256,
+        "backup_manifest_sha256": verified.manifest.manifest_sha256,
+        "pre_logical_sha256": pre_logical_sha256,
+        "post_logical_sha256": post_logical_sha256,
+        "migration_history_count": history_count,
+    }
+    provisional = OfflineMigrationResult(
+        **values,
+        _issuer_token=_MIGRATION_RESULT_ISSUER_TOKEN,
+    )
     return OfflineMigrationResult(
+        **values,
+        _issuer_token=_MIGRATION_RESULT_ISSUER_TOKEN,
+        _issuer_seal=_offline_migration_result_seal(provisional.to_payload()),
+    )
+
+
+def _reissue_validated_offline_migration_result(
+    *,
+    migration_id: str,
+    plan: OfflineMigrationPlan,
+    backup: BackupSet,
+    require_read_only: bool = True,
+) -> OfflineMigrationResult:
+    """Reissue one exact closed passed artifact without creating an Attempt."""
+
+    verified, plan_sha256 = _validate_plan(plan, backup)
+    _paths, expected_artifact = _artifact_paths(verified, migration_id)
+    artifact = expected_artifact.resolve(strict=True)
+    database = (artifact / "workspace.sqlite3").resolve(strict=True)
+    if (
+        artifact != expected_artifact
+        or database != artifact / "workspace.sqlite3"
+        or artifact.is_symlink()
+        or not artifact.is_dir()
+        or database.is_symlink()
+        or not database.is_file()
+    ):
+        raise MigrationExecutionError(
+            "migration_result_stale",
+            "issued migration result no longer names its exact closed artifact",
+            artifact=artifact,
+        )
+    state_path = artifact / "migration_state.json"
+    state = _read_object(state_path, code="migration_result_stale")
+    source_database = verified.path / "workspace.sqlite3"
+    source_sha256, source_length = _sha256_file(source_database)
+    expected_state = {
+        "format": "research-workspace-offline-migration-v2",
+        "migration_id": migration_id,
+        "plan_sha256": plan_sha256,
+        "backup_manifest_sha256": verified.manifest.manifest_sha256,
+        "source_sqlite_sha256": source_sha256,
+        "source_sqlite_length": source_length,
+        "source_logical_sha256": _read_only_logical_digest(source_database),
+        "source_schema_version": plan.current_schema_version,
+        "target_schema_version": plan.target_schema_version,
+        "active_attempt_id": None,
+        "status": "passed",
+        "selected_live_root": False,
+        "mission_auto_resume": False,
+        "canonical_effect": "none",
+    }
+    allowed_state_keys = {
+        *expected_state,
+        "attempt_count",
+        "last_attempt_id",
+        "successful_attempt_id",
+        "pre_logical_sha256",
+        "post_logical_sha256",
+    }
+    attempt_count = state.get("attempt_count")
+    if (
+        set(state) - allowed_state_keys
+        or any(state.get(key) != value for key, value in expected_state.items())
+        or isinstance(attempt_count, bool)
+        or not isinstance(attempt_count, int)
+        or attempt_count < 1
+    ):
+        raise MigrationExecutionError(
+            "migration_result_stale",
+            "issued migration state differs from its exact passed result",
+            artifact=artifact,
+        )
+    started_receipts, outcome_receipts = _attempt_receipts(
+        artifact=artifact,
+        migration_id=migration_id,
+        state=state,
+        plan=plan,
+        verified=verified,
+        plan_sha256=plan_sha256,
+    )
+    connection = open_snapshot_connection(database)
+    try:
+        inspection = _inspect_database(
+            connection,
+            state=state,
+            plan=plan,
+            verified=verified,
+            plan_sha256=plan_sha256,
+            allow_sealed_delete=True,
+        )
+    finally:
+        connection.close()
+    if inspection.classification != "exact_commit":
+        raise MigrationExecutionError(
+            "migration_result_stale",
+            "issued migration database is no longer the exact committed target",
+            artifact=artifact,
+        )
+    attempt_number, attempt_id, _started, _outcome = _validated_exact_commit_receipt(
+        migration_id=migration_id,
+        state=state,
+        plan=plan,
+        started_receipts=started_receipts,
+        outcome_receipts=outcome_receipts,
+        inspection=inspection,
+        require_outcome=True,
+    )
+    expected_files = {
+        "workspace.sqlite3",
+        "migration_state.json",
+        *(f"attempt-{number:04d}.started.json" for number in started_receipts),
+        *(f"attempt-{number:04d}.outcome.json" for number in outcome_receipts),
+    }
+    actual_files: set[str] = set()
+    for path in artifact.iterdir():
+        if path.is_symlink() or not path.is_file():
+            raise MigrationExecutionError(
+                "migration_result_stale",
+                "passed migration artifact is not one exact flat regular-file tree",
+                artifact=artifact,
+            )
+        actual_files.add(path.name)
+    expected_previous_attempt = (
+        None
+        if int(attempt_count) == 1
+        else f"{migration_id}.attempt.{int(attempt_count) - 1:04d}"
+    )
+    actual_previous_attempt = state.get("last_attempt_id")
+    read_only_invalid = require_read_only and (
+        bool(stat.S_IMODE(artifact.stat().st_mode) & stat.S_IWUSR)
+        or any(
+            bool(stat.S_IMODE(path.stat().st_mode) & stat.S_IWUSR)
+            for path in artifact.iterdir()
+        )
+    )
+    if (
+        actual_files != expected_files
+        or int(attempt_count) != len(started_receipts)
+        or attempt_number != int(attempt_count)
+        or state.get("successful_attempt_id") != attempt_id
+        or actual_previous_attempt != expected_previous_attempt
+        or state.get("pre_logical_sha256") != state["source_logical_sha256"]
+        or state.get("post_logical_sha256") != inspection.logical_sha256
+        or read_only_invalid
+    ):
+        raise MigrationExecutionError(
+            "migration_result_stale",
+            "passed migration artifact differs from its exact result witness",
+            artifact=artifact,
+        )
+    return _result_from_values(
         migration_id=migration_id,
         artifact=artifact,
         database=database,
         attempt_id=attempt_id,
-        source_schema_version=plan.current_schema_version,
-        target_schema_version=plan.target_schema_version,
+        plan=plan,
         plan_sha256=plan_sha256,
-        backup_manifest_sha256=verified.manifest.manifest_sha256,
-        pre_logical_sha256=pre_logical_sha256,
-        post_logical_sha256=post_logical_sha256,
-        migration_history_count=history_count,
+        verified=verified,
+        pre_logical_sha256=str(state["source_logical_sha256"]),
+        post_logical_sha256=inspection.logical_sha256,
+        history_count=inspection.history_count,
     )
+
+
+def _verify_issued_offline_migration_result(
+    result: OfflineMigrationResult,
+    *,
+    plan: OfflineMigrationPlan,
+    backup: BackupSet,
+) -> OfflineMigrationResult:
+    """Reverify one exact issued result without mutating its closed artifact."""
+
+    if type(result) is not OfflineMigrationResult:
+        raise MigrationExecutionError(
+            "migration_result_not_issued",
+            "offline migration result must be the exact executor result type",
+        )
+    result.verify_issued()
+    current = _reissue_validated_offline_migration_result(
+        migration_id=result.migration_id,
+        plan=plan,
+        backup=backup,
+        require_read_only=True,
+    )
+    if current.to_payload() != result.to_payload():
+        raise MigrationExecutionError(
+            "migration_result_stale",
+            "issued migration result differs from its current artifact witness",
+            artifact=result.artifact,
+        )
+    return result
+
+
+def _verify_offline_migration_result_copy(
+    result: OfflineMigrationResult,
+    *,
+    plan: OfflineMigrationPlan,
+    backup: BackupSet,
+    database: Path,
+) -> OfflineMigrationResult:
+    """Verify one immutable copied target against the exact live result witness."""
+
+    current = _verify_issued_offline_migration_result(
+        result,
+        plan=plan,
+        backup=backup,
+    )
+    copied = Path(database).resolve(strict=True)
+    if (
+        copied == current.database
+        or copied.is_symlink()
+        or not copied.is_file()
+        or bool(stat.S_IMODE(copied.stat().st_mode) & stat.S_IWUSR)
+    ):
+        raise MigrationExecutionError(
+            "migration_result_copy_invalid",
+            "migration result copy must be a distinct immutable regular file",
+            artifact=copied.parent,
+        )
+    verified, plan_sha256 = _validate_plan(plan, backup)
+    state = _read_object(
+        current.artifact / "migration_state.json",
+        code="migration_result_copy_invalid",
+    )
+    connection = open_snapshot_connection(copied)
+    try:
+        inspection = _inspect_database(
+            connection,
+            state=state,
+            plan=plan,
+            verified=verified,
+            plan_sha256=plan_sha256,
+            allow_sealed_delete=True,
+        )
+    finally:
+        connection.close()
+    if (
+        inspection.classification != "exact_commit"
+        or inspection.verification is None
+        or inspection.logical_sha256 != current.post_logical_sha256
+        or inspection.verification.schema_version != current.target_schema_version
+        or inspection.history_count != current.migration_history_count
+    ):
+        raise MigrationExecutionError(
+            "migration_result_copy_invalid",
+            "copied database differs from the exact issued migration result",
+            artifact=copied.parent,
+        )
+    return current
 
 
 def _protect_artifact(artifact: Path) -> None:
@@ -845,6 +1452,17 @@ def execute_offline_migration(
         actor=actor.strip(),
         fault_hook=fault_hook,
     ) as lease:
+        locked_verified, locked_plan_sha256 = _validate_plan(plan, verified)
+        if (
+            locked_verified != verified
+            or locked_plan_sha256 != plan_sha256
+        ):
+            raise MigrationExecutionError(
+                "migration_plan_stale",
+                "migration source or plan changed after lease acquisition",
+                artifact=artifact,
+            )
+        verified = locked_verified
         database, state = _prepare_artifact(
             paths=paths,
             artifact=artifact,
@@ -862,6 +1480,33 @@ def execute_offline_migration(
             verified=verified,
             plan_sha256=plan_sha256,
         )
+        if state.get("status") == "passed":
+            _reissue_validated_offline_migration_result(
+                migration_id=migration_id,
+                plan=plan,
+                backup=verified,
+                require_read_only=False,
+            )
+            _protect_artifact(artifact)
+            result = _reissue_validated_offline_migration_result(
+                migration_id=migration_id,
+                plan=plan,
+                backup=verified,
+                require_read_only=True,
+            )
+            emit_event_safely(
+                observer,
+                kind=EventKind.MIGRATION_CHANGED,
+                occurred_at=_now(),
+                environment=observation_environment,
+                attributes={
+                    "migration_id": migration_id,
+                    "attempt_id": result.attempt_id,
+                    "stage": "verification",
+                    "status": "passed_reissued",
+                },
+            )
+            return result
         connection = _connect_workspace(database)
         inspection = _inspect_database(
             connection,
@@ -873,47 +1518,22 @@ def execute_offline_migration(
 
         if inspection.classification == "exact_commit":
             marker = dict(inspection.execution or {})
-            attempt_id = str(marker.get("attempt_id", ""))
-            attempt_match = re.fullmatch(
-                re.escape(migration_id) + r"\.attempt\.(?P<number>[0-9]{4})",
-                attempt_id,
-            )
-            attempt_number = int(attempt_match.group("number")) if attempt_match else -1
-            started = started_receipts.get(attempt_number)
-            exact_receipt = bool(
-                started is not None
-                and attempt_number == len(started_receipts)
-                and started.get("started_at") == marker.get("started_at")
-            )
-            exact_receipt = exact_receipt and all(
-                number in outcome_receipts
-                and outcome_receipts[number].get("status")
-                in {"failed", "interrupted_before_commit"}
-                and outcome_receipts[number].get("rollback_exact") is True
-                and outcome_receipts[number].get("pre_logical_sha256")
-                == state["source_logical_sha256"]
-                and outcome_receipts[number].get("post_logical_sha256")
-                == state["source_logical_sha256"]
-                and outcome_receipts[number].get("schema_version")
-                == plan.current_schema_version
-                for number in range(1, attempt_number)
-            )
-            existing_outcome = outcome_receipts.get(attempt_number)
-            if existing_outcome is not None:
-                exact_receipt = exact_receipt and all(
-                    (
-                        existing_outcome.get("status") == "passed",
-                        existing_outcome.get("completed_at")
-                        == marker.get("completed_at"),
-                        existing_outcome.get("pre_logical_sha256")
-                        == state["source_logical_sha256"],
-                        existing_outcome.get("post_logical_sha256")
-                        == inspection.logical_sha256,
-                        existing_outcome.get("schema_version")
-                        == plan.target_schema_version,
-                    )
+            try:
+                (
+                    attempt_number,
+                    attempt_id,
+                    started,
+                    existing_outcome,
+                ) = _validated_exact_commit_receipt(
+                    migration_id=migration_id,
+                    state=state,
+                    plan=plan,
+                    started_receipts=started_receipts,
+                    outcome_receipts=outcome_receipts,
+                    inspection=inspection,
+                    require_outcome=False,
                 )
-            if not exact_receipt:
+            except MigrationExecutionError:
                 connection.close()
                 _replace_state(
                     artifact / "migration_state.json",
@@ -931,7 +1551,6 @@ def execute_offline_migration(
                     "committed database lacks one exact matching attempt witness",
                     artifact=artifact,
                 )
-            assert started is not None
             assert inspection.verification is not None
             _seal_database(connection, artifact=artifact)
             connection.close()
@@ -950,9 +1569,7 @@ def execute_offline_migration(
                     artifact / f"attempt-{attempt_number:04d}.outcome.json",
                     existing_outcome,
                 )
-            _replace_state(
-                artifact / "migration_state.json",
-                {
+            passed_state = {
                     **state,
                     "attempt_count": attempt_number,
                     "active_attempt_id": None,
@@ -963,8 +1580,19 @@ def execute_offline_migration(
                     "selected_live_root": False,
                     "mission_auto_resume": False,
                     "canonical_effect": "none",
-                },
-            )
+                }
+            if attempt_number == 1:
+                passed_state.pop("last_attempt_id", None)
+            else:
+                passed_state["last_attempt_id"] = (
+                    f"{migration_id}.attempt.{attempt_number - 1:04d}"
+                )
+            _replace_state(artifact / "migration_state.json", passed_state)
+            if fault_hook is not None:
+                fault_hook(
+                    "after_migration_passed_state",
+                    {"attempt_id": attempt_id},
+                )
             _protect_artifact(artifact)
             result = _result_from_values(
                 migration_id=migration_id,
@@ -1124,6 +1752,7 @@ def execute_offline_migration(
 
         connection = None
         migration_committed = False
+        passed_state_persisted = False
         pre_logical_sha256 = source_logical_sha256
         try:
             connection = _connect_workspace(database)
@@ -1204,9 +1833,7 @@ def execute_offline_migration(
             _write_exclusive(outcome_path, outcome)
             if fault_hook is not None:
                 fault_hook("after_migration_outcome", {"attempt_id": attempt_id})
-            _replace_state(
-                artifact / "migration_state.json",
-                {
+            passed_state = {
                     **state,
                     "attempt_count": attempt_number,
                     "active_attempt_id": None,
@@ -1217,8 +1844,20 @@ def execute_offline_migration(
                     "selected_live_root": False,
                     "mission_auto_resume": False,
                     "canonical_effect": "none",
-                },
-            )
+                }
+            if attempt_number == 1:
+                passed_state.pop("last_attempt_id", None)
+            else:
+                passed_state["last_attempt_id"] = (
+                    f"{migration_id}.attempt.{attempt_number - 1:04d}"
+                )
+            _replace_state(artifact / "migration_state.json", passed_state)
+            passed_state_persisted = True
+            if fault_hook is not None:
+                fault_hook(
+                    "after_migration_passed_state",
+                    {"attempt_id": attempt_id},
+                )
             _protect_artifact(artifact)
             result = _result_from_values(
                 migration_id=migration_id,
@@ -1251,6 +1890,26 @@ def execute_offline_migration(
                 if isinstance(exc, MigrationExecutionError)
                 else "migration_execution_failed"
             )
+            if passed_state_persisted:
+                emit_event_safely(
+                    observer,
+                    kind=EventKind.MIGRATION_CHANGED,
+                    occurred_at=_now(),
+                    level=ObservationLevel.ERROR,
+                    environment=observation_environment,
+                    attributes={
+                        "migration_id": migration_id,
+                        "attempt_id": attempt_id,
+                        "stage": "verification",
+                        "status": "passed_unprotected",
+                        "reason_code": error_code,
+                    },
+                )
+                raise MigrationExecutionError(
+                    "migration_result_finalization_interrupted",
+                    "migration passed durably but closed-tree protection was interrupted",
+                    artifact=artifact,
+                ) from exc
             if migration_committed:
                 if connection is not None:
                     try:

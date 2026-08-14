@@ -8,6 +8,8 @@ from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
 from .canonical_snapshot import verify_snapshot_current
+from .context_catalog import ComposedContext, context_reference_key
+from .context_manifest import validate_context_manifest_document
 from .json_support import canonical_json_bytes
 
 from .research_model import (
@@ -25,11 +27,48 @@ from .research_workbench import (
     resolve_workbench_reference,
     workbench_snapshot_failure,
 )
-from .research_projections import projection_bundle_failure
+from .research_projections import (
+    autonomous_projection_bundle_failure,
+    projection_bundle_failure,
+)
 
 
 CONTEXT_RENDERER_VERSION = CONTEXT_RENDERER_CONTRACT_VERSION
 CONTEXT_PROFILES = ("minimal", "theta_route", "complete_applicable")
+SESSION_EXECUTION_RESPONSE_INSTRUCTION = (
+    "Return exactly one JSON object conforming to the named schema; "
+    "no Markdown or surrounding text."
+)
+_SESSION_EXECUTION_CONTRACT_KEYS = {
+    "project_id",
+    "mission_id",
+    "mission_revision",
+    "session_id",
+    "session_revision",
+    "context_id",
+    "context_revision",
+    "session_function",
+    "input_references",
+    "output_contract_sha256",
+    "output_kind",
+    "output_schema_repo_path",
+    "output_schema_sha256",
+    "output_schema_document",
+    "response_instruction",
+}
+_LIVE_SESSION_EXECUTION_CONTRACT_KEYS = (
+    _SESSION_EXECUTION_CONTRACT_KEYS - {"output_schema_document"}
+) | {"output_schema_catalog_reference"}
+_CONTEXT_BINDING_AUTHORITY_KEYS = {
+    "context_source_sha256",
+    "context_catalog_sha256",
+    "context_assignment_sha256",
+    "context_selection_policy_sha256",
+    "semantic_contract_sha256",
+    "context_manifest_sha256",
+    "composed_context_sha256",
+    "context_manifest_revision",
+}
 
 _CANONICAL_KINDS = {
     "canonical_project": ("project", None),
@@ -207,15 +246,23 @@ def _check_manifest_current(
 
 
 def _base_views(profile: str, projections: ProjectionBundle) -> tuple[Mapping[str, Any], ...]:
-    names = {
-        "minimal": ("universal_proof_kernel",),
-        "theta_route": ("universal_proof_kernel", "theta_program_compatibility"),
-        "complete_applicable": (
+    if profile == "complete_applicable" and "canonical_current_view" in projections.views:
+        names = (
             "universal_proof_kernel",
-            "theta_program_compatibility",
             "certified_frontier",
-        ),
-    }[profile]
+            "refutation_view",
+            "canonical_current_view",
+        )
+    else:
+        names = {
+            "minimal": ("universal_proof_kernel",),
+            "theta_route": ("universal_proof_kernel", "theta_program_compatibility"),
+            "complete_applicable": (
+                "universal_proof_kernel",
+                "theta_program_compatibility",
+                "certified_frontier",
+            ),
+        }[profile]
     return tuple(
         {
             "name": name,
@@ -223,6 +270,252 @@ def _base_views(profile: str, projections: ProjectionBundle) -> tuple[Mapping[st
             "payload": projections.views[name].payload,
         }
         for name in names
+    )
+
+
+def _live_selection_partition(
+    included: Sequence[Mapping[str, Any]],
+    omitted: Sequence[Mapping[str, Any]],
+    considered: Sequence[Mapping[str, Any]],
+    *,
+    complete_applicable_attestation: str,
+) -> Mapping[str, Any]:
+    """Bind the live manifest partition without repeating its reference vectors."""
+
+    return {
+        "catalog_partition_attestation": complete_applicable_attestation,
+        "included_count": len(included),
+        "included_partition_sha256": hashlib.sha256(
+            canonical_json_bytes(deep_thaw(included))
+        ).hexdigest(),
+        "omitted_count": len(omitted),
+        "omitted_partition_sha256": hashlib.sha256(
+            canonical_json_bytes(deep_thaw(omitted))
+        ).hexdigest(),
+        "catalog_count": len(included) + len(omitted),
+        "catalog_partition_sha256": hashlib.sha256(
+            canonical_json_bytes(deep_thaw(considered))
+        ).hexdigest(),
+    }
+
+
+def _canonical_authority_vector_sha256(
+    context_authority_vector: Mapping[str, Any],
+) -> str:
+    canonical_vector = {
+        key: deep_thaw(value)
+        for key, value in context_authority_vector.items()
+        if key not in _CONTEXT_BINDING_AUTHORITY_KEYS
+    }
+    return hashlib.sha256(canonical_json_bytes(canonical_vector)).hexdigest()
+
+
+def _build_context_packet(
+    snapshot: CanonicalStateSnapshot,
+    projections: ProjectionBundle,
+    *,
+    manifest_id: str,
+    manifest_revision: int,
+    profile: str,
+    authority_vector_mapping: Mapping[str, Any],
+    role: str,
+    phase: str,
+    exact_question: str,
+    trust_authority: Mapping[str, Any],
+    prohibited_circular_inputs: Sequence[str],
+    target_strength_restrictions: Sequence[Mapping[str, Any]],
+    permitted_heuristics: Sequence[str],
+    resolved: Sequence[Mapping[str, Any]],
+    omitted: Sequence[Mapping[str, Any]],
+    considered: Sequence[Mapping[str, Any]],
+    included: Sequence[Mapping[str, Any]],
+    actual_consumption_owner: Any,
+    complete_applicable_attestation: Any,
+    max_utf8_bytes: int,
+    record_revisions: tuple[tuple[str, int], ...] = (),
+    retrieval_permissions: Sequence[Mapping[str, Any]] = (),
+    expansion_history: Sequence[Mapping[str, Any]] = (),
+    session_execution_contract: Mapping[str, Any] | None = None,
+    selection_authority: str = "authored_reference_model",
+) -> OperationResult[ContextPacket]:
+    """Encode the one permanent deterministic Context-packet envelope."""
+
+    issuer_composed = selection_authority == "executive_epoch_codex"
+    context_vector = replace(
+        snapshot.authority_vector,
+        workbench_sha256=(
+            str(authority_vector_mapping.get("workbench_sha256"))
+            if authority_vector_mapping.get("workbench_sha256") is not None
+            else None
+        ),
+        workbench_record_revisions=record_revisions,
+        renderer_contract_version=CONTEXT_RENDERER_VERSION,
+    )
+    selection_partition = _live_selection_partition(
+        included,
+        omitted,
+        considered,
+        complete_applicable_attestation=str(complete_applicable_attestation),
+    )
+    selection_partition_sha256 = hashlib.sha256(
+        canonical_json_bytes(selection_partition)
+    ).hexdigest()
+    authority_section = (
+        {
+            "authority_class": "derived_read_only",
+            "canonical_authority_vector_sha256": _canonical_authority_vector_sha256(
+                authority_vector_mapping
+            ),
+            "context_authority_vector_sha256": hashlib.sha256(
+                canonical_json_bytes(deep_thaw(authority_vector_mapping))
+            ).hexdigest(),
+            "write_authority": "none",
+            "mathematical_effect": "none",
+        }
+        if issuer_composed
+        else {
+            "authority_class": "derived_read_only",
+            "canonical_authority_vector": snapshot.authority_vector.to_mapping(),
+            "context_authority_vector": deep_thaw(authority_vector_mapping),
+            "write_authority": "none",
+            "mathematical_effect": "none",
+        }
+    )
+    sections = {
+        "authority": authority_section,
+        "question": {
+            "exact_question": exact_question,
+            "role": role,
+            "phase": phase,
+        },
+        "trust_and_write": deep_thaw(trust_authority),
+        "proof_guards": {
+            "prohibited_circular_inputs": tuple(prohibited_circular_inputs),
+            **(
+                {"required_control_references": tuple(target_strength_restrictions)}
+                if issuer_composed
+                else {
+                    "target_strength_restrictions": tuple(
+                        target_strength_restrictions
+                    )
+                }
+            ),
+            "permitted_heuristics": tuple(permitted_heuristics),
+        },
+        "context_controls": {
+            "retrieval_permissions": tuple(retrieval_permissions),
+            "expansion_history": tuple(expansion_history),
+            "operational_authority_granted": False,
+        },
+        "session_execution_contract": (
+            deep_thaw(session_execution_contract)
+            if session_execution_contract is not None
+            else None
+        ),
+        "base_views": () if issuer_composed else _base_views(profile, projections),
+        "selected_records": tuple(resolved),
+        **(
+            {"authored_selection_partition": selection_partition}
+            if issuer_composed
+            else {}
+        ),
+        "intentional_omissions": (
+            {
+                "count": len(omitted),
+                "selection_partition_sha256": selection_partition_sha256,
+            }
+            if issuer_composed
+            else tuple(omitted)
+        ),
+        **(
+            {}
+            if issuer_composed
+            else {
+                "complete_applicable_classification": (
+                    tuple(considered) if profile == "complete_applicable" else ()
+                )
+            }
+        ),
+        "output_contract": {
+            "selection_authority": selection_authority,
+            "selection_is_authored": True,
+            "selection_is_issuer_derived": False,
+            **(
+                {"composition_is_issuer_sealed": True}
+                if issuer_composed
+                else {}
+            ),
+            "semantic_retrieval_used": False,
+            "inferred_applicability_used": False,
+            "silent_truncation_allowed": False,
+            "actual_consumption_owner": deep_thaw(actual_consumption_owner),
+            **(
+                {
+                    "catalog_partition_attestation": (
+                        complete_applicable_attestation
+                    )
+                }
+                if issuer_composed
+                else {
+                    "complete_applicable_scope": (
+                        complete_applicable_attestation
+                        if profile == "complete_applicable"
+                        else None
+                    )
+                }
+            ),
+            "archive_wide_completeness_claimed": False,
+        },
+    }
+    envelope = {
+        "manifest_id": manifest_id,
+        "manifest_revision": manifest_revision,
+        "profile": profile,
+        "renderer_contract_version": CONTEXT_RENDERER_VERSION,
+        "authority_vector": deep_thaw(authority_vector_mapping),
+        "sections": sections,
+        "included_references": () if issuer_composed else tuple(included),
+        "omitted_references": () if issuer_composed else tuple(omitted),
+        "mathematical_effect": "none",
+    }
+    raw = _canonical_bytes(envelope)
+    if len(raw) > max_utf8_bytes:
+        return _failure(
+            snapshot,
+            "context_budget_exceeded",
+            f"contexts.{manifest_id}.budgets.max_utf8_bytes",
+            f"rendered bytes {len(raw)} exceed budget {max_utf8_bytes}; no truncation performed",
+            metrics={"utf8_bytes": len(raw), "utf8_budget": max_utf8_bytes},
+        )
+    packet = ContextPacket(
+        manifest_id=manifest_id,
+        manifest_revision=manifest_revision,
+        profile=profile,
+        renderer_contract_version=CONTEXT_RENDERER_VERSION,
+        authority_vector=authority_vector_mapping,
+        sections=sections,
+        included_references=() if issuer_composed else tuple(included),
+        omitted_references=() if issuer_composed else tuple(omitted),
+        utf8_bytes=raw,
+        digest_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    current_failure = verify_snapshot_current(snapshot)
+    if current_failure is not None:
+        return _failure(
+            snapshot,
+            current_failure.code,
+            current_failure.location,
+            current_failure.message,
+        )
+    return OperationResult(
+        value=packet,
+        authority_vector=context_vector,
+        metrics={
+            "utf8_bytes": len(raw),
+            "reference_count": len(included) + len(omitted),
+            "included_count": len(included),
+            "omitted_count": len(omitted),
+        },
     )
 
 
@@ -345,100 +638,358 @@ def render_context(
         (str(item["ref"]), int(item["revision"]))
         for item in context_vector_mapping["workbench_record_revisions"]
     )
-    context_vector = replace(
-        snapshot.authority_vector,
-        workbench_sha256=str(context_vector_mapping["workbench_sha256"]),
-        workbench_record_revisions=record_revisions,
-        renderer_contract_version=CONTEXT_RENDERER_VERSION,
-    )
-    sections = {
-        "authority": {
-            "authority_class": "derived_read_only",
-            "canonical_authority_vector": snapshot.authority_vector.to_mapping(),
-            "context_authority_vector": context_vector_mapping,
-            "write_authority": "none",
-            "mathematical_effect": "none",
-        },
-        "question": {
-            "exact_question": manifest["exact_question"],
-            "role": manifest["role"],
-            "phase": manifest["phase"],
-        },
-        "trust_and_write": manifest["trust_authority"],
-        "proof_guards": {
-            "prohibited_circular_inputs": manifest["prohibited_circular_inputs"],
-            "target_strength_restrictions": restrictions,
-            "permitted_heuristics": manifest["permitted_heuristics"],
-        },
-        "base_views": _base_views(profile, projections),
-        "selected_records": tuple(resolved),
-        "intentional_omissions": tuple(omitted),
-        "complete_applicable_classification": considered if profile == "complete_applicable" else (),
-        "output_contract": {
-            "selection_is_authored": True,
-            "semantic_retrieval_used": False,
-            "inferred_applicability_used": False,
-            "silent_truncation_allowed": False,
-            "actual_consumption_owner": manifest["session_ref"],
-            "complete_applicable_scope": (
-                manifest["complete_applicable_attestation"]
-                if profile == "complete_applicable"
-                else None
-            ),
-            "archive_wide_completeness_claimed": False,
-        },
-    }
-    envelope = {
-        "manifest_id": manifest["id"],
-        "manifest_revision": manifest["revision"],
-        "profile": profile,
-        "renderer_contract_version": CONTEXT_RENDERER_VERSION,
-        "authority_vector": context_vector_mapping,
-        "sections": sections,
-        "included_references": included,
-        "omitted_references": omitted,
-        "mathematical_effect": "none",
-    }
-    raw = _canonical_bytes(envelope)
-    max_bytes = int(manifest["budgets"]["max_utf8_bytes"])
-    if len(raw) > max_bytes:
-        return _failure(
-            snapshot,
-            "context_budget_exceeded",
-            f"contexts.{context_id}.budgets.max_utf8_bytes",
-            f"rendered bytes {len(raw)} exceed budget {max_bytes}; no truncation performed",
-            metrics={"utf8_bytes": len(raw), "utf8_budget": max_bytes},
-        )
-    digest = hashlib.sha256(raw).hexdigest()
-    packet = ContextPacket(
+    return _build_context_packet(
+        snapshot,
+        projections,
         manifest_id=str(manifest["id"]),
         manifest_revision=int(manifest["revision"]),
         profile=profile,
-        renderer_contract_version=CONTEXT_RENDERER_VERSION,
-        authority_vector=context_vector_mapping,
-        sections=sections,
-        included_references=tuple(included),
-        omitted_references=tuple(omitted),
-        utf8_bytes=raw,
-        digest_sha256=digest,
+        authority_vector_mapping=context_vector_mapping,
+        role=str(manifest["role"]),
+        phase=str(manifest["phase"]),
+        exact_question=str(manifest["exact_question"]),
+        trust_authority=manifest["trust_authority"],
+        prohibited_circular_inputs=manifest["prohibited_circular_inputs"],
+        target_strength_restrictions=restrictions,
+        permitted_heuristics=manifest["permitted_heuristics"],
+        resolved=resolved,
+        omitted=omitted,
+        considered=considered,
+        included=included,
+        actual_consumption_owner=manifest["session_ref"],
+        complete_applicable_attestation=manifest[
+            "complete_applicable_attestation"
+        ],
+        max_utf8_bytes=int(manifest["budgets"]["max_utf8_bytes"]),
+        record_revisions=record_revisions,
     )
-    current_failure = verify_snapshot_current(snapshot)
-    if current_failure is not None:
+
+
+def _execution_contract_error(
+    manifest_document: Mapping[str, Any],
+    assignment_document: Mapping[str, Any],
+    contract: Mapping[str, Any],
+) -> str | None:
+    if manifest_document["assignment_kind"] != "formal_session":
+        return "formal execution contract requires a formal_session Context assignment"
+    if not isinstance(contract, Mapping) or set(contract) != _SESSION_EXECUTION_CONTRACT_KEYS:
+        return "execution contract has the wrong closed shape"
+    exact_fields = {
+        "project_id": manifest_document["project_id"],
+        "mission_id": manifest_document["mission_id"],
+        "mission_revision": manifest_document["mission_revision"],
+        "session_id": manifest_document["session_id"],
+        "session_revision": manifest_document["session_revision"],
+        "context_id": manifest_document["context_id"],
+        "context_revision": manifest_document["revision"],
+        "session_function": manifest_document["session_function"],
+        "input_references": deep_thaw(manifest_document["input_references"]),
+        "output_contract_sha256": manifest_document["semantic_contract_sha256"],
+        "output_kind": assignment_document["semantic_output_kind"],
+        "output_schema_sha256": manifest_document["semantic_contract_sha256"],
+        "response_instruction": SESSION_EXECUTION_RESPONSE_INSTRUCTION,
+    }
+    for field_name, expected in exact_fields.items():
+        if deep_thaw(contract[field_name]) != deep_thaw(expected):
+            return f"execution contract {field_name} does not match Context identity"
+    if (
+        not isinstance(contract["output_schema_repo_path"], str)
+        or not contract["output_schema_repo_path"].strip()
+        or not isinstance(contract["output_schema_document"], Mapping)
+    ):
+        return "execution contract has no exact output-schema material"
+    schema = contract["output_schema_document"]
+    properties = schema.get("properties")
+    if not isinstance(properties, Mapping):
+        return "execution output schema has no properties"
+    kind_contract = properties.get("kind")
+    version_contract = properties.get("schema_version")
+    if (
+        not isinstance(kind_contract, Mapping)
+        or kind_contract.get("const") != contract["output_kind"]
+        or not isinstance(version_contract, Mapping)
+        or version_contract.get("const") != 1
+    ):
+        return "execution output schema kind/version is not exact"
+    return None
+
+
+def _render_issued_composed_context(
+    snapshot: CanonicalStateSnapshot,
+    projections: ProjectionBundle,
+    composed: ComposedContext,
+    *,
+    session_execution_contract: Mapping[str, Any],
+    required_source_kind: str,
+) -> OperationResult[ContextPacket]:
+    if type(snapshot) is not CanonicalStateSnapshot:
+        raise TypeError("Context rendering requires an exact CanonicalStateSnapshot")
+    if type(composed) is not ComposedContext:
+        raise TypeError("Context rendering requires an issuer-sealed ComposedContext")
+    try:
+        composed.verify_issued()
+    except (TypeError, ValueError) as exc:
         return _failure(
             snapshot,
-            current_failure.code,
-            current_failure.location,
-            current_failure.message,
+            "context_composition_invalid",
+            "composed_context",
+            str(exc),
         )
-    return OperationResult(
-        value=packet,
-        authority_vector=context_vector,
-        metrics={
-            "utf8_bytes": len(raw),
-            "reference_count": reference_count,
-            "included_count": len(included),
-            "omitted_count": len(omitted),
+    validated = validate_context_manifest_document(
+        composed.manifest.document,
+        repo_root=snapshot.repo_root,
+    )
+    if not validated.ok:
+        assert validated.failure is not None
+        return _failure(
+            snapshot,
+            validated.failure.code,
+            validated.failure.location,
+            validated.failure.message,
+        )
+    projection_failure = autonomous_projection_bundle_failure(snapshot, projections)
+    if projection_failure is not None:
+        return _failure(
+            snapshot,
+            projection_failure.code,
+            projection_failure.location,
+            projection_failure.message,
+        )
+    catalog = composed.catalog.document
+    source_bindings = catalog["source_bindings"]
+    expected_live = required_source_kind == "workspace_store_exhaustive"
+    if (
+        source_bindings["source_kind"] != required_source_kind
+        or source_bindings["source_live_eligible"] is not expected_live
+    ):
+        return _failure(
+            snapshot,
+            "context_source_not_live",
+            "context_catalog.source_bindings",
+            f"renderer requires exact {required_source_kind} source authority",
+        )
+    document = composed.manifest.document
+    assignment = composed.assignment.document
+    contract_error = _execution_contract_error(
+        document,
+        assignment,
+        session_execution_contract,
+    )
+    if contract_error is not None:
+        return _failure(
+            snapshot,
+            "context_execution_contract_invalid",
+            "session_execution_contract",
+            contract_error,
+        )
+    entries = tuple(catalog["entries"])
+    entry_by_key = {
+        context_reference_key(item["reference"]): item
+        for item in entries
+    }
+    if len(entry_by_key) != len(entries):
+        return _failure(
+            snapshot,
+            "context_catalog_invalid",
+            "context_catalog.entries",
+            "catalog contains duplicate complete reference keys",
+        )
+    semantic_entries = [
+        item
+        for item in entries
+        if item["reference"]["kind"] == "semantic_output_contract"
+        and item["reference"]["identity"] == session_execution_contract["output_kind"]
+    ]
+    semantic_material = {
+        key: deep_thaw(session_execution_contract[key])
+        for key in (
+            "output_kind",
+            "output_schema_repo_path",
+            "output_schema_sha256",
+            "output_schema_document",
+        )
+    }
+    if (
+        len(semantic_entries) != 1
+        or deep_thaw(semantic_entries[0]["record"]) != semantic_material
+    ):
+        return _failure(
+            snapshot,
+            "context_execution_contract_invalid",
+            "session_execution_contract.output_schema_document",
+            "execution schema does not equal the sealed catalog contract",
+        )
+
+    resolved: list[Mapping[str, Any]] = []
+    try:
+        for selection in document["inclusions"]:
+            key = context_reference_key(selection["reference"])
+            entry = entry_by_key[key]
+            if entry["record_family"] == "evidence_material":
+                resolved_payload_sha256 = entry["record"]["payload_sha256"]
+            else:
+                resolved_payload_sha256 = hashlib.sha256(
+                    canonical_json_bytes(entry["record"])
+                ).hexdigest()
+            if resolved_payload_sha256 != selection["reference"]["payload_sha256"]:
+                raise ValueError(f"included catalog payload is stale: {key!r}")
+            resolved.append(
+                {
+                    "reference": deep_thaw(selection["reference"]),
+                    "reason": selection["reason"],
+                    "record_family": entry["record_family"],
+                    "record": deep_thaw(entry["record"]),
+                }
+            )
+        for selection in document["omissions"]:
+            key = context_reference_key(selection["reference"])
+            if key not in entry_by_key:
+                raise ValueError(f"omitted catalog reference is absent: {key!r}")
+    except (KeyError, TypeError, ValueError) as exc:
+        return _failure(
+            snapshot,
+            "context_catalog_stale",
+            "context_catalog.entries",
+            str(exc),
+        )
+    required_control_references = [
+        deep_thaw(reference)
+        for reference in document["required_control_references"]
+    ]
+    compact_execution_contract = {
+        key: deep_thaw(session_execution_contract[key])
+        for key in _SESSION_EXECUTION_CONTRACT_KEYS
+        if key != "output_schema_document"
+    }
+    compact_execution_contract["output_schema_catalog_reference"] = deep_thaw(
+        semantic_entries[0]["reference"]
+    )
+    if set(compact_execution_contract) != _LIVE_SESSION_EXECUTION_CONTRACT_KEYS:
+        return _failure(
+            snapshot,
+            "context_execution_contract_invalid",
+            "session_execution_contract",
+            "live execution contract compaction changed its closed shape",
+        )
+    attachment_inventory: dict[str, tuple[int, str, str | None]] = {}
+    for selected in resolved:
+        reference = selected["reference"]
+        record = selected["record"]
+        if reference["kind"] != "evidence":
+            continue
+        for blob in record["blobs"]:
+            if blob["attachment"] is None:
+                continue
+            digest = str(blob["sha256"])
+            metadata = (
+                int(blob["byte_length"]),
+                str(blob["media_type"]),
+                str(blob["encoding"]) if blob["encoding"] is not None else None,
+            )
+            previous = attachment_inventory.get(digest)
+            if previous is not None and previous != metadata:
+                return _failure(
+                    snapshot,
+                    "context_attachment_invalid",
+                    "context_catalog.entries",
+                    "one attachment digest has conflicting exact metadata",
+                )
+            attachment_inventory[digest] = metadata
+    attachment_count = len(attachment_inventory)
+    attachment_bytes = sum(
+        metadata[0] for metadata in attachment_inventory.values()
+    )
+    if attachment_count > int(document["budgets"]["max_attachment_count"]):
+        return _failure(
+            snapshot,
+            "context_budget_exceeded",
+            "context_manifest.budgets.max_attachment_count",
+            "rendered attachment inventory exceeds the exact count budget",
+        )
+    if attachment_bytes > int(document["budgets"]["max_attachment_bytes"]):
+        return _failure(
+            snapshot,
+            "context_budget_exceeded",
+            "context_manifest.budgets.max_attachment_bytes",
+            "rendered attachment inventory exceeds the exact byte budget",
+        )
+    authority_vector = {
+        **snapshot.authority_vector.to_mapping(),
+        "context_source_sha256": document["source_sha256"],
+        "context_catalog_sha256": document["catalog_sha256"],
+        "context_assignment_sha256": document["assignment_sha256"],
+        "context_selection_policy_sha256": document["selection_policy_sha256"],
+        "semantic_contract_sha256": document["semantic_contract_sha256"],
+        "context_manifest_sha256": composed.manifest.digest_sha256,
+        "composed_context_sha256": composed.digest_sha256,
+        "context_manifest_revision": document["revision"],
+        "renderer_contract_version": CONTEXT_RENDERER_VERSION,
+    }
+    return _build_context_packet(
+        snapshot,
+        projections,
+        manifest_id=str(document["context_id"]),
+        manifest_revision=int(document["revision"]),
+        profile=str(document["profile"]),
+        authority_vector_mapping=authority_vector,
+        role=str(document["role"]),
+        phase="autonomous_research",
+        exact_question=str(document["exact_question"]),
+        trust_authority=document["trust_authority"],
+        prohibited_circular_inputs=document["prohibited_circular_inputs"],
+        target_strength_restrictions=required_control_references,
+        permitted_heuristics=document["permitted_heuristics"],
+        resolved=resolved,
+        omitted=document["omissions"],
+        considered=document["catalog_universe"],
+        included=document["inclusions"],
+        actual_consumption_owner={
+            "kind": document["assignment_kind"],
+            "identity": document["assignment_id"],
+            "revision": document["assignment_revision"],
         },
+        complete_applicable_attestation=document["catalog_partition_attestation"],
+        max_utf8_bytes=int(document["budgets"]["max_utf8_bytes"]),
+        retrieval_permissions=document["retrieval_permissions"],
+        expansion_history=document["expansion_history"],
+        session_execution_contract=compact_execution_contract,
+        selection_authority="executive_epoch_codex",
+    )
+
+
+def render_composed_context(
+    snapshot: CanonicalStateSnapshot,
+    projections: ProjectionBundle,
+    composed: ComposedContext,
+    *,
+    session_execution_contract: Mapping[str, Any],
+) -> OperationResult[ContextPacket]:
+    """Render only a Store-exhaustive, issuer-sealed live Context."""
+
+    return _render_issued_composed_context(
+        snapshot,
+        projections,
+        composed,
+        session_execution_contract=session_execution_contract,
+        required_source_kind="workspace_store_exhaustive",
+    )
+
+
+def _render_test_composed_context(
+    snapshot: CanonicalStateSnapshot,
+    projections: ProjectionBundle,
+    composed: ComposedContext,
+    *,
+    session_execution_contract: Mapping[str, Any],
+) -> OperationResult[ContextPacket]:
+    """Private deterministic renderer for the explicitly non-live test issuer."""
+
+    return _render_issued_composed_context(
+        snapshot,
+        projections,
+        composed,
+        session_execution_contract=session_execution_contract,
+        required_source_kind="test_fixture_exhaustive",
     )
 
 

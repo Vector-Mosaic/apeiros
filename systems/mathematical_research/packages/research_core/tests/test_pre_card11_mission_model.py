@@ -17,7 +17,6 @@ from research_core.mission_model import (  # noqa: E402
     MISSION_MODEL_SCHEMA_VERSION,
     MissionTransitionKind,
     issue_mission_state_transition,
-    revise_strategy,
     session_plan_digest,
     validate_atomic_session_creation,
     validate_mission_bundle,
@@ -26,6 +25,7 @@ from research_core.research_semantics import SessionFunction, SessionTopology  #
 from research_core_test_support import (  # noqa: E402
     mission_bundle_document,
     mission_support_bundle_document,
+    refresh_pair,
 )
 
 
@@ -33,8 +33,8 @@ class PreCard11MissionModelTests(unittest.TestCase):
     def test_only_the_current_autonomous_contract_is_accepted(self) -> None:
         current = validate_mission_bundle(mission_bundle_document())
         self.assertTrue(current.ok, current.failure)
-        self.assertEqual(MISSION_MODEL_SCHEMA_VERSION, 4)
-        self.assertEqual(current.value.document["schema_version"], 4)
+        self.assertEqual(MISSION_MODEL_SCHEMA_VERSION, 5)
+        self.assertEqual(current.value.document["schema_version"], 5)
 
         retired = mission_bundle_document()
         retired["schema_version"] = 3
@@ -54,12 +54,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
 
         tampered = copy.deepcopy(document)
         tampered["sessions"][0]["question"] = "silently retargeted question"
-        tampered["sessions"][0]["planned_session_digest"] = session_plan_digest(
-            tampered["sessions"][0]
-        )
-        tampered["contexts"][0]["planned_session_digest"] = tampered["sessions"][0][
-            "planned_session_digest"
-        ]
+        refresh_pair(tampered["sessions"][0], tampered["contexts"][0])
         rejected = validate_mission_bundle(tampered)
         self.assertFalse(rejected.ok)
         self.assertEqual(rejected.failure.code, "mission_topology_invalid")
@@ -124,8 +119,9 @@ class PreCard11MissionModelTests(unittest.TestCase):
             "recombination",
             "synthesis",
             "strategy_work",
-            "admission_preparation",
-            "validation",
+            "admission_case",
+            "admission_review",
+            "admission_decision",
             "calibration",
         ):
             with self.subTest(function=function):
@@ -133,12 +129,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
                 for record in (document["sessions"][0], document["contexts"][0]):
                     record["session_function"] = function
                     record["support_function"] = function
-                document["sessions"][0]["planned_session_digest"] = session_plan_digest(
-                    document["sessions"][0]
-                )
-                document["contexts"][0]["planned_session_digest"] = document[
-                    "sessions"
-                ][0]["planned_session_digest"]
+                refresh_pair(document["sessions"][0], document["contexts"][0])
                 result = validate_mission_bundle(document)
                 self.assertTrue(result.ok, result.failure)
 
@@ -149,11 +140,9 @@ class PreCard11MissionModelTests(unittest.TestCase):
         ):
             record["session_function"] = "construction"
             record["support_function"] = "construction"
-        rejected_document["sessions"][0]["planned_session_digest"] = (
-            session_plan_digest(rejected_document["sessions"][0])
-        )
-        rejected_document["contexts"][0]["planned_session_digest"] = (
-            rejected_document["sessions"][0]["planned_session_digest"]
+        refresh_pair(
+            rejected_document["sessions"][0],
+            rejected_document["contexts"][0],
         )
         rejected = validate_mission_bundle(rejected_document)
         self.assertFalse(rejected.ok)
@@ -173,11 +162,9 @@ class PreCard11MissionModelTests(unittest.TestCase):
             record["session_function"] = "review"
             record["support_function"] = "review"
             record["resolution_requirement_ref"] = copy.deepcopy(requirement)
-        mismatched_debt["sessions"][0]["planned_session_digest"] = (
-            session_plan_digest(mismatched_debt["sessions"][0])
-        )
-        mismatched_debt["contexts"][0]["planned_session_digest"] = (
-            mismatched_debt["sessions"][0]["planned_session_digest"]
+        refresh_pair(
+            mismatched_debt["sessions"][0],
+            mismatched_debt["contexts"][0],
         )
         rejected = validate_mission_bundle(mismatched_debt)
         self.assertFalse(rejected.ok)
@@ -187,12 +174,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         document = mission_bundle_document()
         for record in (document["sessions"][0], document["contexts"][0]):
             record["session_function"] = "independent_derivation"
-        document["sessions"][0]["planned_session_digest"] = session_plan_digest(
-            document["sessions"][0]
-        )
-        document["contexts"][0]["planned_session_digest"] = document["sessions"][0][
-            "planned_session_digest"
-        ]
+        refresh_pair(document["sessions"][0], document["contexts"][0])
         result = validate_mission_bundle(document)
         self.assertFalse(result.ok)
         self.assertEqual(result.failure.code, "mission_contract_invalid")
@@ -215,8 +197,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
             }
         )
         context["context_id"] = "context.2"
-        session["planned_session_digest"] = session_plan_digest(session)
-        context["planned_session_digest"] = session["planned_session_digest"]
+        refresh_pair(session, context)
         reservation = {
             "reservation_id": "reservation.session.2.vcpu",
             "session_id": "session.2",
@@ -226,7 +207,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
             "attempt_id": None,
         }
         creation = validate_atomic_session_creation(
-            {"context": context, "session": session, "reservation": reservation},
+            {"context": context, "session": session, "reservations": [reservation]},
             existing=existing_result.value,
         )
         self.assertTrue(creation.ok, creation.failure)
@@ -237,6 +218,7 @@ class PreCard11MissionModelTests(unittest.TestCase):
         incomplete_session["context_id"] = "context.incomplete"
         incomplete_context["context_id"] = "context.incomplete"
         incomplete_session["lifecycle"] = "planned"
+        refresh_pair(incomplete_session, incomplete_context)
         for record in (incomplete_session, incomplete_context):
             for key in (
                 "topology",
@@ -257,49 +239,34 @@ class PreCard11MissionModelTests(unittest.TestCase):
             {
                 "context": incomplete_context,
                 "session": incomplete_session,
-                "reservation": {
-                    **reservation,
-                    "reservation_id": "reservation.incomplete.vcpu",
-                    "session_id": "session.incomplete",
-                },
+                "reservations": [
+                    {
+                        **reservation,
+                        "reservation_id": "reservation.incomplete.vcpu",
+                        "session_id": "session.incomplete",
+                    }
+                ],
             },
             existing=existing_result.value,
         )
         self.assertFalse(mixed.ok)
         self.assertEqual(mixed.failure.code, "mission_contract_invalid")
 
-    def test_debt_clearing_unit_requires_one_exact_requirement_binding(self) -> None:
-        document = mission_bundle_document()
+    def test_debt_clearing_support_session_requires_one_exact_requirement_binding(
+        self,
+    ) -> None:
+        document = mission_support_bundle_document()
         requirement = {
             "relation_id": "relation.requirement.1",
             "requirement_evidence_id": "evidence.requirement.1",
             "requirement_revision": 1,
             "requirement_kind": "review",
         }
-        selected = document["strategies"][0]["decision_capsule"][
-            "selected_ready_unit"
-        ]
-        selected["unit_kind"] = "review"
-        selected["resolution_requirement_ref"] = requirement
         for record in (document["sessions"][0], document["contexts"][0]):
             record["session_function"] = "review"
+            record["support_function"] = "review"
             record["resolution_requirement_ref"] = copy.deepcopy(requirement)
-
-        import hashlib
-        from research_core.json_support import canonical_json_bytes
-
-        strategy = document["strategies"][0]
-        strategy["decision_capsule_sha256"] = hashlib.sha256(
-            canonical_json_bytes(strategy["decision_capsule"])
-        ).hexdigest()
-        for record in (document["sessions"][0], document["contexts"][0]):
-            record["ready_unit_digest"] = strategy["decision_capsule_sha256"]
-        document["sessions"][0]["planned_session_digest"] = session_plan_digest(
-            document["sessions"][0]
-        )
-        document["contexts"][0]["planned_session_digest"] = document["sessions"][0][
-            "planned_session_digest"
-        ]
+        refresh_pair(document["sessions"][0], document["contexts"][0])
         accepted = validate_mission_bundle(document)
         self.assertTrue(accepted.ok, accepted.failure)
 
@@ -307,31 +274,28 @@ class PreCard11MissionModelTests(unittest.TestCase):
         mismatch["sessions"][0]["resolution_requirement_ref"][
             "relation_id"
         ] = "relation.requirement.other"
-        mismatch["contexts"][0]["resolution_requirement_ref"][
-            "relation_id"
-        ] = "relation.requirement.other"
         mismatch["sessions"][0]["planned_session_digest"] = session_plan_digest(
             mismatch["sessions"][0]
         )
-        mismatch["contexts"][0]["planned_session_digest"] = mismatch["sessions"][0][
-            "planned_session_digest"
-        ]
         rejected = validate_mission_bundle(mismatch)
         self.assertFalse(rejected.ok)
-        self.assertEqual(rejected.failure.code, "mission_topology_invalid")
+        self.assertEqual(rejected.failure.code, "mission_context_manifest_invalid")
 
         wrong_function = copy.deepcopy(document)
-        wrong_function["strategies"][0]["decision_capsule"]["selected_ready_unit"][
-            "unit_kind"
-        ] = "construction"
-        wrong_function["strategies"][0]["decision_capsule_sha256"] = hashlib.sha256(
-            canonical_json_bytes(wrong_function["strategies"][0]["decision_capsule"])
-        ).hexdigest()
+        for record in (
+            wrong_function["sessions"][0],
+            wrong_function["contexts"][0],
+        ):
+            record["session_function"] = "construction"
+            record["support_function"] = "construction"
+        refresh_pair(
+            wrong_function["sessions"][0], wrong_function["contexts"][0]
+        )
         rejected = validate_mission_bundle(wrong_function)
         self.assertFalse(rejected.ok)
         self.assertEqual(rejected.failure.code, "mission_topology_invalid")
 
-    def test_strategy_pause_is_one_issued_atomic_strategy_branch_transition(self) -> None:
+    def test_strategy_pause_rejects_naked_caller_authored_transition(self) -> None:
         document = mission_bundle_document()
         document["sessions"][0]["lifecycle"] = "closed"
         for reservation in document["reservations"]:
@@ -357,21 +321,9 @@ class PreCard11MissionModelTests(unittest.TestCase):
                 ],
             }
         )
-        revised = revise_strategy(
-            before,
-            "strategy.theta.1",
-            expected_strategy_revision=1,
-            expected_branch_revision=1,
-            attention_state="dormant",
-            decision_capsule=capsule,
-        )
-        self.assertTrue(revised.ok, revised.failure)
-        self.assertEqual(revised.value.document["strategies"][0]["revision"], 2)
-        self.assertEqual(revised.value.document["branches"][0]["revision"], 2)
-        self.assertEqual(revised.value.document["branches"][0]["current_disposition"], "pause")
         issued = issue_mission_state_transition(
             before,
-            revised.value,
+            before,
             transition_kind=MissionTransitionKind.REVISE_STRATEGY,
             parameters={
                 "strategy_id": "strategy.theta.1",
@@ -381,9 +333,27 @@ class PreCard11MissionModelTests(unittest.TestCase):
                 "decision_capsule": capsule,
             },
         )
-        self.assertTrue(issued.ok, issued.failure)
-        issued.value.verify_issued()
-        self.assertEqual(issued.value.mathematical_effect, "none")
+        self.assertFalse(issued.ok)
+        self.assertEqual(issued.failure.code, "mission_transition_invalid")
+        self.assertEqual(
+            issued.failure.location,
+            "mission_transition.executive_strategy_decision",
+        )
+        forged = issue_mission_state_transition(
+            before,
+            before,
+            transition_kind=MissionTransitionKind.REVISE_STRATEGY,
+            parameters={
+                "executive_strategy_decision": {},
+                "executive_strategy_decision_sha256": "0" * 64,
+            },
+            executive_strategy_decision=object(),
+        )
+        self.assertFalse(forged.ok)
+        self.assertEqual(
+            forged.failure.code,
+            "mission_strategy_authority_invalid",
+        )
 
     def test_strategy_attention_and_transition_cannot_disagree(self) -> None:
         document = mission_bundle_document()
@@ -399,18 +369,6 @@ class PreCard11MissionModelTests(unittest.TestCase):
         result = validate_mission_bundle(document)
         self.assertFalse(result.ok)
         self.assertEqual(result.failure.code, "mission_topology_invalid")
-
-        before = validate_mission_bundle(mission_bundle_document()).value
-        revised = revise_strategy(
-            before,
-            "strategy.theta.1",
-            expected_strategy_revision=1,
-            expected_branch_revision=1,
-            attention_state="active",
-            decision_capsule=capsule,
-        )
-        self.assertFalse(revised.ok)
-        self.assertEqual(revised.failure.code, "mission_topology_invalid")
 
     def test_strategy_attention_must_match_the_current_branch_disposition(self) -> None:
         document = mission_bundle_document()

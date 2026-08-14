@@ -164,18 +164,22 @@ Admission as accepted output. A retry requires a new Attempt identity linked to
 the same byte-identical Session; a changed semantic assignment requires a new
 Session.
 
-The complete autonomous loop is not current. The accepted target has one
-Mathematical Research-owned operation contract projected into a thin semantic
-console; role-optimal panorama and lossless Context access; automatic
-preservation of explicit native assignment and output material before executive
-interpretation; property-local call, Goal, Mission, and qualification failure;
-and fresh-successor disposition of a failed epoch's committed or captured
-interval. Current behavior does not yet provide or qualify that integrated
-route. Autonomous Strategy selection, multi-Session scheduling, mathematical
-collision and synthesis, role-separated Admission, canonical mutation, and
-public effect remain target-only. The existing Gate-A plan and bundle encode
-the superseded exhaustive mechanical workflow and must not launch. No real RH
-Mission is active.
+The experimental preactivation source now exposes one Mathematical
+Research-owned operation contract through a thin six-operation semantic
+console. It provides an organized Mission panorama, role-optimal lossless
+retrieval, consequential Context judgments, automatic preservation of explicit
+native assignment/output material before interpretation, append-only scoped
+interpretation, current-head causal correction, property-local call/Goal/
+Mission/qualification consequences, and fresh-successor disposition of a
+failed epoch's committed or captured interval. Owner facts and direct mutation
+remain behind the Host bridge; direct CLI mutation is preview-only.
+
+This source behavior is covered by the focused provider-free Gate-A source
+target only; it is not a full Mathematical Research `SYS-CI` qualification.
+Gate-A activation artifacts v1 through v8 and the previously installed bundle
+are immutable non-replay evidence. No fresh redesigned bundle or protected
+preflight exists, and no provider-backed Goal, real RH Mission, role-separated
+Admission, canonical mutation, or public effect is active.
 
 ## Campaign behavior
 

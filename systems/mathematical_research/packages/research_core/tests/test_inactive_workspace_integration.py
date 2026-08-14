@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ast
-import copy
 import hashlib
 import sys
 import tempfile
@@ -20,10 +19,6 @@ if str(PACKAGE_ROOT) not in sys.path:
 if str(TESTS_ROOT) not in sys.path:
     sys.path.insert(0, str(TESTS_ROOT))
 
-from research_core.admission_preparation import (  # noqa: E402
-    prepare_admission_case,
-    simulate_admission_case,
-)
 from research_core.attempt_contract import (  # noqa: E402
     inactive_inbox_record,
     inactive_outbox_record,
@@ -91,8 +86,6 @@ from research_core.workspace_store import (  # noqa: E402
 )
 from research_core_test_support import (  # noqa: E402
     TestSourceBindingError,
-    admission_canonical_before,
-    admission_case_document as case_document,
     intent_document,
     mission_bundle_document,
     resolve_verified_test_source_commit,
@@ -784,79 +777,6 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
                 ),
                 result={"accepted": True, "strategy_effect": "none"},
                 authorization={"scope": "inactive-envelope-persistence"},
-                **_preconditions(store),
-            )
-
-            admission_source = admission_canonical_before()
-            admission_original = copy.deepcopy(admission_source)
-            admission_document = case_document()
-            admission_document["evidence_refs"] = [
-                {
-                    "kind": "evidence",
-                    "id": "evidence.card10",
-                    "revision": 1,
-                }
-            ]
-            admission_document["review_bindings"][0]["evidence_refs"] = copy.deepcopy(
-                admission_document["evidence_refs"]
-            )
-            blocked_document = copy.deepcopy(admission_document)
-            blocked_document["review_bindings"][0]["status"] = "pending"
-            blocked_preparation = prepare_admission_case(blocked_document)
-            self.assertTrue(blocked_preparation.ok, blocked_preparation.failure)
-            blocked_simulation = simulate_admission_case(
-                blocked_preparation.value,
-                admission_source,
-            )
-            self.assertFalse(blocked_simulation.ok)
-            self.assertEqual(admission_source, admission_original)
-            prepared = prepare_admission_case(admission_document)
-            self.assertTrue(prepared.ok, prepared.failure)
-            simulated = simulate_admission_case(prepared.value, admission_source)
-            self.assertTrue(simulated.ok, simulated.failure)
-            self.assertFalse(simulated.value.canonical_write_performed)
-            self.assertEqual(admission_source, admission_original)
-            closure_bundle = store.load_verified_closure_bundle(
-                cas=cas,
-                closure_id=closure.closure_id,
-            )
-
-            _apply_authorized_revision(
-                store=store,
-                family=RevisionCommandFamily.ADMISSION,
-                source=(prepared.value, simulated.value, closure_bundle),
-                lease=lease,
-                command_id="command.card10.admission-preparation",
-                actor="qualification.writer",
-                command_kind="persist_admission_preparation_only",
-                request={"case_digest": prepared.value.digest_sha256},
-                writes=(),
-                auxiliary_writes=(
-                    AuxiliaryWrite(
-                        AuxiliaryTable.ADMISSION_CASE_PREPARATION,
-                        {
-                            "case_id": prepared.value.document["case_id"],
-                            "subject_json": deep_thaw(
-                                prepared.value.document["candidate_ref"]
-                            ),
-                            "evidence_closure_digest": (
-                                closure_bundle.manifest.manifest_sha256
-                            ),
-                            "delta_preview_digest": _sha256(
-                                canonical_json_bytes(
-                                    prepared.value.document["proposed_delta"]
-                                )
-                            ),
-                            "delta_preview_json": {
-                                "changed_pointers": simulated.value.changed_pointers,
-                                "simulation_only": True,
-                            },
-                            "lifecycle": "prepared",
-                        },
-                    ),
-                ),
-                result={"accepted": True, "canonical_effect": "none"},
-                authorization={"scope": "preparation-only"},
                 **_preconditions(store),
             )
 

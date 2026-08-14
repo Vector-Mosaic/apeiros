@@ -23,6 +23,7 @@ from .research_model import (
     OperationFailure,
     OperationResult,
     SourceClass,
+    _issue_canonical_state_snapshot,
     deep_freeze,
     deep_thaw,
 )
@@ -404,7 +405,7 @@ def _build_canonical(
         source_commit=source_commit,
     )
     normalized = _sha256(canonical_json_bytes(state))
-    snapshot = CanonicalStateSnapshot(
+    snapshot = _issue_canonical_state_snapshot(
         authority_vector=authority,
         authorized_path=state_path,
         raw_sha256=state_sha256,
@@ -468,11 +469,19 @@ def verify_snapshot_current(
 ) -> OperationFailure | None:
     """Re-read every bound live authority surface before returning a live view."""
 
-    if not isinstance(snapshot, CanonicalStateSnapshot):
+    if type(snapshot) is not CanonicalStateSnapshot:
         return OperationFailure(
             "canonical_source_not_authoritative",
             "snapshot",
-            "operation requires CanonicalStateSnapshot",
+            "operation requires an exact CanonicalStateSnapshot",
+        )
+    try:
+        snapshot.verify_issued()
+    except (TypeError, ValueError) as exc:
+        return OperationFailure(
+            "canonical_source_not_authoritative",
+            "snapshot",
+            str(exc),
         )
     if not verify_snapshot_integrity(snapshot):
         return OperationFailure(
