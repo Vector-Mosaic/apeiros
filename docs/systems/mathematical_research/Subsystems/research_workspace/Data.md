@@ -60,8 +60,9 @@ Mission schema v6 records:
 | `parent_authorization_id` | Exact ancestor for expansions and restrictive descendants. |
 | `authorization_id` | Authorization selected by a Mission revision. |
 | `allowed_program_ids`, `allowed_branch_ids`, and `allowed_actions` | Mathematical and operational scope. |
-| `allowed_tools`, `allowed_providers`, and `allowed_network_scopes` | External execution envelope. |
-| `resource_ceilings` and `expires_at` | Finite resource and time envelope. |
+| `allowed_execution_profiles` | Exact `provider_id`, `provider_profile`, `model_profile`, and `reasoning_effort` execution tuples. |
+| `allowed_tools`, `allowed_security_classifications`, and `allowed_network_scopes` | Tool, Evidence/Context security-classification, and network envelope. |
+| `resource_ceilings` and `expires_at` | Finite resource and time envelope; Context ceilings include `context_utf8_bytes`, `context_references`, `context_attachment_count`, and `context_attachment_bytes`. |
 
 Authority ancestry is immutable. Effective rights derive from the whole valid
 chain. A restrictive descendant cannot add or restore a right.
