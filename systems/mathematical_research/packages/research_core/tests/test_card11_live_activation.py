@@ -644,13 +644,8 @@ class Card11LiveActivationTests(unittest.TestCase):
             source.authority_vector,
             status_sha256="0" * 64,
         )
-        mismatched_canonical = replace(
-            source.canonical_snapshot,
-            authority_vector=mismatched_vector,
-        )
         mismatched_source = replace(
             source,
-            canonical_snapshot=mismatched_canonical,
             authority_vector=mismatched_vector,
         )
         mismatched_result = replace(

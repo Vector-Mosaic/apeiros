@@ -2036,9 +2036,23 @@ def operator_authorization(*, child: bool = False) -> dict:
         "allowed_branch_ids": ["branch:B1"],
         "allowed_actions": ["derive"],
         "allowed_tools": ["python"],
-        "allowed_providers": [] if child else ["provider:local"],
+        "allowed_execution_profiles": [
+            {
+                "provider_id": "provider:local",
+                "provider_profile": "provider-profile:local",
+                "model_profile": "model-profile:fixture",
+                "reasoning_effort": "not_applicable",
+            }
+        ],
+        "allowed_security_classifications": ["internal"],
         "allowed_network_scopes": [],
-        "resource_ceilings": {"tokens": 50 if child else 100},
+        "resource_ceilings": {
+            "tokens": 50 if child else 100,
+            "context_utf8_bytes": 2_048 if child else 4_096,
+            "context_references": 4 if child else 8,
+            "context_attachment_count": 2 if child else 4,
+            "context_attachment_bytes": 4_096 if child else 8_192,
+        },
         "allow_no_program": False,
         "expires_at": "2026-08-05T00:00:00+00:00",
     }

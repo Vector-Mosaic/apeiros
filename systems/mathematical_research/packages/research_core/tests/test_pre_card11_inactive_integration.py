@@ -81,7 +81,7 @@ from research_core.workspace_store import (  # noqa: E402
     _issue_revision_command_authority,
 )
 from research_core_test_support import (  # noqa: E402
-    mission_bundle_document,
+    mission_runtime_bootstrap_document,
     resolve_verified_test_source_commit,
 )
 
@@ -762,7 +762,9 @@ class PreCard11InactiveIntegrationTests(unittest.TestCase):
                 creation_basis="disposable replica",
                 **_preconditions(store),
             )
-            mission_result = validate_mission_bundle(mission_bundle_document())
+            mission_result = validate_mission_bundle(
+                mission_runtime_bootstrap_document()
+            )
             self.assertTrue(mission_result.ok, mission_result.failure)
             mission = mission_result.value
             command_id = f"command:pre-card11:mission:{ordinal}"

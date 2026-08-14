@@ -33,8 +33,8 @@ class PreCard11MissionModelTests(unittest.TestCase):
     def test_only_the_current_autonomous_contract_is_accepted(self) -> None:
         current = validate_mission_bundle(mission_bundle_document())
         self.assertTrue(current.ok, current.failure)
-        self.assertEqual(MISSION_MODEL_SCHEMA_VERSION, 5)
-        self.assertEqual(current.value.document["schema_version"], 5)
+        self.assertEqual(MISSION_MODEL_SCHEMA_VERSION, 6)
+        self.assertEqual(current.value.document["schema_version"], 6)
 
         retired = mission_bundle_document()
         retired["schema_version"] = 3

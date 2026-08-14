@@ -342,9 +342,13 @@ class StoreBoundMissionSemanticOutputTests(unittest.TestCase):
             session["semantic_outcome_binding"]["result_digest"],
             verified.result_digest,
         )
+        self.assertEqual(
+            closed.value.document["reservations"],
+            settled.document["reservations"],
+        )
         self.assertTrue(
             all(
-                item["status"] == "settled"
+                item["status"] in {"reserved", "held"}
                 for item in closed.value.document["reservations"]
                 if item["session_id"] == "session.1"
             )
@@ -470,12 +474,13 @@ class StoreBoundMissionSemanticOutputTests(unittest.TestCase):
         attempt_snapshot = fixture.store.read_mission_attempt_snapshot(
             session_id=request.session_id
         )
-        self.assertEqual(attempt_snapshot.intent["envelope"]["schema_version"], 4)
+        self.assertEqual(attempt_snapshot.intent["envelope"]["schema_version"], 5)
         result_envelope = attempt_snapshot.result_receipts[0]["envelope"]
-        self.assertEqual(result_envelope["schema_version"], 4)
+        self.assertEqual(result_envelope["schema_version"], 5)
         self.assertIsNone(result_envelope["branch_id"])
         self.assertIsNone(result_envelope["strategy_id"])
         settled = fixture.store.read_mission_runtime_snapshot().mission_bundle
+        reservation_prestate = settled.document["reservations"]
         verified = load_verified_session_semantic_output(
             store=fixture.store,
             cas=EvidenceCAS(fixture.store.paths),
@@ -509,9 +514,13 @@ class StoreBoundMissionSemanticOutputTests(unittest.TestCase):
                 for item in applied.value.document["sessions"]
             )
         )
+        self.assertEqual(
+            applied.value.document["reservations"],
+            reservation_prestate,
+        )
         self.assertTrue(
             all(
-                item["status"] == "settled"
+                item["status"] in {"reserved", "held"}
                 for item in applied.value.document["reservations"]
                 if item["session_id"] == request.session_id
             )

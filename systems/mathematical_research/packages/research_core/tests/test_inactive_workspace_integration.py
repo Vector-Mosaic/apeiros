@@ -707,9 +707,11 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
                         AuxiliaryTable.ATTEMPT_REFERENCE,
                         {
                             "attempt_id": settled_attempt["attempt_id"],
+                            "reference_contract_version": 1,
                             "session_id": settled_attempt["session_id"],
                             "session_revision": settled_attempt["session_revision"],
-                            "intent_digest": settled_attempt["intent_sha256"],
+                            "intent_sha256": settled_attempt["intent_sha256"],
+                            "attempt_owner": "workstation_control",
                             "result_digest": settled_attempt[
                                 "result_envelope_sha256"
                             ],
@@ -742,6 +744,7 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
                         AuxiliaryTable.INBOX_RECEIPT,
                         {
                             "receipt_id": inbox.record_id,
+                            "receipt_contract_version": 1,
                             "attempt_id": attempt.document["attempt_id"],
                             "envelope_digest": attempt.digest_sha256,
                             "envelope_json": deep_thaw(attempt.document),
@@ -752,6 +755,7 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
                         AuxiliaryTable.SESSION_SETTLEMENT,
                         {
                             "settlement_id": settled_record["settlement_id"],
+                            "settlement_contract_version": 1,
                             "session_id": settled_record["session_id"],
                             "session_revision": settled_record["session_revision"],
                             "attempt_references_json": [settled_record["attempt_id"]],
@@ -1154,7 +1158,7 @@ class InactiveWorkspaceIntegrationTests(unittest.TestCase):
             self.assertIsNotNone(attempt_row)
             self.assertEqual(attempt_row["session_id"], settled_attempt["session_id"])
             self.assertEqual(
-                attempt_row["intent_digest"], settled_attempt["intent_sha256"]
+                attempt_row["intent_sha256"], settled_attempt["intent_sha256"]
             )
             self.assertEqual(
                 attempt_row["result_digest"],
