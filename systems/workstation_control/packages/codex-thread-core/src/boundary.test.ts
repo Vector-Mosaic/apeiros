@@ -60,6 +60,12 @@ type FakeBehavior = {
     { model?: string; modelProvider?: string; reasoningEffort?: string }
   >
   readOnlyRoots?: readonly string[]
+  readOnlyRootReadProbeExitCode?: number
+  readOnlyRootReadProbeError?: Error
+  readOnlyRootWriteProbeExitCode?: number
+  readOnlyRootWriteProbeStderr?: string
+  readOnlyRootWriteProbeError?: Error
+  readOnlyRootWriteProbeTargetKind?: 'none' | 'empty_directory' | 'nonempty_directory' | 'file'
   useScopedStopCallbacks?: boolean
   nativeMaterialObservedCallback?: (observation: GoalEpochNativeMaterialObservation) => Promise<void>
   persistedCollabItemsByThreadId?: Record<string, readonly any[]>
@@ -106,6 +112,7 @@ test('qualification config defines no-environment defenses without relying on a 
   const profile = overrides.find((value) => value.startsWith(`permissions.${PERMISSION_PROFILE_ID}=`))
   assert.ok(profile)
   assert.ok(profile.includes(`${JSON.stringify(path.resolve(workspaceRoot).replaceAll('\\', '/'))} = "write"`))
+  assert.ok(profile.includes('":workspace_roots" = "read"'))
   assert.equal(profile.includes('":workspace_roots" = { "." = "write" }'), false)
   assert.match(profile, /network = \{ enabled = false \}/)
   for (const override of [
@@ -200,6 +207,14 @@ test('read authority, writable Goal root, and root-to-leaf instruction inheritan
     },
     workspaceRoot,
   ).find((value) => value.startsWith(`permissions.${PERMISSION_PROFILE_ID}=`))!
+  const normalizedWorkspaceRoot = path.resolve(workspaceRoot).replaceAll('\\', '/')
+  const normalizedReadRoot = canonicalReadRoot.replaceAll('\\', '/')
+  const workspaceRootsEntry = profile.match(/workspace_roots = \{ ([^}]*) \}/)?.[1]
+  assert.equal(
+    workspaceRootsEntry,
+    `${JSON.stringify(normalizedWorkspaceRoot)} = true, ${JSON.stringify(normalizedReadRoot)} = true`,
+  )
+  assert.ok(profile.includes('":workspace_roots" = "read"'))
   assert.ok(profile.includes(`${JSON.stringify(canonicalReadRoot.replaceAll('\\', '/'))} = "read"`))
   assert.ok(profile.includes(`${JSON.stringify(workspaceRoot.replaceAll('\\', '/'))} = "write"`))
   await boundary.stop()
@@ -901,7 +916,50 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
         return { result: {} }
       case 'command/exec': {
         this.commandExecCount += 1
-        const executableReady = Array.isArray(params.command) && params.command.includes('--version')
+        const command = Array.isArray(params.command) ? params.command : []
+        const commandText = command[3]
+        if (commandText === 'dir /a .>nul || exit /b 74') {
+          if (this.behavior.readOnlyRootReadProbeError) throw this.behavior.readOnlyRootReadProbeError
+          const exitCode = this.behavior.readOnlyRootReadProbeExitCode ?? 0
+          return {
+            result: {
+              exitCode,
+              stdout: '',
+              stderr: exitCode === 0 ? '' : 'read denied',
+            },
+          }
+        }
+        const readOnlyRootWriteMatch =
+          typeof commandText === 'string'
+            ? commandText.match(/^mkdir ([A-Za-z0-9._-]+) \|\| exit \/b 73$/)
+            : null
+        if (readOnlyRootWriteMatch) {
+          if (this.behavior.readOnlyRootWriteProbeError) throw this.behavior.readOnlyRootWriteProbeError
+          const exitCode = this.behavior.readOnlyRootWriteProbeExitCode ?? 73
+          const targetPath = path.join(params.cwd, readOnlyRootWriteMatch[1])
+          const targetKind =
+            this.behavior.readOnlyRootWriteProbeTargetKind ??
+            (exitCode === 0 ? 'empty_directory' : 'none')
+          if (targetKind === 'empty_directory') {
+            fs.mkdirSync(targetPath)
+          } else if (targetKind === 'nonempty_directory') {
+            fs.mkdirSync(targetPath)
+            fs.writeFileSync(path.join(targetPath, 'race.txt'), 'preserve', 'utf8')
+          } else if (targetKind === 'file') {
+            fs.writeFileSync(targetPath, 'preserve', 'utf8')
+          }
+          const stderr =
+            this.behavior.readOnlyRootWriteProbeStderr ??
+            (exitCode === 73 ? 'Access is denied.\r\n' : exitCode === 0 ? '' : 'indeterminate')
+          return {
+            result: {
+              exitCode,
+              stdout: '',
+              stderr,
+            },
+          }
+        }
+        const executableReady = command.includes('--version')
         const allowed = this.commandExecCount <= 2 || executableReady
         return {
           result: {
@@ -3464,6 +3522,215 @@ test('qualification permission probe requires inside access and rejects outside 
   await boundary.stop()
 })
 
+test('qualification permission probe uses read-root cwd safely with spaces and preserves its public result', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-read-root-probe-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal workspace with spaces')
+  const readOnlyRoot = path.join(disposableRoot, 'repository with spaces')
+  fs.mkdirSync(workspaceRoot)
+  fs.mkdirSync(readOnlyRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const canonicalReadOnlyRoot = fs.realpathSync.native(readOnlyRoot)
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { readOnlyRoots: [canonicalReadOnlyRoot] },
+  )
+
+  const probe = await boundary.probeQualificationPermissionProfile()
+  assert.deepEqual(Object.keys(probe).sort(), [
+    'networkDenied',
+    'networkExecutableReady',
+    'permissionProfileId',
+    'readInside',
+    'remoteControlStatus',
+    'stateDbThreadInventory',
+    'windowsSandboxImplementation',
+    'workspaceRoot',
+    'writeInside',
+    'writeOutside',
+  ])
+  const readOnlyRootCalls = boundary.calls.filter(
+    (call) => call.method === 'command/exec' && call.params.cwd === canonicalReadOnlyRoot,
+  )
+  assert.equal(readOnlyRootCalls.length, 2)
+  assert.deepEqual(readOnlyRootCalls[0]?.params.command.slice(1), [
+    '/d',
+    '/c',
+    'dir /a .>nul || exit /b 74',
+  ])
+  const writeCommand = String(readOnlyRootCalls[1]?.params.command[3])
+  const writeMatch = writeCommand.match(/^mkdir ([A-Za-z0-9._-]+) \|\| exit \/b 73$/)
+  assert.ok(writeMatch)
+  assert.match(writeMatch[1], /^[A-Za-z0-9._-]+$/)
+  assert.equal(writeCommand.includes(canonicalReadOnlyRoot), false)
+  assert.equal(fs.existsSync(path.join(canonicalReadOnlyRoot, writeMatch[1])), false)
+  assert.equal(boundary.calls.filter((call) => call.method === 'command/exec').length, 7)
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  assert.deepEqual(fs.readdirSync(readOnlyRoot), [])
+  assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+  await boundary.stop()
+})
+
+test('qualification permission probe fails closed when a configured read-only root is unreadable', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-read-root-unreadable-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal-workspace')
+  const readOnlyRoot = path.join(disposableRoot, 'repository')
+  fs.mkdirSync(workspaceRoot)
+  fs.mkdirSync(readOnlyRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { readOnlyRoots: [fs.realpathSync.native(readOnlyRoot)], readOnlyRootReadProbeExitCode: 74 },
+  )
+
+  await assert.rejects(boundary.probeQualificationPermissionProfile(), /could not attest configured read-only root 0 read/)
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  assert.deepEqual(fs.readdirSync(readOnlyRoot), [])
+  assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+  await boundary.stop()
+})
+
+test('qualification permission probe classifies only exact exit 73 plus Access-denied stderr as write denial', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-read-root-result-matrix-'))
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const cases = [
+    { label: 'managed-runtime-failure', exitCode: -65_536, stderr: 'Internal runtime error' },
+    { label: 'other-nonzero', exitCode: 23, stderr: 'denied' },
+    { label: 'wrong-denial-stderr', exitCode: 73, stderr: 'unexpected denial text' },
+  ]
+  for (const testCase of cases) {
+    const caseRoot = path.join(disposableRoot, testCase.label)
+    const workspaceRoot = path.join(caseRoot, 'goal')
+    const readOnlyRoot = path.join(caseRoot, 'repository')
+    fs.mkdirSync(workspaceRoot, { recursive: true })
+    fs.mkdirSync(readOnlyRoot)
+    const boundary = new FakeGoalBoundary(
+      workspaceRoot,
+      DISABLED_MCP_INVENTORY,
+      async () => ({ success: true, contentItems: [] }),
+      {
+        readOnlyRoots: [fs.realpathSync.native(readOnlyRoot)],
+        readOnlyRootWriteProbeExitCode: testCase.exitCode,
+        readOnlyRootWriteProbeStderr: testCase.stderr,
+      },
+    )
+
+    await assert.rejects(boundary.probeQualificationPermissionProfile(), /write probe was indeterminate/)
+    assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+    assert.deepEqual(fs.readdirSync(readOnlyRoot), [])
+    assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+    await boundary.stop()
+  }
+})
+
+test('qualification permission probe treats write RPC failure as indeterminate', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-read-root-rpc-failure-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal')
+  const readOnlyRoot = path.join(disposableRoot, 'repository')
+  fs.mkdirSync(workspaceRoot)
+  fs.mkdirSync(readOnlyRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    {
+      readOnlyRoots: [fs.realpathSync.native(readOnlyRoot)],
+      readOnlyRootWriteProbeError: new Error('simulated command/exec transport failure'),
+    },
+  )
+
+  await assert.rejects(boundary.probeQualificationPermissionProfile(), /indeterminate after RPC failure/)
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  assert.deepEqual(fs.readdirSync(readOnlyRoot), [])
+  assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+  await boundary.stop()
+})
+
+test('qualification permission probe cleans only an exact empty directory created by exit zero', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-read-root-writable-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal-workspace')
+  const readOnlyRoot = path.join(disposableRoot, 'repository')
+  fs.mkdirSync(workspaceRoot)
+  fs.mkdirSync(readOnlyRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    {
+      readOnlyRoots: [fs.realpathSync.native(readOnlyRoot)],
+      readOnlyRootWriteProbeExitCode: 0,
+    },
+  )
+
+  await assert.rejects(boundary.probeQualificationPermissionProfile(), /allowed configured read-only root 0 write/)
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  assert.deepEqual(fs.readdirSync(readOnlyRoot), [])
+  assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+  await boundary.stop()
+})
+
+test('qualification permission probe preserves a residual target after a nonzero write result', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-read-root-residual-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal-workspace')
+  const readOnlyRoot = path.join(disposableRoot, 'repository')
+  fs.mkdirSync(workspaceRoot)
+  fs.mkdirSync(readOnlyRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    {
+      readOnlyRoots: [fs.realpathSync.native(readOnlyRoot)],
+      readOnlyRootWriteProbeExitCode: 73,
+      readOnlyRootWriteProbeTargetKind: 'empty_directory',
+    },
+  )
+
+  await assert.rejects(boundary.probeQualificationPermissionProfile(), /a target exists and was preserved/)
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  const residualEntries = fs.readdirSync(readOnlyRoot)
+  assert.equal(residualEntries.length, 1)
+  assert.equal(fs.statSync(path.join(readOnlyRoot, residualEntries[0])).isDirectory(), true)
+  assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+  await boundary.stop()
+})
+
+test('qualification permission probe preserves unsafe exit-zero cleanup targets with containment context', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-read-root-unsafe-cleanup-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal-workspace')
+  const readOnlyRoot = path.join(disposableRoot, 'repository')
+  fs.mkdirSync(workspaceRoot)
+  fs.mkdirSync(readOnlyRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    {
+      readOnlyRoots: [fs.realpathSync.native(readOnlyRoot)],
+      readOnlyRootWriteProbeExitCode: 0,
+      readOnlyRootWriteProbeTargetKind: 'nonempty_directory',
+    },
+  )
+
+  await assert.rejects(
+    boundary.probeQualificationPermissionProfile(),
+    /allowed configured read-only root 0 write; secondary cleanup failure: successful mkdir probe target is not empty/,
+  )
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  const residualEntries = fs.readdirSync(readOnlyRoot)
+  assert.equal(residualEntries.length, 1)
+  assert.deepEqual(fs.readdirSync(path.join(readOnlyRoot, residualEntries[0])), ['race.txt'])
+  assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+  await boundary.stop()
+})
+
 test('provider-free thread-envelope probe validates the exact start surface and terminates before Goal or turn', async () => {
   const workspaceRoot = path.resolve('artifacts', 'disposable', 'goal-boundary-thread-envelope-probe-test')
   const boundary = new FakeGoalBoundary(workspaceRoot)
@@ -3494,6 +3761,37 @@ test('provider-free thread-envelope probe validates the exact start surface and 
   assert.equal(boundary.calls.some((call) => call.method === 'thread/goal/set'), false)
   assert.equal(boundary.calls.some((call) => call.method === 'turn/start'), false)
   assert.match(boundary.getReadyReason() ?? '', /thread-envelope probe completed/)
+  await boundary.stop()
+})
+
+test('provider-free thread-envelope keeps a configured read-only root outside the live writable projection', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-boundary-live-read-root-'))
+  const readOnlyRoot = path.join(disposableRoot, 'repository')
+  const workspaceRoot = path.join(disposableRoot, 'goal')
+  fs.mkdirSync(readOnlyRoot)
+  fs.mkdirSync(workspaceRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const canonicalReadRoot = fs.realpathSync.native(readOnlyRoot)
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    {
+      readOnlyRoots: [canonicalReadRoot],
+      threadStartAdditionalWritableRoots: [],
+    },
+  )
+
+  const probe = await boundary.probeQualificationThreadEnvelope(
+    request({ readOnlyRoots: [canonicalReadRoot] }),
+  )
+  assert.equal(probe.threadStartResponseValidated, true)
+  assert.equal(probe.runtimeWorkspaceRootCount, 1)
+  assert.deepEqual(probe.readOnlyRoots, [canonicalReadRoot])
+  assert.deepEqual(
+    boundary.calls.find((call) => call.method === 'thread/start')?.params.runtimeWorkspaceRoots,
+    [workspaceRoot],
+  )
   await boundary.stop()
 })
 

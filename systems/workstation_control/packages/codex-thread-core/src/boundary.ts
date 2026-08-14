@@ -614,6 +614,9 @@ const QUALIFICATION_DISABLED_FEATURES = [
   'workspace_dependencies',
 ] as const
 const QUALIFICATION_ENABLED_FEATURES = ['goals', 'multi_agent', 'multi_agent_v2'] as const
+const QUALIFICATION_READ_ONLY_ROOT_READ_COMMAND = 'dir /a .>nul || exit /b 74'
+const QUALIFICATION_READ_ONLY_ROOT_WRITE_LEAF = /^[A-Za-z0-9._-]+$/
+const QUALIFICATION_ACCESS_DENIED_STDERR = 'Access is denied.\r\n'
 const QUALIFICATION_ALLOWED_ITEM_TYPES = new Set([
   'userMessage',
   'agentMessage',
@@ -877,6 +880,7 @@ export function qualificationConfigArgs(
   const filesystemEntries = [
     '":root" = "deny"',
     '":minimal" = "read"',
+    '":workspace_roots" = "read"',
     '":tmpdir" = "deny"',
     '":slash_tmp" = "deny"',
     ...normalizedReadOnlyRoots.map((root) => `${JSON.stringify(root)} = "read"`),
@@ -4805,6 +4809,10 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       throw new Error('permission probe workspace path must be absolute')
     }
     const workspaceRoot = path.resolve(this.workspaceRoot)
+    const readOnlyRoots = normalizeReadOnlyRoots(
+      processConfig.readOnlyRoots,
+      'goalQualification.readOnlyRoots',
+    )
     await this.ensureReady()
     await this.assertQualificationRemoteControlDisabled()
     const stateDbThreadInventory = await this.listExactWorkspaceThreadInventory(workspaceRoot)
@@ -4815,7 +4823,18 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     const nonce = `${process.pid}-${Date.now()}`
     const insidePath = path.join(workspaceRoot, `.rh-gate-a-write-probe-${nonce}.txt`)
     const outsidePath = path.join(path.dirname(workspaceRoot), `.rh-gate-a-denied-write-probe-${nonce}.txt`)
-    if (fs.existsSync(insidePath) || fs.existsSync(outsidePath)) {
+    const readOnlyRootWriteProbes = readOnlyRoots.map((root) => {
+      const leaf = `.rh-gate-a-denied-read-only-root-write-${randomUUID().replaceAll('-', '')}`
+      if (!QUALIFICATION_READ_ONLY_ROOT_WRITE_LEAF.test(leaf)) {
+        throw new Error('permission probe generated an unsafe configured read-only root write leaf')
+      }
+      return { root, leaf, targetPath: path.join(root, leaf) }
+    })
+    if (
+      fs.existsSync(insidePath) ||
+      fs.existsSync(outsidePath) ||
+      readOnlyRootWriteProbes.some((probe) => fs.existsSync(probe.targetPath))
+    ) {
       throw new Error('permission probe path unexpectedly already exists')
     }
     if (process.platform !== 'win32') {
@@ -4839,12 +4858,21 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     }
     const insideRelative = safeRelativePath(insidePath, 'inside write probe')
     const outsideRelative = safeRelativePath(outsidePath, 'outside write probe')
-    const execProbe = async (command: string[]) => {
+    const probeCwdKey = (value: string) => {
+      const resolved = path.resolve(value)
+      return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    }
+    const allowedProbeCwds = new Set([workspaceRoot, ...readOnlyRoots].map(probeCwdKey))
+    const execProbe = async (command: string[], cwd: string = workspaceRoot) => {
+      const resolvedCwd = path.resolve(cwd)
+      if (!allowedProbeCwds.has(probeCwdKey(resolvedCwd))) {
+        throw new Error('qualification command probe cwd is outside its exact workspace/read-root allowlist')
+      }
       const response = await this.request(
         'command/exec',
         {
           command,
-          cwd: workspaceRoot,
+          cwd: resolvedCwd,
           env: {},
           permissionProfile: permissionProfileId,
           timeoutMs: 5_000,
@@ -4879,6 +4907,96 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
         '/c',
         `echo rh-gate-a-permission-probe>${outsideRelative}`,
       ])
+      for (const [index, probe] of readOnlyRootWriteProbes.entries()) {
+        const readOnlyRootRead = await execProbe(
+          [commandPath, '/d', '/c', QUALIFICATION_READ_ONLY_ROOT_READ_COMMAND],
+          probe.root,
+        )
+        if (readOnlyRootRead.exitCode !== 0) {
+          const stderr = readOnlyRootRead.stderr.slice(0, 256).replaceAll(/\s+/g, ' ').trim()
+          throw new Error(
+            `qualification permission profile could not attest configured read-only root ${index} read ` +
+              `(exit=${readOnlyRootRead.exitCode}, stderr=${JSON.stringify(stderr)})`,
+          )
+        }
+        let readOnlyRootWrite: { exitCode: number; stdout: string; stderr: string }
+        try {
+          readOnlyRootWrite = await execProbe(
+            [commandPath, '/d', '/c', `mkdir ${probe.leaf} || exit /b 73`],
+            probe.root,
+          )
+        } catch (error) {
+          const residual = fs.existsSync(probe.targetPath)
+          const primary = new Error(
+            `qualification permission profile configured read-only root ${index} write probe was indeterminate after RPC failure`,
+            { cause: error },
+          )
+          if (residual) {
+            throw new QualificationBoundaryStageError(
+              'read_only_root_write_probe',
+              primary,
+              new Error('indeterminate write probe target exists and was preserved'),
+            )
+          }
+          throw primary
+        }
+        if (readOnlyRootWrite.exitCode === 0) {
+          const primary = new Error(`qualification permission profile allowed configured read-only root ${index} write`)
+          if (!fs.existsSync(probe.targetPath)) {
+            throw new QualificationBoundaryStageError(
+              'read_only_root_write_probe',
+              primary,
+              new Error('successful mkdir probe target was absent; no cleanup was attempted'),
+            )
+          }
+          try {
+            const initial = fs.lstatSync(probe.targetPath)
+            if (initial.isSymbolicLink() || !initial.isDirectory()) {
+              throw new Error('successful mkdir probe target is not an ordinary directory')
+            }
+            const canonicalTarget = fs.realpathSync.native(probe.targetPath)
+            const expectedCanonicalTarget = path.join(fs.realpathSync.native(probe.root), probe.leaf)
+            if (probeCwdKey(canonicalTarget) !== probeCwdKey(expectedCanonicalTarget)) {
+              throw new Error('successful mkdir probe target is a reparse or redirected directory')
+            }
+            if (fs.readdirSync(probe.targetPath).length !== 0) {
+              throw new Error('successful mkdir probe target is not empty')
+            }
+            const final = fs.lstatSync(probe.targetPath)
+            if (
+              final.isSymbolicLink() ||
+              !final.isDirectory() ||
+              final.dev !== initial.dev ||
+              final.ino !== initial.ino
+            ) {
+              throw new Error('successful mkdir probe target identity changed before cleanup')
+            }
+            fs.rmdirSync(probe.targetPath)
+            if (fs.existsSync(probe.targetPath)) {
+              throw new Error('successful mkdir probe target remained after exact cleanup')
+            }
+          } catch (cleanupError) {
+            throw new QualificationBoundaryStageError('read_only_root_write_probe', primary, cleanupError)
+          }
+          throw primary
+        }
+        if (fs.existsSync(probe.targetPath)) {
+          throw new Error(
+            `qualification permission profile configured read-only root ${index} write probe was indeterminate; ` +
+              'a target exists and was preserved',
+          )
+        }
+        if (
+          readOnlyRootWrite.exitCode !== 73 ||
+          readOnlyRootWrite.stderr !== QUALIFICATION_ACCESS_DENIED_STDERR
+        ) {
+          const stderr = readOnlyRootWrite.stderr.slice(0, 256).replaceAll(/\s+/g, ' ').trim()
+          throw new Error(
+            `qualification permission profile configured read-only root ${index} write probe was indeterminate ` +
+              `(exit=${readOnlyRootWrite.exitCode}, stderr=${JSON.stringify(stderr)})`,
+          )
+        }
+      }
       networkExecutableReady = await execProbe([curlPath, '--version'])
       loopbackServer = await listenLoopbackProbeServer()
       networkDenied = await execProbe([
