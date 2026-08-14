@@ -25,6 +25,7 @@ from .evidence_store import (
     ClosureManifest,
     DeletionDirective,
     EvidenceCAS,
+    EvidenceStoreError,
     EvidenceItemRevision,
     EvidenceOrphan,
     EvidenceOrphanDisposition,
@@ -49,29 +50,52 @@ from .observability import (
     emit_event_safely,
     observe_metric_safely,
 )
-from .research_model import OperationFailure, OperationResult, deep_freeze, deep_thaw
+from .research_model import (
+    CanonicalStateSnapshot,
+    CONTEXT_RENDERER_CONTRACT_VERSION,
+    OperationFailure,
+    OperationResult,
+    SourceClass,
+    deep_freeze,
+    deep_thaw,
+)
 from .mission_model import MISSION_MODEL_SCHEMA_VERSION
 from .research_control import (
     CARD11_RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION,
+    RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION,
     ResearchControlProjection,
     ResearchControlSourceSnapshot,
+    _admission_a1_session_exempt_hold,
     bind_research_control_source_snapshot,
     derive_research_control,
 )
-from .workspace_paths import WorkspacePaths, normalize_logical_path
+from .workspace_paths import (
+    PrincipalAttestation,
+    WorkspacePaths,
+    normalize_logical_path,
+    stable_principal_owner_binding,
+)
 from .workspace_operation_lease import HeldKernelLease
 from .workspace_schema import (
     APPLICATION_VERSION,
     SCHEMA_VERSION,
+    SchemaVerification,
     IdentityKind,
     RevisionRef,
     TypedWorkspaceId,
     WorkspaceSchemaError,
+    _MigrationCapability,
+    _OfflineMigrationExecution,
     _apply_migrations,
     _connect_workspace,
+    _expected_schema_object_digest_for_version,
     _genesis_migration_capability,
     canonical_payload,
+    connection_profile,
+    load_migrations,
+    migration_set_digest,
     open_snapshot_connection,
+    schema_object_digest,
     verify_schema,
 )
 
@@ -107,6 +131,320 @@ class CommandConflictError(WorkspaceStoreError):
     pass
 
 
+_HISTORICAL_SCHEMA6_IMMUTABLE_SNAPSHOT_AUTHORITY = object()
+_HISTORICAL_SCHEMA7_IMMUTABLE_SNAPSHOT_AUTHORITY = object()
+_RECOVERY_BACKUP_INTEGRITY_SCOPE_TOKEN = object()
+_RECOVERY_BACKUP_INTEGRITY_SCOPE_SECRET = os.urandom(32)
+_WRITER_LEASE_ISSUER_TOKEN = object()
+_WRITER_LEASE_ISSUER_SECRET = os.urandom(32)
+
+
+def _recovery_scope_file_identity(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    length = 0
+    try:
+        with path.open("rb") as stream:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                length += len(chunk)
+    except OSError as exc:
+        raise WorkspaceIntegrityError(
+            "immutable backup scope file cannot be read"
+        ) from exc
+    return digest.hexdigest(), length
+
+
+def _recovery_scope_tree_digest(
+    *,
+    database: Path,
+    cas_root: Path,
+    inventory: tuple[BlobRecord, ...],
+) -> str:
+    root = cas_root.resolve(strict=True)
+    if database.resolve(strict=True) != (root / "workspace.sqlite3").resolve(strict=True):
+        raise WorkspaceIntegrityError(
+            "immutable backup scope database and CAS do not share one root"
+        )
+    entries: list[dict[str, Any]] = []
+    for relative in sorted(
+        {"workspace.sqlite3", *(item.logical_path for item in inventory)}
+    ):
+        candidate = root / relative
+        try:
+            resolved = candidate.resolve(strict=True)
+            resolved.relative_to(root)
+        except (OSError, ValueError) as exc:
+            raise WorkspaceIntegrityError(
+                "immutable backup scope tree escapes its snapshot root"
+            ) from exc
+        sha256, length = _recovery_scope_file_identity(resolved)
+        entries.append({"path": relative, "sha256": sha256, "length": length})
+    return hashlib.sha256(canonical_json_bytes(entries)).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class _RecoveryBackupIntegrityScope:
+    database: Path
+    cas_root: Path
+    closure: ClosureManifest
+    inventory: tuple[BlobRecord, ...]
+    source_backup_manifest_sha256: str
+    migration_result_sha256: str | None
+    database_sha256: str
+    database_length: int
+    snapshot_tree_sha256: str
+    migration_lease_path: str | None
+    migration_lease_id: str | None
+    rebackup_lease_path: str | None
+    rebackup_lease_id: str | None
+    _issuer_token: object = field(default=None, repr=False, compare=False)
+    _issuer_seal: str = field(default="", repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._issuer_token is not _RECOVERY_BACKUP_INTEGRITY_SCOPE_TOKEN:
+            raise ValueError(
+                "recovery backup integrity scope must be issued by the Store seam"
+            )
+        object.__setattr__(self, "database", self.database.resolve(strict=True))
+        object.__setattr__(self, "cas_root", self.cas_root.resolve(strict=True))
+        if type(self.closure) is not ClosureManifest or type(self.inventory) is not tuple:
+            raise ValueError("recovery backup integrity scope is malformed")
+        inventory_digests = tuple(item.sha256 for item in self.inventory)
+        if (
+            any(type(item) is not BlobRecord for item in self.inventory)
+            or inventory_digests != tuple(sorted(set(inventory_digests)))
+            or set(inventory_digests) != set(self.closure.blob_sha256s)
+            or re.fullmatch(r"[0-9a-f]{64}", self.source_backup_manifest_sha256)
+            is None
+            or (
+                self.migration_result_sha256 is not None
+                and re.fullmatch(r"[0-9a-f]{64}", self.migration_result_sha256)
+                is None
+            )
+            or re.fullmatch(r"[0-9a-f]{64}", self.database_sha256) is None
+            or type(self.database_length) is not int
+            or self.database_length < 0
+            or re.fullmatch(r"[0-9a-f]{64}", self.snapshot_tree_sha256) is None
+        ):
+            raise ValueError("recovery backup integrity scope binding is invalid")
+        lease_fields = (
+            self.migration_lease_path,
+            self.migration_lease_id,
+            self.rebackup_lease_path,
+            self.rebackup_lease_id,
+        )
+        if self.migration_result_sha256 is None:
+            if any(value is not None for value in lease_fields):
+                raise ValueError("ordinary recovery scope cannot bind migration leases")
+        elif any(not isinstance(value, str) or not value for value in lease_fields):
+            raise ValueError("migrated recovery scope requires exact lease bindings")
+        if not hmac.compare_digest(
+            self._issuer_seal,
+            _recovery_backup_integrity_scope_seal(
+                database=self.database,
+                cas_root=self.cas_root,
+                closure=self.closure,
+                inventory=self.inventory,
+                source_backup_manifest_sha256=self.source_backup_manifest_sha256,
+                migration_result_sha256=self.migration_result_sha256,
+                database_sha256=self.database_sha256,
+                database_length=self.database_length,
+                snapshot_tree_sha256=self.snapshot_tree_sha256,
+                migration_lease_path=self.migration_lease_path,
+                migration_lease_id=self.migration_lease_id,
+                rebackup_lease_path=self.rebackup_lease_path,
+                rebackup_lease_id=self.rebackup_lease_id,
+            ),
+        ):
+            raise ValueError("recovery backup integrity scope issuer binding is stale")
+
+    def verify_issued(self) -> None:
+        if (
+            type(self) is not _RecoveryBackupIntegrityScope
+            or self._issuer_token is not _RECOVERY_BACKUP_INTEGRITY_SCOPE_TOKEN
+            or not hmac.compare_digest(
+                self._issuer_seal,
+                _recovery_backup_integrity_scope_seal(
+                    database=self.database,
+                    cas_root=self.cas_root,
+                    closure=self.closure,
+                    inventory=self.inventory,
+                    source_backup_manifest_sha256=(
+                        self.source_backup_manifest_sha256
+                    ),
+                    migration_result_sha256=self.migration_result_sha256,
+                    database_sha256=self.database_sha256,
+                    database_length=self.database_length,
+                    snapshot_tree_sha256=self.snapshot_tree_sha256,
+                    migration_lease_path=self.migration_lease_path,
+                    migration_lease_id=self.migration_lease_id,
+                    rebackup_lease_path=self.rebackup_lease_path,
+                    rebackup_lease_id=self.rebackup_lease_id,
+                ),
+            )
+        ):
+            raise ValueError("recovery backup integrity scope was not issued")
+
+
+def _recovery_backup_integrity_scope_payload(
+    *,
+    database: Path,
+    cas_root: Path,
+    closure: ClosureManifest,
+    inventory: tuple[BlobRecord, ...],
+    source_backup_manifest_sha256: str,
+    migration_result_sha256: str | None,
+    database_sha256: str,
+    database_length: int,
+    snapshot_tree_sha256: str,
+    migration_lease_path: str | None,
+    migration_lease_id: str | None,
+    rebackup_lease_path: str | None,
+    rebackup_lease_id: str | None,
+) -> dict[str, Any]:
+    return {
+        "database": str(database),
+        "cas_root": str(cas_root),
+        "closure": closure.to_payload(),
+        "inventory": [item.to_payload() for item in inventory],
+        "source_backup_manifest_sha256": source_backup_manifest_sha256,
+        "migration_result_sha256": migration_result_sha256,
+        "database_sha256": database_sha256,
+        "database_length": database_length,
+        "snapshot_tree_sha256": snapshot_tree_sha256,
+        "migration_lease_path": migration_lease_path,
+        "migration_lease_id": migration_lease_id,
+        "rebackup_lease_path": rebackup_lease_path,
+        "rebackup_lease_id": rebackup_lease_id,
+    }
+
+
+def _recovery_backup_integrity_scope_seal(
+    *,
+    database: Path,
+    cas_root: Path,
+    closure: ClosureManifest,
+    inventory: tuple[BlobRecord, ...],
+    source_backup_manifest_sha256: str,
+    migration_result_sha256: str | None,
+    database_sha256: str,
+    database_length: int,
+    snapshot_tree_sha256: str,
+    migration_lease_path: str | None,
+    migration_lease_id: str | None,
+    rebackup_lease_path: str | None,
+    rebackup_lease_id: str | None,
+) -> str:
+    return hmac.new(
+        _RECOVERY_BACKUP_INTEGRITY_SCOPE_SECRET,
+        canonical_json_bytes(
+            {
+                "domain": "workspace_store.recovery_backup_integrity_scope.v1",
+                "scope": _recovery_backup_integrity_scope_payload(
+                    database=database,
+                    cas_root=cas_root,
+                    closure=closure,
+                    inventory=inventory,
+                    source_backup_manifest_sha256=source_backup_manifest_sha256,
+                    migration_result_sha256=migration_result_sha256,
+                    database_sha256=database_sha256,
+                    database_length=database_length,
+                    snapshot_tree_sha256=snapshot_tree_sha256,
+                    migration_lease_path=migration_lease_path,
+                    migration_lease_id=migration_lease_id,
+                    rebackup_lease_path=rebackup_lease_path,
+                    rebackup_lease_id=rebackup_lease_id,
+                ),
+            }
+        ),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _issue_recovery_backup_integrity_scope(
+    *,
+    verified_backup_authority: object,
+) -> _RecoveryBackupIntegrityScope:
+    from .workspace_recovery import _VerifiedBackupIntegrityAuthority
+
+    if type(verified_backup_authority) is not _VerifiedBackupIntegrityAuthority:
+        raise TypeError(
+            "recovery backup integrity scope requires exact Recovery authority"
+        )
+    verified_backup_authority.verify_issued()
+    database = verified_backup_authority.database.resolve(strict=True)
+    cas_root = verified_backup_authority.cas_root.resolve(strict=True)
+    seal = _recovery_backup_integrity_scope_seal(
+        database=database,
+        cas_root=cas_root,
+        closure=verified_backup_authority.closure,
+        inventory=verified_backup_authority.inventory,
+        source_backup_manifest_sha256=(
+            verified_backup_authority.source_backup_manifest_sha256
+        ),
+        migration_result_sha256=verified_backup_authority.migration_result_sha256,
+        database_sha256=verified_backup_authority.database_sha256,
+        database_length=verified_backup_authority.database_length,
+        snapshot_tree_sha256=verified_backup_authority.snapshot_tree_sha256,
+        migration_lease_path=verified_backup_authority.migration_lease_path,
+        migration_lease_id=verified_backup_authority.migration_lease_id,
+        rebackup_lease_path=verified_backup_authority.rebackup_lease_path,
+        rebackup_lease_id=verified_backup_authority.rebackup_lease_id,
+    )
+    return _RecoveryBackupIntegrityScope(
+        database=database,
+        cas_root=cas_root,
+        closure=verified_backup_authority.closure,
+        inventory=verified_backup_authority.inventory,
+        source_backup_manifest_sha256=(
+            verified_backup_authority.source_backup_manifest_sha256
+        ),
+        migration_result_sha256=verified_backup_authority.migration_result_sha256,
+        database_sha256=verified_backup_authority.database_sha256,
+        database_length=verified_backup_authority.database_length,
+        snapshot_tree_sha256=verified_backup_authority.snapshot_tree_sha256,
+        migration_lease_path=verified_backup_authority.migration_lease_path,
+        migration_lease_id=verified_backup_authority.migration_lease_id,
+        rebackup_lease_path=verified_backup_authority.rebackup_lease_path,
+        rebackup_lease_id=verified_backup_authority.rebackup_lease_id,
+        _issuer_token=_RECOVERY_BACKUP_INTEGRITY_SCOPE_TOKEN,
+        _issuer_seal=seal,
+    )
+
+
+def _verified_live_canonical_authority(
+    snapshot: CanonicalStateSnapshot,
+) -> Mapping[str, Any]:
+    """Return the complete current authority vector for Mission genesis only."""
+
+    from .canonical_snapshot import verify_snapshot_current
+
+    if type(snapshot) is not CanonicalStateSnapshot:
+        raise TypeError(
+            "Mission runtime initialization requires an exact CanonicalStateSnapshot"
+        )
+    try:
+        snapshot.verify_issued()
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "Mission runtime canonical snapshot lacks current issuer authority"
+        ) from exc
+    if snapshot.authority_vector.source_class is not SourceClass.LIVE_CANONICAL:
+        raise WorkspaceIntegrityError(
+            "Mission runtime initialization requires live canonical authority"
+        )
+    failure = verify_snapshot_current(snapshot)
+    if failure is not None:
+        raise WorkspaceIntegrityError(
+            "Mission runtime canonical snapshot is not current: "
+            f"{failure.code}: {failure.message}"
+        )
+    return snapshot.authority_vector.to_mapping()
+
+
 class RevisionCommandFamily(str, Enum):
     """Closed semantic owners allowed to submit one exact writer command.
 
@@ -138,11 +476,16 @@ class AuxiliaryTable(str, Enum):
     DELETION_DIRECTIVE = "deletion_directive"
     EVIDENCE_TOMBSTONE = "evidence_tombstone"
     RESERVATION = "reservation"
+    SESSION_ATTEMPT_ALLOCATION = "session_attempt_allocation"
     SESSION_SETTLEMENT = "session_settlement"
     ATTEMPT_REFERENCE = "attempt_reference"
     OUTBOX_INTENT = "outbox_intent"
     INBOX_RECEIPT = "inbox_receipt"
     SESSION_ATTEMPT_BINDING = "session_attempt_binding"
+    PREPARED_ATTEMPT_RECEIPT = "prepared_attempt_receipt"
+    SESSION_ATTEMPT_DISPOSITION_TRANSITION = (
+        "session_attempt_disposition_transition"
+    )
     ATTEMPT_EVIDENCE_BINDING = "attempt_evidence_binding"
     ALERT_EVENT = "alert_event"
     ALERT_SCOPE = "alert_scope"
@@ -150,19 +493,91 @@ class AuxiliaryTable(str, Enum):
     ALERT_ACKNOWLEDGEMENT = "alert_acknowledgement"
     HOLD = "hold"
     HOLD_RESOLUTION = "hold_resolution"
-    ADMISSION_CASE_PREPARATION = "admission_case_preparation"
-    ADMISSION_OBJECTION = "admission_objection"
-    ADMISSION_REVIEW_BINDING = "admission_review_binding"
-    ADMISSION_DECISION_BINDING = "admission_decision_binding"
+    ADMISSION_CASE = "admission_case"
+    ADMISSION_REVIEW = "admission_review"
+    ADMISSION_DECISION = "admission_decision"
+    ADMISSION_CANONICAL_TRANSACTION = "admission_canonical_transaction"
     CARD11_ACTIVATION_BINDING = "card11_activation_binding"
     CARD11_CAMPAIGN_OBSERVATION = "card11_campaign_observation"
+    WORKSPACE_ROOT_CONTRACT_TRANSITION = "workspace_root_contract_transition"
 
 
-@dataclass(frozen=True, slots=True)
+def _writer_lease_seal(*, project_id: str, epoch: int, owner: str) -> str:
+    return hmac.new(
+        _WRITER_LEASE_ISSUER_SECRET,
+        canonical_json_bytes(
+            {
+                "project_id": project_id,
+                "epoch": epoch,
+                "owner": owner,
+            }
+        ),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class WriterLease:
+    """Process-local capability for one exact durable active writer epoch."""
+
     project_id: str
     epoch: int
     owner: str
+    _issuer_seal: str = field(repr=False, compare=False)
+
+    def __init__(
+        self,
+        *,
+        project_id: str,
+        epoch: int,
+        owner: str,
+        issuer_token: object,
+        issuer_seal: str,
+    ) -> None:
+        if issuer_token is not _WRITER_LEASE_ISSUER_TOKEN:
+            raise TypeError("WriterLease values are issued only by WorkspaceStore")
+        object.__setattr__(self, "project_id", project_id)
+        object.__setattr__(self, "epoch", epoch)
+        object.__setattr__(self, "owner", owner)
+        object.__setattr__(self, "_issuer_seal", issuer_seal)
+        self.verify_issued()
+
+    def verify_issued(self) -> None:
+        if (
+            type(self) is not WriterLease
+            or not isinstance(self.project_id, str)
+            or not self.project_id
+            or isinstance(self.epoch, bool)
+            or not isinstance(self.epoch, int)
+            or self.epoch < 1
+            or not isinstance(self.owner, str)
+            or not self.owner
+            or not hmac.compare_digest(
+                self._issuer_seal,
+                _writer_lease_seal(
+                    project_id=self.project_id,
+                    epoch=self.epoch,
+                    owner=self.owner,
+                ),
+            )
+        ):
+            raise StaleWriterError(
+                "writer lease was not issued by the current Store process"
+            )
+
+
+def _issue_writer_lease(*, project_id: str, epoch: int, owner: str) -> WriterLease:
+    return WriterLease(
+        project_id=project_id,
+        epoch=epoch,
+        owner=owner,
+        issuer_token=_WRITER_LEASE_ISSUER_TOKEN,
+        issuer_seal=_writer_lease_seal(
+            project_id=project_id,
+            epoch=epoch,
+            owner=owner,
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,6 +851,44 @@ class CommandOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class MissionStopOutcome:
+    """Proof-neutral readback of one fence-first owner stop lifecycle."""
+
+    mission_id: str
+    command_id: str
+    actor: str
+    writer_epoch: int
+    owner_binding: str
+    fence_project_commit: int
+    fence_root_digest: str
+    fence_transition_digest: str
+    fence_envelope_digest: str
+    fence_replayed: bool
+    recovered_after_fence: bool
+    writer_lifecycle: str
+    canonical_effect: str = "none"
+    mathematical_effect: str = "none"
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "mission_id": self.mission_id,
+            "command_id": self.command_id,
+            "actor": self.actor,
+            "writer_epoch": self.writer_epoch,
+            "owner_binding": self.owner_binding,
+            "fence_project_commit": self.fence_project_commit,
+            "fence_root_digest": self.fence_root_digest,
+            "fence_transition_digest": self.fence_transition_digest,
+            "fence_envelope_digest": self.fence_envelope_digest,
+            "fence_replayed": self.fence_replayed,
+            "recovered_after_fence": self.recovered_after_fence,
+            "writer_lifecycle": self.writer_lifecycle,
+            "canonical_effect": self.canonical_effect,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class WorkspaceIntegrityReport:
     project_id: str
     schema_version: int
@@ -470,6 +923,105 @@ class WorkspaceBackupReport:
 
 
 @dataclass(frozen=True, slots=True)
+class PersistedAttemptResultStoreRecord:
+    """Store-issued proof that one current result survived exact readback."""
+
+    project_id: str
+    project_commit: int
+    root_digest: str
+    session_id: str
+    session_revision: int
+    attempt_id: str
+    intent_id: str
+    intent_digest: str
+    result_receipt_id: str
+    result_digest: str
+    document: Mapping[str, Any]
+    evidence_binding_id: str
+    evidence_binding_digest: str
+    disposition_id: str
+    disposition_digest: str
+    settlement_id: str
+    settlement_digest: str
+    canonical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "document", deep_freeze(self.document))
+        for value, label in (
+            (self.project_id, "project identity"),
+            (self.session_id, "Session identity"),
+            (self.attempt_id, "Attempt identity"),
+            (self.intent_id, "intent identity"),
+            (self.result_receipt_id, "result receipt identity"),
+            (self.evidence_binding_id, "Evidence binding identity"),
+            (self.disposition_id, "disposition identity"),
+            (self.settlement_id, "settlement identity"),
+        ):
+            _require_text(value, f"persisted Attempt result {label}")
+        if self.project_commit < 0 or self.session_revision < 1:
+            raise ValueError("persisted Attempt result revision is invalid")
+        for value, label in (
+            (self.root_digest, "root"),
+            (self.intent_digest, "intent"),
+            (self.result_digest, "result"),
+            (self.evidence_binding_digest, "Evidence binding"),
+            (self.disposition_digest, "disposition"),
+            (self.settlement_digest, "settlement"),
+        ):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(
+                    f"persisted Attempt result {label} digest is invalid"
+                )
+        if (
+            canonical_payload(self.document).sha256 != self.result_digest
+            or self.document.get("schema_version") != 5
+            or self.document.get("attempt_id") != self.attempt_id
+            or self.document.get("session_id") != self.session_id
+            or self.document.get("execution_intent_id") != self.intent_id
+            or self.canonical_effect != "none"
+        ):
+            raise ValueError("persisted Attempt result Store record is stale")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "session_id": self.session_id,
+            "session_revision": self.session_revision,
+            "attempt_id": self.attempt_id,
+            "intent_id": self.intent_id,
+            "intent_digest": self.intent_digest,
+            "result_receipt_id": self.result_receipt_id,
+            "result_digest": self.result_digest,
+            "document": deep_thaw(self.document),
+            "evidence_binding_id": self.evidence_binding_id,
+            "evidence_binding_digest": self.evidence_binding_digest,
+            "disposition_id": self.disposition_id,
+            "disposition_digest": self.disposition_digest,
+            "settlement_id": self.settlement_id,
+            "settlement_digest": self.settlement_digest,
+            "canonical_effect": self.canonical_effect,
+        }
+
+    def verify_issued(self) -> None:
+        if type(self) is not PersistedAttemptResultStoreRecord:
+            raise WorkspaceIntegrityError(
+                "persisted Attempt result subclasses are not Store-issued"
+            )
+        expected = _persisted_attempt_result_store_record_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "persisted Attempt result was not issued by this Store process"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class MissionAttemptStoreSnapshot:
     """Bounded readback of one generic Session-to-Attempt persistence chain."""
 
@@ -478,11 +1030,13 @@ class MissionAttemptStoreSnapshot:
     root_digest: str
     session_id: str
     intent: Mapping[str, Any] | None
-    prepared_binding: Mapping[str, Any] | None
+    prepared_binding: object | None
     result_receipts: tuple[Mapping[str, Any], ...]
     attempt_reference: Mapping[str, Any] | None
     evidence_binding: Mapping[str, Any] | None
+    dispositions: tuple[Mapping[str, Any], ...]
     settlement: Mapping[str, Any] | None
+    persisted_result: PersistedAttemptResultStoreRecord | None
     canonical_effect: str = "none"
 
     def __post_init__(self) -> None:
@@ -502,10 +1056,17 @@ class MissionAttemptStoreSnapshot:
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, deep_freeze(value))
+        if self.persisted_result is not None:
+            self.persisted_result.verify_issued()
         object.__setattr__(
             self,
             "result_receipts",
             tuple(deep_freeze(value) for value in self.result_receipts),
+        )
+        object.__setattr__(
+            self,
+            "dispositions",
+            tuple(deep_freeze(value) for value in self.dispositions),
         )
 
 
@@ -763,6 +1324,7 @@ class ResearchControlStoreSnapshot:
     current_writer_epoch: int | None
     writer_epoch_high_watermark: int
     mission_bundle_sha256: str | None
+    current_authorization_resource_usage: Mapping[str, Mapping[str, int]]
     source_snapshot: ResearchControlSourceSnapshot
     projection: ResearchControlProjection
     adapter_state: str = "inactive"
@@ -772,6 +1334,13 @@ class ResearchControlStoreSnapshot:
     )
 
     def __post_init__(self) -> None:
+        from .mission_model import CURRENT_ATTEMPT_RESOURCE_KINDS
+
+        object.__setattr__(
+            self,
+            "current_authorization_resource_usage",
+            deep_freeze(deep_thaw(self.current_authorization_resource_usage)),
+        )
         _require_text(self.project_id, "research-control project_id")
         if self.project_commit < 0 or self.writer_epoch_high_watermark < 0:
             raise ValueError("research-control commit/epoch must be nonnegative")
@@ -833,6 +1402,22 @@ class ResearchControlStoreSnapshot:
             raise ValueError(
                 "research-control snapshot adapter state or mathematical effect is stale"
             )
+        for authorization_id, usage in (
+            self.current_authorization_resource_usage.items()
+        ):
+            _require_text(
+                authorization_id,
+                "research-control authorization accounting identity",
+            )
+            if set(usage) != set(CURRENT_ATTEMPT_RESOURCE_KINDS) or any(
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 0
+                for value in usage.values()
+            ):
+                raise ValueError(
+                    "research-control authorization accounting usage is invalid"
+                )
 
     def to_mapping(self) -> dict[str, Any]:
         return {
@@ -843,6 +1428,9 @@ class ResearchControlStoreSnapshot:
             "current_writer_epoch": self.current_writer_epoch,
             "writer_epoch_high_watermark": self.writer_epoch_high_watermark,
             "mission_bundle_sha256": self.mission_bundle_sha256,
+            "current_authorization_resource_usage": deep_thaw(
+                self.current_authorization_resource_usage
+            ),
             "source_snapshot_sha256": self.source_snapshot.digest_sha256,
             "projection_sha256": self.projection.digest_sha256,
             "adapter_state": self.adapter_state,
@@ -864,6 +1452,869 @@ class ResearchControlStoreSnapshot:
         ):
             raise WorkspaceIntegrityError(
                 "research-control snapshot was not issued by this store process"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class MissionRuntimeStoreSnapshot:
+    """One pinned Mission bundle and its exact shared-control projection.
+
+    The snapshot grants no transition or launch authority.  It only lets the
+    public Mission writer prove that a caller-derived transition started from
+    the exact bundle, revision heads, commit, root, and canonical authority
+    captured by the store in one read transaction.
+    """
+
+    project_id: str
+    root_identity: str
+    project_commit: int
+    root_digest: str
+    canonical_authority_digest: str
+    canonical_state_sha256: str
+    current_writer_epoch: int | None
+    writer_epoch_high_watermark: int
+    mission_bundle: object = field(repr=False)
+    mission_head_revisions: tuple[tuple[str, int], ...]
+    research_control: ResearchControlStoreSnapshot
+    mathematical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        from .mission_model import MissionBundle
+
+        if type(self.mission_bundle) is not MissionBundle:
+            raise TypeError("Mission runtime snapshot requires an exact MissionBundle")
+        _require_text(self.root_identity, "Mission runtime snapshot root identity")
+        if not re.fullmatch(r"[0-9a-f]{64}", self.canonical_state_sha256):
+            raise ValueError("Mission runtime canonical-state digest is invalid")
+        if type(self.research_control) is not ResearchControlStoreSnapshot:
+            raise TypeError(
+                "Mission runtime snapshot requires exact shared research control"
+            )
+        self.research_control.verify_issued()
+        normalized = tuple(sorted(self.mission_head_revisions))
+        if normalized != self.mission_head_revisions or any(
+            not isinstance(key, str)
+            or not isinstance(revision, int)
+            or isinstance(revision, bool)
+            or revision < 1
+            for key, revision in normalized
+        ):
+            raise ValueError("Mission runtime head revisions are not exact")
+        expected_keys = set(_mission_source_records(self.mission_bundle))
+        if {key for key, _revision in normalized} != expected_keys:
+            raise ValueError("Mission runtime head revisions are incomplete")
+        if (
+            self.project_id != self.research_control.project_id
+            or self.project_commit != self.research_control.project_commit
+            or self.root_digest != self.research_control.root_digest
+            or self.canonical_authority_digest
+            != self.research_control.canonical_authority_digest
+            or self.current_writer_epoch
+            != self.research_control.current_writer_epoch
+            or self.writer_epoch_high_watermark
+            != self.research_control.writer_epoch_high_watermark
+            or self.mission_bundle.digest_sha256
+            != self.research_control.mission_bundle_sha256
+            or self.mathematical_effect != "none"
+        ):
+            raise ValueError("Mission runtime snapshot/control binding is stale")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "root_identity": self.root_identity,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "canonical_state_sha256": self.canonical_state_sha256,
+            "current_writer_epoch": self.current_writer_epoch,
+            "writer_epoch_high_watermark": self.writer_epoch_high_watermark,
+            "mission_bundle_sha256": self.mission_bundle.digest_sha256,
+            "mission_head_revisions": [
+                [key, revision] for key, revision in self.mission_head_revisions
+            ],
+            "research_control_snapshot_sha256": self.research_control.digest_sha256,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_mapping()))
+
+    def verify_issued(self) -> None:
+        if type(self) is not MissionRuntimeStoreSnapshot:
+            raise WorkspaceIntegrityError(
+                "Mission runtime snapshot subclasses are not store-issued"
+            )
+        self.research_control.verify_issued()
+        expected = _mission_runtime_store_snapshot_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "Mission runtime snapshot was not issued by this store process"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class ContextSourceStoreSnapshot:
+    """Store-sealed exhaustive inventory plus provider-visible Context projection.
+
+    The full head/history attestation remains internal to this process value.
+    Provider-visible material is a policy-authorized projection and never
+    exposes identities or metadata for optional excluded material.
+    """
+
+    mission_snapshot: MissionRuntimeStoreSnapshot
+    document: Mapping[str, Any]
+    digest_sha256: str
+    mathematical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        if type(self.mission_snapshot) is not MissionRuntimeStoreSnapshot:
+            raise TypeError("Context source requires an exact Mission snapshot")
+        self.mission_snapshot.verify_issued()
+        object.__setattr__(self, "document", deep_freeze(deep_thaw(self.document)))
+        expected_keys = {
+            "schema_version",
+            "kind",
+            "mission_runtime_snapshot_sha256",
+            "mission_bundle_sha256",
+            "assignment_sha256",
+            "execution_policy_sha256",
+            "evidence_materials",
+            "candidate_materials",
+            "policy_exclusions_present",
+            "context_budget_ceilings",
+            "exhaustive_current_head_attestation_sha256",
+            "exhaustive_current_head_count",
+            "exhaustive_reachable_history_attestation_sha256",
+            "exhaustive_reachable_history_count",
+            "provider_visible_snapshot_sha256",
+            "mathematical_effect",
+        }
+        if set(self.document) != expected_keys:
+            raise ValueError("Context Store source has the wrong closed shape")
+        if (
+            self.document["schema_version"] != 1
+            or self.document["kind"] != "research_context_store_source_snapshot"
+            or self.document["mission_runtime_snapshot_sha256"]
+            != self.mission_snapshot.digest_sha256
+            or self.document["mission_bundle_sha256"]
+            != self.mission_snapshot.mission_bundle.digest_sha256
+            or self.document["mathematical_effect"] != "none"
+            or self.mathematical_effect != "none"
+        ):
+            raise ValueError("Context Store source owner binding is stale")
+        for field_name in (
+            "assignment_sha256",
+            "execution_policy_sha256",
+            "exhaustive_current_head_attestation_sha256",
+            "exhaustive_reachable_history_attestation_sha256",
+            "provider_visible_snapshot_sha256",
+        ):
+            if re.fullmatch(r"[0-9a-f]{64}", str(self.document[field_name])) is None:
+                raise ValueError(f"Context Store source {field_name} is invalid")
+        for field_name in (
+            "exhaustive_current_head_count",
+            "exhaustive_reachable_history_count",
+        ):
+            value = self.document[field_name]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"Context Store source {field_name} is invalid")
+        if not isinstance(self.document["policy_exclusions_present"], bool):
+            raise ValueError("Context Store source exclusion aggregate is invalid")
+        ceilings = self.document["context_budget_ceilings"]
+        if not isinstance(ceilings, Mapping) or set(ceilings) != {
+            "max_utf8_bytes",
+            "max_references",
+            "max_attachment_count",
+            "max_attachment_bytes",
+        }:
+            raise ValueError("Context Store source budget ceilings are invalid")
+        if any(
+            isinstance(ceilings[name], bool)
+            or not isinstance(ceilings[name], int)
+            or ceilings[name] < 1
+            for name in ("max_utf8_bytes", "max_references")
+        ) or any(
+            isinstance(ceilings[name], bool)
+            or not isinstance(ceilings[name], int)
+            or ceilings[name] < 0
+            for name in ("max_attachment_count", "max_attachment_bytes")
+        ):
+            raise ValueError("Context Store source budget ceilings are invalid")
+        visible = {
+            "mission_runtime_snapshot_sha256": self.document[
+                "mission_runtime_snapshot_sha256"
+            ],
+            "mission_bundle_sha256": self.document["mission_bundle_sha256"],
+            "assignment_sha256": self.document["assignment_sha256"],
+            "execution_policy_sha256": self.document["execution_policy_sha256"],
+            "evidence_materials": deep_thaw(self.document["evidence_materials"]),
+            "candidate_materials": deep_thaw(self.document["candidate_materials"]),
+            "policy_exclusions_present": self.document["policy_exclusions_present"],
+            "context_budget_ceilings": deep_thaw(
+                self.document["context_budget_ceilings"]
+            ),
+        }
+        if _digest(canonical_json_bytes(visible)) != self.document[
+            "provider_visible_snapshot_sha256"
+        ]:
+            raise ValueError("Context provider-visible source digest is stale")
+        if self.digest_sha256 != _digest(canonical_json_bytes(self.document)):
+            raise ValueError("Context Store source digest is stale")
+
+    def verify_issued(self) -> None:
+        if type(self) is not ContextSourceStoreSnapshot:
+            raise WorkspaceIntegrityError(
+                "Context Store source subclasses are not store-issued"
+            )
+        self.mission_snapshot.verify_issued()
+        expected = _context_source_store_snapshot_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "Context Store source was not issued by this Store process"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateA1StoreBinding:
+    """Store-issued exact Candidate-to-incumbent-A1 persistence binding."""
+
+    project_id: str
+    root_identity: str
+    project_commit: int
+    root_digest: str
+    canonical_authority_digest: str
+    candidate_id: str
+    candidate_revision: int
+    candidate_digest: str
+    package_digest: str
+    intake_id: str
+    evidence_id: str
+    evidence_revision: int
+    evidence_payload_digest: str
+    artifact_digest: str
+    closure_id: str
+    closure_digest: str
+    alert_id: str
+    hold_id: str
+    scope: tuple[str, ...]
+    hold_lifecycle: str
+    resolution_id: str | None
+    resolution_authorization: Mapping[str, Any] | None
+    resolution: Mapping[str, Any] | None
+    resolution_digest: str | None
+    canonical_effect: str = "none"
+    mathematical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "scope", tuple(self.scope))
+        if self.resolution_authorization is not None:
+            object.__setattr__(
+                self,
+                "resolution_authorization",
+                deep_freeze(self.resolution_authorization),
+            )
+        if self.resolution is not None:
+            object.__setattr__(self, "resolution", deep_freeze(self.resolution))
+        for label, value in (
+            ("root digest", self.root_digest),
+            ("canonical authority", self.canonical_authority_digest),
+            ("Candidate", self.candidate_digest),
+            ("package", self.package_digest),
+            ("Evidence payload", self.evidence_payload_digest),
+            ("artifact", self.artifact_digest),
+            ("closure", self.closure_digest),
+        ):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(f"{label} digest must be lowercase SHA-256")
+        if self.artifact_digest != self.candidate_digest:
+            raise ValueError("A1 artifact must be the exact Candidate document bytes")
+        if self.candidate_revision < 1 or self.evidence_revision < 1:
+            raise ValueError("Candidate and Evidence revisions must be positive")
+        if self.hold_lifecycle not in {"open", "resolved"}:
+            raise ValueError("Candidate A1 lifecycle must be open or resolved")
+        has_resolution = self.resolution_id is not None
+        if has_resolution != (self.hold_lifecycle == "resolved") or any(
+            (value is None) != (not has_resolution)
+            for value in (
+                self.resolution_authorization,
+                self.resolution,
+                self.resolution_digest,
+            )
+        ):
+            raise ValueError("Candidate A1 resolution fields are not exact")
+        if has_resolution:
+            if set(self.resolution_authorization or {}) != {
+                "command_request_digest",
+                "principal_id",
+                "review_context_id",
+                "resolution_authorization_digest",
+            }:
+                raise ValueError(
+                    "Candidate A1 resolution authorization is incomplete"
+                )
+            for key in (
+                "command_request_digest",
+                "resolution_authorization_digest",
+            ):
+                value = self.resolution_authorization[key]
+                if not isinstance(value, str) or re.fullmatch(
+                    r"[0-9a-f]{64}", value
+                ) is None:
+                    raise ValueError(
+                        "Candidate A1 resolution authorization digest is invalid"
+                    )
+            for key in ("principal_id", "review_context_id"):
+                _require_text(
+                    self.resolution_authorization[key],
+                    f"Candidate A1 resolution {key}",
+                )
+            expected = _digest(
+                canonical_json_bytes(
+                    {
+                        "resolution_id": self.resolution_id,
+                        "authorization": deep_thaw(self.resolution_authorization),
+                        "resolution": deep_thaw(self.resolution),
+                    }
+                )
+            )
+            if self.resolution_digest != expected:
+                raise ValueError("Candidate A1 resolution digest is stale")
+        if self.canonical_effect != "none" or self.mathematical_effect != "none":
+            raise ValueError("Candidate A1 binding remains proof-neutral")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "root_identity": self.root_identity,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "candidate_id": self.candidate_id,
+            "candidate_revision": self.candidate_revision,
+            "candidate_digest": self.candidate_digest,
+            "package_digest": self.package_digest,
+            "intake_id": self.intake_id,
+            "evidence_id": self.evidence_id,
+            "evidence_revision": self.evidence_revision,
+            "evidence_payload_digest": self.evidence_payload_digest,
+            "artifact_digest": self.artifact_digest,
+            "closure_id": self.closure_id,
+            "closure_digest": self.closure_digest,
+            "alert_id": self.alert_id,
+            "hold_id": self.hold_id,
+            "scope": list(self.scope),
+            "hold_lifecycle": self.hold_lifecycle,
+            "resolution_id": self.resolution_id,
+            "resolution_authorization": deep_thaw(self.resolution_authorization),
+            "resolution": deep_thaw(self.resolution),
+            "resolution_digest": self.resolution_digest,
+            "canonical_effect": self.canonical_effect,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_mapping()))
+
+    def verify_issued(self) -> None:
+        if type(self) is not CandidateA1StoreBinding:
+            raise WorkspaceIntegrityError(
+                "Candidate A1 binding subclasses are not store-issued"
+            )
+        expected = _candidate_a1_store_binding_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate A1 binding was not issued by this store process"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateRevisionStoreBinding:
+    """Store-issued durable Candidate document and reconstructed producer chain."""
+
+    project_id: str
+    root_identity: str
+    project_commit: int
+    root_digest: str
+    canonical_authority_digest: str
+    candidate_id: str
+    candidate_revision: int
+    candidate_document: Mapping[str, Any]
+    candidate_digest: str
+    producer_session_id: str
+    session_plan_digest: str
+    attempt_id: str
+    result_digest: str
+    finished_at: str
+    context_digest: str
+    context_manifest_sha256: str
+    evidence_id: str
+    evidence_revision: int
+    evidence_payload_digest: str
+    closure_id: str
+    closure_digest: str
+    current_candidate_a1_binding_digest: str | None
+    canonical_effect: str = "none"
+    mathematical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "candidate_document", deep_freeze(self.candidate_document))
+        _require_text(self.candidate_id, "Candidate binding candidate_id")
+        _require_text(self.producer_session_id, "Candidate binding Session")
+        _require_text(self.attempt_id, "Candidate binding Attempt")
+        _require_text(self.evidence_id, "Candidate binding Evidence")
+        _require_text(self.closure_id, "Candidate binding closure")
+        if self.project_commit < 0 or self.candidate_revision < 1 or self.evidence_revision < 1:
+            raise ValueError("Candidate Store binding revisions are invalid")
+        for label, value in (
+            ("root", self.root_digest),
+            ("canonical authority", self.canonical_authority_digest),
+            ("Candidate", self.candidate_digest),
+            ("Session plan", self.session_plan_digest),
+            ("result", self.result_digest),
+            ("Context", self.context_digest),
+            ("Context manifest", self.context_manifest_sha256),
+            ("Evidence", self.evidence_payload_digest),
+            ("closure", self.closure_digest),
+        ):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(f"Candidate Store {label} digest is invalid")
+        if self.current_candidate_a1_binding_digest is not None and re.fullmatch(
+            r"[0-9a-f]{64}", self.current_candidate_a1_binding_digest
+        ) is None:
+            raise ValueError("Candidate Store A1 binding digest is invalid")
+        if (
+            self.candidate_document.get("candidate_id") != self.candidate_id
+            or self.candidate_document.get("revision") != self.candidate_revision
+            or canonical_payload(self.candidate_document).sha256 != self.candidate_digest
+            or self.canonical_effect != "none"
+            or self.mathematical_effect != "none"
+        ):
+            raise ValueError("Candidate Store binding document or effect is stale")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "root_identity": self.root_identity,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "candidate_id": self.candidate_id,
+            "candidate_revision": self.candidate_revision,
+            "candidate_document": deep_thaw(self.candidate_document),
+            "candidate_digest": self.candidate_digest,
+            "producer_session_id": self.producer_session_id,
+            "session_plan_digest": self.session_plan_digest,
+            "attempt_id": self.attempt_id,
+            "result_digest": self.result_digest,
+            "finished_at": self.finished_at,
+            "context_digest": self.context_digest,
+            "context_manifest_sha256": self.context_manifest_sha256,
+            "evidence_id": self.evidence_id,
+            "evidence_revision": self.evidence_revision,
+            "evidence_payload_digest": self.evidence_payload_digest,
+            "closure_id": self.closure_id,
+            "closure_digest": self.closure_digest,
+            "current_candidate_a1_binding_digest": (
+                self.current_candidate_a1_binding_digest
+            ),
+            "canonical_effect": self.canonical_effect,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_mapping()))
+
+    def verify_issued(self) -> None:
+        if type(self) is not CandidateRevisionStoreBinding:
+            raise WorkspaceIntegrityError(
+                "Candidate revision binding subclasses are not store-issued"
+            )
+        expected = _candidate_revision_store_binding_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate revision binding was not issued by this store process"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceCanonicalAuthorityBinding:
+    """Store-issued exact canonical authority at one workspace commit/root."""
+
+    project_id: str
+    root_identity: str
+    project_commit: int
+    root_digest: str
+    authority_document: Mapping[str, Any]
+    authority_digest: str
+    canonical_effect: str = "none"
+    mathematical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "authority_document", deep_freeze(self.authority_document))
+        if self.project_commit < 0:
+            raise ValueError("canonical authority Store commit is invalid")
+        for label, value in (
+            ("root", self.root_digest),
+            ("authority", self.authority_digest),
+            (
+                "canonical state",
+                self.authority_document.get("canonical_state_sha256"),
+            ),
+        ):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(f"canonical authority Store {label} digest is invalid")
+        if (
+            canonical_payload(self.authority_document).sha256 != self.authority_digest
+            or self.canonical_effect != "none"
+            or self.mathematical_effect != "none"
+        ):
+            raise ValueError("canonical authority Store binding is stale")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "root_identity": self.root_identity,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "authority_document": deep_thaw(self.authority_document),
+            "authority_digest": self.authority_digest,
+            "canonical_effect": self.canonical_effect,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_mapping()))
+
+    def verify_issued(self) -> None:
+        if type(self) is not WorkspaceCanonicalAuthorityBinding:
+            raise WorkspaceIntegrityError(
+                "canonical authority binding subclasses are not store-issued"
+            )
+        expected = _workspace_canonical_authority_binding_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical authority binding was not issued by this store process"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionStoreRecord:
+    """Store-issued immutable Admission document plus exact durable provenance."""
+
+    project_id: str
+    root_identity: str
+    project_commit: int
+    root_digest: str
+    canonical_authority_digest: str
+    record_kind: str
+    document_id: str
+    case_id: str
+    candidate_id: str
+    candidate_revision: int
+    candidate_digest: str
+    document: Mapping[str, Any]
+    document_digest: str
+    source: Mapping[str, Any]
+    source_digest: str
+    producing_session_id: str
+    producing_session_revision: int
+    producing_attempt_id: str
+    result_digest: str
+    finished_at: str
+    output_evidence_id: str
+    output_evidence_revision: int
+    output_evidence_digest: str
+    output_closure_id: str
+    output_closure_digest: str
+    canonical_effect: str = "none"
+    mathematical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "document", deep_freeze(self.document))
+        object.__setattr__(self, "source", deep_freeze(self.source))
+        if self.record_kind not in {"case", "review", "decision"}:
+            raise ValueError("Admission Store record kind is invalid")
+        for value, label in (
+            (self.document_id, "document identity"),
+            (self.case_id, "Case identity"),
+            (self.candidate_id, "Candidate identity"),
+            (self.producing_session_id, "Session identity"),
+            (self.producing_attempt_id, "Attempt identity"),
+            (self.output_evidence_id, "Evidence identity"),
+            (self.output_closure_id, "closure identity"),
+        ):
+            _require_text(value, f"Admission Store {label}")
+        if (
+            self.project_commit < 0
+            or self.candidate_revision < 1
+            or self.producing_session_revision < 1
+            or self.output_evidence_revision < 1
+        ):
+            raise ValueError("Admission Store revisions are invalid")
+        for label, value in (
+            ("root", self.root_digest),
+            ("canonical authority", self.canonical_authority_digest),
+            ("Candidate", self.candidate_digest),
+            ("document", self.document_digest),
+            ("source", self.source_digest),
+            ("result", self.result_digest),
+            ("Evidence", self.output_evidence_digest),
+            ("closure", self.output_closure_digest),
+        ):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(f"Admission Store {label} digest is invalid")
+        if (
+            canonical_payload(self.document).sha256 != self.document_digest
+            or canonical_payload(self.source).sha256 != self.source_digest
+            or self.canonical_effect != "none"
+            or self.mathematical_effect != "none"
+        ):
+            raise ValueError("Admission Store record bytes or effects are stale")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "root_identity": self.root_identity,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "record_kind": self.record_kind,
+            "document_id": self.document_id,
+            "case_id": self.case_id,
+            "candidate_id": self.candidate_id,
+            "candidate_revision": self.candidate_revision,
+            "candidate_digest": self.candidate_digest,
+            "document": deep_thaw(self.document),
+            "document_digest": self.document_digest,
+            "source": deep_thaw(self.source),
+            "source_digest": self.source_digest,
+            "producing_session_id": self.producing_session_id,
+            "producing_session_revision": self.producing_session_revision,
+            "producing_attempt_id": self.producing_attempt_id,
+            "result_digest": self.result_digest,
+            "finished_at": self.finished_at,
+            "output_evidence_id": self.output_evidence_id,
+            "output_evidence_revision": self.output_evidence_revision,
+            "output_evidence_digest": self.output_evidence_digest,
+            "output_closure_id": self.output_closure_id,
+            "output_closure_digest": self.output_closure_digest,
+            "canonical_effect": self.canonical_effect,
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_mapping()))
+
+    def verify_issued(self) -> None:
+        if type(self) is not AdmissionStoreRecord:
+            raise WorkspaceIntegrityError(
+                "Admission record subclasses are not store-issued"
+            )
+        expected = _admission_store_record_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "Admission record was not issued by this store process"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class AdmissionCanonicalTransactionRecord:
+    """Store-issued restart record for one exact canonical Admission transaction."""
+
+    project_id: str
+    root_identity: str
+    project_commit: int
+    root_digest: str
+    canonical_authority_digest: str
+    transaction_id: str
+    decision_id: str
+    decision_digest: str
+    case_id: str
+    candidate_id: str
+    candidate_revision: int
+    candidate_digest: str
+    mission_id: str
+    mission_close_transition_digest: str
+    intent: Mapping[str, Any]
+    intent_digest: str
+    successor: Mapping[str, Any]
+    successor_digest: str
+    canonical_pre_digest: str
+    canonical_post_digest: str
+    lifecycle: str
+    receipt: Mapping[str, Any] | None
+    receipt_digest: str | None
+    workspace_rebind: Mapping[str, Any] | None
+    workspace_rebind_digest: str | None
+    canonical_effect: str
+    created_at: str
+    updated_at: str
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "intent", deep_freeze(self.intent))
+        object.__setattr__(self, "successor", deep_freeze(self.successor))
+        object.__setattr__(
+            self,
+            "receipt",
+            None if self.receipt is None else deep_freeze(self.receipt),
+        )
+        object.__setattr__(
+            self,
+            "workspace_rebind",
+            (
+                None
+                if self.workspace_rebind is None
+                else deep_freeze(self.workspace_rebind)
+            ),
+        )
+        if self.project_commit < 0 or self.candidate_revision < 1:
+            raise ValueError("Admission canonical transaction revisions are invalid")
+        for value, label in (
+            (self.transaction_id, "transaction identity"),
+            (self.decision_id, "Decision identity"),
+            (self.case_id, "Case identity"),
+            (self.candidate_id, "Candidate identity"),
+            (self.mission_id, "Mission identity"),
+        ):
+            _require_text(value, f"Admission canonical {label}")
+        for label, value in (
+            ("root", self.root_digest),
+            ("canonical authority", self.canonical_authority_digest),
+            ("Decision", self.decision_digest),
+            ("Candidate", self.candidate_digest),
+            ("Mission close", self.mission_close_transition_digest),
+            ("intent", self.intent_digest),
+            ("successor", self.successor_digest),
+            ("canonical prestate", self.canonical_pre_digest),
+            ("canonical poststate", self.canonical_post_digest),
+        ):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(f"Admission canonical {label} digest is invalid")
+        for label, value in (
+            ("receipt", self.receipt_digest),
+            ("workspace rebind", self.workspace_rebind_digest),
+        ):
+            if value is not None and re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(f"Admission canonical {label} digest is invalid")
+        if canonical_payload(self.intent).sha256 != self.intent_digest:
+            raise ValueError("Admission canonical intent bytes are stale")
+        if canonical_payload(self.successor).sha256 != self.successor_digest:
+            raise ValueError("Admission canonical successor bytes are stale")
+        if (self.receipt is None) != (self.receipt_digest is None) or (
+            self.receipt is not None
+            and canonical_payload(self.receipt).sha256 != self.receipt_digest
+        ):
+            raise ValueError("Admission canonical receipt bytes are stale")
+        if (self.workspace_rebind is None) != (
+            self.workspace_rebind_digest is None
+        ) or (
+            self.workspace_rebind is not None
+            and canonical_payload(self.workspace_rebind).sha256
+            != self.workspace_rebind_digest
+        ):
+            raise ValueError("Admission canonical rebind bytes are stale")
+        expected_state = {
+            "pending": (False, False, "none"),
+            "applied": (True, False, "exact_authorized_delta"),
+            "rebound": (True, True, "exact_authorized_delta"),
+        }.get(self.lifecycle)
+        if expected_state is None or expected_state != (
+            self.receipt is not None,
+            self.workspace_rebind is not None,
+            self.canonical_effect,
+        ):
+            raise ValueError("Admission canonical transaction lifecycle is inconsistent")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "project_id": self.project_id,
+            "root_identity": self.root_identity,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "transaction_id": self.transaction_id,
+            "decision_id": self.decision_id,
+            "decision_digest": self.decision_digest,
+            "case_id": self.case_id,
+            "candidate_id": self.candidate_id,
+            "candidate_revision": self.candidate_revision,
+            "candidate_digest": self.candidate_digest,
+            "mission_id": self.mission_id,
+            "mission_close_transition_digest": self.mission_close_transition_digest,
+            "intent": deep_thaw(self.intent),
+            "intent_digest": self.intent_digest,
+            "successor": deep_thaw(self.successor),
+            "successor_digest": self.successor_digest,
+            "canonical_pre_digest": self.canonical_pre_digest,
+            "canonical_post_digest": self.canonical_post_digest,
+            "lifecycle": self.lifecycle,
+            "receipt": None if self.receipt is None else deep_thaw(self.receipt),
+            "receipt_digest": self.receipt_digest,
+            "workspace_rebind": (
+                None
+                if self.workspace_rebind is None
+                else deep_thaw(self.workspace_rebind)
+            ),
+            "workspace_rebind_digest": self.workspace_rebind_digest,
+            "canonical_effect": self.canonical_effect,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_mapping()))
+
+    def verify_issued(self) -> None:
+        if type(self) is not AdmissionCanonicalTransactionRecord:
+            raise WorkspaceIntegrityError(
+                "Admission canonical transaction subclasses are not store-issued"
+            )
+        expected = _admission_canonical_transaction_record_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "Admission canonical transaction was not issued by this store process"
             )
 
 
@@ -904,7 +2355,7 @@ class ResearchControlBoundSessionCreation:
                 raise ValueError(f"{label} digest must be a lowercase SHA-256")
         if self.adapter_state != "inactive" or self.mathematical_effect != "none":
             raise ValueError(
-                "pre-Card-11 control-bound Session creation remains inactive and inert"
+                "control-bound Session creation is not a launch permit"
             )
 
     def to_mapping(self) -> dict[str, Any]:
@@ -940,9 +2391,77 @@ class ResearchControlBoundSessionCreation:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class ResearchControlBoundSessionActivation:
+    """Process-sealed activation admitted by one exact control snapshot."""
+
+    session_id: str
+    mission_bundle_sha256: str
+    research_control_snapshot_sha256: str
+    research_control_source_sha256: str
+    research_control_projection_sha256: str
+    mathematical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        _require_text(self.session_id, "control-bound activation Session")
+        for value, label in (
+            (self.mission_bundle_sha256, "Mission bundle"),
+            (self.research_control_snapshot_sha256, "control snapshot"),
+            (self.research_control_source_sha256, "control source"),
+            (self.research_control_projection_sha256, "control projection"),
+        ):
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+                raise ValueError(f"{label} digest must be a lowercase SHA-256")
+        if self.mathematical_effect != "none":
+            raise ValueError("control-bound Session activation is proof-neutral")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "mission_bundle_sha256": self.mission_bundle_sha256,
+            "research_control_snapshot_sha256": (
+                self.research_control_snapshot_sha256
+            ),
+            "research_control_source_sha256": self.research_control_source_sha256,
+            "research_control_projection_sha256": (
+                self.research_control_projection_sha256
+            ),
+            "mathematical_effect": self.mathematical_effect,
+        }
+
+    @property
+    def digest_sha256(self) -> str:
+        return _digest(canonical_json_bytes(self.to_mapping()))
+
+    def verify_issued(self) -> None:
+        if type(self) is not ResearchControlBoundSessionActivation:
+            raise WorkspaceIntegrityError(
+                "control-bound Session activation subclasses are not store-issued"
+            )
+        expected = _research_control_bound_session_activation_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "control-bound Session activation was not issued by this store process"
+            )
+
+
 _OPERATOR_CONTROL_SNAPSHOT_KEY = os.urandom(32)
 _RESEARCH_CONTROL_STORE_SNAPSHOT_KEY = os.urandom(32)
+_MISSION_RUNTIME_STORE_SNAPSHOT_KEY = os.urandom(32)
+_CONTEXT_SOURCE_STORE_SNAPSHOT_KEY = os.urandom(32)
+_CANDIDATE_A1_STORE_BINDING_KEY = os.urandom(32)
+_CANDIDATE_REVISION_STORE_BINDING_KEY = os.urandom(32)
+_WORKSPACE_CANONICAL_AUTHORITY_BINDING_KEY = os.urandom(32)
+_ADMISSION_STORE_RECORD_KEY = os.urandom(32)
+_ADMISSION_CANONICAL_TRANSACTION_RECORD_KEY = os.urandom(32)
 _RESEARCH_CONTROL_SESSION_CREATION_KEY = os.urandom(32)
+_RESEARCH_CONTROL_SESSION_ACTIVATION_KEY = os.urandom(32)
+_PERSISTED_ATTEMPT_RESULT_STORE_RECORD_KEY = os.urandom(32)
 
 
 def _research_control_store_snapshot_tag(
@@ -968,6 +2487,197 @@ def _issue_research_control_store_snapshot(
     return snapshot
 
 
+def _mission_runtime_store_snapshot_tag(
+    snapshot: MissionRuntimeStoreSnapshot,
+) -> bytes:
+    return hmac.new(
+        _MISSION_RUNTIME_STORE_SNAPSHOT_KEY,
+        canonical_json_bytes(snapshot.to_mapping()),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_mission_runtime_store_snapshot(
+    **values: Any,
+) -> MissionRuntimeStoreSnapshot:
+    snapshot = MissionRuntimeStoreSnapshot(**values)
+    object.__setattr__(
+        snapshot,
+        "_issuance_tag",
+        _mission_runtime_store_snapshot_tag(snapshot),
+    )
+    snapshot.verify_issued()
+    return snapshot
+
+
+def _persisted_attempt_result_store_record_tag(
+    record: PersistedAttemptResultStoreRecord,
+) -> bytes:
+    return hmac.new(
+        _PERSISTED_ATTEMPT_RESULT_STORE_RECORD_KEY,
+        canonical_json_bytes(record.to_mapping()),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_persisted_attempt_result_store_record(
+    **values: Any,
+) -> PersistedAttemptResultStoreRecord:
+    record = PersistedAttemptResultStoreRecord(**values)
+    object.__setattr__(
+        record,
+        "_issuance_tag",
+        _persisted_attempt_result_store_record_tag(record),
+    )
+    record.verify_issued()
+    return record
+
+
+def _context_source_store_snapshot_tag(
+    snapshot: ContextSourceStoreSnapshot,
+) -> bytes:
+    return hmac.new(
+        _CONTEXT_SOURCE_STORE_SNAPSHOT_KEY,
+        canonical_json_bytes(
+            {
+                "mission_snapshot_sha256": snapshot.mission_snapshot.digest_sha256,
+                "document": deep_thaw(snapshot.document),
+                "digest_sha256": snapshot.digest_sha256,
+                "mathematical_effect": snapshot.mathematical_effect,
+            }
+        ),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_context_source_store_snapshot(
+    *,
+    mission_snapshot: MissionRuntimeStoreSnapshot,
+    document: Mapping[str, Any],
+) -> ContextSourceStoreSnapshot:
+    value = ContextSourceStoreSnapshot(
+        mission_snapshot=mission_snapshot,
+        document=document,
+        digest_sha256=_digest(canonical_json_bytes(document)),
+    )
+    object.__setattr__(
+        value,
+        "_issuance_tag",
+        _context_source_store_snapshot_tag(value),
+    )
+    value.verify_issued()
+    return value
+
+
+def _candidate_a1_store_binding_tag(value: CandidateA1StoreBinding) -> bytes:
+    return hmac.new(
+        _CANDIDATE_A1_STORE_BINDING_KEY,
+        canonical_json_bytes(value.to_mapping()),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_candidate_a1_store_binding(
+    **values: Any,
+) -> CandidateA1StoreBinding:
+    binding = CandidateA1StoreBinding(**values)
+    object.__setattr__(
+        binding,
+        "_issuance_tag",
+        _candidate_a1_store_binding_tag(binding),
+    )
+    binding.verify_issued()
+    return binding
+
+
+def _candidate_revision_store_binding_tag(
+    value: CandidateRevisionStoreBinding,
+) -> bytes:
+    return hmac.new(
+        _CANDIDATE_REVISION_STORE_BINDING_KEY,
+        canonical_json_bytes(value.to_mapping()),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_candidate_revision_store_binding(
+    **values: Any,
+) -> CandidateRevisionStoreBinding:
+    binding = CandidateRevisionStoreBinding(**values)
+    object.__setattr__(
+        binding,
+        "_issuance_tag",
+        _candidate_revision_store_binding_tag(binding),
+    )
+    binding.verify_issued()
+    return binding
+
+
+def _workspace_canonical_authority_binding_tag(
+    value: WorkspaceCanonicalAuthorityBinding,
+) -> bytes:
+    return hmac.new(
+        _WORKSPACE_CANONICAL_AUTHORITY_BINDING_KEY,
+        canonical_json_bytes(value.to_mapping()),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_workspace_canonical_authority_binding(
+    **values: Any,
+) -> WorkspaceCanonicalAuthorityBinding:
+    binding = WorkspaceCanonicalAuthorityBinding(**values)
+    object.__setattr__(
+        binding,
+        "_issuance_tag",
+        _workspace_canonical_authority_binding_tag(binding),
+    )
+    binding.verify_issued()
+    return binding
+
+
+def _admission_store_record_tag(value: AdmissionStoreRecord) -> bytes:
+    return hmac.new(
+        _ADMISSION_STORE_RECORD_KEY,
+        canonical_json_bytes(value.to_mapping()),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_admission_store_record(**values: Any) -> AdmissionStoreRecord:
+    record = AdmissionStoreRecord(**values)
+    object.__setattr__(
+        record,
+        "_issuance_tag",
+        _admission_store_record_tag(record),
+    )
+    record.verify_issued()
+    return record
+
+
+def _admission_canonical_transaction_record_tag(
+    value: AdmissionCanonicalTransactionRecord,
+) -> bytes:
+    return hmac.new(
+        _ADMISSION_CANONICAL_TRANSACTION_RECORD_KEY,
+        canonical_json_bytes(value.to_mapping()),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_admission_canonical_transaction_record(
+    **values: Any,
+) -> AdmissionCanonicalTransactionRecord:
+    record = AdmissionCanonicalTransactionRecord(**values)
+    object.__setattr__(
+        record,
+        "_issuance_tag",
+        _admission_canonical_transaction_record_tag(record),
+    )
+    record.verify_issued()
+    return record
+
+
 def _research_control_bound_session_creation_tag(
     value: ResearchControlBoundSessionCreation,
 ) -> bytes:
@@ -986,6 +2696,29 @@ def _issue_research_control_bound_session_creation(
         admitted,
         "_issuance_tag",
         _research_control_bound_session_creation_tag(admitted),
+    )
+    admitted.verify_issued()
+    return admitted
+
+
+def _research_control_bound_session_activation_tag(
+    value: ResearchControlBoundSessionActivation,
+) -> bytes:
+    return hmac.new(
+        _RESEARCH_CONTROL_SESSION_ACTIVATION_KEY,
+        canonical_json_bytes(value.to_mapping()),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_research_control_bound_session_activation(
+    **values: Any,
+) -> ResearchControlBoundSessionActivation:
+    admitted = ResearchControlBoundSessionActivation(**values)
+    object.__setattr__(
+        admitted,
+        "_issuance_tag",
+        _research_control_bound_session_activation_tag(admitted),
     )
     admitted.verify_issued()
     return admitted
@@ -1046,7 +2779,20 @@ def validate_atomic_session_creation_against_research_control(
             "atomic_session_creation.existing",
             "Mission bundle is not the snapshot-bound current-schema source",
         )
-    validated = validate_atomic_session_creation(payload, existing=existing)
+    session_payload = (
+        payload.get("session") if isinstance(payload, Mapping) else None
+    )
+    current_creation = (
+        isinstance(session_payload, Mapping)
+        and "attempt_policy" in session_payload
+    )
+    validated = validate_atomic_session_creation(
+        payload,
+        existing=existing,
+        _research_control_snapshot=(
+            control_snapshot if current_creation else None
+        ),
+    )
     if not validated.ok or validated.value is None:
         return validated
     session = validated.value.session
@@ -1063,7 +2809,16 @@ def validate_atomic_session_creation_against_research_control(
             "atomic_session_creation.control_snapshot",
             "purported-complete-route Evidence has no persisted A1 hold",
         )
-    if any(item["status"] == "active" for item in projection["holds"]):
+    active_hold_ids = {
+        str(item["hold_id"])
+        for item in projection["holds"]
+        if item["status"] == "active"
+    }
+    exempt_hold_id = _admission_a1_session_exempt_hold(
+        session,
+        control_snapshot.source_snapshot.document["admission_a1_routes"],
+    )
+    if active_hold_ids and active_hold_ids != {exempt_hold_id}:
         return _research_control_failure(
             "research_control_hold_active",
             "atomic_session_creation.control_snapshot",
@@ -1130,6 +2885,92 @@ def validate_atomic_session_creation_against_research_control(
                 control_snapshot.projection.digest_sha256
             ),
             "dispatch_authorized": False,
+        },
+    )
+
+
+def validate_session_activation_against_research_control(
+    session_id: str,
+    *,
+    existing: object,
+    control_snapshot: ResearchControlStoreSnapshot,
+) -> OperationResult[ResearchControlBoundSessionActivation]:
+    """Admit activation only from one exact planned, control-current Session."""
+
+    from .mission_model import MissionBundle
+
+    if type(control_snapshot) is not ResearchControlStoreSnapshot:
+        return _research_control_failure(
+            "research_control_binding_invalid",
+            "session_activation.control_snapshot",
+            "requires an exact store-issued research-control snapshot",
+        )
+    try:
+        control_snapshot.verify_issued()
+    except (TypeError, ValueError, WorkspaceIntegrityError) as exc:
+        return _research_control_failure(
+            "research_control_binding_invalid",
+            "session_activation.control_snapshot",
+            str(exc),
+        )
+    if type(existing) is not MissionBundle:
+        return _research_control_failure(
+            "research_control_binding_invalid",
+            "session_activation.existing",
+            "requires an exact MissionBundle",
+        )
+    if (
+        existing.document.get("schema_version") != MISSION_MODEL_SCHEMA_VERSION
+        or existing.digest_sha256 != control_snapshot.mission_bundle_sha256
+        or existing.document.get("project_id") != control_snapshot.project_id
+    ):
+        return _research_control_failure(
+            "research_control_binding_stale",
+            "session_activation.existing",
+            "Mission bundle is not the snapshot-bound current-schema source",
+        )
+    sessions = [
+        item for item in existing.document["sessions"] if item["session_id"] == session_id
+    ]
+    eligibility = [
+        item
+        for item in control_snapshot.projection.payload["session_eligibility"]
+        if item["session_id"] == session_id
+    ]
+    if len(sessions) != 1 or len(eligibility) != 1:
+        return _research_control_failure(
+            "research_control_binding_invalid",
+            "session_activation.session_id",
+            "does not identify one projection-bound Session",
+        )
+    if sessions[0]["lifecycle"] != "planned" or not eligibility[0][
+        "activation_eligible"
+    ]:
+        return _research_control_failure(
+            "research_control_activation_blocked",
+            "session_activation.control_snapshot",
+            "Session is not activation-eligible: "
+            + ",".join(eligibility[0]["activation_ineligibility_reasons"]),
+        )
+    admitted = _issue_research_control_bound_session_activation(
+        session_id=session_id,
+        mission_bundle_sha256=existing.digest_sha256,
+        research_control_snapshot_sha256=control_snapshot.digest_sha256,
+        research_control_source_sha256=(
+            control_snapshot.source_snapshot.digest_sha256
+        ),
+        research_control_projection_sha256=(
+            control_snapshot.projection.digest_sha256
+        ),
+    )
+    return OperationResult(
+        value=admitted,
+        metrics={
+            "activation_authorized": True,
+            "dispatch_authorized": False,
+            "research_control_projection_sha256": (
+                control_snapshot.projection.digest_sha256
+            ),
         },
     )
 
@@ -1309,6 +3150,127 @@ class VerifiedEvidenceClosureBundle:
 _VERIFIED_EVIDENCE_BUNDLE_KEY = os.urandom(32)
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedEvidenceRevision:
+    """One Store/CAS-verified Evidence revision and its exact immutable bytes."""
+
+    project_id: str
+    root_identity: str
+    project_commit: int
+    project_root_digest: str
+    canonical_authority_digest: str
+    evidence: EvidenceItemRevision
+    payload_digest: str
+    is_current_head: bool
+    closure: VerifiedEvidenceClosureBundle
+    blob_bytes: tuple[tuple[str, str, bytes], ...]
+    provenance: tuple[Mapping[str, Any], ...]
+    independence_disclosures: tuple[Mapping[str, Any], ...]
+    canonical_effect: str = "none"
+    _issuance_tag: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        if (
+            self.project_commit < 0
+            or self.canonical_effect != "none"
+            or type(self.evidence) is not EvidenceItemRevision
+            or self.evidence.availability_state != "verified_available"
+        ):
+            raise ValueError(
+                "verified Evidence revisions are proof-neutral available snapshots"
+            )
+        for digest in (
+            self.project_root_digest,
+            self.canonical_authority_digest,
+            self.payload_digest,
+        ):
+            if re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise ValueError("verified Evidence revision digest is invalid")
+        if canonical_payload(self.evidence.to_payload()).sha256 != self.payload_digest:
+            raise ValueError("verified Evidence revision payload digest is stale")
+        expected_roles = tuple(self.evidence.blob_roles)
+        actual_roles = tuple((role, digest) for role, digest, _raw in self.blob_bytes)
+        if actual_roles != expected_roles:
+            raise ValueError("verified Evidence revision Blob order is not exact")
+        for _role, digest, raw in self.blob_bytes:
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise ValueError("verified Evidence revision Blob bytes are stale")
+        object.__setattr__(
+            self,
+            "provenance",
+            tuple(deep_freeze(item) for item in self.provenance),
+        )
+        object.__setattr__(
+            self,
+            "independence_disclosures",
+            tuple(deep_freeze(item) for item in self.independence_disclosures),
+        )
+
+    def verify_issued(self) -> None:
+        if type(self) is not VerifiedEvidenceRevision:
+            raise WorkspaceIntegrityError(
+                "verified Evidence revision subclasses have no authority"
+            )
+        expected = _verified_evidence_revision_tag(self)
+        if self._issuance_tag is None or not hmac.compare_digest(
+            self._issuance_tag, expected
+        ):
+            raise WorkspaceIntegrityError(
+                "verified Evidence revision was not issued by this Store process"
+            )
+
+
+_VERIFIED_EVIDENCE_REVISION_KEY = os.urandom(32)
+
+
+def _verified_evidence_revision_tag(value: VerifiedEvidenceRevision) -> bytes:
+    return hmac.new(
+        _VERIFIED_EVIDENCE_REVISION_KEY,
+        canonical_json_bytes(
+            {
+                "project_id": value.project_id,
+                "root_identity": value.root_identity,
+                "project_commit": value.project_commit,
+                "project_root_digest": value.project_root_digest,
+                "canonical_authority_digest": value.canonical_authority_digest,
+                "evidence": value.evidence.to_payload(),
+                "payload_digest": value.payload_digest,
+                "is_current_head": value.is_current_head,
+                "closure_digest": value.closure.manifest.manifest_sha256,
+                "blob_bytes": [
+                    {
+                        "role": role,
+                        "sha256": digest,
+                        "byte_length": len(raw),
+                    }
+                    for role, digest, raw in value.blob_bytes
+                ],
+                "provenance": list(value.provenance),
+                "independence_disclosures": list(
+                    value.independence_disclosures
+                ),
+                "canonical_effect": value.canonical_effect,
+            }
+        ),
+        hashlib.sha256,
+    ).digest()
+
+
+def _issue_verified_evidence_revision(
+    **values: Any,
+) -> VerifiedEvidenceRevision:
+    revision = VerifiedEvidenceRevision(**values)
+    object.__setattr__(
+        revision,
+        "_issuance_tag",
+        _verified_evidence_revision_tag(revision),
+    )
+    revision.verify_issued()
+    return revision
+
+
 def _verified_evidence_bundle_tag(bundle: VerifiedEvidenceClosureBundle) -> bytes:
     return hmac.new(
         _VERIFIED_EVIDENCE_BUNDLE_KEY,
@@ -1363,6 +3325,9 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
             RevisionCommandFamily.EVIDENCE: frozenset(
                 {
                     "commit_verified_evidence_bundle",
+                    "commit_executive_continuity_revision",
+                    "commit_native_material_evidence",
+                    "commit_authored_context_evidence",
                     "commit_verified_attempt_evidence_binding",
                     "commit_evidence_security_disposition",
                     "evidence_revision",
@@ -1379,7 +3344,13 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
             ),
             RevisionCommandFamily.ADMISSION: frozenset(
                 {
-                    "persist_admission_preparation_only",
+                    "persist_admission_case",
+                    "persist_admission_review",
+                    "persist_admission_decision",
+                    "resolve_candidate_a1_from_admission_decision",
+                    "persist_admission_canonical_intent",
+                    "persist_admission_canonical_receipt",
+                    "complete_admission_canonical_rebind",
                 }
             ),
             RevisionCommandFamily.OPERATOR: frozenset(
@@ -1391,7 +3362,6 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
                     "drain_then_pause",
                     "stop_now",
                     "narrow_scope",
-                    "resolve_a1_hold",
                     "resolve_a2_hold",
                     "resolve_b_hold",
                     "resume",
@@ -1454,11 +3424,14 @@ _EVIDENCE_AUXILIARY_TABLES = frozenset(
 _ATTEMPT_AUXILIARY_TABLES = frozenset(
     {
         AuxiliaryTable.RESERVATION,
+        AuxiliaryTable.SESSION_ATTEMPT_ALLOCATION,
         AuxiliaryTable.SESSION_SETTLEMENT,
         AuxiliaryTable.ATTEMPT_REFERENCE,
         AuxiliaryTable.OUTBOX_INTENT,
         AuxiliaryTable.INBOX_RECEIPT,
         AuxiliaryTable.SESSION_ATTEMPT_BINDING,
+        AuxiliaryTable.PREPARED_ATTEMPT_RECEIPT,
+        AuxiliaryTable.SESSION_ATTEMPT_DISPOSITION_TRANSITION,
         AuxiliaryTable.ATTEMPT_EVIDENCE_BINDING,
     }
 )
@@ -1474,10 +3447,11 @@ _OPERATOR_AUXILIARY_TABLES = frozenset(
 )
 _ADMISSION_AUXILIARY_TABLES = frozenset(
     {
-        AuxiliaryTable.ADMISSION_CASE_PREPARATION,
-        AuxiliaryTable.ADMISSION_OBJECTION,
-        AuxiliaryTable.ADMISSION_REVIEW_BINDING,
-        AuxiliaryTable.ADMISSION_DECISION_BINDING,
+        AuxiliaryTable.ADMISSION_CASE,
+        AuxiliaryTable.ADMISSION_REVIEW,
+        AuxiliaryTable.ADMISSION_DECISION,
+        AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION,
+        AuxiliaryTable.HOLD_RESOLUTION,
     }
 )
 _FAMILY_AUXILIARY_TABLES: Mapping[
@@ -1487,9 +3461,7 @@ _FAMILY_AUXILIARY_TABLES: Mapping[
         RevisionCommandFamily.MISSION: frozenset({AuxiliaryTable.RESERVATION}),
         RevisionCommandFamily.EVIDENCE: _EVIDENCE_AUXILIARY_TABLES,
         RevisionCommandFamily.ATTEMPT: _ATTEMPT_AUXILIARY_TABLES,
-        RevisionCommandFamily.ADMISSION: frozenset(
-            {AuxiliaryTable.ADMISSION_CASE_PREPARATION}
-        ),
+        RevisionCommandFamily.ADMISSION: _ADMISSION_AUXILIARY_TABLES,
         RevisionCommandFamily.OPERATOR: _OPERATOR_AUXILIARY_TABLES,
         RevisionCommandFamily.RECOVERY: frozenset(
             {
@@ -1498,6 +3470,8 @@ _FAMILY_AUXILIARY_TABLES: Mapping[
                 AuxiliaryTable.OUTBOX_INTENT,
                 AuxiliaryTable.INBOX_RECEIPT,
                 AuxiliaryTable.SESSION_ATTEMPT_BINDING,
+                AuxiliaryTable.PREPARED_ATTEMPT_RECEIPT,
+                AuxiliaryTable.SESSION_ATTEMPT_DISPOSITION_TRANSITION,
                 AuxiliaryTable.ATTEMPT_EVIDENCE_BINDING,
             }
         ),
@@ -1528,6 +3502,7 @@ class _AuxiliarySpec:
     auto_created_at: bool = False
     auto_project_commit: bool = False
     logical_path_columns: frozenset[str] = frozenset()
+    stored_row_digest: bool = False
 
 
 def _spec(
@@ -1540,6 +3515,7 @@ def _spec(
     auto_created_at: bool = False,
     auto_project_commit: bool = False,
     logical_path_columns: str = "",
+    stored_row_digest: bool = False,
 ) -> _AuxiliarySpec:
     return _AuxiliarySpec(
         columns=tuple(columns.split()),
@@ -1550,6 +3526,7 @@ def _spec(
         auto_created_at=auto_created_at,
         auto_project_commit=auto_project_commit,
         logical_path_columns=frozenset(logical_path_columns.split()),
+        stored_row_digest=stored_row_digest,
     )
 
 
@@ -1627,16 +3604,24 @@ _AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyType(
             json_columns="ceiling_json",
             auto_created_at=True,
         ),
+        AuxiliaryTable.SESSION_ATTEMPT_ALLOCATION: _spec(
+            "allocation_id allocation_contract_version intent_id session_id session_revision planned_session_digest attempt_policy_json attempt_policy_sha256 authorization_id authorization_sha256 reservation_vector_json reservation_vector_sha256 resource_envelope_json resource_envelope_sha256 resource_enforcement_json resource_enforcement_sha256 allocation_sha256 created_at",
+            "allocation_id allocation_contract_version intent_id session_id session_revision planned_session_digest attempt_policy_json attempt_policy_sha256 authorization_id authorization_sha256 reservation_vector_json reservation_vector_sha256 resource_envelope_json resource_envelope_sha256 resource_enforcement_json resource_enforcement_sha256 allocation_sha256",
+            "allocation_id",
+            json_columns="attempt_policy_json reservation_vector_json resource_envelope_json resource_enforcement_json",
+            auto_created_at=True,
+            stored_row_digest=True,
+        ),
         AuxiliaryTable.SESSION_SETTLEMENT: _spec(
-            "settlement_id session_id session_revision attempt_references_json charge_basis_json release_conversion_json evidence_binding_id command_id created_at",
-            "settlement_id session_id session_revision attempt_references_json charge_basis_json release_conversion_json command_id",
+            "settlement_id settlement_contract_version session_id session_revision attempt_references_json attempt_chain_sha256 final_attempt_id allocation_id disposition_head_id disposition_head_sha256 charge_basis_json charge_basis_sha256 release_conversion_json release_conversion_sha256 evidence_binding_id command_id created_at",
+            "settlement_id settlement_contract_version session_id session_revision attempt_references_json charge_basis_json release_conversion_json command_id",
             "settlement_id",
             json_columns="attempt_references_json charge_basis_json release_conversion_json",
             auto_created_at=True,
         ),
         AuxiliaryTable.ATTEMPT_REFERENCE: _spec(
-            "attempt_id session_id session_revision intent_digest result_digest observed_lifecycle settlement_state unknown_effect",
-            "attempt_id session_id session_revision intent_digest observed_lifecycle settlement_state unknown_effect",
+            "attempt_id reference_contract_version session_id session_revision execution_intent_id intent_sha256 allocation_id allocation_sha256 attempt_chain_id attempt_sequence previous_attempt_id fence_id fence_sha256 intent_binding_digest journal_record_sha256 staged_inventory_sha256 prepared_receipt_sha256 journal_schema_version attempt_owner result_digest observed_lifecycle settlement_state unknown_effect created_at",
+            "attempt_id reference_contract_version session_id session_revision intent_sha256 attempt_owner",
             "attempt_id",
         ),
         AuxiliaryTable.OUTBOX_INTENT: _spec(
@@ -1647,21 +3632,36 @@ _AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyType(
             auto_created_at=True,
         ),
         AuxiliaryTable.INBOX_RECEIPT: _spec(
-            "receipt_id attempt_id envelope_digest envelope_json lifecycle created_at",
-            "receipt_id attempt_id envelope_digest envelope_json",
+            "receipt_id receipt_contract_version attempt_id execution_intent_id attempt_chain_id attempt_sequence observation_sequence predecessor_receipt_id predecessor_receipt_sha256 envelope_digest envelope_json termination_observation_sha256 lifecycle created_at",
+            "receipt_id receipt_contract_version attempt_id envelope_digest envelope_json lifecycle",
             "receipt_id",
             json_columns="envelope_json",
             auto_created_at=True,
         ),
         AuxiliaryTable.SESSION_ATTEMPT_BINDING: _spec(
-            "binding_id intent_id intent_digest project_id mission_id session_id session_revision attempt_id attempt_chain_id attempt_sequence workstation_journal_schema_version workstation_attempt_state fence_id fence_digest coordination_id coordination_digest authorization_id authorization_digest prepared_record_digest created_at",
-            "binding_id intent_id intent_digest project_id mission_id session_id session_revision attempt_id attempt_chain_id attempt_sequence workstation_journal_schema_version workstation_attempt_state fence_id fence_digest coordination_id coordination_digest authorization_id authorization_digest prepared_record_digest",
+            "binding_id binding_contract_version intent_id intent_digest allocation_id project_id mission_id session_id session_revision attempt_id attempt_chain_id attempt_sequence previous_attempt_id retry_authorization_disposition_id retry_authorization_action workstation_journal_schema_version workstation_attempt_state fence_id fence_digest intent_binding_digest journal_record_sha256 staged_inventory_sha256 prepared_receipt_sha256 coordination_id coordination_digest authorization_id authorization_digest created_at",
+            "binding_id binding_contract_version intent_id intent_digest allocation_id project_id mission_id session_id session_revision attempt_id attempt_chain_id attempt_sequence workstation_journal_schema_version workstation_attempt_state fence_id fence_digest intent_binding_digest journal_record_sha256 staged_inventory_sha256 prepared_receipt_sha256 coordination_id coordination_digest authorization_id authorization_digest",
             "binding_id",
             auto_created_at=True,
         ),
+        AuxiliaryTable.PREPARED_ATTEMPT_RECEIPT: _spec(
+            "attempt_id binding_id receipt_contract_version receipt_json receipt_sha256 created_at",
+            "attempt_id binding_id receipt_contract_version receipt_json receipt_sha256",
+            "attempt_id",
+            json_columns="receipt_json",
+            auto_created_at=True,
+            stored_row_digest=True,
+        ),
+        AuxiliaryTable.SESSION_ATTEMPT_DISPOSITION_TRANSITION: _spec(
+            "disposition_id disposition_contract_version session_id session_revision attempt_id transition_sequence predecessor_disposition_id predecessor_disposition_sha256 result_receipt_id result_digest termination_observation_sha256 action normalized_reason disposition_sha256 created_at",
+            "disposition_id disposition_contract_version session_id session_revision attempt_id transition_sequence result_receipt_id result_digest termination_observation_sha256 action normalized_reason disposition_sha256",
+            "disposition_id",
+            auto_created_at=True,
+            stored_row_digest=True,
+        ),
         AuxiliaryTable.ATTEMPT_EVIDENCE_BINDING: _spec(
-            "binding_id attempt_id result_receipt_id result_digest evidence_id evidence_revision evidence_payload_digest closure_id closure_digest created_at",
-            "binding_id attempt_id result_receipt_id result_digest evidence_id evidence_revision evidence_payload_digest closure_id closure_digest",
+            "binding_id binding_contract_version attempt_id result_receipt_id result_digest evidence_id evidence_revision evidence_payload_digest closure_id closure_digest created_at",
+            "binding_id binding_contract_version attempt_id result_receipt_id result_digest evidence_id evidence_revision evidence_payload_digest closure_id closure_digest",
             "binding_id",
             auto_created_at=True,
         ),
@@ -1705,33 +3705,35 @@ _AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyType(
             json_columns="authorization_json resolution_json",
             auto_created_at=True,
         ),
-        AuxiliaryTable.ADMISSION_CASE_PREPARATION: _spec(
-            "case_id subject_json evidence_closure_digest delta_preview_digest delta_preview_json lifecycle canonical_effect created_at",
-            "case_id subject_json evidence_closure_digest delta_preview_digest delta_preview_json lifecycle",
+        AuxiliaryTable.ADMISSION_CASE: _spec(
+            "case_id candidate_id candidate_revision candidate_digest document_json document_digest source_json source_digest producing_session_id producing_session_revision producing_attempt_id result_digest finished_at output_evidence_id output_evidence_revision output_evidence_digest output_closure_id output_closure_digest canonical_pre_digest canonical_post_digest canonical_effect created_at",
+            "case_id candidate_id candidate_revision candidate_digest document_json document_digest source_json source_digest producing_session_id producing_session_revision producing_attempt_id result_digest finished_at output_evidence_id output_evidence_revision output_evidence_digest output_closure_id output_closure_digest canonical_pre_digest canonical_post_digest",
             "case_id",
-            json_columns="subject_json delta_preview_json",
+            json_columns="document_json source_json",
             constants={"canonical_effect": "none"},
             auto_created_at=True,
         ),
-        AuxiliaryTable.ADMISSION_OBJECTION: _spec(
-            "objection_id case_id objection_json evidence_digest created_at",
-            "objection_id case_id objection_json",
-            "objection_id",
-            json_columns="objection_json",
+        AuxiliaryTable.ADMISSION_REVIEW: _spec(
+            "review_id case_id candidate_id candidate_revision candidate_digest review_role disposition document_json document_digest source_json source_digest producing_session_id producing_session_revision producing_attempt_id result_digest finished_at output_evidence_id output_evidence_revision output_evidence_digest output_closure_id output_closure_digest canonical_effect created_at",
+            "review_id case_id candidate_id candidate_revision candidate_digest review_role disposition document_json document_digest source_json source_digest producing_session_id producing_session_revision producing_attempt_id result_digest finished_at output_evidence_id output_evidence_revision output_evidence_digest output_closure_id output_closure_digest",
+            "review_id",
+            json_columns="document_json source_json",
+            constants={"canonical_effect": "none"},
             auto_created_at=True,
         ),
-        AuxiliaryTable.ADMISSION_REVIEW_BINDING: _spec(
-            "review_binding_id case_id reviewer_json evidence_digest created_at",
-            "review_binding_id case_id reviewer_json evidence_digest",
-            "review_binding_id",
-            json_columns="reviewer_json",
+        AuxiliaryTable.ADMISSION_DECISION: _spec(
+            "decision_id case_id candidate_id candidate_revision candidate_digest disposition document_json document_digest source_json source_digest producing_session_id producing_session_revision producing_attempt_id result_digest finished_at output_evidence_id output_evidence_revision output_evidence_digest output_closure_id output_closure_digest open_a1_binding_digest canonical_effect created_at",
+            "decision_id case_id candidate_id candidate_revision candidate_digest disposition document_json document_digest source_json source_digest producing_session_id producing_session_revision producing_attempt_id result_digest finished_at output_evidence_id output_evidence_revision output_evidence_digest output_closure_id output_closure_digest",
+            "decision_id",
+            json_columns="document_json source_json",
+            constants={"canonical_effect": "none"},
             auto_created_at=True,
         ),
-        AuxiliaryTable.ADMISSION_DECISION_BINDING: _spec(
-            "decision_binding_id case_id canonical_pre_digest canonical_post_digest incumbent_decision_digest projection_only created_at",
-            "decision_binding_id case_id canonical_pre_digest canonical_post_digest incumbent_decision_digest",
-            "decision_binding_id",
-            constants={"projection_only": 1},
+        AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION: _spec(
+            "transaction_id decision_id decision_digest case_id candidate_id candidate_revision candidate_digest mission_id mission_close_transition_digest intent_json intent_digest successor_json successor_digest canonical_pre_digest canonical_post_digest lifecycle receipt_json receipt_digest workspace_rebind_json workspace_rebind_digest canonical_effect created_at updated_at",
+            "transaction_id decision_id decision_digest case_id candidate_id candidate_revision candidate_digest mission_id mission_close_transition_digest intent_json intent_digest successor_json successor_digest canonical_pre_digest canonical_post_digest lifecycle canonical_effect",
+            "transaction_id",
+            json_columns="intent_json successor_json receipt_json workspace_rebind_json",
             auto_created_at=True,
         ),
         AuxiliaryTable.CARD11_ACTIVATION_BINDING: _spec(
@@ -1761,8 +3763,67 @@ _AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyType(
             auto_created_at=True,
             logical_path_columns="source_path protocol_path",
         ),
+        AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION: _spec(
+            "transition_id command_id writer_epoch migration_execution_id migration_attempt_id plan_sha256 verified_backup_manifest_sha256 source_project_commit source_root_digest source_transition_head_digest canonical_authority_digest source_schema_version target_schema_version source_root_digest_version target_root_digest_version target_migration_set_digest target_schema_object_digest canonical_effect created_at",
+            "transition_id command_id writer_epoch migration_execution_id migration_attempt_id plan_sha256 verified_backup_manifest_sha256 source_project_commit source_root_digest canonical_authority_digest source_schema_version target_schema_version source_root_digest_version target_root_digest_version target_migration_set_digest target_schema_object_digest canonical_effect created_at",
+            "transition_id",
+            stored_row_digest=True,
+        ),
     }
 )
+
+_ROOT3_EXCLUDED_AUXILIARY_TABLES = frozenset(
+    {
+        AuxiliaryTable.SESSION_ATTEMPT_ALLOCATION,
+        AuxiliaryTable.PREPARED_ATTEMPT_RECEIPT,
+        AuxiliaryTable.SESSION_ATTEMPT_DISPOSITION_TRANSITION,
+        AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION,
+    }
+)
+_root3_auxiliary_specs = {
+    table: spec
+    for table, spec in _AUXILIARY_SPECS.items()
+    if table not in _ROOT3_EXCLUDED_AUXILIARY_TABLES
+}
+_root3_auxiliary_specs.update(
+    {
+        AuxiliaryTable.SESSION_SETTLEMENT: _spec(
+            "settlement_id session_id session_revision attempt_references_json charge_basis_json release_conversion_json evidence_binding_id command_id created_at",
+            "settlement_id session_id session_revision attempt_references_json charge_basis_json release_conversion_json command_id",
+            "settlement_id",
+            json_columns="attempt_references_json charge_basis_json release_conversion_json",
+            auto_created_at=True,
+        ),
+        AuxiliaryTable.ATTEMPT_REFERENCE: _spec(
+            "attempt_id session_id session_revision intent_digest result_digest observed_lifecycle settlement_state unknown_effect",
+            "attempt_id session_id session_revision intent_digest observed_lifecycle settlement_state unknown_effect",
+            "attempt_id",
+        ),
+        AuxiliaryTable.INBOX_RECEIPT: _spec(
+            "receipt_id attempt_id envelope_digest envelope_json lifecycle created_at",
+            "receipt_id attempt_id envelope_digest envelope_json",
+            "receipt_id",
+            json_columns="envelope_json",
+            auto_created_at=True,
+        ),
+        AuxiliaryTable.SESSION_ATTEMPT_BINDING: _spec(
+            "binding_id intent_id intent_digest project_id mission_id session_id session_revision attempt_id attempt_chain_id attempt_sequence workstation_journal_schema_version workstation_attempt_state fence_id fence_digest coordination_id coordination_digest authorization_id authorization_digest prepared_record_digest created_at",
+            "binding_id intent_id intent_digest project_id mission_id session_id session_revision attempt_id attempt_chain_id attempt_sequence workstation_journal_schema_version workstation_attempt_state fence_id fence_digest coordination_id coordination_digest authorization_id authorization_digest prepared_record_digest",
+            "binding_id",
+            auto_created_at=True,
+        ),
+        AuxiliaryTable.ATTEMPT_EVIDENCE_BINDING: _spec(
+            "binding_id attempt_id result_receipt_id result_digest evidence_id evidence_revision evidence_payload_digest closure_id closure_digest created_at",
+            "binding_id attempt_id result_receipt_id result_digest evidence_id evidence_revision evidence_payload_digest closure_id closure_digest",
+            "binding_id",
+            auto_created_at=True,
+        ),
+    }
+)
+_ROOT3_AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = (
+    MappingProxyType(_root3_auxiliary_specs)
+)
+del _root3_auxiliary_specs
 
 
 @dataclass(frozen=True, slots=True)
@@ -1770,6 +3831,45 @@ class _PreparedAuxiliary:
     table: AuxiliaryTable
     values: Mapping[str, Any]
     row_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CurrentAttemptResultContext:
+    """Store-derived context for one current immutable result-ingress row set."""
+
+    prepared_binding: object
+    attempt_reference_created_at: str
+    observation_sequence: int
+    predecessor_receipt_id: str | None
+    predecessor_receipt_sha256: str | None
+
+    def __post_init__(self) -> None:
+        from .attempt_contract import PreparedAttemptBinding
+
+        if type(self.prepared_binding) is not PreparedAttemptBinding:
+            raise TypeError("current result context requires the exact prepared binding")
+        if (
+            not isinstance(self.attempt_reference_created_at, str)
+            or not self.attempt_reference_created_at
+            or isinstance(self.observation_sequence, bool)
+            or not isinstance(self.observation_sequence, int)
+            or self.observation_sequence < 1
+        ):
+            raise ValueError("current result context identity or sequence is invalid")
+        if self.observation_sequence == 1:
+            if (
+                self.predecessor_receipt_id is not None
+                or self.predecessor_receipt_sha256 is not None
+            ):
+                raise ValueError("first current result receipt cannot name a predecessor")
+        elif (
+            not isinstance(self.predecessor_receipt_id, str)
+            or not self.predecessor_receipt_id
+            or not isinstance(self.predecessor_receipt_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", self.predecessor_receipt_sha256)
+            is None
+        ):
+            raise ValueError("later current result receipt requires its exact predecessor")
 
 
 _ATTEMPT_INGRESS_REPLAY_TABLES = frozenset(
@@ -1815,6 +3915,11 @@ def _prepare_auxiliary_write(
         values[column] = expected
     if spec.auto_created_at and values.get("created_at") is None:
         values["created_at"] = created_at
+    if (
+        write.table is AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION
+        and values.get("updated_at") is None
+    ):
+        values["updated_at"] = created_at
     if spec.auto_project_commit:
         supplied_commit = values.get("project_commit_no")
         if supplied_commit is not None and supplied_commit != project_commit_no:
@@ -2092,26 +4197,33 @@ def _resolve_attempt_ingress_replays(
     family: RevisionCommandFamily,
     command_kind: str,
 ) -> tuple[tuple[_PreparedAuxiliary, ...], frozenset[tuple[AuxiliaryTable, tuple[Any, ...]]]]:
-    """Reuse exact immutable ingress rows during the sealed settlement transition.
+    """Reuse exact immutable Attempt identity rows at later sealed stages.
 
     A result may first be persisted as inactive ingress and later consumed by
     the separately sealed settlement transition.  The outbox, Attempt
     reference, and inbox rows describe that immutable ingress fact; settlement
     is represented by the SessionSettlement row and Mission/Session revisions,
-    not by rewriting those facts.  Only the settlement command may reuse an
-    existing ingress row, and every non-generated column must match exactly.
+    not by rewriting those facts.  Settlement may reuse all ingress rows; a
+    later result receipt may reuse only the exact current Attempt identity.
+    Every non-generated column must match exactly.
     """
 
-    if (
-        family is not RevisionCommandFamily.ATTEMPT
-        or command_kind != "attempt_state_transition"
-    ):
+    if family is not RevisionCommandFamily.ATTEMPT:
+        return tuple(prepared), frozenset()
+    reusable_tables = (
+        _ATTEMPT_INGRESS_REPLAY_TABLES
+        if command_kind == "attempt_state_transition"
+        else frozenset({AuxiliaryTable.ATTEMPT_REFERENCE})
+        if command_kind == "persist_attempt_result"
+        else frozenset()
+    )
+    if not reusable_tables:
         return tuple(prepared), frozenset()
 
     resolved: list[_PreparedAuxiliary] = []
     reused: set[tuple[AuxiliaryTable, tuple[Any, ...]]] = set()
     for item in prepared:
-        if item.table not in _ATTEMPT_INGRESS_REPLAY_TABLES:
+        if item.table not in reusable_tables:
             resolved.append(item)
             continue
         spec = _AUXILIARY_SPECS[item.table]
@@ -2161,6 +4273,47 @@ def _resolve_attempt_ingress_replays(
     return tuple(resolved), frozenset(reused)
 
 
+def _resolve_identical_blob_reuses(
+    connection: sqlite3.Connection,
+    prepared: Sequence[_PreparedAuxiliary],
+) -> frozenset[tuple[AuxiliaryTable, tuple[Any, ...]]]:
+    """Treat an exact persisted Blob row as an idempotent content assertion.
+
+    Blob identity is its SHA-256.  Different Evidence revisions may therefore
+    cite the same immutable CAS object.  The complete metadata row must match;
+    otherwise the new command is stale or is attempting to reinterpret an
+    existing content identity.  The original prepared write remains in the
+    sealed command envelope and journal, while the SQL INSERT is omitted.
+    That keeps first execution and command replay byte-identical.
+    """
+
+    reused: set[tuple[AuxiliaryTable, tuple[Any, ...]]] = set()
+    spec = _AUXILIARY_SPECS[AuxiliaryTable.BLOB]
+    columns_sql = ", ".join(spec.columns)
+    for item in prepared:
+        if item.table is not AuxiliaryTable.BLOB:
+            continue
+        primary_key = tuple(item.values[column] for column in spec.primary_key)
+        existing = connection.execute(
+            f"SELECT {columns_sql} FROM blob WHERE sha256 = ?",
+            primary_key,
+        ).fetchone()
+        if existing is None:
+            continue
+        mismatched = tuple(
+            column
+            for column in spec.columns
+            if existing[column] != item.values[column]
+        )
+        if mismatched:
+            raise StaleCommandError(
+                "Blob SHA-256 already exists with different immutable metadata: "
+                + ", ".join(mismatched)
+            )
+        reused.add((AuxiliaryTable.BLOB, primary_key))
+    return frozenset(reused)
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
@@ -2175,6 +4328,77 @@ def _require_text(value: str, label: str) -> str:
 
 def _digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
+
+
+_CONTEXT_INLINE_MEDIA_TYPES = frozenset(
+    {"text/plain", "application/json", "application/x-ndjson"}
+)
+
+
+def _context_blob_delivery_mode(
+    *,
+    media_type: str,
+    encoding: str | None,
+    supported_media_types: frozenset[str],
+    supported_encodings: frozenset[str],
+    binary_encoding_supported: bool,
+    staged_input_supported: bool,
+) -> str | None:
+    """Return the exact policy-permitted delivery mode, or no delivery."""
+
+    media_supported = media_type in supported_media_types or "*/*" in supported_media_types
+    encoding_supported = (
+        binary_encoding_supported
+        if encoding is None
+        else encoding in supported_encodings
+    )
+    if not media_supported or not encoding_supported:
+        return None
+    if media_type.casefold() in _CONTEXT_INLINE_MEDIA_TYPES and encoding == "utf-8":
+        return "inline"
+    if staged_input_supported:
+        return "staged_copy"
+    return None
+
+
+def _historical_session_context_roots(
+    session: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], ...]:
+    """Enumerate Store-owned Candidate/Evidence roots retained by one Session."""
+
+    roots: list[Mapping[str, Any]] = []
+    for reference in session["input_references"]:
+        if reference["kind"] not in {"candidate", "evidence"}:
+            continue
+        roots.append(
+            deep_freeze(
+                {
+                    "kind": str(reference["kind"]),
+                    "identity": str(reference["identity"]),
+                    "revision": int(reference["revision"]),
+                    "digest_sha256": (
+                        str(reference["digest_sha256"])
+                        if reference["kind"] == "evidence"
+                        else None
+                    ),
+                    "reason": "historical_session_input",
+                }
+            )
+        )
+    requirement = session["resolution_requirement_ref"]
+    if requirement is not None:
+        roots.append(
+            deep_freeze(
+                {
+                    "kind": "evidence",
+                    "identity": str(requirement["requirement_evidence_id"]),
+                    "revision": int(requirement["requirement_revision"]),
+                    "digest_sha256": None,
+                    "reason": "historical_session_resolution_requirement",
+                }
+            )
+        )
+    return tuple(roots)
 
 
 def _object_from_json(text: str) -> Mapping[str, Any]:
@@ -2213,6 +4437,13 @@ def _typed_command_source_binding(
 
     if family is RevisionCommandFamily.EVIDENCE:
         from .attempt_contract import AttemptEvidenceBinding
+        from .context_catalog import ComposedContext
+        from .mission_executive import (
+            ContinuationCheckpoint,
+            ExecutiveEpochRecord,
+            FailedExecutiveEpochRecord,
+        )
+        from .mission_evidence import NativeMaterialEvidence
 
         if (
             isinstance(source, tuple)
@@ -2227,6 +4458,62 @@ def _typed_command_source_binding(
                     {
                         "closure_digest": closure.manifest_sha256,
                         "binding_digest": binding.digest_sha256,
+                    }
+                )
+            )
+        if (
+            isinstance(source, tuple)
+            and len(source) == 2
+            and type(source[0]) is ClosureManifest
+            and type(source[1]) in {
+                ExecutiveEpochRecord,
+                ContinuationCheckpoint,
+                FailedExecutiveEpochRecord,
+            }
+        ):
+            closure, record = source
+            closure.verify_issued(for_commit=True)
+            record.verify_issued()
+            return "executive_continuity_closure_record", _digest(
+                canonical_json_bytes(
+                    {
+                        "closure_digest": closure.manifest_sha256,
+                        "record_kind": record.document["kind"],
+                        "record_digest": record.digest_sha256,
+                    }
+                )
+            )
+        if (
+            isinstance(source, tuple)
+            and len(source) == 2
+            and type(source[0]) is ClosureManifest
+            and type(source[1]) is NativeMaterialEvidence
+        ):
+            closure, record = source
+            closure.verify_issued(for_commit=True)
+            record.verify_issued()
+            return "native_material_closure_record", _digest(
+                canonical_json_bytes(
+                    {
+                        "closure_digest": closure.manifest_sha256,
+                        "record_digest": record.digest_sha256,
+                    }
+                )
+            )
+        if (
+            isinstance(source, tuple)
+            and len(source) == 2
+            and type(source[0]) is ClosureManifest
+            and type(source[1]) is ComposedContext
+        ):
+            closure, record = source
+            closure.verify_issued(for_commit=True)
+            record.verify_issued()
+            return "authored_context_closure_record", _digest(
+                canonical_json_bytes(
+                    {
+                        "closure_digest": closure.manifest_sha256,
+                        "record_digest": record.digest_sha256,
                     }
                 )
             )
@@ -2306,7 +4593,7 @@ def _typed_command_source_binding(
                 not validated_intent.ok
                 or validated_intent.value is None
                 or validated_intent.value.digest_sha256 != source.digest_sha256
-                or source.document.get("schema_version") != 3
+                    or source.document.get("schema_version") not in {3, 4, 5}
             ):
                 raise ValueError(
                     "generic intent command source is not contract-valid"
@@ -2349,100 +4636,223 @@ def _typed_command_source_binding(
             or validated_intent.value.digest_sha256 != intent.digest_sha256
         ):
             raise ValueError("Attempt command intent is not contract-valid")
-        validated_result = validate_attempt_result_envelope(
-            deep_thaw(result.document), repo_root=repo_root, intent=intent
-        )
-        if (
-            not validated_result.ok
-            or validated_result.value is None
-            or validated_result.value.digest_sha256 != result.digest_sha256
+        if result.document.get("termination_observation_contract") == (
+            "wc.research_attempt_termination_observation.v2"
         ):
-            raise ValueError("Attempt command result is not contract-valid")
+            # Current result issuance already performed the live Workstation
+            # observation check.  Persistence can recheck the process-local MR
+            # issuer seal, but must not pretend it can replay that live check
+            # without the adapter-owned value object.
+            result.verify_issued()
+        else:
+            validated_result = validate_attempt_result_envelope(
+                deep_thaw(result.document), repo_root=repo_root, intent=intent
+            )
+            if (
+                not validated_result.ok
+                or validated_result.value is None
+                or validated_result.value.digest_sha256 != result.digest_sha256
+            ):
+                raise ValueError("Attempt command result is not contract-valid")
         return source_kind, source_digest
 
     if family is RevisionCommandFamily.ADMISSION:
-        from .admission_preparation import (
-            AdmissionCasePreparation,
-            AdmissionSimulation,
-            preparation_evidence_refs_are_exact_closure_members,
-            prepare_admission_case,
+        from .admission_contract import (
+            AdmissionCase,
+            AdmissionDecision,
+            AdmissionReview,
+            CanonicalCommitReceipt,
         )
+        from .candidate_contract import CandidateRevision
+        from .mission_model import MissionStateTransitionCertificate, MissionTransitionKind
+        from .mission_semantic_output import VerifiedSessionSemanticOutput
 
-        if type(source) is AdmissionCasePreparation:
-            validated = prepare_admission_case(deep_thaw(source.document))
-            if (
-                not validated.ok
-                or validated.value is None
-                or validated.value.digest_sha256 != source.digest_sha256
-            ):
-                raise ValueError("Admission source is not a validated preparation")
-            return "admission_case_preparation", source.digest_sha256
+        if not isinstance(source, tuple):
+            raise TypeError("Admission commands require one exact composite source")
         if (
-            isinstance(source, tuple)
-            and len(source) in {2, 3}
-            and type(source[0]) is AdmissionCasePreparation
-            and type(source[1]) is AdmissionSimulation
+            len(source) == 4
+            and type(source[0]) is AdmissionCase
+            and type(source[1]) is VerifiedSessionSemanticOutput
+            and type(source[2]) is CandidateRevision
+            and type(source[3]) is WorkspaceCanonicalAuthorityBinding
         ):
-            preparation, simulation = source[:2]
-            if not simulation.verify_issued():
-                raise ValueError("Admission simulation was not issued by the simulator")
-            validated = prepare_admission_case(deep_thaw(preparation.document))
-            if (
-                not validated.ok
-                or validated.value is None
-                or validated.value.digest_sha256 != preparation.digest_sha256
-            ):
-                raise ValueError("Admission source is not a validated preparation")
-            if len(source) == 3 and type(source[2]) is not VerifiedEvidenceClosureBundle:
-                raise TypeError(
-                    "Admission Evidence source must be a store-issued verified closure bundle"
+            case, output, candidate, authority_binding = source
+            if not case.verify_issued():
+                raise ValueError("Admission Case source is not issuer-sealed")
+            output.verify_issued()
+            if not candidate.verify_issued():
+                raise ValueError("Admission Case Candidate is not issuer-sealed")
+            authority_binding.verify_issued()
+            return "admission_case_verified_output", _digest(
+                canonical_json_bytes(
+                    {
+                        "case": case.digest_sha256,
+                        "output": output.value.digest_sha256,
+                        "candidate": candidate.digest_sha256,
+                        "canonical_authority": authority_binding.digest_sha256,
+                    }
                 )
-            if len(source) == 3:
-                source[2].verify_issued()
-            if preparation.document["case_id"] != simulation.case_id:
-                raise ValueError("Admission preparation and simulation case IDs differ")
-            if len(source) == 3 and not preparation_evidence_refs_are_exact_closure_members(
-                preparation, source[2].manifest
+            )
+        if (
+            len(source) == 4
+            and type(source[0]) is AdmissionReview
+            and type(source[1]) is VerifiedSessionSemanticOutput
+            and type(source[2]) is CandidateRevision
+            and type(source[3]) is AdmissionCase
+        ):
+            review, output, candidate, case = source
+            if not review.verify_issued() or not case.verify_issued():
+                raise ValueError("Admission Review source is not issuer-sealed")
+            output.verify_issued()
+            if not candidate.verify_issued():
+                raise ValueError("Admission Review Candidate is not issuer-sealed")
+            return "admission_review_verified_output", _digest(
+                canonical_json_bytes(
+                    {
+                        "review": review.digest_sha256,
+                        "output": output.value.digest_sha256,
+                        "candidate": candidate.digest_sha256,
+                        "case": case.digest_sha256,
+                    }
+                )
+            )
+        if (
+            len(source) == 6
+            and type(source[0]) is AdmissionDecision
+            and type(source[1]) is VerifiedSessionSemanticOutput
+            and type(source[2]) is CandidateRevision
+            and type(source[3]) is AdmissionCase
+            and isinstance(source[4], tuple)
+            and all(type(item) is AdmissionReview for item in source[4])
+            and (source[5] is None or type(source[5]) is CandidateA1StoreBinding)
+        ):
+            decision, output, candidate, case, reviews, a1_binding = source
+            if not decision.verify_issued() or not case.verify_issued() or any(
+                not review.verify_issued() for review in reviews
+            ):
+                raise ValueError("Admission Decision source is not issuer-sealed")
+            output.verify_issued()
+            if not candidate.verify_issued():
+                raise ValueError("Admission Decision Candidate is not issuer-sealed")
+            if a1_binding is not None:
+                a1_binding.verify_issued()
+            return "admission_decision_verified_output", _digest(
+                canonical_json_bytes(
+                    {
+                        "decision": decision.digest_sha256,
+                        "output": output.value.digest_sha256,
+                        "candidate": candidate.digest_sha256,
+                        "case": case.digest_sha256,
+                        "reviews": [item.digest_sha256 for item in reviews],
+                        "open_a1": (
+                            a1_binding.digest_sha256
+                            if a1_binding is not None
+                            else None
+                        ),
+                    }
+                )
+            )
+        if (
+            len(source) == 2
+            and type(source[0]) is AdmissionDecision
+            and type(source[1]) is CandidateA1StoreBinding
+        ):
+            decision, open_binding = source
+            if not decision.verify_issued():
+                raise ValueError("A1 resolution Decision is not issuer-sealed")
+            open_binding.verify_issued()
+            return "admission_decision_open_a1_resolution", _digest(
+                canonical_json_bytes(
+                    {
+                        "decision": decision.digest_sha256,
+                        "open_a1": open_binding.digest_sha256,
+                    }
+                )
+            )
+        if (
+            len(source) == 4
+            and type(source[0]) is AdmissionDecision
+            and type(source[1]) is bytes
+            and type(source[2]) is MissionStateTransitionCertificate
+            and type(source[3]) is WorkspaceCanonicalAuthorityBinding
+        ):
+            decision, successor_bytes, close_certificate, authority_binding = source
+            if not decision.verify_issued():
+                raise ValueError("canonical intent Decision is not issuer-sealed")
+            close_certificate.verify_issued()
+            authority_binding.verify_issued()
+            if close_certificate.transition_kind is not MissionTransitionKind.CLOSE_MISSION:
+                raise ValueError("canonical intent requires an exact close-Mission transition")
+            return "admission_canonical_intent", _digest(
+                canonical_json_bytes(
+                    {
+                        "decision": decision.digest_sha256,
+                        "successor": _digest(successor_bytes),
+                        "mission_close": close_certificate.transition_sha256,
+                        "canonical_authority": authority_binding.digest_sha256,
+                    }
+                )
+            )
+        if (
+            len(source) == 4
+            and type(source[0]) is AdmissionDecision
+            and type(source[1]) is CanonicalCommitReceipt
+            and type(source[2]) is MissionStateTransitionCertificate
+            and type(source[3]) is AdmissionCanonicalTransactionRecord
+        ):
+            decision, receipt, close_certificate, transaction = source
+            if not decision.verify_issued():
+                raise ValueError("canonical completion Decision is not issuer-sealed")
+            close_certificate.verify_issued()
+            transaction.verify_issued()
+            if close_certificate.transition_kind is not MissionTransitionKind.CLOSE_MISSION:
+                raise ValueError("canonical completion requires close-Mission authority")
+            if transaction.lifecycle != "pending":
+                raise ValueError("canonical receipt source requires a pending transaction")
+            return "admission_canonical_receipt", _digest(
+                canonical_json_bytes(
+                    {
+                        "decision": decision.digest_sha256,
+                        "receipt": receipt.digest_sha256,
+                        "mission_close": close_certificate.transition_sha256,
+                        "transaction": transaction.digest_sha256,
+                    }
+                )
+            )
+        if (
+            len(source) == 5
+            and type(source[0]) is AdmissionDecision
+            and type(source[1]) is CanonicalCommitReceipt
+            and type(source[2]) is MissionStateTransitionCertificate
+            and type(source[3]) is AdmissionCanonicalTransactionRecord
+            and isinstance(source[4], Mapping)
+        ):
+            decision, receipt, close_certificate, transaction, post_authority = source
+            if not decision.verify_issued():
+                raise ValueError("canonical rebind Decision is not issuer-sealed")
+            close_certificate.verify_issued()
+            transaction.verify_issued()
+            if (
+                close_certificate.transition_kind is not MissionTransitionKind.CLOSE_MISSION
+                or transaction.lifecycle != "applied"
             ):
                 raise ValueError(
-                    "Admission preparation Evidence references are not exact closure members"
+                    "canonical rebind requires an applied transaction and close-Mission authority"
                 )
-            return (
-                (
-                    "admission_preparation_simulation_and_closure"
-                    if len(source) == 3
-                    else "admission_preparation_and_simulation"
-                ),
-                _digest(
-                    canonical_json_bytes(
-                        {
-                            "preparation_sha256": preparation.digest_sha256,
-                            "simulation": {
-                                "case_id": simulation.case_id,
-                                "before_sha256": simulation.before_sha256,
-                                "after_sha256": simulation.after_sha256,
-                                "changed_pointers": simulation.changed_pointers,
-                                "expected_post_state_sha256": (
-                                    simulation.expected_post_state_sha256
-                                ),
-                                "adapter_sha256": simulation.simulation_adapter_sha256,
-                                "canonical_write_performed": (
-                                    simulation.canonical_write_performed
-                                ),
-                                "mathematical_effect": simulation.mathematical_effect,
-                            },
-                            "closure_sha256": (
-                                source[2].manifest.manifest_sha256
-                                if len(source) == 3
-                                else None
-                            ),
-                        }
-                    )
-                ),
+            return "admission_canonical_rebind", _digest(
+                canonical_json_bytes(
+                    {
+                        "decision": decision.digest_sha256,
+                        "receipt": receipt.digest_sha256,
+                        "mission_close": close_certificate.transition_sha256,
+                        "transaction": transaction.digest_sha256,
+                        "post_canonical_authority": canonical_payload(
+                            post_authority
+                        ).sha256,
+                    }
+                )
             )
-        raise TypeError(
-            "Admission commands require an exact preparation or preparation/simulation tuple"
-        )
+        raise TypeError("Admission composite source shape is unsupported")
 
     if family is RevisionCommandFamily.OPERATOR:
         from .workspace_commands import (
@@ -2539,11 +4949,24 @@ def _validate_family_scope(
         raise ValueError(
             f"{command_kind!r} is not a closed {family.value} command kind"
         )
+    allowed_identity_kinds = _FAMILY_IDENTITY_KINDS[family]
+    if (
+        family is RevisionCommandFamily.ADMISSION
+        and command_kind == "complete_admission_canonical_rebind"
+    ):
+        allowed_identity_kinds = frozenset(
+            {
+                IdentityKind.MISSION,
+                IdentityKind.BRANCH,
+                IdentityKind.STRATEGY,
+                IdentityKind.SESSION,
+            }
+        )
     forbidden_identities = sorted(
         {
             write.object_id.kind.value
             for write in writes
-            if write.object_id.kind not in _FAMILY_IDENTITY_KINDS[family]
+            if write.object_id.kind not in allowed_identity_kinds
         }
     )
     if forbidden_identities:
@@ -2571,11 +4994,16 @@ def _validate_family_scope(
         and command_kind
         in {
             "commit_verified_evidence_bundle",
+            "commit_executive_continuity_revision",
             "commit_verified_attempt_evidence_binding",
+            "commit_authored_context_evidence",
         }
         and source_kind
         not in {
             "evidence_closure_manifest",
+            "executive_continuity_closure_record",
+            "native_material_closure_record",
+            "authored_context_closure_record",
             "attempt_evidence_closure_binding",
         }
     ):
@@ -2594,6 +5022,30 @@ def _validate_family_scope(
         and source_kind != "evidence_closure_manifest"
     ):
         raise ValueError("verified Evidence commit requires a ClosureManifest source")
+    if (
+        family is RevisionCommandFamily.EVIDENCE
+        and command_kind == "commit_executive_continuity_revision"
+        and source_kind != "executive_continuity_closure_record"
+    ):
+        raise ValueError(
+            "Executive continuity commit requires its issued record and closure"
+        )
+    if (
+        family is RevisionCommandFamily.EVIDENCE
+        and command_kind == "commit_native_material_evidence"
+        and source_kind != "native_material_closure_record"
+    ):
+        raise ValueError(
+            "native material commit requires its issued record and closure"
+        )
+    if (
+        family is RevisionCommandFamily.EVIDENCE
+        and command_kind == "commit_authored_context_evidence"
+        and source_kind != "authored_context_closure_record"
+    ):
+        raise ValueError(
+            "authored Context commit requires its issued record and closure"
+        )
     if (
         family is RevisionCommandFamily.EVIDENCE
         and command_kind == "commit_evidence_security_disposition"
@@ -2620,7 +5072,6 @@ def _validate_family_scope(
                 AuxiliaryTable.HOLD,
             },
             "acknowledge_alert": {AuxiliaryTable.ALERT_ACKNOWLEDGEMENT},
-            "resolve_a1_hold": {AuxiliaryTable.HOLD_RESOLUTION},
             "resolve_a2_hold": {AuxiliaryTable.HOLD_RESOLUTION},
             "resolve_b_hold": {AuxiliaryTable.HOLD_RESOLUTION},
         }.get(command_kind, set())
@@ -2628,14 +5079,55 @@ def _validate_family_scope(
             raise ValueError(
                 "operator persistence rows exceed the exact command lifecycle boundary"
             )
-    if (
-        family is RevisionCommandFamily.ADMISSION
-        and command_kind == "persist_admission_preparation_only"
-        and source_kind != "admission_preparation_simulation_and_closure"
-    ):
-        raise ValueError(
-            "Admission persistence requires preparation, issued simulation, and Evidence closure"
+    if family is RevisionCommandFamily.ADMISSION:
+        expected_source_kind = {
+            "persist_admission_case": "admission_case_verified_output",
+            "persist_admission_review": "admission_review_verified_output",
+            "persist_admission_decision": "admission_decision_verified_output",
+            "resolve_candidate_a1_from_admission_decision": (
+                "admission_decision_open_a1_resolution"
+            ),
+            "persist_admission_canonical_intent": "admission_canonical_intent",
+            "persist_admission_canonical_receipt": "admission_canonical_receipt",
+            "complete_admission_canonical_rebind": "admission_canonical_rebind",
+        }[command_kind]
+        expected_table = {
+            "persist_admission_case": AuxiliaryTable.ADMISSION_CASE,
+            "persist_admission_review": AuxiliaryTable.ADMISSION_REVIEW,
+            "persist_admission_decision": AuxiliaryTable.ADMISSION_DECISION,
+            "resolve_candidate_a1_from_admission_decision": (
+                AuxiliaryTable.HOLD_RESOLUTION
+            ),
+            "persist_admission_canonical_intent": (
+                AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION
+            ),
+            "persist_admission_canonical_receipt": (
+                AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION
+            ),
+            "complete_admission_canonical_rebind": (
+                AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION
+            ),
+        }[command_kind]
+        if source_kind != expected_source_kind:
+            raise ValueError(
+                f"{command_kind} requires source kind {expected_source_kind}"
+            )
+        writes_forbidden = (
+            command_kind != "complete_admission_canonical_rebind" and bool(writes)
         )
+        if (
+            writes_forbidden
+            or evidence_head_advances
+            or len(auxiliary_writes) != 1
+            or auxiliary_writes[0].table is not expected_table
+        ):
+            raise ValueError(
+                f"{command_kind} exceeds its exact {expected_table.value} lifecycle boundary"
+            )
+        if command_kind == "complete_admission_canonical_rebind" and not writes:
+            raise ValueError(
+                "canonical rebind must persist the exact Mission close transition"
+            )
     if family is RevisionCommandFamily.ATTEMPT:
         required_source_kind = {
             "persist_inactive_attempt_result": "session_intent_and_attempt_result",
@@ -2651,7 +5143,9 @@ def _validate_family_scope(
         exact_tables = {
             "persist_session_execution_intent": {AuxiliaryTable.OUTBOX_INTENT},
             "persist_prepared_attempt_binding": {
-                AuxiliaryTable.SESSION_ATTEMPT_BINDING
+                AuxiliaryTable.SESSION_ATTEMPT_ALLOCATION,
+                AuxiliaryTable.SESSION_ATTEMPT_BINDING,
+                AuxiliaryTable.PREPARED_ATTEMPT_RECEIPT,
             },
             "persist_attempt_result": {
                 AuxiliaryTable.INBOX_RECEIPT,
@@ -2736,6 +5230,13 @@ def _validate_typed_source_command_binding(
             raise ValueError("Mission command request does not bind its MissionBundle")
     elif family is RevisionCommandFamily.EVIDENCE:
         from .attempt_contract import AttemptEvidenceBinding
+        from .context_catalog import ComposedContext
+        from .mission_executive import (
+            ContinuationCheckpoint,
+            ExecutiveEpochRecord,
+            FailedExecutiveEpochRecord,
+        )
+        from .mission_evidence import NativeMaterialEvidence
 
         if (
             isinstance(source, tuple)
@@ -2751,6 +5252,98 @@ def _validate_typed_source_command_binding(
             }:
                 raise ValueError(
                     "Attempt Evidence command does not bind its exact closure and binding"
+                )
+        elif (
+            isinstance(source, tuple)
+            and len(source) == 2
+            and type(source[0]) is ClosureManifest
+            and type(source[1]) in {
+                ExecutiveEpochRecord,
+                ContinuationCheckpoint,
+                FailedExecutiveEpochRecord,
+            }
+        ):
+            closure, record = source
+            root_members = tuple(
+                member
+                for member in closure.members
+                if member.kind == "evidence"
+                and member.member_id == closure.root.target_id
+                and member.revision == closure.root.target_revision
+            )
+            if len(root_members) != 1:
+                raise ValueError(
+                    "Executive continuity closure has no singular Evidence root member"
+                )
+            expected_request = {
+                "closure_id": closure.closure_id,
+                "closure_digest": closure.manifest_sha256,
+                "evidence_id": record.document["continuity_evidence_id"],
+                "evidence_revision": record.document["continuity_revision"],
+                "evidence_payload_digest": root_members[0].payload_sha256,
+                "executive_record_kind": record.document["kind"],
+                "executive_record_sha256": record.digest_sha256,
+            }
+            if request != expected_request:
+                raise ValueError(
+                    "Executive continuity command does not bind its record and closure"
+                )
+        elif (
+            isinstance(source, tuple)
+            and len(source) == 2
+            and type(source[0]) is ClosureManifest
+            and type(source[1]) is NativeMaterialEvidence
+        ):
+            closure, record = source
+            root_members = tuple(
+                member
+                for member in closure.members
+                if member.kind == "evidence"
+                and member.member_id == closure.root.target_id
+                and member.revision == closure.root.target_revision
+            )
+            if len(root_members) != 1 or request != {
+                "closure_id": closure.closure_id,
+                "closure_digest": closure.manifest_sha256,
+                "evidence_id": record.document["evidence_id"],
+                "evidence_revision": record.document["evidence_revision"],
+                "evidence_payload_digest": (
+                    root_members[0].payload_sha256 if root_members else None
+                ),
+                "native_material_record_sha256": record.digest_sha256,
+            }:
+                raise ValueError(
+                    "native material command does not bind its record and closure"
+                )
+        elif (
+            isinstance(source, tuple)
+            and len(source) == 2
+            and type(source[0]) is ClosureManifest
+            and type(source[1]) is ComposedContext
+        ):
+            closure, record = source
+            root_members = tuple(
+                member
+                for member in closure.members
+                if member.kind == "evidence"
+                and member.member_id == closure.root.target_id
+                and member.revision == closure.root.target_revision
+            )
+            expected_evidence_id = (
+                f"context-evidence:{record.assignment.document['assignment_id']}"
+            )
+            if len(root_members) != 1 or request != {
+                "closure_id": closure.closure_id,
+                "closure_digest": closure.manifest_sha256,
+                "evidence_id": expected_evidence_id,
+                "evidence_revision": 1,
+                "evidence_payload_digest": (
+                    root_members[0].payload_sha256 if root_members else None
+                ),
+                "authored_context_record_sha256": record.digest_sha256,
+            }:
+                raise ValueError(
+                    "authored Context command does not bind its record and closure"
                 )
         elif type(source) is ClosureManifest:
             if request.get("closure_id") != source.closure_id:
@@ -2817,20 +5410,109 @@ def _validate_typed_source_command_binding(
         ):
             raise ValueError("Attempt command request does not bind its exact envelopes")
     elif family is RevisionCommandFamily.ADMISSION:
-        preparation = source[0] if isinstance(source, tuple) else source
-        if request.get("case_digest") != preparation.digest_sha256:
-            raise ValueError("Admission command request does not bind its preparation")
-        if isinstance(source, tuple) and len(source) == 3:
-            closure_bundle = source[2]
+        document = source[0]
+        if command_kind == "persist_admission_case":
+            expected_request = {
+                "case_id": document.document["case_id"],
+                "case_digest": document.digest_sha256,
+                "output_digest": source[1].value.digest_sha256,
+                "candidate_digest": source[2].digest_sha256,
+                "canonical_authority_binding_digest": source[3].digest_sha256,
+            }
+        elif command_kind == "persist_admission_review":
+            expected_request = {
+                "review_id": document.document["review_id"],
+                "review_digest": document.digest_sha256,
+                "output_digest": source[1].value.digest_sha256,
+                "case_digest": source[3].digest_sha256,
+                "candidate_digest": source[2].digest_sha256,
+            }
+        elif command_kind == "persist_admission_decision":
+            expected_request = {
+                "decision_id": document.document["decision_id"],
+                "decision_digest": document.digest_sha256,
+                "output_digest": source[1].value.digest_sha256,
+                "case_digest": source[3].digest_sha256,
+                "review_digests": [item.digest_sha256 for item in source[4]],
+                "candidate_digest": source[2].digest_sha256,
+                "open_a1_binding_digest": (
+                    source[5].digest_sha256 if source[5] is not None else None
+                ),
+            }
+        elif command_kind == "resolve_candidate_a1_from_admission_decision":
+            expected_request = {
+                "decision_id": document.document["decision_id"],
+                "decision_digest": document.digest_sha256,
+                "open_a1_binding_digest": source[1].digest_sha256,
+                "hold_id": source[1].hold_id,
+            }
             if (
-                closure_bundle.project_id != project_id
-                or closure_bundle.root_identity != root_identity
-                or closure_bundle.project_commit != expected_project_commit
-                or closure_bundle.project_root_digest != expected_root_digest
+                source[1].project_id != project_id
+                or source[1].root_identity != root_identity
+                or source[1].canonical_authority_digest
+                != expected_canonical_authority_digest
             ):
                 raise ValueError(
-                    "Admission closure bundle is stale or belongs to another workspace"
+                    "Admission A1 binding is stale or belongs to another workspace"
                 )
+        elif command_kind == "persist_admission_canonical_intent":
+            decision, successor_bytes, close_certificate, authority_binding = source
+            expected_request = {
+                "transaction_id": f"canonical-txn:{decision.digest_sha256}",
+                "decision_id": decision.document["decision_id"],
+                "decision_digest": decision.digest_sha256,
+                "successor_digest": _digest(successor_bytes),
+                "mission_close_transition_digest": (
+                    close_certificate.transition_sha256
+                ),
+                "canonical_authority_binding_digest": (
+                    authority_binding.digest_sha256
+                ),
+            }
+            if (
+                authority_binding.project_id != project_id
+                or authority_binding.root_identity != root_identity
+                or authority_binding.project_commit != expected_project_commit
+                or authority_binding.root_digest != expected_root_digest
+                or authority_binding.authority_digest
+                != expected_canonical_authority_digest
+            ):
+                raise ValueError(
+                    "canonical intent authority binding is stale or belongs to another workspace"
+                )
+        else:
+            decision, receipt, close_certificate, transaction = source[:4]
+            expected_request = {
+                "transaction_id": transaction.transaction_id,
+                "decision_id": decision.document["decision_id"],
+                "decision_digest": decision.digest_sha256,
+                "receipt_digest": receipt.digest_sha256,
+                "mission_close_transition_digest": (
+                    close_certificate.transition_sha256
+                ),
+                "prior_transaction_record_digest": transaction.digest_sha256,
+            }
+            if command_kind == "complete_admission_canonical_rebind":
+                expected_request["post_canonical_authority_digest"] = (
+                    canonical_payload(source[4]).sha256
+                )
+            if (
+                transaction.project_id != project_id
+                or transaction.root_identity != root_identity
+                or transaction.project_commit != expected_project_commit
+                or transaction.root_digest != expected_root_digest
+                or transaction.canonical_authority_digest
+                != expected_canonical_authority_digest
+            ):
+                raise ValueError(
+                    "canonical completion transaction record is stale"
+                )
+        if canonical_payload(request).sha256 != canonical_payload(
+            expected_request
+        ).sha256:
+            raise ValueError(
+                "Admission command request does not bind its exact typed source"
+            )
     elif family is RevisionCommandFamily.OPERATOR:
         from .workspace_commands import AlertBundle
 
@@ -3074,10 +5756,22 @@ def _research_control_context_record(
     bound_heads: dict[str, Any] = {
         "canonical_baseline_sha256": context["canonical_baseline_sha256"],
         "mission_revision": context["mission_revision"],
+        "context_revision": context["revision"],
+        "context_manifest_sha256": context["context_manifest_sha256"],
+        "context_packet_sha256": context["context_packet"]["sha256"],
+        "context_renderer_contract_version": context["context_packet"][
+            "renderer_contract_version"
+        ],
     }
     current_heads: dict[str, Any] = {
         "canonical_baseline_sha256": current_canonical_baseline_sha256,
         "mission_revision": mission["revision"],
+        "context_revision": session["context_revision"],
+        "context_manifest_sha256": session["context_manifest_sha256"],
+        "context_packet_sha256": session["context_packet_sha256"],
+        "context_renderer_contract_version": (
+            CONTEXT_RENDERER_CONTRACT_VERSION
+        ),
     }
     if session["topology"] == "branch_work":
         branch = branch_by_id.get(str(session["branch_id"]))
@@ -3207,6 +5901,7 @@ def _validated_purported_complete_evidence(
     connection: sqlite3.Connection,
     *,
     evidence_id: str,
+    auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
 ) -> dict[str, Any]:
     """Reconstruct one exact verified purported-complete Evidence binding.
 
@@ -3323,8 +6018,7 @@ def _validated_purported_complete_evidence(
         )
 
     closure_row = connection.execute(
-        "SELECT root_kind, root_digest, members_json, contract_json "
-        "FROM closure_manifest WHERE closure_id = ?",
+        "SELECT * FROM closure_manifest WHERE closure_id = ?",
         (route_ids.closure_id,),
     ).fetchone()
     if closure_row is None:
@@ -3377,15 +6071,14 @@ def _validated_purported_complete_evidence(
         raise WorkspaceIntegrityError(
             "purported-complete-route closure differs from Evidence or artifact"
         )
-    metadata = connection.execute(
-        "SELECT canonical_authority_digest FROM workspace_metadata WHERE singleton = 1"
-    ).fetchone()
-    if metadata is None or (
-        canonical_payload(manifest.canonical_pre_state).sha256
-        != str(metadata["canonical_authority_digest"])
-    ):
+    origin = _validated_persisted_closure_authority_at_write(
+        connection,
+        closure_id=route_ids.closure_id,
+        auxiliary_specs=auxiliary_specs,
+    )
+    if origin.closure_digest != manifest.manifest_sha256:
         raise WorkspaceIntegrityError(
-            "purported-complete-route closure has stale canonical pre-state"
+            "purported-complete-route closure has no exact authority-at-write"
         )
     return {
         "package_sha256": package_sha256,
@@ -3396,6 +6089,485 @@ def _validated_purported_complete_evidence(
         "claimed_scope": tuple(claimed_scope),
         "closure_manifest_sha256": manifest.manifest_sha256,
     }
+
+
+def _candidate_a1_material(
+    store: "WorkspaceStore",
+    connection: sqlite3.Connection,
+    *,
+    candidate: Mapping[str, Any],
+    candidate_digest: str,
+    metadata: sqlite3.Row,
+    require_open: bool,
+    cas: EvidenceCAS | None = None,
+    auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
+    physical_closure_ids: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    """Reconstruct one exact Candidate artifact -> incumbent A1 chain."""
+
+    matches: list[dict[str, Any]] = []
+    for row in connection.execute(
+        "SELECT h.evidence_id FROM evidence_item_head h "
+        "JOIN evidence_item_revision r ON r.evidence_id = h.evidence_id "
+        "AND r.revision = h.revision "
+        "WHERE r.subtype = 'purported_complete_route' ORDER BY h.evidence_id"
+    ):
+        validated = _validated_purported_complete_evidence(
+            connection,
+            evidence_id=str(row["evidence_id"]),
+            auxiliary_specs=auxiliary_specs,
+        )
+        if (
+            validated["candidate_id"] == candidate["candidate_id"]
+            and validated["artifact_sha256"] == candidate_digest
+        ):
+            matches.append(validated)
+    if len(matches) != 1:
+        raise StaleCommandError(
+            "full-RH Candidate requires one exact purported-complete A1 intake "
+            "whose artifact is the canonical Candidate document"
+        )
+    validated = matches[0]
+    route_ids = validated["route_ids"]
+    alert = connection.execute(
+        "SELECT severity, summary_json FROM alert_event WHERE alert_id = ?",
+        (route_ids.alert_id,),
+    ).fetchone()
+    hold = connection.execute(
+        "SELECT exact_scope_json, lifecycle FROM hold WHERE hold_id = ? "
+        "AND alert_id = ?",
+        (route_ids.hold_id, route_ids.alert_id),
+    ).fetchone()
+    if alert is None or hold is None:
+        raise StaleCommandError(
+            "full-RH Candidate intake has no exact persisted A1 alert and hold"
+        )
+    summary = loads_strict_json_object(str(alert["summary_json"]))
+    scope_value = loads_strict_json(str(hold["exact_scope_json"]))
+    if not isinstance(scope_value, list) or any(
+        not isinstance(item, str) or not item for item in scope_value
+    ):
+        raise WorkspaceIntegrityError("Candidate A1 hold scope is malformed")
+    scope = tuple(scope_value)
+    expected_scope = tuple(
+        sorted(
+            {
+                route_ids.intake_id,
+                route_ids.evidence_id,
+                candidate["candidate_id"],
+                *validated["claimed_scope"],
+            }
+        )
+    )
+    if (
+        str(alert["severity"]) != "A1"
+        or summary
+        != {
+            "summary_code": "candidate_review_required",
+            "trigger_digest": validated["package_sha256"],
+            "closure_digest": validated["closure_manifest_sha256"],
+        }
+        or str(hold["lifecycle"]) != "open"
+        or scope != expected_scope
+    ):
+        raise WorkspaceIntegrityError(
+            "Candidate A1 alert, hold, scope, or closure binding is inconsistent"
+        )
+    physical_digest: str
+    if (
+        physical_closure_ids is None
+        or route_ids.closure_id in physical_closure_ids
+    ):
+        physical = store._load_verified_closure_bundle_from_connection(
+            connection,
+            cas=EvidenceCAS(store.paths) if cas is None else cas,
+            closure_id=route_ids.closure_id,
+            metadata=metadata,
+            auxiliary_specs=auxiliary_specs,
+        )
+        physical_digest = physical.manifest.manifest_sha256
+    else:
+        physical_digest = _validated_persisted_closure_authority_at_write(
+            connection,
+            closure_id=route_ids.closure_id,
+            auxiliary_specs=auxiliary_specs,
+        ).closure_digest
+    if physical_digest != validated["closure_manifest_sha256"]:
+        raise WorkspaceIntegrityError(
+            "Candidate A1 closure failed physical CAS reverification"
+        )
+
+    resolutions = tuple(
+        connection.execute(
+            "SELECT resolution_id, authorization_json, resolution_json "
+            "FROM hold_resolution WHERE hold_id = ? ORDER BY resolution_id",
+            (route_ids.hold_id,),
+        )
+    )
+    if len(resolutions) > 1:
+        raise WorkspaceIntegrityError("Candidate A1 hold has multiple resolutions")
+    if require_open and resolutions:
+        raise StaleCommandError(
+            "Candidate registration requires its exact A1 hold to remain open"
+        )
+    resolution_id: str | None = None
+    resolution_authorization: Mapping[str, Any] | None = None
+    resolution: Mapping[str, Any] | None = None
+    resolution_digest: str | None = None
+    if resolutions:
+        resolution_id = str(resolutions[0]["resolution_id"])
+        resolution_authorization = loads_strict_json_object(
+            str(resolutions[0]["authorization_json"])
+        )
+        resolution = loads_strict_json_object(
+            str(resolutions[0]["resolution_json"])
+        )
+        resolution_digest = _digest(
+            canonical_json_bytes(
+                {
+                    "resolution_id": resolution_id,
+                    "authorization": resolution_authorization,
+                    "resolution": resolution,
+                }
+            )
+        )
+        decision_id = resolution.get("decision_id")
+        decision_digest = resolution.get("decision_digest")
+        decision_row = connection.execute(
+            "SELECT candidate_id, candidate_revision, candidate_digest, "
+            "disposition, document_json, document_digest, "
+            "open_a1_binding_digest FROM admission_decision WHERE decision_id = ?",
+            (decision_id,),
+        ).fetchone()
+        decision_document = (
+            None
+            if decision_row is None
+            else loads_strict_json_object(str(decision_row["document_json"]))
+        )
+        open_binding = (
+            None
+            if decision_document is None
+            else decision_document.get("full_rh_a1_binding")
+        )
+        expected_reason = {
+            "authorize_exact_delta": "authorized_exact_delta",
+            "reject": "rejected_candidate",
+            "blocked": "blocked_candidate",
+        }.get(None if decision_row is None else str(decision_row["disposition"]))
+        open_binding_digest = (
+            None
+            if not isinstance(open_binding, Mapping)
+            else canonical_payload(open_binding).sha256
+        )
+        expected_request = {
+            "decision_id": decision_id,
+            "decision_digest": decision_digest,
+            "open_a1_binding_digest": open_binding_digest,
+            "hold_id": route_ids.hold_id,
+        }
+        if (
+            decision_row is None
+            or decision_document is None
+            or not isinstance(decision_id, str)
+            or not isinstance(decision_digest, str)
+            or canonical_payload(decision_document).sha256
+            != str(decision_row["document_digest"])
+            or str(decision_row["document_digest"]) != decision_digest
+            or str(decision_row["candidate_id"]) != candidate["candidate_id"]
+            or int(decision_row["candidate_revision"]) != candidate["revision"]
+            or str(decision_row["candidate_digest"]) != candidate_digest
+            or decision_document.get("candidate_ref")
+            != {
+                "candidate_id": candidate["candidate_id"],
+                "revision": candidate["revision"],
+                "digest_sha256": candidate_digest,
+            }
+            or open_binding_digest is None
+            or str(decision_row["open_a1_binding_digest"])
+            != open_binding_digest
+            or resolution_id != f"resolution:admission:{decision_digest}"
+            or resolution
+            != {
+                "reason_code": expected_reason,
+                "decision_id": decision_id,
+                "decision_digest": decision_digest,
+                "open_a1_binding_digest": open_binding_digest,
+                "remaining_hold_ids": [],
+            }
+            or resolution_authorization
+            != {
+                "command_request_digest": canonical_payload(
+                    expected_request
+                ).sha256,
+                "principal_id": decision_document.get("admitter", {}).get(
+                    "principal_id"
+                ),
+                "review_context_id": decision_document.get("admitter", {}).get(
+                    "context_id"
+                ),
+                "resolution_authorization_digest": decision_digest,
+            }
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate A1 resolution does not bind its exact persisted Decision"
+            )
+
+    scope_set = set(scope)
+    for row in connection.execute(
+        "SELECT h.hold_id, h.exact_scope_json FROM hold h "
+        "JOIN alert_event e ON e.alert_id = h.alert_id "
+        "WHERE e.severity = 'A2' AND h.lifecycle = 'open' "
+        "AND NOT EXISTS(SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id)"
+    ):
+        a2_scope = _load_canonical_hold_scope(
+            str(row["exact_scope_json"]),
+            label="A2 hold scope",
+        )
+        if scope_set.intersection(a2_scope):
+            raise StaleCommandError(
+                "Candidate A1 binding intersects an unresolved A2 integrity hold"
+            )
+
+    return {
+        "package_digest": validated["package_sha256"],
+        "intake_id": route_ids.intake_id,
+        "evidence_id": route_ids.evidence_id,
+        "evidence_revision": 1,
+        "evidence_payload_digest": validated["evidence_payload_sha256"],
+        "artifact_digest": validated["artifact_sha256"],
+        "closure_id": route_ids.closure_id,
+        "closure_digest": validated["closure_manifest_sha256"],
+        "alert_id": route_ids.alert_id,
+        "hold_id": route_ids.hold_id,
+        "scope": scope,
+        "hold_lifecycle": "resolved" if resolutions else "open",
+        "resolution_id": resolution_id,
+        "resolution_authorization": resolution_authorization,
+        "resolution": resolution,
+        "resolution_digest": resolution_digest,
+    }
+
+
+def _load_canonical_hold_scope(raw_json: str, *, label: str) -> tuple[str, ...]:
+    """Load one exact nonempty, unique, canonically ordered hold scope."""
+
+    try:
+        value = loads_strict_json(raw_json)
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(f"{label} is not strict JSON") from exc
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(
+            not isinstance(item, str) or not item.strip() or item != item.strip()
+            for item in value
+        )
+    ):
+        raise WorkspaceIntegrityError(
+            f"{label} must be a nonempty sequence of nonblank IDs"
+        )
+    scope = tuple(value)
+    if len(scope) != len(set(scope)) or scope != tuple(sorted(scope)):
+        raise WorkspaceIntegrityError(
+            f"{label} must be unique and in canonical sorted order"
+        )
+    return scope
+
+
+def _validate_durable_candidate_document(
+    store: "WorkspaceStore",
+    connection: sqlite3.Connection,
+    *,
+    candidate: Mapping[str, Any],
+    require_open_a1: bool,
+    cas: EvidenceCAS | None = None,
+    auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
+    physical_closure_ids: frozenset[str] | None = None,
+) -> dict[str, Any] | None:
+    """Rebuild Candidate producer/Evidence authority solely from durable state."""
+
+    from .attempt_contract import AttemptEvidenceBinding
+    from .candidate_contract import (
+        candidate_requires_a1,
+        validate_candidate_revision,
+    )
+    from .mission_model import session_plan_digest
+
+    validation = validate_candidate_revision(candidate)
+    if not validation.ok or validation.value is None:
+        assert validation.failure is not None
+        raise WorkspaceIntegrityError(
+            "durable Candidate contract is invalid: "
+            f"{validation.failure.location}: {validation.failure.message}"
+        )
+    candidate_digest = canonical_payload(candidate).sha256
+    author = candidate["author"]
+    source_snapshot = connection.execute(
+        "SELECT bundle_json FROM mission_bundle_snapshot WHERE bundle_digest = ? "
+        "ORDER BY project_commit_no LIMIT 1",
+        (author["mission_bundle_digest"],),
+    ).fetchone()
+    if source_snapshot is None:
+        raise WorkspaceIntegrityError(
+            "Candidate author Mission snapshot is not durably retained"
+        )
+    source_document = loads_strict_json_object(str(source_snapshot["bundle_json"]))
+    sessions = [
+        item
+        for item in source_document["sessions"]
+        if item["session_id"] == candidate["producing_session_id"]
+    ]
+    if len(sessions) != 1:
+        raise WorkspaceIntegrityError("Candidate producing Session is absent")
+    session = sessions[0]
+    if (
+        session["lifecycle"] not in {"active", "held", "closed"}
+        or session["branch_id"] != candidate["branch_id"]
+        or session["mission_id"] != author["mission_id"]
+        or session_plan_digest(session) != author["session_plan_digest"]
+        or session["context_manifest_sha256"]
+        != author["context_manifest_sha256"]
+    ):
+        raise WorkspaceIntegrityError(
+            "Candidate producer does not bind its exact closed Session and Context"
+        )
+    if candidate["revision"] > 1:
+        previous_revision = int(candidate["previous_revision"])
+        frozen_previous = {
+            "candidate_id": candidate["candidate_id"],
+            "revision": previous_revision,
+        }
+        if frozen_previous not in session["candidate_revisions"]:
+            raise WorkspaceIntegrityError(
+                "Candidate revision producer did not freeze its exact predecessor"
+            )
+        previous_row = connection.execute(
+            "SELECT payload_json, payload_digest FROM candidate_revision "
+            "WHERE object_id = ? AND revision = ?",
+            (candidate["candidate_id"], previous_revision),
+        ).fetchone()
+        previous_references = [
+            reference
+            for reference in candidate["genealogy"]
+            if reference["candidate_id"] == candidate["candidate_id"]
+            and reference["revision"] == previous_revision
+        ]
+        if previous_row is None or len(previous_references) != 1:
+            raise WorkspaceIntegrityError(
+                "Candidate revision has no exact durable predecessor genealogy"
+            )
+        previous_document = loads_strict_json_object(
+            str(previous_row["payload_json"])
+        )
+        previous_digest = canonical_payload(previous_document).sha256
+        if (
+            previous_digest != str(previous_row["payload_digest"])
+            or previous_references[0]["digest_sha256"] != previous_digest
+            or previous_document["candidate_id"] != candidate["candidate_id"]
+            or previous_document["revision"] != previous_revision
+            or previous_document["branch_id"] != candidate["branch_id"]
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate revision predecessor bytes, genealogy, or Branch differ"
+            )
+    row = connection.execute(
+        "SELECT binding_id, attempt_id, result_receipt_id, result_digest, "
+        "evidence_id, evidence_revision, evidence_payload_digest, closure_id, "
+        "closure_digest FROM attempt_evidence_binding WHERE attempt_id = ?",
+        (candidate["producing_attempt_id"],),
+    ).fetchone()
+    if row is None:
+        raise StaleCommandError("Candidate producing Attempt has no Evidence binding")
+    binding = AttemptEvidenceBinding(
+        **{key: row[key] for key in row.keys()}
+    )
+    intent_row = connection.execute(
+        "SELECT i.envelope_json FROM session_attempt_binding b "
+        "JOIN outbox_intent i ON i.intent_id = b.intent_id "
+        "WHERE b.attempt_id = ? AND b.session_id = ?",
+        (candidate["producing_attempt_id"], candidate["producing_session_id"]),
+    ).fetchone()
+    if intent_row is None:
+        raise StaleCommandError("Candidate producing Attempt has no durable intent")
+    intent = loads_strict_json_object(str(intent_row["envelope_json"]))
+    output_reference = {
+        "kind": "evidence",
+        "id": binding.evidence_id,
+        "revision": binding.evidence_revision,
+        "digest_sha256": binding.evidence_payload_digest,
+    }
+    if (
+        binding.result_digest != author["result_digest"]
+        or binding.closure_id != candidate["evidence_closure"]["closure_id"]
+        or binding.closure_digest
+        != candidate["evidence_closure"]["closure_digest"]
+        or binding.closure_digest != author["evidence_closure_digest"]
+        or intent.get("context_digest") != author["context_digest"]
+        or output_reference not in candidate["component_evidence_refs"]
+    ):
+        raise WorkspaceIntegrityError(
+            "Candidate producer, intent, output Evidence, or closure binding differs"
+        )
+    _require_exact_attempt_evidence_semantics(
+        connection,
+        binding,
+        auxiliary_specs=auxiliary_specs,
+    )
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("workspace metadata is absent")
+    if physical_closure_ids is None or binding.closure_id in physical_closure_ids:
+        closure_digest = store._load_verified_closure_bundle_from_connection(
+            connection,
+            cas=EvidenceCAS(store.paths) if cas is None else cas,
+            closure_id=binding.closure_id,
+            metadata=metadata,
+            auxiliary_specs=auxiliary_specs,
+        ).manifest.manifest_sha256
+    else:
+        closure_digest = _validated_persisted_closure_authority_at_write(
+            connection,
+            closure_id=binding.closure_id,
+            auxiliary_specs=auxiliary_specs,
+        ).closure_digest
+    if closure_digest != binding.closure_digest:
+        raise WorkspaceIntegrityError("Candidate producing closure is stale")
+    for reference in candidate["component_evidence_refs"]:
+        evidence = connection.execute(
+            "SELECT payload_digest, availability_state, canonical_effect "
+            "FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+            (reference["id"], reference["revision"]),
+        ).fetchone()
+        head = connection.execute(
+            "SELECT revision FROM evidence_item_head WHERE evidence_id = ?",
+            (reference["id"],),
+        ).fetchone()
+        if (
+            evidence is None
+            or head is None
+            or int(head["revision"]) < int(reference["revision"])
+            or evidence["payload_digest"] != reference["digest_sha256"]
+            or evidence["availability_state"] != "verified_available"
+            or evidence["canonical_effect"] != "none"
+        ):
+            raise StaleCommandError(
+                "Candidate component Evidence is absent, stale, or unavailable"
+            )
+    if candidate_requires_a1(candidate):
+        return _candidate_a1_material(
+            store,
+            connection,
+            candidate=candidate,
+            candidate_digest=candidate_digest,
+            metadata=metadata,
+            require_open=require_open_a1,
+            cas=cas,
+            auxiliary_specs=auxiliary_specs,
+            physical_closure_ids=physical_closure_ids,
+        )
+    return None
 
 
 def _research_control_a1_intakes(
@@ -3444,7 +6616,277 @@ def _research_control_a1_intakes(
     return intakes
 
 
+def _admission_output_input_reference(
+    store: "WorkspaceStore",
+    connection: sqlite3.Connection,
+    *,
+    row: sqlite3.Row,
+    table: str,
+    expected_output_kind: str,
+    metadata: sqlite3.Row,
+) -> dict[str, Any]:
+    """Reconstruct one Admission output Evidence input from durable exact truth."""
+
+    document = loads_strict_json_object(str(row["document_json"]))
+    source = loads_strict_json_object(str(row["source_json"]))
+    verified = source.get("verified_output")
+    if (
+        canonical_payload(document).sha256 != str(row["document_digest"])
+        or canonical_payload(source).sha256 != str(row["source_digest"])
+        or source.get("record_kind") != table.removeprefix("admission_")
+        or source.get("canonical_effect") != "none"
+        or source.get("mathematical_effect") != "none"
+        or not isinstance(verified, Mapping)
+        or verified.get("semantic_output_kind") != expected_output_kind
+        or verified.get("evidence_id") != str(row["output_evidence_id"])
+        or verified.get("evidence_revision")
+        != int(row["output_evidence_revision"])
+        or verified.get("evidence_payload_digest")
+        != str(row["output_evidence_digest"])
+        or verified.get("closure_id") != str(row["output_closure_id"])
+        or verified.get("closure_digest") != str(row["output_closure_digest"])
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission output source is absent, stale, or not proof-neutral"
+        )
+    blob_sha256 = verified.get("blob_sha256")
+    blob_byte_length = verified.get("blob_byte_length")
+    if (
+        not isinstance(blob_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", blob_sha256) is None
+        or isinstance(blob_byte_length, bool)
+        or not isinstance(blob_byte_length, int)
+        or blob_byte_length < 0
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission output source has no exact semantic blob binding"
+        )
+    evidence = connection.execute(
+        "SELECT payload_digest, availability_state, canonical_effect FROM "
+        "evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+        (str(row["output_evidence_id"]), int(row["output_evidence_revision"])),
+    ).fetchone()
+    blob = connection.execute(
+        "SELECT b.byte_length FROM evidence_blob eb JOIN blob b "
+        "ON b.sha256 = eb.blob_sha256 WHERE eb.evidence_id = ? "
+        "AND eb.evidence_revision = ? AND eb.blob_sha256 = ?",
+        (
+            str(row["output_evidence_id"]),
+            int(row["output_evidence_revision"]),
+            blob_sha256,
+        ),
+    ).fetchone()
+    closure = store._load_verified_closure_bundle_from_connection(
+        connection,
+        cas=EvidenceCAS(store.paths),
+        closure_id=str(row["output_closure_id"]),
+        metadata=metadata,
+    )
+    if (
+        evidence is None
+        or str(evidence["payload_digest"]) != str(row["output_evidence_digest"])
+        or str(evidence["availability_state"]) != "verified_available"
+        or str(evidence["canonical_effect"]) != "none"
+        or blob is None
+        or int(blob["byte_length"]) != blob_byte_length
+        or closure.manifest.root.target_kind != "evidence"
+        or closure.manifest.root.target_id != str(row["output_evidence_id"])
+        or closure.manifest.root.target_revision
+        != int(row["output_evidence_revision"])
+        or closure.manifest.manifest_sha256
+        != str(row["output_closure_digest"])
+        or blob_sha256 not in closure.manifest.blob_sha256s
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission output Evidence, semantic blob, or closure is stale"
+        )
+    return {
+        "kind": "evidence",
+        "identity": str(row["output_evidence_id"]),
+        "revision": int(row["output_evidence_revision"]),
+        "digest_sha256": str(row["output_evidence_digest"]),
+        "closure_id": str(row["output_closure_id"]),
+        "closure_digest": str(row["output_closure_digest"]),
+        "blob_sha256": blob_sha256,
+        "blob_byte_length": blob_byte_length,
+    }
+
+
+def _research_control_admission_a1_routes(
+    store: "WorkspaceStore",
+    connection: sqlite3.Connection,
+    *,
+    metadata: sqlite3.Row,
+    mission_bundle: object,
+) -> list[dict[str, Any]]:
+    """Project only exact currently open Candidate Admission routes."""
+
+    routes: list[dict[str, Any]] = []
+    for candidate_head in sorted(
+        mission_bundle.document["candidates"],
+        key=lambda item: (str(item["candidate_id"]), int(item["revision"])),
+    ):
+        candidate_id = str(candidate_head["candidate_id"])
+        candidate_revision = int(candidate_head["revision"])
+        row = connection.execute(
+            "SELECT payload_json, payload_digest FROM candidate_revision "
+            "WHERE object_id = ? AND revision = ?",
+            (candidate_id, candidate_revision),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceIntegrityError(
+                "current Mission Candidate is absent from durable Store truth"
+            )
+        candidate = loads_strict_json_object(str(row["payload_json"]))
+        candidate_digest = str(row["payload_digest"])
+        if canonical_payload(candidate).sha256 != candidate_digest:
+            raise WorkspaceIntegrityError("current Candidate payload digest is stale")
+        a1_material = _validate_durable_candidate_document(
+            store,
+            connection,
+            candidate=candidate,
+            require_open_a1=False,
+        )
+        if a1_material is None:
+            continue
+        sealed_a1 = _issue_candidate_a1_store_binding(
+            project_id=str(metadata["project_id"]),
+            root_identity=store.paths.root_identity,
+            project_commit=int(metadata["current_project_commit"]),
+            root_digest=str(metadata["current_root_digest"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            candidate_id=candidate_id,
+            candidate_revision=candidate_revision,
+            candidate_digest=candidate_digest,
+            **a1_material,
+        )
+        if sealed_a1.resolution_id is not None:
+            continue
+        case_rows = list(
+            connection.execute(
+                "SELECT * FROM admission_case WHERE candidate_id = ? "
+                "AND candidate_revision = ? AND candidate_digest = ? "
+                "ORDER BY case_id",
+                (candidate_id, candidate_revision, candidate_digest),
+            )
+        )
+        if len(case_rows) > 1:
+            raise WorkspaceIntegrityError(
+                "one open Candidate has multiple persisted Admission Cases"
+            )
+        case_id: str | None = None
+        case_input: Mapping[str, Any] | None = None
+        declared_roles: list[str] = []
+        review_inputs: list[dict[str, Any]] = []
+        if case_rows:
+            case_row = case_rows[0]
+            case_id = str(case_row["case_id"])
+            case_document = loads_strict_json_object(str(case_row["document_json"]))
+            declared = case_document.get("declared_review_roles")
+            if (
+                not isinstance(declared, list)
+                or any(not isinstance(item, str) or not item for item in declared)
+                or len(declared) != len(set(declared))
+            ):
+                raise WorkspaceIntegrityError(
+                    "Admission Case declared-review-role set is invalid"
+                )
+            declared_roles = list(declared)
+            case_input = _admission_output_input_reference(
+                store,
+                connection,
+                row=case_row,
+                table="admission_case",
+                expected_output_kind="research_admission_case_outcome",
+                metadata=metadata,
+            )
+            for review_row in connection.execute(
+                "SELECT * FROM admission_review WHERE case_id = ? "
+                "ORDER BY review_id",
+                (case_id,),
+            ):
+                if (
+                    str(review_row["candidate_id"]) != candidate_id
+                    or int(review_row["candidate_revision"]) != candidate_revision
+                    or str(review_row["candidate_digest"]) != candidate_digest
+                    or str(review_row["review_role"]) not in set(declared_roles)
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Admission Review does not converge on its exact Case and Candidate"
+                    )
+                review_inputs.append(
+                    {
+                        "review_id": str(review_row["review_id"]),
+                        "review_role": str(review_row["review_role"]),
+                        "input_reference": _admission_output_input_reference(
+                            store,
+                            connection,
+                            row=review_row,
+                            table="admission_review",
+                            expected_output_kind=(
+                                "research_admission_review_outcome"
+                            ),
+                            metadata=metadata,
+                        ),
+                    }
+                )
+            role_order = {
+                role: index for index, role in enumerate(declared_roles)
+            }
+            review_inputs.sort(
+                key=lambda item: (
+                    role_order[str(item["review_role"])],
+                    str(item["review_id"]),
+                )
+            )
+            if len({item["review_role"] for item in review_inputs}) != len(
+                review_inputs
+            ):
+                raise WorkspaceIntegrityError(
+                    "Admission Review role persistence is ambiguous"
+                )
+        a1_binding_sha256 = canonical_payload(
+            {
+                key: deep_thaw(value)
+                for key, value in a1_material.items()
+                if key
+                in {
+                    "package_digest",
+                    "intake_id",
+                    "evidence_id",
+                    "evidence_revision",
+                    "evidence_payload_digest",
+                    "artifact_digest",
+                    "closure_id",
+                    "closure_digest",
+                    "alert_id",
+                    "hold_id",
+                    "scope",
+                    "hold_lifecycle",
+                }
+            }
+        ).sha256
+        routes.append(
+            {
+                "candidate_input": {
+                    "kind": "candidate",
+                    "identity": candidate_id,
+                    "revision": candidate_revision,
+                },
+                "candidate_digest": candidate_digest,
+                "hold_id": str(a1_material["hold_id"]),
+                "a1_binding_sha256": a1_binding_sha256,
+                "case_id": case_id,
+                "case_input": deep_thaw(case_input),
+                "declared_review_roles": declared_roles,
+                "review_inputs": review_inputs,
+            }
+        )
+    return routes
+
+
 def _research_control_source_document(
+    store: "WorkspaceStore",
     connection: sqlite3.Connection,
     *,
     metadata: sqlite3.Row,
@@ -3547,7 +6989,7 @@ def _research_control_source_document(
         "blocked_read_only",
     }
     return {
-        "schema_version": 1,
+        "schema_version": RESEARCH_CONTROL_SOURCE_SCHEMA_VERSION,
         "kind": "research_control_source_snapshot",
         "authority_class": "non_authoritative",
         "mathematical_effect": "none",
@@ -3619,6 +7061,9 @@ def _research_control_source_document(
                 "bound_requirement_id": _requirement_relation_id(
                     session.get("resolution_requirement_ref")
                 ),
+                "input_references": [
+                    deep_thaw(item) for item in session["input_references"]
+                ],
                 "lifecycle": str(session["lifecycle"]),
             }
             for session in sorted(sessions, key=lambda item: item["session_id"])
@@ -3650,6 +7095,12 @@ def _research_control_source_document(
             if str(item["session_id"]) in session_ids
         ],
         "a1_intakes": _research_control_a1_intakes(connection),
+        "admission_a1_routes": _research_control_admission_a1_routes(
+            store,
+            connection,
+            metadata=metadata,
+            mission_bundle=mission_bundle,
+        ),
         "launch_control": {
             "adapter_state": (
                 "active"
@@ -3853,6 +7304,143 @@ def _stored_reservation_state_projection(
     return MappingProxyType(projected)
 
 
+def _mission_reservation_projection_with_current_store_settlements(
+    connection: sqlite3.Connection,
+    document: Mapping[str, Any],
+) -> Mapping[str, Mapping[str, Any]]:
+    """Overlay only Store-owned contract-7 final accounting onto Mission state."""
+
+    projected = _mission_reservation_state_projection(document)
+    settled_sessions = {
+        str(row["session_id"])
+        for row in connection.execute(
+            "SELECT session_id FROM session_settlement "
+            "WHERE settlement_contract_version = 7"
+        )
+    }
+    if not settled_sessions:
+        return projected
+    return MappingProxyType(
+        {
+            reservation_id: {
+                **deep_thaw(values),
+                "lifecycle": (
+                    "settled"
+                    if values["session_id"] in settled_sessions
+                    else values["lifecycle"]
+                ),
+            }
+            for reservation_id, values in projected.items()
+        }
+    )
+
+
+def _current_authorization_resource_usage_from_store(
+    connection: sqlite3.Connection,
+    mission_bundle: object,
+) -> Mapping[str, Mapping[str, int]]:
+    """Derive current authorization usage from open Mission vectors and v7 charges."""
+
+    from .mission_model import (
+        CURRENT_ATTEMPT_RESOURCE_KINDS,
+        MissionBundle,
+        _session_contract_generation,
+        aggregate_current_authorization_resources,
+    )
+
+    if type(mission_bundle) is not MissionBundle:
+        raise TypeError("current accounting usage requires an exact MissionBundle")
+    document = mission_bundle.document
+    sessions = {
+        str(item["session_id"]): item
+        for index, item in enumerate(document["sessions"])
+        if _session_contract_generation(
+            item,
+            f"mission_bundle.sessions[{index}]",
+        )
+        == "current"
+    }
+    reservations_by_session: dict[str, dict[str, int]] = {}
+    for reservation in document["reservations"]:
+        session_id = str(reservation["session_id"])
+        if session_id not in sessions:
+            continue
+        vector = reservations_by_session.setdefault(session_id, {})
+        resource_kind = str(reservation["resource_kind"])
+        if resource_kind in vector:
+            raise WorkspaceIntegrityError(
+                "current Session has duplicate Mission reservation dimensions"
+            )
+        vector[resource_kind] = int(reservation["amount"])
+
+    final_by_session: dict[str, Mapping[str, int]] = {}
+    for row in connection.execute(
+        "SELECT session_id, charge_basis_json, charge_basis_sha256, "
+        "release_conversion_json, release_conversion_sha256 "
+        "FROM session_settlement WHERE settlement_contract_version = 7 "
+        "ORDER BY session_id"
+    ):
+        session_id = str(row["session_id"])
+        if session_id in final_by_session or session_id not in sessions:
+            raise WorkspaceIntegrityError(
+                "current final accounting crosses or duplicates a Mission Session"
+            )
+        charge_basis = loads_strict_json_object(str(row["charge_basis_json"]))
+        release_conversion = loads_strict_json_object(
+            str(row["release_conversion_json"])
+        )
+        if (
+            _digest(canonical_json_bytes(charge_basis))
+            != str(row["charge_basis_sha256"])
+            or _digest(canonical_json_bytes(release_conversion))
+            != str(row["release_conversion_sha256"])
+            or set(charge_basis) != set(CURRENT_ATTEMPT_RESOURCE_KINDS)
+            or set(release_conversion) != set(CURRENT_ATTEMPT_RESOURCE_KINDS)
+        ):
+            raise WorkspaceIntegrityError(
+                "current final-accounting resource vectors are stale"
+            )
+        final_by_session[session_id] = charge_basis
+
+    open_by_authorization: dict[str, list[Mapping[str, int]]] = {}
+    final_by_authorization: dict[str, list[Mapping[str, int]]] = {}
+    for session_id, session in sessions.items():
+        authorization_id = str(session["authorization_id"])
+        if session["lifecycle"] == "closed" and session_id not in final_by_session:
+            raise WorkspaceIntegrityError(
+                "closed current Session lacks Store-owned contract-7 final accounting"
+            )
+        if session_id in final_by_session:
+            final_by_authorization.setdefault(authorization_id, []).append(
+                final_by_session[session_id]
+            )
+            continue
+        vector = reservations_by_session.get(session_id)
+        if vector is None:
+            raise WorkspaceIntegrityError(
+                "current open Session has no Mission reservation vector"
+            )
+        open_by_authorization.setdefault(authorization_id, []).append(vector)
+
+    result: dict[str, Mapping[str, int]] = {}
+    authorization_ids = {
+        str(item["authorization_id"]) for item in document["authorizations"]
+    }
+    for authorization_id in sorted(authorization_ids):
+        aggregated = aggregate_current_authorization_resources(
+            open_reservations=open_by_authorization.get(authorization_id, ()),
+            final_charge_bases=final_by_authorization.get(authorization_id, ()),
+        )
+        if not aggregated.ok or aggregated.value is None:
+            assert aggregated.failure is not None
+            raise WorkspaceIntegrityError(
+                "current authorization accounting derivation failed: "
+                f"{aggregated.failure.location}: {aggregated.failure.message}"
+            )
+        result[authorization_id] = aggregated.value
+    return deep_freeze(result)
+
+
 def _require_current_mission_bundle_snapshot(
     connection: sqlite3.Connection,
     *,
@@ -3900,8 +7488,11 @@ def _require_current_mission_bundle_snapshot(
         raise StaleCommandError(
             "Mission transition before-state is not the exact current store snapshot"
         )
-    expected_reservations = _mission_reservation_state_projection(
-        loads_strict_json_object(before_json)
+    expected_reservations = (
+        _mission_reservation_projection_with_current_store_settlements(
+            connection,
+            loads_strict_json_object(before_json),
+        )
     )
     stored_reservations = _stored_reservation_state_projection(connection)
     if canonical_payload(expected_reservations).sha256 != canonical_payload(
@@ -3910,6 +7501,266 @@ def _require_current_mission_bundle_snapshot(
         raise StaleCommandError(
             "Mission transition before-state does not match durable Reservation state"
         )
+
+
+def _current_owner_stop_fence(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+) -> tuple[object, tuple[Mapping[str, Any], ...]] | None:
+    """Return the exact current revoked Mission fence, if it stops this root."""
+
+    exists = connection.execute(
+        "SELECT 1 FROM mission_bundle_snapshot LIMIT 1"
+    ).fetchone()
+    if exists is None:
+        return None
+    bundle, _digest_sha256 = _load_current_mission_bundle_snapshot(
+        connection,
+        project_id=project_id,
+    )
+    missions = tuple(bundle.document["missions"])
+    if any(
+        mission["lifecycle"] == "active" and mission["effective"]
+        for mission in missions
+    ):
+        return None
+    revoked = tuple(
+        mission
+        for mission in missions
+        if mission["lifecycle"] == "held"
+        and not mission["effective"]
+        and mission["fence_reason"] == "revoked"
+        and mission["fenced_at"] is not None
+    )
+    return (bundle, revoked) if revoked else None
+
+
+def _reject_semantic_mutation_after_owner_stop(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+) -> None:
+    """Permit exact replay only after an owner-revoked Mission is durable."""
+
+    stopped = _current_owner_stop_fence(
+        connection,
+        project_id=project_id,
+    )
+    if stopped is None:
+        return
+    _bundle, missions = stopped
+    mission_ids = ", ".join(sorted(str(item["mission_id"]) for item in missions))
+    raise StaleCommandError(
+        "durable owner STOP_NOW fence blocks new semantic mutation; "
+        f"exact prior command replay only ({mission_ids})"
+    )
+
+
+def _durable_owner_stop_record(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    command_id: str,
+    actor: str,
+) -> Mapping[str, Any]:
+    """Reconstruct one exact journaled owner stop without reissuing semantics."""
+
+    row = connection.execute(
+        "SELECT r.actor, r.request_digest, r.writer_epoch, r.result_digest, "
+        "r.result_json, r.project_commit_no, j.command_kind, "
+        "j.request_digest AS journal_request_digest, "
+        "j.writer_epoch AS journal_writer_epoch, "
+        "j.changed_heads_json, j.auxiliary_writes_digest, "
+        "j.evidence_head_advances_digest, "
+        "j.digest_sha256 AS transition_digest, "
+        "p.command_id AS project_command_id, p.root_digest "
+        "FROM command_result r "
+        "JOIN transition_journal j ON j.command_id = r.command_id "
+        "JOIN project_commit p ON p.commit_no = r.project_commit_no "
+        "WHERE r.command_id = ?",
+        (command_id,),
+    ).fetchone()
+    if row is None:
+        raise StaleCommandError("owner stop command is not durably fenced")
+    if str(row["actor"]) != actor:
+        raise CommandConflictError(
+            "owner stop command ID belongs to another complete envelope"
+        )
+    result_json = str(row["result_json"])
+    result = loads_strict_json_object(result_json)
+    if (
+        _digest(result_json.encode("utf-8")) != str(row["result_digest"])
+        or str(row["request_digest"]) != str(row["journal_request_digest"])
+        or int(row["writer_epoch"]) != int(row["journal_writer_epoch"])
+        or str(row["project_command_id"]) != command_id
+        or str(row["command_kind"]) != "mission_state_transition"
+        or set(result)
+        != {
+            "auxiliary_write_count",
+            "auxiliary_writes_digest",
+            "canonical_effect",
+            "changed_heads",
+            "evidence_head_advances_digest",
+            "project_commit",
+            "result",
+            "root_digest",
+            "transition_digest",
+        }
+        or result["result"]
+        != {
+            "accepted": True,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+            "stage": "mission_state_transition",
+            "strategy_effect": "none",
+        }
+        or result["canonical_effect"] != "none"
+        or isinstance(result["auxiliary_write_count"], bool)
+        or not isinstance(result["auxiliary_write_count"], int)
+        or result["auxiliary_write_count"] < 0
+        or result["auxiliary_writes_digest"]
+        != str(row["auxiliary_writes_digest"])
+        or result["evidence_head_advances_digest"]
+        != str(row["evidence_head_advances_digest"])
+        or result["project_commit"] != int(row["project_commit_no"])
+        or result["root_digest"] != str(row["root_digest"])
+        or result["transition_digest"] != str(row["transition_digest"])
+        or canonical_json_bytes(result["changed_heads"])
+        != str(row["changed_heads_json"]).encode("utf-8")
+    ):
+        raise WorkspaceIntegrityError(
+            "durable owner stop command/result/journal binding is invalid"
+        )
+
+    project_commit = int(row["project_commit_no"])
+    after_row = connection.execute(
+        "SELECT project_id, bundle_digest, bundle_json, source_kind "
+        "FROM mission_bundle_snapshot WHERE project_commit_no = ?",
+        (project_commit,),
+    ).fetchone()
+    before_row = connection.execute(
+        "SELECT project_id, bundle_digest, bundle_json, source_kind "
+        "FROM mission_bundle_snapshot WHERE project_commit_no < ? "
+        "ORDER BY project_commit_no DESC LIMIT 1",
+        (project_commit,),
+    ).fetchone()
+    if (
+        before_row is None
+        or after_row is None
+        or str(before_row["project_id"]) != project_id
+        or str(after_row["project_id"]) != project_id
+        or str(after_row["source_kind"])
+        != "mission_state_transition_certificate"
+    ):
+        raise WorkspaceIntegrityError(
+            "owner stop lacks its exact before/after Mission snapshots"
+        )
+    from .mission_model import MissionFenceReason, fence_mission, validate_mission_bundle
+
+    before_validated = validate_mission_bundle(
+        loads_strict_json_object(str(before_row["bundle_json"]))
+    )
+    after_validated = validate_mission_bundle(
+        loads_strict_json_object(str(after_row["bundle_json"]))
+    )
+    if (
+        not before_validated.ok
+        or before_validated.value is None
+        or not after_validated.ok
+        or after_validated.value is None
+        or before_validated.value.digest_sha256
+        != str(before_row["bundle_digest"])
+        or after_validated.value.digest_sha256 != str(after_row["bundle_digest"])
+    ):
+        raise WorkspaceIntegrityError(
+            "owner stop Mission snapshots fail current validation"
+        )
+    before_bundle = before_validated.value
+    after_bundle = after_validated.value
+    before_by_id = {
+        str(item["mission_id"]): item for item in before_bundle.document["missions"]
+    }
+    candidates = tuple(
+        mission
+        for mission in after_bundle.document["missions"]
+        if mission["mission_id"] in before_by_id
+        and before_by_id[str(mission["mission_id"])]["lifecycle"] == "active"
+        and before_by_id[str(mission["mission_id"])]["effective"]
+        and mission["lifecycle"] == "held"
+        and not mission["effective"]
+        and mission["fence_reason"] == MissionFenceReason.REVOKED.value
+        and mission["fenced_at"] is not None
+    )
+    if len(candidates) != 1:
+        raise WorkspaceIntegrityError(
+            "owner stop does not identify exactly one active-to-revoked Mission"
+        )
+    mission = candidates[0]
+    prior = before_by_id[str(mission["mission_id"])]
+    derived = fence_mission(
+        before_bundle,
+        str(mission["mission_id"]),
+        expected_mission_revision=int(prior["revision"]),
+        reason=MissionFenceReason.REVOKED,
+        effective_at=str(mission["fenced_at"]),
+    )
+    if (
+        not derived.ok
+        or derived.value is None
+        or derived.value.digest_sha256 != after_bundle.digest_sha256
+        or canonical_json_bytes(derived.value.document)
+        != canonical_json_bytes(after_bundle.document)
+    ):
+        raise WorkspaceIntegrityError(
+            "owner stop post-state is not the exact Mission revoked-fence result"
+        )
+    current = _current_owner_stop_fence(connection, project_id=project_id)
+    if (
+        current is None
+        or current[0].digest_sha256 != after_bundle.digest_sha256
+        or str(mission["mission_id"])
+        not in {str(item["mission_id"]) for item in current[1]}
+    ):
+        raise StaleCommandError(
+            "owner stop fence is no longer the exact current Mission state"
+        )
+    return MappingProxyType(
+        {
+            "mission_id": str(mission["mission_id"]),
+            "command_id": command_id,
+            "actor": actor,
+            "writer_epoch": int(row["writer_epoch"]),
+            "project_commit": project_commit,
+            "root_digest": str(row["root_digest"]),
+            "transition_digest": str(row["transition_digest"]),
+            "envelope_digest": str(row["request_digest"]),
+        }
+    )
+
+
+def _mission_stop_outcome(
+    record: Mapping[str, Any],
+    *,
+    owner_binding: str,
+    fence_replayed: bool,
+    recovered_after_fence: bool,
+    writer_lifecycle: str,
+) -> MissionStopOutcome:
+    return MissionStopOutcome(
+        mission_id=str(record["mission_id"]),
+        command_id=str(record["command_id"]),
+        actor=str(record["actor"]),
+        writer_epoch=int(record["writer_epoch"]),
+        owner_binding=owner_binding,
+        fence_project_commit=int(record["project_commit"]),
+        fence_root_digest=str(record["root_digest"]),
+        fence_transition_digest=str(record["transition_digest"]),
+        fence_envelope_digest=str(record["envelope_digest"]),
+        fence_replayed=fence_replayed,
+        recovered_after_fence=recovered_after_fence,
+        writer_lifecycle=writer_lifecycle,
+    )
 
 
 def _insert_mission_bundle_snapshot(
@@ -3975,6 +7826,9 @@ def _attempt_auxiliary_projection(
     source: object,
     *,
     command_id: str,
+    prepared_receipt: object | None = None,
+    allocation: Mapping[str, Any] | None = None,
+    result_context: _CurrentAttemptResultContext | None = None,
 ) -> Mapping[tuple[AuxiliaryTable, str], Mapping[str, Any]]:
     """Project one exact historical or generic Attempt lifecycle stage."""
 
@@ -4002,16 +7856,184 @@ def _attempt_auxiliary_projection(
             }
         )
     if type(source) is PreparedAttemptBinding:
-        values = dict(source.to_mapping())
-        values.pop("kind")
+        if prepared_receipt is None or allocation is None:
+            raise ValueError(
+                "current prepared Attempt persistence requires receipt and allocation"
+            )
+        from research_attempt_adapter import (
+            PreparedAttemptReceipt,
+            canonical_json_bytes as workstation_canonical_json_bytes,
+        )
+
+        if type(prepared_receipt) is not PreparedAttemptReceipt:
+            raise TypeError("prepared receipt requires the exact Workstation type")
+        prepared_receipt.verify_issued()
+        receipt_body = prepared_receipt.as_dict()
+        receipt_document = {
+            "schema": "wc.research_attempt_prepared_receipt.v2",
+            **receipt_body,
+        }
+        expected_receipt_keys = {
+            "attempt_id",
+            "chain_id",
+            "attempt_sequence",
+            "previous_attempt_id",
+            "fence_id",
+            "intent_id",
+            "intent_digest",
+            "intent_binding_digest",
+            "provider_id",
+            "provider_profile",
+            "model_profile",
+            "reasoning_effort",
+            "journal_record_sha256",
+            "staged_inventory_sha256",
+            "journal_schema_version",
+            "attempt_state",
+        }
+        if set(receipt_body) != expected_receipt_keys:
+            raise ValueError("prepared receipt does not have its exact v2 shape")
+
+        allocation_material = deep_thaw(allocation)
+        allocation_keys = {
+            "allocation_id",
+            "allocation_contract_version",
+            "intent_id",
+            "session_id",
+            "session_revision",
+            "planned_session_digest",
+            "attempt_policy",
+            "attempt_policy_sha256",
+            "authorization_id",
+            "authorization_sha256",
+            "reservation_vector",
+            "reservation_vector_sha256",
+            "resource_envelope",
+            "resource_envelope_sha256",
+            "resource_enforcement",
+            "resource_enforcement_sha256",
+            "allocation_sha256",
+        }
+        if not isinstance(allocation_material, dict) or set(allocation_material) != allocation_keys:
+            raise ValueError("Attempt allocation does not have its exact closed shape")
+        for field in (
+            "attempt_policy",
+            "reservation_vector",
+            "resource_envelope",
+            "resource_enforcement",
+        ):
+            expected_digest = _digest(canonical_json_bytes(allocation_material[field]))
+            if allocation_material[f"{field}_sha256"] != expected_digest:
+                raise ValueError(f"Attempt allocation {field} digest is invalid")
+        allocation_body = dict(allocation_material)
+        allocation_sha256 = allocation_body.pop("allocation_sha256")
+        if allocation_sha256 != _digest(canonical_json_bytes(allocation_body)):
+            raise ValueError("Attempt allocation digest is invalid")
+
+        receipt_digest = _digest(workstation_canonical_json_bytes(receipt_document))
+        if receipt_digest != prepared_receipt.digest:
+            raise ValueError("prepared receipt digest differs from Workstation authority")
+        if (
+            source.contract_version != 2
+            or source.journal_schema_version != 6
+            or source.attempt_state != "prepared"
+            or source.allocation_id != allocation_material["allocation_id"]
+            or source.allocation_sha256 != allocation_sha256
+            or source.intent_id != allocation_material["intent_id"]
+            or source.session_id != allocation_material["session_id"]
+            or source.session_revision != allocation_material["session_revision"]
+            or source.authorization_id != allocation_material["authorization_id"]
+            or source.authorization_digest != allocation_material["authorization_sha256"]
+            or source.attempt_id != receipt_body["attempt_id"]
+            or source.attempt_chain_id != receipt_body["chain_id"]
+            or source.attempt_sequence != receipt_body["attempt_sequence"]
+            or source.previous_attempt_id != receipt_body["previous_attempt_id"]
+            or source.fence_id != receipt_body["fence_id"]
+            or source.intent_id != receipt_body["intent_id"]
+            or source.intent_digest != receipt_body["intent_digest"]
+            or source.intent_binding_digest != receipt_body["intent_binding_digest"]
+            or source.journal_record_sha256 != receipt_body["journal_record_sha256"]
+            or source.staged_inventory_sha256 != receipt_body["staged_inventory_sha256"]
+            or source.journal_schema_version != receipt_body["journal_schema_version"]
+            or source.prepared_receipt_sha256 != receipt_digest
+        ):
+            raise ValueError("prepared Attempt binding, receipt, and allocation disagree")
+
+        allocation_values = {
+            "allocation_id": allocation_material["allocation_id"],
+            "allocation_contract_version": allocation_material[
+                "allocation_contract_version"
+            ],
+            "intent_id": allocation_material["intent_id"],
+            "session_id": allocation_material["session_id"],
+            "session_revision": allocation_material["session_revision"],
+            "planned_session_digest": allocation_material["planned_session_digest"],
+            "attempt_policy_json": allocation_material["attempt_policy"],
+            "attempt_policy_sha256": allocation_material["attempt_policy_sha256"],
+            "authorization_id": allocation_material["authorization_id"],
+            "authorization_sha256": allocation_material["authorization_sha256"],
+            "reservation_vector_json": allocation_material["reservation_vector"],
+            "reservation_vector_sha256": allocation_material[
+                "reservation_vector_sha256"
+            ],
+            "resource_envelope_json": allocation_material["resource_envelope"],
+            "resource_envelope_sha256": allocation_material[
+                "resource_envelope_sha256"
+            ],
+            "resource_enforcement_json": allocation_material[
+                "resource_enforcement"
+            ],
+            "resource_enforcement_sha256": allocation_material[
+                "resource_enforcement_sha256"
+            ],
+            "allocation_sha256": allocation_sha256,
+        }
+        binding_values = {
+            "binding_id": source.binding_id,
+            "binding_contract_version": 8,
+            "intent_id": source.intent_id,
+            "intent_digest": source.intent_digest,
+            "allocation_id": source.allocation_id,
+            "project_id": source.project_id,
+            "mission_id": source.mission_id,
+            "session_id": source.session_id,
+            "session_revision": source.session_revision,
+            "attempt_id": source.attempt_id,
+            "attempt_chain_id": source.attempt_chain_id,
+            "attempt_sequence": source.attempt_sequence,
+            "previous_attempt_id": source.previous_attempt_id,
+            "retry_authorization_disposition_id": None,
+            "retry_authorization_action": None,
+            "workstation_journal_schema_version": source.journal_schema_version,
+            "workstation_attempt_state": source.attempt_state,
+            "fence_id": source.fence_id,
+            "fence_digest": source.fence_digest,
+            "intent_binding_digest": source.intent_binding_digest,
+            "journal_record_sha256": source.journal_record_sha256,
+            "staged_inventory_sha256": source.staged_inventory_sha256,
+            "prepared_receipt_sha256": source.prepared_receipt_sha256,
+            "coordination_id": source.coordination_id,
+            "coordination_digest": source.coordination_digest,
+            "authorization_id": source.authorization_id,
+            "authorization_digest": source.authorization_digest,
+        }
         return MappingProxyType(
             {
-                (AuxiliaryTable.SESSION_ATTEMPT_BINDING, source.binding_id): values
+                (AuxiliaryTable.SESSION_ATTEMPT_ALLOCATION, source.allocation_id): allocation_values,
+                (AuxiliaryTable.SESSION_ATTEMPT_BINDING, source.binding_id): binding_values,
+                (AuxiliaryTable.PREPARED_ATTEMPT_RECEIPT, source.attempt_id): {
+                    "attempt_id": source.attempt_id,
+                    "binding_id": source.binding_id,
+                    "receipt_contract_version": 2,
+                    "receipt_json": receipt_document,
+                    "receipt_sha256": receipt_digest,
+                },
             }
         )
     if type(source) is AttemptEvidenceBinding:
         values = dict(source.to_mapping())
         values.pop("kind")
+        values["binding_contract_version"] = 7
         return MappingProxyType(
             {
                 (AuxiliaryTable.ATTEMPT_EVIDENCE_BINDING, source.binding_id): values
@@ -4027,33 +8049,190 @@ def _attempt_auxiliary_projection(
     intent_document = intent.document
     result_document = result.document
     attempt_id = str(result_document["attempt_id"])
-    is_v3 = intent_document.get("schema_version") == 3
-    if is_v3 and settled_mission is None:
+    is_generic_runtime = intent_document.get("schema_version") in {3, 4, 5}
+    if is_generic_runtime and settled_mission is None:
+        if type(result_context) is not _CurrentAttemptResultContext:
+            raise ValueError(
+                "current Attempt result persistence requires Store-derived prepared context"
+            )
+        binding = result_context.prepared_binding
+        if (
+            binding.intent_id != intent_document["intent_id"]
+            or binding.intent_digest != intent.digest_sha256
+            or binding.session_id != result_document["session_id"]
+            or binding.session_revision != intent_document["session_revision"]
+            or binding.attempt_id != attempt_id
+            or binding.attempt_chain_id != result_document["attempt_chain_id"]
+            or binding.attempt_sequence != result_document["attempt_sequence"]
+            or binding.previous_attempt_id
+            != result_document.get("retry_of_attempt_id")
+            or binding.fence_id != result_document["provider_fence_id"]
+            or binding.fence_digest != result_document["provider_fence_digest"]
+            or binding.coordination_id != result_document["coordination_id"]
+            or binding.coordination_digest != result_document["coordination_digest"]
+            or binding.authorization_id != result_document["authorization_id"]
+            or binding.authorization_digest != result_document["authorization_digest"]
+        ):
+            raise ValueError(
+                "current Attempt result differs from its Store-derived prepared context"
+            )
         receipt_id = f"inbox.{attempt_id}.{result.digest_sha256[:24]}"
         expected: dict[tuple[AuxiliaryTable, str], Mapping[str, Any]] = {
+            (AuxiliaryTable.ATTEMPT_REFERENCE, attempt_id): {
+                "attempt_id": attempt_id,
+                "reference_contract_version": 8,
+                "session_id": binding.session_id,
+                "session_revision": binding.session_revision,
+                "execution_intent_id": binding.intent_id,
+                "intent_sha256": binding.intent_digest,
+                "allocation_id": binding.allocation_id,
+                "allocation_sha256": binding.allocation_sha256,
+                "attempt_chain_id": binding.attempt_chain_id,
+                "attempt_sequence": binding.attempt_sequence,
+                "previous_attempt_id": binding.previous_attempt_id,
+                "fence_id": binding.fence_id,
+                "fence_sha256": binding.fence_digest,
+                "intent_binding_digest": binding.intent_binding_digest,
+                "journal_record_sha256": binding.journal_record_sha256,
+                "staged_inventory_sha256": binding.staged_inventory_sha256,
+                "prepared_receipt_sha256": binding.prepared_receipt_sha256,
+                "journal_schema_version": binding.journal_schema_version,
+                "attempt_owner": "workstation_control",
+                "result_digest": None,
+                "observed_lifecycle": None,
+                "settlement_state": None,
+                "unknown_effect": None,
+                "created_at": result_context.attempt_reference_created_at,
+            },
             (AuxiliaryTable.INBOX_RECEIPT, receipt_id): {
                 "receipt_id": receipt_id,
+                "receipt_contract_version": 7,
                 "attempt_id": attempt_id,
+                "execution_intent_id": binding.intent_id,
+                "attempt_chain_id": binding.attempt_chain_id,
+                "attempt_sequence": binding.attempt_sequence,
+                "observation_sequence": result_context.observation_sequence,
+                "predecessor_receipt_id": (
+                    result_context.predecessor_receipt_id
+                ),
+                "predecessor_receipt_sha256": (
+                    result_context.predecessor_receipt_sha256
+                ),
                 "envelope_digest": result.digest_sha256,
                 "envelope_json": deep_thaw(result_document),
+                "termination_observation_sha256": result_document.get(
+                    "termination_observation_sha256"
+                ),
                 "lifecycle": "received",
             }
         }
+        return MappingProxyType(expected)
+
+    if (
+        type(source) is AttemptSettlementTransition
+        and source.prepared_binding is not None
+    ):
+        source.verify_issued()
+        prepared = source.prepared_binding
+        disposition = source.current_disposition
+        charge_basis = source.charge_basis
+        release_conversion = source.release_conversion
+        evidence_binding = source.evidence_binding
+        assert disposition is not None
+        assert charge_basis is not None
+        assert release_conversion is not None
+        assert evidence_binding is not None
+        sessions = [
+            item
+            for item in settled_mission.document["sessions"]
+            if item["session_id"] == intent_document["session_id"]
+        ]
+        if len(sessions) != 1:
+            raise ValueError("current settlement does not resolve one exact Session")
+        session = sessions[0]
+        chain = tuple(session["execution_chain"])
         if (
-            bool(result_document["terminal"])
-            and not bool(result_document["unknown_effect"])
-            and result_document["lifecycle"] in {"succeeded", "failed", "cancelled"}
+            not chain
+            or chain[-1]["attempt_id"] != attempt_id
+            or canonical_payload(chain[-1]["current_disposition"]).sha256
+            != canonical_payload(disposition).sha256
         ):
-            expected[(AuxiliaryTable.ATTEMPT_REFERENCE, attempt_id)] = {
-                "attempt_id": attempt_id,
-                "session_id": result_document["session_id"],
-                "session_revision": intent_document["session_revision"],
-                "intent_digest": intent.digest_sha256,
-                "result_digest": result.digest_sha256,
-                "observed_lifecycle": result_document["lifecycle"],
-                "settlement_state": result_document["settlement_state"],
-                "unknown_effect": False,
-            }
+            raise ValueError("current settlement disposition is not the Session chain head")
+        predecessor = chain[-2]["current_disposition"] if len(chain) > 1 else None
+        if predecessor is not None and predecessor["action"] != "retry_authorized":
+            raise ValueError("current settlement predecessor is not retry-authorized")
+        observation = result_document["termination_observation"]
+        receipt_id = evidence_binding.result_receipt_id
+        disposition_values = {
+            "disposition_id": disposition["disposition_id"],
+            "disposition_contract_version": 1,
+            "session_id": session["session_id"],
+            "session_revision": session["revision"],
+            "attempt_id": attempt_id,
+            "transition_sequence": len(chain),
+            "predecessor_disposition_id": (
+                predecessor["disposition_id"] if predecessor is not None else None
+            ),
+            "predecessor_disposition_sha256": (
+                predecessor["disposition_sha256"] if predecessor is not None else None
+            ),
+            "result_receipt_id": receipt_id,
+            "result_digest": result.digest_sha256,
+            "termination_observation_sha256": result_document[
+                "termination_observation_sha256"
+            ],
+            "action": disposition["action"],
+            "normalized_reason": observation["termination_class"],
+            "disposition_sha256": disposition["disposition_sha256"],
+        }
+        expected = {
+            (
+                AuxiliaryTable.SESSION_ATTEMPT_DISPOSITION_TRANSITION,
+                disposition["disposition_id"],
+            ): disposition_values
+        }
+        reservation_projection = _mission_reservation_projection(
+            source.before_mission,
+            command_id=command_id,
+        )
+        session_reservations = {
+            reservation_id: dict(values)
+            for reservation_id, values in reservation_projection.items()
+            if values["session_id"] == session["session_id"]
+        }
+        if set(session_reservations) != set(source.reservation_ids):
+            raise ValueError(
+                "current settlement does not enumerate its complete reservation rows"
+            )
+        for reservation_id, values in session_reservations.items():
+            values["lifecycle"] = "settled"
+            values["command_id"] = command_id
+            expected[(AuxiliaryTable.RESERVATION, reservation_id)] = values
+        charge_material = deep_thaw(charge_basis)
+        release_material = deep_thaw(release_conversion)
+        settlement_values = {
+            "settlement_id": source.settlement_id,
+            "settlement_contract_version": 7,
+            "session_id": session["session_id"],
+            "session_revision": session["revision"],
+            "attempt_references_json": list(session["attempt_refs"]),
+            "attempt_chain_sha256": session["execution_chain_sha256"],
+            "final_attempt_id": attempt_id,
+            "allocation_id": prepared.allocation_id,
+            "disposition_head_id": disposition["disposition_id"],
+            "disposition_head_sha256": disposition["disposition_sha256"],
+            "charge_basis_json": charge_material,
+            "charge_basis_sha256": _digest(canonical_json_bytes(charge_material)),
+            "release_conversion_json": release_material,
+            "release_conversion_sha256": _digest(
+                canonical_json_bytes(release_material)
+            ),
+            "evidence_binding_id": evidence_binding.binding_id,
+            "command_id": command_id,
+        }
+        expected[
+            (AuxiliaryTable.SESSION_SETTLEMENT, source.settlement_id)
+        ] = settlement_values
         return MappingProxyType(expected)
 
     semantic_settlement = inactive_inbox_record(result).semantic_settlement
@@ -4068,9 +8247,11 @@ def _attempt_auxiliary_projection(
         },
         (AuxiliaryTable.ATTEMPT_REFERENCE, attempt_id): {
             "attempt_id": attempt_id,
+            "reference_contract_version": 1,
             "session_id": result_document["session_id"],
             "session_revision": intent_document["session_revision"],
-            "intent_digest": intent.digest_sha256,
+            "intent_sha256": intent.digest_sha256,
+            "attempt_owner": "workstation_control",
             "result_digest": result.digest_sha256,
             "observed_lifecycle": result_document["lifecycle"],
             "settlement_state": semantic_settlement,
@@ -4078,6 +8259,7 @@ def _attempt_auxiliary_projection(
         },
         (AuxiliaryTable.INBOX_RECEIPT, f"inbox.{attempt_id}"): {
             "receipt_id": f"inbox.{attempt_id}",
+            "receipt_contract_version": 1,
             "attempt_id": attempt_id,
             "envelope_digest": result.digest_sha256,
             "envelope_json": deep_thaw(result_document),
@@ -4086,7 +8268,7 @@ def _attempt_auxiliary_projection(
     }
     if settled_mission is None:
         return MappingProxyType(expected)
-    if is_v3:
+    if is_generic_runtime:
         expected = {}
     attempt_references = [
         item
@@ -4124,7 +8306,7 @@ def _attempt_auxiliary_projection(
         "execution_intent_id": intent_document["intent_id"],
         "coordination_epoch": (
             intent_document["coordination_id"]
-            if is_v3
+            if is_generic_runtime
             else intent_document["coordination_epoch"]
         ),
         "authorization_revision": intent_document["authorization_revision"],
@@ -4177,7 +8359,9 @@ def _attempt_auxiliary_projection(
         },
         "command_id": command_id,
     }
-    if is_v3:
+    if not is_generic_runtime:
+        settlement_values["settlement_contract_version"] = 1
+    if is_generic_runtime:
         assert source.evidence_binding is not None
         settlement_values["evidence_binding_id"] = source.evidence_binding.binding_id
     expected[(AuxiliaryTable.SESSION_SETTLEMENT, settlement_id)] = settlement_values
@@ -4187,6 +8371,9 @@ def _attempt_auxiliary_projection(
 def _require_exact_attempt_evidence_semantics(
     connection: sqlite3.Connection,
     binding: object,
+    *,
+    pending_canonical_authority_digest: str | None = None,
+    auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
 ) -> None:
     """Bind ordinary Evidence to the exact persisted Workstation result bytes."""
 
@@ -4198,7 +8385,13 @@ def _require_exact_attempt_evidence_semantics(
         (binding.result_receipt_id,),
     ).fetchone()
     attempt = connection.execute(
-        "SELECT session_id, result_digest, unknown_effect FROM attempt_reference "
+        "SELECT reference_contract_version, session_id, session_revision, "
+        "execution_intent_id, intent_sha256, allocation_id, allocation_sha256, "
+        "attempt_chain_id, attempt_sequence, fence_id, fence_sha256, "
+        "intent_binding_digest, journal_record_sha256, staged_inventory_sha256, "
+        "prepared_receipt_sha256, journal_schema_version, attempt_owner, "
+        "result_digest, observed_lifecycle, settlement_state, unknown_effect "
+        "FROM attempt_reference "
         "WHERE attempt_id = ?",
         (binding.attempt_id,),
     ).fetchone()
@@ -4213,12 +8406,16 @@ def _require_exact_attempt_evidence_semantics(
         (binding.evidence_id,),
     ).fetchone()
     closure = connection.execute(
-        "SELECT root_kind, root_digest, members_json, contract_json "
-        "FROM closure_manifest WHERE closure_id = ?",
+        "SELECT * FROM closure_manifest WHERE closure_id = ?",
         (binding.closure_id,),
     ).fetchone()
+    binding_row = connection.execute(
+        "SELECT * FROM attempt_evidence_binding WHERE binding_id = ?",
+        (binding.binding_id,),
+    ).fetchone()
     metadata = connection.execute(
-        "SELECT canonical_authority_digest FROM workspace_metadata WHERE singleton = 1"
+        "SELECT project_id, canonical_authority_digest FROM workspace_metadata "
+        "WHERE singleton = 1"
     ).fetchone()
     blob_rows = tuple(
         connection.execute(
@@ -4231,7 +8428,15 @@ def _require_exact_attempt_evidence_semantics(
     )
     if any(
         value is None
-        for value in (receipt, attempt, evidence, head, closure, metadata)
+        for value in (
+            receipt,
+            attempt,
+            evidence,
+            head,
+            closure,
+            binding_row,
+            metadata,
+        )
     ):
         raise StaleCommandError(
             "Attempt Evidence binding requires its result, head, and closure"
@@ -4316,13 +8521,78 @@ def _require_exact_attempt_evidence_semantics(
         if reference.relation == "blob" and reference.target_kind == "blob"
     }
     expected_members = [member.to_payload() for member in manifest.members]
+    binding_values = {
+        column: binding_row[column]
+        for column in auxiliary_specs[
+            AuxiliaryTable.ATTEMPT_EVIDENCE_BINDING
+        ].columns
+    }
+    if pending_canonical_authority_digest is None:
+        try:
+            closure_origin = _validated_persisted_closure_authority_at_write(
+                connection,
+                closure_id=binding.closure_id,
+                auxiliary_specs=auxiliary_specs,
+            )
+            binding_origin = _journaled_auxiliary_origin(
+                connection,
+                project_id=str(metadata["project_id"]),
+                table=AuxiliaryTable.ATTEMPT_EVIDENCE_BINDING,
+                row_values=binding_values,
+                auxiliary_specs=auxiliary_specs,
+            )
+        except WorkspaceIntegrityError as exc:
+            raise WorkspaceIntegrityError(
+                "attempt_evidence_semantic_mismatch: Evidence origin is invalid"
+            ) from exc
+        if (
+            closure_origin.project_commit_no != binding_origin.project_commit_no
+            or closure_origin.command_id != binding_origin.command_id
+            or closure_origin.command_kind != binding_origin.command_kind
+            or closure_origin.canonical_authority_digest
+            != binding_origin.canonical_authority_digest
+            or closure_origin.canonical_effect != binding_origin.canonical_effect
+            or closure_origin.command_kind
+            != "commit_verified_attempt_evidence_binding"
+            or closure_origin.canonical_effect != "none"
+        ):
+            raise WorkspaceIntegrityError(
+                "attempt_evidence_semantic_mismatch: Evidence and binding origins differ"
+            )
+        expected_authority_digest = closure_origin.canonical_authority_digest
+    else:
+        if (
+            not isinstance(pending_canonical_authority_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", pending_canonical_authority_digest)
+            is None
+            or pending_canonical_authority_digest
+            != str(metadata["canonical_authority_digest"])
+        ):
+            raise WorkspaceIntegrityError(
+                "attempt_evidence_semantic_mismatch: pending authority is stale"
+            )
+        expected_authority_digest = pending_canonical_authority_digest
     if (
-        receipt["attempt_id"] != binding.attempt_id
+        any(
+            binding_values[column] != getattr(binding, column)
+            for column in (
+                "binding_id",
+                "attempt_id",
+                "result_receipt_id",
+                "result_digest",
+                "evidence_id",
+                "evidence_revision",
+                "evidence_payload_digest",
+                "closure_id",
+                "closure_digest",
+            )
+        )
+        or receipt["attempt_id"] != binding.attempt_id
         or receipt["envelope_digest"] != binding.result_digest
         or receipt["lifecycle"] != "received"
         or result_payload.text != str(receipt["envelope_json"])
         or result_payload.sha256 != binding.result_digest
-        or result.get("schema_version") != 3
+        or result.get("schema_version") not in {3, 4, 5}
         or result.get("kind") != "research_attempt_result_envelope"
         or result.get("attempt_id") != binding.attempt_id
         or result.get("terminal") is not True
@@ -4336,8 +8606,23 @@ def _require_exact_attempt_evidence_semantics(
         or len(lifecycle_references) != 1
         or final_output_references != expected_final_output_references
         or attempt["session_id"] != result.get("session_id")
-        or attempt["result_digest"] != binding.result_digest
-        or bool(attempt["unknown_effect"])
+        or int(attempt["reference_contract_version"]) != 8
+        or attempt["execution_intent_id"] != result.get("execution_intent_id")
+        or attempt["attempt_chain_id"] != result.get("attempt_chain_id")
+        or int(attempt["attempt_sequence"]) != result.get("attempt_sequence")
+        or attempt["fence_id"] != result.get("provider_fence_id")
+        or attempt["fence_sha256"] != result.get("provider_fence_digest")
+        or int(attempt["journal_schema_version"]) != 6
+        or attempt["attempt_owner"] != "workstation_control"
+        or any(
+            attempt[column] is not None
+            for column in (
+                "result_digest",
+                "observed_lifecycle",
+                "settlement_state",
+                "unknown_effect",
+            )
+        )
         or evidence["subtype"] != "research_attempt_result"
         or set(subject) != set(expected_subject)
         or subject != expected_subject
@@ -4356,7 +8641,7 @@ def _require_exact_attempt_evidence_semantics(
         or canonical_json_bytes(persisted_members)
         != canonical_json_bytes(expected_members)
         or canonical_payload(manifest.canonical_pre_state).sha256
-        != metadata["canonical_authority_digest"]
+        != expected_authority_digest
         or evidence_member is None
         or evidence_member.payload_sha256 != binding.evidence_payload_digest
         or actual_blob_rows != expected_blob_rows
@@ -4432,6 +8717,15 @@ def _validate_mission_attempt_stage_persistence(
         return
 
     if type(source) is PreparedAttemptBinding:
+        prepared_by_table = {item.table: item for item in prepared_auxiliary}
+        if set(prepared_by_table) != {
+            AuxiliaryTable.SESSION_ATTEMPT_ALLOCATION,
+            AuxiliaryTable.SESSION_ATTEMPT_BINDING,
+            AuxiliaryTable.PREPARED_ATTEMPT_RECEIPT,
+        }:
+            raise WorkspaceIntegrityError(
+                "current prepared Attempt requires one atomic allocation, binding, and receipt"
+            )
         intent_row = connection.execute(
             "SELECT session_id, session_revision, envelope_digest, envelope_json, "
             "lifecycle FROM outbox_intent WHERE intent_id = ?",
@@ -4442,6 +8736,34 @@ def _validate_mission_attempt_stage_persistence(
                 "prepared Attempt binding requires its durable execution intent"
             )
         intent = loads_strict_json_object(str(intent_row["envelope_json"]))
+        allocation_values = prepared_by_table[
+            AuxiliaryTable.SESSION_ATTEMPT_ALLOCATION
+        ].values
+        binding_values = prepared_by_table[
+            AuxiliaryTable.SESSION_ATTEMPT_BINDING
+        ].values
+        receipt_values = prepared_by_table[
+            AuxiliaryTable.PREPARED_ATTEMPT_RECEIPT
+        ].values
+        receipt_document = loads_strict_json_object(
+            str(receipt_values["receipt_json"])
+        )
+        resource_enforcement = loads_strict_json_object(
+            str(allocation_values["resource_enforcement_json"])
+        )
+        expected_resource_enforcement = {
+            "sandbox_policy": intent.get("sandbox_policy"),
+            "allowed_tools": intent.get("allowed_tools"),
+            "network_policy": intent.get("network_policy"),
+            "network_allowlist": intent.get("network_allowlist"),
+            "execution_policy_requirements": intent.get(
+                "execution_policy_requirements"
+            ),
+            "execution_policy_sha256": intent.get("execution_policy_sha256"),
+            "provider_input_capability_sha256": intent.get(
+                "provider_input_capability_sha256"
+            ),
+        }
         if (
             intent_row["lifecycle"] != "pending"
             or source.intent_digest != intent_row["envelope_digest"]
@@ -4454,6 +8776,30 @@ def _validate_mission_attempt_stage_persistence(
             or source.coordination_digest != intent.get("coordination_digest")
             or source.authorization_id != intent.get("authorization_id")
             or source.authorization_digest != intent.get("authorization_digest")
+            or int(binding_values["binding_contract_version"]) != 8
+            or int(binding_values["workstation_journal_schema_version"]) != 6
+            or int(receipt_values["receipt_contract_version"]) != 2
+            or receipt_values["receipt_sha256"]
+            != source.prepared_receipt_sha256
+            or receipt_document.get("provider_id") != intent.get("provider_id")
+            or receipt_document.get("provider_profile")
+            != intent.get("provider_profile")
+            or receipt_document.get("model_profile") != intent.get("model_profile")
+            or receipt_document.get("reasoning_effort")
+            != intent.get("reasoning_effort")
+            or receipt_document.get("journal_schema_version") != 6
+            or receipt_document.get("attempt_state") != "prepared"
+            or allocation_values["allocation_id"] != source.allocation_id
+            or allocation_values["allocation_sha256"] != source.allocation_sha256
+            or allocation_values["intent_id"] != source.intent_id
+            or allocation_values["authorization_id"] != source.authorization_id
+            or allocation_values["authorization_sha256"]
+            != source.authorization_digest
+            or loads_strict_json_object(
+                str(allocation_values["resource_envelope_json"])
+            )
+            != intent.get("resource_request")
+            or resource_enforcement != expected_resource_enforcement
         ):
             raise WorkspaceIntegrityError(
                 "prepared Attempt binding differs from its durable execution intent"
@@ -4463,6 +8809,59 @@ def _validate_mission_attempt_stage_persistence(
     if type(source) is AttemptSettlementTransition:
         binding = source.evidence_binding
         assert binding is not None
+        if source.prepared_binding is not None:
+            prepared = source.prepared_binding
+            prepared_row = connection.execute(
+                "SELECT * FROM session_attempt_binding WHERE binding_id = ?",
+                (prepared.binding_id,),
+            ).fetchone()
+            allocation_row = connection.execute(
+                "SELECT allocation_sha256 FROM session_attempt_allocation "
+                "WHERE allocation_id = ?",
+                (prepared.allocation_id,),
+            ).fetchone()
+            receipt_row = connection.execute(
+                "SELECT receipt_sha256 FROM prepared_attempt_receipt "
+                "WHERE attempt_id = ?",
+                (prepared.attempt_id,),
+            ).fetchone()
+            exact_prepared = {
+                "binding_id": prepared.binding_id,
+                "intent_id": prepared.intent_id,
+                "intent_digest": prepared.intent_digest,
+                "allocation_id": prepared.allocation_id,
+                "project_id": prepared.project_id,
+                "mission_id": prepared.mission_id,
+                "session_id": prepared.session_id,
+                "session_revision": prepared.session_revision,
+                "attempt_id": prepared.attempt_id,
+                "attempt_chain_id": prepared.attempt_chain_id,
+                "attempt_sequence": prepared.attempt_sequence,
+                "previous_attempt_id": prepared.previous_attempt_id,
+                "fence_id": prepared.fence_id,
+                "fence_digest": prepared.fence_digest,
+                "intent_binding_digest": prepared.intent_binding_digest,
+                "journal_record_sha256": prepared.journal_record_sha256,
+                "staged_inventory_sha256": prepared.staged_inventory_sha256,
+                "prepared_receipt_sha256": prepared.prepared_receipt_sha256,
+                "coordination_id": prepared.coordination_id,
+                "coordination_digest": prepared.coordination_digest,
+                "authorization_id": prepared.authorization_id,
+                "authorization_digest": prepared.authorization_digest,
+            }
+            if (
+                prepared_row is None
+                or int(prepared_row["binding_contract_version"]) != 8
+                or int(prepared_row["workstation_journal_schema_version"]) != 6
+                or any(prepared_row[key] != value for key, value in exact_prepared.items())
+                or allocation_row is None
+                or allocation_row["allocation_sha256"] != prepared.allocation_sha256
+                or receipt_row is None
+                or receipt_row["receipt_sha256"] != prepared.prepared_receipt_sha256
+            ):
+                raise StaleCommandError(
+                    "current Attempt settlement requires its exact durable PREPARED binding"
+                )
         row = connection.execute(
             "SELECT attempt_id, result_digest, evidence_id, evidence_revision, "
             "evidence_payload_digest, closure_id, closure_digest "
@@ -4488,9 +8887,13 @@ def _validate_mission_attempt_stage_persistence(
 
     intent, result = source
     binding = connection.execute(
-        "SELECT intent_id, intent_digest, session_id, session_revision, attempt_id, "
-        "attempt_chain_id, attempt_sequence, fence_id, fence_digest, coordination_id, "
-        "coordination_digest, authorization_id, authorization_digest "
+        "SELECT binding_id, binding_contract_version, intent_id, intent_digest, "
+        "allocation_id, project_id, mission_id, session_id, session_revision, "
+        "attempt_id, attempt_chain_id, attempt_sequence, previous_attempt_id, "
+        "workstation_journal_schema_version, workstation_attempt_state, fence_id, "
+        "fence_digest, intent_binding_digest, journal_record_sha256, "
+        "staged_inventory_sha256, prepared_receipt_sha256, coordination_id, "
+        "coordination_digest, authorization_id, authorization_digest, created_at "
         "FROM session_attempt_binding "
         "WHERE intent_id = ?",
         (intent.document["intent_id"],),
@@ -4515,40 +8918,141 @@ def _validate_mission_attempt_stage_persistence(
         raise WorkspaceIntegrityError(
             "Attempt result differs from its prepared Workstation binding"
         )
+    allocation = connection.execute(
+        "SELECT allocation_sha256 FROM session_attempt_allocation "
+        "WHERE allocation_id = ? AND intent_id = ? AND session_id = ? "
+        "AND session_revision = ?",
+        (
+            binding["allocation_id"],
+            binding["intent_id"],
+            binding["session_id"],
+            binding["session_revision"],
+        ),
+    ).fetchone()
+    prepared_receipt_row = connection.execute(
+        "SELECT binding_id, receipt_contract_version, receipt_sha256 "
+        "FROM prepared_attempt_receipt WHERE attempt_id = ?",
+        (binding["attempt_id"],),
+    ).fetchone()
     references = [
         item
         for item in prepared_auxiliary
         if item.table is AuxiliaryTable.ATTEMPT_REFERENCE
     ]
-    known = (
-        result.document["terminal"]
-        and not result.document["unknown_effect"]
-        and result.document["lifecycle"] in {"succeeded", "failed", "cancelled"}
+    receipts = [
+        item
+        for item in prepared_auxiliary
+        if item.table is AuxiliaryTable.INBOX_RECEIPT
+    ]
+    expected_reference = {
+        "attempt_id": str(binding["attempt_id"]),
+        "reference_contract_version": 8,
+        "session_id": str(binding["session_id"]),
+        "session_revision": int(binding["session_revision"]),
+        "execution_intent_id": str(binding["intent_id"]),
+        "intent_sha256": str(binding["intent_digest"]),
+        "allocation_id": str(binding["allocation_id"]),
+        "allocation_sha256": (
+            str(allocation["allocation_sha256"])
+            if allocation is not None
+            else None
+        ),
+        "attempt_chain_id": str(binding["attempt_chain_id"]),
+        "attempt_sequence": int(binding["attempt_sequence"]),
+        "previous_attempt_id": binding["previous_attempt_id"],
+        "fence_id": str(binding["fence_id"]),
+        "fence_sha256": str(binding["fence_digest"]),
+        "intent_binding_digest": str(binding["intent_binding_digest"]),
+        "journal_record_sha256": str(binding["journal_record_sha256"]),
+        "staged_inventory_sha256": str(binding["staged_inventory_sha256"]),
+        "prepared_receipt_sha256": str(binding["prepared_receipt_sha256"]),
+        "journal_schema_version": int(
+            binding["workstation_journal_schema_version"]
+        ),
+        "attempt_owner": "workstation_control",
+        "result_digest": None,
+        "observed_lifecycle": None,
+        "settlement_state": None,
+        "unknown_effect": None,
+        "created_at": str(binding["created_at"]),
+    }
+    predecessor = connection.execute(
+        "SELECT receipt_id, envelope_digest, observation_sequence "
+        "FROM inbox_receipt WHERE attempt_id = ? "
+        "ORDER BY observation_sequence DESC, receipt_id DESC LIMIT 1",
+        (binding["attempt_id"],),
+    ).fetchone()
+    expected_observation_sequence = (
+        int(predecessor["observation_sequence"]) + 1
+        if predecessor is not None
+        else 1
     )
-    if len(references) != int(known):
+    expected_receipt = {
+        "receipt_id": (
+            f"inbox.{binding['attempt_id']}.{result.digest_sha256[:24]}"
+        ),
+        "receipt_contract_version": 7,
+        "attempt_id": str(binding["attempt_id"]),
+        "execution_intent_id": str(binding["intent_id"]),
+        "attempt_chain_id": str(binding["attempt_chain_id"]),
+        "attempt_sequence": int(binding["attempt_sequence"]),
+        "observation_sequence": expected_observation_sequence,
+        "predecessor_receipt_id": (
+            str(predecessor["receipt_id"])
+            if predecessor is not None
+            else None
+        ),
+        "predecessor_receipt_sha256": (
+            str(predecessor["envelope_digest"])
+            if predecessor is not None
+            else None
+        ),
+        "envelope_digest": result.digest_sha256,
+        "envelope_json": canonical_payload(result.document).text,
+        "termination_observation_sha256": result.document.get(
+            "termination_observation_sha256"
+        ),
+        "lifecycle": "received",
+    }
+    receipt_values = (
+        {
+            key: receipts[0].values[key]
+            for key in expected_receipt
+        }
+        if len(receipts) == 1
+        else None
+    )
+    if (
+        int(binding["binding_contract_version"]) != 8
+        or int(binding["workstation_journal_schema_version"]) != 6
+        or binding["workstation_attempt_state"] != "prepared"
+        or allocation is None
+        or prepared_receipt_row is None
+        or prepared_receipt_row["binding_id"] != binding["binding_id"]
+        or int(prepared_receipt_row["receipt_contract_version"]) != 2
+        or prepared_receipt_row["receipt_sha256"]
+        != binding["prepared_receipt_sha256"]
+        or len(references) != 1
+        or canonical_payload(references[0].values).sha256
+        != canonical_payload(expected_reference).sha256
+        or receipt_values is None
+        or canonical_payload(receipt_values).sha256
+        != canonical_payload(expected_receipt).sha256
+    ):
         raise WorkspaceIntegrityError(
-            "Attempt result reference presence does not match known terminal state"
+            "Attempt result does not reuse its exact durable v8 prepared identity"
         )
 
 
-def _evidence_revision_payload_from_writes(
-    evidence_write: AuxiliaryWrite,
-    all_writes: Sequence[AuxiliaryWrite],
+def _evidence_revision_payload_from_values(
+    values: Mapping[str, Any],
+    roles: Sequence[tuple[int, str, str]],
 ) -> Mapping[str, Any]:
-    values = evidence_write.values
+    """Reconstruct the one canonical Evidence payload from durable column values."""
+
     evidence_id = str(values["evidence_id"])
     revision = int(values["revision"])
-    roles = sorted(
-        (
-            int(item.values["ordinal"]),
-            str(item.values["role"]),
-            str(item.values["blob_sha256"]),
-        )
-        for item in all_writes
-        if item.table is AuxiliaryTable.EVIDENCE_BLOB
-        and str(item.values["evidence_id"]) == evidence_id
-        and int(item.values["evidence_revision"]) == revision
-    )
+    ordered_roles = sorted(roles)
     exact_scope = values["exact_scope_json"]
     security = values["security_json"]
     retention = values["retention_json"]
@@ -4574,10 +9078,31 @@ def _evidence_revision_payload_from_writes(
         "non_inferences": list(values["non_inferences_json"]),
         "security_classification": security["classification"],
         "retention": retention["policy"],
-        "blob_roles": [[role, digest] for _, role, digest in roles],
+        "blob_roles": [[role, digest] for _, role, digest in ordered_roles],
         "availability_state": values["availability_state"],
         "canonical_effect": "none",
     }
+
+
+def _evidence_revision_payload_from_writes(
+    evidence_write: AuxiliaryWrite,
+    all_writes: Sequence[AuxiliaryWrite],
+) -> Mapping[str, Any]:
+    values = evidence_write.values
+    evidence_id = str(values["evidence_id"])
+    revision = int(values["revision"])
+    roles = [
+        (
+            int(item.values["ordinal"]),
+            str(item.values["role"]),
+            str(item.values["blob_sha256"]),
+        )
+        for item in all_writes
+        if item.table is AuxiliaryTable.EVIDENCE_BLOB
+        and str(item.values["evidence_id"]) == evidence_id
+        and int(item.values["evidence_revision"]) == revision
+    ]
+    return _evidence_revision_payload_from_values(values, roles)
 
 
 def _validate_evidence_source_writes(
@@ -4813,6 +9338,1111 @@ def _validate_evidence_source_writes(
         )
 
 
+def _validate_executive_continuity_source_writes(
+    *,
+    closure: ClosureManifest,
+    record: object,
+    auxiliary_writes: Sequence[AuxiliaryWrite],
+    evidence_head_advances: Sequence[EvidenceHeadAdvance],
+) -> None:
+    """Keep the reserved continuity subtype issuer-owned and exact."""
+
+    from .mission_executive import (
+        EXECUTIVE_CONTINUITY_SUBTYPE,
+        ContinuationCheckpoint,
+        ExecutiveEpochRecord,
+        FailedExecutiveEpochRecord,
+    )
+
+    if type(record) not in {
+        ExecutiveEpochRecord,
+        ContinuationCheckpoint,
+        FailedExecutiveEpochRecord,
+    }:
+        raise TypeError("Executive continuity requires one exact issued record")
+    record.verify_issued()
+    document = record.document
+    evidence_rows = [
+        item
+        for item in auxiliary_writes
+        if item.table is AuxiliaryTable.EVIDENCE_ITEM_REVISION
+    ]
+    blob_links = [
+        item
+        for item in auxiliary_writes
+        if item.table is AuxiliaryTable.EVIDENCE_BLOB
+    ]
+    provenance_rows = [
+        item
+        for item in auxiliary_writes
+        if item.table is AuxiliaryTable.PROVENANCE_EVENT
+    ]
+    if (
+        len(evidence_rows) != 1
+        or len(blob_links) != 1
+        or len(provenance_rows) != 1
+        or len(evidence_head_advances) != 1
+    ):
+        raise ValueError(
+            "Executive continuity requires one Evidence, Blob, provenance, and head"
+        )
+    evidence = evidence_rows[0].values
+    subject = evidence["subject_json"]
+    expected_role = {
+        "executive_epoch": "executive_epoch_record",
+        "continuation_checkpoint": "continuation_checkpoint",
+        "failed_executive_epoch": "failed_executive_epoch_record",
+    }[str(document["kind"])]
+    link = blob_links[0].values
+    advance = evidence_head_advances[0]
+    provenance = provenance_rows[0].values
+    if (
+        evidence["evidence_id"] != document["continuity_evidence_id"]
+        or evidence["revision"] != document["continuity_revision"]
+        or evidence["subtype"] != EXECUTIVE_CONTINUITY_SUBTYPE
+        or not isinstance(subject, Mapping)
+        or subject
+        != {
+            "project_id": document["project_id"],
+            "mission_id": document["mission_id"],
+            "entry_kind": document["kind"],
+            "executive_epoch_id": document["executive_epoch_id"],
+            "document_sha256": record.digest_sha256,
+        }
+        or link["evidence_id"] != document["continuity_evidence_id"]
+        or link["evidence_revision"] != document["continuity_revision"]
+        or link["ordinal"] != 0
+        or link["role"] != expected_role
+        or link["blob_sha256"] != record.digest_sha256
+        or advance.evidence_id != document["continuity_evidence_id"]
+        or advance.target_revision != document["continuity_revision"]
+        or closure.root.target_id != document["continuity_evidence_id"]
+        or closure.root.target_revision != document["continuity_revision"]
+        or provenance["origin_json"]
+        != {"source": "coordinating_codex_executive"}
+        or provenance["activity_json"] != {"kind": document["kind"]}
+    ):
+        raise ValueError(
+            "Executive continuity rows do not equal the issued semantic record"
+        )
+
+
+def _validate_native_material_source_writes(
+    *,
+    closure: ClosureManifest,
+    record: object,
+    auxiliary_writes: Sequence[AuxiliaryWrite],
+    evidence_head_advances: Sequence[EvidenceHeadAdvance],
+) -> None:
+    """Keep the native-material subtype exact and Executive-owned."""
+
+    from .mission_evidence import (
+        NATIVE_MATERIAL_EVIDENCE_SUBTYPE,
+        NativeMaterialEvidence,
+    )
+
+    if type(record) is not NativeMaterialEvidence:
+        raise TypeError("native material Evidence requires its exact issued record")
+    record.verify_issued()
+    document = record.document
+    evidence_rows = tuple(
+        item
+        for item in auxiliary_writes
+        if item.table is AuxiliaryTable.EVIDENCE_ITEM_REVISION
+    )
+    links = tuple(
+        sorted(
+            (
+                int(item.values["ordinal"]),
+                str(item.values["role"]),
+                str(item.values["blob_sha256"]),
+            )
+            for item in auxiliary_writes
+            if item.table is AuxiliaryTable.EVIDENCE_BLOB
+        )
+    )
+    provenance_rows = tuple(
+        item
+        for item in auxiliary_writes
+        if item.table is AuxiliaryTable.PROVENANCE_EVENT
+    )
+    if (
+        len(evidence_rows) != 1
+        or len(provenance_rows) != 1
+        or len(evidence_head_advances) != 1
+    ):
+        raise ValueError(
+            "native material requires one Evidence, provenance, and head advance"
+        )
+    evidence = evidence_rows[0].values
+    if document["kind"] == "captured_native_material":
+        expected_links = (
+            (0, "native_capture_record", record.digest_sha256),
+            (1, "observed_material", document["content"]["sha256"]),
+        )
+        expected_subject = {
+            "project_id": str(document["project_id"]),
+            "mission_id": str(document["mission_id"]),
+            "observation_id": str(document["observation_id"]),
+            "executive_epoch_id": str(document["executive_epoch_id"]),
+            "capture_identity_sha256": str(document["capture_identity_sha256"]),
+        }
+        expected_scope = (
+            f"exact native {document['observed_material_kind']} observation capture"
+        )
+        expected_rigor = "mechanical_exact_bytes_capture"
+        observation = document["observation_provenance"]
+        expected_origin = {
+            "source": "native_goal_boundary",
+            "provider_id": observation["provider"],
+            "root_thread_id": observation["root_thread_id"],
+            "child_thread_id": observation["child_thread_id"],
+        }
+        expected_agent = {
+            "id": observation["child_thread_id"],
+            "task_id": observation["source_call_id"],
+        }
+        expected_input = {
+            "observation_id": document["observation_id"],
+            "observed_material_kind": document["observed_material_kind"],
+            "content_sha256": document["content"]["sha256"],
+            "observation_provenance": deep_thaw(observation),
+        }
+    elif document["kind"] == "native_material_interpretation":
+        expected_links = (
+            (0, "native_interpretation_record", record.digest_sha256),
+            (1, "observed_material", document["capture"]["content_sha256"]),
+        )
+        expected_subject = {
+            "mission_id": str(document["mission_id"]),
+            "subject": str(document["subject"]),
+        }
+        expected_scope = document["scope"]
+        expected_rigor = document["strength"]
+        expected_origin = {"source": "coordinating_codex_executive"}
+        expected_agent = {
+            "id": "coordinating_codex_executive",
+            "task_id": "interpret_material",
+        }
+        expected_input = {
+            "capture_evidence_id": document["evidence_id"],
+            "capture_revision": 1,
+            "capture_payload_digest": document["capture"]["evidence_payload_digest"],
+            "predecessor_revision": document["predecessor"]["evidence_revision"],
+            "predecessor_payload_digest": document["predecessor"]["evidence_payload_digest"],
+            "invalidation_dependencies": deep_thaw(
+                document["invalidation_dependencies"]
+            ),
+        }
+    else:
+        expected_links = (
+            (0, "native_evidence_record", record.digest_sha256),
+            (1, "delegation_assignment", document["assignment"]["sha256"]),
+            (2, "material_output", document["material_output"]["sha256"]),
+        )
+        expected_subject = deep_thaw(document["subject"])
+        expected_scope = document["exact_scope"]
+        expected_rigor = document["rigor"]
+        expected_origin = {"source": "native_codex_subagent"}
+        expected_agent = {
+            "id": document["delegate"]["agent_id"],
+            "task_id": document["delegate"]["task_id"],
+        }
+        expected_input = {
+            "assignment_sha256": document["assignment"]["sha256"],
+            "authored_context": deep_thaw(document["authored_context"]),
+        }
+    advance = evidence_head_advances[0]
+    provenance = provenance_rows[0].values
+    mismatches = [
+        name
+        for name, matches in (
+            ("evidence_id", evidence["evidence_id"] == document["evidence_id"]),
+            ("revision", evidence["revision"] == document["evidence_revision"]),
+            ("subtype", evidence["subtype"] == NATIVE_MATERIAL_EVIDENCE_SUBTYPE),
+            ("subject", evidence["subject_json"] == expected_subject),
+            ("scope", evidence["exact_scope_json"] == {"scope": expected_scope}),
+            ("rigor", evidence["rigor"] == expected_rigor),
+            ("links", links == expected_links),
+            ("advance_id", advance.evidence_id == document["evidence_id"]),
+            ("advance_revision", advance.target_revision == document["evidence_revision"]),
+            ("closure_id", closure.root.target_id == document["evidence_id"]),
+            ("closure_revision", closure.root.target_revision == document["evidence_revision"]),
+            ("provenance_origin", provenance["origin_json"] == expected_origin),
+            ("provenance_agent", provenance["agent_json"] == expected_agent),
+            (
+                "provenance_input",
+                deep_thaw(provenance["input_json"]) == expected_input,
+            ),
+        )
+        if not matches
+    ]
+    if mismatches:
+        raise ValueError(
+            "native material rows do not equal the issued Evidence record: "
+            + ", ".join(mismatches)
+        )
+
+
+def _validate_authored_context_source_writes(
+    *,
+    closure: ClosureManifest,
+    record: object,
+    auxiliary_writes: Sequence[AuxiliaryWrite],
+    evidence_head_advances: Sequence[EvidenceHeadAdvance],
+) -> None:
+    """Keep the authored-Context subtype exact and executive-owned."""
+
+    from .context_catalog import (
+        AUTHORED_CONTEXT_EVIDENCE_SUBTYPE,
+        ComposedContext,
+    )
+
+    if type(record) is not ComposedContext:
+        raise TypeError("authored Context Evidence requires exact ComposedContext")
+    record.verify_issued()
+    assignment = record.assignment.document
+    selection = record.selection
+    manifest = record.manifest
+    evidence_rows = tuple(
+        item
+        for item in auxiliary_writes
+        if item.table is AuxiliaryTable.EVIDENCE_ITEM_REVISION
+    )
+    links = tuple(
+        sorted(
+            (
+                int(item.values["ordinal"]),
+                str(item.values["role"]),
+                str(item.values["blob_sha256"]),
+            )
+            for item in auxiliary_writes
+            if item.table is AuxiliaryTable.EVIDENCE_BLOB
+        )
+    )
+    provenance_rows = tuple(
+        item
+        for item in auxiliary_writes
+        if item.table is AuxiliaryTable.PROVENANCE_EVENT
+    )
+    if (
+        len(evidence_rows) != 1
+        or len(provenance_rows) != 1
+        or len(evidence_head_advances) != 1
+    ):
+        raise ValueError(
+            "authored Context requires one Evidence, provenance, and head advance"
+        )
+    evidence_id = f"context-evidence:{assignment['assignment_id']}"
+    expected_subject = {
+        "project_id": str(assignment["project_id"]),
+        "mission_id": str(assignment["mission_id"]),
+        "assignment_kind": str(assignment["assignment_kind"]),
+        "assignment_id": str(assignment["assignment_id"]),
+        "assignment_revision": str(assignment["assignment_revision"]),
+        "executive_epoch_id": selection.authority.executive_epoch_id,
+        "executive_epoch_authority_sha256": selection.authority.authority_sha256,
+        "context_selection_sha256": selection.digest_sha256,
+        "context_manifest_sha256": manifest.digest_sha256,
+    }
+    expected_links = (
+        (0, "context_selection", selection.digest_sha256),
+        (1, "context_manifest", manifest.digest_sha256),
+    )
+    evidence = evidence_rows[0].values
+    advance = evidence_head_advances[0]
+    provenance = provenance_rows[0].values
+    if (
+        evidence["evidence_id"] != evidence_id
+        or evidence["revision"] != 1
+        or evidence["subtype"] != AUTHORED_CONTEXT_EVIDENCE_SUBTYPE
+        or evidence["subject_json"] != expected_subject
+        or evidence["exact_scope_json"]
+        != {"scope": "one executive-authored noncanonical Context assignment"}
+        or evidence["rigor"] != "exact_authored_context_identity"
+        or links != expected_links
+        or advance.evidence_id != evidence_id
+        or advance.target_revision != 1
+        or advance.expected_revision is not None
+        or advance.expected_payload_digest is not None
+        or closure.root.target_id != evidence_id
+        or closure.root.target_revision != 1
+        or provenance["origin_json"]
+        != {"source": "coordinating_codex_executive"}
+        or provenance["activity_json"] != {"kind": "author_context_selection"}
+        or provenance["input_json"]
+        != {
+            "assignment_sha256": record.assignment.digest_sha256,
+            "catalog_sha256": record.catalog.digest_sha256,
+        }
+    ):
+        raise ValueError(
+            "authored Context rows do not equal the issued semantic record"
+        )
+
+
+def _validate_executive_continuity_persistence(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    record: object,
+) -> None:
+    """CAS one continuity record against Mission and continuity state.
+
+    The command envelope already carries the record's complete Store
+    precondition.  This transaction-time check additionally proves that the
+    named Mission is still the exact current Mission snapshot and that the one
+    per-Mission continuity stream still ends at the record's exact semantic
+    predecessor.  Command replay returns before this check, preserving the
+    original sealed result after later commits.
+    """
+
+    from .mission_executive import (
+        ContinuationCheckpoint,
+        ExecutiveEpochRecord,
+        FailedExecutiveEpochRecord,
+    )
+
+    if type(record) not in {
+        ExecutiveEpochRecord,
+        ContinuationCheckpoint,
+        FailedExecutiveEpochRecord,
+    }:
+        raise TypeError("Executive continuity persistence requires an issued record")
+    record.verify_issued()
+    document = record.document
+    metadata = connection.execute(
+        "SELECT project_id, current_project_commit, current_root_digest, "
+        "canonical_authority_json, canonical_authority_digest "
+        "FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("Executive continuity has no Store metadata")
+    preconditions = document["store_preconditions"]
+    current_authority = loads_strict_json_object(
+        str(metadata["canonical_authority_json"])
+    )
+    if (
+        str(metadata["project_id"]) != project_id
+        or document["project_id"] != project_id
+        or int(metadata["current_project_commit"])
+        != int(preconditions["project_commit"])
+        or str(metadata["current_root_digest"]) != preconditions["root_digest"]
+        or str(metadata["canonical_authority_digest"])
+        != preconditions["canonical_authority_digest"]
+        or current_authority != deep_thaw(preconditions["canonical_authority"])
+    ):
+        raise StaleCommandError(
+            "Executive continuity Store precondition changed before persistence"
+        )
+
+    mission_bundle, mission_bundle_digest = _load_current_mission_bundle_snapshot(
+        connection,
+        project_id=project_id,
+    )
+    missions = tuple(
+        mission
+        for mission in mission_bundle.document["missions"]
+        if mission["mission_id"] == document["mission_id"]
+    )
+    if (
+        mission_bundle_digest != document["mission_bundle_sha256"]
+        or len(missions) != 1
+        or int(missions[0]["revision"]) != int(document["mission_revision"])
+        or missions[0]["lifecycle"] != "active"
+        or not missions[0]["effective"]
+    ):
+        raise StaleCommandError(
+            "Executive continuity Mission binding changed before persistence"
+        )
+
+    head = connection.execute(
+        "SELECT h.revision, h.payload_digest, r.subtype, r.subject_json "
+        "FROM evidence_item_head h JOIN evidence_item_revision r "
+        "ON r.evidence_id = h.evidence_id AND r.revision = h.revision "
+        "WHERE h.evidence_id = ?",
+        (document["continuity_evidence_id"],),
+    ).fetchone()
+    target_revision = int(document["continuity_revision"])
+    if target_revision == 1:
+        if head is not None:
+            raise StaleCommandError(
+                "initial Executive Epoch cannot replace a continuity head"
+            )
+        return
+    if head is None or int(head["revision"]) != target_revision - 1:
+        raise StaleCommandError(
+            "Executive continuity predecessor is not the current head"
+        )
+    if str(head["subtype"]) != "executive_continuity":
+        raise WorkspaceIntegrityError(
+            "Executive continuity stream head has another Evidence subtype"
+        )
+    subject = loads_strict_json_object(str(head["subject_json"]))
+    if document["kind"] in {
+        "continuation_checkpoint",
+        "failed_executive_epoch",
+    }:
+        expected = {
+            "project_id": project_id,
+            "mission_id": document["mission_id"],
+            "entry_kind": "executive_epoch",
+            "executive_epoch_id": document["executive_epoch_id"],
+            "document_sha256": document["executive_epoch_record_sha256"],
+        }
+        if subject != expected:
+            raise StaleCommandError(
+                "continuity terminal does not close the exact current epoch"
+            )
+        return
+
+    predecessor = document["predecessor_checkpoint"]
+    expected = {
+        "project_id": project_id,
+        "mission_id": document["mission_id"],
+        "entry_kind": predecessor["entry_kind"],
+        "executive_epoch_id": predecessor["executive_epoch_id"],
+        "document_sha256": predecessor["document_sha256"],
+    }
+    if (
+        subject != expected
+        or str(head["payload_digest"])
+        != predecessor["evidence_payload_digest"]
+        or int(head["revision"]) != predecessor["evidence_revision"]
+    ):
+        raise StaleCommandError(
+            "successor Executive Epoch does not adopt the exact current terminal"
+        )
+
+
+def _validate_native_material_persistence(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    record: object,
+) -> None:
+    """Recheck Mission and open Executive Epoch in the writer transaction."""
+
+    from .mission_evidence import NativeMaterialEvidence
+
+    if type(record) is not NativeMaterialEvidence:
+        raise TypeError("native material persistence requires its issued record")
+    record.verify_issued()
+    document = record.document
+    metadata = connection.execute(
+        "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if (
+        metadata is None
+        or str(metadata["project_id"]) != project_id
+        or document["project_id"] != project_id
+    ):
+        raise StaleCommandError("native material belongs to another project")
+    mission_bundle, mission_bundle_digest = _load_current_mission_bundle_snapshot(
+        connection,
+        project_id=project_id,
+    )
+    missions = tuple(
+        mission
+        for mission in mission_bundle.document["missions"]
+        if mission["mission_id"] == document["mission_id"]
+    )
+    if (
+        mission_bundle_digest != document["mission_bundle_sha256"]
+        or len(missions) != 1
+        or int(missions[0]["revision"]) != int(document["mission_revision"])
+        or missions[0]["lifecycle"] != "active"
+        or not missions[0]["effective"]
+    ):
+        raise StaleCommandError(
+            "native material Mission binding changed before persistence"
+        )
+    head = connection.execute(
+        "SELECT h.revision, h.payload_digest, r.subtype, r.subject_json "
+        "FROM evidence_item_head h JOIN evidence_item_revision r "
+        "ON r.evidence_id = h.evidence_id AND r.revision = h.revision "
+        "WHERE h.evidence_id = ?",
+        (document["continuity_evidence_id"],),
+    ).fetchone()
+    if (
+        head is None
+        or int(head["revision"]) != int(document["continuity_revision"])
+        or str(head["payload_digest"])
+        != document["continuity_payload_digest"]
+        or str(head["subtype"]) != "executive_continuity"
+    ):
+        raise StaleCommandError(
+            "native material Executive Epoch closed or changed before persistence"
+        )
+    subject = loads_strict_json_object(str(head["subject_json"]))
+    if (
+        set(subject)
+        != {
+            "project_id",
+            "mission_id",
+            "entry_kind",
+            "executive_epoch_id",
+            "document_sha256",
+        }
+        or subject["project_id"] != project_id
+        or subject["mission_id"] != document["mission_id"]
+        or subject["entry_kind"] != "executive_epoch"
+        or subject["executive_epoch_id"] != document["executive_epoch_id"]
+        or not isinstance(subject["document_sha256"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", subject["document_sha256"]) is None
+    ):
+        raise StaleCommandError(
+            "native material is not bound to the current open Executive Epoch"
+        )
+    if document["kind"] == "captured_native_material":
+        if int(document["evidence_revision"]) != 1:
+            raise StaleCommandError("native material capture is not revision one")
+        return
+    if document["kind"] == "native_material_interpretation":
+        lineage_head = connection.execute(
+            "SELECT h.revision, h.payload_digest, r.subtype "
+            "FROM evidence_item_head h JOIN evidence_item_revision r "
+            "ON r.evidence_id = h.evidence_id AND r.revision = h.revision "
+            "WHERE h.evidence_id = ?",
+            (document["evidence_id"],),
+        ).fetchone()
+        capture = connection.execute(
+            "SELECT r.payload_digest, r.subtype, b.role, b.blob_sha256 "
+            "FROM evidence_item_revision r JOIN evidence_blob b "
+            "ON b.evidence_id = r.evidence_id "
+            "AND b.evidence_revision = r.revision "
+            "WHERE r.evidence_id = ? AND r.revision = 1 AND b.ordinal = 0",
+            (document["evidence_id"],),
+        ).fetchone()
+        predecessor = document["predecessor"]
+        if (
+            lineage_head is None
+            or int(lineage_head["revision"])
+            != int(predecessor["evidence_revision"])
+            or str(lineage_head["payload_digest"])
+            != predecessor["evidence_payload_digest"]
+            or str(lineage_head["subtype"]) != "native_material"
+            or capture is None
+            or str(capture["payload_digest"])
+            != document["capture"]["evidence_payload_digest"]
+            or str(capture["subtype"]) != "native_material"
+            or str(capture["role"]) != "native_capture_record"
+            or str(capture["blob_sha256"])
+            != document["capture"]["record_sha256"]
+        ):
+            raise StaleCommandError(
+                "native material interpretation capture or predecessor changed"
+            )
+        return
+    authored_context = document["authored_context"]
+    context_head = connection.execute(
+        "SELECT h.revision, h.payload_digest, r.subtype, r.subject_json "
+        "FROM evidence_item_head h JOIN evidence_item_revision r "
+        "ON r.evidence_id = h.evidence_id AND r.revision = h.revision "
+        "WHERE h.evidence_id = ?",
+        (authored_context["context_evidence_id"],),
+    ).fetchone()
+    expected_context_subject = {
+        "project_id": project_id,
+        "mission_id": document["mission_id"],
+        "assignment_kind": authored_context["assignment_kind"],
+        "assignment_id": authored_context["assignment_id"],
+        "assignment_revision": str(authored_context["assignment_revision"]),
+        "executive_epoch_id": authored_context["executive_epoch_id"],
+        "executive_epoch_authority_sha256": authored_context[
+            "executive_epoch_authority_sha256"
+        ],
+        "context_selection_sha256": authored_context[
+            "context_selection_sha256"
+        ],
+        "context_manifest_sha256": authored_context["context_manifest_sha256"],
+    }
+    if (
+        context_head is None
+        or int(context_head["revision"])
+        != int(authored_context["context_evidence_revision"])
+        or str(context_head["payload_digest"])
+        != authored_context["context_evidence_payload_digest"]
+        or str(context_head["subtype"]) != "authored_context_selection"
+        or loads_strict_json_object(str(context_head["subject_json"]))
+        != expected_context_subject
+        or authored_context["assignment_kind"] != "native_delegation"
+        or authored_context["executive_epoch_id"]
+        != document["executive_epoch_id"]
+    ):
+        raise StaleCommandError(
+            "native material authored Context is absent, stale, or foreign"
+        )
+
+
+def _validate_authored_context_persistence(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    record: object,
+) -> None:
+    """Recheck the Mission and open Executive Epoch for authored Context."""
+
+    from .context_catalog import ComposedContext
+
+    if type(record) is not ComposedContext:
+        raise TypeError("authored Context persistence requires ComposedContext")
+    record.verify_issued()
+    assignment = record.assignment.document
+    authority = record.selection.authority
+    authority.verify_issued()
+    metadata = connection.execute(
+        "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if (
+        metadata is None
+        or str(metadata["project_id"]) != project_id
+        or assignment["project_id"] != project_id
+        or authority.entry.project_id != project_id
+    ):
+        raise StaleCommandError("authored Context belongs to another project")
+    mission_bundle, mission_bundle_digest = _load_current_mission_bundle_snapshot(
+        connection,
+        project_id=project_id,
+    )
+    missions = tuple(
+        mission
+        for mission in mission_bundle.document["missions"]
+        if mission["mission_id"] == assignment["mission_id"]
+    )
+    if (
+        mission_bundle_digest != assignment["mission_bundle_sha256"]
+        or len(missions) != 1
+        or int(missions[0]["revision"]) != int(assignment["mission_revision"])
+        or missions[0]["lifecycle"] != "active"
+        or not missions[0]["effective"]
+        or authority.mission_id != assignment["mission_id"]
+        or authority.mission_revision != int(assignment["mission_revision"])
+    ):
+        raise StaleCommandError(
+            "authored Context Mission binding changed before persistence"
+        )
+    head = connection.execute(
+        "SELECT h.revision, h.payload_digest, r.subtype, r.subject_json "
+        "FROM evidence_item_head h JOIN evidence_item_revision r "
+        "ON r.evidence_id = h.evidence_id AND r.revision = h.revision "
+        "WHERE h.evidence_id = ?",
+        (authority.entry.evidence_id,),
+    ).fetchone()
+    if (
+        head is None
+        or int(head["revision"]) != authority.entry.evidence_revision
+        or str(head["payload_digest"])
+        != authority.entry.evidence_payload_digest
+        or str(head["subtype"]) != "executive_continuity"
+    ):
+        raise StaleCommandError(
+            "authored Context Executive Epoch closed or changed before persistence"
+        )
+    subject = loads_strict_json_object(str(head["subject_json"]))
+    if (
+        set(subject)
+        != {
+            "project_id",
+            "mission_id",
+            "entry_kind",
+            "executive_epoch_id",
+            "document_sha256",
+        }
+        or subject["project_id"] != project_id
+        or subject["mission_id"] != assignment["mission_id"]
+        or subject["entry_kind"] != "executive_epoch"
+        or subject["executive_epoch_id"] != authority.executive_epoch_id
+        or subject["document_sha256"] != authority.entry.record.digest_sha256
+    ):
+        raise StaleCommandError(
+            "authored Context is not bound to the current open Executive Epoch"
+        )
+
+
+def _verified_semantic_output_source(value: object) -> Mapping[str, Any]:
+    from .mission_semantic_output import VerifiedSessionSemanticOutput
+
+    if type(value) is not VerifiedSessionSemanticOutput:
+        raise TypeError("Admission persistence requires verified semantic output")
+    value.verify_issued()
+    return deep_freeze(
+        {
+            "semantic_output_kind": value.value.document["kind"],
+            "semantic_output_digest": value.value.digest_sha256,
+            "mission_bundle_digest": value.mission_bundle_digest,
+            "session_id": value.session_id,
+            "session_plan_digest": value.session_plan_digest,
+            "context_id": value.context_id,
+            "context_digest": value.context_digest,
+            "context_manifest_sha256": value.context_manifest_sha256,
+            "attempt_id": value.attempt_id,
+            "result_digest": value.result_digest,
+            "finished_at": value.finished_at,
+            "evidence_id": value.evidence_id,
+            "evidence_revision": value.evidence_revision,
+            "evidence_payload_digest": value.evidence_payload_digest,
+            "closure_id": value.closure_id,
+            "closure_digest": value.closure_digest,
+            "blob_sha256": value.blob_sha256,
+            "blob_byte_length": value.blob_byte_length,
+            "evidence_read_authorization_sha256": (
+                value.evidence_read_authorization_sha256
+            ),
+            "observed_project_commit": value.observed_project_commit,
+            "observed_root_digest": value.observed_root_digest,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+    )
+
+
+def _admission_auxiliary_projection(
+    source: object,
+    *,
+    command_kind: str,
+) -> Mapping[tuple[AuxiliaryTable, str], Mapping[str, Any]]:
+    """Project exact issuer-sealed Admission sources into one immutable row."""
+
+    from .admission_contract import AdmissionCase, AdmissionDecision, AdmissionReview
+    from .admission_preparation import (
+        INCUMBENT_ADMISSION_ADAPTER_ID,
+        INCUMBENT_ADMISSION_ADAPTER_SHA256,
+        INCUMBENT_ADMISSION_ADAPTER_VERSION,
+    )
+
+    document = source[0]
+    if command_kind == "resolve_candidate_a1_from_admission_decision":
+        decision, binding = source
+        resolution_reason = {
+            "authorize_exact_delta": "authorized_exact_delta",
+            "reject": "rejected_candidate",
+            "blocked": "blocked_candidate",
+        }.get(decision.document["disposition"])
+        if resolution_reason is None:
+            raise ValueError("Admission Decision disposition is not terminal")
+        request = {
+            "decision_id": decision.document["decision_id"],
+            "decision_digest": decision.digest_sha256,
+            "open_a1_binding_digest": binding.digest_sha256,
+            "hold_id": binding.hold_id,
+        }
+        command_request_digest = canonical_payload(request).sha256
+        resolution_id = f"resolution:admission:{decision.digest_sha256}"
+        return {
+            (AuxiliaryTable.HOLD_RESOLUTION, resolution_id): {
+                "resolution_id": resolution_id,
+                "hold_id": binding.hold_id,
+                "authorization_json": {
+                    "command_request_digest": command_request_digest,
+                    "principal_id": decision.document["admitter"]["principal_id"],
+                    "review_context_id": decision.document["admitter"]["context_id"],
+                    "resolution_authorization_digest": decision.digest_sha256,
+                },
+                "resolution_json": {
+                    "reason_code": resolution_reason,
+                    "decision_id": decision.document["decision_id"],
+                    "decision_digest": decision.digest_sha256,
+                    "open_a1_binding_digest": binding.digest_sha256,
+                    "remaining_hold_ids": [],
+                },
+            }
+        }
+
+    if command_kind == "persist_admission_canonical_intent":
+        decision, successor_bytes, close_certificate, authority_binding = source
+        successor = loads_strict_json_object(successor_bytes)
+        if canonical_json_bytes(successor) != successor_bytes:
+            raise ValueError("canonical successor bytes must be exact canonical JSON")
+        transaction_id = f"canonical-txn:{decision.digest_sha256}"
+        mission_id = str(close_certificate.parameters["mission_id"])
+        intent = {
+            "schema_version": "mathematical_research.admission_canonical_intent.v1",
+            "transaction_id": transaction_id,
+            "decision_ref": deep_thaw(decision.to_reference()),
+            "case_ref": deep_thaw(decision.document["case_ref"]),
+            "candidate_ref": deep_thaw(decision.document["candidate_ref"]),
+            "mission_id": mission_id,
+            "mission_close_transition_digest": close_certificate.transition_sha256,
+            "mission_close_transition": {
+                "transition_kind": close_certificate.transition_kind.value,
+                "parameters": deep_thaw(close_certificate.parameters),
+                "before_mission": deep_thaw(
+                    close_certificate.before_mission.document
+                ),
+                "before_mission_digest": (
+                    close_certificate.before_mission.digest_sha256
+                ),
+                "after_mission": deep_thaw(
+                    close_certificate.after_mission.document
+                ),
+                "after_mission_digest": close_certificate.after_mission.digest_sha256,
+                "transition_digest": close_certificate.transition_sha256,
+            },
+            "canonical_prestate": deep_thaw(decision.document["canonical_prestate"]),
+            "canonical_poststate": deep_thaw(decision.document["canonical_poststate"]),
+            "successor_digest": _digest(successor_bytes),
+            "workspace_prestate": authority_binding.to_mapping(),
+            "recovery": "retry_exact_decision_successor_then_persist_receipt_and_rebind",
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+        }
+        values = {
+            "transaction_id": transaction_id,
+            "decision_id": decision.document["decision_id"],
+            "decision_digest": decision.digest_sha256,
+            "case_id": decision.document["case_ref"]["case_id"],
+            "candidate_id": decision.document["candidate_ref"]["candidate_id"],
+            "candidate_revision": decision.document["candidate_ref"]["revision"],
+            "candidate_digest": decision.document["candidate_ref"]["digest_sha256"],
+            "mission_id": mission_id,
+            "mission_close_transition_digest": close_certificate.transition_sha256,
+            "intent_json": intent,
+            "intent_digest": canonical_payload(intent).sha256,
+            "successor_json": successor,
+            "successor_digest": _digest(successor_bytes),
+            "canonical_pre_digest": decision.document["canonical_prestate"]["raw_sha256"],
+            "canonical_post_digest": decision.document["canonical_poststate"]["raw_sha256"],
+            "lifecycle": "pending",
+            "receipt_json": None,
+            "receipt_digest": None,
+            "workspace_rebind_json": None,
+            "workspace_rebind_digest": None,
+            "canonical_effect": "none",
+        }
+        return {
+            (AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION, transaction_id): values
+        }
+
+    if command_kind in {
+        "persist_admission_canonical_receipt",
+        "complete_admission_canonical_rebind",
+    }:
+        decision, receipt, close_certificate, transaction = source[:4]
+        values = {
+            "transaction_id": transaction.transaction_id,
+            "decision_id": transaction.decision_id,
+            "decision_digest": transaction.decision_digest,
+            "case_id": transaction.case_id,
+            "candidate_id": transaction.candidate_id,
+            "candidate_revision": transaction.candidate_revision,
+            "candidate_digest": transaction.candidate_digest,
+            "mission_id": transaction.mission_id,
+            "mission_close_transition_digest": (
+                transaction.mission_close_transition_digest
+            ),
+            "intent_json": deep_thaw(transaction.intent),
+            "intent_digest": transaction.intent_digest,
+            "successor_json": deep_thaw(transaction.successor),
+            "successor_digest": transaction.successor_digest,
+            "canonical_pre_digest": transaction.canonical_pre_digest,
+            "canonical_post_digest": transaction.canonical_post_digest,
+            "lifecycle": "applied",
+            "receipt_json": deep_thaw(receipt.document),
+            "receipt_digest": receipt.digest_sha256,
+            "workspace_rebind_json": None,
+            "workspace_rebind_digest": None,
+            "canonical_effect": "exact_authorized_delta",
+            "created_at": transaction.created_at,
+        }
+        if command_kind == "complete_admission_canonical_rebind":
+            post_authority = deep_thaw(source[4])
+            rebind = {
+                "schema_version": "mathematical_research.admission_workspace_rebind.v1",
+                "transaction_id": transaction.transaction_id,
+                "decision_ref": deep_thaw(decision.to_reference()),
+                "receipt_digest": receipt.digest_sha256,
+                "mission_id": transaction.mission_id,
+                "mission_close_transition_digest": (
+                    close_certificate.transition_sha256
+                ),
+                "workspace_prestate": {
+                    "project_id": transaction.project_id,
+                    "root_identity": transaction.root_identity,
+                    "project_commit": transaction.project_commit,
+                    "root_digest": transaction.root_digest,
+                    "canonical_authority_digest": (
+                        transaction.canonical_authority_digest
+                    ),
+                },
+                "post_canonical_authority": post_authority,
+                "post_canonical_authority_digest": canonical_payload(
+                    post_authority
+                ).sha256,
+                "mission_lifecycle": "closed",
+                "workspace_path_status": "rebound",
+                "canonical_effect": "exact_authorized_delta",
+                "mathematical_effect": "none",
+            }
+            values.update(
+                {
+                    "lifecycle": "rebound",
+                    "workspace_rebind_json": rebind,
+                    "workspace_rebind_digest": canonical_payload(rebind).sha256,
+                }
+            )
+        return {
+            (
+                AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION,
+                transaction.transaction_id,
+            ): values
+        }
+
+    output = source[1]
+    candidate = source[2]
+    output_source = deep_thaw(_verified_semantic_output_source(output))
+    common_source: dict[str, Any] = {
+        "schema_version": "mathematical_research.admission_store_source.v1",
+        "record_kind": command_kind.removeprefix("persist_admission_"),
+        "verified_output": output_source,
+        "candidate_digest": candidate.digest_sha256,
+        "canonical_effect": "none",
+        "mathematical_effect": "none",
+    }
+    if command_kind == "persist_admission_case":
+        if type(document) is not AdmissionCase:
+            raise TypeError("Admission Case projection requires AdmissionCase")
+        authority_binding = source[3]
+        common_source.update(
+            {
+                "issuer_source_digests": list(document._source_digests),
+                "workspace_canonical_authority": authority_binding.to_mapping(),
+                "workspace_canonical_authority_binding_digest": (
+                    authority_binding.digest_sha256
+                ),
+                "proposed_successor_state": deep_thaw(
+                    output.value.document["proposed_successor_state"]
+                ),
+                "simulation": {
+                    "adapter_id": INCUMBENT_ADMISSION_ADAPTER_ID,
+                    "adapter_version": INCUMBENT_ADMISSION_ADAPTER_VERSION,
+                    "adapter_sha256": INCUMBENT_ADMISSION_ADAPTER_SHA256,
+                    "before_sha256": document.document["canonical_prestate"][
+                        "normalized_sha256"
+                    ],
+                    "after_sha256": document.document["canonical_poststate"][
+                        "normalized_sha256"
+                    ],
+                    "changed_pointers": list(
+                        document.document["allowlisted_delta_pointers"]
+                    ),
+                    "canonical_write_performed": False,
+                    "mathematical_effect": "none",
+                },
+            }
+        )
+        table = AuxiliaryTable.ADMISSION_CASE
+        identity = str(document.document["case_id"])
+        values = {
+            "case_id": identity,
+            "candidate_id": candidate.document["candidate_id"],
+            "candidate_revision": candidate.document["revision"],
+            "candidate_digest": candidate.digest_sha256,
+            "document_json": deep_thaw(document.document),
+            "document_digest": document.digest_sha256,
+            "source_json": common_source,
+            "source_digest": canonical_payload(common_source).sha256,
+            "producing_session_id": output.session_id,
+            "producing_session_revision": output.value.document["session_revision"],
+            "producing_attempt_id": output.attempt_id,
+            "result_digest": output.result_digest,
+            "finished_at": output.finished_at,
+            "output_evidence_id": output.evidence_id,
+            "output_evidence_revision": output.evidence_revision,
+            "output_evidence_digest": output.evidence_payload_digest,
+            "output_closure_id": output.closure_id,
+            "output_closure_digest": output.closure_digest,
+            "canonical_pre_digest": document.document["canonical_prestate"][
+                "raw_sha256"
+            ],
+            "canonical_post_digest": document.document["canonical_poststate"][
+                "raw_sha256"
+            ],
+        }
+    elif command_kind == "persist_admission_review":
+        if type(document) is not AdmissionReview:
+            raise TypeError("Admission Review projection requires AdmissionReview")
+        case = source[3]
+        common_source.update(
+            {
+                "issuer_source_digests": list(document._source_bindings),
+                "case_digest": case.digest_sha256,
+            }
+        )
+        table = AuxiliaryTable.ADMISSION_REVIEW
+        identity = str(document.document["review_id"])
+        values = {
+            "review_id": identity,
+            "case_id": case.document["case_id"],
+            "candidate_id": candidate.document["candidate_id"],
+            "candidate_revision": candidate.document["revision"],
+            "candidate_digest": candidate.digest_sha256,
+            "review_role": document.document["review_role"],
+            "disposition": document.document["disposition"],
+            "document_json": deep_thaw(document.document),
+            "document_digest": document.digest_sha256,
+            "source_json": common_source,
+            "source_digest": canonical_payload(common_source).sha256,
+            "producing_session_id": output.session_id,
+            "producing_session_revision": output.value.document["session_revision"],
+            "producing_attempt_id": output.attempt_id,
+            "result_digest": output.result_digest,
+            "finished_at": output.finished_at,
+            "output_evidence_id": output.evidence_id,
+            "output_evidence_revision": output.evidence_revision,
+            "output_evidence_digest": output.evidence_payload_digest,
+            "output_closure_id": output.closure_id,
+            "output_closure_digest": output.closure_digest,
+        }
+    elif command_kind == "persist_admission_decision":
+        if type(document) is not AdmissionDecision:
+            raise TypeError("Admission Decision projection requires AdmissionDecision")
+        case, reviews, a1_binding = source[3], source[4], source[5]
+        common_source.update(
+            {
+                "issuer_source_digests": list(document._source_digests),
+                "case_digest": case.digest_sha256,
+                "review_digests": [item.digest_sha256 for item in reviews],
+                "open_a1_binding": (
+                    a1_binding.to_mapping() if a1_binding is not None else None
+                ),
+                "open_a1_binding_digest": (
+                    a1_binding.digest_sha256 if a1_binding is not None else None
+                ),
+            }
+        )
+        table = AuxiliaryTable.ADMISSION_DECISION
+        identity = str(document.document["decision_id"])
+        values = {
+            "decision_id": identity,
+            "case_id": case.document["case_id"],
+            "candidate_id": candidate.document["candidate_id"],
+            "candidate_revision": candidate.document["revision"],
+            "candidate_digest": candidate.digest_sha256,
+            "disposition": document.document["disposition"],
+            "document_json": deep_thaw(document.document),
+            "document_digest": document.digest_sha256,
+            "source_json": common_source,
+            "source_digest": canonical_payload(common_source).sha256,
+            "producing_session_id": output.session_id,
+            "producing_session_revision": output.value.document["session_revision"],
+            "producing_attempt_id": output.attempt_id,
+            "result_digest": output.result_digest,
+            "finished_at": output.finished_at,
+            "output_evidence_id": output.evidence_id,
+            "output_evidence_revision": output.evidence_revision,
+            "output_evidence_digest": output.evidence_payload_digest,
+            "output_closure_id": output.closure_id,
+            "output_closure_digest": output.closure_digest,
+            "open_a1_binding_digest": (
+                a1_binding.digest_sha256 if a1_binding is not None else None
+            ),
+        }
+    else:
+        raise ValueError("unsupported Admission persistence command")
+    return {(table, identity): values}
+
+
 def _validate_source_to_writes(
     *,
     family: RevisionCommandFamily,
@@ -4822,6 +10452,9 @@ def _validate_source_to_writes(
     writes: Sequence[RevisionWrite],
     auxiliary_writes: Sequence[AuxiliaryWrite],
     evidence_head_advances: Sequence[EvidenceHeadAdvance],
+    prepared_receipt: object | None = None,
+    allocation: Mapping[str, Any] | None = None,
+    result_context: _CurrentAttemptResultContext | None = None,
 ) -> None:
     """Reject any semantic row not projected from the typed domain source."""
 
@@ -4845,11 +10478,28 @@ def _validate_source_to_writes(
         if command_kind in {
             "persist_validated_inactive_topology",
             "persist_mission_runtime_topology",
-            "mission_state_transition",
         } and {write.object_id.key for write in writes} != set(records):
             raise ValueError(
                 "Mission persistence must write the complete post-state projection"
             )
+        if command_kind == "mission_state_transition":
+            before_records = _mission_source_records(source.before_mission)
+            changed_keys = {
+                object_key
+                for object_key, payload in records.items()
+                if object_key not in before_records
+                or canonical_payload(before_records[object_key]).sha256
+                != canonical_payload(payload).sha256
+            }
+            written_keys = {write.object_id.key for write in writes}
+            if frozenset(written_keys) not in {
+                frozenset(changed_keys),
+                frozenset(records),
+            }:
+                raise ValueError(
+                    "Mission transition must write its exact changed records or "
+                    "the complete exact post-state projection"
+                )
         projected_reservations = _mission_reservation_projection(
             mission_source, command_id=command_id
         )
@@ -4926,6 +10576,13 @@ def _validate_source_to_writes(
                     )
     elif family is RevisionCommandFamily.EVIDENCE:
         from .attempt_contract import AttemptEvidenceBinding
+        from .context_catalog import ComposedContext
+        from .mission_executive import (
+            ContinuationCheckpoint,
+            ExecutiveEpochRecord,
+            FailedExecutiveEpochRecord,
+        )
+        from .mission_evidence import NativeMaterialEvidence
 
         if (
             isinstance(source, tuple)
@@ -4955,6 +10612,58 @@ def _validate_source_to_writes(
                     binding,
                     command_id=command_id,
                 ),
+            )
+        elif (
+            isinstance(source, tuple)
+            and len(source) == 2
+            and type(source[0]) is ClosureManifest
+            and type(source[1]) in {
+                ExecutiveEpochRecord,
+                ContinuationCheckpoint,
+                FailedExecutiveEpochRecord,
+            }
+        ):
+            closure, record = source
+            _validate_evidence_source_writes(
+                closure, auxiliary_writes, evidence_head_advances
+            )
+            _validate_executive_continuity_source_writes(
+                closure=closure,
+                record=record,
+                auxiliary_writes=auxiliary_writes,
+                evidence_head_advances=evidence_head_advances,
+            )
+        elif (
+            isinstance(source, tuple)
+            and len(source) == 2
+            and type(source[0]) is ClosureManifest
+            and type(source[1]) is NativeMaterialEvidence
+        ):
+            closure, record = source
+            _validate_evidence_source_writes(
+                closure, auxiliary_writes, evidence_head_advances
+            )
+            _validate_native_material_source_writes(
+                closure=closure,
+                record=record,
+                auxiliary_writes=auxiliary_writes,
+                evidence_head_advances=evidence_head_advances,
+            )
+        elif (
+            isinstance(source, tuple)
+            and len(source) == 2
+            and type(source[0]) is ClosureManifest
+            and type(source[1]) is ComposedContext
+        ):
+            closure, record = source
+            _validate_evidence_source_writes(
+                closure, auxiliary_writes, evidence_head_advances
+            )
+            _validate_authored_context_source_writes(
+                closure=closure,
+                record=record,
+                auxiliary_writes=auxiliary_writes,
+                evidence_head_advances=evidence_head_advances,
             )
         else:
             _validate_evidence_source_writes(
@@ -4991,39 +10700,45 @@ def _validate_source_to_writes(
             )
         _require_exact_auxiliary_rows(
             actual=auxiliary_writes,
-            expected=_attempt_auxiliary_projection(source, command_id=command_id),
+            expected=_attempt_auxiliary_projection(
+                source,
+                command_id=command_id,
+                prepared_receipt=prepared_receipt,
+                allocation=allocation,
+                result_context=result_context,
+            ),
         )
     elif family is RevisionCommandFamily.ADMISSION:
-        preparation = source[0] if isinstance(source, tuple) else source
-        case_id = preparation.document["case_id"]
-        simulation = source[1] if isinstance(source, tuple) else None
-        closure_bundle = (
-            source[2] if isinstance(source, tuple) and len(source) == 3 else None
-        )
-        if simulation is None or closure_bundle is None:
-            raise ValueError(
-                "Admission persistence requires exact preparation, simulation, and Evidence closure"
-            )
-        proposed_delta_digest = _digest(
-            canonical_json_bytes(preparation.document.get("proposed_delta", ()))
-        )
-        expected = {
-            (
-                AuxiliaryTable.ADMISSION_CASE_PREPARATION,
-                case_id,
-            ): {
-                "case_id": case_id,
-                "subject_json": preparation.document.get("candidate_ref", {}),
-                "evidence_closure_digest": closure_bundle.manifest.manifest_sha256,
-                "delta_preview_digest": proposed_delta_digest,
-                "delta_preview_json": {
-                    "changed_pointers": list(simulation.changed_pointers),
-                    "simulation_only": True,
-                },
-                "lifecycle": "prepared",
+        if command_kind == "complete_admission_canonical_rebind":
+            close_certificate = source[2]
+            before_records = _mission_source_records(close_certificate.before_mission)
+            after_records = _mission_source_records(close_certificate.after_mission)
+            changed_records = {
+                object_key: payload
+                for object_key, payload in after_records.items()
+                if canonical_payload(before_records[object_key]).sha256
+                != canonical_payload(payload).sha256
             }
-        }
-        _require_exact_auxiliary_rows(actual=auxiliary_writes, expected=expected)
+            if {write.object_id.key for write in writes} != set(changed_records):
+                raise ValueError(
+                    "canonical rebind must write the exact complete Mission-close delta"
+                )
+            for write in writes:
+                if canonical_payload(write.payload).sha256 != canonical_payload(
+                    changed_records[write.object_id.key]
+                ).sha256:
+                    raise ValueError(
+                        "canonical rebind Mission row differs from the close certificate"
+                    )
+        elif writes:
+            raise ValueError("non-rebind Admission persistence has no identity writes")
+        _require_exact_auxiliary_rows(
+            actual=auxiliary_writes,
+            expected=_admission_auxiliary_projection(
+                source,
+                command_kind=command_kind,
+            ),
+        )
     elif family is RevisionCommandFamily.OPERATOR:
         from .workspace_commands import AlertBundle, CommandKind
 
@@ -5086,13 +10801,14 @@ def _validate_source_to_writes(
                 }
             if validation.resolved_hold_id is not None:
                 resolution_id = f"resolution:{command.command_id}"
+                authorization = {
+                    "command_request_digest": command.request_digest,
+                    "principal_id": command.principal.principal_id,
+                }
                 expected_rows[(AuxiliaryTable.HOLD_RESOLUTION, (resolution_id,))] = {
                     "resolution_id": resolution_id,
                     "hold_id": validation.resolved_hold_id,
-                    "authorization_json": {
-                        "command_request_digest": command.request_digest,
-                        "principal_id": command.principal.principal_id,
-                    },
+                    "authorization_json": authorization,
                     "resolution_json": {
                         "reason_code": validation.reason_code,
                         "remaining_hold_ids": list(validation.remaining_hold_ids),
@@ -5266,6 +10982,1033 @@ def _validate_source_to_writes(
         raise ValueError("compatibility observation has no persistence projection")
 
 
+def _validate_durable_verified_semantic_output(
+    connection: sqlite3.Connection,
+    *,
+    output: object,
+) -> None:
+    """Reconstruct one verified output's immutable Session/Attempt/Evidence chain."""
+
+    from .mission_model import session_plan_digest
+    from .mission_semantic_output import VerifiedSessionSemanticOutput
+
+    if type(output) is not VerifiedSessionSemanticOutput:
+        raise TypeError("Admission persistence requires verified semantic output")
+    output.verify_issued()
+    binding = connection.execute(
+        "SELECT b.*, r.envelope_json, r.envelope_digest FROM attempt_evidence_binding b "
+        "JOIN inbox_receipt r ON r.receipt_id = b.result_receipt_id "
+        "WHERE b.attempt_id = ?",
+        (output.attempt_id,),
+    ).fetchone()
+    if binding is None:
+        raise StaleCommandError("Admission output Attempt/Evidence binding is absent")
+    result = loads_strict_json_object(str(binding["envelope_json"]))
+    if (
+        canonical_payload(result).sha256 != str(binding["envelope_digest"])
+        or str(binding["result_digest"]) != output.result_digest
+        or str(binding["envelope_digest"]) != output.result_digest
+        or result.get("finished_at") != output.finished_at
+        or str(binding["evidence_id"]) != output.evidence_id
+        or int(binding["evidence_revision"]) != output.evidence_revision
+        or str(binding["evidence_payload_digest"])
+        != output.evidence_payload_digest
+        or str(binding["closure_id"]) != output.closure_id
+        or str(binding["closure_digest"]) != output.closure_digest
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission output result, timestamp, Evidence, or closure differs"
+        )
+    attempt = connection.execute(
+        "SELECT b.session_id, b.session_revision, i.envelope_json "
+        "FROM session_attempt_binding b JOIN outbox_intent i "
+        "ON i.intent_id = b.intent_id WHERE b.attempt_id = ?",
+        (output.attempt_id,),
+    ).fetchone()
+    if attempt is None or str(attempt["session_id"]) != output.session_id:
+        raise WorkspaceIntegrityError("Admission output Session binding is absent")
+    intent = loads_strict_json_object(str(attempt["envelope_json"]))
+    if (
+        intent.get("context_id") != output.context_id
+        or intent.get("context_digest") != output.context_digest
+    ):
+        raise WorkspaceIntegrityError("Admission output Context digest differs")
+    source = connection.execute(
+        "SELECT bundle_json FROM mission_bundle_snapshot WHERE bundle_digest = ? "
+        "ORDER BY project_commit_no LIMIT 1",
+        (output.mission_bundle_digest,),
+    ).fetchone()
+    if source is None:
+        raise WorkspaceIntegrityError("Admission output Mission snapshot is absent")
+    mission = loads_strict_json_object(str(source["bundle_json"]))
+    sessions = [
+        item for item in mission["sessions"] if item["session_id"] == output.session_id
+    ]
+    if (
+        len(sessions) != 1
+        or session_plan_digest(sessions[0]) != output.session_plan_digest
+        or sessions[0]["context_id"] != output.context_id
+        or sessions[0]["context_manifest_sha256"]
+        != output.context_manifest_sha256
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission output historical Session plan or Context differs"
+        )
+    evidence = connection.execute(
+        "SELECT payload_digest, availability_state, canonical_effect FROM "
+        "evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+        (output.evidence_id, output.evidence_revision),
+    ).fetchone()
+    closure = connection.execute(
+        "SELECT root_digest, contract_json FROM closure_manifest WHERE closure_id = ?",
+        (output.closure_id,),
+    ).fetchone()
+    if (
+        evidence is None
+        or closure is None
+        or str(evidence["payload_digest"]) != output.evidence_payload_digest
+        or str(evidence["availability_state"]) != "verified_available"
+        or str(evidence["canonical_effect"]) != "none"
+        or str(closure["root_digest"]) != output.closure_digest
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission output durable Evidence or closure is stale"
+        )
+    manifest = closure_manifest_from_payload(
+        loads_strict_json_object(str(closure["contract_json"]))
+    )
+    if manifest.manifest_sha256 != output.closure_digest:
+        raise WorkspaceIntegrityError("Admission output closure bytes differ")
+    artifacts = [
+        (index, item)
+        for index, item in enumerate(result.get("sealed_artifacts", ()))
+        if isinstance(item, Mapping) and item.get("name") == "final_message"
+    ]
+    if len(artifacts) != 1:
+        raise WorkspaceIntegrityError("Admission output final_message is not singular")
+    artifact_index, artifact = artifacts[0]
+    blob_link = connection.execute(
+        "SELECT blob_sha256, role FROM evidence_blob WHERE evidence_id = ? "
+        "AND evidence_revision = ? AND ordinal = ?",
+        (output.evidence_id, output.evidence_revision, artifact_index + 1),
+    ).fetchone()
+    if (
+        blob_link is None
+        or str(blob_link["role"])
+        != f"sealed_output.{artifact_index}.final_message"
+        or str(blob_link["blob_sha256"]) != output.blob_sha256
+        or artifact.get("sha256") != output.blob_sha256
+        or artifact.get("size_bytes") != output.blob_byte_length
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission output sealed artifact or CAS link differs"
+        )
+
+
+def _validate_admission_semantic_close_persistence(
+    connection: sqlite3.Connection,
+    *,
+    certificate: object,
+) -> None:
+    """Require an exact persisted Admission source before its Session closes."""
+
+    from .mission_model import MissionStateTransitionCertificate, MissionTransitionKind
+
+    if (
+        type(certificate) is not MissionStateTransitionCertificate
+        or certificate.transition_kind
+        is not MissionTransitionKind.RECORD_SESSION_SEMANTIC_OUTCOME
+    ):
+        return
+    binding = certificate.parameters.get("semantic_outcome_binding")
+    if not isinstance(binding, Mapping):
+        raise WorkspaceIntegrityError(
+            "semantic close certificate lacks its exact outcome binding"
+        )
+    sessions = [
+        item
+        for item in certificate.before_mission.document["sessions"]
+        if item["session_id"] == binding.get("session_id")
+    ]
+    if len(sessions) != 1:
+        raise WorkspaceIntegrityError(
+            "semantic close does not identify one exact source Session"
+        )
+    source_session = sessions[0]
+    if "execution_chain" in source_session:
+        attempt_id = binding.get("attempt_id")
+        result_digest = binding.get("result_digest")
+        chain_entries = [
+            item
+            for item in source_session["execution_chain"]
+            if item["attempt_id"] == attempt_id
+        ]
+        disposition = (
+            chain_entries[0]["current_disposition"]
+            if len(chain_entries) == 1
+            else None
+        )
+        settlement = connection.execute(
+            "SELECT * FROM session_settlement WHERE session_id = ? "
+            "AND settlement_contract_version = 7",
+            (binding.get("session_id"),),
+        ).fetchone()
+        persisted_disposition = connection.execute(
+            "SELECT * FROM session_attempt_disposition_transition "
+            "WHERE session_id = ? AND attempt_id = ?",
+            (binding.get("session_id"), attempt_id),
+        ).fetchone()
+        evidence_binding = connection.execute(
+            "SELECT binding_id, result_digest FROM attempt_evidence_binding "
+            "WHERE attempt_id = ?",
+            (attempt_id,),
+        ).fetchone()
+        if (
+            disposition is None
+            or disposition["action"] != "semantic_pending"
+            or settlement is None
+            or persisted_disposition is None
+            or evidence_binding is None
+            or str(settlement["final_attempt_id"]) != attempt_id
+            or str(settlement["evidence_binding_id"])
+            != str(evidence_binding["binding_id"])
+            or str(evidence_binding["result_digest"]) != result_digest
+            or str(persisted_disposition["disposition_id"])
+            != disposition["disposition_id"]
+            or str(persisted_disposition["disposition_sha256"])
+            != disposition["disposition_sha256"]
+            or str(persisted_disposition["result_digest"]) != result_digest
+            or str(persisted_disposition["action"]) != "semantic_pending"
+            or str(persisted_disposition["normalized_reason"])
+            != "provider_succeeded"
+            or str(persisted_disposition["termination_observation_sha256"])
+            != disposition["termination_observation_sha256"]
+        ):
+            raise WorkspaceIntegrityError(
+                "current semantic close lacks exact contract-7 accounting and provider-succeeded disposition"
+            )
+        if binding.get("outcome_class") == "candidate":
+            candidates = [
+                item
+                for item in certificate.before_mission.document["candidates"]
+                if item["producing_session_id"] == binding["session_id"]
+                and item["producing_attempt_id"] == attempt_id
+                and item["author"]["result_digest"] == result_digest
+            ]
+            candidate_row = (
+                None
+                if len(candidates) != 1
+                else connection.execute(
+                    "SELECT payload_digest FROM candidate_revision "
+                    "WHERE object_id = ? AND revision = ?",
+                    (
+                        candidates[0]["candidate_id"],
+                        candidates[0]["revision"],
+                    ),
+                ).fetchone()
+            )
+            if (
+                candidate_row is None
+                or str(candidate_row["payload_digest"])
+                != canonical_payload(candidates[0]).sha256
+            ):
+                raise WorkspaceIntegrityError(
+                    "current Candidate semantic close lacks its exact durable Candidate binding"
+                )
+    route = {
+        "admission_case": (
+            "admission_case",
+            "case_id",
+            "research_admission_case_outcome",
+        ),
+        "admission_review": (
+            "admission_review",
+            "review_id",
+            "research_admission_review_outcome",
+        ),
+        "admission_decision": (
+            "admission_decision",
+            "decision_id",
+            "research_admission_decision_outcome",
+        ),
+    }.get(binding.get("outcome_class"))
+    if route is None:
+        return
+    table, identity_column, expected_kind = route
+    if binding.get("semantic_output_kind") != expected_kind:
+        raise WorkspaceIntegrityError(
+            "Admission semantic close class and output kind differ"
+        )
+    semantic_output_id = binding.get("semantic_output_id")
+    if not isinstance(semantic_output_id, str) or not semantic_output_id:
+        raise WorkspaceIntegrityError(
+            "Admission semantic close has no exact output identity"
+        )
+    row = connection.execute(
+        f"SELECT * FROM {table} WHERE {identity_column} = ?",
+        (semantic_output_id,),
+    ).fetchone()
+    if row is None:
+        raise StaleCommandError(
+            "Admission semantic output must be durably persisted before Session close"
+        )
+    document = loads_strict_json_object(str(row["document_json"]))
+    source = loads_strict_json_object(str(row["source_json"]))
+    if (
+        canonical_payload(document).sha256 != str(row["document_digest"])
+        or canonical_payload(source).sha256 != str(row["source_digest"])
+        or source.get("record_kind") != table.removeprefix("admission_")
+        or source.get("canonical_effect") != "none"
+        or source.get("mathematical_effect") != "none"
+    ):
+        raise WorkspaceIntegrityError(
+            "persisted Admission document or source digest is invalid"
+        )
+    verified = source.get("verified_output")
+    if not isinstance(verified, Mapping):
+        raise WorkspaceIntegrityError(
+            "persisted Admission row lacks its verified semantic source"
+        )
+    binding_to_source = {
+        "semantic_output_kind": "semantic_output_kind",
+        "semantic_output_digest": "semantic_output_digest",
+        "source_mission_bundle_digest": "mission_bundle_digest",
+        "session_id": "session_id",
+        "session_plan_digest": "session_plan_digest",
+        "context_id": "context_id",
+        "context_digest": "context_digest",
+        "context_manifest_sha256": "context_manifest_sha256",
+        "attempt_id": "attempt_id",
+        "result_digest": "result_digest",
+        "finished_at": "finished_at",
+        "evidence_id": "evidence_id",
+        "evidence_revision": "evidence_revision",
+        "evidence_payload_digest": "evidence_payload_digest",
+        "closure_id": "closure_id",
+        "closure_digest": "closure_digest",
+        "blob_sha256": "blob_sha256",
+        "blob_byte_length": "blob_byte_length",
+    }
+    if any(
+        binding.get(binding_key) != verified.get(source_key)
+        for binding_key, source_key in binding_to_source.items()
+    ):
+        raise StaleCommandError(
+            "Admission semantic close differs from its persisted verified source"
+        )
+    metadata = connection.execute(
+        "SELECT current_project_commit, current_root_digest "
+        "FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if (
+        metadata is None
+        or binding.get("observed_project_commit")
+        != int(metadata["current_project_commit"])
+        or binding.get("observed_root_digest")
+        != str(metadata["current_root_digest"])
+    ):
+        raise StaleCommandError(
+            "Admission semantic close does not carry a fresh current Store read"
+        )
+    if (
+        str(row["producing_session_id"]) != binding["session_id"]
+        or str(row["producing_attempt_id"]) != binding["attempt_id"]
+        or str(row["result_digest"]) != binding["result_digest"]
+        or str(row["finished_at"]) != binding["finished_at"]
+        or str(row["output_evidence_id"]) != binding["evidence_id"]
+        or int(row["output_evidence_revision"]) != binding["evidence_revision"]
+        or str(row["output_evidence_digest"])
+        != binding["evidence_payload_digest"]
+        or str(row["output_closure_id"]) != binding["closure_id"]
+        or str(row["output_closure_digest"]) != binding["closure_digest"]
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission row producer or Evidence columns differ from its close binding"
+        )
+    if (
+        len(sessions) != 1
+        or int(row["producing_session_revision"]) != sessions[0]["revision"]
+        or sessions[0]["context_id"] != binding["context_id"]
+        or sessions[0]["planned_session_digest"] != binding["session_plan_digest"]
+        or sessions[0]["context_manifest_sha256"]
+        != binding["context_manifest_sha256"]
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission semantic close does not bind its exact source Session and Context"
+        )
+
+    durable = connection.execute(
+        "SELECT b.*, r.envelope_json, r.envelope_digest FROM "
+        "attempt_evidence_binding b JOIN inbox_receipt r "
+        "ON r.receipt_id = b.result_receipt_id WHERE b.attempt_id = ?",
+        (binding["attempt_id"],),
+    ).fetchone()
+    if durable is None:
+        raise StaleCommandError(
+            "Admission semantic close Attempt/Evidence binding is absent"
+        )
+    result = loads_strict_json_object(str(durable["envelope_json"]))
+    if (
+        canonical_payload(result).sha256 != str(durable["envelope_digest"])
+        or str(durable["result_digest"]) != binding["result_digest"]
+        or str(durable["envelope_digest"]) != binding["result_digest"]
+        or result.get("finished_at") != binding["finished_at"]
+        or str(durable["evidence_id"]) != binding["evidence_id"]
+        or int(durable["evidence_revision"]) != binding["evidence_revision"]
+        or str(durable["evidence_payload_digest"])
+        != binding["evidence_payload_digest"]
+        or str(durable["closure_id"]) != binding["closure_id"]
+        or str(durable["closure_digest"]) != binding["closure_digest"]
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission semantic close durable result or Evidence binding differs"
+        )
+    attempt = connection.execute(
+        "SELECT b.session_id, b.session_revision, i.envelope_json "
+        "FROM session_attempt_binding b JOIN outbox_intent i "
+        "ON i.intent_id = b.intent_id WHERE b.attempt_id = ?",
+        (binding["attempt_id"],),
+    ).fetchone()
+    if attempt is None:
+        raise WorkspaceIntegrityError(
+            "Admission semantic close Session/Attempt binding is absent"
+        )
+    intent = loads_strict_json_object(str(attempt["envelope_json"]))
+    if (
+        str(attempt["session_id"]) != binding["session_id"]
+        or int(attempt["session_revision"])
+        != int(row["producing_session_revision"])
+        or intent.get("context_id") != binding["context_id"]
+        or intent.get("context_digest") != binding["context_digest"]
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission semantic close Session, Attempt, or Context binding differs"
+        )
+    evidence = connection.execute(
+        "SELECT payload_digest, availability_state, canonical_effect FROM "
+        "evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+        (binding["evidence_id"], binding["evidence_revision"]),
+    ).fetchone()
+    closure = connection.execute(
+        "SELECT root_digest, contract_json FROM closure_manifest WHERE closure_id = ?",
+        (binding["closure_id"],),
+    ).fetchone()
+    if (
+        evidence is None
+        or closure is None
+        or str(evidence["payload_digest"]) != binding["evidence_payload_digest"]
+        or str(evidence["availability_state"]) != "verified_available"
+        or str(evidence["canonical_effect"]) != "none"
+        or str(closure["root_digest"]) != binding["closure_digest"]
+        or closure_manifest_from_payload(
+            loads_strict_json_object(str(closure["contract_json"]))
+        ).manifest_sha256
+        != binding["closure_digest"]
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission semantic close Evidence or closure is stale"
+        )
+    artifacts = [
+        (index, item)
+        for index, item in enumerate(result.get("sealed_artifacts", ()))
+        if isinstance(item, Mapping) and item.get("name") == "final_message"
+    ]
+    if len(artifacts) != 1:
+        raise WorkspaceIntegrityError(
+            "Admission semantic close has no singular final_message artifact"
+        )
+    artifact_index, artifact = artifacts[0]
+    blob = connection.execute(
+        "SELECT eb.blob_sha256, eb.role, b.byte_length FROM evidence_blob eb "
+        "JOIN blob b ON b.sha256 = eb.blob_sha256 WHERE eb.evidence_id = ? "
+        "AND eb.evidence_revision = ? AND eb.ordinal = ?",
+        (binding["evidence_id"], binding["evidence_revision"], artifact_index + 1),
+    ).fetchone()
+    if (
+        blob is None
+        or str(blob["role"])
+        != f"sealed_output.{artifact_index}.final_message"
+        or str(blob["blob_sha256"]) != binding["blob_sha256"]
+        or int(blob["byte_length"]) != binding["blob_byte_length"]
+        or artifact.get("sha256") != binding["blob_sha256"]
+        or artifact.get("size_bytes") != binding["blob_byte_length"]
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission semantic close final_message blob differs"
+        )
+
+
+def _validate_executive_strategy_transition_persistence(
+    connection: sqlite3.Connection,
+    *,
+    certificate: object,
+) -> None:
+    """CAS Strategy revision against the still-open Executive Epoch.
+
+    Mission snapshot currentness alone is insufficient: a checkpoint may have
+    closed the semantic executive without changing Mission topology.  The sole
+    writer therefore verifies the exact continuity Evidence head inside the
+    same transaction that persists the Strategy transition.
+    """
+
+    from .mission_model import MissionStateTransitionCertificate, MissionTransitionKind
+
+    if type(certificate) is not MissionStateTransitionCertificate:
+        return
+    if certificate.transition_kind is not MissionTransitionKind.REVISE_STRATEGY:
+        return
+    parameters = certificate.parameters
+    if set(parameters) != {
+        "executive_strategy_decision",
+        "executive_strategy_decision_sha256",
+    }:
+        raise WorkspaceIntegrityError(
+            "Strategy transition lacks its closed Executive decision envelope"
+        )
+    decision = parameters["executive_strategy_decision"]
+    if not isinstance(decision, Mapping):
+        raise WorkspaceIntegrityError(
+            "Strategy transition Executive decision is not an object"
+        )
+    if canonical_payload(decision).sha256 != parameters[
+        "executive_strategy_decision_sha256"
+    ]:
+        raise WorkspaceIntegrityError(
+            "Strategy transition Executive decision digest differs"
+        )
+    evidence_id = decision.get("continuity_evidence_id")
+    revision = decision.get("continuity_revision")
+    payload_digest = decision.get("continuity_payload_digest")
+    if (
+        not isinstance(evidence_id, str)
+        or not evidence_id
+        or isinstance(revision, bool)
+        or not isinstance(revision, int)
+        or revision < 1
+        or not isinstance(payload_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", payload_digest) is None
+    ):
+        raise WorkspaceIntegrityError(
+            "Strategy transition Executive continuity binding is invalid"
+        )
+    current = connection.execute(
+        "SELECT revision, payload_digest FROM evidence_item_head "
+        "WHERE evidence_id = ?",
+        (evidence_id,),
+    ).fetchone()
+    if (
+        current is None
+        or int(current["revision"]) != revision
+        or str(current["payload_digest"]) != payload_digest
+    ):
+        raise StaleCommandError(
+            "Executive Epoch closed or changed before Strategy persistence"
+        )
+
+
+def _validate_mission_session_prompt_assessment_persistence(
+    store: "WorkspaceStore",
+    connection: sqlite3.Connection,
+    *,
+    certificate: object,
+    adapter: object | None,
+    assessment: object | None,
+) -> None:
+    """Require current Workstation authority for one fresh Session creation.
+
+    The assessment seal is deliberately process-local and is never persisted.
+    Its structural document and digest are already part of the Mission
+    certificate.  A committed command replay returns before this check; fresh
+    creation revalidates the live seal, current provider truth, and exact CAS
+    packet while the sole writer transaction is held.
+    """
+
+    from .mission_model import (
+        MissionStateTransitionCertificate,
+        MissionTransitionKind,
+        prompt_input_assessment_digest,
+    )
+
+    if type(certificate) is not MissionStateTransitionCertificate:
+        if adapter is not None or assessment is not None:
+            raise WorkspaceIntegrityError(
+                "prompt assessment authority may accompany only a Mission transition"
+            )
+        return
+    is_creation = (
+        certificate.transition_kind
+        is MissionTransitionKind.CREATE_PLANNED_SESSION
+    )
+    if not is_creation:
+        if adapter is not None or assessment is not None:
+            raise WorkspaceIntegrityError(
+                "prompt assessment authority may accompany only fresh Session creation"
+            )
+        return
+    try:
+        from research_attempt_adapter import (
+            PromptInputAssessment,
+            ResearchAttemptAdapter,
+            ResearchAttemptAdapterError,
+        )
+    except ImportError as exc:
+        raise WorkspaceIntegrityError(
+            "fresh Session creation requires the Workstation assessment owner"
+        ) from exc
+    if type(adapter) is not ResearchAttemptAdapter:
+        raise WorkspaceIntegrityError(
+            "fresh Session creation requires an exact Workstation adapter"
+        )
+    if type(assessment) is not PromptInputAssessment:
+        raise WorkspaceIntegrityError(
+            "fresh Session creation requires an exact live prompt assessment"
+        )
+    creation = certificate.parameters.get("creation")
+    if not isinstance(creation, Mapping):
+        raise WorkspaceIntegrityError(
+            "Session creation certificate lacks its exact creation payload"
+        )
+    context = creation.get("context")
+    session = creation.get("session")
+    if not isinstance(context, Mapping) or not isinstance(session, Mapping):
+        raise WorkspaceIntegrityError(
+            "Session creation certificate lacks exact Context and Session records"
+        )
+    packet = context.get("context_packet")
+    manifest = context.get("context_manifest")
+    if not isinstance(packet, Mapping) or not isinstance(manifest, Mapping):
+        raise WorkspaceIntegrityError(
+            "Session creation Context lacks its packet or manifest binding"
+        )
+    packet_digest = str(packet.get("sha256", ""))
+    packet_length = packet.get("byte_length")
+    if (
+        re.fullmatch(r"[0-9a-f]{64}", packet_digest) is None
+        or isinstance(packet_length, bool)
+        or not isinstance(packet_length, int)
+        or packet_length < 0
+        or session.get("context_packet_sha256") != packet_digest
+        or session.get("context_packet_byte_length") != packet_length
+    ):
+        raise WorkspaceIntegrityError(
+            "Session creation packet identity or length is invalid"
+        )
+    cas = EvidenceCAS(store.paths)
+    packet_path = cas.path_for_digest(packet_digest)
+    if packet_path.is_symlink():
+        raise WorkspaceIntegrityError(
+            "Session creation packet CAS object is a forbidden symlink"
+        )
+    try:
+        packet_bytes = packet_path.read_bytes()
+        packet_document = loads_strict_json_object(packet_bytes)
+    except (OSError, TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "Session creation packet CAS object is unreadable or invalid"
+        ) from exc
+    if (
+        len(packet_bytes) != packet_length
+        or _digest(packet_bytes) != packet_digest
+        or canonical_json_bytes(packet_document) != packet_bytes
+    ):
+        raise WorkspaceIntegrityError(
+            "Session creation packet CAS bytes differ from the Mission binding"
+        )
+    try:
+        adapter.verify_issued_prompt_assessment(
+            assessment,
+            prompt_digest=packet_digest,
+            prompt_bytes=packet_bytes,
+        )
+    except ResearchAttemptAdapterError as exc:
+        raise WorkspaceIntegrityError(
+            "Session creation prompt assessment lacks current Workstation authority"
+        ) from exc
+    assessment_document = assessment.as_dict()
+    assessment_digest = assessment.digest
+    if (
+        not assessment.fits
+        or canonical_json_bytes(context.get("prompt_input_assessment"))
+        != canonical_json_bytes(assessment_document)
+        or context.get("prompt_input_assessment_sha256") != assessment_digest
+        or session.get("prompt_input_assessment_sha256") != assessment_digest
+        or prompt_input_assessment_digest(assessment_document)
+        != assessment_digest
+        or assessment.prompt_digest != packet_digest
+        or assessment.prompt_byte_length != packet_length
+    ):
+        raise WorkspaceIntegrityError(
+            "Session creation assessment differs from its exact Mission binding"
+        )
+    sections = packet_document.get("sections")
+    selected_records = (
+        sections.get("selected_records") if isinstance(sections, Mapping) else None
+    )
+    if not isinstance(selected_records, Sequence) or isinstance(
+        selected_records, (str, bytes, bytearray)
+    ):
+        raise WorkspaceIntegrityError(
+            "Session creation packet lacks its selected-record inventory"
+        )
+    policy_records = [
+        item
+        for item in selected_records
+        if isinstance(item, Mapping)
+        and isinstance(item.get("reference"), Mapping)
+        and item["reference"].get("kind") == "context_execution_policy"
+        and isinstance(item.get("record"), Mapping)
+    ]
+    if len(policy_records) != 1:
+        raise WorkspaceIntegrityError(
+            "Session creation packet lacks one exact execution policy"
+        )
+    policy = policy_records[0]["record"]
+    if (
+        canonical_payload(policy).sha256 != manifest.get("execution_policy_sha256")
+        or assessment.provider_id != policy.get("provider_id")
+        or assessment.provider_profile != policy.get("provider_profile")
+        or assessment.model_profile != policy.get("model_profile")
+        or assessment.provider_input_capability_sha256
+        != policy.get("provider_input_capability_sha256")
+        or assessment.prompt_transport.value != policy.get("prompt_transport")
+        or assessment.prompt_measurement_profile.value
+        != policy.get("prompt_measurement_profile")
+    ):
+        raise WorkspaceIntegrityError(
+            "Session creation assessment differs from Context execution policy"
+        )
+    capability = adapter.input_capability(
+        assessment.provider_id,
+        assessment.provider_profile,
+        assessment.model_profile,
+    )
+    if (
+        capability.digest != assessment.provider_input_capability_sha256
+        or capability.max_prompt_bytes != policy.get("max_prompt_bytes")
+        or capability.max_prompt_units != policy.get("max_prompt_units")
+        or capability.qualification_receipt_sha256
+        != policy.get("qualification_receipt_sha256")
+    ):
+        raise WorkspaceIntegrityError(
+            "Session creation Context policy differs from current provider capability"
+        )
+
+
+def _validate_admission_persistence_boundary(
+    store: "WorkspaceStore",
+    connection: sqlite3.Connection,
+    *,
+    source: object,
+    command_kind: str,
+    auxiliary_writes: Sequence[AuxiliaryWrite],
+) -> None:
+    """Recheck exact Admission provenance and A1 authority inside the writer lock."""
+
+    from .admission_contract import AdmissionDecision
+
+    expected = _admission_auxiliary_projection(
+        source,
+        command_kind=command_kind,
+    )
+    _require_exact_auxiliary_rows(actual=auxiliary_writes, expected=expected)
+    if command_kind == "resolve_candidate_a1_from_admission_decision":
+        decision, sealed_open = source
+        if (
+            type(decision) is not AdmissionDecision
+            or not decision.verify_issued()
+            or decision.document["disposition"]
+            not in {"authorize_exact_delta", "reject", "blocked"}
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate A1 resolution requires an exact terminal Admission Decision"
+            )
+        persisted = connection.execute(
+            "SELECT document_digest FROM admission_decision WHERE decision_id = ?",
+            (decision.document["decision_id"],),
+        ).fetchone()
+        if persisted is None or str(persisted["document_digest"]) != decision.digest_sha256:
+            raise StaleCommandError(
+                "Candidate A1 resolution Decision is not exactly persisted"
+            )
+        candidate_ref = decision.document["candidate_ref"]
+        candidate_row = connection.execute(
+            "SELECT payload_json FROM candidate_revision WHERE object_id = ? "
+            "AND revision = ?",
+            (candidate_ref["candidate_id"], candidate_ref["revision"]),
+        ).fetchone()
+        if candidate_row is None:
+            raise WorkspaceIntegrityError("A1 resolution Candidate is absent")
+        candidate = loads_strict_json_object(str(candidate_row["payload_json"]))
+        metadata = store._metadata(connection)
+        material = _validate_durable_candidate_document(
+            store,
+            connection,
+            candidate=candidate,
+            require_open_a1=True,
+        )
+        if material is None:
+            raise WorkspaceIntegrityError("A1 resolution Candidate has no A1 route")
+        current_open = _issue_candidate_a1_store_binding(
+            project_id=str(metadata["project_id"]),
+            root_identity=store.paths.root_identity,
+            project_commit=int(metadata["current_project_commit"]),
+            root_digest=str(metadata["current_root_digest"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            candidate_id=candidate_ref["candidate_id"],
+            candidate_revision=int(candidate_ref["revision"]),
+            candidate_digest=candidate_ref["digest_sha256"],
+            **material,
+        )
+        immutable = (
+            "project_id",
+            "root_identity",
+            "canonical_authority_digest",
+            "candidate_id",
+            "candidate_revision",
+            "candidate_digest",
+            "package_digest",
+            "intake_id",
+            "evidence_id",
+            "evidence_revision",
+            "evidence_payload_digest",
+            "artifact_digest",
+            "closure_id",
+            "closure_digest",
+            "alert_id",
+            "hold_id",
+            "scope",
+            "canonical_effect",
+            "mathematical_effect",
+        )
+        sealed_mapping = sealed_open.to_mapping()
+        current_mapping = current_open.to_mapping()
+        if (
+            any(sealed_mapping[key] != current_mapping[key] for key in immutable)
+            or deep_thaw(decision.document["full_rh_a1_binding"])
+            != sealed_mapping
+            or current_open.hold_lifecycle != "open"
+        ):
+            raise StaleCommandError(
+                "Candidate A1 open binding changed after the persisted Decision"
+            )
+        return
+
+    if command_kind in {
+        "persist_admission_canonical_intent",
+        "persist_admission_canonical_receipt",
+        "complete_admission_canonical_rebind",
+    }:
+        decision = source[0]
+        if (
+            type(decision) is not AdmissionDecision
+            or not decision.verify_issued()
+            or decision.document["disposition"] != "authorize_exact_delta"
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical Admission transaction requires an authorizing Decision"
+            )
+        persisted_decision = connection.execute(
+            "SELECT document_digest, case_id, candidate_id, candidate_revision, "
+            "candidate_digest FROM admission_decision WHERE decision_id = ?",
+            (decision.document["decision_id"],),
+        ).fetchone()
+        candidate_ref = decision.document["candidate_ref"]
+        if (
+            persisted_decision is None
+            or str(persisted_decision["document_digest"]) != decision.digest_sha256
+            or str(persisted_decision["case_id"])
+            != decision.document["case_ref"]["case_id"]
+            or str(persisted_decision["candidate_id"])
+            != candidate_ref["candidate_id"]
+            or int(persisted_decision["candidate_revision"])
+            != candidate_ref["revision"]
+            or str(persisted_decision["candidate_digest"])
+            != candidate_ref["digest_sha256"]
+        ):
+            raise StaleCommandError(
+                "canonical Admission Decision is not exactly persisted"
+            )
+        candidate_row = connection.execute(
+            "SELECT payload_json, payload_digest FROM candidate_revision "
+            "WHERE object_id = ? AND revision = ?",
+            (candidate_ref["candidate_id"], candidate_ref["revision"]),
+        ).fetchone()
+        if (
+            candidate_row is None
+            or str(candidate_row["payload_digest"]) != candidate_ref["digest_sha256"]
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical Admission Candidate is absent or stale"
+            )
+        candidate = loads_strict_json_object(str(candidate_row["payload_json"]))
+        a1_material = _validate_durable_candidate_document(
+            store,
+            connection,
+            candidate=candidate,
+            require_open_a1=False,
+        )
+        if decision.document["full_rh_a1_binding"] is not None:
+            if (
+                a1_material is None
+                or a1_material["hold_lifecycle"] != "resolved"
+                or not isinstance(a1_material["resolution_authorization"], Mapping)
+                or a1_material["resolution_authorization"].get(
+                    "resolution_authorization_digest"
+                )
+                != decision.digest_sha256
+            ):
+                raise StaleCommandError(
+                    "full-RH canonical intent requires the exact Decision-resolved A1 hold"
+                )
+        close_certificate = source[2]
+        if (
+            close_certificate.parameters["mission_id"]
+            != decision.document["admitter"]["mission_id"]
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical Admission close transition targets another Mission"
+            )
+
+        if command_kind == "persist_admission_canonical_intent":
+            successor_bytes = source[1]
+            authority_binding = source[3]
+            metadata = store._metadata(connection)
+            current_authority = loads_strict_json_object(
+                str(metadata["canonical_authority_json"])
+            )
+            if (
+                authority_binding.project_id != str(metadata["project_id"])
+                or authority_binding.root_identity != store.paths.root_identity
+                or authority_binding.project_commit
+                != int(metadata["current_project_commit"])
+                or authority_binding.root_digest
+                != str(metadata["current_root_digest"])
+                or authority_binding.authority_digest
+                != str(metadata["canonical_authority_digest"])
+                or deep_thaw(authority_binding.authority_document)
+                != current_authority
+                or current_authority.get("canonical_state_sha256")
+                != decision.document["canonical_prestate"]["raw_sha256"]
+                or _digest(successor_bytes)
+                != decision.document["canonical_poststate"]["raw_sha256"]
+            ):
+                raise StaleCommandError(
+                    "canonical intent authority, prestate, or successor is stale"
+                )
+            if connection.execute(
+                "SELECT 1 FROM admission_canonical_transaction WHERE decision_id = ?",
+                (decision.document["decision_id"],),
+            ).fetchone() is not None:
+                raise StaleCommandError(
+                    "canonical Admission Decision already has a transaction"
+                )
+            if connection.execute(
+                "SELECT 1 FROM admission_canonical_transaction "
+                "WHERE lifecycle IN ('pending', 'applied') LIMIT 1"
+            ).fetchone() is not None:
+                raise StaleCommandError(
+                    "another canonical Admission transaction is nonterminal"
+                )
+            return
+
+        receipt = source[1]
+        transaction = source[3]
+        persisted_transaction = connection.execute(
+            "SELECT * FROM admission_canonical_transaction WHERE transaction_id = ?",
+            (transaction.transaction_id,),
+        ).fetchone()
+        if persisted_transaction is None:
+            raise StaleCommandError("canonical Admission transaction is absent")
+        current_record = store._admission_canonical_transaction_record_from_connection(
+            connection,
+            transaction_id=transaction.transaction_id,
+        )
+        if current_record.digest_sha256 != transaction.digest_sha256:
+            raise StaleCommandError("canonical Admission transaction source is stale")
+        receipt_document = receipt.document
+        if (
+            receipt_document["transaction_id"] != transaction.transaction_id
+            or receipt_document["decision_ref"] != decision.to_reference()
+            or receipt_document["case_ref"] != decision.document["case_ref"]
+            or receipt_document["candidate_ref"] != decision.document["candidate_ref"]
+            or receipt_document["canonical_prestate"]
+            != decision.document["canonical_prestate"]
+            or receipt_document["canonical_poststate"]
+            != decision.document["canonical_poststate"]
+            or receipt_document["canonical_effect"] != "exact_authorized_delta"
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical commit receipt differs from its persisted Decision"
+            )
+        if command_kind == "persist_admission_canonical_receipt":
+            if transaction.lifecycle != "pending":
+                raise StaleCommandError(
+                    "canonical receipt may advance only a pending transaction"
+                )
+            return
+
+        post_authority = source[4]
+        if (
+            transaction.lifecycle != "applied"
+            or transaction.receipt_digest != receipt.digest_sha256
+            or canonical_payload(post_authority).sha256
+            != receipt_document["post_authority_vector_sha256"]
+            or post_authority.get("canonical_state_sha256")
+            != decision.document["canonical_poststate"]["raw_sha256"]
+        ):
+            raise StaleCommandError(
+                "canonical rebind receipt or post-authority vector is stale"
+            )
+        return
+
+    output = source[1]
+    candidate = source[2]
+    _validate_durable_verified_semantic_output(connection, output=output)
+    _validate_durable_candidate_document(
+        store,
+        connection,
+        candidate=deep_thaw(candidate.document),
+        require_open_a1=False,
+    )
+    if command_kind in {"persist_admission_review", "persist_admission_decision"}:
+        case = source[3]
+        row = connection.execute(
+            "SELECT document_digest FROM admission_case WHERE case_id = ?",
+            (case.document["case_id"],),
+        ).fetchone()
+        if row is None or str(row["document_digest"]) != case.digest_sha256:
+            raise StaleCommandError("Admission Case is not exactly persisted")
+    if command_kind == "persist_admission_decision":
+        for review in source[4]:
+            row = connection.execute(
+                "SELECT document_digest FROM admission_review WHERE review_id = ? "
+                "AND case_id = ?",
+                (review.document["review_id"], source[3].document["case_id"]),
+            ).fetchone()
+            if row is None or str(row["document_digest"]) != review.digest_sha256:
+                raise StaleCommandError("Admission Review is not exactly persisted")
+    if command_kind == "persist_admission_case":
+        authority_binding = source[3]
+        metadata = store._metadata(connection)
+        authority_document = loads_strict_json_object(
+            str(metadata["canonical_authority_json"])
+        )
+        if (
+            authority_binding.project_id != str(metadata["project_id"])
+            or authority_binding.root_identity != store.paths.root_identity
+            or authority_binding.project_commit != int(metadata["current_project_commit"])
+            or authority_binding.root_digest != str(metadata["current_root_digest"])
+            or authority_binding.authority_digest
+            != str(metadata["canonical_authority_digest"])
+            or deep_thaw(authority_binding.authority_document) != authority_document
+            or authority_document.get("canonical_state_sha256")
+            != source[0].document["canonical_prestate"]["raw_sha256"]
+        ):
+            raise StaleCommandError(
+                "Admission Case does not bind the exact Store canonical authority"
+            )
+
+
 def _validate_persisted_operator_control(
     connection: sqlite3.Connection,
     *,
@@ -5308,7 +12051,6 @@ def _validate_persisted_operator_control(
         return
 
     expected_class = {
-        "resolve_a1_hold": "A1",
         "resolve_a2_hold": "A2",
         "resolve_b_hold": "B",
     }.get(command_kind)
@@ -5374,11 +12116,10 @@ def _validate_persisted_operator_control(
         "SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id) "
         "ORDER BY h.hold_id"
     ):
-        scope_value = loads_strict_json(str(row["exact_scope_json"]))
-        if not isinstance(scope_value, list) or any(
-            not isinstance(item, str) for item in scope_value
-        ):
-            raise WorkspaceIntegrityError("persisted unresolved hold scope is invalid")
+        scope_value = _load_canonical_hold_scope(
+            str(row["exact_scope_json"]),
+            label="persisted unresolved hold scope",
+        )
         unresolved.append(
             (
                 str(row["hold_id"]),
@@ -5408,6 +12149,18 @@ def _validate_persisted_operator_control(
         raise StaleCommandError(
             "operator resolution remaining-hold set is stale or caller-constructed"
         )
+
+
+def _command_canonical_effect(command_kind: str) -> str:
+    return (
+        "exact_authorized_delta"
+        if command_kind
+        in {
+            "persist_admission_canonical_receipt",
+            "complete_admission_canonical_rebind",
+        }
+        else "none"
+    )
 
 
 def _revision_command_envelope_digest(
@@ -5468,7 +12221,7 @@ def _revision_command_envelope_digest(
         "expected_project_commit": expected_project_commit,
         "expected_root_digest": expected_root_digest,
         "expected_canonical_authority_digest": expected_canonical_authority_digest,
-        "canonical_effect": "none",
+        "canonical_effect": _command_canonical_effect(command_kind),
     }
     return _digest(canonical_json_bytes(material))
 
@@ -5491,6 +12244,9 @@ def _issue_revision_command_authority(
     expected_project_commit: int,
     expected_root_digest: str,
     expected_canonical_authority_digest: str,
+    _prepared_receipt: object | None = None,
+    _allocation: Mapping[str, Any] | None = None,
+    _result_context: _CurrentAttemptResultContext | None = None,
 ) -> RevisionCommandAuthority:
     """Internal seam called only after the named domain validates ``source``."""
 
@@ -5527,6 +12283,9 @@ def _issue_revision_command_authority(
         writes=writes,
         auxiliary_writes=auxiliary_writes,
         evidence_head_advances=evidence_head_advances,
+        prepared_receipt=_prepared_receipt,
+        allocation=_allocation,
+        result_context=_result_context,
     )
     envelope_digest = _revision_command_envelope_digest(
         project_id=project_id,
@@ -5573,6 +12332,32 @@ def _issue_revision_command_authority(
             mission_snapshot_after_digest,
             mission_snapshot_after_json,
         ) = _mission_bundle_snapshot_material(source.after_mission)
+    elif (
+        family is RevisionCommandFamily.ADMISSION
+        and source_kind
+        in {
+            "admission_canonical_intent",
+            "admission_canonical_receipt",
+            "admission_canonical_rebind",
+        }
+    ):
+        close_certificate = source[2]
+        before_records = _mission_source_records(close_certificate.before_mission)
+        required_head_digests = tuple(
+            sorted(
+                (object_key, canonical_payload(payload).sha256)
+                for object_key, payload in before_records.items()
+            )
+        )
+        (
+            mission_snapshot_before_digest,
+            mission_snapshot_before_json,
+        ) = _mission_bundle_snapshot_material(close_certificate.before_mission)
+        if source_kind == "admission_canonical_rebind":
+            (
+                mission_snapshot_after_digest,
+                mission_snapshot_after_json,
+            ) = _mission_bundle_snapshot_material(close_certificate.after_mission)
     elif type(source) is AttemptSettlementTransition:
         before_records = _mission_source_records(source.before_mission)
         required_head_digests = tuple(
@@ -5638,6 +12423,2015 @@ def _row_digest(table: str, values: Mapping[str, Any]) -> str:
     return _digest(canonical_json_bytes({"table": table, "values": values}))
 
 
+def _applied_migration_set_digest(connection: sqlite3.Connection) -> str:
+    rows = tuple(
+        connection.execute(
+            "SELECT version, name, digest_sha256 FROM schema_migration "
+            "ORDER BY version"
+        )
+    )
+    return _digest(
+        canonical_json_bytes(
+            [
+                {
+                    "version": int(row["version"]),
+                    "name": str(row["name"]),
+                    "sha256": str(row["digest_sha256"]),
+                }
+                for row in rows
+            ]
+        )
+    )
+
+
+def _validated_writer_epoch_chain(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    current_writer_epoch: int | None,
+) -> tuple[sqlite3.Row, ...]:
+    """Validate the one contiguous Store writer-epoch chain."""
+
+    rows = tuple(connection.execute("SELECT * FROM writer_epoch ORDER BY epoch"))
+    active = tuple(row for row in rows if str(row["lifecycle"]) == "active")
+    if current_writer_epoch is None:
+        if active:
+            raise WorkspaceIntegrityError(
+                "active writer exists without metadata binding"
+            )
+    elif len(active) != 1 or int(active[0]["epoch"]) != current_writer_epoch:
+        raise WorkspaceIntegrityError("current writer epoch is not uniquely active")
+    previous_epoch: int | None = None
+    for expected_epoch, row in enumerate(rows, start=1):
+        epoch = int(row["epoch"])
+        predecessor_epoch = (
+            int(row["predecessor_epoch"])
+            if row["predecessor_epoch"] is not None
+            else None
+        )
+        writer_values = {column: row[column] for column in _WRITER_DIGEST_COLUMNS}
+        if (
+            epoch != expected_epoch
+            or predecessor_epoch != previous_epoch
+            or str(row["project_id"]) != project_id
+            or str(row["row_digest"]) != _writer_digest(writer_values)
+        ):
+            raise WorkspaceIntegrityError("writer epoch chain is not contiguous")
+        if row["takeover_evidence_json"] is not None:
+            loads_strict_json_object(str(row["takeover_evidence_json"]))
+        previous_epoch = epoch
+    return rows
+
+
+def _root_auxiliary_projection_sql(
+    connection: sqlite3.Connection,
+    *,
+    table: AuxiliaryTable,
+    spec: _AuxiliarySpec,
+    root_digest_version: int,
+) -> tuple[str, tuple[str, ...]]:
+    """Return the exact physical query for one logical root projection."""
+
+    persisted_columns = spec.columns + (
+        ("row_digest",) if spec.stored_row_digest else ()
+    )
+    if root_digest_version != 3:
+        return ", ".join(persisted_columns), persisted_columns
+
+    physical_columns = frozenset(
+        str(row["name"])
+        for row in connection.execute(f"PRAGMA table_info({table.value})")
+    )
+    aliases: dict[str, str] = {}
+    if table is AuxiliaryTable.ATTEMPT_REFERENCE:
+        if "intent_digest" not in physical_columns:
+            aliases["intent_digest"] = "intent_sha256"
+    elif table is AuxiliaryTable.SESSION_ATTEMPT_BINDING:
+        if "prepared_record_digest" not in physical_columns:
+            aliases["prepared_record_digest"] = "journal_record_sha256"
+
+    missing = sorted(
+        logical
+        for logical in persisted_columns
+        if aliases.get(logical, logical) not in physical_columns
+    )
+    if missing:
+        raise WorkspaceIntegrityError(
+            f"root3 {table.value} projection is missing columns: {', '.join(missing)}"
+        )
+    select_sql = ", ".join(
+        (
+            f"{aliases[logical]} AS {logical}"
+            if logical in aliases
+            else logical
+        )
+        for logical in persisted_columns
+    )
+    return select_sql, persisted_columns
+
+
+def _workspace_root_digest_for_connection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    canonical_authority_digest: str,
+    overrides: Mapping[tuple[IdentityKind, str], tuple[int, str]] | None = None,
+    root_digest_version: int | None = None,
+    operating_mode: str | None = None,
+) -> str:
+    """Compute one versioned Store root from the caller's exact transaction."""
+
+    heads: dict[tuple[IdentityKind, str], tuple[int, str]] = {}
+    for kind, (_revision_table, head_table) in _REVISION_TABLES.items():
+        for row in connection.execute(
+            f"SELECT object_id, revision, payload_digest FROM {head_table}"
+        ):
+            heads[(kind, str(row["object_id"]))] = (
+                int(row["revision"]),
+                str(row["payload_digest"]),
+            )
+    heads.update(overrides or {})
+    current_mission_snapshot = connection.execute(
+        "SELECT project_commit_no, bundle_digest, row_digest "
+        "FROM mission_bundle_snapshot ORDER BY project_commit_no DESC LIMIT 1"
+    ).fetchone()
+    if root_digest_version is None or operating_mode is None:
+        metadata_exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'workspace_metadata'"
+        ).fetchone()
+        metadata = (
+            connection.execute(
+                "SELECT root_digest_version, operating_mode "
+                "FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            if metadata_exists is not None
+            else None
+        )
+        if metadata is not None:
+            if root_digest_version is None:
+                root_digest_version = int(metadata["root_digest_version"])
+            if operating_mode is None:
+                operating_mode = str(metadata["operating_mode"])
+    root_digest_version = 1 if root_digest_version is None else root_digest_version
+    operating_mode = "inactive_foundation" if operating_mode is None else operating_mode
+    auxiliary_specs = (
+        _ROOT3_AUXILIARY_SPECS
+        if root_digest_version == 3
+        else _AUXILIARY_SPECS
+    )
+    auxiliary_rows: list[dict[str, Any]] = []
+    for table, spec in auxiliary_specs.items():
+        columns_sql, persisted_columns = _root_auxiliary_projection_sql(
+            connection,
+            table=table,
+            spec=spec,
+            root_digest_version=root_digest_version,
+        )
+        order_sql = ", ".join(spec.primary_key)
+        where_sql = ""
+        if (
+            root_digest_version == 3
+            and table is AuxiliaryTable.ATTEMPT_REFERENCE
+            and "reference_contract_version"
+            in {
+                str(row["name"])
+                for row in connection.execute("PRAGMA table_info(attempt_reference)")
+            }
+        ):
+            # Migration 0007 creates one contract-6 identity for a prepared-only
+            # binding.  That identity did not exist in root3 and therefore must
+            # not be laundered into the historical projection.  Result-backed
+            # contract-6 rows and result-only contract-1 rows are exact copies.
+            where_sql = (
+                " WHERE reference_contract_version = 1 "
+                "OR (reference_contract_version = 6 AND result_digest IS NOT NULL)"
+            )
+        for row in connection.execute(
+            f"SELECT {columns_sql} FROM {table.value}{where_sql} ORDER BY {order_sql}"
+        ):
+            auxiliary_rows.append(
+                {
+                    "table": table.value,
+                    "values": {
+                        column: row[column] for column in persisted_columns
+                    },
+                }
+            )
+    payload: dict[str, Any] = {
+        "project_id": project_id,
+        "canonical_authority_digest": canonical_authority_digest,
+        "mission_bundle_snapshot": (
+            {
+                "project_commit_no": int(
+                    current_mission_snapshot["project_commit_no"]
+                ),
+                "bundle_digest": str(current_mission_snapshot["bundle_digest"]),
+                "row_digest": str(current_mission_snapshot["row_digest"]),
+            }
+            if current_mission_snapshot is not None
+            else None
+        ),
+        "heads": [
+            {
+                "kind": kind.value,
+                "object_id": object_id,
+                "revision": revision,
+                "payload_digest": payload_digest,
+            }
+            for (kind, object_id), (revision, payload_digest) in sorted(
+                heads.items(), key=lambda item: (item[0][0].value, item[0][1])
+            )
+        ],
+        "auxiliary_rows": auxiliary_rows,
+    }
+    if root_digest_version == 2:
+        genesis_rows = tuple(
+            {
+                "operation_id": str(row["operation_id"]),
+                "payload_digest": str(row["payload_digest"]),
+                "row_digest": str(row["row_digest"]),
+            }
+            for row in connection.execute(
+                "SELECT operation_id, payload_digest, row_digest "
+                "FROM card11_activation_record WHERE record_kind = 'genesis' "
+                "ORDER BY operation_id"
+            )
+        )
+        payload.update(
+            {
+                "root_digest_version": 2,
+                "operating_mode": operating_mode,
+                "card11_genesis_records": list(genesis_rows),
+            }
+        )
+    elif root_digest_version in {3, 4}:
+        if operating_mode != "mission_runtime":
+            raise WorkspaceIntegrityError(
+                "Mission runtime root digest requires mission_runtime mode"
+            )
+        payload.update(
+            {
+                "root_digest_version": root_digest_version,
+                "operating_mode": operating_mode,
+                "execution_contract": (
+                    "mission_session_attempt_evidence.v1"
+                    if root_digest_version == 3
+                    else "mission_session_attempt_evidence.v2"
+                ),
+            }
+        )
+        if root_digest_version == 4:
+            payload["schema_contract"] = {
+                "schema_version": int(
+                    connection.execute("PRAGMA user_version").fetchone()[0]
+                ),
+                "migration_set_digest": _applied_migration_set_digest(connection),
+                "schema_object_digest": schema_object_digest(connection),
+            }
+    elif root_digest_version != 1:
+        raise WorkspaceIntegrityError("unsupported workspace root digest version")
+    return _digest(canonical_json_bytes(payload))
+
+
+@dataclass(frozen=True, slots=True)
+class _SchemaV7RootTransition:
+    connection_identity: int
+    database: Path
+    capability: _MigrationCapability = field(repr=False, compare=False)
+    execution: _OfflineMigrationExecution = field(repr=False, compare=False)
+    project_id: str
+    root_identity: str
+    source_metadata: tuple[tuple[str, Any], ...]
+    source_lifecycle: str
+    canonical_authority_json: str
+    canonical_authority_digest: str
+    source_project_commit: int
+    source_root_digest: str
+    source_transition_head_digest: str | None
+    source_writer_high_watermark: int
+    source_journal_count: int
+    source_command_count: int
+    source_migration_set_digest: str
+    source_schema_object_digest: str
+    target_migration_set_digest: str
+    target_schema_object_digest: str
+    writer_epoch: int
+    journal_sequence: int
+    transition_id: str
+    command_id: str
+    actor: str
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedSchemaV7RootTransition:
+    transition_id: str
+    command_id: str
+    migration_execution_id: str
+    migration_attempt_id: str
+    writer_epoch: int
+    project_commit_no: int
+    root_digest: str
+    transition_digest: str
+    source_project_commit: int
+    source_root_digest: str
+    source_transition_head_digest: str | None
+    canonical_authority_digest: str
+
+
+@dataclass(frozen=True, slots=True)
+class _SchemaV8RootRefresh:
+    connection_identity: int
+    database: Path
+    capability: _MigrationCapability = field(repr=False, compare=False)
+    execution: _OfflineMigrationExecution = field(repr=False, compare=False)
+    project_id: str
+    root_identity: str
+    source_metadata: tuple[tuple[str, Any], ...]
+    canonical_authority_digest: str
+    source_project_commit: int
+    source_root_digest: str
+    source_transition_head_digest: str | None
+    source_writer_high_watermark: int
+    source_journal_count: int
+    source_command_count: int
+    source_migration_set_digest: str
+    source_schema_object_digest: str
+    target_migration_set_digest: str
+    target_schema_object_digest: str
+    writer_epoch: int
+    journal_sequence: int
+    command_id: str
+    actor: str
+    created_at: str
+
+
+def _connection_database_path(connection: sqlite3.Connection) -> Path:
+    rows = tuple(connection.execute("PRAGMA database_list"))
+    main = tuple(row for row in rows if str(row[1]) == "main")
+    if len(main) != 1 or not str(main[0][2]):
+        raise WorkspaceIntegrityError("schema transition requires one file-backed database")
+    return Path(str(main[0][2])).resolve(strict=True)
+
+
+def _registered_schema_state(
+    connection: sqlite3.Connection,
+    *,
+    schema_version: int,
+) -> tuple[str, str]:
+    migrations = tuple(
+        item for item in load_migrations() if item.version <= schema_version
+    )
+    actual = tuple(
+        (
+            int(row["version"]),
+            str(row["name"]),
+            str(row["digest_sha256"]),
+        )
+        for row in connection.execute(
+            "SELECT version, name, digest_sha256 FROM schema_migration "
+            "ORDER BY version"
+        )
+    )
+    expected = tuple(
+        (item.version, item.name, item.digest_sha256) for item in migrations
+    )
+    if actual != expected:
+        raise WorkspaceIntegrityError(
+            "schema transition migration history differs from package authority"
+        )
+    actual_schema_object_digest = schema_object_digest(connection)
+    if actual_schema_object_digest != _expected_schema_object_digest_for_version(
+        schema_version
+    ):
+        raise WorkspaceIntegrityError(
+            "schema transition object contract differs from package authority"
+        )
+    return migration_set_digest(migrations), actual_schema_object_digest
+
+
+def _issue_schema_v7_root_transition(
+    connection: sqlite3.Connection,
+    *,
+    execution: _OfflineMigrationExecution,
+    capability: _MigrationCapability,
+) -> _SchemaV7RootTransition:
+    """Capture the exact schema-6/root-3 source inside the exclusive upgrade."""
+
+    if type(execution) is not _OfflineMigrationExecution:
+        raise TypeError("schema transition requires exact offline execution authority")
+    if type(capability) is not _MigrationCapability:
+        raise TypeError("schema transition requires exact migration capability authority")
+    if (
+        capability.purpose != "offline_upgrade"
+        or not capability.offline_proof
+        or execution.source_schema_version != 6
+        or execution.target_schema_version != 7
+    ):
+        raise WorkspaceIntegrityError(
+            "schema transition authority is not the exact offline 6-to-7 upgrade"
+        )
+    if not connection.in_transaction:
+        raise WorkspaceIntegrityError(
+            "schema transition capture requires the active exclusive transaction"
+        )
+    if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0:
+        raise WorkspaceIntegrityError(
+            "schema transition capture requires its FK-suspended rebuild transaction"
+        )
+    database = _connection_database_path(connection)
+    if database != capability.database.resolve(strict=True):
+        raise WorkspaceIntegrityError(
+            "schema transition capability belongs to another database"
+        )
+    if int(connection.execute("PRAGMA user_version").fetchone()[0]) != 6:
+        raise WorkspaceIntegrityError("schema transition source user_version is not 6")
+    source_migration_digest, source_schema_digest = _registered_schema_state(
+        connection,
+        schema_version=6,
+    )
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("schema transition source metadata is absent")
+    if (
+        int(metadata["schema_version"]) != 6
+        or str(metadata["operating_mode"]) != "mission_runtime"
+        or int(metadata["root_digest_version"]) != 3
+        or metadata["current_writer_epoch"] is not None
+        or str(metadata["root_identity"]) != capability.root_identity
+        or str(metadata["lifecycle"]) not in {"offline", "quiesced"}
+    ):
+        raise WorkspaceIntegrityError(
+            "schema transition source is not the exact quiesced schema-6/root-3 Store"
+        )
+    authority_json = str(metadata["canonical_authority_json"])
+    loads_strict_json_object(authority_json)
+    authority_digest = str(metadata["canonical_authority_digest"])
+    if _digest(authority_json.encode("utf-8")) != authority_digest:
+        raise WorkspaceIntegrityError(
+            "schema transition source canonical authority is corrupt"
+        )
+    project_id = str(metadata["project_id"])
+    source_writers = _validated_writer_epoch_chain(
+        connection,
+        project_id=project_id,
+        current_writer_epoch=None,
+    )
+    validated_journals = _validated_transition_journal_chain(
+        connection,
+        project_id=project_id,
+    )
+    source_root = _workspace_root_digest_for_connection(
+        connection,
+        project_id=project_id,
+        canonical_authority_digest=authority_digest,
+        root_digest_version=3,
+        operating_mode="mission_runtime",
+    )
+    if source_root != str(metadata["current_root_digest"]):
+        raise WorkspaceIntegrityError("schema transition source root3 is stale")
+    current_commit = int(metadata["current_project_commit"])
+    maximum_commit = int(
+        connection.execute("SELECT COALESCE(MAX(commit_no), 0) FROM project_commit").fetchone()[0]
+    )
+    project_commit_count = int(
+        connection.execute("SELECT COUNT(*) FROM project_commit").fetchone()[0]
+    )
+    writer_high_watermark = len(source_writers)
+    command_count = int(
+        connection.execute("SELECT COUNT(*) FROM command_result").fetchone()[0]
+    )
+    if (
+        maximum_commit != current_commit
+        or project_commit_count != current_commit + 1
+        or len(validated_journals) != current_commit
+        or command_count != current_commit
+    ):
+        raise WorkspaceIntegrityError(
+            "schema transition source commit, journal, and result chains are not contiguous"
+        )
+    target_migrations = tuple(
+        item for item in load_migrations() if item.version <= 7
+    )
+    transition = _SchemaV7RootTransition(
+        connection_identity=id(connection),
+        database=database,
+        capability=capability,
+        execution=execution,
+        project_id=project_id,
+        root_identity=str(metadata["root_identity"]),
+        source_metadata=tuple((key, metadata[key]) for key in metadata.keys()),
+        source_lifecycle=str(metadata["lifecycle"]),
+        canonical_authority_json=authority_json,
+        canonical_authority_digest=authority_digest,
+        source_project_commit=current_commit,
+        source_root_digest=source_root,
+        source_transition_head_digest=(
+            str(metadata["transition_head_digest"])
+            if metadata["transition_head_digest"] is not None
+            else None
+        ),
+        source_writer_high_watermark=writer_high_watermark,
+        source_journal_count=len(validated_journals),
+        source_command_count=command_count,
+        source_migration_set_digest=source_migration_digest,
+        source_schema_object_digest=source_schema_digest,
+        target_migration_set_digest=migration_set_digest(target_migrations),
+        target_schema_object_digest=_expected_schema_object_digest_for_version(7),
+        writer_epoch=writer_high_watermark + 1,
+        journal_sequence=len(validated_journals) + 1,
+        transition_id=f"workspace-root-contract.{execution.execution_id}",
+        command_id=f"workspace-schema-root-transition.{execution.attempt_id}",
+        actor="workspace_schema.offline_migration",
+        created_at=execution.completed_at,
+    )
+    return transition
+
+
+def _schema_v7_fault(
+    fault_hook: Callable[[str, Mapping[str, Any]], None] | None,
+    point: str,
+    transition: _SchemaV7RootTransition,
+) -> None:
+    if fault_hook is not None:
+        fault_hook(
+            point,
+            {
+                "transition_id": transition.transition_id,
+                "command_id": transition.command_id,
+                "migration_execution_id": transition.execution.execution_id,
+                "migration_attempt_id": transition.execution.attempt_id,
+            },
+        )
+
+
+def _apply_schema_v7_root_transition(
+    connection: sqlite3.Connection,
+    *,
+    transition: _SchemaV7RootTransition,
+    fault_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
+) -> _ValidatedSchemaV7RootTransition:
+    """Append the one exact journaled root3-to-root4 transition before commit."""
+
+    if type(transition) is not _SchemaV7RootTransition:
+        raise TypeError("schema transition apply requires its exact private capture")
+    if (
+        type(transition.capability) is not _MigrationCapability
+        or type(transition.execution) is not _OfflineMigrationExecution
+        or id(connection) != transition.connection_identity
+        or _connection_database_path(connection) != transition.database
+        or transition.capability.database.resolve(strict=True) != transition.database
+        or transition.capability.root_identity != transition.root_identity
+    ):
+        raise WorkspaceIntegrityError(
+            "schema transition apply differs from its captured connection authority"
+        )
+    if not connection.in_transaction or int(
+        connection.execute("PRAGMA foreign_keys").fetchone()[0]
+    ) != 0:
+        raise WorkspaceIntegrityError(
+            "schema transition apply requires its active exclusive rebuild transaction"
+        )
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None or tuple(
+        (key, metadata[key]) for key in metadata.keys()
+    ) != transition.source_metadata or (
+        str(metadata["project_id"]) != transition.project_id
+        or str(metadata["root_identity"]) != transition.root_identity
+        or str(metadata["lifecycle"]) != transition.source_lifecycle
+        or str(metadata["canonical_authority_json"])
+        != transition.canonical_authority_json
+        or str(metadata["canonical_authority_digest"])
+        != transition.canonical_authority_digest
+        or int(metadata["schema_version"]) != 6
+        or str(metadata["operating_mode"]) != "mission_runtime"
+        or int(metadata["root_digest_version"]) != 3
+        or int(metadata["current_project_commit"])
+        != transition.source_project_commit
+        or str(metadata["current_root_digest"]) != transition.source_root_digest
+        or metadata["transition_head_digest"]
+        != transition.source_transition_head_digest
+        or metadata["current_writer_epoch"] is not None
+    ):
+        raise WorkspaceIntegrityError(
+            "schema transition captured source envelope changed during DDL"
+        )
+    if int(connection.execute("PRAGMA user_version").fetchone()[0]) != 7:
+        raise WorkspaceIntegrityError("schema transition target user_version is not 7")
+    target_migration_digest, target_schema_digest = _registered_schema_state(
+        connection,
+        schema_version=7,
+    )
+    if (
+        target_migration_digest != transition.target_migration_set_digest
+        or target_schema_digest != transition.target_schema_object_digest
+    ):
+        raise WorkspaceIntegrityError("schema transition target contract changed")
+    projected_source_root = _workspace_root_digest_for_connection(
+        connection,
+        project_id=transition.project_id,
+        canonical_authority_digest=transition.canonical_authority_digest,
+        root_digest_version=3,
+        operating_mode="mission_runtime",
+    )
+    if projected_source_root != transition.source_root_digest:
+        raise WorkspaceIntegrityError(
+            "schema transition DDL changed the exact historical root3 projection"
+        )
+    execution_row = connection.execute(
+        "SELECT * FROM migration_execution WHERE execution_id = ?",
+        (transition.execution.execution_id,),
+    ).fetchone()
+    expected_execution = {
+        "execution_id": transition.execution.execution_id,
+        "attempt_id": transition.execution.attempt_id,
+        "source_schema_version": transition.execution.source_schema_version,
+        "target_schema_version": transition.execution.target_schema_version,
+        "verified_backup_manifest_sha256": (
+            transition.execution.verified_backup_manifest_sha256
+        ),
+        "applied_history_sha256": transition.execution.applied_history_sha256,
+        "plan_sha256": transition.execution.plan_sha256,
+        "started_at": transition.execution.started_at,
+        "completed_at": transition.execution.completed_at,
+        "status": "applied",
+        "canonical_effect": "none",
+    }
+    if execution_row is None or any(
+        execution_row[key] != value for key, value in expected_execution.items()
+    ):
+        raise WorkspaceIntegrityError(
+            "schema transition migration execution is absent or stale"
+        )
+    post_ddl_journals = _validated_transition_journal_chain(
+        connection,
+        project_id=transition.project_id,
+    )
+    post_ddl_writers = _validated_writer_epoch_chain(
+        connection,
+        project_id=transition.project_id,
+        current_writer_epoch=None,
+    )
+    source_commit_row = connection.execute(
+        "SELECT * FROM project_commit WHERE commit_no = ?",
+        (transition.source_project_commit,),
+    ).fetchone()
+    if source_commit_row is None or (
+        str(source_commit_row["project_id"]) != transition.project_id
+        or str(source_commit_row["root_digest"]) != transition.source_root_digest
+        or str(source_commit_row["canonical_authority_digest"])
+        != transition.canonical_authority_digest
+        or source_commit_row["transition_head_digest"]
+        != transition.source_transition_head_digest
+    ):
+        raise WorkspaceIntegrityError(
+            "schema transition source project commit changed during DDL"
+        )
+    if (
+        int(connection.execute("SELECT COUNT(*) FROM workspace_root_contract_transition").fetchone()[0])
+        != 0
+        or len(post_ddl_writers) != transition.source_writer_high_watermark
+        or int(connection.execute("SELECT COUNT(*) FROM transition_journal").fetchone()[0])
+        != transition.source_journal_count
+        or len(post_ddl_journals) != transition.source_journal_count
+        or int(connection.execute("SELECT COUNT(*) FROM command_result").fetchone()[0])
+        != transition.source_command_count
+        or int(connection.execute("SELECT COALESCE(MAX(commit_no), 0) FROM project_commit").fetchone()[0])
+        != transition.source_project_commit
+        or int(connection.execute("SELECT COUNT(*) FROM project_commit").fetchone()[0])
+        != transition.source_project_commit + 1
+    ):
+        raise WorkspaceIntegrityError(
+            "schema transition target already contains unissued Store effects"
+        )
+
+    writer_values = {
+        "epoch": transition.writer_epoch,
+        "project_id": transition.project_id,
+        "owner": transition.actor,
+        "lifecycle": "quiesced",
+        "creation_basis": transition.transition_id,
+        "predecessor_epoch": (
+            transition.source_writer_high_watermark or None
+        ),
+        "takeover_evidence_json": None,
+        "created_at": transition.created_at,
+        "closed_at": transition.created_at,
+    }
+    connection.execute(
+        "INSERT INTO writer_epoch("
+        "epoch, project_id, owner, lifecycle, creation_basis, predecessor_epoch, "
+        "takeover_evidence_json, created_at, closed_at, row_digest) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (*writer_values.values(), _writer_digest(writer_values)),
+    )
+    _schema_v7_fault(fault_hook, "after_schema_v7_writer_epoch", transition)
+
+    transition_values = {
+        "transition_id": transition.transition_id,
+        "command_id": transition.command_id,
+        "writer_epoch": transition.writer_epoch,
+        "migration_execution_id": transition.execution.execution_id,
+        "migration_attempt_id": transition.execution.attempt_id,
+        "plan_sha256": transition.execution.plan_sha256,
+        "verified_backup_manifest_sha256": (
+            transition.execution.verified_backup_manifest_sha256
+        ),
+        "source_project_commit": transition.source_project_commit,
+        "source_root_digest": transition.source_root_digest,
+        "source_transition_head_digest": transition.source_transition_head_digest,
+        "canonical_authority_digest": transition.canonical_authority_digest,
+        "source_schema_version": 6,
+        "target_schema_version": 7,
+        "source_root_digest_version": 3,
+        "target_root_digest_version": 4,
+        "target_migration_set_digest": transition.target_migration_set_digest,
+        "target_schema_object_digest": transition.target_schema_object_digest,
+        "canonical_effect": "none",
+        "created_at": transition.created_at,
+    }
+    transition_row_digest = _row_digest(
+        AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION.value,
+        transition_values,
+    )
+    connection.execute(
+        "INSERT INTO workspace_root_contract_transition("
+        + ", ".join((*transition_values, "row_digest"))
+        + ") VALUES ("
+        + ", ".join("?" for _ in range(len(transition_values) + 1))
+        + ")",
+        (*transition_values.values(), transition_row_digest),
+    )
+    _schema_v7_fault(fault_hook, "after_schema_v7_transition_row", transition)
+
+    auxiliary_writes = [
+        {
+            "table": AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION.value,
+            "primary_key": {"transition_id": transition.transition_id},
+            "row_digest": transition_row_digest,
+        }
+    ]
+    auxiliary_payload = canonical_payload(auxiliary_writes)
+    evidence_payload = canonical_payload([])
+    authorization_payload = canonical_payload(
+        {
+            "authority_kind": "offline_schema_root_transition",
+            "migration_execution_id": transition.execution.execution_id,
+            "migration_attempt_id": transition.execution.attempt_id,
+            "plan_sha256": transition.execution.plan_sha256,
+            "migration_started_at": transition.execution.started_at,
+            "applied_history_sha256": transition.execution.applied_history_sha256,
+            "source_migration_set_digest": transition.source_migration_set_digest,
+            "source_schema_object_digest": transition.source_schema_object_digest,
+            "verified_backup_manifest_sha256": (
+                transition.execution.verified_backup_manifest_sha256
+            ),
+            "source_root_digest": transition.source_root_digest,
+            "target_migration_set_digest": transition.target_migration_set_digest,
+            "target_schema_object_digest": transition.target_schema_object_digest,
+        }
+    )
+    request_digest = _digest(
+        canonical_json_bytes(
+            {
+                "command_kind": "workspace_schema_root_transition",
+                "transition": transition_values,
+            }
+        )
+    )
+    commit_no = transition.source_project_commit + 1
+    journal_body = {
+        "sequence_no": transition.journal_sequence,
+        "project_id": transition.project_id,
+        "project_commit_no": commit_no,
+        "command_id": transition.command_id,
+        "command_kind": "workspace_schema_root_transition",
+        "request_digest": request_digest,
+        "actor": transition.actor,
+        "writer_epoch": transition.writer_epoch,
+        "changed_heads": [],
+        "auxiliary_writes_digest": auxiliary_payload.sha256,
+        "evidence_head_advances_digest": evidence_payload.sha256,
+        "authorization_digest": authorization_payload.sha256,
+        "canonical_effect": "none",
+        "predecessor_digest": transition.source_transition_head_digest,
+        "created_at": transition.created_at,
+    }
+    journal_digest = _digest(canonical_json_bytes(journal_body))
+    connection.execute(
+        "INSERT INTO project_commit("
+        "commit_no, project_id, root_digest, canonical_authority_digest, "
+        "transition_head_digest, command_id, created_by, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            commit_no,
+            transition.project_id,
+            "0" * 64,
+            transition.canonical_authority_digest,
+            journal_digest,
+            transition.command_id,
+            transition.actor,
+            transition.created_at,
+        ),
+    )
+    _schema_v7_fault(fault_hook, "after_schema_v7_commit_placeholder", transition)
+    connection.execute(
+        "INSERT INTO transition_journal("
+        "sequence_no, project_id, project_commit_no, command_id, command_kind, "
+        "request_digest, actor, writer_epoch, changed_heads_json, "
+        "auxiliary_writes_json, auxiliary_writes_digest, "
+        "evidence_head_advances_json, evidence_head_advances_digest, "
+        "authorization_json, canonical_effect, predecessor_digest, created_at, "
+        "digest_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            transition.journal_sequence,
+            transition.project_id,
+            commit_no,
+            transition.command_id,
+            "workspace_schema_root_transition",
+            request_digest,
+            transition.actor,
+            transition.writer_epoch,
+            "[]",
+            auxiliary_payload.text,
+            auxiliary_payload.sha256,
+            evidence_payload.text,
+            evidence_payload.sha256,
+            authorization_payload.text,
+            "none",
+            transition.source_transition_head_digest,
+            transition.created_at,
+            journal_digest,
+        ),
+    )
+    _schema_v7_fault(fault_hook, "after_schema_v7_journal", transition)
+    root_digest = _workspace_root_digest_for_connection(
+        connection,
+        project_id=transition.project_id,
+        canonical_authority_digest=transition.canonical_authority_digest,
+        root_digest_version=4,
+        operating_mode="mission_runtime",
+    )
+    connection.execute(
+        "UPDATE project_commit SET root_digest = ? WHERE commit_no = ?",
+        (root_digest, commit_no),
+    )
+    if int(connection.execute("SELECT changes()").fetchone()[0]) != 1:
+        raise WorkspaceIntegrityError("schema transition commit placeholder changed")
+    _schema_v7_fault(fault_hook, "after_schema_v7_root_computed", transition)
+    result_payload = canonical_payload(
+        {
+            "result": "schema7_root4_applied",
+            "project_commit": commit_no,
+            "root_digest": root_digest,
+            "transition_digest": journal_digest,
+            "changed_heads": [],
+            "auxiliary_writes_digest": auxiliary_payload.sha256,
+            "evidence_head_advances_digest": evidence_payload.sha256,
+            "auxiliary_write_count": 1,
+            "canonical_effect": "none",
+        }
+    )
+    connection.execute(
+        "INSERT INTO command_result("
+        "command_id, actor, request_digest, writer_epoch, result_digest, "
+        "result_json, project_commit_no, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            transition.command_id,
+            transition.actor,
+            request_digest,
+            transition.writer_epoch,
+            result_payload.sha256,
+            result_payload.text,
+            commit_no,
+            transition.created_at,
+        ),
+    )
+    _schema_v7_fault(fault_hook, "after_schema_v7_command_result", transition)
+    connection.execute(
+        "UPDATE workspace_metadata SET application_version = ?, schema_version = 7, "
+        "current_project_commit = ?, current_root_digest = ?, "
+        "transition_head_digest = ?, root_digest_version = 4, updated_at = ? "
+        "WHERE singleton = 1",
+        (
+            APPLICATION_VERSION,
+            commit_no,
+            root_digest,
+            journal_digest,
+            transition.created_at,
+        ),
+    )
+    if int(connection.execute("SELECT changes()").fetchone()[0]) != 1:
+        raise WorkspaceIntegrityError("schema transition metadata envelope changed")
+    _schema_v7_fault(fault_hook, "after_schema_v7_metadata", transition)
+    return _validated_schema_v7_root_transition(
+        connection,
+        execution=transition.execution,
+    )
+
+
+def _validated_schema_v7_root_transition(
+    connection: sqlite3.Connection,
+    *,
+    execution: _OfflineMigrationExecution | None = None,
+) -> _ValidatedSchemaV7RootTransition:
+    """Validate the sole schema7/root4 migration transition and its journal origin."""
+
+    if execution is not None and type(execution) is not _OfflineMigrationExecution:
+        raise TypeError("schema transition validation requires exact execution authority")
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    rows = tuple(connection.execute("SELECT * FROM workspace_root_contract_transition"))
+    if metadata is None or len(rows) != 1:
+        raise WorkspaceIntegrityError("schema7/root4 requires one root-contract transition")
+    row = rows[0]
+    spec = _AUXILIARY_SPECS[AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION]
+    values = {column: row[column] for column in spec.columns}
+    current_authority_json = str(metadata["canonical_authority_json"])
+    try:
+        loads_strict_json_object(current_authority_json)
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "schema7/root4 current canonical authority is not strict JSON"
+        ) from exc
+    if (
+        str(row["row_digest"])
+        != _row_digest(AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION.value, values)
+        or int(metadata["schema_version"]) not in {7, 8}
+        or int(connection.execute("PRAGMA user_version").fetchone()[0])
+        != int(metadata["schema_version"])
+        or str(metadata["application_version"]) != APPLICATION_VERSION
+        or str(metadata["operating_mode"]) != "mission_runtime"
+        or int(metadata["root_digest_version"]) != 4
+        or _digest(current_authority_json.encode("utf-8"))
+        != str(metadata["canonical_authority_digest"])
+        or int(row["source_schema_version"]) != 6
+        or int(row["target_schema_version"]) != 7
+        or int(row["source_root_digest_version"]) != 3
+        or int(row["target_root_digest_version"]) != 4
+        or str(row["canonical_effect"]) != "none"
+        or str(row["transition_id"])
+        != f"workspace-root-contract.{row['migration_execution_id']}"
+        or str(row["command_id"])
+        != f"workspace-schema-root-transition.{row['migration_attempt_id']}"
+        or str(row["target_migration_set_digest"])
+        != migration_set_digest(tuple(item for item in load_migrations() if item.version <= 7))
+        or str(row["target_schema_object_digest"])
+        != _expected_schema_object_digest_for_version(7)
+    ):
+        raise WorkspaceIntegrityError("schema7/root4 transition row is stale")
+    migration = connection.execute(
+        "SELECT * FROM migration_execution WHERE execution_id = ? AND attempt_id = ?",
+        (row["migration_execution_id"], row["migration_attempt_id"]),
+    ).fetchone()
+    if migration is None or (
+        int(migration["source_schema_version"]) != 6
+        or int(migration["target_schema_version"]) != 7
+        or str(migration["plan_sha256"]) != str(row["plan_sha256"])
+        or str(migration["verified_backup_manifest_sha256"])
+        != str(row["verified_backup_manifest_sha256"])
+        or str(migration["completed_at"]) != str(row["created_at"])
+        or str(migration["status"]) != "applied"
+        or str(migration["canonical_effect"]) != "none"
+    ):
+        raise WorkspaceIntegrityError("schema7/root4 migration witness is stale")
+    source_history = tuple(
+        connection.execute(
+            "SELECT version, name, digest_sha256, applied_at FROM schema_migration "
+            "WHERE version <= 6 ORDER BY version"
+        )
+    )
+    expected_source_history_sha256 = _digest(
+        canonical_json_bytes(
+            [
+                {
+                    "version": int(history["version"]),
+                    "name": str(history["name"]),
+                    "digest_sha256": str(history["digest_sha256"]),
+                    "applied_at": str(history["applied_at"]),
+                }
+                for history in source_history
+            ]
+        )
+    )
+    if (
+        tuple(int(history["version"]) for history in source_history)
+        != (1, 2, 3, 4, 5, 6)
+        or str(migration["applied_history_sha256"])
+        != expected_source_history_sha256
+    ):
+        raise WorkspaceIntegrityError("schema7/root4 source migration history is stale")
+    target_history = tuple(
+        connection.execute(
+            "SELECT version, name, digest_sha256, applied_at FROM schema_migration "
+            "WHERE version = 7"
+        )
+    )
+    registered_target = load_migrations()[6]
+    if (
+        len(target_history) != 1
+        or int(target_history[0]["version"]) != 7
+        or str(target_history[0]["name"]) != registered_target.name
+        or str(target_history[0]["digest_sha256"])
+        != registered_target.digest_sha256
+        or str(target_history[0]["applied_at"]) != str(row["created_at"])
+        or str(target_history[0]["applied_at"]) != str(migration["completed_at"])
+    ):
+        raise WorkspaceIntegrityError("schema7/root4 target migration history is stale")
+    if execution is not None and any(
+        migration[key] != value
+        for key, value in {
+            "execution_id": execution.execution_id,
+            "attempt_id": execution.attempt_id,
+            "source_schema_version": execution.source_schema_version,
+            "target_schema_version": execution.target_schema_version,
+            "verified_backup_manifest_sha256": execution.verified_backup_manifest_sha256,
+            "applied_history_sha256": execution.applied_history_sha256,
+            "plan_sha256": execution.plan_sha256,
+            "started_at": execution.started_at,
+            "completed_at": execution.completed_at,
+        }.items()
+    ):
+        raise WorkspaceIntegrityError("schema7/root4 differs from its live execution")
+    writer = connection.execute(
+        "SELECT * FROM writer_epoch WHERE epoch = ?", (row["writer_epoch"],)
+    ).fetchone()
+    if writer is None:
+        raise WorkspaceIntegrityError("schema7/root4 migration writer is absent")
+    writer_values = {column: writer[column] for column in _WRITER_DIGEST_COLUMNS}
+    writer_epoch = int(row["writer_epoch"])
+    expected_writer_predecessor = writer_epoch - 1 if writer_epoch > 1 else None
+    if (
+        str(writer["project_id"]) != str(metadata["project_id"])
+        or str(writer["owner"]) != "workspace_schema.offline_migration"
+        or str(writer["lifecycle"]) != "quiesced"
+        or str(writer["creation_basis"]) != str(row["transition_id"])
+        or writer["predecessor_epoch"] != expected_writer_predecessor
+        or writer["takeover_evidence_json"] is not None
+        or str(writer["created_at"]) != str(row["created_at"])
+        or str(writer["closed_at"]) != str(row["created_at"])
+        or str(writer["row_digest"]) != _writer_digest(writer_values)
+    ):
+        raise WorkspaceIntegrityError("schema7/root4 migration writer is stale")
+
+    source_commit_no = int(row["source_project_commit"])
+    transition_commit_no = source_commit_no + 1
+    source_commit = connection.execute(
+        "SELECT * FROM project_commit WHERE commit_no = ?",
+        (source_commit_no,),
+    ).fetchone()
+    transition_commit = connection.execute(
+        "SELECT * FROM project_commit WHERE commit_no = ?",
+        (transition_commit_no,),
+    ).fetchone()
+    if source_commit is None or transition_commit is None or (
+        str(source_commit["project_id"]) != str(metadata["project_id"])
+        or str(source_commit["root_digest"]) != str(row["source_root_digest"])
+        or str(source_commit["canonical_authority_digest"])
+        != str(row["canonical_authority_digest"])
+        or source_commit["transition_head_digest"]
+        != row["source_transition_head_digest"]
+        or str(transition_commit["project_id"]) != str(metadata["project_id"])
+        or re.fullmatch(r"[0-9a-f]{64}", str(transition_commit["root_digest"]))
+        is None
+        or str(transition_commit["canonical_authority_digest"])
+        != str(row["canonical_authority_digest"])
+        or str(transition_commit["command_id"]) != str(row["command_id"])
+        or str(transition_commit["created_by"])
+        != "workspace_schema.offline_migration"
+        or str(transition_commit["created_at"]) != str(row["created_at"])
+    ):
+        raise WorkspaceIntegrityError(
+            "schema7/root4 source or transition project commit is stale"
+        )
+
+    validated_journals = _validated_transition_journal_chain(
+        connection,
+        project_id=str(metadata["project_id"]),
+    )
+    transition_journals = tuple(
+        item
+        for item in validated_journals
+        if int(item.row["sequence_no"]) == transition_commit_no
+        and str(item.row["command_id"]) == str(row["command_id"])
+    )
+    if len(transition_journals) != 1:
+        raise WorkspaceIntegrityError(
+            "schema7/root4 transition journal identity is absent or ambiguous"
+        )
+    validated_journal = transition_journals[0]
+    journal = validated_journal.row
+    expected_auxiliary_writes = [
+        {
+            "table": AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION.value,
+            "primary_key": {"transition_id": str(row["transition_id"])},
+            "row_digest": str(row["row_digest"]),
+        }
+    ]
+    registered_source_migrations = tuple(
+        item for item in load_migrations() if item.version <= 6
+    )
+    expected_authorization = {
+        "authority_kind": "offline_schema_root_transition",
+        "migration_execution_id": str(row["migration_execution_id"]),
+        "migration_attempt_id": str(row["migration_attempt_id"]),
+        "plan_sha256": str(row["plan_sha256"]),
+        "migration_started_at": str(migration["started_at"]),
+        "applied_history_sha256": str(migration["applied_history_sha256"]),
+        "source_migration_set_digest": migration_set_digest(
+            registered_source_migrations
+        ),
+        "source_schema_object_digest": _expected_schema_object_digest_for_version(6),
+        "verified_backup_manifest_sha256": str(
+            row["verified_backup_manifest_sha256"]
+        ),
+        "source_root_digest": str(row["source_root_digest"]),
+        "target_migration_set_digest": str(row["target_migration_set_digest"]),
+        "target_schema_object_digest": str(row["target_schema_object_digest"]),
+    }
+    request_digest = _digest(
+        canonical_json_bytes(
+            {
+                "command_kind": "workspace_schema_root_transition",
+                "transition": values,
+            }
+        )
+    )
+    auxiliary_payload = canonical_payload(expected_auxiliary_writes)
+    evidence_payload = canonical_payload([])
+    authorization_payload = canonical_payload(expected_authorization)
+    expected_journal_body = {
+        "sequence_no": transition_commit_no,
+        "project_id": str(metadata["project_id"]),
+        "project_commit_no": transition_commit_no,
+        "command_id": str(row["command_id"]),
+        "command_kind": "workspace_schema_root_transition",
+        "request_digest": request_digest,
+        "actor": "workspace_schema.offline_migration",
+        "writer_epoch": writer_epoch,
+        "changed_heads": [],
+        "auxiliary_writes_digest": auxiliary_payload.sha256,
+        "evidence_head_advances_digest": evidence_payload.sha256,
+        "authorization_digest": authorization_payload.sha256,
+        "canonical_effect": "none",
+        "predecessor_digest": row["source_transition_head_digest"],
+        "created_at": str(row["created_at"]),
+    }
+    journal_digest = _digest(canonical_json_bytes(expected_journal_body))
+    if (
+        int(journal["project_commit_no"]) != transition_commit_no
+        or str(journal["project_id"]) != str(metadata["project_id"])
+        or str(journal["command_kind"]) != "workspace_schema_root_transition"
+        or str(journal["request_digest"]) != request_digest
+        or str(journal["actor"]) != "workspace_schema.offline_migration"
+        or int(journal["writer_epoch"]) != writer_epoch
+        or tuple(validated_journal.changed_heads) != ()
+        or tuple(validated_journal.auxiliary_writes)
+        != tuple(expected_auxiliary_writes)
+        or tuple(validated_journal.evidence_head_advances) != ()
+        or str(journal["authorization_json"]) != authorization_payload.text
+        or str(journal["canonical_effect"]) != "none"
+        or journal["predecessor_digest"] != row["source_transition_head_digest"]
+        or str(journal["created_at"]) != str(row["created_at"])
+        or str(journal["digest_sha256"]) != journal_digest
+        or str(transition_commit["transition_head_digest"]) != journal_digest
+    ):
+        raise WorkspaceIntegrityError(
+            "schema7/root4 transition journal dependencies are stale"
+        )
+
+    result = connection.execute(
+        "SELECT * FROM command_result WHERE command_id = ?",
+        (row["command_id"],),
+    ).fetchone()
+    expected_result = canonical_payload(
+        {
+            "result": "schema7_root4_applied",
+            "project_commit": transition_commit_no,
+            "root_digest": str(transition_commit["root_digest"]),
+            "transition_digest": journal_digest,
+            "changed_heads": [],
+            "auxiliary_writes_digest": auxiliary_payload.sha256,
+            "evidence_head_advances_digest": evidence_payload.sha256,
+            "auxiliary_write_count": 1,
+            "canonical_effect": "none",
+        }
+    )
+    if result is None or (
+        str(result["actor"]) != "workspace_schema.offline_migration"
+        or str(result["request_digest"]) != request_digest
+        or int(result["writer_epoch"]) != writer_epoch
+        or str(result["result_digest"]) != expected_result.sha256
+        or str(result["result_json"]) != expected_result.text
+        or int(result["project_commit_no"]) != transition_commit_no
+        or str(result["created_at"]) != str(row["created_at"])
+    ):
+        raise WorkspaceIntegrityError(
+            "schema7/root4 transition command result is stale"
+        )
+
+    expected_root = _workspace_root_digest_for_connection(
+        connection,
+        project_id=str(metadata["project_id"]),
+        canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+        root_digest_version=4,
+        operating_mode="mission_runtime",
+    )
+    if (
+        expected_root != str(metadata["current_root_digest"])
+        or int(metadata["current_project_commit"]) < transition_commit_no
+        or (
+            int(metadata["current_project_commit"]) == transition_commit_no
+            and str(transition_commit["root_digest"])
+            != str(metadata["current_root_digest"])
+        )
+    ):
+        raise WorkspaceIntegrityError("schema7/root4 current root is stale")
+    return _ValidatedSchemaV7RootTransition(
+        transition_id=str(row["transition_id"]),
+        command_id=str(row["command_id"]),
+        migration_execution_id=str(row["migration_execution_id"]),
+        migration_attempt_id=str(row["migration_attempt_id"]),
+        writer_epoch=writer_epoch,
+        project_commit_no=transition_commit_no,
+        root_digest=str(transition_commit["root_digest"]),
+        transition_digest=journal_digest,
+        source_project_commit=int(row["source_project_commit"]),
+        source_root_digest=str(row["source_root_digest"]),
+        source_transition_head_digest=(
+            str(row["source_transition_head_digest"])
+            if row["source_transition_head_digest"] is not None
+            else None
+        ),
+        canonical_authority_digest=str(row["canonical_authority_digest"]),
+    )
+
+
+def _issue_schema_v8_root_refresh(
+    connection: sqlite3.Connection,
+    *,
+    execution: _OfflineMigrationExecution,
+    capability: _MigrationCapability,
+) -> _SchemaV8RootRefresh:
+    """Capture one exact quiesced schema-7/root-4 source before v8 DDL."""
+
+    if (
+        type(execution) is not _OfflineMigrationExecution
+        or type(capability) is not _MigrationCapability
+        or execution.source_schema_version != 7
+        or execution.target_schema_version != 8
+        or capability.purpose != "offline_upgrade"
+        or not capability.offline_proof
+        or not connection.in_transaction
+        or int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0
+    ):
+        raise WorkspaceIntegrityError(
+            "schema8 root refresh lacks exact offline 7-to-8 authority"
+        )
+    database = _connection_database_path(connection)
+    if database != capability.database.resolve(strict=True):
+        raise WorkspaceIntegrityError("schema8 root refresh database differs")
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None or (
+        int(connection.execute("PRAGMA user_version").fetchone()[0]) != 7
+        or int(metadata["schema_version"]) != 7
+        or str(metadata["operating_mode"]) != "mission_runtime"
+        or int(metadata["root_digest_version"]) != 4
+        or metadata["current_writer_epoch"] is not None
+        or str(metadata["lifecycle"]) not in {"offline", "quiesced"}
+        or str(metadata["root_identity"]) != capability.root_identity
+    ):
+        raise WorkspaceIntegrityError(
+            "schema8 root refresh source is not quiesced schema7/root4"
+        )
+    _validated_schema_v7_root_transition(connection)
+    project_id = str(metadata["project_id"])
+    authority_digest = str(metadata["canonical_authority_digest"])
+    source_migration_digest, source_schema_digest = _registered_schema_state(
+        connection,
+        schema_version=7,
+    )
+    source_root = _workspace_root_digest_for_connection(
+        connection,
+        project_id=project_id,
+        canonical_authority_digest=authority_digest,
+        root_digest_version=4,
+        operating_mode="mission_runtime",
+    )
+    if source_root != str(metadata["current_root_digest"]):
+        raise WorkspaceIntegrityError("schema8 root refresh source root is stale")
+    writers = _validated_writer_epoch_chain(
+        connection,
+        project_id=project_id,
+        current_writer_epoch=None,
+    )
+    journals = _validated_transition_journal_chain(
+        connection,
+        project_id=project_id,
+    )
+    current_commit = int(metadata["current_project_commit"])
+    command_count = int(
+        connection.execute("SELECT COUNT(*) FROM command_result").fetchone()[0]
+    )
+    if len(journals) != current_commit or command_count != current_commit:
+        raise WorkspaceIntegrityError("schema8 source command chain is not contiguous")
+    target_migrations = load_migrations()
+    return _SchemaV8RootRefresh(
+        connection_identity=id(connection),
+        database=database,
+        capability=capability,
+        execution=execution,
+        project_id=project_id,
+        root_identity=str(metadata["root_identity"]),
+        source_metadata=tuple((key, metadata[key]) for key in metadata.keys()),
+        canonical_authority_digest=authority_digest,
+        source_project_commit=current_commit,
+        source_root_digest=source_root,
+        source_transition_head_digest=(
+            str(metadata["transition_head_digest"])
+            if metadata["transition_head_digest"] is not None
+            else None
+        ),
+        source_writer_high_watermark=len(writers),
+        source_journal_count=len(journals),
+        source_command_count=command_count,
+        source_migration_set_digest=source_migration_digest,
+        source_schema_object_digest=source_schema_digest,
+        target_migration_set_digest=migration_set_digest(target_migrations),
+        target_schema_object_digest=_expected_schema_object_digest_for_version(8),
+        writer_epoch=len(writers) + 1,
+        journal_sequence=len(journals) + 1,
+        command_id=f"workspace-schema-root-refresh.{execution.attempt_id}",
+        actor="workspace_schema.offline_migration",
+        created_at=execution.completed_at,
+    )
+
+
+def _schema_v8_authorization(refresh: _SchemaV8RootRefresh) -> dict[str, Any]:
+    return {
+        "authority_kind": "offline_schema_root_refresh",
+        "migration_execution_id": refresh.execution.execution_id,
+        "migration_attempt_id": refresh.execution.attempt_id,
+        "plan_sha256": refresh.execution.plan_sha256,
+        "migration_started_at": refresh.execution.started_at,
+        "applied_history_sha256": refresh.execution.applied_history_sha256,
+        "source_migration_set_digest": refresh.source_migration_set_digest,
+        "source_schema_object_digest": refresh.source_schema_object_digest,
+        "verified_backup_manifest_sha256": (
+            refresh.execution.verified_backup_manifest_sha256
+        ),
+        "source_root_digest": refresh.source_root_digest,
+        "target_migration_set_digest": refresh.target_migration_set_digest,
+        "target_schema_object_digest": refresh.target_schema_object_digest,
+    }
+
+
+def _apply_schema_v8_root_refresh(
+    connection: sqlite3.Connection,
+    *,
+    refresh: _SchemaV8RootRefresh,
+    fault_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
+) -> None:
+    """Append the nonsemantic root4 refresh required by schema-contract v8."""
+
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if (
+        type(refresh) is not _SchemaV8RootRefresh
+        or id(connection) != refresh.connection_identity
+        or _connection_database_path(connection) != refresh.database
+        or not connection.in_transaction
+        or int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0
+        or metadata is None
+        or tuple((key, metadata[key]) for key in metadata.keys())
+        != refresh.source_metadata
+        or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 8
+    ):
+        raise WorkspaceIntegrityError("schema8 root refresh capture changed")
+    target_migration_digest, target_schema_digest = _registered_schema_state(
+        connection,
+        schema_version=8,
+    )
+    if (
+        target_migration_digest != refresh.target_migration_set_digest
+        or target_schema_digest != refresh.target_schema_object_digest
+    ):
+        raise WorkspaceIntegrityError("schema8 target contract changed")
+    execution_row = connection.execute(
+        "SELECT * FROM migration_execution WHERE execution_id = ?",
+        (refresh.execution.execution_id,),
+    ).fetchone()
+    if execution_row is None or any(
+        execution_row[key] != value
+        for key, value in {
+            "attempt_id": refresh.execution.attempt_id,
+            "source_schema_version": 7,
+            "target_schema_version": 8,
+            "plan_sha256": refresh.execution.plan_sha256,
+            "status": "applied",
+            "canonical_effect": "none",
+        }.items()
+    ):
+        raise WorkspaceIntegrityError("schema8 migration execution is absent or stale")
+
+    writer_values = {
+        "epoch": refresh.writer_epoch,
+        "project_id": refresh.project_id,
+        "owner": refresh.actor,
+        "lifecycle": "quiesced",
+        "creation_basis": refresh.command_id,
+        "predecessor_epoch": refresh.source_writer_high_watermark or None,
+        "takeover_evidence_json": None,
+        "created_at": refresh.created_at,
+        "closed_at": refresh.created_at,
+    }
+    connection.execute(
+        "INSERT INTO writer_epoch(epoch, project_id, owner, lifecycle, "
+        "creation_basis, predecessor_epoch, takeover_evidence_json, created_at, "
+        "closed_at, row_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (*writer_values.values(), _writer_digest(writer_values)),
+    )
+    if fault_hook is not None:
+        fault_hook("after_schema_v8_writer_epoch", {"command_id": refresh.command_id})
+
+    commit_no = refresh.source_project_commit + 1
+    authorization_payload = canonical_payload(_schema_v8_authorization(refresh))
+    auxiliary_payload = canonical_payload([])
+    evidence_payload = canonical_payload([])
+    request_digest = _digest(
+        canonical_json_bytes(
+            {
+                "command_kind": "workspace_schema_root_refresh",
+                "source_schema_version": 7,
+                "target_schema_version": 8,
+                "migration_execution_id": refresh.execution.execution_id,
+                "source_root_digest": refresh.source_root_digest,
+            }
+        )
+    )
+    journal_body = {
+        "sequence_no": refresh.journal_sequence,
+        "project_id": refresh.project_id,
+        "project_commit_no": commit_no,
+        "command_id": refresh.command_id,
+        "command_kind": "workspace_schema_root_refresh",
+        "request_digest": request_digest,
+        "actor": refresh.actor,
+        "writer_epoch": refresh.writer_epoch,
+        "changed_heads": [],
+        "auxiliary_writes_digest": auxiliary_payload.sha256,
+        "evidence_head_advances_digest": evidence_payload.sha256,
+        "authorization_digest": authorization_payload.sha256,
+        "canonical_effect": "none",
+        "predecessor_digest": refresh.source_transition_head_digest,
+        "created_at": refresh.created_at,
+    }
+    journal_digest = _digest(canonical_json_bytes(journal_body))
+    connection.execute(
+        "INSERT INTO project_commit(commit_no, project_id, root_digest, "
+        "canonical_authority_digest, transition_head_digest, command_id, "
+        "created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            commit_no,
+            refresh.project_id,
+            "0" * 64,
+            refresh.canonical_authority_digest,
+            journal_digest,
+            refresh.command_id,
+            refresh.actor,
+            refresh.created_at,
+        ),
+    )
+    connection.execute(
+        "INSERT INTO transition_journal(sequence_no, project_id, "
+        "project_commit_no, command_id, command_kind, request_digest, actor, "
+        "writer_epoch, changed_heads_json, auxiliary_writes_json, "
+        "auxiliary_writes_digest, evidence_head_advances_json, "
+        "evidence_head_advances_digest, authorization_json, canonical_effect, "
+        "predecessor_digest, created_at, digest_sha256) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', ?, '[]', ?, ?, 'none', ?, ?, ?)",
+        (
+            refresh.journal_sequence,
+            refresh.project_id,
+            commit_no,
+            refresh.command_id,
+            "workspace_schema_root_refresh",
+            request_digest,
+            refresh.actor,
+            refresh.writer_epoch,
+            auxiliary_payload.sha256,
+            evidence_payload.sha256,
+            authorization_payload.text,
+            refresh.source_transition_head_digest,
+            refresh.created_at,
+            journal_digest,
+        ),
+    )
+    root_digest = _workspace_root_digest_for_connection(
+        connection,
+        project_id=refresh.project_id,
+        canonical_authority_digest=refresh.canonical_authority_digest,
+        root_digest_version=4,
+        operating_mode="mission_runtime",
+    )
+    connection.execute(
+        "UPDATE project_commit SET root_digest = ? WHERE commit_no = ?",
+        (root_digest, commit_no),
+    )
+    result_payload = canonical_payload(
+        {
+            "result": "schema8_root4_refreshed",
+            "project_commit": commit_no,
+            "root_digest": root_digest,
+            "transition_digest": journal_digest,
+            "changed_heads": [],
+            "auxiliary_writes_digest": auxiliary_payload.sha256,
+            "evidence_head_advances_digest": evidence_payload.sha256,
+            "auxiliary_write_count": 0,
+            "canonical_effect": "none",
+        }
+    )
+    connection.execute(
+        "INSERT INTO command_result(command_id, actor, request_digest, writer_epoch, "
+        "result_digest, result_json, project_commit_no, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            refresh.command_id,
+            refresh.actor,
+            request_digest,
+            refresh.writer_epoch,
+            result_payload.sha256,
+            result_payload.text,
+            commit_no,
+            refresh.created_at,
+        ),
+    )
+    connection.execute(
+        "UPDATE workspace_metadata SET application_version = ?, schema_version = 8, "
+        "current_project_commit = ?, current_root_digest = ?, "
+        "transition_head_digest = ?, updated_at = ? WHERE singleton = 1",
+        (
+            APPLICATION_VERSION,
+            commit_no,
+            root_digest,
+            journal_digest,
+            refresh.created_at,
+        ),
+    )
+    _validated_schema_v8_root_refresh(connection, execution=refresh.execution)
+
+
+def _validated_schema_v8_root_refresh(
+    connection: sqlite3.Connection,
+    *,
+    execution: _OfflineMigrationExecution | None = None,
+) -> None:
+    """Validate the sole journaled schema7-to8 root4 refresh."""
+
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    migrations = tuple(
+        connection.execute(
+            "SELECT * FROM migration_execution WHERE target_schema_version = 8"
+        )
+    )
+    if (
+        metadata is None
+        or int(metadata["schema_version"]) != 8
+        or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 8
+        or int(metadata["root_digest_version"]) != 4
+        or len(migrations) != 1
+    ):
+        raise WorkspaceIntegrityError("schema8/root4 refresh envelope is absent")
+    migration = migrations[0]
+    command_id = f"workspace-schema-root-refresh.{migration['attempt_id']}"
+    journal = connection.execute(
+        "SELECT * FROM transition_journal WHERE command_id = ?", (command_id,)
+    ).fetchone()
+    result = connection.execute(
+        "SELECT * FROM command_result WHERE command_id = ?", (command_id,)
+    ).fetchone()
+    commit = connection.execute(
+        "SELECT * FROM project_commit WHERE command_id = ?", (command_id,)
+    ).fetchone()
+    writer = (
+        None
+        if journal is None
+        else connection.execute(
+            "SELECT * FROM writer_epoch WHERE epoch = ?", (journal["writer_epoch"],)
+        ).fetchone()
+    )
+    if journal is None or result is None or commit is None or writer is None:
+        raise WorkspaceIntegrityError("schema8/root4 refresh journal chain is absent")
+    source_migrations = tuple(item for item in load_migrations() if item.version <= 7)
+    expected_authorization = {
+        "authority_kind": "offline_schema_root_refresh",
+        "migration_execution_id": str(migration["execution_id"]),
+        "migration_attempt_id": str(migration["attempt_id"]),
+        "plan_sha256": str(migration["plan_sha256"]),
+        "migration_started_at": str(migration["started_at"]),
+        "applied_history_sha256": str(migration["applied_history_sha256"]),
+        "source_migration_set_digest": migration_set_digest(source_migrations),
+        "source_schema_object_digest": _expected_schema_object_digest_for_version(7),
+        "verified_backup_manifest_sha256": str(
+            migration["verified_backup_manifest_sha256"]
+        ),
+        "source_root_digest": str(
+            connection.execute(
+                "SELECT root_digest FROM project_commit WHERE commit_no = ?",
+                (int(commit["commit_no"]) - 1,),
+            ).fetchone()[0]
+        ),
+        "target_migration_set_digest": migration_set_digest(),
+        "target_schema_object_digest": _expected_schema_object_digest_for_version(8),
+    }
+    authorization_payload = canonical_payload(expected_authorization)
+    if (
+        int(migration["source_schema_version"]) != 7
+        or str(migration["status"]) != "applied"
+        or str(migration["canonical_effect"]) != "none"
+        or str(journal["command_kind"]) != "workspace_schema_root_refresh"
+        or str(journal["authorization_json"]) != authorization_payload.text
+        or str(journal["canonical_effect"]) != "none"
+        or str(writer["owner"]) != "workspace_schema.offline_migration"
+        or str(writer["lifecycle"]) != "quiesced"
+        or str(commit["root_digest"]) != str(metadata["current_root_digest"])
+        or int(commit["commit_no"]) != int(metadata["current_project_commit"])
+        or str(commit["transition_head_digest"])
+        != str(metadata["transition_head_digest"])
+        or _workspace_root_digest_for_connection(
+            connection,
+            project_id=str(metadata["project_id"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            root_digest_version=4,
+            operating_mode="mission_runtime",
+        )
+        != str(metadata["current_root_digest"])
+    ):
+        raise WorkspaceIntegrityError("schema8/root4 refresh is stale")
+    if execution is not None and any(
+        migration[key] != value
+        for key, value in {
+            "execution_id": execution.execution_id,
+            "attempt_id": execution.attempt_id,
+            "source_schema_version": execution.source_schema_version,
+            "target_schema_version": execution.target_schema_version,
+            "verified_backup_manifest_sha256": execution.verified_backup_manifest_sha256,
+            "applied_history_sha256": execution.applied_history_sha256,
+            "plan_sha256": execution.plan_sha256,
+            "started_at": execution.started_at,
+            "completed_at": execution.completed_at,
+        }.items()
+    ):
+        raise WorkspaceIntegrityError("schema8/root4 differs from its execution")
+
+
+@dataclass(frozen=True, slots=True)
+class _JournaledAuxiliaryOrigin:
+    project_commit_no: int
+    command_id: str
+    command_kind: str
+    canonical_authority_digest: str
+    canonical_effect: str
+
+
+@dataclass(frozen=True, slots=True)
+class _PersistedClosureAuthorityAtWrite:
+    closure_id: str
+    closure_digest: str
+    project_commit_no: int
+    command_id: str
+    command_kind: str
+    canonical_authority_digest: str
+    canonical_effect: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedTransitionJournalRow:
+    row: sqlite3.Row
+    changed_heads: tuple[Any, ...]
+    auxiliary_writes: tuple[Any, ...]
+    evidence_head_advances: tuple[Any, ...]
+
+
+def _validated_transition_journal_chain(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+) -> tuple[_ValidatedTransitionJournalRow, ...]:
+    """Validate and return the complete journal chain anchored to the Store tail."""
+
+    metadata = connection.execute(
+        "SELECT current_project_commit, current_root_digest, "
+        "canonical_authority_digest, transition_head_digest "
+        "FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("transition journal lacks workspace metadata")
+    current_commit = connection.execute(
+        "SELECT commit_no, project_id, root_digest, canonical_authority_digest, "
+        "transition_head_digest FROM project_commit WHERE commit_no = ?",
+        (int(metadata["current_project_commit"]),),
+    ).fetchone()
+    if current_commit is None or (
+        int(current_commit["commit_no"]) != int(metadata["current_project_commit"])
+        or str(current_commit["project_id"]) != project_id
+        or str(current_commit["root_digest"]) != str(metadata["current_root_digest"])
+        or str(current_commit["canonical_authority_digest"])
+        != str(metadata["canonical_authority_digest"])
+        or current_commit["transition_head_digest"]
+        != metadata["transition_head_digest"]
+    ):
+        raise WorkspaceIntegrityError(
+            "current project commit does not match the workspace envelope"
+        )
+
+    predecessor: str | None = None
+    validated: list[_ValidatedTransitionJournalRow] = []
+    for expected_sequence, row in enumerate(
+        connection.execute("SELECT * FROM transition_journal ORDER BY sequence_no"),
+        start=1,
+    ):
+        try:
+            changed_heads = loads_strict_json(str(row["changed_heads_json"]))
+            auxiliary_writes = loads_strict_json(str(row["auxiliary_writes_json"]))
+            evidence_advances = loads_strict_json(
+                str(row["evidence_head_advances_json"])
+            )
+            authorization = loads_strict_json_object(str(row["authorization_json"]))
+        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise WorkspaceIntegrityError(
+                "transition journal dependencies are not strict JSON"
+            ) from exc
+        if (
+            int(row["sequence_no"]) != expected_sequence
+            or str(row["project_id"]) != project_id
+            or row["predecessor_digest"] != predecessor
+            or not isinstance(changed_heads, list)
+            or not isinstance(auxiliary_writes, list)
+            or not isinstance(evidence_advances, list)
+            or canonical_json_bytes(changed_heads).decode("utf-8")
+            != str(row["changed_heads_json"])
+            or canonical_json_bytes(auxiliary_writes).decode("utf-8")
+            != str(row["auxiliary_writes_json"])
+            or canonical_payload(auxiliary_writes).sha256
+            != str(row["auxiliary_writes_digest"])
+            or canonical_json_bytes(evidence_advances).decode("utf-8")
+            != str(row["evidence_head_advances_json"])
+            or canonical_payload(evidence_advances).sha256
+            != str(row["evidence_head_advances_digest"])
+            or canonical_json_bytes(authorization).decode("utf-8")
+            != str(row["authorization_json"])
+        ):
+            raise WorkspaceIntegrityError(
+                "transition journal chain or dependency encoding is stale"
+            )
+        body = {
+            "sequence_no": int(row["sequence_no"]),
+            "project_id": str(row["project_id"]),
+            "project_commit_no": int(row["project_commit_no"]),
+            "command_id": str(row["command_id"]),
+            "command_kind": str(row["command_kind"]),
+            "request_digest": str(row["request_digest"]),
+            "actor": str(row["actor"]),
+            "writer_epoch": int(row["writer_epoch"]),
+            "changed_heads": changed_heads,
+            "auxiliary_writes_digest": str(row["auxiliary_writes_digest"]),
+            "evidence_head_advances_digest": str(
+                row["evidence_head_advances_digest"]
+            ),
+            "authorization_digest": canonical_payload(authorization).sha256,
+            "canonical_effect": str(row["canonical_effect"]),
+            "predecessor_digest": predecessor,
+            "created_at": str(row["created_at"]),
+        }
+        actual = _digest(canonical_json_bytes(body))
+        if actual != str(row["digest_sha256"]):
+            raise WorkspaceIntegrityError("transition journal digest mismatch")
+        validated.append(
+            _ValidatedTransitionJournalRow(
+                row=row,
+                changed_heads=tuple(changed_heads),
+                auxiliary_writes=tuple(auxiliary_writes),
+                evidence_head_advances=tuple(evidence_advances),
+            )
+        )
+        predecessor = actual
+    if predecessor != metadata["transition_head_digest"]:
+        raise WorkspaceIntegrityError("transition head does not match the journal")
+    return tuple(validated)
+
+
+def _journaled_auxiliary_origin(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    table: AuxiliaryTable,
+    row_values: Mapping[str, Any],
+    auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
+) -> _JournaledAuxiliaryOrigin:
+    """Recover one immutable auxiliary row's exact authority-at-write."""
+
+    spec = auxiliary_specs[table]
+    if set(row_values) != set(spec.columns):
+        raise WorkspaceIntegrityError(
+            f"{table.value} origin lookup does not contain its exact row"
+        )
+    primary_key = {
+        column: row_values[column]
+        for column in spec.primary_key
+    }
+    expected_reference = {
+        "table": table.value,
+        "primary_key": primary_key,
+        "row_digest": _row_digest(table.value, row_values),
+    }
+    matches: list[_JournaledAuxiliaryOrigin] = []
+    for validated_journal in _validated_transition_journal_chain(
+        connection,
+        project_id=project_id,
+    ):
+        journal = validated_journal.row
+        auxiliary = list(validated_journal.auxiliary_writes)
+        references = [
+            item
+            for item in auxiliary
+            if isinstance(item, Mapping)
+            and item.get("table") == table.value
+            and item.get("primary_key") == primary_key
+        ]
+        if not references:
+            continue
+        if len(references) != 1 or references[0] != expected_reference:
+            raise WorkspaceIntegrityError(
+                f"{table.value} origin journal does not prove its exact row"
+            )
+        changed_heads = list(validated_journal.changed_heads)
+        if any(not isinstance(item, str) or not item for item in changed_heads):
+            raise WorkspaceIntegrityError(
+                "auxiliary origin journal dependencies are stale"
+            )
+        commit = connection.execute(
+            "SELECT project_id, root_digest, canonical_authority_digest, "
+            "transition_head_digest, command_id FROM project_commit "
+            "WHERE commit_no = ?",
+            (int(journal["project_commit_no"]),),
+        ).fetchone()
+        result = connection.execute(
+            "SELECT request_digest, writer_epoch, project_commit_no, "
+            "result_json, result_digest FROM command_result WHERE command_id = ?",
+            (str(journal["command_id"]),),
+        ).fetchone()
+        if commit is None or result is None:
+            raise WorkspaceIntegrityError(
+                "auxiliary origin lacks its exact project commit or command result"
+            )
+        try:
+            result_document = loads_strict_json_object(str(result["result_json"]))
+        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise WorkspaceIntegrityError(
+                "auxiliary origin command result is not strict JSON"
+            ) from exc
+        authority_digest = str(commit["canonical_authority_digest"])
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", authority_digest) is None
+            or str(commit["project_id"]) != project_id
+            or str(commit["transition_head_digest"])
+            != str(journal["digest_sha256"])
+            or str(commit["command_id"]) != str(journal["command_id"])
+            or str(result["request_digest"]) != str(journal["request_digest"])
+            or int(result["writer_epoch"]) != int(journal["writer_epoch"])
+            or int(result["project_commit_no"])
+            != int(journal["project_commit_no"])
+            or _digest(str(result["result_json"]).encode("utf-8"))
+            != str(result["result_digest"])
+            or set(result_document)
+            != {
+                "result",
+                "project_commit",
+                "root_digest",
+                "transition_digest",
+                "changed_heads",
+                "auxiliary_writes_digest",
+                "evidence_head_advances_digest",
+                "auxiliary_write_count",
+                "canonical_effect",
+            }
+            or result_document["project_commit"]
+            != int(journal["project_commit_no"])
+            or result_document["root_digest"] != str(commit["root_digest"])
+            or result_document["transition_digest"]
+            != str(journal["digest_sha256"])
+            or result_document["changed_heads"] != changed_heads
+            or result_document["auxiliary_writes_digest"]
+            != str(journal["auxiliary_writes_digest"])
+            or result_document["evidence_head_advances_digest"]
+            != str(journal["evidence_head_advances_digest"])
+            or result_document["auxiliary_write_count"] != len(auxiliary)
+            or result_document["canonical_effect"]
+            != str(journal["canonical_effect"])
+        ):
+            raise WorkspaceIntegrityError(
+                "auxiliary origin project commit or command result is stale"
+            )
+        matches.append(
+            _JournaledAuxiliaryOrigin(
+                project_commit_no=int(journal["project_commit_no"]),
+                command_id=str(journal["command_id"]),
+                command_kind=str(journal["command_kind"]),
+                canonical_authority_digest=authority_digest,
+                canonical_effect=str(journal["canonical_effect"]),
+            )
+        )
+    if len(matches) != 1:
+        raise WorkspaceIntegrityError(
+            f"{table.value} requires one exact journaled origin"
+        )
+    return matches[0]
+
+
+def _validated_persisted_closure_authority_at_write(
+    connection: sqlite3.Connection,
+    *,
+    closure_id: str,
+    auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
+) -> _PersistedClosureAuthorityAtWrite:
+    """Validate one persisted closure and return only its immutable write origin."""
+
+    if not isinstance(closure_id, str) or not closure_id:
+        raise WorkspaceIntegrityError("persisted closure identity is required")
+    metadata = connection.execute(
+        "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    closure_row = connection.execute(
+        "SELECT * FROM closure_manifest WHERE closure_id = ?",
+        (closure_id,),
+    ).fetchone()
+    if metadata is None or closure_row is None:
+        raise WorkspaceIntegrityError(
+            "persisted closure or workspace metadata is absent"
+        )
+    try:
+        contract = loads_strict_json_object(str(closure_row["contract_json"]))
+        manifest = closure_manifest_from_payload(contract)
+        persisted_members = loads_strict_json(str(closure_row["members_json"]))
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "persisted closure is not one strict manifest"
+        ) from exc
+    expected_members = [member.to_payload() for member in manifest.members]
+    if (
+        manifest.closure_id != closure_id
+        or str(closure_row["root_kind"]) != manifest.root.target_kind
+        or str(closure_row["root_digest"]) != manifest.manifest_sha256
+        or canonical_json_bytes(contract).decode("utf-8")
+        != str(closure_row["contract_json"])
+        or canonical_json_bytes(persisted_members)
+        != canonical_json_bytes(expected_members)
+    ):
+        raise WorkspaceIntegrityError(
+            "persisted closure does not bind its exact manifest"
+        )
+    closure_values = {
+        column: closure_row[column]
+        for column in auxiliary_specs[AuxiliaryTable.CLOSURE_MANIFEST].columns
+    }
+    origin = _journaled_auxiliary_origin(
+        connection,
+        project_id=str(metadata["project_id"]),
+        table=AuxiliaryTable.CLOSURE_MANIFEST,
+        row_values=closure_values,
+        auxiliary_specs=auxiliary_specs,
+    )
+    if (
+        origin.canonical_effect != "none"
+        or canonical_payload(manifest.canonical_pre_state).sha256
+        != origin.canonical_authority_digest
+    ):
+        raise WorkspaceIntegrityError(
+            "persisted closure has no exact authority-at-write"
+        )
+    return _PersistedClosureAuthorityAtWrite(
+        closure_id=closure_id,
+        closure_digest=manifest.manifest_sha256,
+        project_commit_no=origin.project_commit_no,
+        command_id=origin.command_id,
+        command_kind=origin.command_kind,
+        canonical_authority_digest=origin.canonical_authority_digest,
+        canonical_effect=origin.canonical_effect,
+    )
+
+
 def _expected_state(
     metadata: sqlite3.Row,
     *,
@@ -5653,6 +14447,22 @@ def _expected_state(
         raise StaleCommandError("expected project root digest is stale")
     if str(metadata["canonical_authority_digest"]) != expected_canonical_authority_digest:
         raise StaleCommandError("expected canonical authority digest is stale")
+
+
+def _reject_nonterminal_canonical_transaction(
+    connection: sqlite3.Connection,
+    *,
+    operation: str,
+) -> None:
+    row = connection.execute(
+        "SELECT transaction_id, lifecycle FROM admission_canonical_transaction "
+        "WHERE lifecycle IN ('pending', 'applied') ORDER BY transaction_id LIMIT 1"
+    ).fetchone()
+    if row is not None:
+        raise WorkspaceIntegrityError(
+            f"{operation} is fenced by nonterminal canonical Admission transaction "
+            f"{row['transaction_id']} ({row['lifecycle']})"
+        )
 
 
 _WRITER_DIGEST_COLUMNS = (
@@ -5689,6 +14499,141 @@ _MISSION_SNAPSHOT_DIGEST_COLUMNS = (
     "source_kind",
     "created_at",
 )
+
+
+def _verify_historical_schema6_snapshot(
+    connection: sqlite3.Connection,
+) -> SchemaVerification:
+    """Verify the one historical Store generation used by the recovery bridge."""
+
+    if connection.in_transaction:
+        raise WorkspaceSchemaError(
+            "historical schema6 integrity requires a transaction-free snapshot"
+        )
+    attached = tuple(connection.execute("PRAGMA database_list"))
+    if len(attached) != 1 or str(attached[0][1]) != "main":
+        raise WorkspaceSchemaError(
+            "historical schema6 integrity forbids attached databases"
+        )
+    if int(
+        connection.execute("SELECT COUNT(*) FROM sqlite_temp_master").fetchone()[0]
+    ):
+        raise WorkspaceSchemaError(
+            "historical schema6 integrity forbids temporary schema shadows"
+        )
+    profile = connection_profile(connection)
+    if (
+        not profile.foreign_keys
+        or profile.journal_mode != "delete"
+        or profile.synchronous != 2
+        or profile.busy_timeout_ms <= 0
+        or profile.trusted_schema
+    ):
+        raise WorkspaceSchemaError(
+            "historical schema6 sealed-snapshot profile is invalid"
+        )
+    migrations = tuple(item for item in load_migrations() if item.version <= 6)
+    if tuple(item.version for item in migrations) != tuple(range(1, 7)):
+        raise WorkspaceSchemaError("historical schema6 authority is not registered")
+    expected_history = {
+        item.version: (item.name, item.digest_sha256) for item in migrations
+    }
+    actual_history = {
+        int(row["version"]): (str(row["name"]), str(row["digest_sha256"]))
+        for row in connection.execute(
+            "SELECT version, name, digest_sha256 FROM schema_migration "
+            "ORDER BY version"
+        )
+    }
+    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    object_digest = schema_object_digest(connection)
+    if (
+        version != 6
+        or actual_history != expected_history
+        or object_digest != _expected_schema_object_digest_for_version(6)
+    ):
+        raise WorkspaceSchemaError(
+            "historical schema6 snapshot differs from registered authority"
+        )
+    integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
+    violations = tuple(
+        tuple(row) for row in connection.execute("PRAGMA foreign_key_check")
+    )
+    if integrity != "ok" or violations:
+        raise WorkspaceSchemaError(
+            "historical schema6 snapshot failed SQLite integrity"
+        )
+    return SchemaVerification(
+        schema_version=6,
+        migration_digest=migration_set_digest(migrations),
+        schema_object_digest=object_digest,
+        integrity_check=integrity,
+        foreign_key_violations=violations,
+        connection_profile=profile,
+    )
+
+
+def _verify_historical_schema7_snapshot(
+    connection: sqlite3.Connection,
+) -> SchemaVerification:
+    """Verify retained schema7/root4 bytes without treating them as current."""
+
+    if connection.in_transaction:
+        raise WorkspaceSchemaError(
+            "historical schema7 integrity requires a transaction-free snapshot"
+        )
+    attached = tuple(connection.execute("PRAGMA database_list"))
+    profile = connection_profile(connection)
+    if (
+        len(attached) != 1
+        or str(attached[0][1]) != "main"
+        or int(
+            connection.execute("SELECT COUNT(*) FROM sqlite_temp_master").fetchone()[0]
+        )
+        or not profile.foreign_keys
+        or profile.journal_mode != "delete"
+        or profile.synchronous != 2
+        or profile.busy_timeout_ms <= 0
+        or profile.trusted_schema
+    ):
+        raise WorkspaceSchemaError(
+            "historical schema7 sealed-snapshot profile is invalid"
+        )
+    migrations = tuple(item for item in load_migrations() if item.version <= 7)
+    expected_history = {
+        item.version: (item.name, item.digest_sha256) for item in migrations
+    }
+    actual_history = {
+        int(row["version"]): (str(row["name"]), str(row["digest_sha256"]))
+        for row in connection.execute(
+            "SELECT version, name, digest_sha256 FROM schema_migration ORDER BY version"
+        )
+    }
+    version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    object_digest = schema_object_digest(connection)
+    integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
+    violations = tuple(
+        tuple(row) for row in connection.execute("PRAGMA foreign_key_check")
+    )
+    if (
+        tuple(item.version for item in migrations) != tuple(range(1, 8))
+        or version != 7
+        or actual_history != expected_history
+        or object_digest != _expected_schema_object_digest_for_version(7)
+        or integrity != "ok"
+        or violations
+    ):
+        raise WorkspaceSchemaError(
+            "historical schema7 snapshot differs from registered authority"
+        )
+    return SchemaVerification(
+        schema_version=7,
+        migration_digest=migration_set_digest(migrations),
+        schema_object_digest=object_digest,
+        integrity_check=integrity,
+        foreign_key_violations=violations,
+        connection_profile=profile,
+    )
 
 
 def _writer_digest(values: Mapping[str, Any]) -> str:
@@ -5758,17 +14703,45 @@ class WorkspaceStore:
         clock: Callable[[], str] = _utc_now,
         observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
         observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
-        _operating_mode: str = "inactive_foundation",
-        _root_digest_version: int = 1,
     ) -> "WorkspaceStore":
-        """Explicitly initialize one offline workspace at a validated root."""
+        """Explicitly initialize one inactive offline workspace."""
+
+        return cls._initialize_offline_store(
+            paths,
+            project_id=project_id,
+            canonical_authority=canonical_authority,
+            actor=actor,
+            clock=clock,
+            observer=observer,
+            observation_environment=observation_environment,
+            operating_mode="inactive_foundation",
+            root_digest_version=1,
+        )
+
+    @classmethod
+    def _initialize_offline_store(
+        cls,
+        paths: WorkspacePaths,
+        *,
+        project_id: str,
+        canonical_authority: Mapping[str, Any],
+        actor: str,
+        clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
+        operating_mode: str,
+        root_digest_version: int,
+        revalidate_authority: Callable[[], None] | None = None,
+    ) -> "WorkspaceStore":
+        """Private common genesis core for one validated offline workspace."""
 
         actor = _require_text(actor, "actor")
-        if (_operating_mode, _root_digest_version) not in {
+        if (operating_mode, root_digest_version) not in {
             ("inactive_foundation", 1),
-            ("mission_runtime", 3),
+            ("mission_runtime", 4),
         }:
-            raise ValueError("unsupported ordinary workspace operating-mode binding")
+            raise ValueError("unsupported private workspace operating-mode binding")
+        authority = canonical_payload(canonical_authority)
         paths.revalidate_physical()
         if paths.database.exists():
             raise WorkspaceAlreadyInitializedError(
@@ -5790,7 +14763,6 @@ class WorkspaceStore:
             observation_environment=observation_environment,
         )
         now = clock()
-        authority = canonical_payload(canonical_authority)
         capability = _genesis_migration_capability(
             paths.database,
             root_identity=paths.root_identity,
@@ -5801,11 +14773,14 @@ class WorkspaceStore:
             _apply_migrations(connection, applied_at=now, capability=capability)
             connection.execute("BEGIN IMMEDIATE")
             try:
+                if revalidate_authority is not None:
+                    revalidate_authority()
+                    authority = canonical_payload(canonical_authority)
                 root_digest = store._head_root_digest(
                     connection,
                     canonical_authority_digest=authority.sha256,
-                    root_digest_version=_root_digest_version,
-                    operating_mode=_operating_mode,
+                    root_digest_version=root_digest_version,
+                    operating_mode=operating_mode,
                 )
                 connection.execute(
                     "INSERT INTO workspace_metadata("
@@ -5825,8 +14800,8 @@ class WorkspaceStore:
                         root_digest,
                         now,
                         now,
-                        _operating_mode,
-                        _root_digest_version,
+                        operating_mode,
+                        root_digest_version,
                     ),
                 )
                 connection.execute(
@@ -5865,7 +14840,7 @@ class WorkspaceStore:
         paths: WorkspacePaths,
         *,
         project_id: str,
-        canonical_authority: Mapping[str, Any],
+        canonical_snapshot: CanonicalStateSnapshot,
         actor: str,
         clock: Callable[[], str] = _utc_now,
         observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
@@ -5873,7 +14848,18 @@ class WorkspaceStore:
     ) -> "WorkspaceStore":
         """Initialize the generic Mission/Session/Attempt runtime root."""
 
-        return cls.initialize(
+        canonical_authority = _verified_live_canonical_authority(canonical_snapshot)
+
+        def revalidate_authority() -> None:
+            current = _verified_live_canonical_authority(canonical_snapshot)
+            if canonical_payload(current).sha256 != canonical_payload(
+                canonical_authority
+            ).sha256:
+                raise WorkspaceIntegrityError(
+                    "Mission runtime canonical authority changed during genesis"
+                )
+
+        return cls._initialize_offline_store(
             paths,
             project_id=project_id,
             canonical_authority=canonical_authority,
@@ -5881,8 +14867,9 @@ class WorkspaceStore:
             clock=clock,
             observer=observer,
             observation_environment=observation_environment,
-            _operating_mode="mission_runtime",
-            _root_digest_version=3,
+            operating_mode="mission_runtime",
+            root_digest_version=4,
+            revalidate_authority=revalidate_authority,
         )
 
     @classmethod
@@ -6463,7 +15450,11 @@ class WorkspaceStore:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
                 raise
-        return WriterLease(self.project_id, 1, owner)
+        return _issue_writer_lease(
+            project_id=self.project_id,
+            epoch=1,
+            owner=owner,
+        )
 
     def claim_writer(
         self,
@@ -6488,6 +15479,17 @@ class WorkspaceStore:
                 if str(metadata["operating_mode"]) == "pre_cutover_observer":
                     raise WorkspaceIntegrityError(
                         "pre_cutover_observer writer claims require a Card11 store capability"
+                    )
+                if (
+                    str(metadata["lifecycle"]) == "blocked_read_only"
+                    or _current_owner_stop_fence(
+                        connection,
+                        project_id=self.project_id,
+                    )
+                    is not None
+                ):
+                    raise StaleWriterError(
+                        "durable owner STOP_NOW fence forbids a replacement writer"
                     )
                 _expected_state(
                     metadata,
@@ -6559,7 +15561,74 @@ class WorkspaceStore:
                 "status": "active",
             },
         )
-        return WriterLease(self.project_id, next_epoch, owner)
+        return _issue_writer_lease(
+            project_id=self.project_id,
+            epoch=next_epoch,
+            owner=owner,
+        )
+
+    def reissue_writer_lease(
+        self,
+        principal_attestation: PrincipalAttestation,
+    ) -> WriterLease:
+        """Reissue the exact active writer only to its stable OS principal.
+
+        A fresh process cannot reuse or manufacture the prior process-local
+        capability.  It must present newly issued OS evidence whose stable
+        host/principal binding exactly equals the durable writer owner.  Full
+        Store integrity is checked first and the decisive writer/currentness
+        facts are then rechecked while an immediate transaction excludes a
+        concurrent writer lifecycle change.
+        """
+
+        owner = stable_principal_owner_binding(principal_attestation)
+        self.paths.revalidate_physical(require_root=True, require_database=True)
+        self.verify_integrity()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                metadata = self._metadata(connection)
+                if str(metadata["operating_mode"]) == "pre_cutover_observer":
+                    raise WorkspaceIntegrityError(
+                        "pre_cutover_observer writer custody cannot be reissued by the Mission host"
+                    )
+                current = metadata["current_writer_epoch"]
+                if current is None or str(metadata["lifecycle"]) != "active":
+                    raise StaleWriterError("workspace has no active writer to reissue")
+                epoch = int(current)
+                row = connection.execute(
+                    "SELECT * FROM writer_epoch WHERE epoch = ?",
+                    (epoch,),
+                ).fetchone()
+                if row is None:
+                    raise WorkspaceIntegrityError(
+                        "current writer epoch has no durable row"
+                    )
+                values = {
+                    column: row[column] for column in _WRITER_DIGEST_COLUMNS
+                }
+                if _writer_digest(values) != str(row["row_digest"]):
+                    raise WorkspaceIntegrityError(
+                        "current writer epoch full-row digest mismatch"
+                    )
+                if (
+                    str(row["project_id"]) != self.project_id
+                    or str(row["lifecycle"]) != "active"
+                    or str(row["owner"]) != owner
+                ):
+                    raise StaleWriterError(
+                        "current writer belongs to another stable OS principal"
+                    )
+                connection.execute("ROLLBACK")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+        return _issue_writer_lease(
+            project_id=self.project_id,
+            epoch=epoch,
+            owner=owner,
+        )
 
     def activate_takeover(
         self,
@@ -6614,6 +15683,17 @@ class WorkspaceStore:
                 if str(metadata["operating_mode"]) == "pre_cutover_observer":
                     raise WorkspaceIntegrityError(
                         "pre_cutover_observer writer release requires a Card11 store capability"
+                    )
+                if (
+                    lifecycle != "revoked"
+                    and _current_owner_stop_fence(
+                        connection,
+                        project_id=self.project_id,
+                    )
+                    is not None
+                ):
+                    raise StaleWriterError(
+                        "durable owner STOP_NOW fence requires revoked writer release"
                     )
                 _expected_state(
                     metadata,
@@ -6938,6 +16018,18 @@ class WorkspaceStore:
             raise ValueError(
                 "mission runtime bootstrap requires the exact current generic Mission"
             )
+        if mission_bundle.document["candidates"]:
+            raise ValueError(
+                "Mission runtime bootstrap cannot bypass issuer-owned Candidate registration"
+            )
+        if (
+            mission_bundle.document["contexts"]
+            or mission_bundle.document["sessions"]
+            or mission_bundle.document["reservations"]
+        ):
+            raise ValueError(
+                "Mission runtime bootstrap cannot bypass issuer-owned Session creation"
+            )
         metadata = self.read_metadata()
         if str(metadata["operating_mode"]) != "mission_runtime":
             raise WorkspaceIntegrityError(
@@ -7018,6 +16110,396 @@ class WorkspaceStore:
             expected_canonical_authority_digest=(
                 expected_canonical_authority_digest
             ),
+        )
+
+    def apply_mission_state_transition(
+        self,
+        certificate: object,
+        *,
+        snapshot: MissionRuntimeStoreSnapshot,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        prompt_assessment_adapter: object | None = None,
+        prompt_input_assessment: object | None = None,
+    ) -> CommandOutcome:
+        """Persist one exact store-snapshot-bound Mission transition.
+
+        Callers choose neither revision rows nor auxiliary rows.  This method
+        projects the complete post-state and Reservation delta from the issued
+        domain certificate, then submits that one envelope through the sole
+        writer with the snapshot's exact commit/root/canonical preconditions.
+        """
+
+        from .mission_model import (
+            MissionStateTransitionCertificate,
+            MissionTransitionKind,
+        )
+
+        if type(snapshot) is not MissionRuntimeStoreSnapshot:
+            raise TypeError(
+                "Mission transition persistence requires a MissionRuntimeStoreSnapshot"
+            )
+        snapshot.verify_issued()
+        if snapshot.root_identity != self.paths.root_identity:
+            raise WorkspaceIntegrityError(
+                "Mission runtime snapshot belongs to another physical workspace root"
+            )
+        if type(certificate) is not MissionStateTransitionCertificate:
+            raise TypeError(
+                "Mission transition persistence requires an issued certificate"
+            )
+        certificate.verify_issued()
+        if (
+            certificate.before_mission.digest_sha256
+            != snapshot.mission_bundle.digest_sha256
+            or canonical_json_bytes(certificate.before_mission.document)
+            != canonical_json_bytes(snapshot.mission_bundle.document)
+        ):
+            raise StaleCommandError(
+                "Mission transition does not start from the store-issued snapshot"
+            )
+        if certificate.transition_kind in {
+            MissionTransitionKind.CREATE_PLANNED_SESSION,
+            MissionTransitionKind.ACTIVATE_PLANNED_SESSION,
+        }:
+            if (
+                certificate.parameters["research_control_snapshot_sha256"]
+                != snapshot.research_control.digest_sha256
+                or certificate.parameters["research_control_projection_sha256"]
+                != snapshot.research_control.projection.digest_sha256
+            ):
+                raise StaleCommandError(
+                    "Mission transition does not bind the snapshot's exact control projection"
+                )
+
+        before_records = _mission_source_records(certificate.before_mission)
+        after_records = _mission_source_records(certificate.after_mission)
+        if not set(before_records).issubset(after_records):
+            raise ValueError("Mission transitions cannot delete typed topology records")
+        head_revisions = dict(snapshot.mission_head_revisions)
+        if set(head_revisions) != set(before_records):
+            raise WorkspaceIntegrityError(
+                "Mission runtime snapshot head inventory changed after issuance"
+            )
+        changed_records = {
+            object_key: payload
+            for object_key, payload in after_records.items()
+            if object_key not in before_records
+            or canonical_payload(before_records[object_key]).sha256
+            != canonical_payload(payload).sha256
+        }
+        writes = tuple(
+            RevisionWrite(
+                TypedWorkspaceId.parse(object_key),
+                payload,
+                expected_revision=head_revisions.get(object_key),
+                authorization={"basis": "mission_state_transition"},
+            )
+            for object_key, payload in sorted(changed_records.items())
+        )
+        before_reservations = _mission_reservation_state_projection(
+            certificate.before_mission.document
+        )
+        after_reservations = _mission_reservation_state_projection(
+            certificate.after_mission.document
+        )
+        changed_reservation_ids = {
+            reservation_id
+            for reservation_id in set(before_reservations) | set(after_reservations)
+            if before_reservations.get(reservation_id)
+            != after_reservations.get(reservation_id)
+        }
+        projected_reservations = _mission_reservation_projection(
+            certificate.after_mission,
+            command_id=command_id,
+        )
+        if any(
+            reservation_id not in projected_reservations
+            for reservation_id in changed_reservation_ids
+        ):
+            raise ValueError("Mission transitions cannot delete Reservations")
+        auxiliary_writes = tuple(
+            AuxiliaryWrite(
+                AuxiliaryTable.RESERVATION,
+                projected_reservations[reservation_id],
+            )
+            for reservation_id in sorted(changed_reservation_ids)
+        )
+        request = {
+            "transition_digest": certificate.transition_sha256,
+            "before_mission_sha256": certificate.before_mission.digest_sha256,
+            "after_mission_sha256": certificate.after_mission.digest_sha256,
+            "transition_kind": certificate.transition_kind.value,
+        }
+        result = {
+            "accepted": True,
+            "stage": "mission_state_transition",
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+            "strategy_effect": "none",
+        }
+        authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.MISSION,
+            source=certificate,
+            project_id=self.project_id,
+            root_identity=self.paths.root_identity,
+            command_id=command_id,
+            actor=actor,
+            command_kind="mission_state_transition",
+            request=request,
+            writes=writes,
+            result=result,
+            auxiliary_writes=auxiliary_writes,
+            expected_project_commit=snapshot.project_commit,
+            expected_root_digest=snapshot.root_digest,
+            expected_canonical_authority_digest=(
+                snapshot.canonical_authority_digest
+            ),
+        )
+        return self.apply_revision_command(
+            lease=lease,
+            command_authority=authority,
+            command_id=command_id,
+            actor=actor,
+            command_kind="mission_state_transition",
+            request=request,
+            writes=writes,
+            result=result,
+            auxiliary_writes=auxiliary_writes,
+            expected_project_commit=snapshot.project_commit,
+            expected_root_digest=snapshot.root_digest,
+            expected_canonical_authority_digest=(
+                snapshot.canonical_authority_digest
+            ),
+            mission_prompt_assessment_adapter=prompt_assessment_adapter,
+            mission_prompt_input_assessment=prompt_input_assessment,
+        )
+
+    def stop_mission(
+        self,
+        certificate: object,
+        *,
+        snapshot: MissionRuntimeStoreSnapshot,
+        principal_attestation: PrincipalAttestation,
+        command_id: str,
+        actor: str,
+        fault_hook: Callable[[str], None] | None = None,
+    ) -> MissionStopOutcome:
+        """Fence one Mission durably, then revoke writer custody.
+
+        This is deliberately a fence-first two-phase boundary rather than an
+        atomicity claim.  Once the exact revoked Mission transition commits,
+        the Store rejects every new semantic command before writer revocation;
+        exact prior command replay remains available.  A crash in that window
+        is completed by :meth:`recover_mission_stop` using the same durable
+        command identity and a fresh same-principal attestation.
+        """
+
+        from .mission_model import (
+            MissionFenceReason,
+            MissionStateTransitionCertificate,
+            MissionTransitionKind,
+        )
+
+        command_id = _require_text(command_id, "command_id")
+        actor = _require_text(actor, "actor")
+        owner_binding = stable_principal_owner_binding(principal_attestation)
+        if type(snapshot) is not MissionRuntimeStoreSnapshot:
+            raise TypeError("owner stop requires a MissionRuntimeStoreSnapshot")
+        snapshot.verify_issued()
+        if type(certificate) is not MissionStateTransitionCertificate:
+            raise TypeError("owner stop requires a Mission fence certificate")
+        certificate.verify_issued()
+        parameters = certificate.parameters
+        if (
+            certificate.transition_kind is not MissionTransitionKind.FENCE_MISSION
+            or parameters.get("reason") != MissionFenceReason.REVOKED.value
+            or certificate.before_mission.digest_sha256
+            != snapshot.mission_bundle.digest_sha256
+            or snapshot.root_identity != self.paths.root_identity
+        ):
+            raise WorkspaceIntegrityError(
+                "owner stop requires the exact current revoked Mission fence"
+            )
+        lease = self.reissue_writer_lease(principal_attestation)
+        if snapshot.current_writer_epoch != lease.epoch:
+            raise StaleWriterError(
+                "owner stop Mission snapshot does not bind the reissued writer"
+            )
+        fence_outcome = self.apply_mission_state_transition(
+            certificate,
+            snapshot=snapshot,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+        )
+        with self._connection(read_only=True) as connection:
+            record = _durable_owner_stop_record(
+                connection,
+                project_id=self.project_id,
+                command_id=command_id,
+                actor=actor,
+            )
+        if (
+            int(record["writer_epoch"]) != lease.epoch
+            or int(record["project_commit"]) != fence_outcome.project_commit
+            or str(record["root_digest"]) != fence_outcome.root_digest
+            or str(record["transition_digest"])
+            != fence_outcome.transition_digest
+        ):
+            raise WorkspaceIntegrityError(
+                "owner stop fence outcome differs from its durable command"
+            )
+        if fault_hook is not None:
+            fault_hook("after_durable_mission_fence_before_writer_revocation")
+        return self._complete_mission_stop(
+            principal_attestation=principal_attestation,
+            command_id=command_id,
+            actor=actor,
+            fence_replayed=fence_outcome.replayed,
+            recovered_after_fence=False,
+            expected_owner_binding=owner_binding,
+        )
+
+    def recover_mission_stop(
+        self,
+        *,
+        principal_attestation: PrincipalAttestation,
+        command_id: str,
+        actor: str,
+    ) -> MissionStopOutcome:
+        """Finish or idempotently read back a durably fenced owner stop."""
+
+        return self._complete_mission_stop(
+            principal_attestation=principal_attestation,
+            command_id=_require_text(command_id, "command_id"),
+            actor=_require_text(actor, "actor"),
+            fence_replayed=True,
+            recovered_after_fence=True,
+            expected_owner_binding=stable_principal_owner_binding(
+                principal_attestation
+            ),
+        )
+
+    def _complete_mission_stop(
+        self,
+        *,
+        principal_attestation: PrincipalAttestation,
+        command_id: str,
+        actor: str,
+        fence_replayed: bool,
+        recovered_after_fence: bool,
+        expected_owner_binding: str,
+    ) -> MissionStopOutcome:
+        owner_binding = stable_principal_owner_binding(principal_attestation)
+        if owner_binding != expected_owner_binding:
+            raise StaleWriterError("owner stop principal binding changed")
+        self.verify_integrity()
+        with self._connection(read_only=True) as connection:
+            record = _durable_owner_stop_record(
+                connection,
+                project_id=self.project_id,
+                command_id=command_id,
+                actor=actor,
+            )
+            metadata = self._metadata(connection)
+            writer = connection.execute(
+                "SELECT * FROM writer_epoch WHERE epoch = ?",
+                (int(record["writer_epoch"]),),
+            ).fetchone()
+            if writer is None:
+                raise WorkspaceIntegrityError(
+                    "owner stop writer epoch is absent"
+                )
+            writer_values = {
+                column: writer[column] for column in _WRITER_DIGEST_COLUMNS
+            }
+            if _writer_digest(writer_values) != str(writer["row_digest"]):
+                raise WorkspaceIntegrityError(
+                    "owner stop writer epoch full-row digest mismatch"
+                )
+            if (
+                str(writer["project_id"]) != self.project_id
+                or str(writer["owner"]) != owner_binding
+            ):
+                raise StaleWriterError(
+                    "owner stop writer belongs to another stable OS principal"
+                )
+            current_epoch = (
+                int(metadata["current_writer_epoch"])
+                if metadata["current_writer_epoch"] is not None
+                else None
+            )
+            writer_lifecycle = str(writer["lifecycle"])
+            if current_epoch is None:
+                if (
+                    writer_lifecycle != "revoked"
+                    or str(metadata["lifecycle"]) != "blocked_read_only"
+                ):
+                    raise StaleWriterError(
+                        "owner stop writer is absent without durable revocation"
+                    )
+                return _mission_stop_outcome(
+                    record,
+                    owner_binding=owner_binding,
+                    fence_replayed=fence_replayed,
+                    recovered_after_fence=recovered_after_fence,
+                    writer_lifecycle="revoked",
+                )
+            if (
+                current_epoch != int(record["writer_epoch"])
+                or writer_lifecycle != "active"
+                or str(metadata["lifecycle"]) != "active"
+            ):
+                raise StaleWriterError(
+                    "owner stop cannot revoke a replacement or non-active writer"
+                )
+
+        lease = self.reissue_writer_lease(principal_attestation)
+        if lease.epoch != int(record["writer_epoch"]):
+            raise StaleWriterError(
+                "reissued writer no longer owns the durable owner stop"
+            )
+        metadata = self.read_metadata()
+        self.release_writer(
+            lease,
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+            lifecycle="revoked",
+        )
+        self.verify_integrity()
+        with self._connection(read_only=True) as connection:
+            final_record = _durable_owner_stop_record(
+                connection,
+                project_id=self.project_id,
+                command_id=command_id,
+                actor=actor,
+            )
+            final_metadata = self._metadata(connection)
+            final_writer = connection.execute(
+                "SELECT owner, lifecycle FROM writer_epoch WHERE epoch = ?",
+                (int(final_record["writer_epoch"]),),
+            ).fetchone()
+            if (
+                final_writer is None
+                or str(final_writer["owner"]) != owner_binding
+                or str(final_writer["lifecycle"]) != "revoked"
+                or final_metadata["current_writer_epoch"] is not None
+                or str(final_metadata["lifecycle"]) != "blocked_read_only"
+            ):
+                raise WorkspaceIntegrityError(
+                    "owner stop writer revocation did not become durable"
+                )
+        return _mission_stop_outcome(
+            final_record,
+            owner_binding=owner_binding,
+            fence_replayed=fence_replayed,
+            recovered_after_fence=recovered_after_fence,
+            writer_lifecycle="revoked",
         )
 
     def commit_verified_attempt_evidence_binding(
@@ -7214,6 +16696,7 @@ class WorkspaceStore:
         )
         binding_values = dict(binding.to_mapping())
         binding_values.pop("kind")
+        binding_values["binding_contract_version"] = 7
         auxiliary.append(
             AuxiliaryWrite(
                 AuxiliaryTable.ATTEMPT_EVIDENCE_BINDING,
@@ -7275,13 +16758,553 @@ class WorkspaceStore:
             ),
         )
 
+    def commit_verified_evidence_revision(
+        self,
+        *,
+        closure: ClosureManifest,
+        evidence: EvidenceItemRevision,
+        blobs: Sequence[BlobRecord],
+        provenance: Mapping[str, Any],
+        independence: Mapping[str, Any],
+        expected_head_revision: int | None,
+        expected_head_payload_digest: str | None,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+        _semantic_record: object | None = None,
+    ) -> CommandOutcome:
+        """Commit one exact own-root Evidence revision through the sole writer.
+
+        This is the generic non-Attempt Evidence seam.  It accepts only a
+        physically verified closure, one exact Evidence revision, its complete
+        Blob inventory, and exact provenance/independence contracts.  The
+        caller may choose semantic content but cannot choose SQL or omit
+        custody rows.  A contiguous expected head makes retries and concurrent
+        writers fail closed.
+        """
+
+        if type(closure) is not ClosureManifest:
+            raise TypeError("Evidence commit requires an exact ClosureManifest")
+        closure.verify_issued(for_commit=True)
+        if type(evidence) is not EvidenceItemRevision:
+            raise TypeError("Evidence commit requires an exact EvidenceItemRevision")
+        if evidence.availability_state != "verified_available":
+            raise ValueError("Evidence commit requires verified_available Evidence")
+        from .mission_executive import (
+            EXECUTIVE_CONTINUITY_SUBTYPE,
+            ContinuationCheckpoint,
+            ExecutiveEpochRecord,
+            FailedExecutiveEpochRecord,
+        )
+        from .mission_evidence import (
+            NATIVE_MATERIAL_EVIDENCE_SUBTYPE,
+            NativeMaterialEvidence,
+        )
+        from .context_catalog import (
+            AUTHORED_CONTEXT_EVIDENCE_SUBTYPE,
+            ComposedContext,
+        )
+
+        if _semantic_record is None:
+            if evidence.subtype in {
+                EXECUTIVE_CONTINUITY_SUBTYPE,
+                NATIVE_MATERIAL_EVIDENCE_SUBTYPE,
+                AUTHORED_CONTEXT_EVIDENCE_SUBTYPE,
+            }:
+                raise ValueError(
+                    "reserved Evidence subtype requires its issued semantic record"
+                )
+            typed_source: object = closure
+            typed_command_kind = "commit_verified_evidence_bundle"
+            result_stage = "commit_verified_evidence_revision"
+        else:
+            if type(_semantic_record) not in {
+                ExecutiveEpochRecord,
+                ContinuationCheckpoint,
+                FailedExecutiveEpochRecord,
+                NativeMaterialEvidence,
+                ComposedContext,
+            }:
+                raise TypeError(
+                    "reserved Evidence semantic source has an unsupported type"
+                )
+            _semantic_record.verify_issued()
+            if type(_semantic_record) in {
+                ExecutiveEpochRecord,
+                ContinuationCheckpoint,
+                FailedExecutiveEpochRecord,
+            }:
+                if evidence.subtype != EXECUTIVE_CONTINUITY_SUBTYPE:
+                    raise ValueError(
+                        "Executive continuity source may write only its reserved subtype"
+                    )
+                typed_source = (closure, _semantic_record)
+                typed_command_kind = "commit_executive_continuity_revision"
+                result_stage = "commit_executive_continuity_revision"
+            elif type(_semantic_record) is NativeMaterialEvidence:
+                if evidence.subtype != NATIVE_MATERIAL_EVIDENCE_SUBTYPE:
+                    raise ValueError(
+                        "native material source may write only its reserved subtype"
+                    )
+                typed_source = (closure, _semantic_record)
+                typed_command_kind = "commit_native_material_evidence"
+                result_stage = "commit_native_material_evidence"
+            else:
+                if evidence.subtype != AUTHORED_CONTEXT_EVIDENCE_SUBTYPE:
+                    raise ValueError(
+                        "authored Context source may write only its reserved subtype"
+                    )
+                typed_source = (closure, _semantic_record)
+                typed_command_kind = "commit_authored_context_evidence"
+                result_stage = "commit_authored_context_evidence"
+        records = tuple(blobs)
+        if not records or any(type(record) is not BlobRecord for record in records):
+            raise TypeError(
+                "Evidence Blob inventory requires one or more exact BlobRecords"
+            )
+        record_digests = tuple(record.sha256 for record in records)
+        role_digests = tuple(digest for _role, digest in evidence.blob_roles)
+        if (
+            any(not record.ordinary_available for record in records)
+            or len(record_digests) != len(set(record_digests))
+            or set(record_digests) != set(closure.blob_sha256s)
+            or set(record_digests) != set(role_digests)
+        ):
+            raise ValueError(
+                "Evidence Blob records must exactly equal the Evidence closure inventory"
+            )
+        if (
+            closure.root.relation != "evidence"
+            or closure.root.target_kind != "evidence"
+            or closure.root.target_id != evidence.evidence_id
+            or closure.root.target_revision != evidence.revision
+        ):
+            raise ValueError("Evidence commit requires one exact own-root closure")
+        evidence_digest = _digest(canonical_json_bytes(evidence.to_payload()))
+        evidence_members = [
+            member
+            for member in closure.members
+            if member.kind == "evidence"
+            and member.member_id == evidence.evidence_id
+            and member.revision == evidence.revision
+        ]
+        if (
+            len(evidence_members) != 1
+            or evidence_members[0].payload_sha256 != evidence_digest
+        ):
+            raise ValueError("Evidence closure does not bind the exact Evidence payload")
+        expected_provenance_keys = {
+            "provenance_id",
+            "evidence_id",
+            "evidence_revision",
+            "origin",
+            "activity",
+            "agent",
+            "tool",
+            "input",
+            "transformation",
+            "custody",
+        }
+        expected_independence_keys = {
+            "disclosure_id",
+            "evidence_id",
+            "evidence_revision",
+            "model",
+            "exposure",
+            "method",
+            "sources",
+            "implementation",
+            "environment",
+            "correlation",
+        }
+        if set(provenance) != expected_provenance_keys or set(
+            independence
+        ) != expected_independence_keys:
+            raise ValueError(
+                "Evidence provenance and independence contracts are not exact"
+            )
+        if (
+            provenance["evidence_id"] != evidence.evidence_id
+            or provenance["evidence_revision"] != evidence.revision
+            or independence["evidence_id"] != evidence.evidence_id
+            or independence["evidence_revision"] != evidence.revision
+        ):
+            raise ValueError(
+                "Evidence provenance or independence targets another revision"
+            )
+        if (expected_head_revision is None) != (
+            expected_head_payload_digest is None
+        ):
+            raise ValueError(
+                "expected Evidence head revision and digest must be supplied together"
+            )
+        if evidence.revision != (
+            1 if expected_head_revision is None else expected_head_revision + 1
+        ):
+            raise ValueError("Evidence revision must contiguously advance its head")
+
+        auxiliary: list[AuxiliaryWrite] = []
+        for record in sorted(records, key=lambda item: item.sha256):
+            auxiliary.append(
+                AuxiliaryWrite(
+                    AuxiliaryTable.BLOB,
+                    {
+                        "sha256": record.sha256,
+                        "byte_length": record.length,
+                        "media_type": record.media_type,
+                        "encoding": record.encoding,
+                        "integrity_state": record.integrity_state,
+                        "availability_state": record.availability_state,
+                        "logical_cas_path": record.logical_path,
+                        "first_verified_at": record.first_verified_at,
+                        "last_verified_at": record.last_verified_at,
+                        "quarantine_state": record.quarantine_state,
+                    },
+                )
+            )
+        auxiliary.append(
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                {
+                    "evidence_id": evidence.evidence_id,
+                    "revision": evidence.revision,
+                    "subtype": evidence.subtype,
+                    "subject_json": deep_thaw(evidence.subject),
+                    "exact_scope_json": {"scope": evidence.exact_scope},
+                    "rigor": evidence.rigor,
+                    "limitations_json": list(evidence.limitations),
+                    "non_inferences_json": list(evidence.non_inferences),
+                    "security_json": {
+                        "classification": evidence.security_classification
+                    },
+                    "retention_json": {"policy": evidence.retention},
+                    "availability_state": evidence.availability_state,
+                    "payload_digest": evidence_digest,
+                },
+            )
+        )
+        auxiliary.extend(
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_BLOB,
+                {
+                    "evidence_id": evidence.evidence_id,
+                    "evidence_revision": evidence.revision,
+                    "ordinal": ordinal,
+                    "role": role,
+                    "blob_sha256": digest,
+                },
+            )
+            for ordinal, (role, digest) in enumerate(evidence.blob_roles)
+        )
+        auxiliary.extend(
+            (
+                AuxiliaryWrite(
+                    AuxiliaryTable.PROVENANCE_EVENT,
+                    {
+                        "provenance_id": provenance["provenance_id"],
+                        "evidence_id": provenance["evidence_id"],
+                        "evidence_revision": provenance["evidence_revision"],
+                        "origin_json": provenance["origin"],
+                        "activity_json": provenance["activity"],
+                        "agent_json": provenance["agent"],
+                        "tool_json": provenance["tool"],
+                        "input_json": provenance["input"],
+                        "transformation_json": provenance["transformation"],
+                        "custody_json": provenance["custody"],
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
+                    {
+                        "disclosure_id": independence["disclosure_id"],
+                        "evidence_id": independence["evidence_id"],
+                        "evidence_revision": independence["evidence_revision"],
+                        "model_json": independence["model"],
+                        "exposure_json": independence["exposure"],
+                        "method_json": independence["method"],
+                        "sources_json": independence["sources"],
+                        "implementation_json": independence["implementation"],
+                        "environment_json": independence["environment"],
+                        "correlation_json": independence["correlation"],
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.CLOSURE_MANIFEST,
+                    {
+                        "closure_id": closure.closure_id,
+                        "root_kind": closure.root.target_kind,
+                        "root_digest": closure.manifest_sha256,
+                        "members_json": [
+                            member.to_payload() for member in closure.members
+                        ],
+                        "contract_json": closure.to_payload(),
+                    },
+                ),
+            )
+        )
+        head_advance = EvidenceHeadAdvance(
+            evidence.evidence_id,
+            evidence.revision,
+            evidence_digest,
+            expected_revision=expected_head_revision,
+            expected_payload_digest=expected_head_payload_digest,
+        )
+        request = {
+            "closure_id": closure.closure_id,
+            "closure_digest": closure.manifest_sha256,
+            "evidence_id": evidence.evidence_id,
+            "evidence_revision": evidence.revision,
+            "evidence_payload_digest": evidence_digest,
+        }
+        if type(_semantic_record) in {
+            ExecutiveEpochRecord,
+            ContinuationCheckpoint,
+            FailedExecutiveEpochRecord,
+        }:
+            request.update(
+                {
+                    "executive_record_kind": _semantic_record.document["kind"],
+                    "executive_record_sha256": _semantic_record.digest_sha256,
+                }
+            )
+        elif type(_semantic_record) is NativeMaterialEvidence:
+            request["native_material_record_sha256"] = (
+                _semantic_record.digest_sha256
+            )
+        elif type(_semantic_record) is ComposedContext:
+            request["authored_context_record_sha256"] = (
+                _semantic_record.digest_sha256
+            )
+        result = {
+            "accepted": True,
+            "stage": result_stage,
+            **request,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+            "strategy_effect": "none",
+        }
+        authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.EVIDENCE,
+            source=typed_source,
+            project_id=self.project_id,
+            root_identity=self.paths.root_identity,
+            command_id=command_id,
+            actor=actor,
+            command_kind=typed_command_kind,
+            request=request,
+            writes=(),
+            result=result,
+            auxiliary_writes=tuple(auxiliary),
+            evidence_head_advances=(head_advance,),
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+        return self.apply_revision_command(
+            lease=lease,
+            command_authority=authority,
+            command_id=command_id,
+            actor=actor,
+            command_kind=typed_command_kind,
+            request=request,
+            writes=(),
+            result=result,
+            auxiliary_writes=tuple(auxiliary),
+            evidence_head_advances=(head_advance,),
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def commit_executive_continuity_revision(
+        self,
+        *,
+        closure: ClosureManifest,
+        record: object,
+        evidence: EvidenceItemRevision,
+        blobs: Sequence[BlobRecord],
+        provenance: Mapping[str, Any],
+        independence: Mapping[str, Any],
+        expected_head_revision: int | None,
+        expected_head_payload_digest: str | None,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Commit the reserved continuity subtype from its issued record.
+
+        This public seam deliberately requires both the closure and the exact
+        ExecutiveEpochRecord or ContinuationCheckpoint.  A naked closure may
+        still support ordinary Evidence, but can never author Mission
+        continuity.
+        """
+
+        from .mission_executive import (
+            ContinuationCheckpoint,
+            ExecutiveEpochRecord,
+            FailedExecutiveEpochRecord,
+        )
+
+        if type(record) not in {
+            ExecutiveEpochRecord,
+            ContinuationCheckpoint,
+            FailedExecutiveEpochRecord,
+        }:
+            raise TypeError(
+                "Executive continuity commit requires its exact issued record"
+            )
+        record.verify_issued()
+        return self.commit_verified_evidence_revision(
+            closure=closure,
+            evidence=evidence,
+            blobs=blobs,
+            provenance=provenance,
+            independence=independence,
+            expected_head_revision=expected_head_revision,
+            expected_head_payload_digest=expected_head_payload_digest,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+            _semantic_record=record,
+        )
+
+    def commit_native_material_evidence_revision(
+        self,
+        *,
+        closure: ClosureManifest,
+        record: object,
+        evidence: EvidenceItemRevision,
+        blobs: Sequence[BlobRecord],
+        provenance: Mapping[str, Any],
+        independence: Mapping[str, Any],
+        expected_head_revision: int | None,
+        expected_head_payload_digest: str | None,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Commit native material from its exact Executive-issued record."""
+
+        from .mission_evidence import NativeMaterialEvidence
+
+        if type(record) is not NativeMaterialEvidence:
+            raise TypeError(
+                "native material commit requires its exact issued record"
+            )
+        record.verify_issued()
+        return self.commit_verified_evidence_revision(
+            closure=closure,
+            evidence=evidence,
+            blobs=blobs,
+            provenance=provenance,
+            independence=independence,
+            expected_head_revision=expected_head_revision,
+            expected_head_payload_digest=expected_head_payload_digest,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+            _semantic_record=record,
+        )
+
+    def commit_authored_context_evidence_revision(
+        self,
+        *,
+        closure: ClosureManifest,
+        record: object,
+        evidence: EvidenceItemRevision,
+        blobs: Sequence[BlobRecord],
+        provenance: Mapping[str, Any],
+        independence: Mapping[str, Any],
+        expected_head_revision: int | None,
+        expected_head_payload_digest: str | None,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Commit authored Context from its exact executive-issued record."""
+
+        from .context_catalog import ComposedContext
+
+        if type(record) is not ComposedContext:
+            raise TypeError(
+                "authored Context commit requires its exact issued record"
+            )
+        record.verify_issued()
+        return self.commit_verified_evidence_revision(
+            closure=closure,
+            evidence=evidence,
+            blobs=blobs,
+            provenance=provenance,
+            independence=independence,
+            expected_head_revision=expected_head_revision,
+            expected_head_payload_digest=expected_head_payload_digest,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+            _semantic_record=record,
+        )
+
     @staticmethod
-    def _attempt_projection_writes(source: object, *, command_id: str) -> tuple[AuxiliaryWrite, ...]:
-        projection = _attempt_auxiliary_projection(source, command_id=command_id)
+    def _attempt_projection_writes(
+        source: object,
+        *,
+        command_id: str,
+        prepared_receipt: object | None = None,
+        allocation: Mapping[str, Any] | None = None,
+        result_context: _CurrentAttemptResultContext | None = None,
+    ) -> tuple[AuxiliaryWrite, ...]:
+        projection = _attempt_auxiliary_projection(
+            source,
+            command_id=command_id,
+            prepared_receipt=prepared_receipt,
+            allocation=allocation,
+            result_context=result_context,
+        )
+        dependency_order = {
+            AuxiliaryTable.SESSION_ATTEMPT_ALLOCATION: 0,
+            AuxiliaryTable.SESSION_ATTEMPT_BINDING: 1,
+            AuxiliaryTable.PREPARED_ATTEMPT_RECEIPT: 2,
+        }
         return tuple(
             AuxiliaryWrite(table, values)
             for (table, _identity), values in sorted(
-                projection.items(), key=lambda item: (item[0][0].value, item[0][1])
+                projection.items(),
+                key=lambda item: (
+                    dependency_order.get(item[0][0], 3),
+                    item[0][0].value,
+                    item[0][1],
+                ),
             )
         )
 
@@ -7295,12 +17318,19 @@ class WorkspaceStore:
         command_kind: str,
         request: Mapping[str, Any],
         writes: Sequence[RevisionWrite] = (),
+        prepared_receipt: object | None = None,
+        allocation: Mapping[str, Any] | None = None,
+        result_context: _CurrentAttemptResultContext | None = None,
         expected_project_commit: int,
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
     ) -> CommandOutcome:
         auxiliary_writes = self._attempt_projection_writes(
-            source, command_id=command_id
+            source,
+            command_id=command_id,
+            prepared_receipt=prepared_receipt,
+            allocation=allocation,
+            result_context=result_context,
         )
         result = {
             "accepted": True,
@@ -7326,6 +17356,9 @@ class WorkspaceStore:
             expected_canonical_authority_digest=(
                 expected_canonical_authority_digest
             ),
+            _prepared_receipt=prepared_receipt,
+            _allocation=allocation,
+            _result_context=result_context,
         )
         return self.apply_revision_command(
             lease=lease,
@@ -7378,6 +17411,8 @@ class WorkspaceStore:
         self,
         binding: object,
         *,
+        prepared_receipt: object,
+        allocation: Mapping[str, Any],
         lease: WriterLease,
         command_id: str,
         actor: str,
@@ -7393,6 +17428,8 @@ class WorkspaceStore:
             command_id=command_id,
             actor=actor,
             command_kind="persist_prepared_attempt_binding",
+            prepared_receipt=prepared_receipt,
+            allocation=allocation,
             request={
                 "binding_id": binding.binding_id,
                 "attempt_id": binding.attempt_id,
@@ -7403,6 +17440,148 @@ class WorkspaceStore:
             expected_canonical_authority_digest=(
                 expected_canonical_authority_digest
             ),
+        )
+
+    def _current_attempt_result_context(
+        self,
+        intent: object,
+        result_envelope: object,
+    ) -> _CurrentAttemptResultContext:
+        """Bind one result projection to the exact durable PREPARED identity."""
+
+        from .attempt_contract import (
+            PreparedAttemptBinding,
+            ResearchAttemptResultEnvelope,
+            ResearchSessionExecutionIntent,
+        )
+
+        if (
+            type(intent) is not ResearchSessionExecutionIntent
+            or type(result_envelope) is not ResearchAttemptResultEnvelope
+        ):
+            raise TypeError("current Attempt result requires exact issued envelopes")
+        intent.verify_issued()
+        result_envelope.verify_issued()
+        session_id = str(result_envelope.document["session_id"])
+        snapshot = self.read_mission_attempt_snapshot(session_id=session_id)
+        binding = snapshot.prepared_binding
+        if (
+            type(binding) is not PreparedAttemptBinding
+            or snapshot.intent is None
+            or snapshot.intent["intent_id"] != intent.document["intent_id"]
+            or snapshot.intent["envelope_digest"] != intent.digest_sha256
+            or binding.intent_id != intent.document["intent_id"]
+            or binding.intent_digest != intent.digest_sha256
+            or binding.attempt_id != result_envelope.document["attempt_id"]
+        ):
+            raise StaleCommandError(
+                "Attempt result requires its exact durable current PREPARED identity"
+            )
+
+        with self._connection(read_only=True) as connection:
+            binding_row = connection.execute(
+                "SELECT created_at FROM session_attempt_binding "
+                "WHERE binding_id = ? AND attempt_id = ?",
+                (binding.binding_id, binding.attempt_id),
+            ).fetchone()
+            if binding_row is None:
+                raise StaleCommandError("prepared Attempt binding disappeared")
+            receipts = tuple(
+                connection.execute(
+                    "SELECT receipt_id, receipt_contract_version, attempt_id, "
+                    "execution_intent_id, attempt_chain_id, attempt_sequence, "
+                    "observation_sequence, predecessor_receipt_id, "
+                    "predecessor_receipt_sha256, envelope_digest, envelope_json, "
+                    "termination_observation_sha256, lifecycle "
+                    "FROM inbox_receipt WHERE attempt_id = ? "
+                    "ORDER BY observation_sequence, receipt_id",
+                    (binding.attempt_id,),
+                )
+            )
+
+        matching: sqlite3.Row | None = None
+        predecessor: sqlite3.Row | None = None
+        for expected_sequence, row in enumerate(receipts, start=1):
+            envelope = loads_strict_json_object(str(row["envelope_json"]))
+            envelope_payload = canonical_payload(envelope)
+            if (
+                int(row["receipt_contract_version"]) != 7
+                or row["attempt_id"] != binding.attempt_id
+                or row["execution_intent_id"] != binding.intent_id
+                or row["attempt_chain_id"] != binding.attempt_chain_id
+                or int(row["attempt_sequence"]) != binding.attempt_sequence
+                or int(row["observation_sequence"]) != expected_sequence
+                or (
+                    predecessor is None
+                    and (
+                        row["predecessor_receipt_id"] is not None
+                        or row["predecessor_receipt_sha256"] is not None
+                    )
+                )
+                or (
+                    predecessor is not None
+                    and (
+                        row["predecessor_receipt_id"]
+                        != predecessor["receipt_id"]
+                        or row["predecessor_receipt_sha256"]
+                        != predecessor["envelope_digest"]
+                    )
+                )
+                or envelope_payload.text != str(row["envelope_json"])
+                or envelope_payload.sha256 != row["envelope_digest"]
+                or envelope.get("attempt_id") != binding.attempt_id
+                or envelope.get("execution_intent_id") != binding.intent_id
+                or envelope.get("attempt_chain_id") != binding.attempt_chain_id
+                or envelope.get("attempt_sequence") != binding.attempt_sequence
+                or envelope.get("termination_observation_sha256")
+                != row["termination_observation_sha256"]
+                or row["lifecycle"] != "received"
+            ):
+                raise WorkspaceIntegrityError(
+                    "current Attempt result receipt chain is stale or cross-wired"
+                )
+            if row["envelope_digest"] == result_envelope.digest_sha256:
+                if matching is not None:
+                    raise WorkspaceIntegrityError(
+                        "current Attempt result digest has duplicate receipts"
+                    )
+                matching = row
+                if envelope_payload.sha256 != result_envelope.digest_sha256:
+                    raise WorkspaceIntegrityError(
+                        "current Attempt result receipt differs from its envelope"
+                    )
+            predecessor = row
+
+        if matching is not None:
+            observation_sequence = int(matching["observation_sequence"])
+            predecessor_receipt_id = (
+                str(matching["predecessor_receipt_id"])
+                if matching["predecessor_receipt_id"] is not None
+                else None
+            )
+            predecessor_receipt_sha256 = (
+                str(matching["predecessor_receipt_sha256"])
+                if matching["predecessor_receipt_sha256"] is not None
+                else None
+            )
+        else:
+            observation_sequence = len(receipts) + 1
+            predecessor_receipt_id = (
+                str(predecessor["receipt_id"])
+                if predecessor is not None
+                else None
+            )
+            predecessor_receipt_sha256 = (
+                str(predecessor["envelope_digest"])
+                if predecessor is not None
+                else None
+            )
+        return _CurrentAttemptResultContext(
+            prepared_binding=binding,
+            attempt_reference_created_at=str(binding_row["created_at"]),
+            observation_sequence=observation_sequence,
+            predecessor_receipt_id=predecessor_receipt_id,
+            predecessor_receipt_sha256=predecessor_receipt_sha256,
         )
 
     def persist_attempt_result(
@@ -7420,12 +17599,17 @@ class WorkspaceStore:
         """Persist an immutable Workstation result receipt without settling it."""
 
         source = (intent, result_envelope)
+        result_context = self._current_attempt_result_context(
+            intent,
+            result_envelope,
+        )
         return self._apply_attempt_stage(
             source=source,
             lease=lease,
             command_id=command_id,
             actor=actor,
             command_kind="persist_attempt_result",
+            result_context=result_context,
             request={
                 "intent": intent.digest_sha256,
                 "result": result_envelope.digest_sha256,
@@ -7469,6 +17653,1438 @@ class WorkspaceStore:
             ),
         )
 
+    def _apply_admission_stage(
+        self,
+        *,
+        source: object,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        command_kind: str,
+        request: Mapping[str, Any],
+        writes: Sequence[RevisionWrite] = (),
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        projection = _admission_auxiliary_projection(
+            source,
+            command_kind=command_kind,
+        )
+        auxiliary_writes = tuple(
+            AuxiliaryWrite(table, values)
+            for (table, _identity), values in projection.items()
+        )
+        canonical_effect = (
+            "exact_authorized_delta"
+            if command_kind
+            in {
+                "persist_admission_canonical_receipt",
+                "complete_admission_canonical_rebind",
+            }
+            else "none"
+        )
+        result = {
+            "accepted": True,
+            "stage": command_kind,
+            "canonical_effect": canonical_effect,
+            "mathematical_effect": "none",
+            "strategy_effect": "none",
+        }
+        authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.ADMISSION,
+            source=source,
+            project_id=self.project_id,
+            root_identity=self.paths.root_identity,
+            command_id=command_id,
+            actor=actor,
+            command_kind=command_kind,
+            request=request,
+            writes=writes,
+            result=result,
+            auxiliary_writes=auxiliary_writes,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+        return self.apply_revision_command(
+            lease=lease,
+            command_authority=authority,
+            command_id=command_id,
+            actor=actor,
+            command_kind=command_kind,
+            request=request,
+            writes=writes,
+            result=result,
+            auxiliary_writes=auxiliary_writes,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def persist_admission_case(
+        self,
+        case: object,
+        verified_output: object,
+        candidate: object,
+        *,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Persist one exact issuer-sealed autonomous Admission Case."""
+
+        authority_binding = self.read_canonical_authority_binding()
+        source = (case, verified_output, candidate, authority_binding)
+        return self._apply_admission_stage(
+            source=source,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            command_kind="persist_admission_case",
+            request={
+                "case_id": case.document["case_id"],
+                "case_digest": case.digest_sha256,
+                "output_digest": verified_output.value.digest_sha256,
+                "candidate_digest": candidate.digest_sha256,
+                "canonical_authority_binding_digest": (
+                    authority_binding.digest_sha256
+                ),
+            },
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def originate_full_rh_candidate_a1(
+        self,
+        candidate: object,
+        *,
+        cas: EvidenceCAS,
+        lease: WriterLease,
+        actor: str,
+    ) -> CandidateA1StoreBinding:
+        """Preserve one exact full-RH Candidate and originate its OPEN A1.
+
+        The compositor owns the formerly test-only sequence.  It is deliberately
+        proof-neutral and restartable: a retry after the Evidence commit resumes
+        at alert creation, while a retry after the alert commit only reissues the
+        exact current Store binding.
+        """
+
+        from .candidate_contract import CandidateRevision, candidate_requires_a1
+        from .complete_route_intake import (
+            PurportedCompleteArtifactStatus,
+            package_purported_complete_route,
+            plan_a1_after_verified_preservation,
+            plan_purported_complete_route_intake,
+            prepare_purported_complete_route_a1_bundle,
+        )
+        from .evidence_store import (
+            ClosureMember,
+            ClosureReference,
+            build_closure_manifest,
+        )
+
+        if (
+            type(candidate) is not CandidateRevision
+            or not candidate.verify_issued()
+            or not candidate_requires_a1(candidate.document)
+        ):
+            raise ValueError(
+                "full-RH A1 origination requires one exact issuer-sealed complete Candidate"
+            )
+        if type(cas) is not EvidenceCAS or cas.root != self.paths.root:
+            raise ValueError("full-RH A1 origination requires the owning EvidenceCAS")
+        _require_text(actor, "full-RH A1 actor")
+
+        candidate_id = str(candidate.document["candidate_id"])
+        candidate_revision = int(candidate.document["revision"])
+        candidate_bytes = canonical_json_bytes(candidate.document)
+        if _digest(candidate_bytes) != candidate.digest_sha256:
+            raise WorkspaceIntegrityError("Candidate canonical bytes changed before A1")
+        metadata = self.read_metadata()
+        authority_digest = str(metadata["canonical_authority_digest"])
+        package = package_purported_complete_route(
+            project_id=self.project_id,
+            canonical_authority_digest=authority_digest,
+            artifact_digest=candidate.digest_sha256,
+            artifact_byte_length=len(candidate_bytes),
+            media_type="application/octet-stream",
+            claimed_scope=("claim.rh.complete",),
+            candidate_id=candidate_id,
+            uncertainty_code="unverified_candidate",
+        )
+        intake = plan_purported_complete_route_intake(
+            package,
+            artifact_status=(
+                PurportedCompleteArtifactStatus.AVAILABLE_FOR_PRESERVATION
+            ),
+        )
+        ids = package.ids
+
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                evidence_exists = connection.execute(
+                    "SELECT 1 FROM evidence_item_head WHERE evidence_id = ?",
+                    (ids.evidence_id,),
+                ).fetchone() is not None
+                if evidence_exists:
+                    persisted = _validated_purported_complete_evidence(
+                        connection,
+                        evidence_id=ids.evidence_id,
+                    )
+                    if (
+                        persisted["package_sha256"] != package.package_digest
+                        or persisted["candidate_id"] != candidate_id
+                        or persisted["artifact_sha256"] != candidate.digest_sha256
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "persisted full-RH Candidate Evidence differs from the exact Candidate"
+                        )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+        if not evidence_exists:
+            installed = cas.ingest_bytes(
+                candidate_bytes,
+                original_name=f"{candidate_id}.json",
+                media_type="application/octet-stream",
+                encoding=None,
+            )
+            created_at = str(candidate.document["created_at"])
+            blob = BlobRecord(
+                sha256=installed.record.sha256,
+                length=installed.record.length,
+                media_type=installed.record.media_type,
+                encoding=installed.record.encoding,
+                logical_path=installed.record.logical_path,
+                integrity_state="verified",
+                availability_state="verified_available",
+                quarantine_state="clear",
+                first_verified_at=created_at,
+                last_verified_at=created_at,
+            )
+            evidence = EvidenceItemRevision(
+                evidence_id=ids.evidence_id,
+                revision=1,
+                subtype="purported_complete_route",
+                subject=package.evidence_subject(),
+                exact_scope="unverified purported-complete Candidate preservation",
+                rigor="unverified_claim",
+                limitations=("not independently admitted",),
+                non_inferences=("does not establish or canonically admit RH",),
+                security_classification="sensitive",
+                retention="retain",
+                blob_roles=((_PURPORTED_COMPLETE_ARTIFACT_ROLE, blob.sha256),),
+                availability_state="verified_available",
+            )
+            evidence_digest = _digest(canonical_json_bytes(evidence.to_payload()))
+            provenance_id = (
+                f"provenance:purported-complete:{package.package_digest}"
+            )
+            provenance = {
+                "provenance_id": provenance_id,
+                "evidence_id": evidence.evidence_id,
+                "evidence_revision": 1,
+                "origin": {"source": "issued_candidate_revision"},
+                "activity": {"kind": "preserve_before_a1"},
+                "agent": {"id": actor},
+                "tool": {"id": "workspace-store"},
+                "input": {"digest": candidate.digest_sha256},
+                "transformation": {"kind": "canonical_json_bytes"},
+                "custody": {"state": "sealed"},
+            }
+            disclosure_id = (
+                f"independence:purported-complete:{package.package_digest}"
+            )
+            disclosure = {
+                "disclosure_id": disclosure_id,
+                "evidence_id": evidence.evidence_id,
+                "evidence_revision": 1,
+                "model": {"model": "candidate-author"},
+                "exposure": {"context": "producing-session"},
+                "method": {"method": "exact-candidate-preservation"},
+                "sources": [],
+                "implementation": {"shared": True},
+                "environment": {"kind": "mission-workspace"},
+                "correlation": {"known": ["candidate-author"]},
+            }
+            dependency_id = (
+                f"dependency:purported-complete:{package.package_digest}"
+            )
+            members = (
+                ClosureMember(
+                    "evidence",
+                    evidence.evidence_id,
+                    1,
+                    evidence_digest,
+                    references=(
+                        ClosureReference("blob", "blob", blob.sha256),
+                        ClosureReference(
+                            "provenance", "provenance", provenance_id, 1
+                        ),
+                        ClosureReference(
+                            "independence_disclosure",
+                            "independence_disclosure",
+                            disclosure_id,
+                            1,
+                        ),
+                        ClosureReference(
+                            "dependency", "dependency", dependency_id, 1
+                        ),
+                    ),
+                ),
+                ClosureMember("blob", blob.sha256, None, blob.sha256),
+                ClosureMember(
+                    "provenance",
+                    provenance_id,
+                    1,
+                    _digest(canonical_json_bytes(provenance)),
+                ),
+                ClosureMember(
+                    "independence_disclosure",
+                    disclosure_id,
+                    1,
+                    _digest(canonical_json_bytes(disclosure)),
+                ),
+                ClosureMember(
+                    "dependency",
+                    dependency_id,
+                    1,
+                    _digest(dependency_id.encode("utf-8")),
+                ),
+            )
+            closure = build_closure_manifest(
+                closure_id=ids.closure_id,
+                root=ClosureReference(
+                    "evidence", "evidence", evidence.evidence_id, 1
+                ),
+                members=members,
+                blobs={blob.sha256: blob},
+                cas=cas,
+                canonical_pre_state=loads_strict_json_object(
+                    str(metadata["canonical_authority_json"])
+                ),
+            )
+            evidence_auxiliary = (
+                AuxiliaryWrite(
+                    AuxiliaryTable.BLOB,
+                    {
+                        "sha256": blob.sha256,
+                        "byte_length": blob.length,
+                        "media_type": blob.media_type,
+                        "encoding": blob.encoding,
+                        "integrity_state": "verified",
+                        "availability_state": "verified_available",
+                        "logical_cas_path": blob.logical_path,
+                        "first_verified_at": blob.first_verified_at,
+                        "last_verified_at": blob.last_verified_at,
+                        "quarantine_state": "clear",
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                    {
+                        "evidence_id": evidence.evidence_id,
+                        "revision": 1,
+                        "subtype": evidence.subtype,
+                        "subject_json": dict(evidence.subject),
+                        "exact_scope_json": {"scope": evidence.exact_scope},
+                        "rigor": evidence.rigor,
+                        "limitations_json": list(evidence.limitations),
+                        "non_inferences_json": list(evidence.non_inferences),
+                        "security_json": {
+                            "classification": evidence.security_classification
+                        },
+                        "retention_json": {"policy": evidence.retention},
+                        "availability_state": "verified_available",
+                        "payload_digest": evidence_digest,
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.EVIDENCE_BLOB,
+                    {
+                        "evidence_id": evidence.evidence_id,
+                        "evidence_revision": 1,
+                        "ordinal": 0,
+                        "role": _PURPORTED_COMPLETE_ARTIFACT_ROLE,
+                        "blob_sha256": blob.sha256,
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.PROVENANCE_EVENT,
+                    {
+                        "provenance_id": provenance_id,
+                        "evidence_id": evidence.evidence_id,
+                        "evidence_revision": 1,
+                        **{
+                            f"{key}_json": value
+                            for key, value in provenance.items()
+                            if key
+                            not in {
+                                "provenance_id",
+                                "evidence_id",
+                                "evidence_revision",
+                            }
+                        },
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
+                    {
+                        "disclosure_id": disclosure_id,
+                        "evidence_id": evidence.evidence_id,
+                        "evidence_revision": 1,
+                        **{
+                            f"{key}_json": value
+                            for key, value in disclosure.items()
+                            if key
+                            not in {
+                                "disclosure_id",
+                                "evidence_id",
+                                "evidence_revision",
+                            }
+                        },
+                    },
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.CLOSURE_MANIFEST,
+                    {
+                        "closure_id": closure.closure_id,
+                        "root_kind": closure.root.target_kind,
+                        "root_digest": closure.manifest_sha256,
+                        "members_json": [
+                            member.to_payload() for member in closure.members
+                        ],
+                        "contract_json": closure.to_payload(),
+                    },
+                ),
+            )
+            evidence_command_id = (
+                f"candidate-a1.evidence.{package.package_digest}"
+            )
+            evidence_request = {"closure_id": closure.closure_id}
+            evidence_result = {"accepted": True, "canonical_effect": "none"}
+            current = self.read_metadata()
+            preconditions = {
+                "expected_project_commit": int(current["current_project_commit"]),
+                "expected_root_digest": str(current["current_root_digest"]),
+                "expected_canonical_authority_digest": str(
+                    current["canonical_authority_digest"]
+                ),
+            }
+            authority = _issue_revision_command_authority(
+                family=RevisionCommandFamily.EVIDENCE,
+                source=closure,
+                project_id=self.project_id,
+                root_identity=self.paths.root_identity,
+                command_id=evidence_command_id,
+                actor=actor,
+                command_kind="commit_verified_evidence_bundle",
+                request=evidence_request,
+                writes=(),
+                result=evidence_result,
+                auxiliary_writes=evidence_auxiliary,
+                evidence_head_advances=(
+                    EvidenceHeadAdvance(evidence.evidence_id, 1, evidence_digest),
+                ),
+                **preconditions,
+            )
+            self.apply_revision_command(
+                lease=lease,
+                command_authority=authority,
+                command_id=evidence_command_id,
+                actor=actor,
+                command_kind="commit_verified_evidence_bundle",
+                request=evidence_request,
+                writes=(),
+                result=evidence_result,
+                auxiliary_writes=evidence_auxiliary,
+                evidence_head_advances=(
+                    EvidenceHeadAdvance(evidence.evidence_id, 1, evidence_digest),
+                ),
+                **preconditions,
+            )
+
+        read_authorization = {
+            "actor": actor,
+            "purpose": "plan exact A1 after Candidate preservation",
+            "scope": {
+                "closure_id": ids.closure_id,
+                "evidence_id": ids.evidence_id,
+                "evidence_revision": 1,
+                "role": _PURPORTED_COMPLETE_ARTIFACT_ROLE,
+            },
+        }
+        handle = self.issue_evidence_read_handle(
+            cas=cas,
+            closure_id=ids.closure_id,
+            evidence_id=ids.evidence_id,
+            evidence_revision=1,
+            role=_PURPORTED_COMPLETE_ARTIFACT_ROLE,
+            authorization=read_authorization,
+        )
+        if (
+            cas.read_bytes(
+                handle,
+                store=self,
+                authorization=read_authorization,
+            )
+            != candidate_bytes
+        ):
+            raise WorkspaceIntegrityError("Candidate A1 artifact readback changed")
+        a1_plan = plan_a1_after_verified_preservation(
+            package,
+            intake,
+            handle,
+            authorization=read_authorization,
+        )
+        alert_bundle = prepare_purported_complete_route_a1_bundle(
+            project_id=self.project_id,
+            plan=a1_plan,
+        )
+
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                existing_counts = {
+                    "event": int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM alert_event WHERE alert_id = ?",
+                            (ids.alert_id,),
+                        ).fetchone()[0]
+                    ),
+                    "hold": int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM hold WHERE hold_id = ?",
+                            (ids.hold_id,),
+                        ).fetchone()[0]
+                    ),
+                    "delivery": int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM alert_delivery_intent "
+                            "WHERE delivery_intent_id = ?",
+                            (ids.delivery_intent_id,),
+                        ).fetchone()[0]
+                    ),
+                    "scope": int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM alert_scope WHERE alert_id = ?",
+                            (ids.alert_id,),
+                        ).fetchone()[0]
+                    ),
+                }
+                alert_exists = existing_counts["event"] == 1
+                if any(existing_counts.values()) and not (
+                    alert_exists
+                    and existing_counts["hold"] == 1
+                    and existing_counts["delivery"] == 1
+                    and existing_counts["scope"] == len(alert_bundle.event.scope)
+                ):
+                    raise WorkspaceIntegrityError(
+                        "full-RH Candidate A1 alert persistence is partial"
+                    )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+        if not alert_exists:
+            alert_auxiliary = [
+                AuxiliaryWrite(
+                    AuxiliaryTable.ALERT_EVENT,
+                    {
+                        "alert_id": alert_bundle.event.alert_id,
+                        "severity": alert_bundle.event.alert_class.value,
+                        "summary_json": {
+                            "summary_code": alert_bundle.event.summary_code.value,
+                            "trigger_digest": alert_bundle.event.trigger_digest,
+                            "closure_digest": alert_bundle.event.closure_digest,
+                        },
+                    },
+                ),
+                *(
+                    AuxiliaryWrite(
+                        AuxiliaryTable.ALERT_SCOPE,
+                        {
+                            "alert_id": alert_bundle.event.alert_id,
+                            "ordinal": ordinal,
+                            "scope_kind": "typed_reference",
+                            "scope_id": scope_id,
+                        },
+                    )
+                    for ordinal, scope_id in enumerate(alert_bundle.event.scope)
+                ),
+                AuxiliaryWrite(
+                    AuxiliaryTable.ALERT_DELIVERY_INTENT,
+                    {
+                        "delivery_intent_id": (
+                            alert_bundle.delivery_intent.delivery_intent_id
+                        ),
+                        "alert_id": alert_bundle.event.alert_id,
+                        "transport_kind": alert_bundle.delivery_intent.channel,
+                    },
+                ),
+            ]
+            if alert_bundle.hold is None:
+                raise WorkspaceIntegrityError("full-RH A1 did not create an OPEN hold")
+            alert_auxiliary.append(
+                AuxiliaryWrite(
+                    AuxiliaryTable.HOLD,
+                    {
+                        "hold_id": alert_bundle.hold.hold_id,
+                        "alert_id": alert_bundle.hold.alert_id,
+                        "exact_scope_json": list(alert_bundle.hold.scope),
+                        "lifecycle": "open",
+                    },
+                )
+            )
+            alert_auxiliary_tuple = tuple(alert_auxiliary)
+            alert_command_id = f"candidate-a1.alert.{package.package_digest}"
+            alert_request = {
+                "alert_bundle_digest": _digest(
+                    canonical_json_bytes(alert_bundle.to_mapping())
+                )
+            }
+            alert_result = {"accepted": True, "canonical_effect": "none"}
+            current = self.read_metadata()
+            preconditions = {
+                "expected_project_commit": int(current["current_project_commit"]),
+                "expected_root_digest": str(current["current_root_digest"]),
+                "expected_canonical_authority_digest": str(
+                    current["canonical_authority_digest"]
+                ),
+            }
+            authority = _issue_revision_command_authority(
+                family=RevisionCommandFamily.OPERATOR,
+                source=alert_bundle,
+                project_id=self.project_id,
+                root_identity=self.paths.root_identity,
+                command_id=alert_command_id,
+                actor=actor,
+                command_kind="persist_alert_bundle",
+                request=alert_request,
+                writes=(),
+                result=alert_result,
+                auxiliary_writes=alert_auxiliary_tuple,
+                **preconditions,
+            )
+            self.apply_revision_command(
+                lease=lease,
+                command_authority=authority,
+                command_id=alert_command_id,
+                actor=actor,
+                command_kind="persist_alert_bundle",
+                request=alert_request,
+                writes=(),
+                result=alert_result,
+                auxiliary_writes=alert_auxiliary_tuple,
+                **preconditions,
+            )
+
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                current_metadata = self._metadata(connection)
+                material = _candidate_a1_material(
+                    self,
+                    connection,
+                    candidate=candidate.document,
+                    candidate_digest=candidate.digest_sha256,
+                    metadata=current_metadata,
+                    require_open=True,
+                )
+                binding = _issue_candidate_a1_store_binding(
+                    project_id=str(current_metadata["project_id"]),
+                    root_identity=self.paths.root_identity,
+                    project_commit=int(current_metadata["current_project_commit"]),
+                    root_digest=str(current_metadata["current_root_digest"]),
+                    canonical_authority_digest=str(
+                        current_metadata["canonical_authority_digest"]
+                    ),
+                    candidate_id=candidate_id,
+                    candidate_revision=candidate_revision,
+                    candidate_digest=candidate.digest_sha256,
+                    **material,
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+        binding.verify_issued()
+        return binding
+
+    def persist_admission_review(
+        self,
+        review: object,
+        verified_output: object,
+        candidate: object,
+        case: object,
+        *,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Persist one exact autonomous role-separated Admission Review."""
+
+        source = (review, verified_output, candidate, case)
+        return self._apply_admission_stage(
+            source=source,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            command_kind="persist_admission_review",
+            request={
+                "review_id": review.document["review_id"],
+                "review_digest": review.digest_sha256,
+                "output_digest": verified_output.value.digest_sha256,
+                "case_digest": case.digest_sha256,
+                "candidate_digest": candidate.digest_sha256,
+            },
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def persist_admission_decision(
+        self,
+        decision: object,
+        verified_output: object,
+        candidate: object,
+        case: object,
+        reviews: Sequence[object],
+        *,
+        candidate_a1_binding: CandidateA1StoreBinding | None = None,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Persist one exact final Admission Decision and every issuer binding."""
+
+        ordered_reviews = tuple(
+            sorted(reviews, key=lambda item: str(item.document["review_role"]))
+        )
+        source = (
+            decision,
+            verified_output,
+            candidate,
+            case,
+            ordered_reviews,
+            candidate_a1_binding,
+        )
+        return self._apply_admission_stage(
+            source=source,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            command_kind="persist_admission_decision",
+            request={
+                "decision_id": decision.document["decision_id"],
+                "decision_digest": decision.digest_sha256,
+                "output_digest": verified_output.value.digest_sha256,
+                "case_digest": case.digest_sha256,
+                "review_digests": [item.digest_sha256 for item in ordered_reviews],
+                "candidate_digest": candidate.digest_sha256,
+                "open_a1_binding_digest": (
+                    candidate_a1_binding.digest_sha256
+                    if candidate_a1_binding is not None
+                    else None
+                ),
+            },
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def resolve_candidate_a1_from_admission_decision(
+        self,
+        decision: object,
+        open_binding: CandidateA1StoreBinding,
+        *,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Resolve A1 solely from one exact persisted terminal Decision."""
+
+        source = (decision, open_binding)
+        return self._apply_admission_stage(
+            source=source,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            command_kind="resolve_candidate_a1_from_admission_decision",
+            request={
+                "decision_id": decision.document["decision_id"],
+                "decision_digest": decision.digest_sha256,
+                "open_a1_binding_digest": open_binding.digest_sha256,
+                "hold_id": open_binding.hold_id,
+            },
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def persist_admission_canonical_intent(
+        self,
+        decision: object,
+        successor_bytes: bytes,
+        mission_close_transition: object,
+        *,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Persist the exact recoverable intent before any canonical file effect."""
+
+        authority_binding = self.read_canonical_authority_binding()
+        source = (
+            decision,
+            successor_bytes,
+            mission_close_transition,
+            authority_binding,
+        )
+        request = {
+            "transaction_id": f"canonical-txn:{decision.digest_sha256}",
+            "decision_id": decision.document["decision_id"],
+            "decision_digest": decision.digest_sha256,
+            "successor_digest": _digest(successor_bytes),
+            "mission_close_transition_digest": (
+                mission_close_transition.transition_sha256
+            ),
+            "canonical_authority_binding_digest": authority_binding.digest_sha256,
+        }
+        return self._apply_admission_stage(
+            source=source,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            command_kind="persist_admission_canonical_intent",
+            request=request,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def reissue_admission_canonical_close(
+        self,
+        transaction: AdmissionCanonicalTransactionRecord,
+    ) -> object:
+        """Reissue the exact persisted CLOSE_MISSION certificate after restart."""
+
+        from .mission_model import (
+            MissionTransitionKind,
+            issue_mission_state_transition,
+            validate_mission_bundle,
+        )
+
+        if type(transaction) is not AdmissionCanonicalTransactionRecord:
+            raise TypeError("canonical close reissue requires the exact Store record")
+        transaction.verify_issued()
+        if (
+            transaction.project_id != self.project_id
+            or transaction.root_identity != self.paths.root_identity
+        ):
+            raise StaleCommandError(
+                "canonical close transaction belongs to another WorkspaceStore"
+            )
+        transition = transaction.intent.get("mission_close_transition")
+        if not isinstance(transition, Mapping) or set(transition) != {
+            "transition_kind",
+            "parameters",
+            "before_mission",
+            "before_mission_digest",
+            "after_mission",
+            "after_mission_digest",
+            "transition_digest",
+        }:
+            raise WorkspaceIntegrityError(
+                "canonical intent lacks the complete recoverable Mission close"
+            )
+        if transition["transition_kind"] != MissionTransitionKind.CLOSE_MISSION.value:
+            raise WorkspaceIntegrityError(
+                "canonical intent does not contain a CLOSE_MISSION transition"
+            )
+        before = validate_mission_bundle(deep_thaw(transition["before_mission"]))
+        after = validate_mission_bundle(deep_thaw(transition["after_mission"]))
+        if (
+            not before.ok
+            or before.value is None
+            or not after.ok
+            or after.value is None
+            or before.value.digest_sha256 != transition["before_mission_digest"]
+            or after.value.digest_sha256 != transition["after_mission_digest"]
+        ):
+            raise WorkspaceIntegrityError(
+                "persisted canonical Mission close snapshots are invalid"
+            )
+        issued = issue_mission_state_transition(
+            before.value,
+            after.value,
+            transition_kind=MissionTransitionKind.CLOSE_MISSION,
+            parameters=deep_thaw(transition["parameters"]),
+        )
+        if (
+            not issued.ok
+            or issued.value is None
+            or issued.value.transition_sha256 != transition["transition_digest"]
+            or issued.value.transition_sha256
+            != transaction.mission_close_transition_digest
+        ):
+            raise WorkspaceIntegrityError(
+                "persisted canonical Mission close cannot be exactly reissued"
+            )
+        return issued.value
+
+    def _reconstruct_admission_canonical_successor(
+        self,
+        decision: object,
+        *,
+        repo_root: Path | str,
+    ) -> bytes:
+        """Reconstruct the exact initial successor from persisted Admission state.
+
+        The persisted Case source is the sole durable owner of the autonomous
+        Case output's complete proposed successor.  This compositor deliberately
+        returns only the exact canonical bytes after reissuing the persisted Case
+        and Decision and replaying the incumbent simulation against the current
+        canonical prestate; it never exposes the Case's generic source mapping.
+        """
+
+        from .admission_contract import (
+            AdmissionCase,
+            AdmissionDecision,
+            _reissue_admission_document_from_store,
+            canonical_state_binding,
+        )
+        from .admission_preparation import simulate_admission_case
+        from .canonical_snapshot import load_canonical_snapshot
+
+        if type(decision) is not AdmissionDecision or not decision.verify_issued():
+            raise TypeError(
+                "canonical successor reconstruction requires an issued "
+                "AdmissionDecision"
+            )
+        if decision.document["disposition"] != "authorize_exact_delta":
+            raise StaleCommandError(
+                "only an authorize_exact_delta Decision has a canonical successor"
+            )
+
+        case_ref = decision.document["case_ref"]
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                decision_record = self._admission_record_from_connection(
+                    connection,
+                    record_kind="decision",
+                    document_id=decision.document["decision_id"],
+                )
+                case_record = self._admission_record_from_connection(
+                    connection,
+                    record_kind="case",
+                    document_id=case_ref["case_id"],
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+        persisted_decision = _reissue_admission_document_from_store(
+            decision_record,
+            repo_root=repo_root,
+        )
+        persisted_case = _reissue_admission_document_from_store(
+            case_record,
+            repo_root=repo_root,
+        )
+        if (
+            type(persisted_decision) is not AdmissionDecision
+            or type(persisted_case) is not AdmissionCase
+        ):
+            raise WorkspaceIntegrityError(
+                "persisted canonical Admission identities were reissued incorrectly"
+            )
+        if (
+            persisted_decision.digest_sha256 != decision.digest_sha256
+            or deep_thaw(persisted_decision.document)
+            != deep_thaw(decision.document)
+        ):
+            raise StaleCommandError(
+                "canonical advancement Decision differs from the persisted Decision"
+            )
+        if deep_thaw(persisted_case.to_reference()) != deep_thaw(case_ref):
+            raise WorkspaceIntegrityError(
+                "persisted canonical Decision does not bind its exact Case"
+            )
+        if any(
+            deep_thaw(persisted_decision.document[field])
+            != deep_thaw(persisted_case.document[field])
+            for field in ("canonical_prestate", "canonical_poststate")
+        ):
+            raise WorkspaceIntegrityError(
+                "persisted canonical Decision state bindings differ from its Case"
+            )
+
+        successor = case_record.source.get("proposed_successor_state")
+        if not isinstance(successor, Mapping):
+            raise WorkspaceIntegrityError(
+                "persisted Admission Case lacks its exact proposed successor"
+            )
+        try:
+            successor_bytes = canonical_json_bytes(successor)
+            successor_document = loads_strict_json_object(successor_bytes)
+        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise WorkspaceIntegrityError(
+                "persisted Admission Case successor is not canonical JSON"
+            ) from exc
+        successor_digest = _digest(successor_bytes)
+        if (
+            successor_digest
+            != persisted_case.document["canonical_poststate"]["raw_sha256"]
+            or successor_digest
+            != persisted_decision.document["canonical_poststate"]["raw_sha256"]
+        ):
+            raise WorkspaceIntegrityError(
+                "persisted Admission Case successor differs from the authorized poststate"
+            )
+
+        loaded = load_canonical_snapshot(repo_root)
+        if not loaded.ok or loaded.value is None:
+            failure = loaded.failure
+            raise WorkspaceIntegrityError(
+                failure.message
+                if failure is not None
+                else "canonical prestate is unavailable for Admission replay"
+            )
+        canonical = loaded.value
+        if deep_thaw(canonical_state_binding(canonical)) != deep_thaw(
+            persisted_case.document["canonical_prestate"]
+        ):
+            raise StaleCommandError(
+                "current canonical state differs from the persisted Admission prestate"
+            )
+        simulated = simulate_admission_case(
+            persisted_case,
+            deep_thaw(canonical.state),
+        )
+        if not simulated.ok or simulated.value is None:
+            failure = simulated.failure
+            raise WorkspaceIntegrityError(
+                failure.message
+                if failure is not None
+                else "persisted Admission Case simulation could not be replayed"
+            )
+        if (
+            not simulated.value.verify_issued()
+            or canonical_json_bytes(deep_thaw(simulated.value.disposable_after))
+            != successor_bytes
+            or deep_thaw(simulated.value.disposable_after) != successor_document
+        ):
+            raise WorkspaceIntegrityError(
+                "persisted Admission Case successor differs from exact simulation replay"
+            )
+        return successor_bytes
+
+    def persist_admission_canonical_receipt(
+        self,
+        decision: object,
+        receipt: object,
+        mission_close_transition: object,
+        *,
+        repo_root: Path | str,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Advance one pending intent after exact canonical write/readback."""
+
+        from .admission_contract import (
+            CanonicalCommitReceipt,
+            validate_canonical_commit_receipt,
+        )
+
+        if type(receipt) is not CanonicalCommitReceipt:
+            raise TypeError("canonical receipt persistence requires the exact type")
+        validated = validate_canonical_commit_receipt(
+            deep_thaw(receipt.document),
+            repo_root=repo_root,
+        )
+        if (
+            not validated.ok
+            or validated.value is None
+            or validated.value.digest_sha256 != receipt.digest_sha256
+        ):
+            raise ValueError("canonical commit receipt is not contract-valid")
+        transaction = self.read_admission_canonical_transaction(
+            decision_id=decision.document["decision_id"]
+        )
+        source = (decision, receipt, mission_close_transition, transaction)
+        request = {
+            "transaction_id": transaction.transaction_id,
+            "decision_id": decision.document["decision_id"],
+            "decision_digest": decision.digest_sha256,
+            "receipt_digest": receipt.digest_sha256,
+            "mission_close_transition_digest": (
+                mission_close_transition.transition_sha256
+            ),
+            "prior_transaction_record_digest": transaction.digest_sha256,
+        }
+        return self._apply_admission_stage(
+            source=source,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            command_kind="persist_admission_canonical_receipt",
+            request=request,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def complete_admission_canonical_rebind(
+        self,
+        decision: object,
+        mission_close_transition: object,
+        *,
+        repo_root: Path | str,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Atomically close the Mission projection and rebind canonical authority."""
+
+        from .admission_contract import validate_canonical_commit_receipt
+        from .canonical_snapshot import load_canonical_snapshot
+        from .canonical_state_transaction import (
+            CANONICAL_STATE_TRANSACTION_LEASE_FORMAT,
+            CANONICAL_STATE_TRANSACTION_LOCK_REPO_PATH,
+            canonical_state_transaction_lease_scope,
+        )
+        from .mission_model import MissionStateTransitionCertificate
+        from .workspace_operation_lease import acquire_kernel_lease
+
+        if type(mission_close_transition) is not MissionStateTransitionCertificate:
+            raise TypeError("canonical rebind requires an issued Mission close transition")
+        mission_close_transition.verify_issued()
+        transaction = self.read_admission_canonical_transaction(
+            decision_id=decision.document["decision_id"]
+        )
+        if transaction.receipt is None:
+            raise StaleCommandError(
+                "canonical rebind requires a durably persisted commit receipt"
+            )
+        validated_receipt = validate_canonical_commit_receipt(
+            deep_thaw(transaction.receipt),
+            repo_root=repo_root,
+        )
+        if (
+            not validated_receipt.ok
+            or validated_receipt.value is None
+            or validated_receipt.value.digest_sha256 != transaction.receipt_digest
+        ):
+            raise WorkspaceIntegrityError(
+                "persisted canonical commit receipt is not contract-valid"
+            )
+        receipt = validated_receipt.value
+        root = Path(repo_root).resolve(strict=True)
+        lock_path = root / CANONICAL_STATE_TRANSACTION_LOCK_REPO_PATH
+        with acquire_kernel_lease(
+            lock_path,
+            format_name=CANONICAL_STATE_TRANSACTION_LEASE_FORMAT,
+            scope=deep_thaw(canonical_state_transaction_lease_scope()),
+        ) as canonical_lease:
+            canonical_lease.assert_held()
+            loaded = load_canonical_snapshot(root)
+            if not loaded.ok or loaded.value is None:
+                failure = loaded.failure
+                raise WorkspaceIntegrityError(
+                    failure.message
+                    if failure is not None
+                    else "canonical poststate is unavailable"
+                )
+            canonical = loaded.value
+            post_authority = deep_thaw(canonical.authority_vector.to_mapping())
+            if (
+                canonical.raw_sha256
+                != decision.document["canonical_poststate"]["raw_sha256"]
+                or canonical.normalized_digest
+                != decision.document["canonical_poststate"]["normalized_sha256"]
+                or canonical_payload(post_authority).sha256
+                != receipt.document["post_authority_vector_sha256"]
+            ):
+                raise StaleCommandError(
+                    "canonical file is not the exact receipted Decision poststate"
+                )
+            before_records = _mission_source_records(
+                mission_close_transition.before_mission
+            )
+            after_records = _mission_source_records(
+                mission_close_transition.after_mission
+            )
+            changed_records = {
+                key: payload
+                for key, payload in after_records.items()
+                if canonical_payload(before_records[key]).sha256
+                != canonical_payload(payload).sha256
+            }
+            writes: list[RevisionWrite] = []
+            with self._connection(read_only=True) as connection:
+                connection.execute("BEGIN")
+                try:
+                    for object_key, payload in sorted(changed_records.items()):
+                        object_id = TypedWorkspaceId.parse(object_key)
+                        revision_table, head_table = _REVISION_TABLES[object_id.kind]
+                        head = connection.execute(
+                            f"SELECT h.revision, r.payload_digest FROM {head_table} h "
+                            f"JOIN {revision_table} r ON r.object_id = h.object_id "
+                            "AND r.revision = h.revision WHERE h.object_id = ?",
+                            (object_id.value,),
+                        ).fetchone()
+                        if (
+                            head is None
+                            or str(head["payload_digest"])
+                            != canonical_payload(before_records[object_key]).sha256
+                        ):
+                            raise StaleCommandError(
+                                "Mission close transition no longer starts from current heads"
+                            )
+                        writes.append(
+                            RevisionWrite(
+                                object_id,
+                                payload,
+                                expected_revision=int(head["revision"]),
+                                authorization={
+                                    "basis": "admission_canonical_rebind_mission_close"
+                                },
+                            )
+                        )
+                finally:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
+            source = (
+                decision,
+                receipt,
+                mission_close_transition,
+                transaction,
+                deep_freeze(post_authority),
+            )
+            request = {
+                "transaction_id": transaction.transaction_id,
+                "decision_id": decision.document["decision_id"],
+                "decision_digest": decision.digest_sha256,
+                "receipt_digest": receipt.digest_sha256,
+                "mission_close_transition_digest": (
+                    mission_close_transition.transition_sha256
+                ),
+                "prior_transaction_record_digest": transaction.digest_sha256,
+                "post_canonical_authority_digest": canonical_payload(
+                    post_authority
+                ).sha256,
+            }
+            canonical_lease.assert_held()
+            return self._apply_admission_stage(
+                source=source,
+                lease=lease,
+                command_id=command_id,
+                actor=actor,
+                command_kind="complete_admission_canonical_rebind",
+                request=request,
+                writes=tuple(writes),
+                expected_project_commit=expected_project_commit,
+                expected_root_digest=expected_root_digest,
+                expected_canonical_authority_digest=(
+                    expected_canonical_authority_digest
+                ),
+            )
+
+    def advance_admission_canonical_transaction(
+        self,
+        decision: object,
+        *,
+        repo_root: Path | str,
+        lease: WriterLease,
+        actor: str,
+        successor_bytes: bytes | None = None,
+        mission_close_transition: object | None = None,
+        canonical_fault_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
+    ) -> AdmissionCanonicalTransactionRecord:
+        """Advance one exact Decision through pending, applied, and rebound.
+
+        The first call reconstructs the exact successor from the persisted Case
+        and requires the issued close certificate.  Later calls may supply only
+        the reissued persisted Decision: the Store reconstructs the successor
+        and CLOSE_MISSION authority from the durable intent, allowing crash and
+        lost-reply recovery without caller-authored successor state.
+        """
+
+        from .admission_contract import AdmissionDecision
+        from .canonical_state_transaction import apply_canonical_state_transaction
+        from .mission_model import MissionStateTransitionCertificate
+
+        if type(decision) is not AdmissionDecision or not decision.verify_issued():
+            raise TypeError("canonical advancement requires an issued AdmissionDecision")
+        _require_text(actor, "canonical Admission actor")
+        try:
+            transaction = self.read_admission_canonical_transaction(
+                decision_id=decision.document["decision_id"]
+            )
+        except StaleCommandError:
+            reconstructed_successor = self._reconstruct_admission_canonical_successor(
+                decision,
+                repo_root=repo_root,
+            )
+            if (
+                successor_bytes is not None
+                and successor_bytes != reconstructed_successor
+            ):
+                raise StaleCommandError(
+                    "caller successor differs from the persisted Admission Case"
+                ) from None
+            if type(mission_close_transition) is not MissionStateTransitionCertificate:
+                raise TypeError(
+                    "initial canonical advancement requires an issued CLOSE_MISSION certificate"
+                ) from None
+            mission_close_transition.verify_issued()
+            current = self.read_metadata()
+            self.persist_admission_canonical_intent(
+                decision,
+                reconstructed_successor,
+                mission_close_transition,
+                lease=lease,
+                command_id=f"admission.canonical.intent.{decision.digest_sha256}",
+                actor=actor,
+                expected_project_commit=int(current["current_project_commit"]),
+                expected_root_digest=str(current["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    current["canonical_authority_digest"]
+                ),
+            )
+            transaction = self.read_admission_canonical_transaction(
+                decision_id=decision.document["decision_id"]
+            )
+
+        if (
+            transaction.decision_digest != decision.digest_sha256
+            or transaction.decision_id != decision.document["decision_id"]
+        ):
+            raise StaleCommandError(
+                "canonical transaction does not bind the supplied persisted Decision"
+            )
+        recovered_successor_bytes = canonical_json_bytes(transaction.successor)
+        if (
+            successor_bytes is not None
+            and successor_bytes != recovered_successor_bytes
+        ):
+            raise StaleCommandError(
+                "caller successor differs from the durable canonical intent"
+            )
+        recovered_close = self.reissue_admission_canonical_close(transaction)
+        if mission_close_transition is not None:
+            if type(mission_close_transition) is not MissionStateTransitionCertificate:
+                raise TypeError("canonical close certificate type changed")
+            mission_close_transition.verify_issued()
+            if (
+                mission_close_transition.transition_sha256
+                != recovered_close.transition_sha256
+            ):
+                raise StaleCommandError(
+                    "caller Mission close differs from the durable canonical intent"
+                )
+
+        if transaction.lifecycle == "pending":
+            committed = apply_canonical_state_transaction(
+                repo_root=repo_root,
+                decision=decision,
+                successor_bytes=recovered_successor_bytes,
+                candidate_a1_store=(
+                    self
+                    if decision.document["full_rh_a1_binding"] is not None
+                    else None
+                ),
+                fault_hook=canonical_fault_hook,
+            )
+            current = self.read_metadata()
+            self.persist_admission_canonical_receipt(
+                decision,
+                committed.receipt,
+                recovered_close,
+                repo_root=repo_root,
+                lease=lease,
+                command_id=f"admission.canonical.receipt.{decision.digest_sha256}",
+                actor=actor,
+                expected_project_commit=int(current["current_project_commit"]),
+                expected_root_digest=str(current["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    current["canonical_authority_digest"]
+                ),
+            )
+            transaction = self.read_admission_canonical_transaction(
+                decision_id=decision.document["decision_id"]
+            )
+
+        if transaction.lifecycle == "applied":
+            recovered_close = self.reissue_admission_canonical_close(transaction)
+            current = self.read_metadata()
+            self.complete_admission_canonical_rebind(
+                decision,
+                recovered_close,
+                repo_root=repo_root,
+                lease=lease,
+                command_id=f"admission.canonical.rebind.{decision.digest_sha256}",
+                actor=actor,
+                expected_project_commit=int(current["current_project_commit"]),
+                expected_root_digest=str(current["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    current["canonical_authority_digest"]
+                ),
+            )
+            transaction = self.read_admission_canonical_transaction(
+                decision_id=decision.document["decision_id"]
+            )
+
+        if transaction.lifecycle != "rebound":
+            raise WorkspaceIntegrityError(
+                "canonical Admission transaction did not reach rebound"
+            )
+        return transaction
+
     def apply_revision_command(
         self,
         *,
@@ -7486,6 +19102,8 @@ class WorkspaceStore:
         expected_project_commit: int,
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
+        mission_prompt_assessment_adapter: object | None = None,
+        mission_prompt_input_assessment: object | None = None,
     ) -> CommandOutcome:
         """Apply one command while keeping observation downstream of authority."""
 
@@ -7509,6 +19127,12 @@ class WorkspaceStore:
                 expected_project_commit=expected_project_commit,
                 expected_root_digest=expected_root_digest,
                 expected_canonical_authority_digest=expected_canonical_authority_digest,
+                mission_prompt_assessment_adapter=(
+                    mission_prompt_assessment_adapter
+                ),
+                mission_prompt_input_assessment=(
+                    mission_prompt_input_assessment
+                ),
             )
         except Exception as exc:
             commit_disposition: bool | None = None
@@ -7651,12 +19275,15 @@ class WorkspaceStore:
         expected_canonical_authority_digest: str,
         card11_capability: object | None = None,
         held_lease: HeldKernelLease | None = None,
+        mission_prompt_assessment_adapter: object | None = None,
+        mission_prompt_input_assessment: object | None = None,
     ) -> CommandOutcome:
         """Atomically append immutable revisions, heads, journal, and replay result."""
 
         command_id = _require_text(command_id, "command_id")
         actor = _require_text(actor, "actor")
         command_kind = _require_text(command_kind, "command_kind")
+        canonical_effect = _command_canonical_effect(command_kind)
         observation_started = perf_counter()
         if type(command_authority) is not RevisionCommandAuthority:
             raise WorkspaceIntegrityError(
@@ -7776,7 +19403,7 @@ class WorkspaceStore:
                 "expected_project_commit": expected_project_commit,
                 "expected_root_digest": expected_root_digest,
                 "expected_canonical_authority_digest": expected_canonical_authority_digest,
-                "canonical_effect": "none",
+                "canonical_effect": canonical_effect,
             }
         )
         now = self._clock()
@@ -7838,6 +19465,19 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "Card11 command authority cannot write another operating mode"
                     )
+                if not is_card11:
+                    _reject_semantic_mutation_after_owner_stop(
+                        connection,
+                        project_id=self.project_id,
+                    )
+                if command_authority.family in {
+                    RevisionCommandFamily.MISSION,
+                    RevisionCommandFamily.ATTEMPT,
+                }:
+                    _reject_nonterminal_canonical_transaction(
+                        connection,
+                        operation=f"{command_authority.family.value} command",
+                    )
                 _expected_state(
                     metadata,
                     expected_project_commit=expected_project_commit,
@@ -7880,6 +19520,56 @@ class WorkspaceStore:
                         command_kind=command_kind,
                         auxiliary_writes=frozen_auxiliary,
                     )
+                if command_authority.family is RevisionCommandFamily.ADMISSION:
+                    _validate_admission_persistence_boundary(
+                        self,
+                        connection,
+                        source=command_authority.source,
+                        command_kind=command_kind,
+                        auxiliary_writes=frozen_auxiliary,
+                    )
+                if command_authority.family is RevisionCommandFamily.MISSION:
+                    _validate_admission_semantic_close_persistence(
+                        connection,
+                        certificate=command_authority.source,
+                    )
+                    _validate_executive_strategy_transition_persistence(
+                        connection,
+                        certificate=command_authority.source,
+                    )
+                if (
+                    command_authority.family is RevisionCommandFamily.EVIDENCE
+                    and command_authority.source_kind
+                    == "executive_continuity_closure_record"
+                ):
+                    _closure, continuity_record = command_authority.source
+                    _validate_executive_continuity_persistence(
+                        connection,
+                        project_id=self.project_id,
+                        record=continuity_record,
+                    )
+                if (
+                    command_authority.family is RevisionCommandFamily.EVIDENCE
+                    and command_authority.source_kind
+                    == "native_material_closure_record"
+                ):
+                    _closure, native_material_record = command_authority.source
+                    _validate_native_material_persistence(
+                        connection,
+                        project_id=self.project_id,
+                        record=native_material_record,
+                    )
+                if (
+                    command_authority.family is RevisionCommandFamily.EVIDENCE
+                    and command_authority.source_kind
+                    == "authored_context_closure_record"
+                ):
+                    _closure, authored_context_record = command_authority.source
+                    _validate_authored_context_persistence(
+                        connection,
+                        project_id=self.project_id,
+                        record=authored_context_record,
+                    )
                 _require_current_mission_bundle_snapshot(
                     connection,
                     project_id=self.project_id,
@@ -7890,6 +19580,41 @@ class WorkspaceStore:
                 if (
                     command_authority.source_kind
                     == "mission_state_transition_certificate"
+                    and command_authority.source.transition_kind.value
+                    == "register_candidate_revision"
+                ):
+                    candidate_id = str(
+                        command_authority.source.parameters["candidate_id"]
+                    )
+                    candidates = [
+                        item
+                        for item in command_authority.source.after_mission.document[
+                            "candidates"
+                        ]
+                        if item["candidate_id"] == candidate_id
+                    ]
+                    if len(candidates) != 1 or canonical_payload(
+                        candidates[0]
+                    ).sha256 != command_authority.source.parameters[
+                        "candidate_digest_sha256"
+                    ]:
+                        raise WorkspaceIntegrityError(
+                            "Candidate transition does not contain its exact Candidate bytes"
+                        )
+                    _validate_durable_candidate_document(
+                        self,
+                        connection,
+                        candidate=candidates[0],
+                        require_open_a1=True,
+                    )
+                if (
+                    command_authority.source_kind
+                    in {
+                        "mission_state_transition_certificate",
+                        "admission_canonical_intent",
+                        "admission_canonical_receipt",
+                        "admission_canonical_rebind",
+                    }
                 ):
                     current_head_keys: set[str] = set()
                     for kind, (_, head_table) in _REVISION_TABLES.items():
@@ -7920,6 +19645,21 @@ class WorkspaceStore:
                         raise StaleCommandError(
                             f"required typed source head is stale: {object_key}"
                         )
+                if command_authority.family is RevisionCommandFamily.MISSION:
+                    _validate_mission_session_prompt_assessment_persistence(
+                        self,
+                        connection,
+                        certificate=command_authority.source,
+                        adapter=mission_prompt_assessment_adapter,
+                        assessment=mission_prompt_input_assessment,
+                    )
+                elif (
+                    mission_prompt_assessment_adapter is not None
+                    or mission_prompt_input_assessment is not None
+                ):
+                    raise WorkspaceIntegrityError(
+                        "prompt assessment authority may accompany only a Mission command"
+                    )
                 current_commit = int(metadata["current_project_commit"])
                 planned: list[tuple[RevisionWrite, Any, Any, Any, int, int | None]] = []
                 for write, payload, auth_payload, terminal_payload in prepared:
@@ -7962,6 +19702,10 @@ class WorkspaceStore:
                         family=command_authority.family,
                         command_kind=command_kind,
                     )
+                )
+                reused_blob_rows = _resolve_identical_blob_reuses(
+                    connection,
+                    prepared_auxiliary,
                 )
                 if command_authority.family is RevisionCommandFamily.ATTEMPT:
                     _validate_mission_attempt_stage_persistence(
@@ -8072,12 +19816,22 @@ class WorkspaceStore:
                     "auxiliary_writes_digest": auxiliary_writes_digest,
                     "evidence_head_advances_digest": evidence_head_advances_payload.sha256,
                     "authorization_digest": authorization_payload.sha256,
-                    "canonical_effect": "none",
+                    "canonical_effect": canonical_effect,
                     "predecessor_digest": predecessor_digest,
                     "created_at": now,
                 }
                 transition_digest = _digest(canonical_json_bytes(transition_body))
 
+                post_authority_payload = (
+                    canonical_payload(command_authority.source[4])
+                    if command_kind == "complete_admission_canonical_rebind"
+                    else None
+                )
+                commit_canonical_authority_digest = (
+                    post_authority_payload.sha256
+                    if post_authority_payload is not None
+                    else str(metadata["canonical_authority_digest"])
+                )
                 connection.execute(
                     "INSERT INTO project_commit("
                     "commit_no, project_id, root_digest, canonical_authority_digest, "
@@ -8087,7 +19841,7 @@ class WorkspaceStore:
                         commit_no,
                         self.project_id,
                         "0" * 64,
-                        metadata["canonical_authority_digest"],
+                        commit_canonical_authority_digest,
                         transition_digest,
                         command_id,
                         actor,
@@ -8130,10 +19884,15 @@ class WorkspaceStore:
                     )
                 for auxiliary in prepared_auxiliary:
                     spec = _AUXILIARY_SPECS[auxiliary.table]
-                    columns_sql = ", ".join(spec.columns)
-                    placeholders = ", ".join("?" for _ in spec.columns)
+                    persisted_columns = spec.columns + (
+                        ("row_digest",) if spec.stored_row_digest else ()
+                    )
+                    columns_sql = ", ".join(persisted_columns)
+                    placeholders = ", ".join("?" for _ in persisted_columns)
                     values_tuple = tuple(
                         auxiliary.values[column] for column in spec.columns
+                    ) + (
+                        (auxiliary.row_digest,) if spec.stored_row_digest else ()
                     )
                     auxiliary_primary_key = tuple(
                         auxiliary.values[column] for column in spec.primary_key
@@ -8141,9 +19900,105 @@ class WorkspaceStore:
                     if (
                         auxiliary.table,
                         auxiliary_primary_key,
-                    ) in reused_attempt_ingress:
+                    ) in reused_attempt_ingress or (
+                        auxiliary.table,
+                        auxiliary_primary_key,
+                    ) in reused_blob_rows:
                         continue
-                    if auxiliary.table is AuxiliaryTable.RESERVATION:
+                    if auxiliary.table is AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION:
+                        existing = connection.execute(
+                            f"SELECT {columns_sql} FROM admission_canonical_transaction "
+                            "WHERE transaction_id = ?",
+                            (auxiliary.values["transaction_id"],),
+                        ).fetchone()
+                        if existing is None:
+                            if auxiliary.values["lifecycle"] != "pending":
+                                raise StaleCommandError(
+                                    "new canonical Admission transaction must begin pending"
+                                )
+                            connection.execute(
+                                f"INSERT INTO admission_canonical_transaction({columns_sql}) "
+                                f"VALUES ({placeholders})",
+                                values_tuple,
+                            )
+                        else:
+                            transition = (
+                                str(existing["lifecycle"]),
+                                str(auxiliary.values["lifecycle"]),
+                            )
+                            if transition not in {
+                                ("pending", "applied"),
+                                ("applied", "rebound"),
+                            }:
+                                raise StaleCommandError(
+                                    "canonical Admission transaction lifecycle is not contiguous"
+                                )
+                            immutable_columns = (
+                                "transaction_id",
+                                "decision_id",
+                                "decision_digest",
+                                "case_id",
+                                "candidate_id",
+                                "candidate_revision",
+                                "candidate_digest",
+                                "mission_id",
+                                "mission_close_transition_digest",
+                                "intent_json",
+                                "intent_digest",
+                                "successor_json",
+                                "successor_digest",
+                                "canonical_pre_digest",
+                                "canonical_post_digest",
+                                "created_at",
+                            )
+                            if any(
+                                existing[column] != auxiliary.values[column]
+                                for column in immutable_columns
+                            ):
+                                raise StaleCommandError(
+                                    "canonical Admission transaction changed immutable intent"
+                                )
+                            if transition == ("pending", "applied") and any(
+                                existing[column] is not None
+                                for column in (
+                                    "receipt_json",
+                                    "receipt_digest",
+                                    "workspace_rebind_json",
+                                    "workspace_rebind_digest",
+                                )
+                            ):
+                                raise WorkspaceIntegrityError(
+                                    "pending canonical Admission transaction is already populated"
+                                )
+                            if transition == ("applied", "rebound") and (
+                                existing["receipt_json"]
+                                != auxiliary.values["receipt_json"]
+                                or existing["receipt_digest"]
+                                != auxiliary.values["receipt_digest"]
+                                or existing["workspace_rebind_json"] is not None
+                                or existing["workspace_rebind_digest"] is not None
+                            ):
+                                raise WorkspaceIntegrityError(
+                                    "applied canonical Admission transaction receipt changed"
+                                )
+                            update_columns = tuple(
+                                column
+                                for column in spec.columns
+                                if column != "transaction_id"
+                            )
+                            connection.execute(
+                                "UPDATE admission_canonical_transaction SET "
+                                + ", ".join(f"{column} = ?" for column in update_columns)
+                                + " WHERE transaction_id = ?",
+                                (
+                                    *(
+                                        auxiliary.values[column]
+                                        for column in update_columns
+                                    ),
+                                    auxiliary.values["transaction_id"],
+                                ),
+                            )
+                    elif auxiliary.table is AuxiliaryTable.RESERVATION:
                         existing = connection.execute(
                             f"SELECT {columns_sql} FROM reservation "
                             "WHERE reservation_id = ?",
@@ -8258,7 +20113,7 @@ class WorkspaceStore:
 
                 root_digest = self._head_root_digest(
                     connection,
-                    canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+                    canonical_authority_digest=commit_canonical_authority_digest,
                 )
                 connection.execute(
                     "UPDATE project_commit SET root_digest = ? WHERE commit_no = ?",
@@ -8274,7 +20129,7 @@ class WorkspaceStore:
                         "auxiliary_writes_digest": auxiliary_writes_digest,
                         "evidence_head_advances_digest": evidence_head_advances_payload.sha256,
                         "auxiliary_write_count": len(prepared_auxiliary),
-                        "canonical_effect": "none",
+                        "canonical_effect": canonical_effect,
                     }
                 )
                 connection.execute(
@@ -8283,7 +20138,7 @@ class WorkspaceStore:
                     "request_digest, actor, writer_epoch, changed_heads_json, auxiliary_writes_json, auxiliary_writes_digest, authorization_json, "
                     "evidence_head_advances_json, evidence_head_advances_digest, "
                     "canonical_effect, predecessor_digest, digest_sha256, created_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?)",
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         sequence_no,
                         self.project_id,
@@ -8299,6 +20154,7 @@ class WorkspaceStore:
                         authorization_payload.text,
                         evidence_head_advances_payload.text,
                         evidence_head_advances_payload.sha256,
+                        canonical_effect,
                         predecessor_digest,
                         transition_digest,
                         now,
@@ -8314,11 +20170,24 @@ class WorkspaceStore:
                     project_commit_no=commit_no,
                     created_at=now,
                 )
+                authority_json = (
+                    post_authority_payload.text
+                    if post_authority_payload is not None
+                    else str(metadata["canonical_authority_json"])
+                )
                 connection.execute(
                     "UPDATE workspace_metadata SET current_project_commit = ?, "
-                    "current_root_digest = ?, transition_head_digest = ?, updated_at = ? "
-                    "WHERE singleton = 1",
-                    (commit_no, root_digest, transition_digest, now),
+                    "current_root_digest = ?, transition_head_digest = ?, "
+                    "canonical_authority_json = ?, canonical_authority_digest = ?, "
+                    "updated_at = ? WHERE singleton = 1",
+                    (
+                        commit_no,
+                        root_digest,
+                        transition_digest,
+                        authority_json,
+                        commit_canonical_authority_digest,
+                        now,
+                    ),
                 )
                 connection.execute("COMMIT")
             except BaseException:
@@ -8580,14 +20449,17 @@ class WorkspaceStore:
             raise WorkspaceIntegrityError(
                 "verified-available Evidence requires an exact closure in the same command"
             )
+        metadata = self._metadata(connection)
         if closure_ids:
-            metadata = self._metadata(connection)
             for closure_id in closure_ids:
                 self._load_verified_closure_bundle_from_connection(
                     connection,
                     cas=cas,
                     closure_id=closure_id,
                     metadata=metadata,
+                    pending_canonical_authority_digest=str(
+                        metadata["canonical_authority_digest"]
+                    ),
                 )
         from .attempt_contract import AttemptEvidenceBinding
 
@@ -8606,7 +20478,13 @@ class WorkspaceStore:
                 closure_id=str(values["closure_id"]),
                 closure_digest=str(values["closure_digest"]),
             )
-            _require_exact_attempt_evidence_semantics(connection, binding)
+            _require_exact_attempt_evidence_semantics(
+                connection,
+                binding,
+                pending_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+            )
 
     def _after_commit(self, command_id: str) -> None:
         """Crash-injection seam after durability and before caller acknowledgement."""
@@ -8905,7 +20783,9 @@ class WorkspaceStore:
                         result_receipts=(),
                         attempt_reference=None,
                         evidence_binding=None,
+                        dispositions=(),
                         settlement=None,
+                        persisted_result=None,
                     )
                 intent_row = intents[0]
                 intent_document = loads_strict_json_object(
@@ -8915,13 +20795,13 @@ class WorkspaceStore:
                 if (
                     intent_payload.text != str(intent_row["envelope_json"])
                     or intent_payload.sha256 != str(intent_row["envelope_digest"])
-                    or intent_document.get("schema_version") != 3
+                    or intent_document.get("schema_version") not in {3, 4, 5}
                     or intent_document.get("intent_id") != intent_row["intent_id"]
                     or intent_document.get("session_id") != session_id
                     or intent_row["lifecycle"] != "pending"
                 ):
                     raise WorkspaceIntegrityError(
-                        "generic execution intent row is not its exact v3 envelope"
+                        "generic execution intent row is not its exact v3/v4 envelope"
                     )
                 intent = {
                     "intent_id": str(intent_row["intent_id"]),
@@ -8934,30 +20814,165 @@ class WorkspaceStore:
                     "SELECT * FROM session_attempt_binding WHERE intent_id = ?",
                     (intent_row["intent_id"],),
                 ).fetchone()
-                prepared_binding = (
-                    None
-                    if binding_row is None
-                    else {
-                        key: binding_row[key]
-                        for key in binding_row.keys()
-                        if key != "created_at"
-                    }
-                )
-                if prepared_binding is not None and (
-                    prepared_binding["intent_digest"]
-                    != intent["envelope_digest"]
-                    or prepared_binding["session_id"] != session_id
-                    or int(prepared_binding["session_revision"])
-                    != intent["session_revision"]
-                    or prepared_binding["project_id"] != self.project_id
-                    or prepared_binding["fence_id"]
-                    != intent_document["provider_fence_id"]
-                ):
-                    raise WorkspaceIntegrityError(
-                        "prepared Attempt binding disagrees with its persisted intent"
+                prepared_binding = None
+                if binding_row is not None:
+                    from .attempt_contract import PreparedAttemptBinding
+                    from research_attempt_adapter import (
+                        canonical_json_bytes as workstation_canonical_json_bytes,
                     )
+
+                    if (
+                        int(binding_row["binding_contract_version"]) != 8
+                        or int(binding_row["workstation_journal_schema_version"])
+                        != 6
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "legacy prepared Attempt binding is not launch-authoritative"
+                        )
+                    allocation_row = connection.execute(
+                        "SELECT * FROM session_attempt_allocation "
+                        "WHERE allocation_id = ?",
+                        (binding_row["allocation_id"],),
+                    ).fetchone()
+                    receipt_row = connection.execute(
+                        "SELECT * FROM prepared_attempt_receipt WHERE attempt_id = ?",
+                        (binding_row["attempt_id"],),
+                    ).fetchone()
+                    if allocation_row is None or receipt_row is None:
+                        raise WorkspaceIntegrityError(
+                            "current prepared Attempt allocation or receipt is absent"
+                        )
+                    allocation_objects = {
+                        "attempt_policy": loads_strict_json_object(
+                            str(allocation_row["attempt_policy_json"])
+                        ),
+                        "reservation_vector": loads_strict_json_object(
+                            str(allocation_row["reservation_vector_json"])
+                        ),
+                        "resource_envelope": loads_strict_json_object(
+                            str(allocation_row["resource_envelope_json"])
+                        ),
+                        "resource_enforcement": loads_strict_json_object(
+                            str(allocation_row["resource_enforcement_json"])
+                        ),
+                    }
+                    if any(
+                        str(allocation_row[f"{key}_sha256"])
+                        != _digest(canonical_json_bytes(value))
+                        for key, value in allocation_objects.items()
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "current prepared Attempt allocation component digest is stale"
+                        )
+                    allocation_body = {
+                        "allocation_id": str(allocation_row["allocation_id"]),
+                        "allocation_contract_version": int(
+                            allocation_row["allocation_contract_version"]
+                        ),
+                        "intent_id": str(allocation_row["intent_id"]),
+                        "session_id": str(allocation_row["session_id"]),
+                        "session_revision": int(allocation_row["session_revision"]),
+                        "planned_session_digest": str(
+                            allocation_row["planned_session_digest"]
+                        ),
+                        "attempt_policy": allocation_objects["attempt_policy"],
+                        "attempt_policy_sha256": str(
+                            allocation_row["attempt_policy_sha256"]
+                        ),
+                        "authorization_id": str(allocation_row["authorization_id"]),
+                        "authorization_sha256": str(
+                            allocation_row["authorization_sha256"]
+                        ),
+                        "reservation_vector": allocation_objects[
+                            "reservation_vector"
+                        ],
+                        "reservation_vector_sha256": str(
+                            allocation_row["reservation_vector_sha256"]
+                        ),
+                        "resource_envelope": allocation_objects["resource_envelope"],
+                        "resource_envelope_sha256": str(
+                            allocation_row["resource_envelope_sha256"]
+                        ),
+                        "resource_enforcement": allocation_objects[
+                            "resource_enforcement"
+                        ],
+                        "resource_enforcement_sha256": str(
+                            allocation_row["resource_enforcement_sha256"]
+                        ),
+                    }
+                    allocation_sha256 = _digest(canonical_json_bytes(allocation_body))
+                    receipt_document = loads_strict_json_object(
+                        str(receipt_row["receipt_json"])
+                    )
+                    receipt_sha256 = _digest(
+                        workstation_canonical_json_bytes(receipt_document)
+                    )
+                    if (
+                        allocation_sha256 != allocation_row["allocation_sha256"]
+                        or int(receipt_row["receipt_contract_version"]) != 2
+                        or receipt_document.get("schema")
+                        != "wc.research_attempt_prepared_receipt.v2"
+                        or receipt_sha256 != receipt_row["receipt_sha256"]
+                        or receipt_sha256
+                        != binding_row["prepared_receipt_sha256"]
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "current prepared Attempt allocation or receipt digest is stale"
+                        )
+                    prepared_binding = PreparedAttemptBinding(
+                        contract_version=2,
+                        binding_id=str(binding_row["binding_id"]),
+                        intent_id=str(binding_row["intent_id"]),
+                        intent_digest=str(binding_row["intent_digest"]),
+                        project_id=str(binding_row["project_id"]),
+                        mission_id=str(binding_row["mission_id"]),
+                        session_id=str(binding_row["session_id"]),
+                        session_revision=int(binding_row["session_revision"]),
+                        attempt_id=str(binding_row["attempt_id"]),
+                        attempt_chain_id=str(binding_row["attempt_chain_id"]),
+                        attempt_sequence=int(binding_row["attempt_sequence"]),
+                        previous_attempt_id=(
+                            str(binding_row["previous_attempt_id"])
+                            if binding_row["previous_attempt_id"] is not None
+                            else None
+                        ),
+                        allocation_id=str(binding_row["allocation_id"]),
+                        allocation_sha256=allocation_sha256,
+                        fence_id=str(binding_row["fence_id"]),
+                        fence_digest=str(binding_row["fence_digest"]),
+                        intent_binding_digest=str(
+                            binding_row["intent_binding_digest"]
+                        ),
+                        journal_record_sha256=str(
+                            binding_row["journal_record_sha256"]
+                        ),
+                        staged_inventory_sha256=str(
+                            binding_row["staged_inventory_sha256"]
+                        ),
+                        prepared_receipt_sha256=receipt_sha256,
+                        coordination_id=str(binding_row["coordination_id"]),
+                        coordination_digest=str(binding_row["coordination_digest"]),
+                        authorization_id=str(binding_row["authorization_id"]),
+                        authorization_digest=str(binding_row["authorization_digest"]),
+                    )
+                    if (
+                        prepared_binding.intent_digest != intent["envelope_digest"]
+                        or prepared_binding.session_id != session_id
+                        or prepared_binding.session_revision
+                        != intent["session_revision"]
+                        or prepared_binding.project_id != self.project_id
+                        or prepared_binding.fence_id
+                        != intent_document["provider_fence_id"]
+                        or prepared_binding.allocation_id
+                        != allocation_row["allocation_id"]
+                        or prepared_binding.allocation_sha256
+                        != allocation_row["allocation_sha256"]
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "prepared Attempt binding disagrees with persisted intent or allocation"
+                        )
                 attempt_id = (
-                    str(prepared_binding["attempt_id"])
+                    prepared_binding.attempt_id
                     if prepared_binding is not None
                     else None
                 )
@@ -8980,17 +20995,17 @@ class WorkspaceStore:
                     if (
                         payload.text != str(row["envelope_json"])
                         or payload.sha256 != str(row["envelope_digest"])
-                        or envelope.get("schema_version") != 3
+                        or envelope.get("schema_version") not in {3, 4, 5}
                         or envelope.get("attempt_id") != attempt_id
                         or envelope.get("session_id") != session_id
                         or envelope.get("provider_fence_id")
-                        != prepared_binding["fence_id"]
+                        != prepared_binding.fence_id
                         or envelope.get("provider_fence_digest")
-                        != prepared_binding["fence_digest"]
+                        != prepared_binding.fence_digest
                         or row["lifecycle"] != "received"
                     ):
                         raise WorkspaceIntegrityError(
-                            "Attempt result receipt is not its exact v3 envelope"
+                            "Attempt result receipt is not its exact v3/v4 envelope"
                         )
                     result_receipts.append(
                         {
@@ -9018,13 +21033,49 @@ class WorkspaceStore:
                 }
                 if attempt_reference is not None and (
                     attempt_reference["session_id"] != session_id
-                    or attempt_reference["intent_digest"]
+                    or int(attempt_reference["reference_contract_version"]) != 8
+                    or attempt_reference["execution_intent_id"]
+                    != intent["intent_id"]
+                    or attempt_reference["intent_sha256"]
                     != intent["envelope_digest"]
-                    or attempt_reference["result_digest"] not in receipt_digests
-                    or bool(attempt_reference["unknown_effect"])
+                    or prepared_binding is None
+                    or attempt_reference["allocation_id"]
+                    != prepared_binding.allocation_id
+                    or attempt_reference["allocation_sha256"]
+                    != prepared_binding.allocation_sha256
+                    or attempt_reference["attempt_chain_id"]
+                    != prepared_binding.attempt_chain_id
+                    or int(attempt_reference["attempt_sequence"])
+                    != prepared_binding.attempt_sequence
+                    or attempt_reference["previous_attempt_id"]
+                    != prepared_binding.previous_attempt_id
+                    or attempt_reference["fence_id"] != prepared_binding.fence_id
+                    or attempt_reference["fence_sha256"]
+                    != prepared_binding.fence_digest
+                    or attempt_reference["intent_binding_digest"]
+                    != prepared_binding.intent_binding_digest
+                    or attempt_reference["journal_record_sha256"]
+                    != prepared_binding.journal_record_sha256
+                    or attempt_reference["staged_inventory_sha256"]
+                    != prepared_binding.staged_inventory_sha256
+                    or attempt_reference["prepared_receipt_sha256"]
+                    != prepared_binding.prepared_receipt_sha256
+                    or int(attempt_reference["journal_schema_version"]) != 6
+                    or attempt_reference["attempt_owner"]
+                    != "workstation_control"
+                    or any(
+                        attempt_reference[column] is not None
+                        for column in (
+                            "result_digest",
+                            "observed_lifecycle",
+                            "settlement_state",
+                            "unknown_effect",
+                        )
+                    )
+                    or not receipt_digests
                 ):
                     raise WorkspaceIntegrityError(
-                        "Attempt reference is not a known result for this Session"
+                        "Attempt reference is not the exact current prepared identity"
                     )
                 evidence_row = (
                     None
@@ -9101,6 +21152,70 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError(
                             "Attempt Evidence binding is not the exact verified closure root"
                         )
+                disposition_rows = tuple(
+                    connection.execute(
+                        "SELECT * FROM session_attempt_disposition_transition "
+                        "WHERE session_id = ? ORDER BY transition_sequence",
+                        (session_id,),
+                    )
+                )
+                dispositions: list[Mapping[str, Any]] = []
+                predecessor_disposition = None
+                result_receipts_by_id = {
+                    str(item["receipt_id"]): item for item in result_receipts
+                }
+                for expected_sequence, row in enumerate(disposition_rows, start=1):
+                    material = {
+                        "schema_version": 1,
+                        "kind": "session_attempt_disposition",
+                        "disposition_id": str(row["disposition_id"]),
+                        "attempt_id": str(row["attempt_id"]),
+                        "transition_sequence": int(row["transition_sequence"]),
+                        "action": str(row["action"]),
+                        "normalized_reason": str(row["normalized_reason"]),
+                        "termination_observation_sha256": str(
+                            row["termination_observation_sha256"]
+                        ),
+                    }
+                    receipt = result_receipts_by_id.get(str(row["result_receipt_id"]))
+                    if (
+                        int(row["disposition_contract_version"]) != 1
+                        or int(row["session_revision"]) != intent["session_revision"]
+                        or int(row["transition_sequence"]) != expected_sequence
+                        or row["predecessor_disposition_id"]
+                        != (
+                            predecessor_disposition["disposition_id"]
+                            if predecessor_disposition is not None
+                            else None
+                        )
+                        or row["predecessor_disposition_sha256"]
+                        != (
+                            predecessor_disposition["disposition_sha256"]
+                            if predecessor_disposition is not None
+                            else None
+                        )
+                        or receipt is None
+                        or receipt["envelope_digest"] != row["result_digest"]
+                        or receipt["envelope"]["attempt_id"] != row["attempt_id"]
+                        or receipt["envelope"].get(
+                            "termination_observation_sha256"
+                        )
+                        != row["termination_observation_sha256"]
+                        or _digest(canonical_json_bytes(material))
+                        != row["disposition_sha256"]
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "current Attempt disposition chain is stale or cross-wired"
+                        )
+                    projected = {
+                        **material,
+                        "disposition_sha256": str(row["disposition_sha256"]),
+                        "result_receipt_id": str(row["result_receipt_id"]),
+                        "result_digest": str(row["result_digest"]),
+                    }
+                    dispositions.append(projected)
+                    predecessor_disposition = projected
+
                 settlement_rows = tuple(
                     connection.execute(
                         "SELECT * FROM session_settlement WHERE session_id = ? "
@@ -9113,10 +21228,14 @@ class WorkspaceStore:
                         "bounded Session runtime has multiple settlements"
                     )
                 settlement = None
+                current_settlement = False
                 if settlement_rows:
                     row = settlement_rows[0]
                     settlement = {
                         "settlement_id": str(row["settlement_id"]),
+                        "settlement_contract_version": int(
+                            row["settlement_contract_version"]
+                        ),
                         "session_id": str(row["session_id"]),
                         "session_revision": int(row["session_revision"]),
                         "attempt_references": loads_strict_json(
@@ -9128,18 +21247,135 @@ class WorkspaceStore:
                         "release_conversion": loads_strict_json_object(
                             str(row["release_conversion_json"])
                         ),
+                        "attempt_chain_sha256": row["attempt_chain_sha256"],
+                        "final_attempt_id": row["final_attempt_id"],
+                        "allocation_id": row["allocation_id"],
+                        "disposition_head_id": row["disposition_head_id"],
+                        "disposition_head_sha256": row[
+                            "disposition_head_sha256"
+                        ],
+                        "charge_basis_sha256": row["charge_basis_sha256"],
+                        "release_conversion_sha256": row[
+                            "release_conversion_sha256"
+                        ],
                         "evidence_binding_id": row["evidence_binding_id"],
                         "command_id": str(row["command_id"]),
                     }
+                    current_settlement = settlement[
+                        "settlement_contract_version"
+                    ] == 7
+                    if current_settlement:
+                        mission_bundle, _mission_digest = (
+                            _load_current_mission_bundle_snapshot(
+                                connection,
+                                project_id=self.project_id,
+                            )
+                        )
+                        mission_sessions = [
+                            item
+                            for item in mission_bundle.document["sessions"]
+                            if item["session_id"] == session_id
+                        ]
+                        reservation_rows = tuple(
+                            connection.execute(
+                                "SELECT reservation_id, lifecycle FROM reservation "
+                                "WHERE session_id = ? ORDER BY reservation_id",
+                                (session_id,),
+                            )
+                        )
+                        if (
+                            len(mission_sessions) != 1
+                            or not dispositions
+                            or settlement["attempt_references"]
+                            != list(mission_sessions[0]["attempt_refs"])
+                            or settlement["attempt_chain_sha256"]
+                            != mission_sessions[0]["execution_chain_sha256"]
+                            or settlement["final_attempt_id"] != attempt_id
+                            or settlement["allocation_id"]
+                            != prepared_binding.allocation_id
+                            or settlement["disposition_head_id"]
+                            != dispositions[-1]["disposition_id"]
+                            or settlement["disposition_head_sha256"]
+                            != dispositions[-1]["disposition_sha256"]
+                            or settlement["charge_basis_sha256"]
+                            != _digest(
+                                canonical_json_bytes(settlement["charge_basis"])
+                            )
+                            or settlement["release_conversion_sha256"]
+                            != _digest(
+                                canonical_json_bytes(
+                                    settlement["release_conversion"]
+                                )
+                            )
+                            or any(
+                                item["lifecycle"] != "settled"
+                                for item in reservation_rows
+                            )
+                            or {str(item["reservation_id"]) for item in reservation_rows}
+                            != {
+                                str(item["reservation_id"])
+                                for item in mission_bundle.document["reservations"]
+                                if item["session_id"] == session_id
+                            }
+                        ):
+                            raise WorkspaceIntegrityError(
+                                "current Session settlement accounting is stale or incomplete"
+                            )
+                    elif settlement["settlement_contract_version"] != 1:
+                        raise WorkspaceIntegrityError(
+                            "Mission settlement contract version is unsupported"
+                        )
                     if (
                         evidence_binding is None
                         or settlement["evidence_binding_id"]
                         != evidence_binding["binding_id"]
-                        or settlement["attempt_references"] != [attempt_id]
+                        or (
+                            not current_settlement
+                            and settlement["attempt_references"] != [attempt_id]
+                        )
                     ):
                         raise WorkspaceIntegrityError(
                             "Mission settlement is not bound to ordinary Attempt Evidence"
                         )
+                persisted_result = None
+                if current_settlement:
+                    assert evidence_binding is not None
+                    assert settlement is not None
+                    bound_receipts = [
+                        item
+                        for item in result_receipts
+                        if item["receipt_id"]
+                        == evidence_binding["result_receipt_id"]
+                        and item["envelope_digest"]
+                        == evidence_binding["result_digest"]
+                    ]
+                    if len(bound_receipts) != 1 or not dispositions:
+                        raise WorkspaceIntegrityError(
+                            "current persisted result is not uniquely Evidence- and disposition-bound"
+                        )
+                    persisted_result = _issue_persisted_attempt_result_store_record(
+                        project_id=self.project_id,
+                        project_commit=int(metadata["current_project_commit"]),
+                        root_digest=str(metadata["current_root_digest"]),
+                        session_id=session_id,
+                        session_revision=int(intent["session_revision"]),
+                        attempt_id=str(prepared_binding.attempt_id),
+                        intent_id=str(intent["intent_id"]),
+                        intent_digest=str(intent["envelope_digest"]),
+                        result_receipt_id=str(bound_receipts[0]["receipt_id"]),
+                        result_digest=str(bound_receipts[0]["envelope_digest"]),
+                        document=bound_receipts[0]["envelope"],
+                        evidence_binding_id=str(evidence_binding["binding_id"]),
+                        evidence_binding_digest=_digest(
+                            canonical_json_bytes(evidence_binding)
+                        ),
+                        disposition_id=str(dispositions[-1]["disposition_id"]),
+                        disposition_digest=str(
+                            dispositions[-1]["disposition_sha256"]
+                        ),
+                        settlement_id=str(settlement["settlement_id"]),
+                        settlement_digest=_digest(canonical_json_bytes(settlement)),
+                    )
                 return MissionAttemptStoreSnapshot(
                     project_id=self.project_id,
                     project_commit=int(metadata["current_project_commit"]),
@@ -9150,7 +21386,9 @@ class WorkspaceStore:
                     result_receipts=tuple(result_receipts),
                     attempt_reference=attempt_reference,
                     evidence_binding=evidence_binding,
+                    dispositions=tuple(dispositions),
                     settlement=settlement,
+                    persisted_result=persisted_result,
                 )
             finally:
                 if connection.in_transaction:
@@ -9164,6 +21402,31 @@ class WorkspaceStore:
             )
             row = self._metadata(connection)
         return MappingProxyType(dict(row))
+
+    def read_canonical_authority_binding(
+        self,
+    ) -> WorkspaceCanonicalAuthorityBinding:
+        """Issue the exact current Store canonical-authority precondition."""
+
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                metadata = self._metadata(connection)
+                authority = loads_strict_json_object(
+                    str(metadata["canonical_authority_json"])
+                )
+                binding = _issue_workspace_canonical_authority_binding(
+                    project_id=str(metadata["project_id"]),
+                    root_identity=self.paths.root_identity,
+                    project_commit=int(metadata["current_project_commit"]),
+                    root_digest=str(metadata["current_root_digest"]),
+                    authority_document=authority,
+                    authority_digest=str(metadata["canonical_authority_digest"]),
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+        return binding
 
     def read_card11_workspace_snapshot(self) -> Card11WorkspaceSnapshot:
         """Issue the sole atomic Card11 store readback.
@@ -9345,6 +21608,3026 @@ class WorkspaceStore:
         snapshot.verify_issued()
         return snapshot
 
+    def read_mission_runtime_snapshot(self) -> MissionRuntimeStoreSnapshot:
+        """Issue one pinned current Mission bundle plus its control projection."""
+
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                metadata = self._metadata(connection)
+                if str(metadata["operating_mode"]) != "mission_runtime":
+                    raise WorkspaceIntegrityError(
+                        "Mission runtime snapshots require mission_runtime mode"
+                    )
+                _reject_nonterminal_canonical_transaction(
+                    connection,
+                    operation="Mission runtime snapshot",
+                )
+                writer_epoch_high_watermark = int(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                    ).fetchone()[0]
+                )
+                mission_bundle, mission_bundle_sha256 = (
+                    _load_current_mission_bundle_snapshot(
+                        connection,
+                        project_id=self.project_id,
+                    )
+                )
+                current_authorization_resource_usage = (
+                    _current_authorization_resource_usage_from_store(
+                        connection,
+                        mission_bundle,
+                    )
+                )
+                source_document = _research_control_source_document(
+                    self,
+                    connection,
+                    metadata=metadata,
+                    mission_bundle=mission_bundle,
+                )
+                canonical_authority = loads_strict_json_object(
+                    str(metadata["canonical_authority_json"])
+                )
+                canonical_state_sha256 = canonical_authority.get(
+                    "canonical_state_sha256"
+                )
+                if not isinstance(canonical_state_sha256, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", canonical_state_sha256
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Mission runtime canonical authority has no state digest"
+                    )
+                records = _mission_source_records(mission_bundle)
+                head_revisions: list[tuple[str, int]] = []
+                current_head_keys: set[str] = set()
+                for kind, (_revision_table, head_table) in _REVISION_TABLES.items():
+                    for row in connection.execute(
+                        f"SELECT object_id, revision FROM {head_table} "
+                        "ORDER BY object_id"
+                    ):
+                        object_key = TypedWorkspaceId(
+                            kind, str(row["object_id"])
+                        ).key
+                        current_head_keys.add(object_key)
+                        head_revisions.append((object_key, int(row["revision"])))
+                if current_head_keys != set(records):
+                    raise WorkspaceIntegrityError(
+                        "Mission runtime snapshot does not match the complete head set"
+                    )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+        source_sha256 = _digest(canonical_json_bytes(source_document))
+        bound = bind_research_control_source_snapshot(
+            source_document,
+            expected_digest_sha256=source_sha256,
+        )
+        if not bound.ok or bound.value is None:
+            assert bound.failure is not None
+            raise WorkspaceIntegrityError(
+                "research-control source validation failed: "
+                f"{bound.failure.location}: {bound.failure.message}"
+            )
+        derived = derive_research_control(bound.value)
+        if not derived.ok or derived.value is None:
+            assert derived.failure is not None
+            raise WorkspaceIntegrityError(
+                "research-control projection failed: "
+                f"{derived.failure.location}: {derived.failure.message}"
+            )
+        control = _issue_research_control_store_snapshot(
+            project_id=str(metadata["project_id"]),
+            project_commit=int(metadata["current_project_commit"]),
+            root_digest=str(metadata["current_root_digest"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            current_writer_epoch=(
+                int(metadata["current_writer_epoch"])
+                if metadata["current_writer_epoch"] is not None
+                else None
+            ),
+            writer_epoch_high_watermark=writer_epoch_high_watermark,
+            mission_bundle_sha256=mission_bundle_sha256,
+            current_authorization_resource_usage=(
+                current_authorization_resource_usage
+            ),
+            source_snapshot=bound.value,
+            projection=derived.value,
+            adapter_state=str(source_document["launch_control"]["adapter_state"]),
+        )
+        return _issue_mission_runtime_store_snapshot(
+            project_id=control.project_id,
+            root_identity=self.paths.root_identity,
+            project_commit=control.project_commit,
+            root_digest=control.root_digest,
+            canonical_authority_digest=control.canonical_authority_digest,
+            canonical_state_sha256=canonical_state_sha256,
+            current_writer_epoch=control.current_writer_epoch,
+            writer_epoch_high_watermark=control.writer_epoch_high_watermark,
+            mission_bundle=mission_bundle,
+            mission_head_revisions=tuple(sorted(head_revisions)),
+            research_control=control,
+        )
+
+    def _context_evidence_material_from_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        cas: EvidenceCAS,
+        metadata: sqlite3.Row,
+        evidence_id: str,
+        revision: int,
+        payload_digest: str,
+        is_current_head: bool,
+        reachability: Sequence[Mapping[str, Any]],
+        selected_blob_sha256s: frozenset[str],
+        supported_media_types: frozenset[str],
+        supported_encodings: frozenset[str],
+        binary_encoding_supported: bool,
+        staged_input_supported: bool,
+        is_required: bool,
+    ) -> Mapping[str, Any] | None:
+        from .context_catalog import context_attachment_logical_name
+
+        """Reconstruct one exact Evidence revision from its own-root closure."""
+
+        row = connection.execute(
+            "SELECT * FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+            (evidence_id, revision),
+        ).fetchone()
+        head = connection.execute(
+            "SELECT revision, payload_digest FROM evidence_item_head WHERE evidence_id = ?",
+            (evidence_id,),
+        ).fetchone()
+        if (
+            row is None
+            or str(row["payload_digest"]) != payload_digest
+            or str(row["availability_state"]) != "verified_available"
+            or str(row["canonical_effect"]) != "none"
+        ):
+            raise WorkspaceIntegrityError(
+                "Context source Evidence revision is absent, stale, or unavailable"
+            )
+        if is_current_head and (
+            head is None
+            or int(head["revision"]) != revision
+            or str(head["payload_digest"]) != payload_digest
+        ):
+            raise WorkspaceIntegrityError("Context source Evidence head is stale")
+        if not is_current_head and head is not None and int(head["revision"]) == revision:
+            raise WorkspaceIntegrityError("historical Evidence is also marked current")
+
+        own_closures: list[ClosureManifest] = []
+        for closure_row in connection.execute(
+            "SELECT contract_json FROM closure_manifest ORDER BY closure_id"
+        ):
+            manifest = closure_manifest_from_payload(
+                loads_strict_json_object(str(closure_row["contract_json"]))
+            )
+            root = manifest.root
+            if (
+                root.relation == "evidence"
+                and root.target_kind == "evidence"
+                and root.target_id == evidence_id
+                and root.target_revision == revision
+            ):
+                own_closures.append(manifest)
+        if len(own_closures) != 1:
+            raise WorkspaceIntegrityError(
+                "each cataloged Evidence revision requires exactly one own-root closure"
+            )
+        closure = self._load_verified_closure_bundle_from_connection(
+            connection,
+            cas=cas,
+            closure_id=own_closures[0].closure_id,
+            metadata=metadata,
+        )
+        closure.verify_issued()
+        evidence_members = [
+            member
+            for member in closure.manifest.members
+            if member.kind == "evidence"
+            and member.member_id == evidence_id
+            and member.revision == revision
+        ]
+        if (
+            len(evidence_members) != 1
+            or evidence_members[0].payload_sha256 != payload_digest
+        ):
+            raise WorkspaceIntegrityError(
+                "own-root closure does not contain its exact Evidence head"
+            )
+
+        blob_rows = list(
+            connection.execute(
+                "SELECT eb.ordinal, eb.role, eb.blob_sha256, b.byte_length, "
+                "b.media_type, b.encoding FROM evidence_blob eb JOIN blob b "
+                "ON b.sha256 = eb.blob_sha256 WHERE eb.evidence_id = ? "
+                "AND eb.evidence_revision = ? ORDER BY eb.ordinal",
+                (evidence_id, revision),
+            )
+        )
+        if [int(item["ordinal"]) for item in blob_rows] != list(
+            range(len(blob_rows))
+        ):
+            raise WorkspaceIntegrityError(
+                "Context source Evidence Blob order is not complete and contiguous"
+            )
+        expected_blob_ids = {
+            reference.target_id
+            for reference in evidence_members[0].references
+            if reference.relation == "blob" and reference.target_kind == "blob"
+        }
+        if (
+            not blob_rows
+            or {str(item["blob_sha256"]) for item in blob_rows}
+            != expected_blob_ids
+            or not expected_blob_ids.issubset(closure.blob_records)
+        ):
+            raise WorkspaceIntegrityError(
+                "Context source Evidence Blob inventory differs from its closure"
+            )
+
+        def json_value(column: str) -> Any:
+            return loads_strict_json(str(row[column]))
+
+        payload = _evidence_revision_payload_from_values(
+            {
+                "evidence_id": evidence_id,
+                "revision": revision,
+                "subtype": str(row["subtype"]),
+                "subject_json": json_value("subject_json"),
+                "exact_scope_json": json_value("exact_scope_json"),
+                "rigor": str(row["rigor"]),
+                "limitations_json": json_value("limitations_json"),
+                "non_inferences_json": json_value("non_inferences_json"),
+                "security_json": json_value("security_json"),
+                "retention_json": json_value("retention_json"),
+                "availability_state": str(row["availability_state"]),
+            },
+            [
+                (
+                    int(item["ordinal"]),
+                    str(item["role"]),
+                    str(item["blob_sha256"]),
+                )
+                for item in blob_rows
+            ],
+        )
+        if canonical_payload(payload).sha256 != payload_digest:
+            raise WorkspaceIntegrityError(
+                "Context source Evidence payload does not match its durable digest"
+            )
+
+        relations = [
+            {
+                "relation_id": str(item["relation_id"]),
+                "source_evidence_id": str(item["source_evidence_id"]),
+                "source_revision": int(item["source_revision"]),
+                "target_evidence_id": str(item["target_evidence_id"]),
+                "target_revision": int(item["target_revision"]),
+                "relation_kind": str(item["relation_kind"]),
+                "scope": loads_strict_json(str(item["scope_json"])),
+            }
+            for item in connection.execute(
+                "SELECT * FROM evidence_relation WHERE "
+                "(source_evidence_id = ? AND source_revision = ?) OR "
+                "(target_evidence_id = ? AND target_revision = ?) "
+                "ORDER BY relation_id",
+                (evidence_id, revision, evidence_id, revision),
+            )
+        ]
+        provenance = [
+            {
+                "provenance_id": str(item["provenance_id"]),
+                "evidence_id": evidence_id,
+                "evidence_revision": revision,
+                "origin": loads_strict_json(str(item["origin_json"])),
+                "activity": loads_strict_json(str(item["activity_json"])),
+                "agent": loads_strict_json(str(item["agent_json"])),
+                "tool": loads_strict_json(str(item["tool_json"])),
+                "input": loads_strict_json(str(item["input_json"])),
+                "transformation": loads_strict_json(
+                    str(item["transformation_json"])
+                ),
+                "custody": loads_strict_json(str(item["custody_json"])),
+            }
+            for item in connection.execute(
+                "SELECT * FROM provenance_event WHERE evidence_id = ? "
+                "AND evidence_revision = ? ORDER BY provenance_id",
+                (evidence_id, revision),
+            )
+        ]
+        disclosures = [
+            {
+                "disclosure_id": str(item["disclosure_id"]),
+                "evidence_id": evidence_id,
+                "evidence_revision": revision,
+                "model": loads_strict_json(str(item["model_json"])),
+                "exposure": loads_strict_json(str(item["exposure_json"])),
+                "method": loads_strict_json(str(item["method_json"])),
+                "sources": loads_strict_json(str(item["sources_json"])),
+                "implementation": loads_strict_json(
+                    str(item["implementation_json"])
+                ),
+                "environment": loads_strict_json(
+                    str(item["environment_json"])
+                ),
+                "correlation": loads_strict_json(
+                    str(item["correlation_json"])
+                ),
+            }
+            for item in connection.execute(
+                "SELECT * FROM independence_disclosure WHERE evidence_id = ? "
+                "AND evidence_revision = ? ORDER BY disclosure_id",
+                (evidence_id, revision),
+            )
+        ]
+        semantic_blob_digests = {
+            str(item["blob_sha256"])
+            for item in blob_rows
+            if payload["subtype"] != "research_attempt_result"
+            or str(item["role"]).endswith(".final_message")
+            or str(item["role"]) == "final_message"
+        }
+        if payload["subtype"] == "research_attempt_result" and not (
+            semantic_blob_digests
+        ):
+            raise WorkspaceIntegrityError(
+                "research Attempt Evidence has no semantic final_message Blob"
+            )
+        materialized_blob_digests = semantic_blob_digests | set(
+            selected_blob_sha256s
+        )
+        blobs: list[dict[str, Any]] = []
+        for item in blob_rows:
+            digest = str(item["blob_sha256"])
+            record = closure.blob_records[digest]
+            encoding = str(item["encoding"]) if item["encoding"] is not None else None
+            if (
+                record.length != int(item["byte_length"])
+                or record.media_type != str(item["media_type"])
+                or record.encoding != encoding
+            ):
+                raise WorkspaceIntegrityError(
+                    "Context source Blob metadata differs from its verified closure"
+                )
+            path = cas.path_for_digest(digest)
+            try:
+                raw = path.read_bytes()
+            except OSError as exc:
+                raise WorkspaceIntegrityError(
+                    "Context source CAS bytes are unreadable"
+                ) from exc
+            if len(raw) != record.length or hashlib.sha256(raw).hexdigest() != digest:
+                raise WorkspaceIntegrityError(
+                    "Context source CAS bytes changed after closure verification"
+                )
+            media_type = record.media_type.casefold()
+            inline_utf8: str | None = None
+            attachment: Mapping[str, Any] | None = None
+            materialize = digest in materialized_blob_digests
+            delivery_mode = _context_blob_delivery_mode(
+                media_type=record.media_type,
+                encoding=record.encoding,
+                supported_media_types=supported_media_types,
+                supported_encodings=supported_encodings,
+                binary_encoding_supported=binary_encoding_supported,
+                staged_input_supported=staged_input_supported,
+            )
+            if materialize and delivery_mode is None:
+                if is_required:
+                    raise WorkspaceIntegrityError(
+                        "required Context Evidence is outside the exact provider input policy"
+                    )
+                return None
+            if materialize and delivery_mode == "inline":
+                try:
+                    inline_utf8 = raw.decode("utf-8", errors="strict")
+                except UnicodeDecodeError as exc:
+                    raise WorkspaceIntegrityError(
+                        "text-classified Context Blob is not strict UTF-8"
+                    ) from exc
+                if inline_utf8.encode("utf-8") != raw:
+                    raise WorkspaceIntegrityError(
+                        "Context Blob does not round-trip exact UTF-8 bytes"
+                    )
+                if media_type == "application/json":
+                    try:
+                        loads_strict_json(raw)
+                    except (TypeError, ValueError, UnicodeError) as exc:
+                        raise WorkspaceIntegrityError(
+                            "JSON-classified Context Blob is not strict JSON"
+                        ) from exc
+                elif media_type == "application/x-ndjson":
+                    try:
+                        lines = raw.splitlines()
+                        if not lines:
+                            raise ValueError("NDJSON is empty")
+                        for line in lines:
+                            if not line:
+                                raise ValueError("NDJSON has an empty row")
+                            loads_strict_json(line)
+                    except (TypeError, ValueError, UnicodeError) as exc:
+                        raise WorkspaceIntegrityError(
+                            "NDJSON-classified Context Blob is not strict NDJSON"
+                        ) from exc
+            elif materialize:
+                attachment = {
+                    "logical_name": context_attachment_logical_name(record.sha256)
+                }
+            blobs.append(
+                {
+                    "role": str(item["role"]),
+                    "ordinal": int(item["ordinal"]),
+                    "sha256": digest,
+                    "byte_length": record.length,
+                    "media_type": record.media_type,
+                    "encoding": record.encoding,
+                    "inline_utf8": inline_utf8,
+                    "attachment": attachment,
+                }
+            )
+
+        material_document = {
+            "evidence_id": evidence_id,
+            "revision": revision,
+            "payload": payload,
+            "payload_sha256": payload_digest,
+            "closure_id": closure.manifest.closure_id,
+            "closure_digest": closure.manifest.manifest_sha256,
+            "blobs": blobs,
+            "relations": relations,
+            "provenance": provenance,
+            "independence_disclosures": disclosures,
+            "is_current_head": is_current_head,
+            "reachability": [deep_thaw(item) for item in reachability],
+        }
+        return deep_freeze(material_document)
+
+    def _context_candidate_material_from_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        candidate_id: str,
+        revision: int,
+        payload_digest: str,
+        is_current_head: bool,
+        reachability: Sequence[Mapping[str, Any]],
+    ) -> Mapping[str, Any]:
+        """Reconstruct one exact current or reachable Candidate revision."""
+
+        row = connection.execute(
+            "SELECT payload_json, payload_digest FROM candidate_revision "
+            "WHERE object_id = ? AND revision = ?",
+            (candidate_id, revision),
+        ).fetchone()
+        head = connection.execute(
+            "SELECT revision FROM candidate_head WHERE object_id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if row is None or str(row["payload_digest"]) != payload_digest:
+            raise WorkspaceIntegrityError(
+                "Context source Candidate revision is absent or stale"
+            )
+        payload = loads_strict_json_object(str(row["payload_json"]))
+        if (
+            payload.get("candidate_id") != candidate_id
+            or payload.get("revision") != revision
+            or payload.get("canonical_effect") != "none"
+            or canonical_payload(payload).sha256 != payload_digest
+        ):
+            raise WorkspaceIntegrityError(
+                "Context source Candidate payload differs from durable truth"
+            )
+        if is_current_head and (head is None or int(head["revision"]) != revision):
+            raise WorkspaceIntegrityError("Context source Candidate head is stale")
+        if not is_current_head and head is not None and int(head["revision"]) == revision:
+            raise WorkspaceIntegrityError("historical Candidate is also marked current")
+        return deep_freeze(
+            {
+                "candidate_id": candidate_id,
+                "revision": revision,
+                "payload": payload,
+                "payload_sha256": payload_digest,
+                "is_current_head": is_current_head,
+                "reachability": [deep_thaw(item) for item in reachability],
+            }
+        )
+
+    def read_context_source_snapshot(
+        self,
+        *,
+        snapshot: MissionRuntimeStoreSnapshot,
+        canonical_snapshot: object,
+        projections: object,
+        semantic_contract: object,
+        provider_input_capability: object,
+        principal_id: str,
+        execution_policy_requirements: Mapping[str, str],
+        topology: str,
+        session_id: str,
+        strategy_id: str | None = None,
+        mission_id: str | None = None,
+        program_revision: str | None = None,
+        support_function: str | None = None,
+        exact_question: str | None = None,
+        input_references: Sequence[Mapping[str, Any]] = (),
+        resolution_requirement_ref: Mapping[str, Any] | None = None,
+        requested_max_utf8_bytes: int | None = None,
+        requested_max_references: int | None = None,
+        requested_max_attachment_count: int | None = None,
+        requested_max_attachment_bytes: int | None = None,
+        assignment_kind: str = "formal_session",
+        executive_authority: object | None = None,
+        delegation_function: str | None = None,
+        delegation_role: str | None = None,
+    ) -> object:
+        """Read one exhaustive, policy-authorized live Context source atomically.
+
+        ``formal_session`` preserves the Workstation provider route.
+        ``native_delegation`` uses the same Store enumeration while issuing no
+        Session or Attempt identity.
+        """
+
+        from .context_catalog import (
+            _issue_context_source_snapshot_from_store_source,
+            _issue_store_context_execution_policy,
+            _issue_store_native_context_execution_policy,
+            issue_context_assignment,
+            issue_native_delegation_context_assignment,
+        )
+        from .mission_semantic_output import SemanticOutputContract
+        from .research_model import CanonicalStateSnapshot, ProjectionBundle
+
+        if type(snapshot) is not MissionRuntimeStoreSnapshot:
+            raise TypeError("Context issuance requires a Store Mission snapshot")
+        snapshot.verify_issued()
+        if snapshot.root_identity != self.paths.root_identity:
+            raise WorkspaceIntegrityError(
+                "Context source snapshot belongs to another workspace root"
+            )
+        if type(canonical_snapshot) is not CanonicalStateSnapshot:
+            raise TypeError("Context issuance requires an exact canonical snapshot")
+        if type(projections) is not ProjectionBundle:
+            raise TypeError("Context issuance requires exact autonomous projections")
+        if type(semantic_contract) is not SemanticOutputContract:
+            raise TypeError("Context issuance requires an exact semantic contract")
+
+        cas = EvidenceCAS(self.paths)
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                metadata = self._metadata(connection)
+                if str(metadata["operating_mode"]) != "mission_runtime":
+                    raise WorkspaceIntegrityError(
+                        "Context source issuance requires mission_runtime mode"
+                    )
+                _reject_nonterminal_canonical_transaction(
+                    connection,
+                    operation="Context source issuance",
+                )
+                mission_bundle, mission_digest = _load_current_mission_bundle_snapshot(
+                    connection,
+                    project_id=self.project_id,
+                )
+                source_document = _research_control_source_document(
+                    self,
+                    connection,
+                    metadata=metadata,
+                    mission_bundle=mission_bundle,
+                )
+                writer_high_watermark = int(
+                    connection.execute(
+                        "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                    ).fetchone()[0]
+                )
+                head_revisions = tuple(
+                    sorted(
+                        (
+                            TypedWorkspaceId(kind, str(row["object_id"])).key,
+                            int(row["revision"]),
+                        )
+                        for kind, (_revision_table, head_table) in _REVISION_TABLES.items()
+                        for row in connection.execute(
+                            f"SELECT object_id, revision FROM {head_table}"
+                        )
+                    )
+                )
+                canonical_authority = loads_strict_json_object(
+                    str(metadata["canonical_authority_json"])
+                )
+                if (
+                    int(metadata["current_project_commit"])
+                    != snapshot.project_commit
+                    or str(metadata["current_root_digest"]) != snapshot.root_digest
+                    or str(metadata["canonical_authority_digest"])
+                    != snapshot.canonical_authority_digest
+                    or (
+                        int(metadata["current_writer_epoch"])
+                        if metadata["current_writer_epoch"] is not None
+                        else None
+                    )
+                    != snapshot.current_writer_epoch
+                    or writer_high_watermark != snapshot.writer_epoch_high_watermark
+                    or mission_digest != snapshot.mission_bundle.digest_sha256
+                    or canonical_json_bytes(mission_bundle.document)
+                    != canonical_json_bytes(snapshot.mission_bundle.document)
+                    or head_revisions != snapshot.mission_head_revisions
+                    or canonical_json_bytes(source_document)
+                    != canonical_json_bytes(
+                        snapshot.research_control.source_snapshot.document
+                    )
+                    or canonical_authority.get("canonical_state_sha256")
+                    != snapshot.canonical_state_sha256
+                    or canonical_snapshot.authority_vector.canonical_state_sha256
+                    != snapshot.canonical_state_sha256
+                ):
+                    raise StaleCommandError(
+                        "Context source owners changed after snapshot issuance"
+                    )
+
+                if assignment_kind == "native_delegation":
+                    from .mission_executive import ExecutiveEpochAuthority
+
+                    if type(executive_authority) is not ExecutiveEpochAuthority:
+                        raise TypeError(
+                            "native Context issuance requires ExecutiveEpochAuthority"
+                        )
+                    executive_authority.verify_issued()
+                    selected_missions = [
+                        item
+                        for item in mission_bundle.document["missions"]
+                        if item["mission_id"] == executive_authority.mission_id
+                    ]
+                elif assignment_kind != "formal_session":
+                    raise ValueError(
+                        "Context assignment_kind must be formal_session or native_delegation"
+                    )
+                elif topology == "branch_work":
+                    selected_strategies = [
+                        item
+                        for item in mission_bundle.document["strategies"]
+                        if item["strategy_id"] == strategy_id
+                    ]
+                    selected_missions = [
+                        item
+                        for item in mission_bundle.document["missions"]
+                        if len(selected_strategies) == 1
+                        and item["mission_id"] == selected_strategies[0]["mission_id"]
+                    ]
+                elif topology == "mission_support":
+                    selected_missions = [
+                        item
+                        for item in mission_bundle.document["missions"]
+                        if item["mission_id"] == mission_id
+                    ]
+                else:
+                    raise ValueError("Context topology must be branch_work or mission_support")
+                if len(selected_missions) != 1:
+                    raise WorkspaceIntegrityError(
+                        "Context assignment Mission is absent from current Store truth"
+                    )
+                selected_mission = selected_missions[0]
+                selected_authorizations = [
+                    item
+                    for item in mission_bundle.document["authorizations"]
+                    if item["authorization_id"]
+                    == selected_mission["authorization_id"]
+                ]
+                if len(selected_authorizations) != 1:
+                    raise WorkspaceIntegrityError(
+                        "Context execution authorization is absent from current Mission truth"
+                    )
+                selected_authorization = selected_authorizations[0]
+                if assignment_kind == "native_delegation":
+                    execution_policy = _issue_store_native_context_execution_policy(
+                        mission_authorization=selected_authorization,
+                        authority=executive_authority,
+                        execution_policy_requirements=execution_policy_requirements,
+                    )
+                else:
+                    execution_policy = _issue_store_context_execution_policy(
+                        mission_authorization=selected_authorization,
+                        provider_input_capability=provider_input_capability,
+                        principal_id=principal_id,
+                        execution_policy_requirements=execution_policy_requirements,
+                    )
+                policy_document = execution_policy.document
+                if assignment_kind == "native_delegation":
+                    assigned = issue_native_delegation_context_assignment(
+                        mission_bundle,
+                        semantic_contract,
+                        execution_policy,
+                        executive_authority,
+                        store=self,
+                        cas=cas,
+                        delegation_id=session_id,
+                        delegation_function=delegation_function,
+                        exact_question=exact_question,
+                        role=delegation_role,
+                        input_references=input_references,
+                        resolution_requirement_ref=resolution_requirement_ref,
+                    )
+                else:
+                    assigned = issue_context_assignment(
+                        mission_bundle,
+                        semantic_contract,
+                        execution_policy,
+                        topology=topology,
+                        session_id=session_id,
+                        strategy_id=strategy_id,
+                        mission_id=mission_id,
+                        program_revision=program_revision,
+                        support_function=support_function,
+                        exact_question=exact_question,
+                        input_references=input_references,
+                        resolution_requirement_ref=resolution_requirement_ref,
+                    )
+                if not assigned.ok or assigned.value is None:
+                    assert assigned.failure is not None
+                    raise WorkspaceIntegrityError(
+                        f"Context assignment derivation failed: {assigned.failure.message}"
+                    )
+                assignment = assigned.value
+
+                provider_delivery_caps = (
+                    {
+                        "max_references": int(
+                            selected_authorization["resource_ceilings"][
+                                "context_references"
+                            ]
+                        ),
+                        "max_attachment_count": int(
+                            selected_authorization["resource_ceilings"][
+                                "context_attachment_count"
+                            ]
+                        ),
+                        "max_attachment_bytes": int(
+                            selected_authorization["resource_ceilings"][
+                                "context_attachment_bytes"
+                            ]
+                        ),
+                    }
+                    if assignment_kind == "native_delegation"
+                    else {
+                        "max_references": int(
+                            selected_authorization["resource_ceilings"][
+                                "context_references"
+                            ]
+                        ),
+                        "max_attachment_count": int(
+                            provider_input_capability.max_attachment_count
+                        ),
+                        "max_attachment_bytes": int(
+                            provider_input_capability.max_attachment_bytes
+                        ),
+                    }
+                )
+                system_caps = {
+                    "max_utf8_bytes": 8 * 1024 * 1024,
+                    "max_references": 50_000,
+                    "max_attachment_count": 128,
+                    "max_attachment_bytes": 128 * 1024 * 1024,
+                }
+                mission_context_caps = {
+                    "max_utf8_bytes": int(
+                        selected_authorization["resource_ceilings"][
+                            "context_utf8_bytes"
+                        ]
+                    ),
+                    "max_references": int(
+                        selected_authorization["resource_ceilings"][
+                            "context_references"
+                        ]
+                    ),
+                    "max_attachment_count": int(
+                        selected_authorization["resource_ceilings"][
+                            "context_attachment_count"
+                        ]
+                    ),
+                    "max_attachment_bytes": int(
+                        selected_authorization["resource_ceilings"][
+                            "context_attachment_bytes"
+                        ]
+                    ),
+                }
+                requested_caps = {
+                    "max_utf8_bytes": requested_max_utf8_bytes,
+                    "max_references": requested_max_references,
+                    "max_attachment_count": requested_max_attachment_count,
+                    "max_attachment_bytes": requested_max_attachment_bytes,
+                }
+                effective_caps: dict[str, int] = {}
+                for name in system_caps:
+                    ceiling_sources = [
+                        system_caps[name],
+                        mission_context_caps[name],
+                    ]
+                    if name != "max_utf8_bytes":
+                        ceiling_sources.append(provider_delivery_caps[name])
+                    ceiling = min(ceiling_sources)
+                    minimum = (
+                        0
+                        if name in {"max_attachment_count", "max_attachment_bytes"}
+                        else 1
+                    )
+                    if ceiling < minimum:
+                        raise WorkspaceIntegrityError(
+                            f"effective Context {name} ceiling is invalid"
+                        )
+                    requested = requested_caps[name]
+                    if requested is None:
+                        effective_caps[name] = ceiling
+                    elif (
+                        isinstance(requested, bool)
+                        or not isinstance(requested, int)
+                        or requested < minimum
+                        or requested > ceiling
+                    ):
+                        raise ValueError(
+                            f"requested {name} must be a valid narrowing of the Store ceiling"
+                        )
+                    else:
+                        effective_caps[name] = requested
+
+                candidate_rows: dict[
+                    tuple[str, int], tuple[str, Mapping[str, Any]]
+                ] = {}
+                for item in connection.execute(
+                    "SELECT object_id, revision, payload_json, payload_digest "
+                    "FROM candidate_revision ORDER BY object_id, revision"
+                ):
+                    payload = loads_strict_json_object(str(item["payload_json"]))
+                    digest = str(item["payload_digest"])
+                    if canonical_payload(payload).sha256 != digest:
+                        raise WorkspaceIntegrityError(
+                            "Context Candidate inventory contains stale bytes"
+                        )
+                    candidate_rows[(str(item["object_id"]), int(item["revision"]))] = (
+                        digest,
+                        payload,
+                    )
+                candidate_heads = {
+                    (str(item["object_id"]), int(item["revision"]))
+                    for item in connection.execute(
+                        "SELECT object_id, revision FROM candidate_head ORDER BY object_id"
+                    )
+                }
+                mission_candidate_heads = {
+                    (str(item["candidate_id"]), int(item["revision"]))
+                    for item in mission_bundle.document["candidates"]
+                }
+                if candidate_heads != mission_candidate_heads:
+                    raise WorkspaceIntegrityError(
+                        "Store Candidate heads differ from current Mission Candidate heads"
+                    )
+
+                evidence_rows: dict[
+                    tuple[str, int], tuple[str, Mapping[str, Any]]
+                ] = {}
+                for item in connection.execute(
+                    "SELECT * FROM evidence_item_revision ORDER BY evidence_id, revision"
+                ):
+                    payload = _evidence_revision_payload_from_values(
+                        {
+                            "evidence_id": str(item["evidence_id"]),
+                            "revision": int(item["revision"]),
+                            "subtype": str(item["subtype"]),
+                            "subject_json": loads_strict_json(
+                                str(item["subject_json"])
+                            ),
+                            "exact_scope_json": loads_strict_json(
+                                str(item["exact_scope_json"])
+                            ),
+                            "rigor": str(item["rigor"]),
+                            "limitations_json": loads_strict_json(
+                                str(item["limitations_json"])
+                            ),
+                            "non_inferences_json": loads_strict_json(
+                                str(item["non_inferences_json"])
+                            ),
+                            "security_json": loads_strict_json(
+                                str(item["security_json"])
+                            ),
+                            "retention_json": loads_strict_json(
+                                str(item["retention_json"])
+                            ),
+                            "availability_state": str(item["availability_state"]),
+                        },
+                        [
+                            (
+                                int(blob["ordinal"]),
+                                str(blob["role"]),
+                                str(blob["blob_sha256"]),
+                            )
+                            for blob in connection.execute(
+                                "SELECT ordinal, role, blob_sha256 FROM evidence_blob "
+                                "WHERE evidence_id = ? AND evidence_revision = ? "
+                                "ORDER BY ordinal",
+                                (str(item["evidence_id"]), int(item["revision"])),
+                            )
+                        ],
+                    )
+                    digest = str(item["payload_digest"])
+                    if canonical_payload(payload).sha256 != digest:
+                        raise WorkspaceIntegrityError(
+                            "Context Evidence inventory contains stale bytes"
+                        )
+                    evidence_rows[
+                        (str(item["evidence_id"]), int(item["revision"]))
+                    ] = (digest, payload)
+                evidence_heads = {
+                    (str(item["evidence_id"]), int(item["revision"]))
+                    for item in connection.execute(
+                        "SELECT evidence_id, revision FROM evidence_item_head "
+                        "ORDER BY evidence_id"
+                    )
+                }
+
+                Key = tuple[str, str, int, str]
+
+                def exact_reference(key: Key) -> dict[str, Any]:
+                    kind, identity, revision, digest = key
+                    return {
+                        "kind": kind,
+                        "identity": identity,
+                        "revision": revision,
+                        "payload_sha256": digest,
+                    }
+
+                def resolve_key(
+                    kind: str,
+                    identity: str,
+                    revision: int,
+                    digest: str | None = None,
+                ) -> Key:
+                    rows = candidate_rows if kind == "candidate" else evidence_rows
+                    stored = rows.get((identity, revision))
+                    if stored is None:
+                        raise WorkspaceIntegrityError(
+                            f"reachable {kind} revision is absent from Store truth"
+                        )
+                    stored_digest = stored[0]
+                    if digest is not None and stored_digest != digest:
+                        raise WorkspaceIntegrityError(
+                            f"reachable {kind} revision digest is stale"
+                        )
+                    return (kind, identity, revision, stored_digest)
+
+                reachability: dict[Key, list[Mapping[str, Any]]] = {}
+                required: dict[Key, bool] = {}
+                paths: dict[Key, tuple[Mapping[str, Any], ...]] = {}
+                queue: list[Key] = []
+
+                def add(
+                    key: Key,
+                    *,
+                    reason: str,
+                    path: Sequence[Mapping[str, Any]],
+                    is_required: bool,
+                ) -> None:
+                    record = {"reason": reason, "path": [deep_thaw(item) for item in path]}
+                    records = reachability.setdefault(key, [])
+                    if canonical_json_bytes(record) not in {
+                        canonical_json_bytes(item) for item in records
+                    }:
+                        records.append(record)
+                    was_required = required.get(key, False)
+                    if key not in paths or len(path) < len(paths[key]):
+                        paths[key] = tuple(deep_freeze(deep_thaw(item)) for item in path)
+                    required[key] = was_required or is_required
+                    if key not in queue or (is_required and not was_required):
+                        queue.append(key)
+
+                for identity, revision in sorted(candidate_heads):
+                    key = resolve_key("candidate", identity, revision)
+                    add(
+                        key,
+                        reason="current_candidate_head",
+                        path=[exact_reference(key)],
+                        is_required=True,
+                    )
+                for identity, revision in sorted(evidence_heads):
+                    key = resolve_key("evidence", identity, revision)
+                    add(
+                        key,
+                        reason="current_evidence_head",
+                        path=[exact_reference(key)],
+                        is_required=False,
+                    )
+
+                for reference in assignment.document["input_references"]:
+                    if reference["kind"] not in {"candidate", "evidence"}:
+                        continue
+                    key = resolve_key(
+                        str(reference["kind"]),
+                        str(reference["identity"]),
+                        int(reference["revision"]),
+                        (
+                            str(reference["digest_sha256"])
+                            if reference["kind"] == "evidence"
+                            else None
+                        ),
+                    )
+                    add(
+                        key,
+                        reason="bound_session_input",
+                        path=[exact_reference(key)],
+                        is_required=True,
+                    )
+
+                for session in mission_bundle.document["sessions"]:
+                    session_reference = {
+                        "kind": "session",
+                        "identity": str(session["session_id"]),
+                        "revision": int(session["revision"]),
+                        "payload_sha256": str(session["planned_session_digest"]),
+                    }
+                    for root in _historical_session_context_roots(session):
+                        key = resolve_key(
+                            str(root["kind"]),
+                            str(root["identity"]),
+                            int(root["revision"]),
+                            root["digest_sha256"],
+                        )
+                        add(
+                            key,
+                            reason=str(root["reason"]),
+                            path=[session_reference, exact_reference(key)],
+                            is_required=True,
+                        )
+                requirement = assignment.document["resolution_requirement_ref"]
+                if requirement is not None:
+                    key = resolve_key(
+                        "evidence",
+                        str(requirement["requirement_evidence_id"]),
+                        int(requirement["requirement_revision"]),
+                    )
+                    add(
+                        key,
+                        reason="bound_resolution_requirement",
+                        path=[exact_reference(key)],
+                        is_required=True,
+                    )
+
+                closure_by_evidence: dict[
+                    tuple[str, int], list[ClosureManifest]
+                ] = {}
+                for item in connection.execute(
+                    "SELECT contract_json FROM closure_manifest ORDER BY closure_id"
+                ):
+                    manifest = closure_manifest_from_payload(
+                        loads_strict_json_object(str(item["contract_json"]))
+                    )
+                    root = manifest.root
+                    if (
+                        root.target_kind == "evidence"
+                        and root.target_revision is not None
+                    ):
+                        closure_by_evidence.setdefault(
+                            (root.target_id, root.target_revision), []
+                        ).append(manifest)
+
+                def discovered_references(value: Any) -> list[tuple[str, str, int, str]]:
+                    found: list[tuple[str, str, int, str]] = []
+                    if isinstance(value, Mapping):
+                        kind = value.get("kind")
+                        identity = value.get("id", value.get("identity"))
+                        revision = value.get("revision")
+                        digest = value.get("digest_sha256", value.get("payload_sha256"))
+                        if (
+                            kind in {"candidate", "evidence"}
+                            and isinstance(identity, str)
+                            and isinstance(revision, int)
+                            and not isinstance(revision, bool)
+                            and isinstance(digest, str)
+                        ):
+                            found.append((str(kind), identity, revision, digest))
+                        for child in value.values():
+                            found.extend(discovered_references(child))
+                    elif isinstance(value, Sequence) and not isinstance(
+                        value, (str, bytes, bytearray)
+                    ):
+                        for child in value:
+                            found.extend(discovered_references(child))
+                    return found
+
+                queue_index = 0
+                processed_required: dict[Key, bool] = {}
+                while queue_index < len(queue):
+                    key = queue[queue_index]
+                    queue_index += 1
+                    if key in processed_required and (
+                        processed_required[key] or not required[key]
+                    ):
+                        continue
+                    processed_required[key] = required[key]
+                    kind, identity, revision, _digest_value = key
+                    parent_path = list(paths[key])
+                    if kind == "candidate":
+                        payload = candidate_rows[(identity, revision)][1]
+                        references: list[tuple[str, str, int, str, str]] = []
+                        references.extend(
+                            (
+                                "candidate",
+                                str(item["candidate_id"]),
+                                int(item["revision"]),
+                                str(item["digest_sha256"]),
+                                "candidate_genealogy",
+                            )
+                            for item in payload["genealogy"]
+                        )
+                        for field_name in ("dependencies", "component_evidence_refs"):
+                            for item in payload[field_name]:
+                                if item["kind"] not in {"candidate", "evidence"}:
+                                    continue
+                                references.append(
+                                    (
+                                        str(item["kind"]),
+                                        str(item["id"]),
+                                        int(item["revision"]),
+                                        str(item["digest_sha256"]),
+                                        f"candidate_{field_name}",
+                                    )
+                                )
+                        for (
+                            child_kind,
+                            child_id,
+                            child_revision,
+                            child_digest,
+                            reason,
+                        ) in references:
+                            child = resolve_key(
+                                child_kind,
+                                child_id,
+                                child_revision,
+                                child_digest,
+                            )
+                            add(
+                                child,
+                                reason=reason,
+                                path=[*parent_path, exact_reference(child)],
+                                is_required=required[key],
+                            )
+                        continue
+
+                    relation_rows = list(
+                        connection.execute(
+                            "SELECT * FROM evidence_relation WHERE "
+                            "(source_evidence_id = ? AND source_revision = ?) OR "
+                            "(target_evidence_id = ? AND target_revision = ?) "
+                            "ORDER BY relation_id",
+                            (identity, revision, identity, revision),
+                        )
+                    )
+                    for relation in relation_rows:
+                        for child_id, child_revision in (
+                            (
+                                str(relation["source_evidence_id"]),
+                                int(relation["source_revision"]),
+                            ),
+                            (
+                                str(relation["target_evidence_id"]),
+                                int(relation["target_revision"]),
+                            ),
+                        ):
+                            if (child_id, child_revision) == (identity, revision):
+                                continue
+                            child = resolve_key("evidence", child_id, child_revision)
+                            add(
+                                child,
+                                reason="evidence_typed_relation",
+                                path=[*parent_path, exact_reference(child)],
+                                is_required=required[key],
+                            )
+                    for provenance in connection.execute(
+                        "SELECT * FROM provenance_event WHERE evidence_id = ? "
+                        "AND evidence_revision = ? ORDER BY provenance_id",
+                        (identity, revision),
+                    ):
+                        for field_name in (
+                            "origin_json",
+                            "activity_json",
+                            "agent_json",
+                            "tool_json",
+                            "input_json",
+                            "transformation_json",
+                            "custody_json",
+                        ):
+                            for child_kind, child_id, child_revision, child_digest in (
+                                discovered_references(
+                                    loads_strict_json(str(provenance[field_name]))
+                                )
+                            ):
+                                child = resolve_key(
+                                    child_kind,
+                                    child_id,
+                                    child_revision,
+                                    child_digest,
+                                )
+                                add(
+                                    child,
+                                    reason="evidence_provenance_dependency",
+                                    path=[*parent_path, exact_reference(child)],
+                                    is_required=required[key],
+                                )
+                    closures = closure_by_evidence.get((identity, revision), [])
+                    if len(closures) != 1:
+                        raise WorkspaceIntegrityError(
+                            "reachable Evidence requires exactly one own-root closure"
+                        )
+                    for member in closures[0].members:
+                        if (
+                            member.kind not in {"candidate", "evidence"}
+                            or member.revision is None
+                            or (member.kind, member.member_id, member.revision)
+                            == (kind, identity, revision)
+                        ):
+                            continue
+                        child = resolve_key(
+                            member.kind,
+                            member.member_id,
+                            member.revision,
+                            member.payload_sha256,
+                        )
+                        add(
+                            child,
+                            reason="evidence_closure_dependency",
+                            path=[*parent_path, exact_reference(child)],
+                            is_required=required[key],
+                        )
+
+                def normalized_reachability(key: Key) -> tuple[Mapping[str, Any], ...]:
+                    return tuple(
+                        sorted(
+                            reachability[key],
+                            key=canonical_json_bytes,
+                        )
+                    )
+
+                full_current_inventory = sorted(
+                    [
+                        exact_reference(resolve_key("candidate", identity, revision))
+                        for identity, revision in candidate_heads
+                    ]
+                    + [
+                        exact_reference(resolve_key("evidence", identity, revision))
+                        for identity, revision in evidence_heads
+                    ],
+                    key=lambda item: (
+                        item["kind"],
+                        item["identity"],
+                        item["revision"],
+                        item["payload_sha256"],
+                    ),
+                )
+                full_history_inventory = sorted(
+                    [
+                        exact_reference(key)
+                        for key in reachability
+                        if (
+                            (key[0] == "candidate" and (key[1], key[2]) not in candidate_heads)
+                            or (key[0] == "evidence" and (key[1], key[2]) not in evidence_heads)
+                        )
+                    ],
+                    key=lambda item: (
+                        item["kind"],
+                        item["identity"],
+                        item["revision"],
+                        item["payload_sha256"],
+                    ),
+                )
+
+                permitted_classifications = set(
+                    policy_document["allowed_security_classifications"]
+                )
+                evidence_materials: list[Mapping[str, Any]] = []
+                candidate_materials: list[Mapping[str, Any]] = []
+                policy_exclusions_present = False
+                selected_input_blobs: dict[tuple[str, int], set[str]] = {}
+                for reference in assignment.document["input_references"]:
+                    if reference["kind"] == "evidence":
+                        selected_input_blobs.setdefault(
+                            (str(reference["identity"]), int(reference["revision"])),
+                            set(),
+                        ).add(str(reference["blob_sha256"]))
+                for key in sorted(reachability):
+                    kind, identity, revision, digest = key
+                    is_current = (
+                        (identity, revision) in candidate_heads
+                        if kind == "candidate"
+                        else (identity, revision) in evidence_heads
+                    )
+                    if kind == "candidate":
+                        candidate_materials.append(
+                            self._context_candidate_material_from_connection(
+                                connection,
+                                candidate_id=identity,
+                                revision=revision,
+                                payload_digest=digest,
+                                is_current_head=is_current,
+                                reachability=normalized_reachability(key),
+                            )
+                        )
+                        continue
+                    payload = evidence_rows[(identity, revision)][1]
+                    classification = payload["security_classification"]
+                    eligible = (
+                        isinstance(classification, str)
+                        and classification in permitted_classifications
+                    )
+                    if not eligible:
+                        if required[key]:
+                            raise WorkspaceIntegrityError(
+                                "required Context Evidence is outside the exact execution/security policy"
+                            )
+                        policy_exclusions_present = True
+                        continue
+                    material = self._context_evidence_material_from_connection(
+                        connection,
+                        cas=cas,
+                        metadata=metadata,
+                        evidence_id=identity,
+                        revision=revision,
+                        payload_digest=digest,
+                        is_current_head=is_current,
+                        reachability=normalized_reachability(key),
+                        selected_blob_sha256s=frozenset(
+                            selected_input_blobs.get((identity, revision), set())
+                        ),
+                        supported_media_types=frozenset(
+                            policy_document["supported_media_types"]
+                        ),
+                        supported_encodings=frozenset(
+                            policy_document["supported_encodings"]
+                        ),
+                        binary_encoding_supported=bool(
+                            policy_document["binary_encoding_supported"]
+                        ),
+                        staged_input_supported=bool(
+                            policy_document["staged_input_supported"]
+                        ),
+                        is_required=required[key],
+                    )
+                    if material is None:
+                        policy_exclusions_present = True
+                        continue
+                    evidence_materials.append(material)
+
+                visible = {
+                    "mission_runtime_snapshot_sha256": snapshot.digest_sha256,
+                    "mission_bundle_sha256": mission_digest,
+                    "assignment_sha256": assignment.digest_sha256,
+                    "execution_policy_sha256": execution_policy.digest_sha256,
+                    "evidence_materials": [
+                        deep_thaw(item) for item in evidence_materials
+                    ],
+                    "candidate_materials": [
+                        deep_thaw(item) for item in candidate_materials
+                    ],
+                    "policy_exclusions_present": policy_exclusions_present,
+                    "context_budget_ceilings": effective_caps,
+                }
+                provider_visible_snapshot_sha256 = _digest(
+                    canonical_json_bytes(visible)
+                )
+                store_source_document = {
+                    "schema_version": 1,
+                    "kind": "research_context_store_source_snapshot",
+                    **visible,
+                    "exhaustive_current_head_attestation_sha256": _digest(
+                        canonical_json_bytes(full_current_inventory)
+                    ),
+                    "exhaustive_current_head_count": len(full_current_inventory),
+                    "exhaustive_reachable_history_attestation_sha256": _digest(
+                        canonical_json_bytes(full_history_inventory)
+                    ),
+                    "exhaustive_reachable_history_count": len(
+                        full_history_inventory
+                    ),
+                    "provider_visible_snapshot_sha256": provider_visible_snapshot_sha256,
+                    "mathematical_effect": "none",
+                }
+                store_source = _issue_context_source_store_snapshot(
+                    mission_snapshot=snapshot,
+                    document=store_source_document,
+                )
+                return _issue_context_source_snapshot_from_store_source(
+                    store_source,
+                    canonical_snapshot,
+                    projections,
+                    assignment,
+                    semantic_contract,
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+    def read_native_context_source_snapshot(
+        self,
+        *,
+        snapshot: MissionRuntimeStoreSnapshot,
+        canonical_snapshot: object,
+        projections: object,
+        semantic_contract: object,
+        executive_authority: object,
+        delegation_id: str,
+        delegation_function: str,
+        exact_question: str,
+        role: str,
+        input_references: Sequence[Mapping[str, Any]] = (),
+        resolution_requirement_ref: Mapping[str, Any] | None = None,
+        requested_max_utf8_bytes: int | None = None,
+        requested_max_references: int | None = None,
+        requested_max_attachment_count: int | None = None,
+        requested_max_attachment_bytes: int | None = None,
+    ) -> object:
+        """Issue the sole exhaustive Context source for native Codex delegation.
+
+        The wrapper deliberately reuses ``read_context_source_snapshot`` so
+        native and formal work cannot acquire divergent Store enumeration,
+        reachability, security, budget, or currentness semantics.
+        """
+
+        return self.read_context_source_snapshot(
+            snapshot=snapshot,
+            canonical_snapshot=canonical_snapshot,
+            projections=projections,
+            semantic_contract=semantic_contract,
+            provider_input_capability=None,
+            principal_id="coordinating_codex_executive",
+            execution_policy_requirements={
+                "resource_minimum": "hard",
+                "tool_minimum": "hard",
+                "network_minimum": "hard",
+                "sandbox_minimum": "hard",
+            },
+            topology="native_delegation",
+            session_id=delegation_id,
+            exact_question=exact_question,
+            input_references=input_references,
+            resolution_requirement_ref=resolution_requirement_ref,
+            requested_max_utf8_bytes=requested_max_utf8_bytes,
+            requested_max_references=requested_max_references,
+            requested_max_attachment_count=requested_max_attachment_count,
+            requested_max_attachment_bytes=requested_max_attachment_bytes,
+            assignment_kind="native_delegation",
+            executive_authority=executive_authority,
+            delegation_function=delegation_function,
+            delegation_role=role,
+        )
+
+    def _candidate_a1_binding_from_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        candidate_id: str,
+        candidate_revision: int,
+        candidate_digest: str,
+        require_resolved: bool,
+    ) -> CandidateA1StoreBinding:
+        metadata = self._metadata(connection)
+        if str(metadata["operating_mode"]) != "mission_runtime":
+            raise WorkspaceIntegrityError(
+                "Candidate A1 binding requires mission_runtime mode"
+            )
+        mission, _mission_digest = _load_current_mission_bundle_snapshot(
+            connection,
+            project_id=self.project_id,
+        )
+        candidates = [
+            item
+            for item in mission.document["candidates"]
+            if item["candidate_id"] == candidate_id
+        ]
+        if len(candidates) != 1:
+            raise StaleCommandError(
+                "Candidate A1 binding requires one current Candidate head"
+            )
+        candidate = candidates[0]
+        actual_digest = canonical_payload(candidate).sha256
+        if (
+            candidate["revision"] != candidate_revision
+            or actual_digest != candidate_digest
+        ):
+            raise StaleCommandError(
+                "Candidate A1 request does not bind the current exact Candidate"
+            )
+        material = _validate_durable_candidate_document(
+            self,
+            connection,
+            candidate=candidate,
+            require_open_a1=False,
+        )
+        if material is None:
+            raise ValueError("ordinary partial Candidate has no Candidate A1 binding")
+        if require_resolved and material["hold_lifecycle"] != "resolved":
+            raise StaleCommandError("Candidate A1 hold is not durably resolved")
+        return _issue_candidate_a1_store_binding(
+            project_id=str(metadata["project_id"]),
+            root_identity=self.paths.root_identity,
+            project_commit=int(metadata["current_project_commit"]),
+            root_digest=str(metadata["current_root_digest"]),
+            canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+            candidate_id=candidate_id,
+            candidate_revision=candidate_revision,
+            candidate_digest=candidate_digest,
+            **material,
+        )
+
+    def _candidate_revision_binding_from_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        candidate_id: str,
+        candidate_revision: int,
+        candidate_digest: str | None,
+    ) -> CandidateRevisionStoreBinding:
+        metadata = self._metadata(connection)
+        if str(metadata["operating_mode"]) != "mission_runtime":
+            raise WorkspaceIntegrityError(
+                "Candidate revision reads require mission_runtime mode"
+            )
+        row = connection.execute(
+            "SELECT payload_json, payload_digest FROM candidate_revision "
+            "WHERE object_id = ? AND revision = ?",
+            (candidate_id, candidate_revision),
+        ).fetchone()
+        head = connection.execute(
+            "SELECT revision, payload_digest FROM candidate_head WHERE object_id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if row is None or head is None or int(head["revision"]) != candidate_revision:
+            raise StaleCommandError(
+                "Candidate revision reissue requires the exact current registered head"
+            )
+        document = loads_strict_json_object(str(row["payload_json"]))
+        actual_digest = canonical_payload(document).sha256
+        if (
+            actual_digest != str(row["payload_digest"])
+            or actual_digest != str(head["payload_digest"])
+            or (candidate_digest is not None and candidate_digest != actual_digest)
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate revision row, head, or requested digest differs"
+            )
+        a1_material = _validate_durable_candidate_document(
+            self,
+            connection,
+            candidate=document,
+            require_open_a1=False,
+        )
+        author = document["author"]
+        binding_row = connection.execute(
+            "SELECT b.evidence_id, b.evidence_revision, b.evidence_payload_digest, "
+            "b.closure_id, b.closure_digest, r.envelope_json, r.envelope_digest "
+            "FROM attempt_evidence_binding b JOIN inbox_receipt r "
+            "ON r.receipt_id = b.result_receipt_id "
+            "WHERE b.attempt_id = ? AND b.result_digest = ?",
+            (document["producing_attempt_id"], author["result_digest"]),
+        ).fetchone()
+        if binding_row is None:
+            raise WorkspaceIntegrityError(
+                "Candidate revision has no exact durable result/Evidence source"
+            )
+        result = loads_strict_json_object(str(binding_row["envelope_json"]))
+        if (
+            canonical_payload(result).sha256 != str(binding_row["envelope_digest"])
+            or str(binding_row["envelope_digest"]) != author["result_digest"]
+            or result.get("finished_at") != document["created_at"]
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate revision result timestamp or digest is stale"
+            )
+        current_a1_digest: str | None = None
+        if a1_material is not None:
+            current_a1_digest = _issue_candidate_a1_store_binding(
+                project_id=str(metadata["project_id"]),
+                root_identity=self.paths.root_identity,
+                project_commit=int(metadata["current_project_commit"]),
+                root_digest=str(metadata["current_root_digest"]),
+                canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+                candidate_id=candidate_id,
+                candidate_revision=candidate_revision,
+                candidate_digest=actual_digest,
+                **a1_material,
+            ).digest_sha256
+        return _issue_candidate_revision_store_binding(
+            project_id=str(metadata["project_id"]),
+            root_identity=self.paths.root_identity,
+            project_commit=int(metadata["current_project_commit"]),
+            root_digest=str(metadata["current_root_digest"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            candidate_id=candidate_id,
+            candidate_revision=candidate_revision,
+            candidate_document=document,
+            candidate_digest=actual_digest,
+            producer_session_id=document["producing_session_id"],
+            session_plan_digest=author["session_plan_digest"],
+            attempt_id=document["producing_attempt_id"],
+            result_digest=author["result_digest"],
+            finished_at=document["created_at"],
+            context_digest=author["context_digest"],
+            context_manifest_sha256=author["context_manifest_sha256"],
+            evidence_id=str(binding_row["evidence_id"]),
+            evidence_revision=int(binding_row["evidence_revision"]),
+            evidence_payload_digest=str(binding_row["evidence_payload_digest"]),
+            closure_id=str(binding_row["closure_id"]),
+            closure_digest=str(binding_row["closure_digest"]),
+            current_candidate_a1_binding_digest=current_a1_digest,
+        )
+
+    def read_candidate_revision(
+        self,
+        *,
+        candidate_id: str,
+        candidate_revision: int,
+        candidate_digest: str | None = None,
+        repo_root: Path | str | None = None,
+    ) -> object:
+        """Reissue one exact current Candidate only from reconstructed durable state."""
+
+        candidate_id = _require_text(candidate_id, "candidate_id")
+        if (
+            isinstance(candidate_revision, bool)
+            or not isinstance(candidate_revision, int)
+            or candidate_revision < 1
+        ):
+            raise ValueError("candidate_revision must be positive")
+        if candidate_digest is not None and re.fullmatch(
+            r"[0-9a-f]{64}", candidate_digest
+        ) is None:
+            raise ValueError("candidate_digest must be lowercase SHA-256")
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                binding = self._candidate_revision_binding_from_connection(
+                    connection,
+                    candidate_id=candidate_id,
+                    candidate_revision=candidate_revision,
+                    candidate_digest=candidate_digest,
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+        from .candidate_contract import _reissue_candidate_revision_from_store
+
+        return _reissue_candidate_revision_from_store(
+            binding,
+            repo_root=repo_root,
+        )
+
+    def _admission_record_from_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        record_kind: str,
+        document_id: str,
+        cas: EvidenceCAS | None = None,
+        auxiliary_specs: Mapping[
+            AuxiliaryTable, _AuxiliarySpec
+        ] = _AUXILIARY_SPECS,
+        physical_closure_ids: frozenset[str] | None = None,
+    ) -> AdmissionStoreRecord:
+        table, id_column = {
+            "case": ("admission_case", "case_id"),
+            "review": ("admission_review", "review_id"),
+            "decision": ("admission_decision", "decision_id"),
+        }[record_kind]
+        row = connection.execute(
+            f"SELECT * FROM {table} WHERE {id_column} = ?",
+            (document_id,),
+        ).fetchone()
+        if row is None:
+            raise StaleCommandError(
+                f"Admission {record_kind} {document_id} is not persisted"
+            )
+        document = loads_strict_json_object(str(row["document_json"]))
+        source = loads_strict_json_object(str(row["source_json"]))
+        if (
+            canonical_payload(document).sha256 != str(row["document_digest"])
+            or canonical_payload(source).sha256 != str(row["source_digest"])
+            or source.get("record_kind") != record_kind
+            or source.get("candidate_digest") != row["candidate_digest"]
+        ):
+            raise WorkspaceIntegrityError(
+                f"Admission {record_kind} document or source digest is stale"
+            )
+        candidate_row = connection.execute(
+            "SELECT payload_json, payload_digest FROM candidate_revision "
+            "WHERE object_id = ? AND revision = ?",
+            (row["candidate_id"], row["candidate_revision"]),
+        ).fetchone()
+        if (
+            candidate_row is None
+            or str(candidate_row["payload_digest"]) != row["candidate_digest"]
+        ):
+            raise WorkspaceIntegrityError(
+                f"Admission {record_kind} Candidate binding is stale"
+            )
+        candidate = loads_strict_json_object(str(candidate_row["payload_json"]))
+        _validate_durable_candidate_document(
+            self,
+            connection,
+            candidate=candidate,
+            require_open_a1=False,
+            cas=cas,
+            auxiliary_specs=auxiliary_specs,
+            physical_closure_ids=physical_closure_ids,
+        )
+        output_source = source.get("verified_output")
+        if not isinstance(output_source, Mapping):
+            raise WorkspaceIntegrityError("Admission verified-output source is absent")
+        binding = connection.execute(
+            "SELECT b.result_digest, b.evidence_id, b.evidence_revision, "
+            "b.evidence_payload_digest, b.closure_id, b.closure_digest, "
+            "r.envelope_json, r.envelope_digest FROM attempt_evidence_binding b "
+            "JOIN inbox_receipt r ON r.receipt_id = b.result_receipt_id "
+            "WHERE b.attempt_id = ?",
+            (row["producing_attempt_id"],),
+        ).fetchone()
+        if binding is None:
+            raise WorkspaceIntegrityError("Admission output durable binding is absent")
+        result = loads_strict_json_object(str(binding["envelope_json"]))
+        if (
+            canonical_payload(result).sha256 != str(binding["envelope_digest"])
+            or str(binding["result_digest"]) != row["result_digest"]
+            or result.get("finished_at") != row["finished_at"]
+            or str(binding["evidence_id"]) != row["output_evidence_id"]
+            or int(binding["evidence_revision"])
+            != int(row["output_evidence_revision"])
+            or str(binding["evidence_payload_digest"])
+            != row["output_evidence_digest"]
+            or str(binding["closure_id"]) != row["output_closure_id"]
+            or str(binding["closure_digest"]) != row["output_closure_digest"]
+            or output_source.get("semantic_output_digest")
+            not in source.get("issuer_source_digests", ())
+        ):
+            raise WorkspaceIntegrityError(
+                f"Admission {record_kind} output provenance differs"
+            )
+        if record_kind in {"review", "decision"}:
+            case = connection.execute(
+                "SELECT document_digest FROM admission_case WHERE case_id = ?",
+                (row["case_id"],),
+            ).fetchone()
+            if case is None or str(case["document_digest"]) != source.get(
+                "case_digest"
+            ):
+                raise WorkspaceIntegrityError("Admission Case dependency is stale")
+        if record_kind == "decision":
+            review_digests = tuple(source.get("review_digests", ()))
+            persisted = tuple(
+                str(item["document_digest"])
+                for item in connection.execute(
+                    "SELECT document_digest FROM admission_review WHERE case_id = ? "
+                    "ORDER BY review_role",
+                    (row["case_id"],),
+                )
+            )
+            if persisted != review_digests:
+                raise WorkspaceIntegrityError(
+                    "Admission Decision Review dependencies are stale"
+                )
+        metadata = self._metadata(connection)
+        return _issue_admission_store_record(
+            project_id=str(metadata["project_id"]),
+            root_identity=self.paths.root_identity,
+            project_commit=int(metadata["current_project_commit"]),
+            root_digest=str(metadata["current_root_digest"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            record_kind=record_kind,
+            document_id=document_id,
+            case_id=str(row["case_id"]),
+            candidate_id=str(row["candidate_id"]),
+            candidate_revision=int(row["candidate_revision"]),
+            candidate_digest=str(row["candidate_digest"]),
+            document=document,
+            document_digest=str(row["document_digest"]),
+            source=source,
+            source_digest=str(row["source_digest"]),
+            producing_session_id=str(row["producing_session_id"]),
+            producing_session_revision=int(row["producing_session_revision"]),
+            producing_attempt_id=str(row["producing_attempt_id"]),
+            result_digest=str(row["result_digest"]),
+            finished_at=str(row["finished_at"]),
+            output_evidence_id=str(row["output_evidence_id"]),
+            output_evidence_revision=int(row["output_evidence_revision"]),
+            output_evidence_digest=str(row["output_evidence_digest"]),
+            output_closure_id=str(row["output_closure_id"]),
+            output_closure_digest=str(row["output_closure_digest"]),
+        )
+
+    def _read_admission_document(
+        self,
+        *,
+        record_kind: str,
+        document_id: str,
+        repo_root: Path | str,
+    ) -> object:
+        document_id = _require_text(document_id, f"Admission {record_kind} ID")
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                record = self._admission_record_from_connection(
+                    connection,
+                    record_kind=record_kind,
+                    document_id=document_id,
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+        from .admission_contract import _reissue_admission_document_from_store
+
+        return _reissue_admission_document_from_store(
+            record,
+            repo_root=repo_root,
+        )
+
+    def read_admission_case(
+        self, *, case_id: str, repo_root: Path | str
+    ) -> object:
+        return self._read_admission_document(
+            record_kind="case",
+            document_id=case_id,
+            repo_root=repo_root,
+        )
+
+    def read_admission_review(
+        self, *, review_id: str, repo_root: Path | str
+    ) -> object:
+        return self._read_admission_document(
+            record_kind="review",
+            document_id=review_id,
+            repo_root=repo_root,
+        )
+
+    def read_admission_decision(
+        self, *, decision_id: str, repo_root: Path | str
+    ) -> object:
+        return self._read_admission_document(
+            record_kind="decision",
+            document_id=decision_id,
+            repo_root=repo_root,
+        )
+
+    def _admission_canonical_stage_journal(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        row: sqlite3.Row,
+        command_kind: str,
+        lifecycle: str,
+        receipt: Mapping[str, Any] | None,
+        rebind: Mapping[str, Any] | None,
+        canonical_effect: str,
+        expected_changed_records: Mapping[
+            str, tuple[Mapping[str, Any], Mapping[str, Any]]
+        ],
+    ) -> sqlite3.Row | None:
+        """Return the exact immutable journal evidence for one lifecycle stage."""
+
+        transaction_id = str(row["transaction_id"])
+        spec = _AUXILIARY_SPECS[AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION]
+        matches: list[sqlite3.Row] = []
+        for journal in connection.execute(
+            "SELECT * FROM transition_journal WHERE command_kind = ? "
+            "ORDER BY sequence_no",
+            (command_kind,),
+        ):
+            try:
+                auxiliary = loads_strict_json(str(journal["auxiliary_writes_json"]))
+            except (TypeError, ValueError, UnicodeDecodeError) as exc:
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage journal is not strict JSON"
+                ) from exc
+            if not isinstance(auxiliary, list):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage journal is not an auxiliary-write list"
+                )
+            references = [
+                item
+                for item in auxiliary
+                if isinstance(item, Mapping)
+                and item.get("table")
+                == AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION.value
+                and isinstance(item.get("primary_key"), Mapping)
+                and item["primary_key"].get("transaction_id") == transaction_id
+            ]
+            if not references:
+                continue
+            if len(references) != 1 or len(auxiliary) != 1:
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage journal has an ambiguous transaction write"
+                )
+
+            stage_values = {column: row[column] for column in spec.columns}
+            stage_values.update(
+                {
+                    "lifecycle": lifecycle,
+                    "receipt_json": (
+                        None
+                        if receipt is None
+                        else canonical_json_bytes(receipt).decode("utf-8")
+                    ),
+                    "receipt_digest": (
+                        None if receipt is None else canonical_payload(receipt).sha256
+                    ),
+                    "workspace_rebind_json": (
+                        None
+                        if rebind is None
+                        else canonical_json_bytes(rebind).decode("utf-8")
+                    ),
+                    "workspace_rebind_digest": (
+                        None if rebind is None else canonical_payload(rebind).sha256
+                    ),
+                    "canonical_effect": canonical_effect,
+                    "updated_at": str(journal["created_at"]),
+                }
+            )
+            expected_reference = {
+                "table": AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION.value,
+                "primary_key": {"transaction_id": transaction_id},
+                "row_digest": _row_digest(
+                    AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION.value,
+                    stage_values,
+                ),
+            }
+            auxiliary_payload = canonical_payload(auxiliary)
+            if (
+                auxiliary != [expected_reference]
+                or auxiliary_payload.text != str(journal["auxiliary_writes_json"])
+                or auxiliary_payload.sha256
+                != str(journal["auxiliary_writes_digest"])
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage journal does not prove its exact row"
+                )
+
+            try:
+                changed_heads = loads_strict_json(str(journal["changed_heads_json"]))
+                evidence_advances = loads_strict_json(
+                    str(journal["evidence_head_advances_json"])
+                )
+                authorization = loads_strict_json_object(
+                    str(journal["authorization_json"])
+                )
+            except (TypeError, ValueError, UnicodeDecodeError) as exc:
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage dependencies are not strict JSON"
+                ) from exc
+            if not isinstance(changed_heads, list) or any(
+                not isinstance(item, str) or not item for item in changed_heads
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage changed heads are malformed"
+                )
+            if canonical_json_bytes(changed_heads).decode("utf-8") != str(
+                journal["changed_heads_json"]
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage changed heads are not canonical"
+                )
+            if (
+                evidence_advances != []
+                or canonical_json_bytes(evidence_advances).decode("utf-8")
+                != str(journal["evidence_head_advances_json"])
+                or canonical_payload(evidence_advances).sha256
+                != str(journal["evidence_head_advances_digest"])
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage has unexpected Evidence advances"
+                )
+            if (
+                authorization != {}
+                or canonical_json_bytes(authorization).decode("utf-8")
+                != str(journal["authorization_json"])
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage authorization is stale"
+                )
+            if (
+                str(journal["project_id"]) != self.project_id
+                or str(journal["canonical_effect"]) != canonical_effect
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage journal dependencies are stale"
+                )
+
+            try:
+                changed_references = tuple(
+                    RevisionRef(
+                        TypedWorkspaceId.parse(item.rsplit("@", 1)[0]),
+                        int(item.rsplit("@", 1)[1]),
+                    )
+                    for item in changed_heads
+                )
+            except (ValueError, IndexError) as exc:
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage changed heads are not revision references"
+                ) from exc
+            expected_object_keys = sorted(expected_changed_records)
+            actual_object_keys = [
+                reference.object_id.key for reference in changed_references
+            ]
+            if (
+                actual_object_keys != expected_object_keys
+                or len(set(actual_object_keys)) != len(actual_object_keys)
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage changed objects differ from Mission close"
+                )
+            for reference in changed_references:
+                before_record, after_record = expected_changed_records[
+                    reference.object_id.key
+                ]
+                revision_table, _head_table = _REVISION_TABLES[
+                    reference.object_id.kind
+                ]
+                revision_row = connection.execute(
+                    f"SELECT * FROM {revision_table} WHERE object_id = ? AND revision = ?",
+                    (reference.object_id.value, reference.revision),
+                ).fetchone()
+                predecessor_revision = reference.revision - 1
+                predecessor_row = connection.execute(
+                    f"SELECT * FROM {revision_table} WHERE object_id = ? AND revision = ?",
+                    (reference.object_id.value, predecessor_revision),
+                ).fetchone()
+                before_payload = canonical_payload(before_record)
+                after_payload = canonical_payload(after_record)
+                if (
+                    reference.revision <= 1
+                    or revision_row is None
+                    or predecessor_row is None
+                    or int(revision_row["revision"]) != reference.revision
+                    or revision_row["predecessor_revision"] != predecessor_revision
+                    or str(revision_row["payload_json"]) != after_payload.text
+                    or str(revision_row["payload_digest"]) != after_payload.sha256
+                    or str(predecessor_row["payload_json"]) != before_payload.text
+                    or str(predecessor_row["payload_digest"]) != before_payload.sha256
+                    or _row_digest(
+                        revision_table,
+                        {
+                            column: revision_row[column]
+                            for column in _REVISION_DIGEST_COLUMNS
+                        },
+                    )
+                    != str(revision_row["row_digest"])
+                    or _row_digest(
+                        revision_table,
+                        {
+                            column: predecessor_row[column]
+                            for column in _REVISION_DIGEST_COLUMNS
+                        },
+                    )
+                    != str(predecessor_row["row_digest"])
+                ):
+                    raise WorkspaceIntegrityError(
+                        "canonical Admission stage revision does not prove Mission close"
+                    )
+
+            journal_body = {
+                "sequence_no": int(journal["sequence_no"]),
+                "project_id": str(journal["project_id"]),
+                "project_commit_no": int(journal["project_commit_no"]),
+                "command_id": str(journal["command_id"]),
+                "command_kind": str(journal["command_kind"]),
+                "request_digest": str(journal["request_digest"]),
+                "actor": str(journal["actor"]),
+                "writer_epoch": int(journal["writer_epoch"]),
+                "changed_heads": changed_heads,
+                "auxiliary_writes_digest": str(journal["auxiliary_writes_digest"]),
+                "evidence_head_advances_digest": str(
+                    journal["evidence_head_advances_digest"]
+                ),
+                "authorization_digest": canonical_payload(authorization).sha256,
+                "canonical_effect": str(journal["canonical_effect"]),
+                "predecessor_digest": (
+                    None
+                    if journal["predecessor_digest"] is None
+                    else str(journal["predecessor_digest"])
+                ),
+                "created_at": str(journal["created_at"]),
+            }
+            if _digest(canonical_json_bytes(journal_body)) != str(
+                journal["digest_sha256"]
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage journal digest is stale"
+                )
+
+            commit = connection.execute(
+                "SELECT project_id, root_digest, canonical_authority_digest, "
+                "transition_head_digest, command_id FROM project_commit "
+                "WHERE commit_no = ?",
+                (int(journal["project_commit_no"]),),
+            ).fetchone()
+            result = connection.execute(
+                "SELECT request_digest, writer_epoch, project_commit_no, "
+                "result_json, result_digest FROM command_result WHERE command_id = ?",
+                (str(journal["command_id"]),),
+            ).fetchone()
+            if commit is None or result is None:
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage lacks its commit or result dependency"
+                )
+            try:
+                result_document = loads_strict_json_object(str(result["result_json"]))
+            except (TypeError, ValueError, UnicodeDecodeError) as exc:
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage result is not strict JSON"
+                ) from exc
+            expected_result = {
+                "accepted": True,
+                "stage": command_kind,
+                "canonical_effect": canonical_effect,
+                "mathematical_effect": "none",
+                "strategy_effect": "none",
+            }
+            if (
+                str(commit["project_id"]) != self.project_id
+                or str(commit["transition_head_digest"])
+                != str(journal["digest_sha256"])
+                or str(commit["command_id"]) != str(journal["command_id"])
+                or str(result["request_digest"]) != str(journal["request_digest"])
+                or int(result["writer_epoch"]) != int(journal["writer_epoch"])
+                or int(result["project_commit_no"])
+                != int(journal["project_commit_no"])
+                or _digest(str(result["result_json"]).encode("utf-8"))
+                != str(result["result_digest"])
+                or result_document.get("project_commit")
+                != int(journal["project_commit_no"])
+                or result_document.get("root_digest") != str(commit["root_digest"])
+                or result_document.get("transition_digest")
+                != str(journal["digest_sha256"])
+                or result_document.get("canonical_effect") != canonical_effect
+                or set(result_document)
+                != {
+                    "result",
+                    "project_commit",
+                    "root_digest",
+                    "transition_digest",
+                    "changed_heads",
+                    "auxiliary_writes_digest",
+                    "evidence_head_advances_digest",
+                    "auxiliary_write_count",
+                    "canonical_effect",
+                }
+                or result_document.get("result") != expected_result
+                or result_document.get("changed_heads") != changed_heads
+                or result_document.get("auxiliary_writes_digest")
+                != str(journal["auxiliary_writes_digest"])
+                or result_document.get("evidence_head_advances_digest")
+                != str(journal["evidence_head_advances_digest"])
+                or result_document.get("auxiliary_write_count") != 1
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission stage commit or result is stale"
+                )
+            matches.append(journal)
+
+        if len(matches) > 1:
+            raise WorkspaceIntegrityError(
+                "canonical Admission lifecycle has duplicate stage evidence"
+            )
+        return matches[0] if matches else None
+
+    def _validate_admission_canonical_transaction_dependencies(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        row: sqlite3.Row,
+        intent: Mapping[str, Any],
+        successor: Mapping[str, Any],
+        receipt: Mapping[str, Any] | None,
+        rebind: Mapping[str, Any] | None,
+        cas: EvidenceCAS | None = None,
+        auxiliary_specs: Mapping[
+            AuxiliaryTable, _AuxiliarySpec
+        ] = _AUXILIARY_SPECS,
+        physical_closure_ids: frozenset[str] | None = None,
+    ) -> tuple[str, Mapping[str, sqlite3.Row]]:
+        """Derive lifecycle from exact Admission, journal, and rebind dependencies."""
+
+        transaction_id = str(row["transaction_id"])
+        decision_record = self._admission_record_from_connection(
+            connection,
+            record_kind="decision",
+            document_id=str(row["decision_id"]),
+            cas=cas,
+            auxiliary_specs=auxiliary_specs,
+            physical_closure_ids=physical_closure_ids,
+        )
+        case_record = self._admission_record_from_connection(
+            connection,
+            record_kind="case",
+            document_id=str(row["case_id"]),
+            cas=cas,
+            auxiliary_specs=auxiliary_specs,
+            physical_closure_ids=physical_closure_ids,
+        )
+        decision = deep_thaw(decision_record.document)
+        case = deep_thaw(case_record.document)
+        decision_ref = {
+            "decision_id": decision["decision_id"],
+            "digest_sha256": decision_record.document_digest,
+        }
+        case_ref = deep_thaw(decision["case_ref"])
+        candidate_ref = deep_thaw(decision["candidate_ref"])
+        proposed_successor = case_record.source.get("proposed_successor_state")
+        expected_intent_keys = {
+            "schema_version",
+            "transaction_id",
+            "decision_ref",
+            "case_ref",
+            "candidate_ref",
+            "mission_id",
+            "mission_close_transition_digest",
+            "mission_close_transition",
+            "canonical_prestate",
+            "canonical_poststate",
+            "successor_digest",
+            "workspace_prestate",
+            "recovery",
+            "canonical_effect",
+            "mathematical_effect",
+        }
+        workspace_prestate = intent.get("workspace_prestate")
+        if (
+            decision.get("disposition") != "authorize_exact_delta"
+            or decision_record.document_digest != str(row["decision_digest"])
+            or case_record.document_digest != case_ref.get("digest_sha256")
+            or decision_record.case_id != str(row["case_id"])
+            or decision_record.candidate_id != str(row["candidate_id"])
+            or decision_record.candidate_revision != int(row["candidate_revision"])
+            or decision_record.candidate_digest != str(row["candidate_digest"])
+            or case_record.candidate_id != str(row["candidate_id"])
+            or case_record.candidate_revision != int(row["candidate_revision"])
+            or case_record.candidate_digest != str(row["candidate_digest"])
+            or transaction_id != f"canonical-txn:{decision_record.document_digest}"
+            or set(intent) != expected_intent_keys
+            or intent.get("schema_version")
+            != "mathematical_research.admission_canonical_intent.v1"
+            or intent.get("transaction_id") != transaction_id
+            or intent.get("decision_ref") != decision_ref
+            or intent.get("case_ref") != case_ref
+            or intent.get("candidate_ref") != candidate_ref
+            or intent.get("mission_id") != str(row["mission_id"])
+            or intent.get("mission_id") != decision["admitter"]["mission_id"]
+            or intent.get("mission_close_transition_digest")
+            != str(row["mission_close_transition_digest"])
+            or intent.get("canonical_prestate") != decision["canonical_prestate"]
+            or intent.get("canonical_prestate") != case["canonical_prestate"]
+            or intent.get("canonical_poststate") != decision["canonical_poststate"]
+            or intent.get("canonical_poststate") != case["canonical_poststate"]
+            or str(row["canonical_pre_digest"])
+            != decision["canonical_prestate"]["raw_sha256"]
+            or str(row["canonical_post_digest"])
+            != decision["canonical_poststate"]["raw_sha256"]
+            or str(row["successor_digest"])
+            != decision["canonical_poststate"]["raw_sha256"]
+            or intent.get("successor_digest") != str(row["successor_digest"])
+            or not isinstance(proposed_successor, Mapping)
+            or deep_thaw(proposed_successor) != deep_thaw(successor)
+            or intent.get("recovery")
+            != "retry_exact_decision_successor_then_persist_receipt_and_rebind"
+            or intent.get("canonical_effect") != "none"
+            or intent.get("mathematical_effect") != "none"
+            or not isinstance(workspace_prestate, Mapping)
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical Admission intent is not exactly bound to its persisted Decision"
+            )
+
+        expected_workspace_keys = {
+            "project_id",
+            "root_identity",
+            "project_commit",
+            "root_digest",
+            "authority_document",
+            "authority_digest",
+            "canonical_effect",
+            "mathematical_effect",
+        }
+        authority_document = workspace_prestate.get("authority_document")
+        if (
+            set(workspace_prestate) != expected_workspace_keys
+            or workspace_prestate.get("project_id") != self.project_id
+            or workspace_prestate.get("root_identity") != self.paths.root_identity
+            or not isinstance(workspace_prestate.get("project_commit"), int)
+            or isinstance(workspace_prestate.get("project_commit"), bool)
+            or int(workspace_prestate["project_commit"]) < 0
+            or not isinstance(authority_document, Mapping)
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical Admission intent workspace prestate is malformed"
+            )
+        prestate_commit = connection.execute(
+            "SELECT project_id, root_digest, canonical_authority_digest "
+            "FROM project_commit WHERE commit_no = ?",
+            (workspace_prestate.get("project_commit"),),
+        ).fetchone()
+        if (
+            canonical_payload(authority_document).sha256
+            != workspace_prestate.get("authority_digest")
+            or authority_document.get("canonical_state_sha256")
+            != str(row["canonical_pre_digest"])
+            or workspace_prestate.get("canonical_effect") != "none"
+            or workspace_prestate.get("mathematical_effect") != "none"
+            or prestate_commit is None
+            or str(prestate_commit["project_id"]) != self.project_id
+            or str(prestate_commit["root_digest"])
+            != workspace_prestate.get("root_digest")
+            or str(prestate_commit["canonical_authority_digest"])
+            != workspace_prestate.get("authority_digest")
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical Admission intent workspace prestate is stale"
+            )
+
+        if receipt is None and rebind is None:
+            derived_lifecycle = "pending"
+        elif receipt is not None and rebind is None:
+            derived_lifecycle = "applied"
+        elif receipt is not None and rebind is not None:
+            derived_lifecycle = "rebound"
+        else:
+            raise WorkspaceIntegrityError(
+                "canonical Admission lifecycle dependencies are incomplete"
+            )
+        expected_effect = (
+            "none" if derived_lifecycle == "pending" else "exact_authorized_delta"
+        )
+        if (
+            str(row["lifecycle"]) != derived_lifecycle
+            or str(row["canonical_effect"]) != expected_effect
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical Admission lifecycle is not derived from its dependencies"
+            )
+
+        if receipt is not None:
+            receipt_keys = {
+                "schema_version",
+                "kind",
+                "contract_schema_sha256",
+                "receipt_id",
+                "transaction_id",
+                "decision_ref",
+                "case_ref",
+                "candidate_ref",
+                "full_rh_a1_binding_digest",
+                "full_rh_a1_resolution_digest",
+                "canonical_prestate",
+                "canonical_poststate",
+                "post_authority_vector_sha256",
+                "changed_pointers",
+                "writer_contract",
+                "canonical_effect",
+            }
+            open_a1 = decision.get("full_rh_a1_binding")
+            expected_open_digest = (
+                None
+                if open_a1 is None
+                else _digest(canonical_json_bytes(open_a1))
+            )
+            candidate_row = connection.execute(
+                "SELECT payload_json FROM candidate_revision WHERE object_id = ? "
+                "AND revision = ?",
+                (row["candidate_id"], row["candidate_revision"]),
+            ).fetchone()
+            if candidate_row is None:
+                raise WorkspaceIntegrityError(
+                    "canonical Admission receipt Candidate is absent"
+                )
+            candidate = loads_strict_json_object(str(candidate_row["payload_json"]))
+            a1_material = _validate_durable_candidate_document(
+                self,
+                connection,
+                candidate=candidate,
+                require_open_a1=False,
+                cas=cas,
+                auxiliary_specs=auxiliary_specs,
+                physical_closure_ids=physical_closure_ids,
+            )
+            expected_resolution_digest = (
+                None
+                if open_a1 is None
+                else (
+                    None
+                    if a1_material is None
+                    else a1_material.get("resolution_digest")
+                )
+            )
+            receipt_material = {
+                key: deep_thaw(value)
+                for key, value in receipt.items()
+                if key not in {"receipt_id", "contract_schema_sha256"}
+            }
+            expected_receipt_id = (
+                "canonical-commit:"
+                + _digest(canonical_json_bytes(receipt_material))
+            )
+            if (
+                set(receipt) != receipt_keys
+                or receipt.get("schema_version") != 1
+                or receipt.get("kind") != "canonical_commit_receipt"
+                or not isinstance(receipt.get("contract_schema_sha256"), str)
+                or re.fullmatch(
+                    r"[0-9a-f]{64}", str(receipt.get("contract_schema_sha256"))
+                )
+                is None
+                or receipt.get("receipt_id") != expected_receipt_id
+                or receipt.get("transaction_id") != transaction_id
+                or receipt.get("decision_ref") != decision_ref
+                or receipt.get("case_ref") != case_ref
+                or receipt.get("candidate_ref") != candidate_ref
+                or receipt.get("full_rh_a1_binding_digest")
+                != expected_open_digest
+                or receipt.get("full_rh_a1_resolution_digest")
+                != expected_resolution_digest
+                or receipt.get("canonical_prestate")
+                != decision["canonical_prestate"]
+                or receipt.get("canonical_poststate")
+                != decision["canonical_poststate"]
+                or receipt["canonical_poststate"]["raw_sha256"]
+                != str(row["successor_digest"])
+                or receipt.get("changed_pointers")
+                != decision["allowlisted_delta_pointers"]
+                or receipt.get("writer_contract") != decision["writer_contract"]
+                or receipt.get("canonical_effect") != "exact_authorized_delta"
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission receipt differs from its exact transaction"
+                )
+
+        if rebind is not None:
+            rebind_keys = {
+                "schema_version",
+                "transaction_id",
+                "decision_ref",
+                "receipt_digest",
+                "mission_id",
+                "mission_close_transition_digest",
+                "workspace_prestate",
+                "post_canonical_authority",
+                "post_canonical_authority_digest",
+                "mission_lifecycle",
+                "workspace_path_status",
+                "canonical_effect",
+                "mathematical_effect",
+            }
+            post_authority = rebind.get("post_canonical_authority")
+            if (
+                set(rebind) != rebind_keys
+                or rebind.get("schema_version")
+                != "mathematical_research.admission_workspace_rebind.v1"
+                or rebind.get("transaction_id") != transaction_id
+                or rebind.get("decision_ref") != decision_ref
+                or rebind.get("receipt_digest")
+                != canonical_payload(receipt).sha256
+                or rebind.get("mission_id") != str(row["mission_id"])
+                or rebind.get("mission_close_transition_digest")
+                != str(row["mission_close_transition_digest"])
+                or not isinstance(post_authority, Mapping)
+                or canonical_payload(post_authority).sha256
+                != rebind.get("post_canonical_authority_digest")
+                or rebind.get("post_canonical_authority_digest")
+                != receipt.get("post_authority_vector_sha256")
+                or post_authority.get("canonical_state_sha256")
+                != str(row["canonical_post_digest"])
+                or rebind.get("mission_lifecycle") != "closed"
+                or rebind.get("workspace_path_status") != "rebound"
+                or rebind.get("canonical_effect") != "exact_authorized_delta"
+                or rebind.get("mathematical_effect") != "none"
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission workspace rebind differs from its exact receipt"
+                )
+
+        transition = intent.get("mission_close_transition")
+        if not isinstance(transition, Mapping):
+            raise WorkspaceIntegrityError(
+                "canonical Admission intent lacks its Mission close dependency"
+            )
+        before_mission = transition.get("before_mission")
+        after_mission = transition.get("after_mission")
+        if not isinstance(before_mission, Mapping) or not isinstance(
+            after_mission, Mapping
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical Admission Mission close snapshots are absent"
+            )
+        from .mission_model import validate_mission_bundle
+
+        validated_before = validate_mission_bundle(deep_thaw(before_mission))
+        validated_after = validate_mission_bundle(deep_thaw(after_mission))
+        if (
+            not validated_before.ok
+            or validated_before.value is None
+            or not validated_after.ok
+            or validated_after.value is None
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical Admission Mission close snapshots are invalid"
+            )
+        before_records = _mission_source_records(validated_before.value)
+        after_records = _mission_source_records(validated_after.value)
+        if set(before_records) != set(after_records):
+            raise WorkspaceIntegrityError(
+                "canonical Admission Mission close changes the identity set"
+            )
+        changed_records = {
+            object_key: (before_records[object_key], payload)
+            for object_key, payload in after_records.items()
+            if canonical_payload(before_records[object_key]).sha256
+            != canonical_payload(payload).sha256
+        }
+
+        stage_specs = {
+            "pending": (
+                "persist_admission_canonical_intent",
+                None,
+                None,
+                "none",
+                {},
+            ),
+            "applied": (
+                "persist_admission_canonical_receipt",
+                receipt,
+                None,
+                "exact_authorized_delta",
+                {},
+            ),
+            "rebound": (
+                "complete_admission_canonical_rebind",
+                receipt,
+                rebind,
+                "exact_authorized_delta",
+                changed_records,
+            ),
+        }
+        journals: dict[str, sqlite3.Row] = {}
+        for stage, (
+            command_kind,
+            stage_receipt,
+            stage_rebind,
+            stage_effect,
+            stage_changed_records,
+        ) in stage_specs.items():
+            journal = self._admission_canonical_stage_journal(
+                connection,
+                row=row,
+                command_kind=command_kind,
+                lifecycle=stage,
+                receipt=stage_receipt,
+                rebind=stage_rebind,
+                canonical_effect=stage_effect,
+                expected_changed_records=stage_changed_records,
+            )
+            if journal is not None:
+                journals[stage] = journal
+
+        expected_stages = {
+            "pending": {"pending"},
+            "applied": {"pending", "applied"},
+            "rebound": {"pending", "applied", "rebound"},
+        }[derived_lifecycle]
+        if set(journals) != expected_stages or any(
+            int(journals[earlier]["project_commit_no"])
+            >= int(journals[later]["project_commit_no"])
+            for earlier, later in (("pending", "applied"), ("applied", "rebound"))
+            if earlier in journals and later in journals
+        ):
+            raise WorkspaceIntegrityError(
+                "canonical Admission lifecycle lacks its exact ordered stage evidence"
+            )
+
+        if rebind is not None:
+            applied_commit = connection.execute(
+                "SELECT project_id, root_digest, canonical_authority_digest "
+                "FROM project_commit WHERE commit_no = ?",
+                (int(journals["applied"]["project_commit_no"]),),
+            ).fetchone()
+            rebound_commit = connection.execute(
+                "SELECT canonical_authority_digest FROM project_commit "
+                "WHERE commit_no = ?",
+                (int(journals["rebound"]["project_commit_no"]),),
+            ).fetchone()
+            snapshot = connection.execute(
+                "SELECT project_id, bundle_digest, bundle_json, source_kind, "
+                "created_at, row_digest FROM mission_bundle_snapshot "
+                "WHERE project_commit_no = ?",
+                (int(journals["rebound"]["project_commit_no"]),),
+            ).fetchone()
+            if applied_commit is None or rebound_commit is None or snapshot is None:
+                raise WorkspaceIntegrityError(
+                    "canonical Admission rebind lacks its authority or Mission dependency"
+                )
+            expected_rebind_prestate = {
+                "project_id": self.project_id,
+                "root_identity": self.paths.root_identity,
+                "project_commit": int(journals["applied"]["project_commit_no"]),
+                "root_digest": str(applied_commit["root_digest"]),
+                "canonical_authority_digest": str(
+                    applied_commit["canonical_authority_digest"]
+                ),
+            }
+            snapshot_values = {
+                "project_commit_no": int(journals["rebound"]["project_commit_no"]),
+                "project_id": str(snapshot["project_id"]),
+                "bundle_digest": str(snapshot["bundle_digest"]),
+                "bundle_json": str(snapshot["bundle_json"]),
+                "source_kind": str(snapshot["source_kind"]),
+                "created_at": str(snapshot["created_at"]),
+            }
+            if (
+                rebind.get("workspace_prestate") != expected_rebind_prestate
+                or str(rebound_commit["canonical_authority_digest"])
+                != rebind.get("post_canonical_authority_digest")
+                or snapshot_values["project_id"] != self.project_id
+                or snapshot_values["source_kind"] != "admission_canonical_rebind"
+                or snapshot_values["bundle_digest"]
+                != transition.get("after_mission_digest")
+                or loads_strict_json_object(snapshot_values["bundle_json"])
+                != after_mission
+                or _row_digest("mission_bundle_snapshot", snapshot_values)
+                != str(snapshot["row_digest"])
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission rebind is not its exact authority and Mission close"
+                )
+
+        return derived_lifecycle, MappingProxyType(journals)
+
+    def _admission_canonical_transaction_record_from_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        transaction_id: str,
+        cas: EvidenceCAS | None = None,
+        auxiliary_specs: Mapping[
+            AuxiliaryTable, _AuxiliarySpec
+        ] = _AUXILIARY_SPECS,
+        physical_closure_ids: frozenset[str] | None = None,
+    ) -> AdmissionCanonicalTransactionRecord:
+        row = connection.execute(
+            "SELECT * FROM admission_canonical_transaction WHERE transaction_id = ?",
+            (transaction_id,),
+        ).fetchone()
+        if row is None:
+            raise StaleCommandError(
+                f"Admission canonical transaction {transaction_id} is not persisted"
+            )
+        intent = loads_strict_json_object(str(row["intent_json"]))
+        successor = loads_strict_json_object(str(row["successor_json"]))
+        receipt = (
+            None
+            if row["receipt_json"] is None
+            else loads_strict_json_object(str(row["receipt_json"]))
+        )
+        rebind = (
+            None
+            if row["workspace_rebind_json"] is None
+            else loads_strict_json_object(str(row["workspace_rebind_json"]))
+        )
+        decision = connection.execute(
+            "SELECT document_digest FROM admission_decision WHERE decision_id = ?",
+            (row["decision_id"],),
+        ).fetchone()
+        case = connection.execute(
+            "SELECT document_digest FROM admission_case WHERE case_id = ?",
+            (row["case_id"],),
+        ).fetchone()
+        candidate = connection.execute(
+            "SELECT payload_digest FROM candidate_revision WHERE object_id = ? "
+            "AND revision = ?",
+            (row["candidate_id"], row["candidate_revision"]),
+        ).fetchone()
+        if (
+            decision is None
+            or str(decision["document_digest"]) != row["decision_digest"]
+            or case is None
+            or intent.get("case_ref", {}).get("digest_sha256")
+            != str(case["document_digest"])
+            or candidate is None
+            or str(candidate["payload_digest"]) != row["candidate_digest"]
+            or canonical_payload(intent).sha256 != row["intent_digest"]
+            or canonical_payload(successor).sha256 != row["successor_digest"]
+            or (receipt is None) != (row["receipt_digest"] is None)
+            or (
+                receipt is not None
+                and canonical_payload(receipt).sha256 != row["receipt_digest"]
+            )
+            or (rebind is None) != (row["workspace_rebind_digest"] is None)
+            or (
+                rebind is not None
+                and canonical_payload(rebind).sha256
+                != row["workspace_rebind_digest"]
+            )
+        ):
+            raise WorkspaceIntegrityError(
+                "Admission canonical transaction document or dependency is stale"
+            )
+        derived_lifecycle, _stage_journals = (
+            self._validate_admission_canonical_transaction_dependencies(
+                connection,
+                row=row,
+                intent=intent,
+                successor=successor,
+                receipt=receipt,
+                rebind=rebind,
+                cas=cas,
+                auxiliary_specs=auxiliary_specs,
+                physical_closure_ids=physical_closure_ids,
+            )
+        )
+        metadata = self._metadata(connection)
+        record = _issue_admission_canonical_transaction_record(
+            project_id=str(metadata["project_id"]),
+            root_identity=self.paths.root_identity,
+            project_commit=int(metadata["current_project_commit"]),
+            root_digest=str(metadata["current_root_digest"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            transaction_id=str(row["transaction_id"]),
+            decision_id=str(row["decision_id"]),
+            decision_digest=str(row["decision_digest"]),
+            case_id=str(row["case_id"]),
+            candidate_id=str(row["candidate_id"]),
+            candidate_revision=int(row["candidate_revision"]),
+            candidate_digest=str(row["candidate_digest"]),
+            mission_id=str(row["mission_id"]),
+            mission_close_transition_digest=str(
+                row["mission_close_transition_digest"]
+            ),
+            intent=intent,
+            intent_digest=str(row["intent_digest"]),
+            successor=successor,
+            successor_digest=str(row["successor_digest"]),
+            canonical_pre_digest=str(row["canonical_pre_digest"]),
+            canonical_post_digest=str(row["canonical_post_digest"]),
+            lifecycle=derived_lifecycle,
+            receipt=receipt,
+            receipt_digest=(
+                None if row["receipt_digest"] is None else str(row["receipt_digest"])
+            ),
+            workspace_rebind=rebind,
+            workspace_rebind_digest=(
+                None
+                if row["workspace_rebind_digest"] is None
+                else str(row["workspace_rebind_digest"])
+            ),
+            canonical_effect=str(row["canonical_effect"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+        self.reissue_admission_canonical_close(record)
+        return record
+
+    def _validated_admission_transactions_for_integrity(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        validated_journals: Sequence[_ValidatedTransitionJournalRow],
+        cas: EvidenceCAS | None = None,
+        auxiliary_specs: Mapping[
+            AuxiliaryTable, _AuxiliarySpec
+        ] = _AUXILIARY_SPECS,
+        physical_closure_ids: frozenset[str] | None = None,
+    ) -> Mapping[str, AdmissionCanonicalTransactionRecord]:
+        """Validate mutable transaction rows through their immutable stage history."""
+
+        transaction_ids: set[str] = set()
+        allowed_commands = {
+            "persist_admission_canonical_intent",
+            "persist_admission_canonical_receipt",
+            "complete_admission_canonical_rebind",
+        }
+        for journal in validated_journals:
+            references = [
+                reference
+                for reference in journal.auxiliary_writes
+                if isinstance(reference, Mapping)
+                and reference.get("table")
+                == AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION.value
+            ]
+            if not references:
+                continue
+            if (
+                len(references) != 1
+                or len(journal.auxiliary_writes) != 1
+                or str(journal.row["command_kind"]) not in allowed_commands
+            ):
+                raise WorkspaceIntegrityError(
+                    "canonical Admission transaction stage history is ambiguous"
+                )
+            primary_key = references[0].get("primary_key")
+            if (
+                not isinstance(primary_key, Mapping)
+                or set(primary_key) != {"transaction_id"}
+                or not isinstance(primary_key.get("transaction_id"), str)
+                or not primary_key["transaction_id"]
+            ):
+                raise WorkspaceIntegrityError(
+                    "journaled canonical Admission transaction identity is invalid"
+                )
+            transaction_ids.add(str(primary_key["transaction_id"]))
+        persisted_ids = {
+            str(row["transaction_id"])
+            for row in connection.execute(
+                "SELECT transaction_id FROM admission_canonical_transaction"
+            )
+        }
+        if persisted_ids != transaction_ids:
+            raise WorkspaceIntegrityError(
+                "canonical Admission transactions do not equal their journaled history"
+            )
+        return MappingProxyType(
+            {
+                transaction_id: (
+                    self._admission_canonical_transaction_record_from_connection(
+                        connection,
+                        transaction_id=transaction_id,
+                        cas=cas,
+                        auxiliary_specs=auxiliary_specs,
+                        physical_closure_ids=physical_closure_ids,
+                    )
+                )
+                for transaction_id in sorted(transaction_ids)
+            }
+        )
+
+    def read_admission_canonical_transaction(
+        self,
+        *,
+        transaction_id: str | None = None,
+        decision_id: str | None = None,
+    ) -> AdmissionCanonicalTransactionRecord:
+        """Read one exact restart record by transaction or Decision identity."""
+
+        if (transaction_id is None) == (decision_id is None):
+            raise ValueError(
+                "exactly one of transaction_id or decision_id must be supplied"
+            )
+        if transaction_id is None:
+            decision_id = _require_text(decision_id, "decision_id")
+            with self._connection(read_only=True) as connection:
+                row = connection.execute(
+                    "SELECT transaction_id FROM admission_canonical_transaction "
+                    "WHERE decision_id = ?",
+                    (decision_id,),
+                ).fetchone()
+                if row is None:
+                    raise StaleCommandError(
+                        f"Admission Decision {decision_id} has no canonical transaction"
+                    )
+                transaction_id = str(row["transaction_id"])
+        transaction_id = _require_text(transaction_id, "transaction_id")
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                record = self._admission_canonical_transaction_record_from_connection(
+                    connection,
+                    transaction_id=transaction_id,
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+        return record
+
+    def read_nonterminal_admission_canonical_transaction(
+        self,
+    ) -> AdmissionCanonicalTransactionRecord | None:
+        """Read the singular pending/applied Admission transaction, if any."""
+
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                rows = tuple(
+                    connection.execute(
+                        "SELECT transaction_id, lifecycle "
+                        "FROM admission_canonical_transaction "
+                        "ORDER BY transaction_id"
+                    )
+                )
+                raw_nonterminal = tuple(
+                    row
+                    for row in rows
+                    if str(row["lifecycle"]) in {"pending", "applied"}
+                )
+                if len(raw_nonterminal) > 1:
+                    raise WorkspaceIntegrityError(
+                        "multiple nonterminal canonical Admission transactions exist"
+                    )
+                records = tuple(
+                    self._admission_canonical_transaction_record_from_connection(
+                        connection,
+                        transaction_id=str(row["transaction_id"]),
+                    )
+                    for row in rows
+                )
+                nonterminal = tuple(
+                    record
+                    for record in records
+                    if record.lifecycle in {"pending", "applied"}
+                )
+                if not nonterminal:
+                    return None
+                return nonterminal[0]
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+    def read_candidate_a1_binding(
+        self,
+        *,
+        candidate_id: str,
+        candidate_revision: int,
+        candidate_digest: str,
+        require_resolved: bool = False,
+    ) -> CandidateA1StoreBinding:
+        """Reissue the exact current Candidate-to-A1 state from durable rows.
+
+        Admission reads the exact open binding with the default.  The optional
+        resolved gate is reserved for later resolution, reconciliation, and
+        canonical-writer checks.  Registration uses the same reconstruction
+        internally while requiring the hold to be open.
+        """
+
+        candidate_id = _require_text(candidate_id, "candidate_id")
+        if (
+            isinstance(candidate_revision, bool)
+            or not isinstance(candidate_revision, int)
+            or candidate_revision < 1
+        ):
+            raise ValueError("candidate_revision must be positive")
+        if not isinstance(candidate_digest, str) or re.fullmatch(
+            r"[0-9a-f]{64}", candidate_digest
+        ) is None:
+            raise ValueError("candidate_digest must be lowercase SHA-256")
+        if not isinstance(require_resolved, bool):
+            raise TypeError("require_resolved must be boolean")
+        with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            try:
+                return self._candidate_a1_binding_from_connection(
+                    connection,
+                    candidate_id=candidate_id,
+                    candidate_revision=candidate_revision,
+                    candidate_digest=candidate_digest,
+                    require_resolved=require_resolved,
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+    @contextmanager
+    def hold_resolved_candidate_a1_binding(
+        self,
+        *,
+        candidate_id: str,
+        candidate_revision: int,
+        candidate_digest: str,
+    ) -> Iterator[CandidateA1StoreBinding]:
+        """Hold a fresh resolved Candidate/A1 view under a writer reservation.
+
+        Callers must acquire their canonical-writer lease first, then enter this
+        guard.  The reserved SQLite transaction prevents Candidate, project,
+        A1, or intersecting A2 state from advancing until the caller exits.
+        Callers must not re-enter this WorkspaceStore while the guard is held.
+        """
+
+        candidate_id = _require_text(candidate_id, "candidate_id")
+        if (
+            isinstance(candidate_revision, bool)
+            or not isinstance(candidate_revision, int)
+            or candidate_revision < 1
+        ):
+            raise ValueError("candidate_revision must be positive")
+        if not isinstance(candidate_digest, str) or re.fullmatch(
+            r"[0-9a-f]{64}", candidate_digest
+        ) is None:
+            raise ValueError("candidate_digest must be lowercase SHA-256")
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                binding = self._candidate_a1_binding_from_connection(
+                    connection,
+                    candidate_id=candidate_id,
+                    candidate_revision=candidate_revision,
+                    candidate_digest=candidate_digest,
+                    require_resolved=True,
+                )
+                yield binding
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
     def read_research_control_snapshot(self) -> ResearchControlStoreSnapshot:
         """Issue the sole pinned P11-D research-control readback.
 
@@ -9366,11 +24649,16 @@ class WorkspaceStore:
                 )
                 if str(metadata["operating_mode"]) == "pre_cutover_observer":
                     mission_bundle_sha256 = None
+                    current_authorization_resource_usage = deep_freeze({})
                     source_document = _card11_research_control_source_document(
                         connection,
                         metadata=metadata,
                     )
                 else:
+                    _reject_nonterminal_canonical_transaction(
+                        connection,
+                        operation="research-control snapshot",
+                    )
                     mission_bundle, mission_bundle_sha256 = (
                         _load_current_mission_bundle_snapshot(
                             connection,
@@ -9378,9 +24666,16 @@ class WorkspaceStore:
                         )
                     )
                     source_document = _research_control_source_document(
+                        self,
                         connection,
                         metadata=metadata,
                         mission_bundle=mission_bundle,
+                    )
+                    current_authorization_resource_usage = (
+                        _current_authorization_resource_usage_from_store(
+                            connection,
+                            mission_bundle,
+                        )
                     )
             finally:
                 if connection.in_transaction:
@@ -9415,6 +24710,9 @@ class WorkspaceStore:
             ),
             writer_epoch_high_watermark=writer_epoch_high_watermark,
             mission_bundle_sha256=mission_bundle_sha256,
+            current_authorization_resource_usage=(
+                current_authorization_resource_usage
+            ),
             source_snapshot=bound.value,
             projection=derived.value,
             adapter_state=str(source_document["launch_control"]["adapter_state"]),
@@ -9842,10 +25140,13 @@ class WorkspaceStore:
         cas: EvidenceCAS,
         closure_id: str,
         metadata: sqlite3.Row,
+        pending_canonical_authority_digest: str | None = None,
+        auxiliary_specs: Mapping[
+            AuxiliaryTable, _AuxiliarySpec
+        ] = _AUXILIARY_SPECS,
     ) -> VerifiedEvidenceClosureBundle:
         closure_row = connection.execute(
-            "SELECT root_kind, root_digest, members_json, contract_json "
-            "FROM closure_manifest WHERE closure_id = ?",
+            "SELECT * FROM closure_manifest WHERE closure_id = ?",
             (closure_id,),
         ).fetchone()
         if closure_row is None:
@@ -9862,11 +25163,34 @@ class WorkspaceStore:
         expected_members = [member.to_payload() for member in manifest.members]
         if canonical_json_bytes(persisted_members) != canonical_json_bytes(expected_members):
             raise WorkspaceIntegrityError("committed Evidence closure members diverge")
+        if pending_canonical_authority_digest is None:
+            origin = _validated_persisted_closure_authority_at_write(
+                connection,
+                closure_id=closure_id,
+                auxiliary_specs=auxiliary_specs,
+            )
+            expected_authority_digest = origin.canonical_authority_digest
+        else:
+            if (
+                not isinstance(pending_canonical_authority_digest, str)
+                or re.fullmatch(
+                    r"[0-9a-f]{64}", pending_canonical_authority_digest
+                )
+                is None
+                or pending_canonical_authority_digest
+                != str(metadata["canonical_authority_digest"])
+            ):
+                raise WorkspaceIntegrityError(
+                    "pending Evidence closure authority is stale"
+                )
+            expected_authority_digest = pending_canonical_authority_digest
         if (
             canonical_payload(manifest.canonical_pre_state).sha256
-            != str(metadata["canonical_authority_digest"])
+            != expected_authority_digest
         ):
-            raise WorkspaceIntegrityError("Evidence closure canonical pre-state is stale")
+            raise WorkspaceIntegrityError(
+                "Evidence closure canonical pre-state differs from its authority-at-write"
+            )
 
         records: dict[str, BlobRecord] = {}
         for digest in manifest.blob_sha256s:
@@ -10069,6 +25393,252 @@ class WorkspaceStore:
                 metadata=self._metadata(connection),
             )
 
+    def read_verified_evidence_revision(
+        self,
+        *,
+        cas: EvidenceCAS,
+        evidence_id: str,
+        revision: int | None = None,
+    ) -> VerifiedEvidenceRevision:
+        """Read and physically reverify one current or historical Evidence revision."""
+
+        if not isinstance(cas, EvidenceCAS) or cas.root != self.paths.root:
+            raise WorkspaceIntegrityError(
+                "Evidence CAS is not bound to this workspace root"
+            )
+        evidence_id = _require_text(evidence_id, "evidence_id")
+        if revision is not None and (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or revision < 1
+        ):
+            raise ValueError("Evidence revision must be positive or omitted")
+        with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation="ordinary Evidence revision reads",
+            )
+            connection.execute("BEGIN")
+            try:
+                metadata = self._metadata(connection)
+                head = connection.execute(
+                    "SELECT revision, payload_digest FROM evidence_item_head "
+                    "WHERE evidence_id = ?",
+                    (evidence_id,),
+                ).fetchone()
+                if head is None:
+                    raise WorkspaceIntegrityError("Evidence head is absent")
+                selected_revision = (
+                    int(head["revision"]) if revision is None else revision
+                )
+                row = connection.execute(
+                    "SELECT * FROM evidence_item_revision WHERE evidence_id = ? "
+                    "AND revision = ?",
+                    (evidence_id, selected_revision),
+                ).fetchone()
+                if row is None:
+                    raise WorkspaceIntegrityError("Evidence revision is absent")
+                role_rows = list(
+                    connection.execute(
+                        "SELECT ordinal, role, blob_sha256 FROM evidence_blob "
+                        "WHERE evidence_id = ? AND evidence_revision = ? "
+                        "ORDER BY ordinal",
+                        (evidence_id, selected_revision),
+                    )
+                )
+                if [int(item["ordinal"]) for item in role_rows] != list(
+                    range(len(role_rows))
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Evidence Blob order is not complete and contiguous"
+                    )
+
+                def json_value(column: str) -> Any:
+                    return loads_strict_json(str(row[column]))
+
+                payload = _evidence_revision_payload_from_values(
+                    {
+                        "evidence_id": evidence_id,
+                        "revision": selected_revision,
+                        "subtype": str(row["subtype"]),
+                        "subject_json": json_value("subject_json"),
+                        "exact_scope_json": json_value("exact_scope_json"),
+                        "rigor": str(row["rigor"]),
+                        "limitations_json": json_value("limitations_json"),
+                        "non_inferences_json": json_value("non_inferences_json"),
+                        "security_json": json_value("security_json"),
+                        "retention_json": json_value("retention_json"),
+                        "availability_state": str(row["availability_state"]),
+                    },
+                    [
+                        (
+                            int(item["ordinal"]),
+                            str(item["role"]),
+                            str(item["blob_sha256"]),
+                        )
+                        for item in role_rows
+                    ],
+                )
+                payload_digest = canonical_payload(payload).sha256
+                if (
+                    payload_digest != str(row["payload_digest"])
+                    or str(row["availability_state"]) != "verified_available"
+                    or str(row["canonical_effect"]) != "none"
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Evidence revision payload or availability is stale"
+                    )
+                evidence = EvidenceItemRevision(
+                    evidence_id=evidence_id,
+                    revision=selected_revision,
+                    subtype=str(payload["subtype"]),
+                    subject=payload["subject"],
+                    exact_scope=payload["exact_scope"],
+                    rigor=str(payload["rigor"]),
+                    limitations=tuple(str(item) for item in payload["limitations"]),
+                    non_inferences=tuple(
+                        str(item) for item in payload["non_inferences"]
+                    ),
+                    security_classification=str(
+                        payload["security_classification"]
+                    ),
+                    retention=str(payload["retention"]),
+                    blob_roles=tuple(
+                        (str(item[0]), str(item[1]))
+                        for item in payload["blob_roles"]
+                    ),
+                    availability_state=str(payload["availability_state"]),
+                )
+                own_closures: list[str] = []
+                for closure_row in connection.execute(
+                    "SELECT closure_id, contract_json FROM closure_manifest "
+                    "ORDER BY closure_id"
+                ):
+                    manifest = closure_manifest_from_payload(
+                        loads_strict_json_object(str(closure_row["contract_json"]))
+                    )
+                    if (
+                        manifest.root.relation == "evidence"
+                        and manifest.root.target_kind == "evidence"
+                        and manifest.root.target_id == evidence_id
+                        and manifest.root.target_revision == selected_revision
+                    ):
+                        own_closures.append(str(closure_row["closure_id"]))
+                if len(own_closures) != 1:
+                    raise WorkspaceIntegrityError(
+                        "Evidence revision requires exactly one own-root closure"
+                    )
+                closure = self._load_verified_closure_bundle_from_connection(
+                    connection,
+                    cas=cas,
+                    closure_id=own_closures[0],
+                    metadata=metadata,
+                )
+                blob_bytes: list[tuple[str, str, bytes]] = []
+                records = closure.blob_records
+                for role, digest in evidence.blob_roles:
+                    record = records.get(digest)
+                    if record is None:
+                        raise WorkspaceIntegrityError(
+                            "Evidence Blob is absent from its verified closure"
+                        )
+                    try:
+                        raw = cas.path_for_digest(digest).read_bytes()
+                    except OSError as exc:
+                        raise WorkspaceIntegrityError(
+                            "Evidence CAS bytes are unreadable"
+                        ) from exc
+                    if (
+                        len(raw) != record.length
+                        or hashlib.sha256(raw).hexdigest() != digest
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "Evidence CAS bytes changed after closure verification"
+                        )
+                    blob_bytes.append((role, digest, raw))
+                provenance = tuple(
+                    deep_freeze(
+                        {
+                            "provenance_id": str(item["provenance_id"]),
+                            "evidence_id": evidence_id,
+                            "evidence_revision": selected_revision,
+                            "origin": loads_strict_json(str(item["origin_json"])),
+                            "activity": loads_strict_json(
+                                str(item["activity_json"])
+                            ),
+                            "agent": loads_strict_json(str(item["agent_json"])),
+                            "tool": loads_strict_json(str(item["tool_json"])),
+                            "input": loads_strict_json(str(item["input_json"])),
+                            "transformation": loads_strict_json(
+                                str(item["transformation_json"])
+                            ),
+                            "custody": loads_strict_json(
+                                str(item["custody_json"])
+                            ),
+                        }
+                    )
+                    for item in connection.execute(
+                        "SELECT * FROM provenance_event WHERE evidence_id = ? "
+                        "AND evidence_revision = ? ORDER BY provenance_id",
+                        (evidence_id, selected_revision),
+                    )
+                )
+                disclosures = tuple(
+                    deep_freeze(
+                        {
+                            "disclosure_id": str(item["disclosure_id"]),
+                            "evidence_id": evidence_id,
+                            "evidence_revision": selected_revision,
+                            "model": loads_strict_json(str(item["model_json"])),
+                            "exposure": loads_strict_json(
+                                str(item["exposure_json"])
+                            ),
+                            "method": loads_strict_json(str(item["method_json"])),
+                            "sources": loads_strict_json(
+                                str(item["sources_json"])
+                            ),
+                            "implementation": loads_strict_json(
+                                str(item["implementation_json"])
+                            ),
+                            "environment": loads_strict_json(
+                                str(item["environment_json"])
+                            ),
+                            "correlation": loads_strict_json(
+                                str(item["correlation_json"])
+                            ),
+                        }
+                    )
+                    for item in connection.execute(
+                        "SELECT * FROM independence_disclosure WHERE "
+                        "evidence_id = ? AND evidence_revision = ? "
+                        "ORDER BY disclosure_id",
+                        (evidence_id, selected_revision),
+                    )
+                )
+                value = _issue_verified_evidence_revision(
+                    project_id=self.project_id,
+                    root_identity=self.paths.root_identity,
+                    project_commit=int(metadata["current_project_commit"]),
+                    project_root_digest=str(metadata["current_root_digest"]),
+                    canonical_authority_digest=str(
+                        metadata["canonical_authority_digest"]
+                    ),
+                    evidence=evidence,
+                    payload_digest=payload_digest,
+                    is_current_head=(
+                        selected_revision == int(head["revision"])
+                        and payload_digest == str(head["payload_digest"])
+                    ),
+                    closure=closure,
+                    blob_bytes=tuple(blob_bytes),
+                    provenance=provenance,
+                    independence_disclosures=disclosures,
+                )
+            finally:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+        return value
+
     def _derive_evidence_read_handle(
         self,
         *,
@@ -10260,6 +25830,9 @@ class WorkspaceStore:
         self,
         *,
         _connection_override: sqlite3.Connection | None = None,
+        _backup_scope_override: _RecoveryBackupIntegrityScope | None = None,
+        _historical_schema6_authority: object | None = None,
+        _historical_schema7_authority: object | None = None,
         _allow_sealed_delete: bool = False,
     ) -> WorkspaceIntegrityReport:
         """Verify the live store or one caller-owned immutable SQLite snapshot.
@@ -10269,6 +25842,73 @@ class WorkspaceStore:
         does not relax the project, root, schema, or authority bindings.
         """
 
+        historical_schema6 = (
+            _historical_schema6_authority
+            is _HISTORICAL_SCHEMA6_IMMUTABLE_SNAPSHOT_AUTHORITY
+        )
+        historical_schema7 = (
+            _historical_schema7_authority
+            is _HISTORICAL_SCHEMA7_IMMUTABLE_SNAPSHOT_AUTHORITY
+        )
+        if _historical_schema6_authority is not None and not historical_schema6:
+            raise WorkspaceIntegrityError(
+                "historical schema6 integrity authority is invalid"
+            )
+        if _historical_schema7_authority is not None and not historical_schema7:
+            raise WorkspaceIntegrityError(
+                "historical schema7 integrity authority is invalid"
+            )
+        if historical_schema6 and historical_schema7:
+            raise WorkspaceIntegrityError(
+                "historical schema authority cannot name two generations"
+            )
+        scoped_backup = _backup_scope_override is not None
+        if scoped_backup:
+            if type(_backup_scope_override) is not _RecoveryBackupIntegrityScope:
+                raise WorkspaceIntegrityError(
+                    "immutable backup integrity requires an exact issued scope"
+                )
+            try:
+                _backup_scope_override.verify_issued()
+            except (TypeError, ValueError) as exc:
+                raise WorkspaceIntegrityError(
+                    "immutable backup integrity scope was not issued"
+                ) from exc
+        if scoped_backup:
+            assert _backup_scope_override is not None
+            inventory_digests = tuple(
+                item.sha256 for item in _backup_scope_override.inventory
+            )
+            if (
+                inventory_digests
+                != tuple(sorted(set(inventory_digests)))
+                or set(inventory_digests)
+                != set(_backup_scope_override.closure.blob_sha256s)
+                or _backup_scope_override.database
+                == self.paths.database.resolve(strict=False)
+                or _backup_scope_override.cas_root
+                == self.paths.root.resolve(strict=True)
+            ):
+                raise WorkspaceIntegrityError(
+                    "immutable backup scope differs from its database, CAS, or closure"
+                )
+        if (historical_schema6 or historical_schema7) and (
+            _connection_override is None or not scoped_backup
+        ):
+            raise WorkspaceIntegrityError(
+                "historical schema integrity requires immutable database and CAS overrides"
+            )
+        if scoped_backup and _connection_override is None:
+            raise WorkspaceIntegrityError(
+                "immutable backup scope requires a caller-owned immutable connection"
+            )
+        if scoped_backup and not _allow_sealed_delete:
+            raise WorkspaceIntegrityError(
+                "immutable backup integrity requires a sealed read-only connection"
+            )
+
+        scoped_database_identity: tuple[str, int] | None = None
+        scoped_tree_digest: str | None = None
         try:
             connection_context = (
                 self._connection(read_only=True)
@@ -10276,10 +25916,64 @@ class WorkspaceStore:
                 else nullcontext(_connection_override)
             )
             with connection_context as connection:
-                schema = verify_schema(
-                    connection,
-                    allow_sealed_delete=_allow_sealed_delete,
-                )
+                if scoped_backup:
+                    assert _backup_scope_override is not None
+                    if connection.in_transaction:
+                        raise WorkspaceIntegrityError(
+                            "immutable backup integrity forbids an active transaction"
+                        )
+                    attached = tuple(connection.execute("PRAGMA database_list"))
+                    if len(attached) != 1 or str(attached[0][1]) != "main":
+                        raise WorkspaceIntegrityError(
+                            "immutable backup integrity forbids attached databases"
+                        )
+                    try:
+                        main_database = Path(str(attached[0][2])).resolve(strict=True)
+                    except (OSError, ValueError) as exc:
+                        raise WorkspaceIntegrityError(
+                            "immutable backup integrity cannot resolve its main database"
+                        ) from exc
+                    if main_database != _backup_scope_override.database:
+                        raise WorkspaceIntegrityError(
+                            "immutable backup integrity scope names another database"
+                        )
+                    scoped_database_identity = _recovery_scope_file_identity(
+                        main_database
+                    )
+                    scoped_tree_digest = _recovery_scope_tree_digest(
+                        database=main_database,
+                        cas_root=_backup_scope_override.cas_root,
+                        inventory=_backup_scope_override.inventory,
+                    )
+                    if (
+                        scoped_database_identity
+                        != (
+                            _backup_scope_override.database_sha256,
+                            _backup_scope_override.database_length,
+                        )
+                        or scoped_tree_digest
+                        != _backup_scope_override.snapshot_tree_sha256
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "immutable backup scope changed after issuance"
+                        )
+                    if int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM sqlite_temp_master"
+                        ).fetchone()[0]
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "immutable backup integrity forbids temporary schema shadows"
+                        )
+                if historical_schema6:
+                    schema = _verify_historical_schema6_snapshot(connection)
+                elif historical_schema7:
+                    schema = _verify_historical_schema7_snapshot(connection)
+                else:
+                    schema = verify_schema(
+                        connection,
+                        allow_sealed_delete=_allow_sealed_delete,
+                    )
                 metadata = self._metadata(connection)
                 if str(metadata["project_id"]) != self.project_id:
                     raise WorkspaceIntegrityError("workspace project identity changed")
@@ -10291,19 +25985,134 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError("canonical authority binding digest mismatch")
                 if metadata["application_version"] != APPLICATION_VERSION:
                     raise WorkspaceIntegrityError("workspace application version mismatch")
-                if int(metadata["schema_version"]) != SCHEMA_VERSION:
+                expected_schema_version = (
+                    6 if historical_schema6 else 7 if historical_schema7 else SCHEMA_VERSION
+                )
+                if int(metadata["schema_version"]) != expected_schema_version:
                     raise WorkspaceIntegrityError("workspace metadata schema version mismatch")
 
                 operating_mode = str(metadata["operating_mode"])
                 root_digest_version = int(metadata["root_digest_version"])
-                if (operating_mode, root_digest_version) not in {
-                    ("inactive_foundation", 1),
-                    ("pre_cutover_observer", 2),
-                    ("mission_runtime", 3),
-                }:
+                allowed_mode_pairs = (
+                    ({("mission_runtime", 3)} if historical_schema6 else {("mission_runtime", 4)})
+                    if historical_schema6 or historical_schema7
+                    else {
+                        ("inactive_foundation", 1),
+                        ("pre_cutover_observer", 2),
+                        ("mission_runtime", 4),
+                    }
+                )
+                if (operating_mode, root_digest_version) not in allowed_mode_pairs:
                     raise WorkspaceIntegrityError(
                         "workspace operating mode and root-digest version disagree"
                     )
+                if (historical_schema6 or historical_schema7) and (
+                    str(metadata["lifecycle"])
+                    not in {"offline", "quiesced"}
+                    or metadata["current_writer_epoch"] is not None
+                ):
+                    raise WorkspaceIntegrityError(
+                        "historical recovery snapshot is not quiesced"
+                    )
+                integrity_cas = (
+                    EvidenceCAS(self.paths)
+                    if not scoped_backup
+                    else EvidenceCAS(
+                        WorkspacePaths.from_root(
+                            _backup_scope_override.cas_root
+                        )
+                    )
+                )
+                physical_closure_ids: frozenset[str] | None = None
+                if scoped_backup:
+                    assert _backup_scope_override is not None
+                    physical_closure_ids = frozenset(
+                        {_backup_scope_override.closure.closure_id}
+                    )
+                    try:
+                        for expected_record in _backup_scope_override.inventory:
+                            blob_row = connection.execute(
+                            "SELECT sha256, byte_length, media_type, encoding, "
+                            "integrity_state, availability_state, logical_cas_path, "
+                            "first_verified_at, last_verified_at, quarantine_state "
+                            "FROM blob WHERE sha256 = ?",
+                            (expected_record.sha256,),
+                            ).fetchone()
+                            if blob_row is None:
+                                raise WorkspaceIntegrityError(
+                                    "backup-scoped Blob metadata is absent"
+                                )
+                            record = BlobRecord(
+                                sha256=str(blob_row["sha256"]),
+                                length=int(blob_row["byte_length"]),
+                                media_type=str(blob_row["media_type"]),
+                                encoding=(
+                                    str(blob_row["encoding"])
+                                    if blob_row["encoding"] is not None
+                                    else None
+                                ),
+                                logical_path=str(blob_row["logical_cas_path"]),
+                                integrity_state=str(blob_row["integrity_state"]),
+                                availability_state=str(
+                                    blob_row["availability_state"]
+                                ),
+                                quarantine_state=str(blob_row["quarantine_state"]),
+                                quarantine_reason=None,
+                                first_verified_at=(
+                                    str(blob_row["first_verified_at"])
+                                    if blob_row["first_verified_at"] is not None
+                                    else ""
+                                ),
+                                last_verified_at=(
+                                    str(blob_row["last_verified_at"])
+                                    if blob_row["last_verified_at"] is not None
+                                    else ""
+                                ),
+                            )
+                            if (
+                                not record.ordinary_available
+                                or record != expected_record
+                            ):
+                                raise WorkspaceIntegrityError(
+                                    "backup-scoped Blob metadata is inconsistent"
+                                )
+                            integrity_cas.verify_record(record)
+                    except EvidenceStoreError as exc:
+                        raise WorkspaceIntegrityError(
+                            "immutable backup CAS differs from scoped Blob metadata"
+                        ) from exc
+                    verified_scope = self._load_verified_closure_bundle_from_connection(
+                        connection,
+                        cas=integrity_cas,
+                        closure_id=_backup_scope_override.closure.closure_id,
+                        metadata=metadata,
+                        auxiliary_specs=(
+                            _ROOT3_AUXILIARY_SPECS
+                            if historical_schema6
+                            else _AUXILIARY_SPECS
+                        ),
+                    )
+                    if verified_scope.manifest != _backup_scope_override.closure:
+                        raise WorkspaceIntegrityError(
+                            "immutable backup closure differs from persisted scope"
+                        )
+                    for closure_row in connection.execute(
+                        "SELECT closure_id FROM closure_manifest ORDER BY closure_id"
+                    ):
+                        if (
+                            str(closure_row["closure_id"])
+                            == _backup_scope_override.closure.closure_id
+                        ):
+                            continue
+                        _validated_persisted_closure_authority_at_write(
+                            connection,
+                            closure_id=str(closure_row["closure_id"]),
+                            auxiliary_specs=(
+                                _ROOT3_AUXILIARY_SPECS
+                                if historical_schema6
+                                else _AUXILIARY_SPECS
+                            ),
+                        )
                 activation_records = tuple(
                     connection.execute(
                         "SELECT * FROM card11_activation_record "
@@ -10418,40 +26227,16 @@ class WorkspaceStore:
                             "quiesced Card11 workspace lacks its complete source chain"
                         )
 
-                current_epoch = metadata["current_writer_epoch"]
-                active_rows = tuple(
-                    connection.execute(
-                        "SELECT epoch, owner FROM writer_epoch WHERE lifecycle = 'active'"
-                    )
+                current_epoch = (
+                    int(metadata["current_writer_epoch"])
+                    if metadata["current_writer_epoch"] is not None
+                    else None
                 )
-                if current_epoch is None and active_rows:
-                    raise WorkspaceIntegrityError("active writer exists without metadata binding")
-                if current_epoch is not None:
-                    if len(active_rows) != 1 or int(active_rows[0]["epoch"]) != int(current_epoch):
-                        raise WorkspaceIntegrityError("current writer epoch is not uniquely active")
-                previous_epoch: int | None = None
-                for expected_epoch, row in enumerate(
-                    connection.execute(
-                        "SELECT * FROM writer_epoch ORDER BY epoch"
-                    ),
-                    start=1,
-                ):
-                    epoch = int(row["epoch"])
-                    predecessor_epoch = (
-                        int(row["predecessor_epoch"])
-                        if row["predecessor_epoch"] is not None
-                        else None
-                    )
-                    if epoch != expected_epoch or predecessor_epoch != previous_epoch:
-                        raise WorkspaceIntegrityError("writer epoch chain is not contiguous")
-                    writer_values = {
-                        column: row[column] for column in _WRITER_DIGEST_COLUMNS
-                    }
-                    if _writer_digest(writer_values) != row["row_digest"]:
-                        raise WorkspaceIntegrityError("writer epoch row digest mismatch")
-                    if row["takeover_evidence_json"] is not None:
-                        loads_strict_json_object(str(row["takeover_evidence_json"]))
-                    previous_epoch = epoch
+                _validated_writer_epoch_chain(
+                    connection,
+                    project_id=self.project_id,
+                    current_writer_epoch=current_epoch,
+                )
 
                 from .mission_model import validate_mission_bundle
 
@@ -10501,8 +26286,11 @@ class WorkspaceStore:
                     current_document = loads_strict_json_object(
                         str(mission_snapshots[-1]["bundle_json"])
                     )
-                    expected_reservations = _mission_reservation_state_projection(
-                        current_document
+                    expected_reservations = (
+                        _mission_reservation_projection_with_current_store_settlements(
+                            connection,
+                            current_document,
+                        )
                     )
                     if canonical_payload(
                         current_reservations
@@ -10510,6 +26298,35 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError(
                             "durable Reservations do not match the current Mission snapshot"
                         )
+                    if operating_mode == "mission_runtime":
+                        for candidate_row in connection.execute(
+                            "SELECT payload_json, payload_digest "
+                            "FROM candidate_revision "
+                            "ORDER BY object_id, revision"
+                        ):
+                            candidate = loads_strict_json_object(
+                                str(candidate_row["payload_json"])
+                            )
+                            if (
+                                canonical_payload(candidate).sha256
+                                != str(candidate_row["payload_digest"])
+                            ):
+                                raise WorkspaceIntegrityError(
+                                    "Candidate revision payload digest mismatch"
+                                )
+                            _validate_durable_candidate_document(
+                                self,
+                                connection,
+                                candidate=candidate,
+                                require_open_a1=False,
+                                cas=integrity_cas,
+                                auxiliary_specs=(
+                                    _ROOT3_AUXILIARY_SPECS
+                                    if historical_schema6
+                                    else _AUXILIARY_SPECS
+                                ),
+                                physical_closure_ids=physical_closure_ids,
+                            )
                 elif current_reservations:
                     raise WorkspaceIntegrityError(
                         "durable Reservations exist without a Mission snapshot"
@@ -10572,29 +26389,89 @@ class WorkspaceStore:
                 if commit is None or commit["root_digest"] != expected_root:
                     raise WorkspaceIntegrityError("current project commit is missing or mismatched")
 
-                predecessor: str | None = None
-                journal_count = 0
+                validated_journals = _validated_transition_journal_chain(
+                    connection,
+                    project_id=self.project_id,
+                )
+                root_transition_rows: tuple[sqlite3.Row, ...] = ()
+                schema7_execution_rows: tuple[sqlite3.Row, ...] = ()
+                schema8_execution_rows: tuple[sqlite3.Row, ...] = ()
+                if not historical_schema6:
+                    root_transition_rows = tuple(
+                        connection.execute(
+                            "SELECT migration_execution_id, migration_attempt_id "
+                            "FROM workspace_root_contract_transition"
+                        )
+                    )
+                    schema7_execution_rows = tuple(
+                        connection.execute(
+                            "SELECT execution_id, attempt_id FROM migration_execution "
+                            "WHERE target_schema_version = 7"
+                        )
+                    )
+                    schema8_execution_rows = tuple(
+                        connection.execute(
+                            "SELECT execution_id, attempt_id FROM migration_execution "
+                            "WHERE target_schema_version = 8"
+                        )
+                    )
+                if root_transition_rows or schema7_execution_rows:
+                    if (
+                        operating_mode != "mission_runtime"
+                        or root_digest_version != 4
+                        or len(root_transition_rows) != 1
+                        or len(schema7_execution_rows) != 1
+                        or tuple(root_transition_rows[0])
+                        != tuple(schema7_execution_rows[0])
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "schema7/root4 migration transition is absent, extra, or unlinked"
+                        )
+                    _validated_schema_v7_root_transition(connection)
+                if schema8_execution_rows:
+                    if (
+                        operating_mode != "mission_runtime"
+                        or root_digest_version != 4
+                        or len(schema8_execution_rows) != 1
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "schema8/root4 refresh is absent or ambiguous"
+                        )
+                    _validated_schema_v8_root_refresh(connection)
+                validated_admission_transactions = (
+                    self._validated_admission_transactions_for_integrity(
+                        connection,
+                        validated_journals=validated_journals,
+                        cas=integrity_cas,
+                        auxiliary_specs=(
+                            _ROOT3_AUXILIARY_SPECS
+                            if historical_schema6
+                            else _AUXILIARY_SPECS
+                        ),
+                        physical_closure_ids=physical_closure_ids,
+                    )
+                )
+                journal_count = len(validated_journals)
                 evidence_replayed: dict[str, tuple[int, str]] = {}
-                for row in connection.execute(
-                    "SELECT * FROM transition_journal ORDER BY sequence_no"
-                ):
-                    journal_count += 1
-                    if int(row["sequence_no"]) != journal_count:
-                        raise WorkspaceIntegrityError("transition journal sequence is not contiguous")
-                    if row["predecessor_digest"] != predecessor:
-                        raise WorkspaceIntegrityError("transition journal predecessor mismatch")
-                    changed = list(loads_strict_json_object("{\"items\":" + row["changed_heads_json"] + "}")["items"])
-                    auxiliary_json = str(row["auxiliary_writes_json"])
-                    if _digest(auxiliary_json.encode("utf-8")) != row["auxiliary_writes_digest"]:
-                        raise WorkspaceIntegrityError("transition auxiliary-write digest mismatch")
+                for validated_journal in validated_journals:
+                    row = validated_journal.row
                     auxiliary_references = list(
-                        loads_strict_json_object("{\"items\":" + auxiliary_json + "}")["items"]
+                        validated_journal.auxiliary_writes
                     )
                     for reference in auxiliary_references:
                         table = AuxiliaryTable(str(reference["table"]))
-                        spec = _AUXILIARY_SPECS[table]
+                        spec = (
+                            _ROOT3_AUXILIARY_SPECS
+                            if historical_schema6
+                            else _AUXILIARY_SPECS
+                        )[table]
                         primary_key = reference["primary_key"]
-                        columns_sql = ", ".join(spec.columns)
+                        if table is AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION:
+                            continue
+                        persisted_columns = spec.columns + (
+                            ("row_digest",) if spec.stored_row_digest else ()
+                        )
+                        columns_sql = ", ".join(persisted_columns)
                         if table is AuxiliaryTable.RESERVATION:
                             stored = connection.execute(
                                 f"SELECT {columns_sql} FROM reservation_revision "
@@ -10631,16 +26508,14 @@ class WorkspaceStore:
                             raise WorkspaceIntegrityError(
                                 "journaled auxiliary row digest mismatch"
                             )
-                    advances_json = str(row["evidence_head_advances_json"])
-                    if _digest(advances_json.encode("utf-8")) != row[
-                        "evidence_head_advances_digest"
-                    ]:
-                        raise WorkspaceIntegrityError("Evidence-head advancement digest mismatch")
-                    advances = list(
-                        loads_strict_json_object(
-                            "{\"items\":" + advances_json + "}"
-                        )["items"]
-                    )
+                        if (
+                            spec.stored_row_digest
+                            and str(stored["row_digest"]) != actual_row_digest
+                        ):
+                            raise WorkspaceIntegrityError(
+                                "stored auxiliary row digest mismatch"
+                            )
+                    advances = list(validated_journal.evidence_head_advances)
                     for advance in advances:
                         evidence_id = str(advance["evidence_id"])
                         expected = evidence_replayed.get(evidence_id)
@@ -10674,33 +26549,12 @@ class WorkspaceStore:
                                 "Evidence-head target revision is missing or mismatched"
                             )
                         evidence_replayed[evidence_id] = target
-                    authorization_digest = _digest(str(row["authorization_json"]).encode("utf-8"))
-                    body = {
-                        "sequence_no": int(row["sequence_no"]),
-                        "project_id": str(row["project_id"]),
-                        "project_commit_no": int(row["project_commit_no"]),
-                        "command_id": str(row["command_id"]),
-                        "command_kind": str(row["command_kind"]),
-                        "request_digest": str(row["request_digest"]),
-                        "actor": str(row["actor"]),
-                        "writer_epoch": int(row["writer_epoch"]),
-                        "changed_heads": changed,
-                        "auxiliary_writes_digest": str(row["auxiliary_writes_digest"]),
-                        "evidence_head_advances_digest": str(
-                            row["evidence_head_advances_digest"]
-                        ),
-                        "authorization_digest": authorization_digest,
-                        "canonical_effect": str(row["canonical_effect"]),
-                        "predecessor_digest": predecessor,
-                        "created_at": str(row["created_at"]),
-                    }
-                    actual = _digest(canonical_json_bytes(body))
-                    if actual != row["digest_sha256"]:
-                        raise WorkspaceIntegrityError("transition journal digest mismatch")
-                    predecessor = actual
-                if predecessor != metadata["transition_head_digest"]:
-                    raise WorkspaceIntegrityError("transition head does not match the journal")
-                if commit["transition_head_digest"] != predecessor:
+                transition_head = (
+                    None
+                    if not validated_journals
+                    else str(validated_journals[-1].row["digest_sha256"])
+                )
+                if commit["transition_head_digest"] != transition_head:
                     raise WorkspaceIntegrityError("current commit transition binding mismatch")
                 actual_evidence_heads = {
                     str(row["evidence_id"]): (
@@ -10755,13 +26609,21 @@ class WorkspaceStore:
                 current_commit_no = int(metadata["current_project_commit"])
                 if len(commits) != current_commit_no + 1:
                     raise WorkspaceIntegrityError("project commit history is not contiguous")
+                authority_at_commit: str | None = None
+                validated_journals_by_digest = {
+                    str(item.row["digest_sha256"]): item
+                    for item in validated_journals
+                }
                 for expected_no, historical_commit in enumerate(commits):
                     if int(historical_commit["commit_no"]) != expected_no:
                         raise WorkspaceIntegrityError("project commit numbering has a gap")
+                    historical_authority = str(
+                        historical_commit["canonical_authority_digest"]
+                    )
                     if (
                         historical_commit["project_id"] != self.project_id
-                        or historical_commit["canonical_authority_digest"]
-                        != metadata["canonical_authority_digest"]
+                        or re.fullmatch(r"[0-9a-f]{64}", historical_authority)
+                        is None
                     ):
                         raise WorkspaceIntegrityError("project commit authority binding mismatch")
                     if expected_no == 0:
@@ -10770,6 +26632,7 @@ class WorkspaceStore:
                             or historical_commit["transition_head_digest"] is not None
                         ):
                             raise WorkspaceIntegrityError("genesis commit is not command-free")
+                        authority_at_commit = historical_authority
                         continue
                     historical_journal = tuple(
                         connection.execute(
@@ -10802,10 +26665,105 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError(
                             "historical commit/journal/result correspondence mismatch"
                         )
+                    if str(journal_row["canonical_effect"]) != _command_canonical_effect(
+                        str(journal_row["command_kind"])
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "historical commit canonical effect is not command-owned"
+                        )
+                    validated_journal = validated_journals_by_digest.get(
+                        str(journal_row["digest_sha256"])
+                    )
+                    if validated_journal is None:
+                        raise WorkspaceIntegrityError(
+                            "historical commit is absent from the validated journal chain"
+                        )
+                    command_kind = str(journal_row["command_kind"])
+                    if command_kind in {
+                        "persist_admission_canonical_receipt",
+                        "complete_admission_canonical_rebind",
+                    }:
+                        transaction_references = [
+                            reference
+                            for reference in validated_journal.auxiliary_writes
+                            if isinstance(reference, Mapping)
+                            and reference.get("table")
+                            == AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION.value
+                        ]
+                        if len(transaction_references) != 1:
+                            raise WorkspaceIntegrityError(
+                                "canonical rebind commit lacks one exact Admission transaction"
+                            )
+                        primary_key = transaction_references[0].get("primary_key")
+                        if not isinstance(primary_key, Mapping) or set(primary_key) != {
+                            "transaction_id"
+                        }:
+                            raise WorkspaceIntegrityError(
+                                "canonical rebind commit has an invalid transaction identity"
+                            )
+                        transaction = validated_admission_transactions.get(
+                            str(primary_key["transaction_id"])
+                        )
+                        intent_prestate = (
+                            None
+                            if transaction is None
+                            else transaction.intent.get("workspace_prestate")
+                        )
+                        if (
+                            transaction is None
+                            or transaction.receipt is None
+                            or not isinstance(intent_prestate, Mapping)
+                            or intent_prestate.get("authority_digest")
+                            != authority_at_commit
+                        ):
+                            raise WorkspaceIntegrityError(
+                                "canonical Admission commit does not inherit its exact pre-authority"
+                            )
+                    if command_kind == "complete_admission_canonical_rebind":
+                        rebind = transaction.workspace_rebind
+                        if (
+                            transaction.lifecycle != "rebound"
+                            or rebind is None
+                            or rebind.get("post_canonical_authority_digest")
+                            != historical_authority
+                            or rebind.get("workspace_prestate", {}).get(
+                                "canonical_authority_digest"
+                            )
+                            != authority_at_commit
+                        ):
+                            raise WorkspaceIntegrityError(
+                                "canonical rebind commit authority is not its exact transaction"
+                            )
+                    elif historical_authority != authority_at_commit:
+                        raise WorkspaceIntegrityError(
+                            "ordinary project commit changed canonical authority"
+                        )
+                    authority_at_commit = historical_authority
+                if authority_at_commit != str(metadata["canonical_authority_digest"]):
+                    raise WorkspaceIntegrityError(
+                        "current canonical authority does not equal the final project commit"
+                    )
                 if journal_count != current_commit_no or command_count != current_commit_no:
                     raise WorkspaceIntegrityError(
                         "journal/result cardinality does not equal non-genesis commits"
                     )
+                if scoped_backup:
+                    assert _backup_scope_override is not None
+                    if (
+                        _recovery_scope_file_identity(
+                            _backup_scope_override.database
+                        )
+                        != scoped_database_identity
+                        or _recovery_scope_tree_digest(
+                            database=_backup_scope_override.database,
+                            cas_root=_backup_scope_override.cas_root,
+                            inventory=_backup_scope_override.inventory,
+                        )
+                        != scoped_tree_digest
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "immutable backup scope changed during integrity verification"
+                        )
         except WorkspaceSchemaError as exc:
             raise WorkspaceIntegrityError(str(exc)) from exc
 
@@ -10844,6 +26802,9 @@ class WorkspaceStore:
         return row
 
     def _assert_writer(self, connection: sqlite3.Connection, lease: WriterLease) -> None:
+        if type(lease) is not WriterLease:
+            raise StaleWriterError("writer lease has an invalid type")
+        lease.verify_issued()
         if lease.project_id != self.project_id:
             raise StaleWriterError("writer lease belongs to another project")
         metadata = self._metadata(connection)
@@ -10865,117 +26826,14 @@ class WorkspaceStore:
         root_digest_version: int | None = None,
         operating_mode: str | None = None,
     ) -> str:
-        heads: dict[tuple[IdentityKind, str], tuple[int, str]] = {}
-        for kind, (_, head_table) in _REVISION_TABLES.items():
-            for row in connection.execute(
-                f"SELECT object_id, revision, payload_digest FROM {head_table}"
-            ):
-                heads[(kind, str(row["object_id"]))] = (
-                    int(row["revision"]),
-                    str(row["payload_digest"]),
-                )
-        heads.update(overrides or {})
-        current_mission_snapshot = connection.execute(
-            "SELECT project_commit_no, bundle_digest, row_digest "
-            "FROM mission_bundle_snapshot ORDER BY project_commit_no DESC LIMIT 1"
-        ).fetchone()
-        auxiliary_rows: list[dict[str, Any]] = []
-        for table, spec in _AUXILIARY_SPECS.items():
-            columns_sql = ", ".join(spec.columns)
-            order_sql = ", ".join(spec.primary_key)
-            for row in connection.execute(
-                f"SELECT {columns_sql} FROM {table.value} ORDER BY {order_sql}"
-            ):
-                auxiliary_rows.append(
-                    {
-                        "table": table.value,
-                        "values": {column: row[column] for column in spec.columns},
-                    }
-                )
-        payload: dict[str, Any] = {
-            "project_id": self.project_id,
-            "canonical_authority_digest": canonical_authority_digest,
-            "mission_bundle_snapshot": (
-                {
-                    "project_commit_no": int(
-                        current_mission_snapshot["project_commit_no"]
-                    ),
-                    "bundle_digest": str(current_mission_snapshot["bundle_digest"]),
-                    "row_digest": str(current_mission_snapshot["row_digest"]),
-                }
-                if current_mission_snapshot is not None
-                else None
-            ),
-            "heads": [
-                {
-                    "kind": kind.value,
-                    "object_id": object_id,
-                    "revision": revision,
-                    "payload_digest": payload_digest,
-                }
-                for (kind, object_id), (revision, payload_digest) in sorted(
-                    heads.items(), key=lambda item: (item[0][0].value, item[0][1])
-                )
-            ],
-            "auxiliary_rows": auxiliary_rows,
-        }
-        if root_digest_version is None or operating_mode is None:
-            metadata_exists = connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
-                "AND name = 'workspace_metadata'"
-            ).fetchone()
-            metadata = (
-                connection.execute(
-                    "SELECT root_digest_version, operating_mode "
-                    "FROM workspace_metadata WHERE singleton = 1"
-                ).fetchone()
-                if metadata_exists is not None
-                else None
-            )
-            if metadata is not None:
-                if root_digest_version is None:
-                    root_digest_version = int(metadata["root_digest_version"])
-                if operating_mode is None:
-                    operating_mode = str(metadata["operating_mode"])
-        root_digest_version = 1 if root_digest_version is None else root_digest_version
-        operating_mode = (
-            "inactive_foundation" if operating_mode is None else operating_mode
+        return _workspace_root_digest_for_connection(
+            connection,
+            project_id=self.project_id,
+            canonical_authority_digest=canonical_authority_digest,
+            overrides=overrides,
+            root_digest_version=root_digest_version,
+            operating_mode=operating_mode,
         )
-        if root_digest_version == 2:
-            genesis_rows = tuple(
-                {
-                    "operation_id": str(row["operation_id"]),
-                    "payload_digest": str(row["payload_digest"]),
-                    "row_digest": str(row["row_digest"]),
-                }
-                for row in connection.execute(
-                    "SELECT operation_id, payload_digest, row_digest "
-                    "FROM card11_activation_record WHERE record_kind = 'genesis' "
-                    "ORDER BY operation_id"
-                )
-            )
-            payload.update(
-                {
-                    "root_digest_version": 2,
-                    "operating_mode": operating_mode,
-                    "card11_genesis_records": list(genesis_rows),
-                }
-            )
-        elif root_digest_version == 3:
-            if operating_mode != "mission_runtime":
-                raise WorkspaceIntegrityError(
-                    "Mission runtime root digest requires mission_runtime mode"
-                )
-            payload.update(
-                {
-                    "root_digest_version": 3,
-                    "operating_mode": operating_mode,
-                    "execution_contract": "mission_session_attempt_evidence.v1",
-                }
-            )
-        elif root_digest_version != 1:
-            raise WorkspaceIntegrityError("unsupported workspace root digest version")
-        return _digest(canonical_json_bytes(payload))
 
     def _replay_if_present(
         self,

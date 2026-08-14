@@ -24,16 +24,20 @@ from .models import (
     ProviderState,
     ResourceRequest,
     SandboxPolicy,
+    SourceAttachment,
+    StagedInputAttachment,
     artifacts_json,
     canonical_json_bytes,
     parse_artifacts_json,
     require_absolute_path,
+    require_lexical_absolute_path,
     require_safe_code,
     sha256_bytes,
+    staged_attachment_path,
 )
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 RETRYABLE_STATES = {AttemptState.FAILED, AttemptState.CANCELLED}
 RECOVERABLE_STATES = {
     AttemptState.LAUNCH_REQUESTED,
@@ -45,7 +49,7 @@ RECOVERABLE_STATES = {
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS journal_meta (
-    schema_version INTEGER NOT NULL CHECK (schema_version = 4),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 6),
     created_at TEXT NOT NULL
 );
 
@@ -80,10 +84,10 @@ CREATE TABLE IF NOT EXISTS attempts (
     project_digest TEXT NOT NULL,
     mission_id TEXT NOT NULL,
     mission_digest TEXT NOT NULL,
-    branch_id TEXT NOT NULL,
-    branch_digest TEXT NOT NULL,
-    strategy_id TEXT NOT NULL,
-    strategy_digest TEXT NOT NULL,
+    branch_id TEXT,
+    branch_digest TEXT,
+    strategy_id TEXT,
+    strategy_digest TEXT,
     session_id TEXT NOT NULL,
     session_digest TEXT NOT NULL,
     context_id TEXT NOT NULL,
@@ -101,18 +105,28 @@ CREATE TABLE IF NOT EXISTS attempts (
     provider_id TEXT NOT NULL,
     provider_profile TEXT NOT NULL,
     model_profile TEXT NOT NULL,
+    reasoning_effort TEXT NOT NULL,
     sandbox_policy TEXT NOT NULL CHECK (sandbox_policy IN ('read-only', 'workspace-write')),
     resource_vcpu INTEGER NOT NULL CHECK (resource_vcpu > 0),
     resource_memory_mb INTEGER NOT NULL CHECK (resource_memory_mb > 0),
     resource_disk_mb INTEGER NOT NULL CHECK (resource_disk_mb > 0),
     resource_max_output_bytes INTEGER NOT NULL CHECK (resource_max_output_bytes > 0),
     execution_policy_json TEXT NOT NULL,
+    execution_policy_sha256 TEXT NOT NULL,
+    context_composition_policy_sha256 TEXT NOT NULL,
+    provider_input_capability_sha256 TEXT NOT NULL,
+    input_attachments_json TEXT NOT NULL,
     working_directory TEXT NOT NULL,
     prompt_path TEXT NOT NULL,
     prompt_digest TEXT NOT NULL,
     output_root TEXT NOT NULL,
     timeout_seconds INTEGER NOT NULL CHECK (timeout_seconds > 0),
     created_at TEXT NOT NULL,
+    CHECK (
+        (branch_id IS NULL AND branch_digest IS NULL AND strategy_id IS NULL AND strategy_digest IS NULL)
+        OR
+        (branch_id IS NOT NULL AND branch_digest IS NOT NULL AND strategy_id IS NOT NULL AND strategy_digest IS NOT NULL)
+    ),
     UNIQUE(chain_id, attempt_sequence)
 );
 CREATE INDEX IF NOT EXISTS idx_attempts_intent ON attempts(intent_id);
@@ -172,6 +186,63 @@ BEFORE DELETE ON provider_fence_events BEGIN
     SELECT RAISE(ABORT, 'provider fence events are append-only');
 END;
 """
+
+
+def _input_attachments_json(
+    *,
+    input_staging_root: str,
+    source_attachments: Sequence[SourceAttachment],
+    staged_attachments: Sequence[StagedInputAttachment],
+) -> str:
+    return canonical_json_bytes(
+        {
+            "schema": "wc.research_attempt_input_attachments.v1",
+            "input_staging_root": input_staging_root,
+            "source_attachments": [item.as_dict() for item in source_attachments],
+            "staged_attachments": [item.as_dict() for item in staged_attachments],
+        }
+    ).decode("utf-8").strip()
+
+
+def _parse_input_attachments_json(
+    value: str,
+) -> tuple[str, tuple[SourceAttachment, ...], tuple[StagedInputAttachment, ...]]:
+    try:
+        parsed = json.loads(value)
+        if not isinstance(parsed, dict) or set(parsed) != {
+            "schema",
+            "input_staging_root",
+            "source_attachments",
+            "staged_attachments",
+        }:
+            raise ValueError("input attachment manifest has the wrong closed shape")
+        if parsed["schema"] != "wc.research_attempt_input_attachments.v1":
+            raise ValueError("input attachment manifest schema mismatch")
+        if not isinstance(parsed["source_attachments"], list) or not isinstance(
+            parsed["staged_attachments"], list
+        ):
+            raise ValueError("input attachment inventories must be arrays")
+        sources = tuple(
+            SourceAttachment(**item) for item in parsed["source_attachments"]
+        )
+        staged = tuple(
+            StagedInputAttachment(**item) for item in parsed["staged_attachments"]
+        )
+        root = require_lexical_absolute_path(
+            parsed["input_staging_root"],
+            "input_staging_root",
+        )
+    except (
+        ContractError,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
+        raise JournalConflictError(
+            "journal_input_attachments_invalid",
+            "The persisted input attachment layout is invalid.",
+        ) from exc
+    return root, sources, staged
 
 
 class AttemptJournal:
@@ -386,7 +457,37 @@ class AttemptJournal:
             canonical_json_bytes({"chain_id": chain_id, "sequence": sequence})
         )[:24]
 
-    def prepare(self, intent: AttemptIntent, fence_id: str) -> AttemptRecord:
+    @staticmethod
+    def _staged_inventory(
+        intent: AttemptIntent,
+        input_staging_root: str,
+    ) -> tuple[StagedInputAttachment, ...]:
+        return tuple(
+            StagedInputAttachment(
+                logical_name=source.logical_name,
+                staged_path=staged_attachment_path(
+                    input_staging_root,
+                    source.logical_name,
+                ),
+                sha256=source.sha256,
+                byte_length=source.byte_length,
+                media_type=source.media_type,
+                encoding=source.encoding,
+            )
+            for source in intent.source_attachments
+        )
+
+    def prepare(
+        self,
+        intent: AttemptIntent,
+        fence_id: str,
+        *,
+        input_staging_base: str | Path,
+    ) -> AttemptRecord:
+        staging_base = require_lexical_absolute_path(
+            input_staging_base,
+            "input_staging_base",
+        )
         with self._transaction() as connection:
             rows = connection.execute(
                 "SELECT * FROM attempts WHERE intent_id = ? ORDER BY attempt_sequence",
@@ -404,6 +505,14 @@ class AttemptJournal:
                         "The intent ID is already bound to another provider fence.",
                     )
                 attempt_id = rows[0]["attempt_id"]
+                persisted_root, _sources, _staged = _parse_input_attachments_json(
+                    rows[0]["input_attachments_json"]
+                )
+                if Path(persisted_root).parent != Path(staging_base):
+                    raise JournalConflictError(
+                        "intent_staging_root_conflict",
+                        "The intent ID is already bound to another input staging root.",
+                    )
             else:
                 chain_id = self._chain_id(intent)
                 attempt_id = self._attempt_id(chain_id, 1)
@@ -415,6 +524,7 @@ class AttemptJournal:
                     previous_attempt_id=None,
                     fence_id=fence_id,
                     intent=intent,
+                    input_staging_base=staging_base,
                 )
                 self._append_event_in_transaction(
                     connection,
@@ -436,7 +546,18 @@ class AttemptJournal:
         previous_attempt_id: str | None,
         fence_id: str,
         intent: AttemptIntent,
+        input_staging_base: str | Path,
     ) -> None:
+        staging_root = require_lexical_absolute_path(
+            Path(input_staging_base) / attempt_id,
+            "input_staging_root",
+        )
+        staged_attachments = self._staged_inventory(intent, staging_root)
+        input_attachments = _input_attachments_json(
+            input_staging_root=staging_root,
+            source_attachments=intent.source_attachments,
+            staged_attachments=staged_attachments,
+        )
         connection.execute(
             """
             INSERT INTO attempts(
@@ -449,11 +570,13 @@ class AttemptJournal:
                 configuration_id, configuration_digest,
                 coordination_id, coordination_digest, authorization_id,
                 authorization_digest, source_commit, source_digest, provider_id,
-                provider_profile, model_profile, sandbox_policy,
+                provider_profile, model_profile, reasoning_effort, sandbox_policy,
                 resource_vcpu, resource_memory_mb, resource_disk_mb,
                 resource_max_output_bytes, working_directory, execution_policy_json,
+                execution_policy_sha256, context_composition_policy_sha256,
+                provider_input_capability_sha256, input_attachments_json,
                 prompt_path, prompt_digest, output_root, timeout_seconds, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 attempt_id,
@@ -489,6 +612,7 @@ class AttemptJournal:
                 intent.provider_id,
                 intent.provider_profile,
                 intent.model_profile,
+                intent.reasoning_effort,
                 intent.sandbox_policy.value,
                 intent.resource_request.vcpu,
                 intent.resource_request.memory_mb,
@@ -497,7 +621,8 @@ class AttemptJournal:
                 intent.working_directory,
                 json.dumps(
                     {
-                        "schema": "wc.research_attempt_execution_policy.v2",
+                        "schema": "wc.research_attempt_execution_policy.v3",
+                        "reasoning_effort": intent.reasoning_effort,
                         "allowed_tools": list(intent.allowed_tools),
                         "network_policy": intent.network_policy.value,
                         "network_allowlist": list(intent.network_allowlist),
@@ -507,6 +632,10 @@ class AttemptJournal:
                     sort_keys=True,
                     separators=(",", ":"),
                 ),
+                intent.execution_policy_sha256,
+                intent.context_composition_policy_sha256,
+                intent.provider_input_capability_sha256,
+                input_attachments,
                 intent.prompt_path,
                 intent.prompt_digest,
                 intent.output_root,
@@ -539,6 +668,7 @@ class AttemptJournal:
                 previous_attempt_id=previous_attempt_id,
                 fence_id=previous.fence_id,
                 intent=previous.intent,
+                input_staging_base=Path(previous.input_staging_root).parent,
             )
             self._append_event_in_transaction(
                 connection,
@@ -675,9 +805,14 @@ class AttemptJournal:
             cancellation_policy = CancellationPolicy(
                 **execution_policy["cancellation_policy"]
             )
-            if execution_policy.get("schema") != "wc.research_attempt_execution_policy.v2":
+            if execution_policy.get("schema") != "wc.research_attempt_execution_policy.v3":
                 raise ValueError("execution policy schema mismatch")
+            if execution_policy.get("reasoning_effort") != row["reasoning_effort"]:
+                raise ValueError("reasoning effort mismatch")
             requirements = ExecutionPolicyRequirements(**execution_policy["requirements"])
+            _staging_root, source_attachments, _staged_attachments = (
+                _parse_input_attachments_json(row["input_attachments_json"])
+            )
         except (ContractError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise JournalConflictError(
                 "journal_execution_policy_invalid",
@@ -711,6 +846,7 @@ class AttemptJournal:
             provider_id=row["provider_id"],
             provider_profile=row["provider_profile"],
             model_profile=row["model_profile"],
+            reasoning_effort=row["reasoning_effort"],
             sandbox_policy=SandboxPolicy(row["sandbox_policy"]),
             resource_request=ResourceRequest(
                 vcpu=row["resource_vcpu"],
@@ -724,6 +860,14 @@ class AttemptJournal:
             network_allowlist=tuple(execution_policy["network_allowlist"]),
             cancellation_policy=cancellation_policy,
             execution_policy_requirements=requirements,
+            execution_policy_sha256=row["execution_policy_sha256"],
+            context_composition_policy_sha256=row[
+                "context_composition_policy_sha256"
+            ],
+            provider_input_capability_sha256=row[
+                "provider_input_capability_sha256"
+            ],
+            source_attachments=source_attachments,
             working_directory=row["working_directory"],
             prompt_path=row["prompt_path"],
             prompt_digest=row["prompt_digest"],
@@ -747,6 +891,14 @@ class AttemptJournal:
                 "attempt_binding_corrupt",
                 "The persisted Attempt binding digest does not match its fields.",
             )
+        input_staging_root, sources, staged_attachments = (
+            _parse_input_attachments_json(attempt["input_attachments_json"])
+        )
+        if sources != intent.source_attachments:
+            raise JournalConflictError(
+                "attempt_input_binding_corrupt",
+                "The persisted source attachment inventory conflicts with the Attempt.",
+            )
         return AttemptRecord(
             attempt_id=attempt["attempt_id"],
             chain_id=attempt["chain_id"],
@@ -754,6 +906,8 @@ class AttemptJournal:
             previous_attempt_id=attempt["previous_attempt_id"],
             fence_id=attempt["fence_id"],
             intent=intent,
+            input_staging_root=input_staging_root,
+            staged_attachments=staged_attachments,
             state=AttemptState(event["lifecycle_state"]),
             provider_ref=event["provider_ref"],
             created_at=attempt["created_at"],

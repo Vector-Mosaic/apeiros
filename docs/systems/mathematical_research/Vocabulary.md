@@ -49,7 +49,8 @@ The terms form three connected groups:
 1. **Mathematical authority:** Canonical Mathematical Item, Proof Program,
    Admission, Evidence Item, Exact Refutation, and No-Result.
 2. **Non-authoritative research work:** Discovery Branch, Strategy Item,
-   Candidate, Context Manifest, Research Session, and Mission.
+   Candidate, Context Manifest, Research Session, Mission, Executive Epoch,
+   and Mission Host.
 3. **Incumbent coordination:** Native Research Campaign, whose current
    Campaign-v4 authority remains distinct from the accepted Mission model.
 
@@ -178,12 +179,24 @@ scope, strength, limitations, provenance, independence disclosures, and
 non-inferences. Distinct reviews or executions may remain distinct Evidence
 Items even when they share the same bytes.
 
+Exact explicit native assignments and outputs may enter this lineage before
+their mathematical significance is interpreted. Such material is preserved as
+an untrusted, uninterpreted proposal with only mechanically established custody
+and provenance. Later executive interpretations attach append-only scoped
+meaning and Mission use to the same immutable material rather than copying it
+into a second Evidence object.
+
 **Truth and non-claim boundary.** Evidence never promotes itself. Its strength
 remains what was actually established: heuristic, numerical diagnostic, exact
 finite identity, rigorous bounded result, conditional theorem, general theorem,
 formal certificate, or exact counterexample as applicable. Repetition,
 precision, compute scale, worker agreement, confidence, qualification, or
 deduplication cannot upgrade that strength.
+Capture proves only that exact material was observed under the recorded
+mechanical circumstances; it does not prove correctness, assignment
+fulfillment, independence, Strategy consequence, Candidate status, Gate
+qualification, Admission, or canonical truth. Uninterpreted means not yet
+semantically judged, not absent, invalid, or worthless.
 
 **Distinctions and relationships.** Evidence may support a Canonical
 Mathematical Item, Admission Case, Candidate, Session, Campaign closeout, or
@@ -317,11 +330,19 @@ controlled shorthand in the workbench context. When work is selected, Strategy
 also owns one typed ready-unit capsule; downstream Context, Session, dispatch,
 and views bind its digest rather than reauthoring its meaning.
 
+The coordinating Codex task is the adaptive actor that authors and revises
+Strategy judgments. Strategy revisions, not task transcript, model memory,
+controller state, or provider output, remain the durable non-authoritative
+semantic owner of those decisions. A worker Strategy output is a proposal until
+the coordinating Codex authors or explicitly approves the Strategy revision.
+
 **Truth and non-claim boundary.** Strategy cannot define or change a Branch's
 mathematical content, canonical verdict, admitted applicability, or proof
 frontier. Active does not mean true or promising. Dormant means mathematically
 open, preserved, and not currently allocated. Supersession changes attention,
-not the older mathematics's truth.
+not the older mathematics's truth. A state-transition capability may validate
+and persist an authored Strategy transition, but it cannot originate the
+transition's mathematical judgment.
 
 **Distinctions and relationships.** Branch owns identity and leverage;
 Strategy owns attention. A Certified Frontier derives from canonical program
@@ -341,8 +362,8 @@ qualified synthetic Strategy subset. The
 owns inactive persistence and control application.
 
 **Intentionally deferred.** This entry establishes no scoring formula,
-proof-progress percentage, permanent allocation ratio, or live autonomous
-Strategy mechanism.
+proof-progress percentage, permanent allocation ratio, or live coordinating
+Codex executive and autonomous Strategy mechanism.
 
 ### Candidate
 
@@ -384,31 +405,41 @@ is established by this entry.
 
 ### Context Manifest
 
-**Purpose.** Make research context selection and expansion explicit,
-reproducible, and invalidatable without treating a rendered packet as
-authority or intentionally starving research of useful material.
+**Purpose.** Give each model-bearing role the broadest useful access and active
+view for its mathematical job without treating a rendered packet as authority,
+forcing exhaustive accounting, or intentionally starving research of useful
+material.
 
-**Definition and scope.** A Context Manifest is the autonomous coordinator's or
-Strategy function's record of exact included references and reasons, known
-omissions and reasons, permitted retrieval and expansion, provenance,
-authority and write boundaries, circularity and target-strength restrictions,
-byte/reference budgets, and invalidation conditions for one bounded
-assignment. **Context** is a controlled shorthand when it clearly denotes this
-identity.
+**Definition and scope.** Context is a lossless access relationship to the
+authorized research corpus and retrieval routes, expressed through role-optimal
+active working views. A Context Manifest records the coordinating executive's
+consequential judgments for one assignment or decision: what material grounds,
+changes, limits, or interprets it; applicable restrictions and proof-strength
+boundaries; materially known omissions; exact access paths to underlying
+material; and dependency-local invalidation conditions. It need not enumerate
+every available, viewed, included, or omitted record. **Context** remains a
+controlled shorthand when it clearly denotes this identity.
 
-**Truth and non-claim boundary.** Inclusion is exposure, not mathematical
-applicability or proof. Omission is not refutation. Context is selected and
-expanded for research usefulness; limits come from relevance, security,
-licensing, privacy, cost, or the finite task boundary. Rendering is mechanical:
-it cannot infer relevance, applicability, or authority, and it cannot silently
-truncate. A stale Context blocks its dependent research or Admission use but
-does not mutate canonical mathematics.
+**Truth and non-claim boundary.** Material that is available, active in
+attention, actually inspected, or genuinely depended upon occupies four
+different relations. Exposure is not applicability or proof, and omission is
+not refutation. Context is selected and expanded for research usefulness;
+limits come from a specific relevance, independence, finite-attention,
+security, licensing, privacy, cost, provider, or effect reason and last no
+longer than that reason. Rendering is mechanical: it cannot infer relevance,
+applicability, or authority, and it cannot silently truncate or label a partial
+view complete. A stale dependency blocks only the reasoning or Admission use
+that relies on it unless wider contamination is established.
 
-**Distinctions and relationships.** The manifest owns selection, known
-omissions, and expansion history; a Context packet is its derived payload.
-Research Session owns actual consumption and retrieval deviations. Candidate,
-canonical, authority, or renderer changes invalidate a Context only according
-to its recorded rules; they never silently retarget it.
+**Distinctions and relationships.** The manifest owns consequential Context
+judgments, not an item-by-item consumption or negative-accounting ledger. A
+packet, panorama, index, capsule, or search result is a derived orientation or
+presentation over exact retrievable material. Retrieval that deepens the same
+assignment is ordinary autonomous cognition; a material change to question,
+Branch, Strategy purpose, requested proof strength, independence design,
+resource allocation, or authorized envelope returns to the executive for
+reframing. Historical Context remains immutable at its established scope while
+linked corrections or current views may narrow or restore applicability.
 
 **Applying owners.** [Architecture](Architecture.md) owns context authority,
 anchoring, and invalidation principles. [Reference Model Qualification](Reference_Model_Qualification.md)
@@ -418,7 +449,8 @@ and its [Data model](Subsystems/research_workspace/Data.md) own inactive exact
 revision bindings.
 
 **Intentionally deferred.** The complete live Context selection, retrieval,
-deduplication, and invalidation service is not current.
+deduplication, and invalidation service is not current. This term chooses no
+exact paging, packet, index, API, or storage mechanism.
 
 ### Research Session
 
@@ -440,7 +472,10 @@ non-authoritative until exact mathematics crosses Admission. Session completion,
 resource consumption, worker agreement, or operational success changes no
 canonical verdict. A worker run is not a mathematical route merely because it
 executed, and an ordinary interactive subagent call is not retroactively a
-persisted Research Session or recoverable Attempt.
+persisted Research Session or recoverable Attempt. Material output from native
+subagent cognition is preserved as Evidence, an objection, a source reference,
+a Candidate proposal, or another exact ledger object at its actual strength;
+the delegation transcript itself does not become Mission truth.
 
 **Distinctions and relationships.** A Session performs one branch-relative or
 Mission-support assignment. Multiple operational retries remain one Session
@@ -473,8 +508,9 @@ with one finite objective, `coordination_mode = bounded_autonomous_control`,
 one effective `authority_source_ref`, providers, permissions, resource
 ceilings, expiry, delegation, interruption policy, and closeout conditions. It
 may span several authorized Proof Programs, Discovery Branches, and Research
-Sessions. At most one effective autonomous Mission may be active for a project
-and coordination epoch. Authority modes are `owner_root`, `system_root`,
+Sessions and several finite Executive Epochs. At most one effective autonomous
+Mission may be active for a project and coordination epoch. Authority modes are
+`owner_root`, `system_root`,
 `owner_expansion`, `system_expansion`, and `restrictive_descendant`.
 
 **Truth and non-claim boundary.** Mission is not a scheduler, proof ledger,
@@ -493,6 +529,12 @@ Workstation Control owns Attempts; Admission owns the promotion membrane.
 Campaign v4 remains the incumbent coordinator until an explicit exclusive
 cutover.
 
+The coordinating Codex task exercises Strategy inside the Mission envelope.
+`Mission Controller` in applying architecture prose denotes the subordinate
+capability that validates and routes typed Mission or Strategy state
+transitions through the writer; it is not the Mission, the Strategy function,
+an adaptive research executive, or a supervisor of Codex cognition.
+
 **Applying owners.** [Architecture](Architecture.md) owns the logical Mission
 identity and authority-source rule. The
 [Research Workspace subsystem](Subsystems/research_workspace/INDEX.md) and its
@@ -501,10 +543,78 @@ package and staged-activation application. [Status](Status.md) and the
 [workspace Status](Subsystems/research_workspace/Status.md) own current
 qualification and activation truth.
 
-**Intentionally deferred.** A complete generic Mission controller, autonomous
-continuation loop, and first real RH Mission are not current. The inert C11-H
-pre-cutover observer root remains reusable assurance evidence but is not an
-effective Mission root.
+[Private operational or separate-project material omitted.]
+
+### Executive Epoch
+
+**Purpose.** Preserve one logical coordinating Codex role across finite task
+and transcript boundaries without making a process, transcript, or summary the
+Mission's brain.
+
+[Private operational or separate-project material omitted.]
+
+Each epoch begins from an organized Mission panorama spanning the mathematical
+frontier, Strategy, strongest Evidence and objections, serious alternatives,
+resources, holds, and material uncertainties, with lossless access to complete
+underlying research material. The panorama is an orientation layer, not a
+minimum packet or undifferentiated archive dump.
+
+A Continuation Checkpoint is the durable semantic handoff containing the
+Mission connection, Strategy and rationale, rejected alternatives, live and
+dormant branches, strongest Evidence and objections, failed mechanisms,
+Context and provenance references, resource posture, stopping conditions, and
+the next reassessment. A successor epoch reconstructs from the ledger and
+explicitly adopts, revises, or stops the predecessor Strategy.
+
+**Truth and non-claim boundary.** An epoch is not the Mission, a proof object,
+an Admission role, a process-health guarantee, or a transcript identity.
+Completing, resuming, or replacing an epoch changes no canonical mathematics.
+The predecessor transcript is provenance and is excluded from the successor's
+initial independent disposition; after the successor records `adopt`, `revise`,
+or `stop`, it may retrieve that transcript when useful to later research.
+
+**Distinctions and relationships.** Mission owns the durable objective and
+operational envelope; the Executive Epoch temporarily exercises semantic
+control; Strategy owns attention; the Continuation Checkpoint carries the
+reconstructable frontier; Mission Host owns only lifecycle mechanics.
+
+**Applying owners.** [Architecture](Architecture.md) owns semantic authority
+and continuity. The [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
+owns identity, ledger, checkpoint, and qualification application. [Status](Status.md)
+owns implementation truth.
+
+**Intentionally deferred.** No live epoch host, programmatic Goal equivalence,
+automatic rollover, or real Mission is established by this term.
+
+### Mission Host
+
+**Purpose.** Give the coordinating Codex a durable body and heartbeat without
+creating a deterministic mathematical strategist.
+
+**Definition and scope.** A Mission Host is the closed nonsemantic lifecycle
+supervisor for Executive Epochs. It may start, resume, wake, stop, or roll an
+already-authorized epoch; observe and mechanically persist an
+executive-authored checkpoint; bind the Mathematical Research-owned semantic
+epoch id to local Goal/thread/process, lease, and wake identities; enforce hard
+budgets, reconcile processes and effects; and expose factual health and
+progress state through the canonical Workstation boundary. It cannot author or
+repair checkpoint meaning.
+
+**Truth and non-claim boundary.** A Mission Host cannot select mathematical
+Context, originate or rank Strategy, construct semantic worker assignments,
+interpret Evidence, summarize a new research direction, choose continuation,
+or declare conclusions. A deterministic successor-prompt loop is not a Mission
+Host. Process health, token movement, or unattended uptime is not mathematical
+progress.
+
+**Distinctions and relationships.** The coordinating Codex is the executive;
+the Mission Host is its lifecycle substrate; Mission Controller validates
+typed state transitions; Workstation Control owns concrete Attempts; Admission
+owns canonical promotion. These roles must not collapse into one controller.
+
+[Private operational or separate-project material omitted.]
+
+[Private operational or separate-project material omitted.]
 
 ### Native Research Campaign
 

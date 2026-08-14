@@ -29,7 +29,6 @@ from research_core.mission_model import (  # noqa: E402
     MissionTransitionKind,
     apply_atomic_session_creation,
     issue_mission_state_transition,
-    session_plan_digest,
     validate_atomic_session_creation,
     validate_mission_bundle,
 )
@@ -62,8 +61,9 @@ from research_core.workspace_store import (  # noqa: E402
     validate_atomic_session_creation_against_research_control,
 )
 from research_core_test_support import (  # noqa: E402
-    mission_bundle_document,
+    mission_runtime_bootstrap_document,
     mission_support_bundle_document,
+    refresh_pair,
 )
 
 
@@ -196,23 +196,24 @@ class PreCard11ControlConsumerTests(unittest.TestCase):
             }
         )
         context["context_id"] = "context.2"
-        session["planned_session_digest"] = session_plan_digest(session)
-        context["planned_session_digest"] = session["planned_session_digest"]
+        refresh_pair(session, context)
         return {
             "context": context,
             "session": session,
-            "reservation": {
-                "reservation_id": "reservation.session.2.vcpu",
-                "session_id": "session.2",
-                "resource_kind": "vcpu",
-                "amount": 1,
-                "status": "reserved",
-                "attempt_id": None,
-            },
+            "reservations": [
+                {
+                    "reservation_id": "reservation.session.2.vcpu",
+                    "session_id": "session.2",
+                    "resource_kind": "vcpu",
+                    "amount": 1,
+                    "status": "reserved",
+                    "attempt_id": None,
+                }
+            ],
         }
 
     def test_store_operator_attempt_and_recovery_share_one_projection(self) -> None:
-        store, _lease, bundle = self._seed(mission_bundle_document())
+        store, _lease, bundle = self._seed(mission_runtime_bootstrap_document())
         snapshot = store.read_research_control_snapshot()
         snapshot.verify_issued()
         projection_sha256 = snapshot.projection.digest_sha256
@@ -293,7 +294,7 @@ class PreCard11ControlConsumerTests(unittest.TestCase):
         self.assertEqual(admission.value.session_function, "source_work")
 
     def test_v3_atomic_transition_requires_exact_store_control_binding(self) -> None:
-        document = mission_bundle_document()
+        document = mission_runtime_bootstrap_document()
         for authorization in document["authorizations"]:
             authorization["resource_ceilings"]["session_count"] = 3
         store, _lease, before = self._seed(document)
@@ -307,10 +308,55 @@ class PreCard11ControlConsumerTests(unittest.TestCase):
         )
         self.assertTrue(admitted.ok, admitted.failure)
         admitted.value.verify_issued()
+        after = apply_atomic_session_creation(before, admitted.value.creation)
+        self.assertTrue(after.ok, after.failure)
+
+        with self.assertRaises(TypeError):
+            replace(
+                admitted.value.creation,
+                _research_control_snapshot={
+                    "caller_authored": "resource accounting is not authority"
+                },
+            )
+
+        forged_usage = copy.deepcopy(
+            snapshot.to_mapping()["current_authorization_resource_usage"]
+        )
+        authorization_id = document["authorizations"][0]["authorization_id"]
+        forged_usage[authorization_id]["disk_mb"] += 1
+        forged_snapshot = replace(
+            snapshot,
+            current_authorization_resource_usage=forged_usage,
+        )
+        forged_admission = (
+            validate_atomic_session_creation_against_research_control(
+                payload,
+                existing=before,
+                control_snapshot=forged_snapshot,
+            )
+        )
+        self.assertFalse(forged_admission.ok)
+        self.assertEqual(
+            forged_admission.failure.code,
+            "research_control_binding_invalid",
+        )
+
+        stale_replay = validate_atomic_session_creation_against_research_control(
+            payload,
+            existing=after.value,
+            control_snapshot=snapshot,
+        )
+        self.assertFalse(stale_replay.ok)
+        self.assertEqual(
+            stale_replay.failure.code,
+            "research_control_binding_stale",
+        )
+
         ordinary = validate_atomic_session_creation(payload, existing=before)
         self.assertTrue(ordinary.ok, ordinary.failure)
-        after = apply_atomic_session_creation(before, ordinary.value)
-        self.assertTrue(after.ok, after.failure)
+        pure_after = apply_atomic_session_creation(before, ordinary.value)
+        self.assertTrue(pure_after.ok, pure_after.failure)
+        self.assertEqual(pure_after.value.digest_sha256, after.value.digest_sha256)
 
         unbound = issue_mission_state_transition(
             before,
@@ -356,15 +402,10 @@ class PreCard11ControlConsumerTests(unittest.TestCase):
         self.assertEqual(wrong_digest.failure.code, "mission_transition_invalid")
 
     def test_canonical_rebind_marks_context_stale(self) -> None:
-        document = mission_bundle_document()
+        document = mission_runtime_bootstrap_document()
         for record in (document["sessions"][0], document["contexts"][0]):
             record["canonical_baseline_sha256"] = "b" * 64
-        document["sessions"][0]["planned_session_digest"] = session_plan_digest(
-            document["sessions"][0]
-        )
-        document["contexts"][0]["planned_session_digest"] = document["sessions"][
-            0
-        ]["planned_session_digest"]
+        refresh_pair(document["sessions"][0], document["contexts"][0])
         store, _lease, _bundle = self._seed(document)
         snapshot = store.read_research_control_snapshot()
         self.assertEqual(
@@ -713,7 +754,7 @@ class PreCard11ControlConsumerTests(unittest.TestCase):
             "research_core.workspace_store._validate_resolution_relation_endpoints",
             wraps=_validate_resolution_relation_endpoints,
         ) as validator:
-            self._seed(mission_bundle_document())
+            self._seed(mission_runtime_bootstrap_document())
         validator.assert_called_once()
 
 

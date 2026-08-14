@@ -21,12 +21,21 @@ snapshot in the same transaction as projections and auxiliary rows. Matching
 heads cannot substitute for that snapshot when authorization or accounting
 meaning is absent.
 
+A new Mission-runtime Store can be created only from an exact loader-issued
+`LIVE_CANONICAL` snapshot. The Store verifies the snapshot's issuer binding and
+re-reads every bound live authority surface before any filesystem effect, then
+repeats that verification immediately before the genesis commit. It persists
+the complete authority vector under fixed `mission_runtime` and root-digest-v3
+semantics. The operational Store `project_id` remains an explicit independent
+identity; callers cannot supply a substitute authority mapping or select the
+operating mode or root-digest version.
+
 Snapshot readers are read-only. Derived views are regenerated from owning
 records and never become a second source of truth.
 
 ## Mission authority behavior
 
-Mission schema v4 binds
+Mission schema v6 binds
 `coordination_mode = bounded_autonomous_control`, a stable
 `authority_source_ref`, and one of:
 
@@ -49,10 +58,13 @@ effective envelope.
 
 ## Context and Session behavior
 
-Context records useful included material, known omissions, permitted retrieval
-and expansion, provenance, budgets, and invalidation conditions. Rendering is
-deterministic and cannot silently truncate or infer proof authority. Retrieval
-may expand Context when relevant and allowed by the Mission envelope.
+The preactivation native Context path distinguishes material available to
+retrieve, actively supplied, actually inspected, and depended on. It provides
+an organized Mission panorama and exact lossless retrieval by stable handle;
+only consequential Context judgments, known omissions, independence treatment,
+and dependency-local invalidation are persisted. It does not require an
+exhaustive included/omitted partition. The separate frozen formal-Attempt
+Context contract retains its exact complete/no-truncation behavior.
 
 A Research Session is one semantic assignment. Its intent binds the exact
 Mission revision, authority source, Strategy/Branch/Candidate references as
@@ -98,16 +110,19 @@ Evidence retains actual strength, provenance, independence disclosures,
 limitations, and non-inferences. Process success, repetition, scale, or worker
 agreement cannot upgrade that strength.
 
-After settlement, collision and synthesis may:
+The generic Goal boundary observes exact native assignment and output bytes,
+identity, order, model, and custody facts and invokes the configured
+Mathematical Research observer before cleanup. The Evidence owner installs one
+captured-material identity and CAS lineage. Replayed identical observations are
+idempotent; divergent bytes fail closed. The executive later appends one-lineage
+interpretations at their actual strength without replacing the captured
+material or fabricating a formal Session/Attempt chain.
 
-- update a Candidate;
-- update or create a Discovery Branch;
-- record an Exact Refutation proposal or No-Result;
-- expose a new open question;
-- choose another Strategy action.
-
-These operations are target behavior until current tests establish the full
-autonomous continuation loop.
+The current Gate-A console can record a resulting Strategy decision,
+interpretation, and Continuation Checkpoint. It does not expose a second
+automatic synthesis owner or direct Candidate/Admission/canonical mutation
+path. Any Candidate, Exact Refutation, or canonical effect remains subject to
+its existing role-separated owner.
 
 ## Admission behavior
 
@@ -146,8 +161,13 @@ artifacts, caches, and generated routing. No fallback selects it.
 
 ## Current limitation
 
-Mission/Attempt replacement mechanics do not establish the complete autonomous
-loop. Strategy selection, Context construction and expansion, multi-Session
-scheduling, mathematical synthesis, role-separated Admission, canonical
-mutation, and public effect remain unavailable until current tests prove them.
-No real RH Mission is active.
+The integrated source route remains experimental and preactivation-only. Its
+single owner contract, role-optimal Context, automatic native material custody,
+causal correction, scoped failure, runner, reviewer manifest, and Host v4
+closure are covered by the focused provider-free Gate-A source target; they do
+not establish full Mathematical Research `SYS-CI` or useful provider-backed
+executive judgment. Activation artifacts v1 through v8 and the
+previously installed bundle are immutable non-replay evidence. No fresh
+redesigned bundle or protected preflight exists, and no provider-backed Gate-A
+cohort, real RH Mission, role-separated Admission, canonical mutation, or
+public effect is active.

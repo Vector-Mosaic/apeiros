@@ -1,8 +1,8 @@
-"""Procedural, non-deciding Admission preparation and disposable simulation.
+"""Procedural, non-deciding Admission simulation and disposable rebind.
 
-Admission remains outside Mission authority.  These helpers prepare a closed
-case, verify review/objection bindings, run the one source-bound incumbent
-simulation adapter only against a disposable copy, and report whether a later
+Admission remains outside Mission authority.  The singular validated
+``AdmissionCase`` comes from ``admission_contract``; these helpers only run the
+incumbent delta adapter against a disposable copy and report whether a later
 workspace rebind would be current or stale.  They never write canonical state.
 """
 
@@ -14,6 +14,7 @@ import secrets
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping, MutableMapping, MutableSequence, Sequence
 
+from .admission_contract import AdmissionCase
 from .historical_replay import compare_json_pointer_delta
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .research_model import OperationFailure, OperationResult, deep_freeze, deep_thaw
@@ -44,72 +45,12 @@ _SIMULATION_ISSUANCE_TOKEN = object()
 _SIMULATION_HMAC_KEY = secrets.token_bytes(32)
 _PENDING_SIMULATION_NONCES: set[bytes] = set()
 
-_CASE_KEYS = {
-    "case_id",
-    "candidate_ref",
-    "author_ref",
-    "exact_statement",
-    "hypotheses",
-    "domain",
-    "normalization",
-    "composition_path",
-    "circularity_analysis",
-    "prohibited_inputs",
-    "counterexample_refs",
-    "source_refs",
-    "non_inferences",
-    "canonical_baseline_sha256",
-    "full_rh_case",
-    "decision_authority_kind",
-    "decision_authority_ref",
-    "mission_observer_refs",
-    "evidence_refs",
-    "review_bindings",
-    "objections",
-    "allowlisted_delta_pointers",
-    "proposed_delta",
-    "expected_post_state_sha256",
-    "simulation_adapter_id",
-    "simulation_adapter_version",
-    "simulation_adapter_sha256",
-}
-_REFERENCE_KEYS = {"kind", "id", "revision"}
-_REVIEW_KEYS = {"reviewer_ref", "role", "evidence_refs", "status"}
-_OBJECTION_KEYS = {
-    "objection_id",
-    "raised_by_ref",
-    "statement",
-    "status",
-    "resolution_ref",
-}
-_PROPOSED_DELTA_KEYS = {
-    "pointer",
-    "change",
-    "identity",
-    "before_present",
-    "after_present",
-    "before",
-    "after",
-}
-
-
 class _AdmissionError(ValueError):
     def __init__(self, code: str, location: str, message: str) -> None:
         super().__init__(message)
         self.code = code
         self.location = location
         self.message = message
-
-
-@dataclass(frozen=True, slots=True)
-class AdmissionCasePreparation:
-    document: Mapping[str, Any]
-    digest_sha256: str
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "document", deep_freeze(self.document))
-        if self.digest_sha256 != _sha256(canonical_json_bytes(self.document)):
-            raise ValueError("Admission case digest does not match its document")
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,263 +203,32 @@ def _error(code: str, location: str, message: str) -> _AdmissionError:
     return _AdmissionError(code, location, message)
 
 
-def _mapping(value: Any, location: str) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        raise _error("admission_case_invalid", location, "must be an object")
-    return value
-
-
-def _sequence(value: Any, location: str) -> Sequence[Any]:
-    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
-        raise _error("admission_case_invalid", location, "must be an array")
-    return value
-
-
-def _exact(value: Mapping[str, Any], keys: set[str], location: str) -> None:
-    missing = sorted(keys - set(value))
-    extra = sorted(set(value) - keys)
-    if missing or extra:
-        raise _error("admission_case_invalid", location, f"closed object mismatch; missing={missing}, extra={extra}")
-
-
-def _string(value: Any, location: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise _error("admission_case_invalid", location, "must be a non-empty string")
-    return value
-
-
-def _sha(value: Any, location: str) -> str:
-    text = _string(value, location)
-    if len(text) != 64 or any(character not in "0123456789abcdef" for character in text):
-        raise _error("admission_case_invalid", location, "must be a lowercase SHA-256")
-    return text
-
-
-def _reference(value: Any, location: str) -> Mapping[str, Any]:
-    ref = _mapping(value, location)
-    _exact(ref, _REFERENCE_KEYS, location)
-    _string(ref["kind"], f"{location}.kind")
-    _string(ref["id"], f"{location}.id")
-    if isinstance(ref["revision"], bool) or not isinstance(ref["revision"], int) or ref["revision"] < 1:
-        raise _error("admission_case_invalid", f"{location}.revision", "must be a positive integer")
-    return ref
-
-
-def _reference_identity(reference: Mapping[str, Any]) -> tuple[str, int]:
-    return (reference["id"], reference["revision"])
-
-
-def _string_array(
-    value: Any, location: str, *, require_nonempty: bool = True
-) -> tuple[str, ...]:
-    items = tuple(
-        _string(item, f"{location}[{index}]")
-        for index, item in enumerate(_sequence(value, location))
-    )
-    if require_nonempty and not items:
-        raise _error("admission_case_invalid", location, "must not be empty")
-    if len(items) != len(set(items)):
-        raise _error("admission_case_invalid", location, "contains duplicates")
-    return items
-
-
-def _references(value: Any, location: str) -> tuple[Mapping[str, Any], ...]:
-    refs = tuple(_reference(item, f"{location}[{index}]") for index, item in enumerate(_sequence(value, location)))
-    identities = tuple((ref["kind"], ref["id"], ref["revision"]) for ref in refs)
-    if len(identities) != len(set(identities)):
-        raise _error("admission_case_invalid", location, "contains duplicate references")
-    return refs
-
-
-def prepare_admission_case(document: Mapping[str, Any]) -> OperationResult[AdmissionCasePreparation]:
-    """Validate and freeze one complete procedural Admission case."""
-
-    try:
-        case = _mapping(document, "admission_case")
-        _exact(case, _CASE_KEYS, "admission_case")
-        _string(case["case_id"], "admission_case.case_id")
-        candidate_ref = _reference(case["candidate_ref"], "admission_case.candidate_ref")
-        author_ref = _reference(case["author_ref"], "admission_case.author_ref")
-        if candidate_ref["kind"] != "candidate" or author_ref["kind"] != "author":
-            raise _error("admission_case_invalid", "admission_case", "candidate_ref and author_ref require exact typed identities")
-        _string(case["exact_statement"], "admission_case.exact_statement")
-        _string_array(case["hypotheses"], "admission_case.hypotheses")
-        _string(case["domain"], "admission_case.domain")
-        _string(case["normalization"], "admission_case.normalization")
-        _string_array(case["composition_path"], "admission_case.composition_path")
-        _string(case["circularity_analysis"], "admission_case.circularity_analysis")
-        _string_array(case["prohibited_inputs"], "admission_case.prohibited_inputs")
-        counterexamples = _references(case["counterexample_refs"], "admission_case.counterexample_refs")
-        sources = _references(case["source_refs"], "admission_case.source_refs")
-        if not counterexamples or not sources:
-            raise _error("admission_case_invalid", "admission_case", "requires explicit counterexample and source bindings")
-        if any(item["kind"] != "counterexample" for item in counterexamples) or any(item["kind"] != "source" for item in sources):
-            raise _error("admission_case_invalid", "admission_case", "counterexample/source references use the wrong kind")
-        _string_array(case["non_inferences"], "admission_case.non_inferences")
-        _sha(case["canonical_baseline_sha256"], "admission_case.canonical_baseline_sha256")
-        if not isinstance(case["full_rh_case"], bool):
-            raise _error("admission_case_invalid", "admission_case.full_rh_case", "must be boolean")
-        if case["decision_authority_kind"] == "mission":
-            raise _error("admission_authority_violation", "admission_case.decision_authority_kind", "Mission may observe but never decide Admission")
-        if case["decision_authority_kind"] != "autonomous_admission_agent":
-            raise _error(
-                "admission_authority_violation",
-                "admission_case.decision_authority_kind",
-                "must be autonomous_admission_agent",
-            )
-        decision_authority_ref = _reference(
-            case["decision_authority_ref"],
-            "admission_case.decision_authority_ref",
-        )
-        if decision_authority_ref["kind"] != "admission_agent":
-            raise _error("admission_authority_violation", "admission_case.decision_authority_ref", "does not match decision_authority_kind")
-        if _reference_identity(decision_authority_ref) == _reference_identity(author_ref):
-            raise _error("admission_authority_violation", "admission_case.decision_authority_ref", "decision authority must be identity-distinct from the author")
-        mission_observers = _references(case["mission_observer_refs"], "admission_case.mission_observer_refs")
-        if any(item["kind"] != "mission" for item in mission_observers):
-            raise _error("admission_authority_violation", "admission_case.mission_observer_refs", "contains a non-Mission observer identity")
-        evidence = _references(case["evidence_refs"], "admission_case.evidence_refs")
-        if not evidence or any(item["kind"] != "evidence" for item in evidence):
-            raise _error("admission_case_invalid", "admission_case.evidence_refs", "requires typed Evidence references")
-        evidence_ids = {(item["kind"], item["id"], item["revision"]) for item in evidence}
-
-        reviews = _sequence(case["review_bindings"], "admission_case.review_bindings")
-        if not reviews:
-            raise _error("admission_review_incomplete", "admission_case.review_bindings", "requires at least one independent review")
-        review_roles: set[str] = set()
-        reviewer_identities: set[tuple[str, int]] = set()
-        for index, item in enumerate(reviews):
-            review = _mapping(item, f"admission_case.review_bindings[{index}]")
-            _exact(review, _REVIEW_KEYS, f"admission_case.review_bindings[{index}]")
-            reviewer_ref = _reference(review["reviewer_ref"], f"admission_case.review_bindings[{index}].reviewer_ref")
-            reviewer_identity = _reference_identity(reviewer_ref)
-            if reviewer_ref["kind"] != "reviewer" or reviewer_identity in reviewer_identities:
-                raise _error("admission_review_incomplete", f"admission_case.review_bindings[{index}].reviewer_ref", "reviewers must be distinct reviewer identities")
-            if reviewer_identity in {
-                _reference_identity(author_ref),
-                _reference_identity(decision_authority_ref),
-            }:
-                raise _error("admission_review_incomplete", f"admission_case.review_bindings[{index}].reviewer_ref", "reviewer must be identity-distinct from author and decision authority")
-            reviewer_identities.add(reviewer_identity)
-            role = _string(review["role"], f"admission_case.review_bindings[{index}].role")
-            if role in review_roles:
-                raise _error("admission_review_incomplete", "admission_case.review_bindings", "review roles must be independently bound")
-            review_roles.add(role)
-            bound_evidence = _references(review["evidence_refs"], f"admission_case.review_bindings[{index}].evidence_refs")
-            if any((ref["kind"], ref["id"], ref["revision"]) not in evidence_ids for ref in bound_evidence):
-                raise _error("admission_review_incomplete", f"admission_case.review_bindings[{index}].evidence_refs", "references evidence outside the case")
-            if review["status"] not in {"accepted", "rejected", "pending"}:
-                raise _error("admission_case_invalid", f"admission_case.review_bindings[{index}].status", "unsupported review status")
-
-        objections = _sequence(case["objections"], "admission_case.objections")
-        objection_ids: set[str] = set()
-        for index, item in enumerate(objections):
-            objection = _mapping(item, f"admission_case.objections[{index}]")
-            _exact(objection, _OBJECTION_KEYS, f"admission_case.objections[{index}]")
-            identity = _string(objection["objection_id"], f"admission_case.objections[{index}].objection_id")
-            if identity in objection_ids:
-                raise _error("admission_case_invalid", "admission_case.objections", "contains duplicate objection IDs")
-            objection_ids.add(identity)
-            _reference(objection["raised_by_ref"], f"admission_case.objections[{index}].raised_by_ref")
-            _string(objection["statement"], f"admission_case.objections[{index}].statement")
-            if objection["status"] not in {"blocking", "resolved", "withdrawn"}:
-                raise _error("admission_case_invalid", f"admission_case.objections[{index}].status", "unsupported objection status")
-            if objection["status"] == "resolved":
-                _string(objection["resolution_ref"], f"admission_case.objections[{index}].resolution_ref")
-            elif objection["resolution_ref"] is not None:
-                raise _error("admission_case_invalid", f"admission_case.objections[{index}].resolution_ref", "only resolved objections carry a resolution")
-
-        allowlist = tuple(_string(item, f"admission_case.allowlisted_delta_pointers[{index}]") for index, item in enumerate(_sequence(case["allowlisted_delta_pointers"], "admission_case.allowlisted_delta_pointers")))
-        if not allowlist or len(allowlist) != len(set(allowlist)) or any(not item.startswith("/") for item in allowlist):
-            raise _error("admission_case_invalid", "admission_case.allowlisted_delta_pointers", "requires unique JSON Pointers")
-        proposed = _sequence(case["proposed_delta"], "admission_case.proposed_delta")
-        proposed_pointers: list[str] = []
-        for index, item in enumerate(proposed):
-            delta = _mapping(item, f"admission_case.proposed_delta[{index}]")
-            _exact(delta, _PROPOSED_DELTA_KEYS, f"admission_case.proposed_delta[{index}]")
-            pointer = _string(delta["pointer"], f"admission_case.proposed_delta[{index}].pointer")
-            if not pointer.startswith("/"):
-                raise _error("admission_case_invalid", f"admission_case.proposed_delta[{index}].pointer", "must be a JSON Pointer")
-            proposed_pointers.append(pointer)
-            if delta["change"] not in {"added", "removed", "modified"}:
-                raise _error("admission_case_invalid", f"admission_case.proposed_delta[{index}].change", "unsupported change")
-            if delta["identity"] is not None:
-                _string(delta["identity"], f"admission_case.proposed_delta[{index}].identity")
-            if not isinstance(delta["before_present"], bool) or not isinstance(delta["after_present"], bool):
-                raise _error("admission_case_invalid", f"admission_case.proposed_delta[{index}]", "presence flags must be boolean")
-            expected_presence = {
-                "added": (False, True),
-                "removed": (True, False),
-                "modified": (True, True),
-            }[delta["change"]]
-            if (delta["before_present"], delta["after_present"]) != expected_presence:
-                raise _error("admission_case_invalid", f"admission_case.proposed_delta[{index}]", "presence flags disagree with change")
-        if tuple(proposed_pointers) != allowlist:
-            raise _error("admission_case_invalid", "admission_case.proposed_delta", "must exactly enumerate the allowlisted delta in order")
-        _sha(case["expected_post_state_sha256"], "admission_case.expected_post_state_sha256")
-        if case["simulation_adapter_id"] != INCUMBENT_ADMISSION_ADAPTER_ID:
-            raise _error(
-                "admission_adapter_invalid",
-                "admission_case.simulation_adapter_id",
-                "must bind the sole incumbent simulation adapter",
-            )
-        if (
-            isinstance(case["simulation_adapter_version"], bool)
-            or case["simulation_adapter_version"]
-            != INCUMBENT_ADMISSION_ADAPTER_VERSION
-        ):
-            raise _error(
-                "admission_adapter_invalid",
-                "admission_case.simulation_adapter_version",
-                "does not bind the incumbent adapter version",
-            )
-        if case["simulation_adapter_sha256"] != INCUMBENT_ADMISSION_ADAPTER_SHA256:
-            raise _error(
-                "admission_adapter_invalid",
-                "admission_case.simulation_adapter_sha256",
-                "does not bind the incumbent adapter specification",
-            )
-        digest = _sha256(canonical_json_bytes(case))
-        value = AdmissionCasePreparation(case, digest)
-    except _AdmissionError as exc:
-        return _failure(exc)
-    except (TypeError, ValueError) as exc:
-        return _failure(_error("admission_case_invalid", "admission_case", str(exc)))
-    return OperationResult(
-        value=value,
-        metrics={"review_count": len(reviews), "objection_count": len(objections)},
-    )
-
-
-def preparation_evidence_refs_are_exact_closure_members(
-    preparation: AdmissionCasePreparation,
+def admission_case_evidence_refs_are_exact_closure_members(
+    case: AdmissionCase,
     closure: "ClosureManifest",
 ) -> bool:
-    """Check exact Evidence identity/revision membership without granting authority.
+    """Check exact Admission Case Evidence membership without granting authority.
 
     The closure may contain additional members needed for its own completeness;
-    every Evidence reference selected by the Admission preparation must name one
+    every Evidence reference selected by the Admission Case must name one
     available closure member with the exact same identity and revision.
     Closure integrity/availability remains the Evidence owner's separate gate.
     """
 
     from .evidence_store import ClosureManifest
 
-    if type(preparation) is not AdmissionCasePreparation or type(closure) is not ClosureManifest:
-        return False
-    validated = prepare_admission_case(deep_thaw(preparation.document))
-    if (
-        not validated.ok
-        or validated.value is None
-        or validated.value.digest_sha256 != preparation.digest_sha256
-    ):
+    if type(case) is not AdmissionCase or type(closure) is not ClosureManifest:
         return False
     required = {
-        (reference["id"], reference["revision"])
-        for reference in preparation.document["evidence_refs"]
+        (
+            reference["id"],
+            reference["revision"],
+            reference["digest_sha256"],
+        )
+        for reference in case.document["evidence_refs"]
     }
     available_members = {
-        (member.member_id, member.revision)
+        (member.member_id, member.revision, member.payload_sha256)
         for member in closure.members
         if member.kind == "evidence" and member.available
     }
@@ -697,25 +407,35 @@ def _run_incumbent_simulation_adapter(
 
 
 def simulate_admission_case(
-    preparation: AdmissionCasePreparation,
+    case: AdmissionCase,
     canonical_before: Mapping[str, Any],
 ) -> OperationResult[AdmissionSimulation]:
     """Run the sole incumbent simulation adapter against a disposable copy."""
 
-    case = preparation.document
+    if type(case) is not AdmissionCase:
+        return _failure(
+            _error(
+                "admission_case_invalid",
+                "admission_case",
+                "simulation requires the singular validated AdmissionCase type",
+            )
+        )
+    document = case.document
     before_bytes = canonical_json_bytes(canonical_before)
     isolated_before = loads_strict_json_object(before_bytes)
     before_sha = _sha256(before_bytes)
-    if before_sha != case["canonical_baseline_sha256"]:
-        return _failure(_error("admission_baseline_stale", "admission_case.canonical_baseline_sha256", "does not match the supplied canonical document"))
-    if any(review["status"] != "accepted" for review in case["review_bindings"]):
-        return _failure(_error("admission_review_incomplete", "admission_case.review_bindings", "all bound reviews must be accepted before simulation"))
-    if any(objection["status"] == "blocking" for objection in case["objections"]):
-        return _failure(_error("admission_objection_blocking", "admission_case.objections", "a blocking objection remains"))
+    if before_sha != document["canonical_prestate"]["normalized_sha256"]:
+        return _failure(
+            _error(
+                "admission_baseline_stale",
+                "admission_case.canonical_prestate.normalized_sha256",
+                "does not match the supplied canonical document",
+            )
+        )
     disposable = deep_thaw(isolated_before)
     try:
         after = _run_incumbent_simulation_adapter(
-            disposable, deep_thaw(case["proposed_delta"])
+            disposable, deep_thaw(document["proposed_delta"])
         )
     except _AdmissionError as exc:
         return _failure(exc)
@@ -739,19 +459,27 @@ def simulate_admission_case(
     except (TypeError, ValueError, UnicodeDecodeError) as exc:
         return _failure(_error("admission_simulation_failed", "incumbent_adapter", f"returned noncanonical JSON: {exc}"))
     deltas = compare_json_pointer_delta(isolated_before, isolated_after)
-    unallowlisted = tuple(item.pointer for item in deltas if not _pointer_allowed(item.pointer, case["allowlisted_delta_pointers"]))
+    unallowlisted = tuple(
+        item.pointer
+        for item in deltas
+        if not _pointer_allowed(
+            item.pointer, document["allowlisted_delta_pointers"]
+        )
+    )
     if unallowlisted:
         return _failure(_error("admission_delta_not_allowlisted", "admission_case.allowlisted_delta_pointers", f"unallowlisted changes: {unallowlisted}"))
     actual_delta = tuple(item.to_mapping() for item in deltas)
-    if canonical_json_bytes(actual_delta) != canonical_json_bytes(case["proposed_delta"]):
+    if canonical_json_bytes(actual_delta) != canonical_json_bytes(
+        document["proposed_delta"]
+    ):
         return _failure(_error("admission_delta_mismatch", "admission_case.proposed_delta", "adapter result does not exactly match the proposed delta ledger"))
     after_sha = _sha256(canonical_json_bytes(isolated_after))
-    expected = case["expected_post_state_sha256"]
+    expected = document["canonical_poststate"]["normalized_sha256"]
     if after_sha != expected:
-        return _failure(_error("admission_post_state_mismatch", "admission_case.expected_post_state_sha256", "disposable post-state digest differs"))
+        return _failure(_error("admission_post_state_mismatch", "admission_case.canonical_poststate.normalized_sha256", "disposable post-state digest differs"))
     issuance_nonce = secrets.token_bytes(32)
     issued_values = {
-        "case_id": case["case_id"],
+        "case_id": document["case_id"],
         "before_sha256": before_sha,
         "after_sha256": after_sha,
         "changed_pointers": tuple(item.pointer for item in deltas),

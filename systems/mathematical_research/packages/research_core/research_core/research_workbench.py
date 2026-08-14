@@ -10,8 +10,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Mapping
 
 from .json_support import (
     canonical_json_bytes,
@@ -21,7 +20,6 @@ from .json_support import (
 )
 from .canonical_snapshot import same_canonical_base, verify_snapshot_current
 from .research_model import (
-    AuthorityVector,
     CanonicalStateSnapshot,
     CONTEXT_RENDERER_CONTRACT_VERSION,
     OperationFailure,

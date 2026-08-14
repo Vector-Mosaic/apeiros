@@ -319,6 +319,9 @@ def _schema_violations(
         minimum = schema.get("minItems")
         if isinstance(minimum, int) and len(value) < minimum:
             violations.append((location, f"must contain at least {minimum} item(s)"))
+        maximum = schema.get("maxItems")
+        if isinstance(maximum, int) and len(value) > maximum:
+            violations.append((location, f"must contain at most {maximum} item(s)"))
         if schema.get("uniqueItems") is True:
             for index, item in enumerate(value):
                 if any(item == previous for previous in value[:index]):

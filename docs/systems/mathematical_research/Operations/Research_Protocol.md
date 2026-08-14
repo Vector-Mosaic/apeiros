@@ -36,12 +36,60 @@ stable slot is idle. The accepted autonomous Mission architecture is target
 authority, but no effective real Mission exists. Campaign and Mission
 coordination may not overlap.
 
-The generic replacement must complete deletion, disposable recovery
-verification, autonomous Strategy/Context/continuation verification, and
-role-separated Admission verification before exclusive cutover. Current claim
-promotion continues through the incumbent independently audited,
-whole-document canonical transaction. A schema, documentation lock, software
-test, provider run, or worker agreement cannot cross this boundary.
+[Private operational or separate-project material omitted.]
+
+The executive uses the authorized projection of one Mathematical
+Research-owned Mission operation contract to orient, retrieve, record Strategy
+and Context judgment, interpret already preserved material, and checkpoint.
+Gate A observes the causal semantic loop; it does not author a separate
+operation catalog, require one total call order, or turn owner-derived identity,
+state, time, digest, encoding, or custody facts into model work.
+
+[Private operational or separate-project material omitted.]
+
+## Executive epoch procedure
+
+One logical coordinating Codex holds semantic executive authority at a time
+through a finite Executive Epoch. Before ordinary work, the epoch must:
+
+1. read the immutable Mission and non-goals, effective operational authority,
+   an organized panorama of current canonical state, the Mission-wide semantic
+   frontier, Strategy and serious alternatives, strongest Evidence and
+   objections, branch/Candidate state, resources, holds, and predecessor
+   checkpoint, with lossless access to exact underlying research material;
+2. record whether it adopts, revises, or stops the predecessor Strategy rather
+   than silently inheriting it;
+3. state its bounded objective, explicit non-goals, resources, validation
+   criteria, and stopping conditions; and
+4. preserve canonical/public/provider-expansion/credential/destructive effects
+   as disabled unless their separate owner boundary has explicitly changed.
+
+During work, the coordinating Codex chooses Strategy, Context, delegation
+meaning, interpretation, synthesis, and continuation. Deterministic Mission or
+Workstation code may validate, reject, persist, execute, reconcile, and stop an
+operation but cannot originate those semantic decisions. Retrieval that deepens
+the same assignment is ordinary cognition and requires no per-item accounting;
+only materially known omissions that could change the conclusion are recorded.
+
+Every explicit native assignment and output crossing the controlled boundary is
+preserved through the existing Evidence owner before semantic classification or
+cleanup. The executive interprets that exact readable material at its actual
+scope and strength; it does not recopy custody facts or perform a later ingestion
+call as a prerequisite for preservation.
+
+Before an epoch ends, it writes one Continuation Checkpoint with the Mission
+connection, current Strategy and rationale, rejected alternatives, live and
+dormant branches, strongest Evidence and objections, failed mechanisms,
+Context/provenance references, resource posture, stopping conditions, and the
+next reassessment. A transcript dump or unsupported summary does not satisfy
+the checkpoint.
+
+The Mission Host may observe, transport, or persist that checkpoint
+mechanically, but only the executive authors its semantic content. If a Goal
+dies before checkpointing, the last valid checkpoint and the subsequent
+committed or exactly captured interval remain available to a freshly authorized
+successor; recovery never fabricates a checkpoint or reuses the dead Goal's
+authority.
 
 ## Claim admission
 
@@ -122,6 +170,16 @@ axes. Claim verdicts and exact exclusions live on the truth axis. `active` and
 `paused` control attention. Campaign outcomes record what a bounded research
 attempt produced. No value on one axis may be silently inferred from another.
 
+Operational containment, semantic preservation, qualification consequence, and
+correction are also separate. A malformed or rejected no-effect request is
+call-local and may be corrected when the cause changes and authority and limits
+remain valid. A Goal-local failure terminates that Goal while preserving
+committed Mission state and safely captured material. Mission-wide fencing is
+reserved for shared or uncertain effect, authority, identity, writer,
+credential, security, or containment failure. Qualification failure prevents a
+pass but does not make safely preserved mathematics false; salvage never
+substitutes for a fresh successful qualification.
+
 ## Dependency propagation gate
 
 Stop the RH-facing chain at the first false, duplicate, or unproved dependency.
@@ -186,9 +244,7 @@ canonical immediate target. The stable Campaign Contract v4 slot contains that
 campaign or an explicit idle variant. It is an operational overlay, not a
 second theorem ledger, runner, schema, or promotion authority.
 
-Campaign v4 remains the only live coordinator until an explicitly approved
-Orchestration Cutover Gate. A shadow Mission cannot dispatch, create effective
-Mission-authorized Sessions, or overlap Campaign coordination.
+[Private operational or separate-project material omitted.]
 
 Each wave follows this lifecycle:
 
@@ -217,6 +273,18 @@ comparative qualification project a frozen set of Mission-authorized Sessions
 one way into Runner items. Runner may then own procedural cursor and leases
 only; it may not create Sessions, change Strategy, choose successors,
 synthesize, interpret truth, or admit claims.
+
+Ordinary native-subagent cognition need not become a persisted Research
+Session or recoverable Workstation Attempt. The controlled boundary preserves
+each exact explicit assignment and output through the Mathematical Research
+Evidence owner before executive classification. The coordinating Codex then
+records consequential conclusions, sources, objections, limitations, and
+Mission use at their actual evidentiary strength without copying the material
+into a second ledger. A formal Workstation Attempt is used only when isolation,
+frozen input, exact-source or artifact custody, external effects, alternate
+environment/model configuration, independent replay, or recoverable process
+ownership justifies it. One-shot `codex exec` is a worker provider only and
+cannot host or replace the executive.
 
 Campaign outcomes and evidence grades are separate. A result may be a surviving
 candidate, exact partial result, structural obstruction, counterexample,

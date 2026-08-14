@@ -19,6 +19,8 @@ from typing import Any, Mapping, Sequence
 
 from .attempt_contract import (
     AttemptEvidenceBinding,
+    CURRENT_TERMINATION_OBSERVATION_CONTRACT,
+    CURRENT_TERMINAL_ATTEMPT_STATES,
     PreparedAttemptBinding,
     ResearchAttemptResultEnvelope,
     ResearchSessionExecutionIntent,
@@ -29,9 +31,12 @@ from .attempt_contract import (
     sealed_artifact_set_digest,
     session_semantic_intent_digest,
     validate_attempt_result_envelope,
+    validate_frozen_intent_binding,
     validate_intent_against_research_control,
     validate_session_execution_intent,
 )
+from .context_catalog import context_attachment_logical_name
+from .context_manifest import validate_context_manifest_document
 from .evidence_store import (
     BlobRecord,
     ClosureMember,
@@ -43,8 +48,9 @@ from .evidence_store import (
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .mission_model import (
     MissionBundle,
-    append_workstation_attempt_reference,
-    settle_session_once,
+    derive_current_attempt_allocation,
+    prompt_input_assessment_digest,
+    session_plan_digest,
 )
 from .research_model import deep_freeze, deep_thaw
 from .workspace_schema import IdentityKind, TypedWorkspaceId
@@ -80,6 +86,35 @@ def _require_digest(value: str, label: str) -> str:
     return value
 
 
+def _require_caller_mission_lineage(
+    mission_bundle: MissionBundle,
+    intent: ResearchSessionExecutionIntent,
+) -> None:
+    """Treat the caller bundle as a lineage assertion, never current authority."""
+
+    if type(mission_bundle) is not MissionBundle:
+        raise TypeError("mission attempt runtime requires an exact MissionBundle")
+    document = mission_bundle.document
+    if (
+        document["project_id"] != intent.document["project_id"]
+        or document["coordination_epoch"] != intent.document["coordination_id"]
+        or sum(
+            item["mission_id"] == intent.document["mission_id"]
+            for item in document["missions"]
+        )
+        != 1
+        or sum(
+            item["session_id"] == intent.document["session_id"]
+            for item in document["sessions"]
+        )
+        != 1
+    ):
+        raise MissionAttemptRuntimeError(
+            "mission_attempt_caller_lineage_invalid",
+            "caller Mission does not contain the persisted intent's exact stable lineage",
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class MissionAttemptExecutionConfiguration:
     """Caller-owned frozen operational configuration for one Session."""
@@ -90,6 +125,7 @@ class MissionAttemptExecutionConfiguration:
     provider_id: str
     provider_profile: str
     model_profile: str
+    reasoning_effort: str
     sandbox_policy: str
     resource_request: Mapping[str, int]
     allowed_tools: tuple[str, ...]
@@ -98,8 +134,6 @@ class MissionAttemptExecutionConfiguration:
     cancellation_policy: Mapping[str, Any]
     execution_policy_requirements: Mapping[str, str]
     working_directory: str
-    prompt_path: str
-    prompt_digest: str
     output_root: str
     created_at: str
     intent_id: str | None = None
@@ -110,8 +144,8 @@ class MissionAttemptExecutionConfiguration:
             "provider_id",
             "provider_profile",
             "model_profile",
+            "reasoning_effort",
             "working_directory",
-            "prompt_path",
             "output_root",
             "created_at",
         ):
@@ -120,7 +154,6 @@ class MissionAttemptExecutionConfiguration:
         if _COMMIT_RE.fullmatch(self.source_commit) is None:
             raise ValueError("source_commit must be an exact 40-hex commit")
         _require_digest(self.source_tree_sha256, "source_tree_sha256")
-        _require_digest(self.prompt_digest, "prompt_digest")
         resources = dict(self.resource_request)
         if set(resources) != {
             "vcpu",
@@ -253,12 +286,14 @@ class _EvidenceMaterialization:
 def build_mission_session_execution_intent(
     mission_bundle: MissionBundle,
     *,
+    store: WorkspaceStore,
     session_id: str,
     configuration: MissionAttemptExecutionConfiguration,
+    adapter: Any,
     repo_root: Path | str,
     provider_fence_id: str | None = None,
 ) -> ResearchSessionExecutionIntent:
-    """Build and validate one exact generic v3 Session intent."""
+    """Build and validate one exact generic v4 Session intent."""
 
     bindings = derive_mission_intent_bindings(mission_bundle, session_id)
     if not bindings.ok or bindings.value is None:
@@ -272,12 +307,250 @@ def build_mission_session_execution_intent(
         for item in mission_bundle.document["sessions"]
         if item["session_id"] == session_id
     ]
-    if len(sessions) != 1 or sessions[0]["topology"] != "branch_work":
+    if len(sessions) != 1 or sessions[0]["topology"] not in {
+        "branch_work",
+        "mission_support",
+    }:
         raise MissionAttemptRuntimeError(
             "unsupported_session_topology",
-            "the bounded runtime currently composes one branch_work Session",
+            "the runtime requires one branch_work or mission_support Session",
         )
     session = sessions[0]
+    context_records = [
+        item
+        for item in mission_bundle.document["contexts"]
+        if item["context_id"] == session["context_id"]
+    ]
+    if len(context_records) != 1:
+        raise MissionAttemptRuntimeError(
+            "context_execution_binding_invalid",
+            "the Session does not bind one exact persisted Context",
+        )
+    context_record = context_records[0]
+    manifest_document = deep_thaw(context_record["context_manifest"])
+    validated_manifest = validate_context_manifest_document(
+        manifest_document,
+        repo_root=repo_root,
+    )
+    if not validated_manifest.ok or validated_manifest.value is None:
+        assert validated_manifest.failure is not None
+        raise MissionAttemptRuntimeError(
+            validated_manifest.failure.code,
+            (
+                f"{validated_manifest.failure.location}: "
+                f"{validated_manifest.failure.message}"
+            ),
+        )
+    cas = EvidenceCAS(store.paths)
+    prompt_digest = _require_digest(
+        str(session["context_packet_sha256"]),
+        "Session context_packet_sha256",
+    )
+    prompt_path = cas.path_for_digest(prompt_digest).resolve()
+    try:
+        packet_bytes = prompt_path.read_bytes()
+        packet_document = loads_strict_json_object(packet_bytes)
+    except (OSError, UnicodeDecodeError, TypeError, ValueError) as exc:
+        raise MissionAttemptRuntimeError(
+            "context_packet_source_invalid",
+            f"the exact Session Context packet is unreadable: {exc}",
+        ) from exc
+    if (
+        _sha256(packet_bytes) != prompt_digest
+        or len(packet_bytes) != int(session["context_packet_byte_length"])
+        or canonical_json_bytes(packet_document) != packet_bytes
+    ):
+        raise MissionAttemptRuntimeError(
+            "context_packet_source_invalid",
+            "the exact Session Context packet bytes or canonical encoding changed",
+        )
+    authority_vector = packet_document.get("authority_vector")
+    sections = packet_document.get("sections")
+    if not isinstance(authority_vector, Mapping) or not isinstance(sections, Mapping):
+        raise MissionAttemptRuntimeError(
+            "context_packet_source_invalid",
+            "the exact Session Context packet lacks its authority or content sections",
+        )
+    if (
+        authority_vector.get("context_manifest_sha256")
+        != context_record["context_manifest_sha256"]
+        or authority_vector.get("context_selection_policy_sha256")
+        != manifest_document["selection_policy_sha256"]
+    ):
+        raise MissionAttemptRuntimeError(
+            "context_packet_source_invalid",
+            "the Context packet does not bind the persisted manifest and composition policy",
+        )
+    selected_records = sections.get("selected_records")
+    if not isinstance(selected_records, Sequence) or isinstance(
+        selected_records, (str, bytes, bytearray)
+    ):
+        raise MissionAttemptRuntimeError(
+            "context_packet_source_invalid",
+            "the Context packet selected-record inventory is invalid",
+        )
+    policy_records = [
+        item
+        for item in selected_records
+        if isinstance(item, Mapping)
+        and isinstance(item.get("reference"), Mapping)
+        and item["reference"].get("kind") == "context_execution_policy"
+    ]
+    if len(policy_records) != 1 or not isinstance(
+        policy_records[0].get("record"), Mapping
+    ):
+        raise MissionAttemptRuntimeError(
+            "context_execution_policy_invalid",
+            "the Context packet must expose one exact execution-policy record",
+        )
+    execution_policy = deep_thaw(policy_records[0]["record"])
+    execution_policy_sha256 = _sha256(canonical_json_bytes(execution_policy))
+    if execution_policy_sha256 != manifest_document["execution_policy_sha256"]:
+        raise MissionAttemptRuntimeError(
+            "context_execution_policy_invalid",
+            "the Context execution-policy record differs from the persisted manifest",
+        )
+    contracts = _workstation_contracts()
+    if type(adapter) is not contracts["ResearchAttemptAdapter"]:
+        raise TypeError("Mission Attempt intent requires an exact ResearchAttemptAdapter")
+    try:
+        capability = adapter.input_capability(
+            configuration.provider_id,
+            configuration.provider_profile,
+            configuration.model_profile,
+        )
+    except contracts["ResearchAttemptAdapterError"] as exc:
+        raise MissionAttemptRuntimeError(
+            "context_execution_policy_invalid",
+            "current provider capability is unavailable for the frozen Context",
+        ) from exc
+    if (
+        (
+            capability.provider_id,
+            capability.provider_profile,
+            capability.model_profile,
+            capability.reasoning_effort,
+        )
+        != (
+            configuration.provider_id,
+            configuration.provider_profile,
+            configuration.model_profile,
+            configuration.reasoning_effort,
+        )
+        or execution_policy.get("provider_id") != configuration.provider_id
+        or execution_policy.get("provider_profile")
+        != configuration.provider_profile
+        or execution_policy.get("model_profile") != configuration.model_profile
+        or execution_policy.get("reasoning_effort") != configuration.reasoning_effort
+        or deep_thaw(execution_policy.get("execution_policy_requirements"))
+        != deep_thaw(configuration.execution_policy_requirements)
+        or execution_policy.get("provider_input_capability_sha256")
+        != capability.digest
+    ):
+        raise MissionAttemptRuntimeError(
+            "context_execution_policy_invalid",
+            "the frozen provider configuration differs from Context execution authority",
+        )
+    attachment_by_digest: dict[str, Mapping[str, Any]] = {}
+    for selected in selected_records:
+        if not isinstance(selected, Mapping):
+            raise MissionAttemptRuntimeError(
+                "context_packet_source_invalid",
+                "the Context packet contains a non-record selection",
+            )
+        reference = selected.get("reference")
+        record = selected.get("record")
+        if (
+            not isinstance(reference, Mapping)
+            or reference.get("kind") != "evidence"
+        ):
+            continue
+        if not isinstance(record, Mapping) or not isinstance(
+            record.get("blobs"), Sequence
+        ):
+            raise MissionAttemptRuntimeError(
+                "context_packet_source_invalid",
+                "a selected Evidence record lacks its exact blob inventory",
+            )
+        payload_sha256 = str(record.get("payload_sha256", ""))
+        _require_digest(payload_sha256, "Context Evidence payload_sha256")
+        for blob in record["blobs"]:
+            if not isinstance(blob, Mapping) or blob.get("attachment") is None:
+                continue
+            digest = _require_digest(
+                str(blob.get("sha256", "")),
+                "Context Evidence blob sha256",
+            )
+            attachment = blob["attachment"]
+            expected_logical_name = context_attachment_logical_name(digest)
+            if (
+                not isinstance(attachment, Mapping)
+                or set(attachment) != {"logical_name"}
+                or attachment.get("logical_name") != expected_logical_name
+            ):
+                raise MissionAttemptRuntimeError(
+                    "context_attachment_invalid",
+                    "a required Context attachment lacks its exact provider-safe logical name",
+                )
+            source_path = cas.path_for_digest(digest).resolve()
+            try:
+                source_bytes = source_path.read_bytes()
+            except OSError as exc:
+                raise MissionAttemptRuntimeError(
+                    "context_attachment_unavailable",
+                    f"a required Context attachment is unreadable: {exc}",
+                ) from exc
+            byte_length = blob.get("byte_length")
+            if (
+                isinstance(byte_length, bool)
+                or not isinstance(byte_length, int)
+                or byte_length < 0
+                or len(source_bytes) != byte_length
+                or _sha256(source_bytes) != digest
+            ):
+                raise MissionAttemptRuntimeError(
+                    "context_attachment_changed",
+                    "a required Context attachment differs from exact CAS truth",
+                )
+            ordinal = blob.get("ordinal")
+            if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+                raise MissionAttemptRuntimeError(
+                    "context_attachment_invalid",
+                    "a required Context attachment has an invalid ordinal",
+                )
+            material = {
+                "logical_name": expected_logical_name,
+                "source_path": str(source_path),
+                "sha256": digest,
+                "byte_length": byte_length,
+                "media_type": blob.get("media_type"),
+                "encoding": blob.get("encoding"),
+            }
+            previous = attachment_by_digest.get(digest)
+            if previous is not None:
+                comparable = {
+                    key: material[key]
+                    for key in (
+                        "source_path",
+                        "sha256",
+                        "byte_length",
+                        "media_type",
+                        "encoding",
+                    )
+                }
+                if comparable != {
+                    key: previous[key]
+                    for key in comparable
+                }:
+                    raise MissionAttemptRuntimeError(
+                        "context_attachment_collision",
+                        "one attachment digest has conflicting exact metadata",
+                    )
+                continue
+            attachment_by_digest[digest] = material
+    source_attachments = sorted(
+        attachment_by_digest.values(), key=lambda item: str(item["logical_name"])
+    )
     configuration_material = {
         "configuration_id": configuration.configuration_id,
         "source_commit": configuration.source_commit,
@@ -285,6 +558,7 @@ def build_mission_session_execution_intent(
         "provider_id": configuration.provider_id,
         "provider_profile": configuration.provider_profile,
         "model_profile": configuration.model_profile,
+        "reasoning_effort": configuration.reasoning_effort,
         "sandbox_policy": configuration.sandbox_policy,
         "resource_request": deep_thaw(configuration.resource_request),
         "allowed_tools": list(configuration.allowed_tools),
@@ -294,16 +568,25 @@ def build_mission_session_execution_intent(
         "execution_policy_requirements": deep_thaw(
             configuration.execution_policy_requirements
         ),
+        "execution_policy_sha256": execution_policy_sha256,
+        "context_composition_policy_sha256": manifest_document[
+            "selection_policy_sha256"
+        ],
+        "provider_input_capability_sha256": capability.digest,
+        "source_attachments": source_attachments,
         "working_directory": configuration.working_directory,
-        "prompt_path": configuration.prompt_path,
-        "prompt_digest": configuration.prompt_digest,
+        "prompt_path": str(prompt_path),
+        "prompt_digest": prompt_digest,
         "output_root": configuration.output_root,
-        "result_schema_version": 3,
+        "result_schema_version": 5,
     }
     document: dict[str, Any] = {
-        "schema_version": 3,
+        "schema_version": 5,
         "kind": "research_session_execution_intent",
         **deep_thaw(bindings.value),
+        "topology": session["topology"],
+        "session_function": session["session_function"],
+        "input_references": deep_thaw(session["input_references"]),
         "mission_revision": session["mission_revision"],
         "authorization_revision": session["authorization_revision"],
         "control_revision": session["control_revision"],
@@ -343,7 +626,104 @@ def build_mission_session_execution_intent(
             validated.failure.code,
             f"{validated.failure.location}: {validated.failure.message}",
         )
+    _require_current_prompt_assessment(
+        adapter,
+        validated.value,
+        mission_bundle,
+        prompt_bytes=packet_bytes,
+    )
     return validated.value
+
+
+def _require_current_prompt_assessment(
+    adapter: Any,
+    intent: ResearchSessionExecutionIntent,
+    mission_bundle: MissionBundle,
+    *,
+    prompt_bytes: bytes | None = None,
+) -> None:
+    """Reissue provider truth and match the exact persisted Session assessment."""
+
+    contracts = _workstation_contracts()
+    if type(adapter) is not contracts["ResearchAttemptAdapter"]:
+        raise TypeError("Mission Attempt assessment requires an exact adapter")
+    sessions = [
+        item
+        for item in mission_bundle.document["sessions"]
+        if item["session_id"] == intent.document["session_id"]
+    ]
+    if len(sessions) != 1:
+        raise MissionAttemptRuntimeError(
+            "mission_prompt_assessment_missing",
+            "the persisted intent does not identify one exact Session assessment",
+        )
+    session = sessions[0]
+    contexts = [
+        item
+        for item in mission_bundle.document["contexts"]
+        if item["context_id"] == session["context_id"]
+    ]
+    if len(contexts) != 1:
+        raise MissionAttemptRuntimeError(
+            "mission_prompt_assessment_missing",
+            "the persisted Session does not identify one exact Context assessment",
+        )
+    context = contexts[0]
+    if prompt_bytes is None:
+        try:
+            prompt_bytes = Path(intent.document["prompt_path"]).read_bytes()
+        except OSError as exc:
+            raise MissionAttemptRuntimeError(
+                "context_packet_source_invalid",
+                f"the exact Session Context packet is unreadable: {exc}",
+            ) from exc
+    if (
+        _sha256(prompt_bytes) != intent.document["prompt_digest"]
+        or len(prompt_bytes) != session["context_packet_byte_length"]
+    ):
+        raise MissionAttemptRuntimeError(
+            "context_packet_source_invalid",
+            "the exact Session Context packet bytes changed before assessment",
+        )
+    try:
+        capability = adapter.input_capability(
+            intent.document["provider_id"],
+            intent.document["provider_profile"],
+            intent.document["model_profile"],
+        )
+        assessment = adapter.assess_prompt_bytes(
+            capability.provider_id,
+            capability.provider_profile,
+            capability.model_profile,
+            intent.document["prompt_digest"],
+            prompt_bytes,
+        )
+        if type(assessment) is not contracts["PromptInputAssessment"]:
+            raise TypeError("Workstation returned a non-exact PromptInputAssessment")
+        adapter.verify_issued_prompt_assessment(
+            assessment,
+            prompt_digest=intent.document["prompt_digest"],
+            prompt_bytes=prompt_bytes,
+        )
+    except (contracts["ResearchAttemptAdapterError"], TypeError) as exc:
+        raise MissionAttemptRuntimeError(
+            "mission_prompt_assessment_stale",
+            "Workstation rejected the persisted Session prompt assessment",
+        ) from exc
+    stored_assessment = deep_thaw(context["prompt_input_assessment"])
+    stored_digest = context["prompt_input_assessment_sha256"]
+    if (
+        capability.digest != intent.document["provider_input_capability_sha256"]
+        or not assessment.fits
+        or assessment.as_dict() != stored_assessment
+        or assessment.digest != stored_digest
+        or prompt_input_assessment_digest(stored_assessment) != stored_digest
+        or session["prompt_input_assessment_sha256"] != stored_digest
+    ):
+        raise MissionAttemptRuntimeError(
+            "mission_prompt_assessment_stale",
+            "current provider assessment differs from the persisted Session binding",
+        )
 
 
 def _workstation_contracts() -> Mapping[str, Any]:
@@ -354,8 +734,13 @@ def _workstation_contracts() -> Mapping[str, Any]:
             ExecutionFence,
             ExecutionPolicyRequirements,
             NetworkPolicy,
+            ProviderInputCapability,
+            PromptInputAssessment,
             ResourceRequest,
+            ResearchAttemptAdapter,
+            ResearchAttemptAdapterError,
             SandboxPolicy,
+            SourceAttachment,
         )
     except ImportError as exc:
         raise MissionAttemptRuntimeError(
@@ -368,18 +753,23 @@ def _workstation_contracts() -> Mapping[str, Any]:
         "ExecutionFence": ExecutionFence,
         "ExecutionPolicyRequirements": ExecutionPolicyRequirements,
         "NetworkPolicy": NetworkPolicy,
+        "ProviderInputCapability": ProviderInputCapability,
+        "PromptInputAssessment": PromptInputAssessment,
         "ResourceRequest": ResourceRequest,
+        "ResearchAttemptAdapter": ResearchAttemptAdapter,
+        "ResearchAttemptAdapterError": ResearchAttemptAdapterError,
         "SandboxPolicy": SandboxPolicy,
+        "SourceAttachment": SourceAttachment,
     }
 
 
 def workstation_attempt_intent(intent: ResearchSessionExecutionIntent) -> Any:
-    """Map the exact MR v3 envelope into Workstation's public v3 binding."""
+    """Map the exact MR v5 envelope into Workstation's public v5 binding."""
 
-    if intent.document.get("schema_version") != 3:
+    if intent.document.get("schema_version") != 5:
         raise MissionAttemptRuntimeError(
             "attempt_contract_version_unsupported",
-            "Workstation execution requires a generic v3 intent",
+            "Workstation execution requires a generic v5 intent",
         )
     contracts = _workstation_contracts()
     document = intent.document
@@ -411,6 +801,7 @@ def workstation_attempt_intent(intent: ResearchSessionExecutionIntent) -> Any:
         provider_id=document["provider_id"],
         provider_profile=document["provider_profile"],
         model_profile=document["model_profile"],
+        reasoning_effort=document["reasoning_effort"],
         sandbox_policy=contracts["SandboxPolicy"](document["sandbox_policy"]),
         resource_request=contracts["ResourceRequest"](**deep_thaw(document["resource_request"])),
         allowed_tools=tuple(document["allowed_tools"]),
@@ -421,6 +812,17 @@ def workstation_attempt_intent(intent: ResearchSessionExecutionIntent) -> Any:
         ),
         execution_policy_requirements=contracts["ExecutionPolicyRequirements"](
             **deep_thaw(document["execution_policy_requirements"])
+        ),
+        execution_policy_sha256=document["execution_policy_sha256"],
+        context_composition_policy_sha256=document[
+            "context_composition_policy_sha256"
+        ],
+        provider_input_capability_sha256=document[
+            "provider_input_capability_sha256"
+        ],
+        source_attachments=tuple(
+            contracts["SourceAttachment"](**deep_thaw(item))
+            for item in document["source_attachments"]
         ),
         working_directory=document["working_directory"],
         prompt_path=document["prompt_path"],
@@ -478,6 +880,15 @@ def _validated_workstation_fence_for_record(
         intent,
         fence_id=expected_fence_id,
     )
+    # The Workstation issuer deliberately exposes this receipt only while the
+    # journal head is PREPARED.  After provider effect, the Store-issued
+    # PreparedAttemptBinding is the immutable attestation of that prior state;
+    # the current journal head is checked separately below the effect boundary.
+    current_prepared_receipt = (
+        adapter.issue_prepared_attempt_receipt(record.attempt_id)
+        if prepared is not None and record.state.value == "prepared"
+        else None
+    )
     if (
         journal_fence.binding_digest != intent_fence.binding_digest
         or (
@@ -490,7 +901,17 @@ def _validated_workstation_fence_for_record(
         )
         or (
             prepared is not None
-            and prepared.prepared_record_digest != _attempt_record_digest(record)
+            and current_prepared_receipt is not None
+            and (
+                prepared.intent_binding_digest
+                != current_prepared_receipt.intent_binding_digest
+                or prepared.journal_record_sha256
+                != current_prepared_receipt.journal_record_sha256
+                or prepared.staged_inventory_sha256
+                != current_prepared_receipt.staged_inventory_sha256
+                or prepared.prepared_receipt_sha256
+                != current_prepared_receipt.digest
+            )
         )
     ):
         raise MissionAttemptRuntimeError(
@@ -500,31 +921,14 @@ def _validated_workstation_fence_for_record(
     return journal_fence
 
 
-def _attempt_record_digest(record: Any) -> str:
-    return _sha256(
-        canonical_json_bytes(
-            {
-                "schema": "mathematical_research.prepared_attempt_record.v1",
-                "attempt_id": record.attempt_id,
-                "chain_id": record.chain_id,
-                "attempt_sequence": record.attempt_sequence,
-                "previous_attempt_id": record.previous_attempt_id,
-                "fence_id": record.fence_id,
-                "intent_binding_digest": record.intent.binding_digest,
-                "state": "prepared",
-                "provider_ref": None,
-                "created_at": record.created_at,
-                "last_event_at": record.created_at,
-            }
-        )
-    )
-
-
-def _prepared_binding(
+def _prepared_material(
     intent: ResearchSessionExecutionIntent,
     fence: Any,
     record: Any,
-) -> PreparedAttemptBinding:
+    *,
+    mission_bundle: MissionBundle,
+    adapter: Any,
+) -> tuple[PreparedAttemptBinding, Any, Mapping[str, Any]]:
     if (
         record.fence_id != fence.fence_id
         or record.intent.binding_digest
@@ -534,7 +938,71 @@ def _prepared_binding(
             "workstation_fence_binding_mismatch",
             "prepared Attempt record is not bound to the supplied exact fence and intent",
         )
-    return PreparedAttemptBinding(
+    receipt = adapter.verify_issued_prepared_attempt_receipt(
+        adapter.issue_prepared_attempt_receipt(record.attempt_id)
+    )
+    sessions = [
+        item
+        for item in mission_bundle.document["sessions"]
+        if item["session_id"] == intent.document["session_id"]
+    ]
+    if len(sessions) != 1:
+        raise MissionAttemptRuntimeError(
+            "mission_attempt_allocation_invalid",
+            "prepared Attempt does not identify one exact Mission Session",
+        )
+    session = sessions[0]
+    attempt_policy = deep_thaw(session["attempt_policy"])
+    resource_envelope = deep_thaw(intent.document["resource_request"])
+    reservation_vector = deep_thaw(
+        derive_current_attempt_allocation(
+            attempt_policy,
+            **resource_envelope,
+        )
+    )
+    resource_enforcement = {
+        "sandbox_policy": intent.document["sandbox_policy"],
+        "allowed_tools": deep_thaw(intent.document["allowed_tools"]),
+        "network_policy": intent.document["network_policy"],
+        "network_allowlist": deep_thaw(intent.document["network_allowlist"]),
+        "execution_policy_requirements": deep_thaw(
+            intent.document["execution_policy_requirements"]
+        ),
+        "execution_policy_sha256": intent.document["execution_policy_sha256"],
+        "provider_input_capability_sha256": intent.document[
+            "provider_input_capability_sha256"
+        ],
+    }
+    allocation_body = {
+        "allocation_id": f"allocation.{intent.document['session_id']}",
+        "allocation_contract_version": 1,
+        "intent_id": intent.document["intent_id"],
+        "session_id": intent.document["session_id"],
+        "session_revision": intent.document["session_revision"],
+        "planned_session_digest": session_plan_digest(session),
+        "attempt_policy": attempt_policy,
+        "attempt_policy_sha256": _sha256(canonical_json_bytes(attempt_policy)),
+        "authorization_id": intent.document["authorization_id"],
+        "authorization_sha256": intent.document["authorization_digest"],
+        "reservation_vector": reservation_vector,
+        "reservation_vector_sha256": _sha256(
+            canonical_json_bytes(reservation_vector)
+        ),
+        "resource_envelope": resource_envelope,
+        "resource_envelope_sha256": _sha256(
+            canonical_json_bytes(resource_envelope)
+        ),
+        "resource_enforcement": resource_enforcement,
+        "resource_enforcement_sha256": _sha256(
+            canonical_json_bytes(resource_enforcement)
+        ),
+    }
+    allocation_sha256 = _sha256(canonical_json_bytes(allocation_body))
+    allocation = deep_freeze(
+        {**allocation_body, "allocation_sha256": allocation_sha256}
+    )
+    binding = PreparedAttemptBinding(
+        contract_version=2,
         binding_id=f"attempt-binding.{record.attempt_id}",
         intent_id=intent.document["intent_id"],
         intent_digest=intent.digest_sha256,
@@ -542,17 +1010,24 @@ def _prepared_binding(
         mission_id=intent.document["mission_id"],
         session_id=intent.document["session_id"],
         session_revision=intent.document["session_revision"],
-        attempt_id=record.attempt_id,
-        attempt_chain_id=record.chain_id,
-        attempt_sequence=record.attempt_sequence,
+        attempt_id=receipt.attempt_id,
+        attempt_chain_id=receipt.chain_id,
+        attempt_sequence=receipt.attempt_sequence,
+        previous_attempt_id=receipt.previous_attempt_id,
+        allocation_id=allocation_body["allocation_id"],
+        allocation_sha256=allocation_sha256,
         fence_id=fence.fence_id,
         fence_digest=fence.binding_digest,
         coordination_id=intent.document["coordination_id"],
         coordination_digest=intent.document["coordination_digest"],
         authorization_id=intent.document["authorization_id"],
         authorization_digest=intent.document["authorization_digest"],
-        prepared_record_digest=_attempt_record_digest(record),
+        intent_binding_digest=receipt.intent_binding_digest,
+        journal_record_sha256=receipt.journal_record_sha256,
+        staged_inventory_sha256=receipt.staged_inventory_sha256,
+        prepared_receipt_sha256=receipt.digest,
     )
+    return binding, receipt, allocation
 
 
 def _event_payload(events: Sequence[Any]) -> tuple[dict[str, Any], ...]:
@@ -582,11 +1057,12 @@ def _event_payload(events: Sequence[Any]) -> tuple[dict[str, Any], ...]:
 def _result_from_workstation(
     intent: ResearchSessionExecutionIntent,
     *,
+    adapter: Any,
     record: Any,
     events: Sequence[Any],
     fence: Any,
     repo_root: Path | str,
-) -> tuple[ResearchAttemptResultEnvelope, bytes, tuple[Any, ...]]:
+) -> tuple[ResearchAttemptResultEnvelope, bytes, tuple[Any, ...], Any | None]:
     if not events:
         raise MissionAttemptRuntimeError(
             "workstation_journal_incomplete",
@@ -601,28 +1077,65 @@ def _result_from_workstation(
         }
     )
     lifecycle_digest = _sha256(lifecycle_bytes)
-    late_event = next(
-        (
-            event
-            for event in reversed(events)
-            if event.evidence_only
-            and event.provider_state is not None
-            and event.provider_state.value in _TERMINAL_LIFECYCLES
-        ),
-        None,
+    current_result = int(intent.document["result_schema_version"]) == 5
+    termination_observation = (
+        adapter.issue_attempt_termination_observation(record.attempt_id)
+        if current_result and record.state.value in CURRENT_TERMINAL_ATTEMPT_STATES
+        else None
     )
-    lifecycle = (
-        late_event.provider_state.value
-        if late_event is not None
-        else record.state.value
-    )
-    late = late_event is not None
-    terminal = lifecycle in _TERMINAL_LIFECYCLES
+    events_by_sequence = {event.sequence: event for event in events}
+    selected_event = None
+    if termination_observation is not None:
+        selected_sequence = (
+            termination_observation.late_observation_sequence
+            or termination_observation.primary_observation_sequence
+            or termination_observation.termination_event_sequence
+        )
+        selected_event = events_by_sequence.get(selected_sequence)
+        if selected_event is None:
+            raise MissionAttemptRuntimeError(
+                "workstation_termination_observation_stale",
+                "issued termination observation does not resolve its selected journal event",
+            )
+        lifecycle = termination_observation.attempt_state.value
+        late = termination_observation.late_observation_sequence is not None
+        terminal = True
+        provider_effect = {
+            "none": "none",
+            "known": "known_terminal",
+            "unknown": "unknown",
+        }[termination_observation.provider_effect_certainty.value]
+    else:
+        late_event = next(
+            (
+                event
+                for event in reversed(events)
+                if event.evidence_only
+                and event.provider_state is not None
+                and event.provider_state.value in _TERMINAL_LIFECYCLES
+            ),
+            None,
+        )
+        lifecycle = (
+            late_event.provider_state.value
+            if late_event is not None
+            else record.state.value
+        )
+        late = late_event is not None
+        terminal = lifecycle in _TERMINAL_LIFECYCLES
+        selected_event = late_event or next(
+            (event for event in reversed(events) if event.artifacts),
+            None,
+        )
+        provider_effect = (
+            "unknown"
+            if lifecycle == "unknown"
+            else "known_terminal"
+            if terminal
+            else "none"
+        )
     unknown = lifecycle == "unknown"
-    artifact_event = late_event or next(
-        (event for event in reversed(events) if event.artifacts),
-        None,
-    )
+    artifact_event = selected_event
     artifacts = tuple(artifact_event.artifacts) if artifact_event is not None else ()
     sealed = [artifact.as_dict() for artifact in artifacts]
     started_at = next(
@@ -633,11 +1146,18 @@ def _result_from_workstation(
         ),
         None,
     )
-    finished_at = (
-        (late_event or events[-1]).recorded_at
-        if terminal
-        else None
-    )
+    if termination_observation is not None:
+        termination_event = events_by_sequence[
+            termination_observation.termination_event_sequence
+        ]
+        started_at = (
+            None
+            if termination_observation.provider_effect_certainty.value == "none"
+            else started_at
+        )
+        finished_at = termination_event.recorded_at
+    else:
+        finished_at = events[-1].recorded_at if terminal else None
     receipt_sha256 = (
         _sha256(
             canonical_json_bytes(
@@ -672,7 +1192,7 @@ def _result_from_workstation(
         for artifact in artifacts
     )
     document = {
-        "schema_version": 3,
+        "schema_version": int(intent.document["result_schema_version"]),
         "kind": "research_attempt_result_envelope",
         "attempt_owner": "workstation_control",
         "attempt_id": record.attempt_id,
@@ -695,16 +1215,38 @@ def _result_from_workstation(
         "provider_fence_id": fence.fence_id,
         "provider_fence_digest": fence.binding_digest,
         "provider_id": intent.document["provider_id"],
+        "provider_profile": intent.document["provider_profile"],
+        "model_profile": intent.document["model_profile"],
+        "reasoning_effort": intent.document["reasoning_effort"],
         "provider_attempt_ref": (
-            late_event.provider_ref if late_event is not None else record.provider_ref
+            selected_event.provider_ref
+            if selected_event is not None
+            else record.provider_ref
+        ),
+        **(
+            {
+                "termination_observation_contract": (
+                    CURRENT_TERMINATION_OBSERVATION_CONTRACT
+                ),
+                "termination_observation": (
+                    termination_observation.as_dict()
+                    if termination_observation is not None
+                    else None
+                ),
+                "termination_observation_sha256": (
+                    termination_observation.digest
+                    if termination_observation is not None
+                    else None
+                ),
+            }
+            if current_result
+            else {}
         ),
         "lifecycle": lifecycle,
         "terminal": terminal,
         "late": late,
         "unknown_effect": unknown,
-        "provider_effect": (
-            "unknown" if unknown else "known_terminal" if terminal else "none"
-        ),
+        "provider_effect": provider_effect,
         "input_artifact_sha256": intent.document["source_tree_sha256"],
         "output_artifact_sha256": sealed_artifact_set_digest(sealed),
         "receipt_sha256": receipt_sha256,
@@ -734,6 +1276,8 @@ def _result_from_workstation(
         document,
         repo_root=repo_root,
         intent=intent,
+        termination_observation=termination_observation,
+        attempt_adapter=adapter if current_result else None,
     )
     if not validated.ok or validated.value is None:
         assert validated.failure is not None
@@ -741,7 +1285,7 @@ def _result_from_workstation(
             validated.failure.code,
             f"{validated.failure.location}: {validated.failure.message}",
         )
-    return validated.value, lifecycle_bytes, artifacts
+    return validated.value, lifecycle_bytes, artifacts, termination_observation
 
 
 def _preconditions(store: WorkspaceStore) -> dict[str, Any]:
@@ -807,7 +1351,8 @@ def _materialize_evidence(
         cas.ingest_bytes(
             payload,
             original_name=f"{artifact.name}.artifact",
-            media_type="application/octet-stream",
+            media_type=artifact.media_type,
+            encoding=artifact.encoding,
         )
         for artifact, payload in verified_payloads
     )
@@ -863,13 +1408,13 @@ def _materialize_evidence(
         "origin": {
             "owner": "workstation_control",
             "attempt_id": attempt_id,
-            "journal_schema_version": 4,
+            "journal_schema_version": 6,
         },
         "activity": {"kind": "sealed_attempt_materialization"},
         "agent": {"id": actor},
         "tool": {
             "id": "research_attempt_adapter",
-            "binding_version": 3,
+            "binding_version": 4,
         },
         "input": {
             "intent_digest": intent.digest_sha256,
@@ -885,7 +1430,10 @@ def _materialize_evidence(
         "disclosure_id": disclosure_id,
         "evidence_id": evidence_id,
         "evidence_revision": 1,
-        "model": {"profile": intent.document["model_profile"]},
+        "model": {
+            "profile": intent.document["model_profile"],
+            "reasoning_effort": intent.document["reasoning_effort"],
+        },
         "exposure": {
             "context_id": intent.document["context_id"],
             "prompt_digest": intent.document["prompt_digest"],
@@ -907,7 +1455,7 @@ def _materialize_evidence(
         "attempt_id": attempt_id,
         "intent_digest": intent.digest_sha256,
         "result_digest": result.digest_sha256,
-        "workstation_journal_schema_version": 4,
+        "workstation_journal_schema_version": 6,
     }
     evidence_references = [
         ClosureReference("blob", "blob", record.sha256)
@@ -1008,7 +1556,13 @@ def _binding_from_snapshot(snapshot: MissionAttemptStoreSnapshot) -> AttemptEvid
             "attempt_evidence_binding_missing",
             "Attempt Evidence binding is absent",
         )
-    return AttemptEvidenceBinding(**deep_thaw(snapshot.evidence_binding))
+    material = deep_thaw(snapshot.evidence_binding)
+    if material.pop("binding_contract_version", None) != 7:
+        raise MissionAttemptRuntimeError(
+            "attempt_evidence_binding_invalid",
+            "current Attempt Evidence binding contract version is invalid",
+        )
+    return AttemptEvidenceBinding(**material)
 
 
 def _settlement_writes(
@@ -1078,8 +1632,9 @@ def _finalize_result(
             "sealed lifecycle events do not end at the exact durable journal head",
         )
     record = journal_record
-    result, lifecycle_bytes, artifacts = _result_from_workstation(
+    result, lifecycle_bytes, artifacts, termination_observation = _result_from_workstation(
         intent,
+        adapter=adapter,
         record=record,
         events=events,
         fence=fence,
@@ -1150,17 +1705,6 @@ def _finalize_result(
                 "ordinary Evidence disappeared before settlement",
             )
         if snapshot.settlement is None:
-            bound = append_workstation_attempt_reference(
-                mission_bundle,
-                intent,
-                result,
-            )
-            if not bound.ok or bound.value is None:
-                assert bound.failure is not None
-                raise MissionAttemptRuntimeError(
-                    bound.failure.code,
-                    bound.failure.message,
-                )
             reservation_ids = tuple(
                 sorted(
                     item["reservation_id"]
@@ -1169,27 +1713,17 @@ def _finalize_result(
                 )
             )
             settlement_id = f"settlement.{record.attempt_id}"
-            settled = settle_session_once(
-                bound.value,
-                intent,
-                result,
-                settlement_id=settlement_id,
-                reservation_ids=reservation_ids,
-            )
-            if not settled.ok or settled.value is None:
-                assert settled.failure is not None
-                raise MissionAttemptRuntimeError(
-                    settled.failure.code,
-                    settled.failure.message,
-                )
             transition = issue_attempt_settlement_transition(
                 mission_bundle,
-                settled.value,
+                None,
                 intent,
                 result,
                 evidence_binding=evidence_binding,
                 settlement_id=settlement_id,
                 reservation_ids=reservation_ids,
+                prepared_binding=prepared,
+                termination_observation=termination_observation,
+                attempt_adapter=adapter,
             )
             if not transition.ok or transition.value is None:
                 assert transition.failure is not None
@@ -1202,7 +1736,7 @@ def _finalize_result(
                 lease=lease,
                 command_id=f"mission-attempt.settlement.{record.attempt_id}",
                 actor=actor,
-                writes=_settlement_writes(store, settled.value),
+                writes=_settlement_writes(store, transition.value.after_mission),
                 **_preconditions(store),
             )
             settlement_transition_digest = transition.value.transition_sha256
@@ -1249,7 +1783,7 @@ def _finalize_result(
     )
 
 
-def execute_mission_session_attempt(
+def prepare_mission_session_attempt(
     *,
     store: WorkspaceStore,
     lease: WriterLease,
@@ -1261,7 +1795,7 @@ def execute_mission_session_attempt(
     actor: str = "mission-attempt-runtime",
     fence_id: str | None = None,
 ) -> MissionAttemptRuntimeOutcome:
-    """Execute one fresh Session exactly once through the generic owners."""
+    """Persist one fresh Session intent and Workstation preparation, without dispatch."""
 
     existing = store.read_mission_attempt_snapshot(session_id=session_id)
     if existing.intent is not None:
@@ -1271,8 +1805,10 @@ def execute_mission_session_attempt(
         )
     intent = build_mission_session_execution_intent(
         mission_bundle,
+        store=store,
         session_id=session_id,
         configuration=configuration,
+        adapter=adapter,
         repo_root=repo_root,
         provider_fence_id=fence_id,
     )
@@ -1288,6 +1824,7 @@ def execute_mission_session_attempt(
             admitted.failure.code,
             admitted.failure.message,
         )
+    _require_current_prompt_assessment(adapter, intent, mission_bundle)
     store.persist_session_execution_intent(
         intent,
         lease=lease,
@@ -1301,6 +1838,7 @@ def execute_mission_session_attempt(
         fence_id=intent.document["provider_fence_id"],
     )
     adapter.install_fence(fence)
+    _require_current_prompt_assessment(adapter, intent, mission_bundle)
     record = adapter.prepare(workstation_intent, fence_id=fence.fence_id)
     if record.state.value != "prepared":
         raise MissionAttemptRuntimeError(
@@ -1313,27 +1851,149 @@ def execute_mission_session_attempt(
         record=record,
         required_fence=fence,
     )
-    prepared = _prepared_binding(intent, fence, record)
+    prepared, prepared_receipt, allocation = _prepared_material(
+        intent,
+        fence,
+        record,
+        mission_bundle=mission_bundle,
+        adapter=adapter,
+    )
     store.persist_prepared_attempt_binding(
         prepared,
+        prepared_receipt=prepared_receipt,
+        allocation=allocation,
         lease=lease,
         command_id=f"mission-attempt.prepared.{record.attempt_id}",
         actor=actor,
         **_preconditions(store),
     )
-    record = adapter.dispatch(record.attempt_id)
+    current = store.read_mission_attempt_snapshot(session_id=session_id)
+    return MissionAttemptRuntimeOutcome(
+        status="prepared",
+        project_id=str(intent.document["project_id"]),
+        session_id=session_id,
+        intent_id=str(intent.document["intent_id"]),
+        intent_digest=intent.digest_sha256,
+        attempt_id=record.attempt_id,
+        prepared_binding_id=prepared.binding_id,
+        prepared_binding_digest=prepared.digest_sha256,
+        result_digest=None,
+        evidence_binding_id=None,
+        evidence_binding_digest=None,
+        settlement_id=None,
+        settlement_transition_digest=None,
+        project_commit=current.project_commit,
+        root_digest=current.root_digest,
+        provider_launch_performed=False,
+    )
+
+
+def dispatch_prepared_mission_session_attempt(
+    *,
+    store: WorkspaceStore,
+    lease: WriterLease,
+    adapter: Any,
+    mission_bundle: MissionBundle,
+    session_id: str,
+    repo_root: Path | str,
+    actor: str = "mission-attempt-runtime",
+) -> MissionAttemptRuntimeOutcome:
+    """Deliberately dispatch one exact prepared Attempt once, then finalize it."""
+
+    snapshot = store.read_mission_attempt_snapshot(session_id=session_id)
+    if snapshot.intent is None or snapshot.prepared_binding is None:
+        raise MissionAttemptRuntimeError(
+            "mission_attempt_not_prepared",
+            "dispatch requires a persisted intent and prepared binding; reconcile preparation first",
+        )
+    validated = validate_session_execution_intent(
+        deep_thaw(snapshot.intent["envelope"]),
+        repo_root=repo_root,
+    )
+    if (
+        not validated.ok
+        or validated.value is None
+        or validated.value.digest_sha256 != snapshot.intent["envelope_digest"]
+    ):
+        raise MissionAttemptRuntimeError(
+            "persisted_intent_invalid",
+            "persisted Session execution intent cannot be revalidated",
+        )
+    intent = validated.value
+    _require_caller_mission_lineage(mission_bundle, intent)
+    _require_current_prompt_assessment(adapter, intent, mission_bundle)
+    if type(snapshot.prepared_binding) is not PreparedAttemptBinding:
+        raise MissionAttemptRuntimeError(
+            "persisted_prepared_binding_invalid",
+            "persisted prepared Attempt binding is not the exact issued contract",
+        )
+    prepared = snapshot.prepared_binding
+    record = adapter.journal.get_attempt(prepared.attempt_id)
+    runtime_snapshot = store.read_mission_runtime_snapshot()
+    current_mission = runtime_snapshot.mission_bundle
+    if snapshot.settlement is not None:
+        # The Store settlement is the durable terminal authority for this
+        # exact intent/result/Evidence chain.  Later semantic closure or
+        # Strategy revision may legitimately make the intent's historical
+        # Branch/Strategy revisions non-current; an idempotent replay must not
+        # reinterpret that already-settled Attempt as fresh forward work.
+        if record.state.value == "prepared":
+            raise MissionAttemptRuntimeError(
+                "settled_attempt_journal_invalid",
+                "a settled Attempt cannot have a prepared Workstation journal head",
+            )
+    elif record.state.value == "prepared":
+        admitted = validate_intent_against_research_control(
+            intent,
+            current_mission,
+            control_snapshot=runtime_snapshot.research_control,
+        )
+    else:
+        # Once the journal has crossed the provider-effect boundary, a retry of
+        # this deliberate operation is reconciliation.  It must bind the
+        # Store's current Mission lineage, but a later pause or settlement must
+        # not manufacture a second launch requirement.
+        admitted = validate_frozen_intent_binding(intent, current_mission)
+    if snapshot.settlement is None:
+        if not admitted.ok:
+            assert admitted.failure is not None
+            raise MissionAttemptRuntimeError(
+                admitted.failure.code,
+                admitted.failure.message,
+            )
+    fence = _validated_workstation_fence_for_record(
+        intent,
+        adapter=adapter,
+        record=record,
+        prepared=prepared,
+    )
+    provider_launch_performed = False
+    if record.state.value == "prepared":
+        _require_current_prompt_assessment(adapter, intent, current_mission)
+        record = adapter.dispatch(record.attempt_id)
+        provider_launch_performed = True
+    elif record.state.value in {
+        "launch_requested",
+        "running",
+        "cancel_requested",
+        "unknown",
+    }:
+        # A lost caller reply may retry this deliberate operation after the
+        # journal already crossed the effect boundary.  Observe/reconcile that
+        # exact Attempt; never call dispatch a second time.
+        record = adapter.reconcile(record.attempt_id)
     return _finalize_result(
         store=store,
         lease=lease,
         adapter=adapter,
-        mission_bundle=mission_bundle,
+        mission_bundle=current_mission,
         intent=intent,
         prepared=prepared,
         fence=fence,
         record=record,
         repo_root=repo_root,
         actor=actor,
-        provider_launch_performed=True,
+        provider_launch_performed=provider_launch_performed,
     )
 
 
@@ -1376,6 +2036,18 @@ def reconcile_mission_session_attempt(
             "persisted Session execution intent cannot be revalidated",
         )
     intent = validated.value
+    _require_caller_mission_lineage(mission_bundle, intent)
+    _require_current_prompt_assessment(adapter, intent, mission_bundle)
+    runtime_snapshot = store.read_mission_runtime_snapshot()
+    current_mission = runtime_snapshot.mission_bundle
+    if snapshot.settlement is None:
+        retained = validate_frozen_intent_binding(intent, current_mission)
+        if not retained.ok:
+            assert retained.failure is not None
+            raise MissionAttemptRuntimeError(
+                retained.failure.code,
+                retained.failure.message,
+            )
     if snapshot.prepared_binding is None:
         expected_recovery_fence = None
         matches = [
@@ -1401,6 +2073,7 @@ def reconcile_mission_session_attempt(
             )
             expected_recovery_fence = fence
             adapter.install_fence(fence)
+            _require_current_prompt_assessment(adapter, intent, current_mission)
             record = adapter.prepare(
                 workstation_attempt_intent(intent),
                 fence_id=fence.fence_id,
@@ -1417,16 +2090,29 @@ def reconcile_mission_session_attempt(
             record=prepared_record,
             required_fence=expected_recovery_fence,
         )
-        prepared = _prepared_binding(intent, fence, prepared_record)
+        prepared, prepared_receipt, allocation = _prepared_material(
+            intent,
+            fence,
+            prepared_record,
+            mission_bundle=current_mission,
+            adapter=adapter,
+        )
         store.persist_prepared_attempt_binding(
             prepared,
+            prepared_receipt=prepared_receipt,
+            allocation=allocation,
             lease=lease,
             command_id=f"mission-attempt.prepared.{record.attempt_id}",
             actor=actor,
             **_preconditions(store),
         )
     else:
-        prepared = PreparedAttemptBinding(**deep_thaw(snapshot.prepared_binding))
+        if type(snapshot.prepared_binding) is not PreparedAttemptBinding:
+            raise MissionAttemptRuntimeError(
+                "persisted_prepared_binding_invalid",
+                "persisted prepared Attempt binding is not the exact issued contract",
+            )
+        prepared = snapshot.prepared_binding
         record = adapter.journal.get_attempt(prepared.attempt_id)
         fence = _validated_workstation_fence_for_record(
             intent,
@@ -1465,7 +2151,7 @@ def reconcile_mission_session_attempt(
         store=store,
         lease=lease,
         adapter=adapter,
-        mission_bundle=mission_bundle,
+        mission_bundle=current_mission,
         intent=intent,
         prepared=prepared,
         fence=fence,
@@ -1481,7 +2167,8 @@ __all__ = [
     "MissionAttemptRuntimeError",
     "MissionAttemptRuntimeOutcome",
     "build_mission_session_execution_intent",
-    "execute_mission_session_attempt",
+    "dispatch_prepared_mission_session_attempt",
+    "prepare_mission_session_attempt",
     "reconcile_mission_session_attempt",
     "workstation_attempt_intent",
     "workstation_execution_fence",

@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:vector-mosaic:mathematical-research:rh-cognitive-execution-policy:v1",
+  "title": "RH cognitive execution policy v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "kind",
+    "policy_id",
+    "provider_id",
+    "model",
+    "session_reasoning_effort",
+    "provider_wire_reasoning_effort",
+    "codex_app_server_version",
+    "native_multi_agent_version",
+    "native_spawn_override_policy",
+    "applies_to",
+    "attestation_requirements"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "mathematical_research.rh_cognitive_execution_policy.v1"
+    },
+    "kind": {
+      "const": "rh_cognitive_execution_policy"
+    },
+    "policy_id": {
+      "const": "rh.cognitive_execution.openai.gpt-5.6-sol.ultra.v1"
+    },
+    "provider_id": {
+      "const": "openai"
+    },
+    "model": {
+      "const": "gpt-5.6-sol"
+    },
+    "session_reasoning_effort": {
+      "const": "ultra"
+    },
+    "provider_wire_reasoning_effort": {
+      "const": "max"
+    },
+    "codex_app_server_version": {
+      "const": "0.144.1"
+    },
+    "native_multi_agent_version": {
+      "const": "v2"
+    },
+    "native_spawn_override_policy": {
+      "const": "forbidden"
+    },
+    "applies_to": {
+      "const": [
+        "coordinating_goal",
+        "fresh_successor_goal",
+        "native_subagent",
+        "formal_codex_attempt",
+        "candidate_author_agent",
+        "admission_review_agent",
+        "admission_decision_agent"
+      ]
+    },
+    "attestation_requirements": {
+      "const": [
+        "root_thread_start_response",
+        "root_thread_resume_response",
+        "recursive_descendant_thread_resume_response",
+        "complete_descendant_inventory",
+        "formal_attempt_execution_spec",
+        "formal_attempt_process_receipt"
+      ]
+    }
+  }
+}

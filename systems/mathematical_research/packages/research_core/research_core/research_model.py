@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+import hmac
+import os
+from dataclasses import InitVar, dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Generic, Mapping, TypeVar
 
+from .json_support import canonical_json_bytes
+from .validator import Finding, ValidationResult
+
 
 CONTEXT_RENDERER_CONTRACT_VERSION = "reference-model-context-v1"
+_CANONICAL_SNAPSHOT_ISSUER_TOKEN = object()
+_CANONICAL_SNAPSHOT_ISSUER_SECRET = os.urandom(32)
 
 
 class SourceClass(str, Enum):
@@ -178,12 +186,255 @@ class CanonicalStateSnapshot:
     validation: Any
     normalized_digest: str
     repo_root: Path | None = None
+    _issuance_token: InitVar[object | None] = None
+    _issuer_token: object | None = field(
+        default=None,
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _issuer_seal: str = field(default="", repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "authorized_path", self.authorized_path.resolve())
+    def __post_init__(self, _issuance_token: object | None) -> None:
+        object.__setattr__(
+            self,
+            "authorized_path",
+            Path(self.authorized_path).resolve(),
+        )
         if self.repo_root is not None:
-            object.__setattr__(self, "repo_root", self.repo_root.resolve())
+            object.__setattr__(self, "repo_root", Path(self.repo_root).resolve())
         object.__setattr__(self, "state", deep_freeze(self.state))
+        object.__setattr__(self, "_issuer_token", _issuance_token)
+        self.verify_issued()
+
+    def verify_issued(self) -> None:
+        """Revalidate exact loader issuance and every sealed snapshot field."""
+
+        if self._issuer_token is not _CANONICAL_SNAPSHOT_ISSUER_TOKEN:
+            raise ValueError(
+                "Canonical State snapshots are issued only by the canonical loader"
+            )
+        _require_exact_snapshot_fields(self)
+        expected_seal = _canonical_snapshot_issuer_seal(
+            authority_vector=self.authority_vector,
+            authorized_path=self.authorized_path,
+            raw_sha256=self.raw_sha256,
+            schema_version=self.schema_version,
+            validation_contract_sha256=self.validation_contract_sha256,
+            state=self.state,
+            validation=self.validation,
+            normalized_digest=self.normalized_digest,
+            repo_root=self.repo_root,
+        )
+        if not hmac.compare_digest(self._issuer_seal, expected_seal):
+            raise ValueError("Canonical State snapshot issuer seal is stale")
+
+
+def _require_exact_optional_text(value: Any, label: str) -> None:
+    if value is not None and type(value) is not str:
+        raise TypeError(f"Canonical State snapshot {label} is not exact text")
+
+
+def _require_exact_authority_vector(value: Any) -> None:
+    if type(value) is not AuthorityVector:
+        raise TypeError("Canonical State snapshot requires an exact AuthorityVector")
+    if type(value.source_class) is not SourceClass:
+        raise TypeError("Canonical State snapshot source class is not exact")
+    for label in (
+        "canonical_state_path",
+        "canonical_state_sha256",
+        "validation_contract_sha256",
+    ):
+        if type(getattr(value, label)) is not str:
+            raise TypeError(
+                f"Canonical State snapshot authority {label} is not exact text"
+            )
+    if type(value.canonical_schema_version) is not int:
+        raise TypeError("Canonical State snapshot authority schema version is not exact")
+    for label in (
+        "campaign_path",
+        "campaign_sha256",
+        "protocol_path",
+        "protocol_sha256",
+        "state_schema_path",
+        "state_schema_sha256",
+        "workbench_schema_path",
+        "workbench_schema_sha256",
+        "architecture_sha256",
+        "contracts_sha256",
+        "status_sha256",
+        "testing_sha256",
+        "workbench_sha256",
+        "renderer_contract_version",
+        "source_commit",
+    ):
+        _require_exact_optional_text(getattr(value, label), f"authority {label}")
+    if type(value.workbench_record_revisions) is not tuple:
+        raise TypeError(
+            "Canonical State snapshot workbench revision vector is not exact"
+        )
+    for item in value.workbench_record_revisions:
+        if (
+            type(item) is not tuple
+            or len(item) != 2
+            or type(item[0]) is not str
+            or type(item[1]) is not int
+        ):
+            raise TypeError(
+                "Canonical State snapshot workbench revision entry is not exact"
+            )
+
+
+def _require_exact_snapshot_state(value: Any, location: str = "state") -> None:
+    if type(value) is MappingProxyType:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise TypeError(
+                    f"Canonical State snapshot {location} key is not exact text"
+                )
+            _require_exact_snapshot_state(item, f"{location}.{key}")
+        return
+    if type(value) is tuple:
+        for index, item in enumerate(value):
+            _require_exact_snapshot_state(item, f"{location}[{index}]")
+        return
+    if value is None or type(value) in {str, int, float, bool}:
+        return
+    raise TypeError(f"Canonical State snapshot {location} value is not exact JSON")
+
+
+def _require_exact_snapshot_fields(snapshot: CanonicalStateSnapshot) -> None:
+    _require_exact_authority_vector(snapshot.authority_vector)
+    path_type = type(Path())
+    if type(snapshot.authorized_path) is not path_type:
+        raise TypeError("Canonical State snapshot authorized path is not exact")
+    if snapshot.repo_root is not None and type(snapshot.repo_root) is not path_type:
+        raise TypeError("Canonical State snapshot repository root is not exact")
+    if type(snapshot.raw_sha256) is not str:
+        raise TypeError("Canonical State snapshot raw digest is not exact text")
+    if type(snapshot.schema_version) is not int:
+        raise TypeError("Canonical State snapshot schema version is not exact")
+    if type(snapshot.validation_contract_sha256) is not str:
+        raise TypeError(
+            "Canonical State snapshot validation-contract digest is not exact text"
+        )
+    if type(snapshot.normalized_digest) is not str:
+        raise TypeError("Canonical State snapshot normalized digest is not exact text")
+    if type(snapshot._issuer_seal) is not str:
+        raise TypeError("Canonical State snapshot issuer seal is not exact text")
+    _require_exact_snapshot_state(snapshot.state)
+    if type(snapshot.validation) is not ValidationResult:
+        raise TypeError("Canonical State snapshot validation is not exact")
+    if type(snapshot.validation.findings) is not tuple:
+        raise TypeError("Canonical State snapshot validation findings are not exact")
+    if any(type(item) is not Finding for item in snapshot.validation.findings):
+        raise TypeError("Canonical State snapshot validation finding is not exact")
+    if type(snapshot.validation.counts) is not MappingProxyType:
+        raise TypeError("Canonical State snapshot validation counts are not immutable")
+
+
+def _canonical_snapshot_validation_material(validation: Any) -> Mapping[str, Any]:
+    if type(validation) is not ValidationResult:
+        raise TypeError("Canonical State snapshot validation is not exact")
+    findings = validation.findings
+    counts = validation.counts
+    if type(findings) is not tuple:
+        raise TypeError("Canonical State snapshot validation findings are not exact")
+    if type(counts) is not MappingProxyType:
+        raise TypeError("Canonical State snapshot validation counts are not immutable")
+    finding_rows: list[dict[str, str]] = []
+    for finding in findings:
+        if type(finding) is not Finding or not all(
+            type(value) is str
+            for value in (finding.severity, finding.location, finding.message)
+        ):
+            raise TypeError("Canonical State snapshot finding is not exact")
+        finding_rows.append(
+            {
+                "severity": finding.severity,
+                "location": finding.location,
+                "message": finding.message,
+            }
+        )
+    if any(
+        type(key) is not str or type(value) is not int
+        for key, value in counts.items()
+    ):
+        raise TypeError("Canonical State snapshot validation counts are not exact")
+    return {"findings": finding_rows, "counts": dict(counts)}
+
+
+def _canonical_snapshot_issuer_seal(
+    *,
+    authority_vector: AuthorityVector,
+    authorized_path: Path,
+    raw_sha256: str,
+    schema_version: int,
+    validation_contract_sha256: str,
+    state: Mapping[str, Any],
+    validation: Any,
+    normalized_digest: str,
+    repo_root: Path | None,
+) -> str:
+    material = {
+        "authority_vector": authority_vector.to_mapping(),
+        "authorized_path": str(Path(authorized_path).resolve()),
+        "raw_sha256": raw_sha256,
+        "schema_version": schema_version,
+        "validation_contract_sha256": validation_contract_sha256,
+        "state": deep_thaw(state),
+        "validation": _canonical_snapshot_validation_material(validation),
+        "normalized_digest": normalized_digest,
+        "repo_root": None if repo_root is None else str(Path(repo_root).resolve()),
+    }
+    return hmac.new(
+        _CANONICAL_SNAPSHOT_ISSUER_SECRET,
+        canonical_json_bytes(
+            {"kind": "canonical_state_snapshot", "material": material}
+        ),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _issue_canonical_state_snapshot(
+    *,
+    authority_vector: AuthorityVector,
+    authorized_path: Path,
+    raw_sha256: str,
+    schema_version: int,
+    validation_contract_sha256: str,
+    state: Mapping[str, Any],
+    validation: Any,
+    normalized_digest: str,
+    repo_root: Path | None,
+) -> CanonicalStateSnapshot:
+    """Issue the sole accepted Canonical State snapshot value."""
+
+    value = CanonicalStateSnapshot(
+        authority_vector=authority_vector,
+        authorized_path=authorized_path,
+        raw_sha256=raw_sha256,
+        schema_version=schema_version,
+        validation_contract_sha256=validation_contract_sha256,
+        state=state,
+        validation=validation,
+        normalized_digest=normalized_digest,
+        repo_root=repo_root,
+        _issuance_token=_CANONICAL_SNAPSHOT_ISSUER_TOKEN,
+        _issuer_seal=_canonical_snapshot_issuer_seal(
+            authority_vector=authority_vector,
+            authorized_path=authorized_path,
+            raw_sha256=raw_sha256,
+            schema_version=schema_version,
+            validation_contract_sha256=validation_contract_sha256,
+            state=state,
+            validation=validation,
+            normalized_digest=normalized_digest,
+            repo_root=repo_root,
+        ),
+    )
+    value.verify_issued()
+    return value
 
 
 @dataclass(frozen=True, slots=True)

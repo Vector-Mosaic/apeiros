@@ -33,6 +33,7 @@ from .research_workbench import ResearchWorkbenchSnapshot, workbench_snapshot_fa
 
 AUTHORITY_CLASS = "derived_read_only"
 PROJECTION_CONTRACT_VERSION = "reference-model-projection-v1"
+AUTONOMOUS_PROJECTION_CONTRACT_VERSION = "autonomous-canonical-projection-v1"
 
 
 def _sha256(value: Any) -> str:
@@ -623,6 +624,158 @@ def build_compact_current_view(
         "next_actions": tuple(next_actions),
     }
     return _make_view(snapshot, "compact_current_view", payload)
+
+
+def build_canonical_current_view(snapshot: CanonicalStateSnapshot) -> DerivedView:
+    """Build canonical-only navigation for autonomous Mission Context.
+
+    Mission/Branch/Strategy state is cataloged by its own owner.  This view
+    intentionally contains no Campaign, incumbent Program, or Workbench input.
+    """
+
+    snapshot = _require_snapshot(snapshot)
+    state = snapshot.state
+    payload = {
+        "project": state["project"],
+        "status_model": state["status_model"],
+        "dag": state["dag"],
+        "family_counts": {
+            family: len(state[family])
+            for family in (
+                "canonical_objects",
+                "obligations",
+                "claims",
+                "counterexamples",
+                "sources",
+                "audit_receipts",
+            )
+        },
+        "canonical_only": True,
+        "mission_state_included": False,
+        "program_identity_forced": False,
+    }
+    return _make_view(snapshot, "canonical_current_view", payload)
+
+
+def build_autonomous_projection_bundle(
+    snapshot: CanonicalStateSnapshot,
+) -> ProjectionBundle:
+    """Build the canonical-derived bundle used by autonomous Context."""
+
+    snapshot = _require_snapshot(snapshot)
+    views = (
+        build_universal_proof_kernel(snapshot),
+        build_certified_frontier(snapshot),
+        build_refutation_view(snapshot),
+        build_canonical_current_view(snapshot),
+    )
+    view_map = {view.name: view for view in views}
+    digest = _sha256(
+        {
+            "contract_version": AUTONOMOUS_PROJECTION_CONTRACT_VERSION,
+            "view_digests": {
+                name: view.digest_sha256 for name, view in sorted(view_map.items())
+            },
+        }
+    )
+    return ProjectionBundle(views=MappingProxyType(view_map), digest_sha256=digest)
+
+
+def autonomous_projection_bundle_failure(
+    snapshot: CanonicalStateSnapshot,
+    bundle: ProjectionBundle,
+) -> OperationFailure | None:
+    """Rebuild autonomous projections from canonical authority only."""
+
+    if type(bundle) is not ProjectionBundle:
+        return OperationFailure(
+            "projection_nondeterministic", "projection", "invalid projection bundle"
+        )
+    try:
+        expected = build_autonomous_projection_bundle(snapshot)
+    except (_SnapshotAuthorityError, KeyError, TypeError, ValueError) as exc:
+        failure = getattr(exc, "failure", None)
+        return failure or OperationFailure(
+            "projection_nondeterministic", "projection", str(exc)
+        )
+    if bundle.digest_sha256 != expected.digest_sha256 or set(bundle.views) != set(
+        expected.views
+    ):
+        return OperationFailure(
+            "projection_nondeterministic",
+            "projection",
+            "autonomous projection does not equal its canonical-only rebuild",
+        )
+    for name, expected_view in expected.views.items():
+        if bundle.views[name] != expected_view:
+            return OperationFailure(
+                "projection_nondeterministic",
+                f"projection.views.{name}",
+                "autonomous view does not equal its canonical-only rebuild",
+            )
+    return None
+
+
+def project_autonomous_context(
+    snapshot: CanonicalStateSnapshot,
+) -> OperationResult[ProjectionBundle]:
+    """Build and self-check autonomous Context projections without legacy input."""
+
+    try:
+        snapshot = _require_snapshot(snapshot)
+        state_before = _sha256(snapshot.state)
+        first = build_autonomous_projection_bundle(snapshot)
+        second = build_autonomous_projection_bundle(snapshot)
+        state_after = _sha256(snapshot.state)
+    except _SnapshotAuthorityError as exc:
+        return OperationResult(
+            value=None,
+            authority_vector=getattr(snapshot, "authority_vector", None),
+            failure=exc.failure,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        return OperationResult(
+            value=None,
+            authority_vector=getattr(snapshot, "authority_vector", None),
+            failure=OperationFailure(
+                code="unresolved_reference",
+                location="autonomous_projection",
+                message=str(exc),
+            ),
+        )
+    if first != second or first.digest_sha256 != second.digest_sha256:
+        return OperationResult(
+            value=None,
+            authority_vector=snapshot.authority_vector,
+            metrics={"view_count": len(first.views)},
+            failure=OperationFailure(
+                code="projection_nondeterministic",
+                location="autonomous_projection",
+                message="repeated autonomous projection rebuilds differ",
+            ),
+        )
+    if state_before != state_after:
+        return OperationResult(
+            value=None,
+            authority_vector=snapshot.authority_vector,
+            metrics={"view_count": len(first.views)},
+            failure=OperationFailure(
+                code="canonical_snapshot_mutated",
+                location="canonical_snapshot.state",
+                message="autonomous projection changed canonical authority",
+            ),
+        )
+    return OperationResult(
+        value=first,
+        findings=tuple(getattr(snapshot.validation, "findings", ())),
+        authority_vector=snapshot.authority_vector,
+        metrics={
+            "view_count": len(first.views),
+            "inferred_applicability_count": first.views["refutation_view"].payload[
+                "inferred_applicability_count"
+            ],
+        },
+    )
 
 
 def build_projection_bundle(

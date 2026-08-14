@@ -49,15 +49,20 @@ from research_core.workspace_schema import (  # noqa: E402
     TypedWorkspaceId,
 )
 from research_core.workspace_recovery import (  # noqa: E402
+    CanonicalBinding,
     ExternalReconciliation,
     RecoveryError,
     RecoveryLifecycle,
     TakeoverPermit,
     WriterFenceProof,
+    _canonical_binding_from_metadata,
+    _derive_external_reconciliation,
+    _issue_verified_backup_integrity_authority,
     _protect_closed_tree,
     _remove_tree,
     _remove_windows_write_deny,
     _store_mode_binding_from_metadata,
+    _verify_recovery_snapshot_semantics,
     begin_recovery,
     confirm_explicit_takeover,
     create_bound_backup,
@@ -77,6 +82,7 @@ from research_core.workspace_store import (  # noqa: E402
     _issue_revision_command_authority,
 )
 from research_core_test_support import (  # noqa: E402
+    StoreBoundMissionSemanticOutputFixture,
     intent_document,
     mission_bundle_document,
     resolve_verified_test_source_commit,
@@ -1107,6 +1113,169 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             )
         self.assertEqual(absent.exception.code, "persisted_closure_absent")
 
+    def test_strong_backup_authority_binds_database_tree_and_rejects_tamper(self) -> None:
+        backup = self.create_backup("strong-authority")
+        authority = _issue_verified_backup_integrity_authority(backup)
+
+        binding = _verify_recovery_snapshot_semantics(authority)
+        self.assertEqual(binding, backup.manifest.store)
+        for field_name, value in (
+            ("database_sha256", "f" * 64),
+            ("database_length", authority.database_length + 1),
+            ("snapshot_tree_sha256", "e" * 64),
+            ("source_backup_manifest_sha256", "d" * 64),
+        ):
+            with self.subTest(field_name=field_name):
+                with self.assertRaises(ValueError):
+                    replace(authority, **{field_name: value})
+
+        self.unlock_fixture_tree(backup.path)
+        database = backup.path / "workspace.sqlite3"
+        os.chmod(
+            database,
+            stat.S_IREAD | stat.S_IWRITE if os.name == "nt" else 0o600,
+        )
+        raw = database.read_bytes()
+        database.write_bytes(raw + b"stale")
+        with self.assertRaises(RecoveryError) as captured:
+            _verify_recovery_snapshot_semantics(authority)
+        self.assertEqual(
+            captured.exception.code,
+            "backup_integrity_authority_stale",
+        )
+
+    def test_canonical_binding_separates_backup_commit_from_live_authority_origin(self) -> None:
+        source_commit, _archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
+        base_authority = self.snapshot.authority_vector.to_mapping()
+
+        for authority_source_commit in (None, source_commit):
+            with self.subTest(authority_source_commit=authority_source_commit):
+                authority = self.snapshot.authority_vector.to_mapping()
+                authority["source_commit"] = authority_source_commit
+                binding = CanonicalBinding(
+                    path=str(authority["canonical_state_path"]),
+                    sha256=str(authority["canonical_state_sha256"]),
+                    source_commit=source_commit,
+                    validation_contract_sha256=str(
+                        authority["validation_contract_sha256"]
+                    ),
+                    authority_vector=authority,
+                )
+                self.assertEqual(binding.source_commit, source_commit)
+                self.assertEqual(deep_thaw(binding.authority_vector), authority)
+                issued_payload_sha256 = structured_digest(binding.to_payload())
+
+                nested_alias = authority["workbench_record_revisions"]
+                assert isinstance(nested_alias, list)
+                nested_alias.append({"ref": "forged.after.issue", "revision": 99})
+                self.assertNotEqual(deep_thaw(binding.authority_vector), authority)
+                self.assertEqual(
+                    structured_digest(binding.to_payload()),
+                    issued_payload_sha256,
+                )
+                self.assertNotIn(
+                    {"ref": "forged.after.issue", "revision": 99},
+                    deep_thaw(binding.authority_vector)["workbench_record_revisions"],
+                )
+
+                authority_raw = canonical_json_bytes(
+                    {
+                        **self.snapshot.authority_vector.to_mapping(),
+                        "source_commit": authority_source_commit,
+                    }
+                )
+                from_metadata = _canonical_binding_from_metadata(
+                    {
+                        "canonical_authority_json": authority_raw.decode("utf-8"),
+                        "canonical_authority_digest": digest(authority_raw),
+                    },
+                    source_commit=source_commit,
+                )
+                self.assertEqual(from_metadata.source_commit, source_commit)
+                self.assertEqual(
+                    from_metadata.authority_payload()["source_commit"],
+                    authority_source_commit,
+                )
+
+        mismatched_commit = ("0" if source_commit[0] != "0" else "1") + source_commit[1:]
+        for invalid_source_commit in (mismatched_commit, "not-a-commit", 7):
+            with self.subTest(invalid_source_commit=invalid_source_commit):
+                authority = {**base_authority, "source_commit": invalid_source_commit}
+                with self.assertRaises(ValueError):
+                    CanonicalBinding(
+                        path=str(authority["canonical_state_path"]),
+                        sha256=str(authority["canonical_state_sha256"]),
+                        source_commit=source_commit,
+                        validation_contract_sha256=str(
+                            authority["validation_contract_sha256"]
+                        ),
+                        authority_vector=authority,
+                    )
+
+        for source_class, authority_source_commit in (
+            ("historical_fixture", None),
+            ("historical_fixture", source_commit),
+            ("synthetic_fixture", source_commit),
+            ("caller_asserted", source_commit),
+        ):
+            with self.subTest(
+                source_class=source_class,
+                authority_source_commit=authority_source_commit,
+            ):
+                non_live_authority = {
+                    **base_authority,
+                    "source_class": source_class,
+                    "source_commit": authority_source_commit,
+                }
+                with self.assertRaisesRegex(ValueError, "live canonical"):
+                    CanonicalBinding(
+                        path=str(non_live_authority["canonical_state_path"]),
+                        sha256=str(non_live_authority["canonical_state_sha256"]),
+                        source_commit=source_commit,
+                        validation_contract_sha256=str(
+                            non_live_authority["validation_contract_sha256"]
+                        ),
+                        authority_vector=non_live_authority,
+                    )
+
+    def test_backup_rejects_non_live_copied_store_without_publish(self) -> None:
+        source_commit, _archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
+
+        def forge_non_live_authority(stage_name, stage, _backup_report) -> None:
+            if stage_name != "after_sqlite_snapshot":
+                return
+            authority = self.snapshot.authority_vector.to_mapping()
+            authority.update(
+                {
+                    "source_class": "synthetic_fixture",
+                    "source_commit": source_commit,
+                }
+            )
+            authority_raw = canonical_json_bytes(authority)
+            connection = sqlite3.connect(stage / "workspace.sqlite3")
+            try:
+                connection.execute(
+                    "UPDATE workspace_metadata SET canonical_authority_json = ?, "
+                    "canonical_authority_digest = ? WHERE singleton = 1",
+                    (authority_raw.decode("utf-8"), digest(authority_raw)),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+        backup_id = "non-live-canonical-authority"
+        with self.assertRaises(RecoveryError) as captured:
+            create_bound_backup(
+                store=self.store,
+                cas=self.cas,
+                backup_id=backup_id,
+                authority_repo_root=REPO_ROOT,
+                closure_id=self.closure.closure_id,
+                fault_hook=forge_non_live_authority,
+            )
+        self.assertEqual(captured.exception.code, "workspace_canonical_binding_invalid")
+        self.assertFalse((self.paths.backups / backup_id).exists())
+
     def test_backup_uses_copied_store_and_evidence_snapshot_under_concurrent_ingest(self) -> None:
         snapshot_commit = int(self.store.read_metadata()["current_project_commit"])
         claimed = []
@@ -1227,6 +1396,216 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                     ),
                 )
 
+    def test_contract7_receipt_observation_generation_is_exact_across_restore(
+        self,
+    ) -> None:
+        fixture = StoreBoundMissionSemanticOutputFixture(self, repo_root=REPO_ROOT)
+        fixture.arrange_output(fixture.exact_output())
+        fixture.execute()
+        attempt = fixture.store.read_mission_attempt_snapshot(session_id="session.1")
+        self.assertIsNotNone(attempt.attempt_reference)
+        self.assertIsNotNone(attempt.evidence_binding)
+        self.assertEqual(attempt.attempt_reference["reference_contract_version"], 8)
+        self.assertEqual(len(attempt.result_receipts), 1)
+        current_envelope = attempt.result_receipts[0]["envelope"]
+        self.assertEqual(current_envelope["schema_version"], 5)
+        self.assertEqual(
+            current_envelope["termination_observation_contract"],
+            "wc.research_attempt_termination_observation.v2",
+        )
+
+        current_reconciliation = _derive_external_reconciliation(
+            fixture.store.paths.database
+        )
+        self.assertFalse(current_reconciliation.blocks_takeover)
+        backup = create_bound_backup(
+            store=fixture.store,
+            cas=EvidenceCAS(fixture.store.paths),
+            backup_id="current-attempt-observation-generation",
+            authority_repo_root=REPO_ROOT,
+            closure_id=str(attempt.evidence_binding["closure_id"]),
+        )
+        self.addCleanup(
+            _remove_tree,
+            backup.path,
+            owned_parent=fixture.store.paths.backups,
+            ignore_errors=True,
+        )
+        restored = prepare_side_by_side_restore(
+            backup=backup,
+            authority_repo_root=REPO_ROOT,
+        )
+        self.addCleanup(
+            _remove_tree,
+            restored.root,
+            owned_parent=fixture.store.paths.recovery,
+            ignore_errors=True,
+        )
+        self.assertEqual(restored.lifecycle, RecoveryLifecycle.VERIFIED_READ_ONLY)
+        self.assertFalse(restored.selected_live_root)
+        self.assertFalse(restored.mission_auto_resume)
+        self.assertEqual(restored.reconciliation, current_reconciliation)
+
+        from research_attempt_adapter import (
+            canonical_json_bytes as workstation_canonical_json_bytes,
+        )
+
+        def copy_database(name: str) -> Path:
+            target = self.root / f"{name}.sqlite3"
+            source_connection = sqlite3.connect(str(fixture.store.paths.database))
+            target_connection = sqlite3.connect(str(target))
+            try:
+                source_connection.backup(target_connection)
+            finally:
+                target_connection.close()
+                source_connection.close()
+            return target
+
+        def observation_digest(envelope: dict) -> str:
+            observation = envelope["termination_observation"]
+            self.assertIsInstance(observation, dict)
+            return digest(
+                workstation_canonical_json_bytes(
+                    {
+                        "schema": envelope["termination_observation_contract"],
+                        **observation,
+                    }
+                )
+            )
+
+        def rewrite_receipt(database: Path, mutate) -> None:
+            connection = sqlite3.connect(str(database))
+            connection.row_factory = sqlite3.Row
+            try:
+                row = connection.execute(
+                    "SELECT receipt_id, envelope_json FROM inbox_receipt "
+                    "WHERE receipt_contract_version = 7"
+                ).fetchone()
+                self.assertIsNotNone(row)
+                envelope = json.loads(str(row["envelope_json"]))
+                mutate(envelope)
+                envelope_raw = canonical_json_bytes(envelope)
+                connection.execute(
+                    "UPDATE inbox_receipt SET envelope_json = ?, "
+                    "envelope_digest = ?, termination_observation_sha256 = ? "
+                    "WHERE receipt_id = ?",
+                    (
+                        envelope_raw.decode("utf-8"),
+                        digest(envelope_raw),
+                        envelope["termination_observation_sha256"],
+                        row["receipt_id"],
+                    ),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+        def rewrite_historical_generation(database: Path) -> None:
+            connection = sqlite3.connect(str(database))
+            try:
+                connection.execute("PRAGMA foreign_keys = OFF")
+                connection.execute(
+                    "UPDATE attempt_reference SET reference_contract_version = 7, "
+                    "journal_schema_version = 5"
+                )
+                connection.execute(
+                    "UPDATE session_attempt_binding SET binding_contract_version = 7, "
+                    "workstation_journal_schema_version = 5"
+                )
+                connection.execute(
+                    "UPDATE prepared_attempt_receipt SET receipt_contract_version = 1"
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            def historical_envelope(envelope: dict) -> None:
+                envelope["schema_version"] = 4
+                envelope["termination_observation_contract"] = (
+                    "wc.research_attempt_termination_observation.v1"
+                )
+                for key in ("provider_profile", "model_profile", "reasoning_effort"):
+                    envelope.pop(key)
+                observation = envelope["termination_observation"]
+                for key in (
+                    "provider_id",
+                    "provider_profile",
+                    "model_profile",
+                    "reasoning_effort",
+                ):
+                    observation.pop(key)
+                observation["journal_schema_version"] = 5
+                envelope["termination_observation_sha256"] = observation_digest(
+                    envelope
+                )
+
+            rewrite_receipt(database, historical_envelope)
+
+        def assert_invalid(database: Path, message: str) -> None:
+            with self.assertRaises(RecoveryError) as captured:
+                _derive_external_reconciliation(database)
+            self.assertEqual(captured.exception.code, "external_reconciliation_invalid")
+            self.assertIn(message, str(captured.exception))
+
+        missing_attempt = copy_database("contract7-missing-attempt")
+        connection = sqlite3.connect(str(missing_attempt))
+        try:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute("DELETE FROM attempt_reference")
+            connection.commit()
+        finally:
+            connection.close()
+        assert_invalid(missing_attempt, "identity generation")
+
+        wrong_current_schema = copy_database("contract7-current-wrong-schema")
+        rewrite_receipt(
+            wrong_current_schema,
+            lambda envelope: envelope.__setitem__("schema_version", 4),
+        )
+        assert_invalid(wrong_current_schema, "generation-exact observation binding")
+
+        wrong_current_contract = copy_database("contract7-current-wrong-contract")
+
+        def cross_wire_current_contract(envelope: dict) -> None:
+            envelope["termination_observation_contract"] = (
+                "wc.research_attempt_termination_observation.v1"
+            )
+            envelope["termination_observation_sha256"] = observation_digest(envelope)
+
+        rewrite_receipt(wrong_current_contract, cross_wire_current_contract)
+        assert_invalid(wrong_current_contract, "generation-exact observation binding")
+
+        wrong_current_digest = copy_database("contract7-current-wrong-digest")
+        rewrite_receipt(
+            wrong_current_digest,
+            lambda envelope: envelope.__setitem__(
+                "termination_observation_sha256", "0" * 64
+            ),
+        )
+        assert_invalid(wrong_current_digest, "digest differs from its exact fact")
+
+        historical = copy_database("contract7-historical-observation-generation")
+        rewrite_historical_generation(historical)
+        historical_reconciliation = _derive_external_reconciliation(historical)
+        self.assertFalse(historical_reconciliation.blocks_takeover)
+
+        wrong_historical_contract = copy_database(
+            "contract7-historical-wrong-contract"
+        )
+        rewrite_historical_generation(wrong_historical_contract)
+
+        def cross_wire_historical_contract(envelope: dict) -> None:
+            envelope["termination_observation_contract"] = (
+                "wc.research_attempt_termination_observation.v2"
+            )
+            envelope["termination_observation_sha256"] = observation_digest(envelope)
+
+        rewrite_receipt(wrong_historical_contract, cross_wire_historical_contract)
+        assert_invalid(
+            wrong_historical_contract,
+            "generation-exact observation binding",
+        )
+
     def test_backup_fails_if_snapshot_referenced_blob_disappears_before_copy(self) -> None:
         source = self.cas.path_for_digest(self.blob.sha256)
         held = self.paths.staging / "temporarily-held-required-blob"
@@ -1252,6 +1631,64 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.assertFalse(
             (self.paths.backups / "missing-required-during-copy").exists()
         )
+
+    def test_backup_rejects_copied_closure_with_tampered_authority_at_write(self) -> None:
+        def corrupt_copied_store(stage_name, stage, _backup_report, *, corruption) -> None:
+            if stage_name != "after_sqlite_snapshot":
+                return
+            database = stage / "workspace.sqlite3"
+            connection = sqlite3.connect(database)
+            try:
+                journals = tuple(
+                    connection.execute(
+                        "SELECT sequence_no, project_commit_no, auxiliary_writes_json "
+                        "FROM transition_journal ORDER BY sequence_no"
+                    )
+                )
+                origin = next(
+                    row
+                    for row in journals
+                    if any(
+                        item.get("table") == "closure_manifest"
+                        and item.get("primary_key")
+                        == {"closure_id": self.closure.closure_id}
+                        for item in json.loads(str(row[2]))
+                    )
+                )
+                if corruption == "origin_authority":
+                    connection.execute(
+                        "UPDATE project_commit SET canonical_authority_digest = ? "
+                        "WHERE commit_no = ?",
+                        ("f" * 64, int(origin[1])),
+                    )
+                else:
+                    tail = journals[-1]
+                    connection.execute(
+                        "UPDATE transition_journal SET predecessor_digest = ? "
+                        "WHERE sequence_no = ?",
+                        ("f" * 64, int(tail[0])),
+                    )
+                connection.commit()
+            finally:
+                connection.close()
+
+        for corruption in ("origin_authority", "journal_tail"):
+            with self.subTest(corruption=corruption):
+                backup_id = f"tampered-closure-origin-{corruption}"
+                with self.assertRaises(RecoveryError) as captured:
+                    create_bound_backup(
+                        store=self.store,
+                        cas=self.cas,
+                        backup_id=backup_id,
+                        authority_repo_root=REPO_ROOT,
+                        closure_id=self.closure.closure_id,
+                        fault_hook=lambda *args, _corruption=corruption: corrupt_copied_store(
+                            *args,
+                            corruption=_corruption,
+                        ),
+                    )
+                self.assertEqual(captured.exception.code, "backup_closure_invalid")
+                self.assertFalse((self.paths.backups / backup_id).exists())
 
     def test_restore_reapplies_deletion_fence_without_deleting_source_bytes(self) -> None:
         backup = self.create_backup()
@@ -1594,9 +2031,11 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                     AuxiliaryTable.ATTEMPT_REFERENCE,
                     {
                         "attempt_id": "attempt.unknown",
+                        "reference_contract_version": 1,
                         "session_id": attempt.document["session_id"],
                         "session_revision": 1,
-                        "intent_digest": intent.digest_sha256,
+                        "intent_sha256": intent.digest_sha256,
+                        "attempt_owner": "workstation_control",
                         "result_digest": attempt.digest_sha256,
                         "observed_lifecycle": "unknown",
                         "settlement_state": "blocked_unknown",
@@ -1607,6 +2046,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                     AuxiliaryTable.INBOX_RECEIPT,
                     {
                         "receipt_id": inbox.record_id,
+                        "receipt_contract_version": 1,
                         "attempt_id": attempt.document["attempt_id"],
                         "envelope_digest": attempt.digest_sha256,
                         "envelope_json": deep_thaw(attempt.document),

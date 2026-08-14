@@ -171,7 +171,8 @@ The tool performs no network access and writes no file.
 
 ## Read-only reference-model qualification behavior
 
-The existing `research_core` package now also implements the Gate A
+The existing `research_core` package now also implements the Read-Only
+Reference-Model Gate A
 qualification slice defined by `Reference_Model_Qualification.md`. Package APIs
 strictly capture the one authorized canonical state and Campaign/protocol
 buffers, recursively freeze them, bind all derived output to a complete
@@ -191,7 +192,8 @@ revalidated by replaying, its exact pure record transition or literal-duplicate
 merge chain. Candidate-local references cannot cross candidate ownership, the
 combined candidate graph must remain acyclic, and an `eligible` construction
 record requires an independent reviewer, evidence references, and explicit
-non-inferences. Session authorization is a closed Gate A vocabulary with no
+non-inferences. Session authorization is a closed Read-Only Reference-Model
+Gate A vocabulary with no
 write authority and with every canonical-write, mathematical-admission,
 campaign-dispatch, provider-mutation, and public-proof action prohibited.
 
@@ -202,6 +204,11 @@ over-budget content, and never selects relevance, infers applicability, or
 silently truncates. Historical replay verifies six byte-bound cases and the
 complete five-pointer Campaign 015 admission delta. Every operation is
 read-only and reports `mathematical_effect = none`.
+
+That renderer and its exact partition are current reference-model behavior for
+frozen packets; they are not the accepted ordinary native executive Context
+path. The target native route uses role-optimal active views and lossless
+retrieval without requiring every available item to be classified.
 
 `complete_applicable` is complete only for an explicitly attested bounded
 materiality universe. Every member is classified exactly once as included or
@@ -218,8 +225,10 @@ Campaign, protocol, and canonical-state buffers before deriving a view.
 
 This behavior has no public CLI and creates no live workbench. The historical
 Migration Gate B is now named the Workbench Activation Gate; it, the Admission
-Pilot Gate, Orchestration Cutover Gate, canonical admission, and mathematical
-promotion remain separately unauthorized.
+Pilot Gate, exclusive coordination cutover, canonical admission, and
+mathematical promotion remain separately unauthorized. Exclusive coordination
+cutover is an owner-authorized action after the Noncanonical Research
+Activation Gate passes, not another activation gate.
 
 ## Research Workspace behavior
 
@@ -239,7 +248,7 @@ closed.
 
 [Private operational or separate-project material omitted.]
 
-The replacement route uses Mission schema v4. An effective Mission has
+The replacement route uses Mission schema v6. An effective Mission has
 `coordination_mode = bounded_autonomous_control`, a stable
 `authority_source_ref`, and one of `owner_root`, `system_root`,
 `owner_expansion`, `system_expansion`, or
@@ -263,10 +272,23 @@ Admission as accepted output. A retry requires a new Attempt identity linked to
 the same byte-identical Session; a changed semantic assignment requires a new
 Session.
 
-The complete autonomous loop is not current. Autonomous Strategy selection,
-Context construction and expansion, multi-Session scheduling, mathematical
-collision and synthesis, role-separated Admission, canonical mutation, and
-public effect remain target-only. No real RH Mission is active.
+The experimental preactivation source now exposes one Mathematical
+Research-owned operation contract through a thin six-operation semantic
+console. It provides an organized Mission panorama, role-optimal lossless
+retrieval, consequential Context judgments, automatic preservation of explicit
+native assignment/output material before interpretation, append-only scoped
+interpretation, current-head causal correction, property-local call/Goal/
+Mission/qualification consequences, and fresh-successor disposition of a
+failed epoch's committed or captured interval. Owner facts and direct mutation
+remain behind the Host bridge; direct CLI mutation is preview-only.
+
+This source behavior is covered by the focused provider-free Gate-A source
+target only; it is not an exact pushed-building full-system `SYS-CI`
+qualification. Gate-A activation artifacts v1 through v8 and the previously
+installed bundle are immutable non-replay evidence. No fresh v12 source-bound
+Host bundle or protected preflight exists, and no provider-backed Goal, real RH
+Mission, role-separated Admission, canonical mutation, or public effect is
+active.
 
 ## Campaign behavior
 

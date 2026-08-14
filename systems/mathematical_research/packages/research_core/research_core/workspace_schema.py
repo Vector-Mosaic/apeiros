@@ -20,7 +20,7 @@ from .json_support import canonical_json_bytes, loads_strict_json_object
 
 
 APPLICATION_VERSION = "research-workspace-mission-runtime-v1"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 8
 DEFAULT_BUSY_TIMEOUT_MS = 5_000
 
 
@@ -219,6 +219,9 @@ REQUIRED_TABLES = frozenset(
         "outbox_intent",
         "inbox_receipt",
         "session_attempt_binding",
+        "session_attempt_allocation",
+        "prepared_attempt_receipt",
+        "session_attempt_disposition_transition",
         "attempt_evidence_binding",
         "alert_event",
         "alert_scope",
@@ -226,14 +229,15 @@ REQUIRED_TABLES = frozenset(
         "alert_acknowledgement",
         "hold",
         "hold_resolution",
-        "admission_case_preparation",
-        "admission_objection",
-        "admission_review_binding",
-        "admission_decision_binding",
+        "admission_case",
+        "admission_review",
+        "admission_decision",
+        "admission_canonical_transaction",
         "card11_activation_record",
         "card11_activation_binding",
         "card11_campaign_observation",
         "card11_capability_consumption",
+        "workspace_root_contract_transition",
     }
 )
 
@@ -390,7 +394,7 @@ def _apply_migrations(
 ) -> None:
     """Apply the exact migration set under one explicit exclusive boundary."""
 
-    if not isinstance(capability, _MigrationCapability) or not capability.offline_proof:
+    if type(capability) is not _MigrationCapability or not capability.offline_proof:
         raise WorkspaceSchemaError("migration requires an offline store capability")
     database_row = connection.execute("PRAGMA database_list").fetchone()
     database = Path(str(database_row[2])).resolve(strict=False)
@@ -400,9 +404,12 @@ def _apply_migrations(
         raise WorkspaceSchemaError("genesis migration cannot update an existing schema")
 
     migrations = load_migrations()
-    rebuilds_runtime_parents = any(migration.version == 5 for migration in migrations)
+    rebuilds_runtime_parents = any(
+        migration.version in {5, 7, 8} for migration in migrations
+    )
     if rebuilds_runtime_parents:
-        # Migration 0005 rebuilds parent tables while preserving every v4 row.
+        # Migrations 0005, 0007, and 0008 rebuild referenced parent tables while
+        # preserving every historical row.
         # SQLite requires FK enforcement to be suspended before the exclusive
         # transaction; the complete graph is checked before commit and the
         # connection is restored on every exit path.
@@ -471,8 +478,10 @@ def _apply_offline_migration_plan(
     schema and leaves retry to the recovery owner.
     """
 
-    if not isinstance(capability, _MigrationCapability) or not capability.offline_proof:
+    if type(capability) is not _MigrationCapability or not capability.offline_proof:
         raise WorkspaceSchemaError("migration requires an offline store capability")
+    if type(execution) is not _OfflineMigrationExecution:
+        raise WorkspaceSchemaError("migration requires exact offline execution authority")
     if capability.purpose != "offline_upgrade":
         raise WorkspaceSchemaError("offline migration requires an upgrade capability")
     database_row = connection.execute("PRAGMA database_list").fetchone()
@@ -498,18 +507,56 @@ def _apply_offline_migration_plan(
         registered_item = registered.get(version)
         if registered_item is None or registered_item[:2] != (name, digest_sha256):
             raise WorkspaceSchemaError("offline migration suffix differs from package authority")
+    if execution.target_schema_version == 7 and (
+        execution.source_schema_version != 6
+        or expected_versions != (7,)
+    ):
+        raise WorkspaceSchemaError(
+            "schema 7 offline migration requires the exact schema-6 suffix"
+        )
+    if connection.in_transaction:
+        raise WorkspaceSchemaError(
+            "offline migration requires an unowned autocommit connection"
+        )
+
+    if execution.target_schema_version == 8 and (
+        execution.source_schema_version != 7
+        or expected_versions != (8,)
+    ):
+        raise WorkspaceSchemaError(
+            "schema 8 offline migration requires the exact schema-7 suffix"
+        )
 
     rebuilds_runtime_parents = any(
-        version == 5 for version, _name, _digest_sha256 in pending_migrations
+        version in {5, 7, 8}
+        for version, _name, _digest_sha256 in pending_migrations
     )
-    if rebuilds_runtime_parents:
-        connection.execute("PRAGMA foreign_keys = OFF")
-        if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0:
-            raise WorkspaceSchemaError(
-                "offline Mission runtime migration could not suspend FK enforcement"
-            )
-    connection.execute("BEGIN EXCLUSIVE")
+    root_transition = None
+    root_refresh = None
     try:
+        if rebuilds_runtime_parents:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0:
+                raise WorkspaceSchemaError(
+                    "offline Mission runtime migration could not suspend FK enforcement"
+                )
+        connection.execute("BEGIN EXCLUSIVE")
+        if execution.target_schema_version == 7:
+            from .workspace_store import _issue_schema_v7_root_transition
+
+            root_transition = _issue_schema_v7_root_transition(
+                connection,
+                execution=execution,
+                capability=capability,
+            )
+        elif execution.target_schema_version == 8:
+            from .workspace_store import _issue_schema_v8_root_refresh
+
+            root_refresh = _issue_schema_v8_root_refresh(
+                connection,
+                execution=execution,
+                capability=capability,
+            )
         applied = _applied_migrations(connection)
         if tuple(sorted(applied)) != tuple(range(1, execution.source_schema_version + 1)):
             raise WorkspaceSchemaError("offline migration source history is not contiguous")
@@ -534,14 +581,23 @@ def _apply_offline_migration_plan(
                 (version, name, digest_sha256, execution.completed_at),
             )
             applied[version] = (name, digest_sha256)
+        if execution.target_schema_version == 7 and fault_hook is not None:
+            fault_hook(
+                "after_schema_v7_history",
+                {
+                    "execution_id": execution.execution_id,
+                    "attempt_id": execution.attempt_id,
+                },
+            )
 
-        connection.execute(
-            "UPDATE workspace_metadata SET schema_version = ?, application_version = ? "
-            "WHERE singleton = 1",
-            (execution.target_schema_version, APPLICATION_VERSION),
-        )
-        if connection.execute("SELECT changes()").fetchone()[0] != 1:
-            raise WorkspaceSchemaError("offline migration workspace metadata is absent")
+        if execution.target_schema_version not in {7, 8}:
+            connection.execute(
+                "UPDATE workspace_metadata SET schema_version = ?, application_version = ? "
+                "WHERE singleton = 1",
+                (execution.target_schema_version, APPLICATION_VERSION),
+            )
+            if connection.execute("SELECT changes()").fetchone()[0] != 1:
+                raise WorkspaceSchemaError("offline migration workspace metadata is absent")
         connection.execute(
             "INSERT INTO migration_execution("
             "execution_id, attempt_id, source_schema_version, target_schema_version, "
@@ -560,7 +616,43 @@ def _apply_offline_migration_plan(
                 execution.completed_at,
             ),
         )
+        if execution.target_schema_version == 7 and fault_hook is not None:
+            fault_hook(
+                "after_schema_v7_migration_execution",
+                {
+                    "execution_id": execution.execution_id,
+                    "attempt_id": execution.attempt_id,
+                },
+            )
         connection.execute(f"PRAGMA user_version = {execution.target_schema_version}")
+        if execution.target_schema_version == 7 and fault_hook is not None:
+            fault_hook(
+                "after_schema_v7_user_version",
+                {
+                    "execution_id": execution.execution_id,
+                    "attempt_id": execution.attempt_id,
+                },
+            )
+        if execution.target_schema_version == 7:
+            from .workspace_store import _apply_schema_v7_root_transition
+
+            if root_transition is None:
+                raise WorkspaceSchemaError("schema7 root transition capture is absent")
+            _apply_schema_v7_root_transition(
+                connection,
+                transition=root_transition,
+                fault_hook=fault_hook,
+            )
+        elif execution.target_schema_version == 8:
+            from .workspace_store import _apply_schema_v8_root_refresh
+
+            if root_refresh is None:
+                raise WorkspaceSchemaError("schema8 root refresh capture is absent")
+            _apply_schema_v8_root_refresh(
+                connection,
+                refresh=root_refresh,
+                fault_hook=fault_hook,
+            )
         if fault_hook is not None:
             fault_hook(
                 "before_migration_commit",
@@ -582,6 +674,8 @@ def _apply_offline_migration_plan(
         raise
     finally:
         if rebuilds_runtime_parents:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
             connection.execute("PRAGMA foreign_keys = ON")
             if int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 1:
                 raise WorkspaceSchemaError(
@@ -609,18 +703,27 @@ def schema_object_digest(connection: sqlite3.Connection) -> str:
     return hashlib.sha256(canonical_json_bytes(_schema_object_payload(connection))).hexdigest()
 
 
-@lru_cache(maxsize=1)
-def expected_schema_object_digest() -> str:
+@lru_cache(maxsize=None)
+def _expected_schema_object_digest_for_version(schema_version: int) -> str:
+    migrations = tuple(
+        item for item in load_migrations() if item.version <= schema_version
+    )
+    if not migrations or migrations[-1].version != schema_version:
+        raise WorkspaceSchemaError("schema-object target is not registered")
     connection = sqlite3.connect(":memory:", isolation_level=None)
     connection.row_factory = sqlite3.Row
     try:
-        connection.execute("PRAGMA foreign_keys = ON")
-        for migration in load_migrations():
+        connection.execute("PRAGMA foreign_keys = OFF")
+        for migration in migrations:
             for statement in _iter_statements(migration.sql):
                 connection.execute(statement)
         return schema_object_digest(connection)
     finally:
         connection.close()
+
+
+def expected_schema_object_digest() -> str:
+    return _expected_schema_object_digest_for_version(SCHEMA_VERSION)
 
 
 def verify_schema(

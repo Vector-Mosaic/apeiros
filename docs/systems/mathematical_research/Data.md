@@ -24,9 +24,10 @@ The transaction boundary is the whole document. A dependency, verdict,
 citation, or target edit must leave every cross-reference valid in the same
 change.
 
-## Gate A qualification data
+## Read-Only Reference-Model Gate A qualification data
 
-Gate A adds no live mathematical or orchestration datastore. Its tracked data
+Read-Only Reference-Model Gate A adds no live mathematical or orchestration
+datastore. Its tracked data
 is qualification evidence under the existing `research_core/tests` tree:
 
 - a 557-row preservation-parity ledger covering the document, project, status
@@ -37,7 +38,8 @@ is qualification evidence under the existing `research_core/tests` tree:
   and the complete Campaign 015 pre/post state transition; and
 - one complete synthetic workbench fixture with one branch, strategy, context,
   session, and full-proof candidate; and
-- one evidence-only A-L scenario ledger whose executable Gate A portions are
+- one evidence-only A-L scenario ledger whose executable Read-Only
+  Reference-Model Gate A portions are
   tested while every authoritative or live-write portion is explicitly
   deferred and every overall scenario remains `partial_deferred`.
 
@@ -79,7 +81,7 @@ root by inference.
 
 The workspace persists immutable revisions or append-only records for:
 
-- Project and Mission;
+- Project, Mission, Executive Epoch, and Continuation Checkpoint;
 - Proof Program, Discovery Branch, and Strategy Item;
 - Context Manifest and rendered Context reference;
 - Research Session and semantic settlement;
@@ -96,7 +98,7 @@ its owning records.
 
 ### Mission authority data
 
-Mission schema v4 records:
+Mission schema v6 records:
 
 - `coordination_mode = bounded_autonomous_control`;
 - `authority_source_ref`;
@@ -112,6 +114,42 @@ are derived from the full chain, never copied from a caller-authored summary.
 
 The authority source governs cost and external effects. It is not proof
 Evidence and cannot appear as an Admission vote.
+
+### Executive Epoch and continuation data
+
+Mathematical Research owns the stable semantic Executive Epoch identity and
+its authority record. Each epoch binds one Mission revision, any predecessor
+Continuation Checkpoint, the coordinating Codex Goal/thread identity, bounded
+objective and non-goals, validation and stopping conditions, hard limits,
+opening disposition, and terminal fact. Its initial semantic view is an
+organized Mission panorama with lossless access to the authorized research
+corpus; the data model does not require an exhaustive packet or per-record
+inclusion and omission partition. Workstation Control owns only the
+runtime binding of that semantic identity to a local Goal/thread/process,
+lease, wake, and lifecycle observation.
+
+A Continuation Checkpoint is an immutable, CAS-backed Mission-ledger revision.
+Its revision binds the SHA-256 digest of one canonical checkpoint document;
+transport copies and transcript summaries cannot replace those bytes. It binds
+the authoring epoch, current Strategy and rationale, rejected
+alternatives, Branch posture, failed mechanisms, strongest Evidence and
+objections, proof obligations, Candidates and holds, material Context and
+provenance references, resource posture, unresolved risks, next
+reassessment, and invalidation conditions. A successor epoch must reconstruct
+from these records without requiring the predecessor transcript and record
+`adopt`, `revise`, or `stop`. Only the executive authors checkpoint meaning;
+the Host may persist or transport it mechanically. Transcript history is
+provenance only and becomes retrievable after the successor's initial
+independent disposition.
+
+If a Goal ends after epoch opening but before a checkpoint, its terminal record
+identifies the last valid checkpoint and the exact interval of committed
+Mission revisions and safely captured native material that followed it. That
+interval remains available to a freshly authorized successor for independent
+disposition; no recovery path fabricates a checkpoint or reuses the dead Goal's
+authority.
+These Executive Epoch and Continuation Checkpoint record families are selected
+target data and are not yet implemented or qualified.
 
 ### Session and Attempt data
 
@@ -132,15 +170,24 @@ not reuse Attempt identity.
 
 ### Context, Evidence, and Candidate data
 
-Context records included material, known omissions, reasons, permitted
-retrieval, expansion history, budgets, provenance, and invalidation conditions.
-A packet is derived from the manifest and cannot silently retarget or truncate.
+Native executive Context records consequential active-view judgments, material
+known omissions, permitted lossless retrieval, provenance/independence
+treatment, and dependencies that invalidate affected reasoning. It
+distinguishes available, actively supplied, inspected, and depended-on
+material; it does not require exhaustive per-catalog inclusion/omission or
+per-expansion accounting. Frozen formal Sessions retain exact complete Context,
+budget, and no-truncation data where that custody property is required.
 
-Evidence bytes are content-addressed. Metadata separately records subject,
-scope, provenance, independence disclosures, strength, limitations, and
-non-inferences. Identical bytes do not merge meaning. A verified-read handle
-must be issued from current committed metadata and closure and revalidated on
-every read.
+Evidence bytes are content-addressed. Exact explicit native assignments and
+outputs can be preserved first with mechanically established custody and
+provenance and no asserted mathematical classification. Append-only executive
+interpretations later record subject, scope, strength, independence disclosures,
+limitations, material omissions, dependencies, objections, non-inferences, and
+Mission use without replacing the captured bytes. Identical bytes do not merge
+meaning or independence. A verified-read handle must be issued from current
+committed closure and revalidated on every read. This preserve-first lineage is
+selected target data and does not claim that automatic boundary capture is
+currently implemented.
 
 Candidate records preserve exact statements, objects, hypotheses,
 normalizations, dependencies, component Evidence, gaps, objections, genealogy,

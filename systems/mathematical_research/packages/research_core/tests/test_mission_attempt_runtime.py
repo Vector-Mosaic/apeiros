@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import stat
 import sys
-import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -18,10 +18,7 @@ for value in (PACKAGE_ROOT, WORKSTATION_PACKAGES, Path(__file__).resolve().paren
         sys.path.insert(0, str(value))
 
 from research_attempt_adapter import (  # noqa: E402
-    AttemptJournal,
     AttemptState,
-    FakeAttemptProvider,
-    FakeProviderBackend,
     FakeSourceVerifier,
     InjectedCrash,
     OutputArtifact,
@@ -34,7 +31,8 @@ from research_core.mission_attempt_runtime import (  # noqa: E402
     MissionAttemptExecutionConfiguration,
     MissionAttemptRuntimeError,
     build_mission_session_execution_intent,
-    execute_mission_session_attempt,
+    dispatch_prepared_mission_session_attempt,
+    prepare_mission_session_attempt,
     reconcile_mission_session_attempt,
     workstation_attempt_intent,
     workstation_execution_fence,
@@ -50,15 +48,23 @@ from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.attempt_contract import (  # noqa: E402
     AttemptEvidenceBinding,
     issue_attempt_settlement_transition,
+    session_semantic_intent_digest,
     validate_attempt_result_envelope,
+    validate_frozen_intent_binding,
     validate_session_execution_intent,
 )
 from research_core.mission_model import (  # noqa: E402
+    CURRENT_CUMULATIVE_RESOURCE_KINDS,
+    CURRENT_PEAK_RESOURCE_KINDS,
     append_workstation_attempt_reference,
     settle_session_once,
-    validate_mission_bundle,
 )
-from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.mission_runtime import (  # noqa: E402
+    BranchWorkSessionRequest,
+    MissionRuntimeError,
+    plan_and_activate_branch_work_session,
+)
+from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_recovery import (  # noqa: E402
     derive_mission_attempt_recovery_readback,
 )
@@ -67,93 +73,46 @@ from research_core.workspace_store import (  # noqa: E402
     RevisionWrite,
     StaleCommandError,
     WorkspaceIntegrityError,
-    WorkspaceStore,
 )
-from research_core_test_support import mission_bundle_document  # noqa: E402
+from research_core_test_support import (  # noqa: E402
+    StoreBoundMissionSemanticOutputFixture,
+    autonomous_loop_compose_store_context,
+    autonomous_loop_reload_and_close_semantic_session,
+    current_attempt_reservations,
+    current_single_attempt_policy,
+)
+
+
+EXECUTION_REQUIREMENTS = {
+    "resource_minimum": "hard",
+    "tool_minimum": "hard",
+    "network_minimum": "hard",
+    "sandbox_minimum": "hard",
+}
+
+
 
 
 class MissionAttemptRuntimeTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name).resolve()
-        self.work = self.root / "work"
-        self.work.mkdir()
-        self.prompt = self.root / "prompt.md"
-        self.prompt.write_text("derive the exact bounded work unit\n", encoding="utf-8")
-        self.output = self.root / "provider-output"
-        self.paths = WorkspacePaths.from_root(self.root / "workspace")
-        self.authority = {
-            "source_class": "synthetic_fixture",
-            "canonical_state_sha256": "a" * 64,
-            "canonical_schema_version": 2,
-        }
-        self.store = WorkspaceStore.initialize_mission_runtime(
-            self.paths,
-            project_id="project.rh",
-            canonical_authority=self.authority,
-            actor="runtime-fixture",
+        fixture = StoreBoundMissionSemanticOutputFixture(self)
+        self.fixture = fixture
+        self.root = fixture.root
+        self.work = fixture.work
+        self.output = fixture.output
+        self.paths = fixture.paths
+        self.authority = deep_thaw(
+            fixture.canonical_snapshot.authority_vector.to_mapping()
         )
-        self.lease = self.store.claim_writer(
-            owner="runtime-fixture",
-            creation_basis="focused-runtime-test",
-            **self.preconditions(),
-        )
-        document = mission_bundle_document()
-        for authorization in document["authorizations"]:
-            authorization["allowed_providers"] = ["fake_provider"]
-        validated = validate_mission_bundle(document)
-        self.assertTrue(validated.ok, validated.failure)
-        self.mission = validated.value
-        self.store.persist_mission_runtime_bundle(
-            self.mission,
-            lease=self.lease,
-            command_id="mission-runtime.bootstrap",
-            actor="runtime-fixture",
-            **self.preconditions(),
-        )
-        self.backend = FakeProviderBackend()
-        self.provider = FakeAttemptProvider(self.backend)
-        self.journal = AttemptJournal(self.root / "workstation-attempts.sqlite")
+        self.store = fixture.store
+        self.lease = fixture.lease
+        self.backend = fixture.backend
+        self.provider = fixture.provider
+        self.mission = fixture.mission
+        self.journal = fixture.journal
         self.source_verifier = FakeSourceVerifier()
-        self.adapter = self.make_adapter()
-        self.configuration = MissionAttemptExecutionConfiguration(
-            configuration_id="configuration.runtime.1",
-            source_commit="c" * 40,
-            source_tree_sha256="d" * 64,
-            provider_id="fake_provider",
-            provider_profile="fake-provider.v1",
-            model_profile="fake-model.v1",
-            sandbox_policy="workspace-write",
-            resource_request={
-                "vcpu": 4,
-                "memory_mb": 8192,
-                "disk_mb": 20480,
-                "timeout_seconds": 3600,
-                "max_output_bytes": 1024 * 1024,
-            },
-            allowed_tools=("python",),
-            network_policy="denied",
-            network_allowlist=(),
-            cancellation_policy={
-                "authorization_bound": True,
-                "coordination_bound": True,
-                "on_pause": "request_cancel",
-                "on_revoke": "request_cancel",
-                "retry_on_unknown": False,
-            },
-            execution_policy_requirements={
-                "resource_minimum": "hard",
-                "tool_minimum": "hard",
-                "network_minimum": "hard",
-                "sandbox_minimum": "hard",
-            },
-            working_directory=str(self.work),
-            prompt_path=str(self.prompt),
-            prompt_digest=hashlib.sha256(self.prompt.read_bytes()).hexdigest(),
-            output_root=str(self.output),
-            created_at="2026-08-09T12:00:00Z",
-        )
+        self.adapter = fixture.adapter
+        self.configuration = fixture.configuration
 
     def preconditions(self):
         metadata = self.store.read_metadata()
@@ -175,7 +134,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
 
     def arrange_success(self) -> None:
         def complete(request) -> None:
-            output = Path(request.output_directory) / "result.txt"
+            output = Path(request.execution_spec.output_directory) / "result.txt"
             output.write_text("exact provider result\n", encoding="utf-8")
             self.backend.observations[request.attempt_id] = ProviderObservation(
                 provider_id=self.provider.provider_id,
@@ -189,11 +148,40 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                         path=str(output),
                         sha256=sha256_file(output),
                         size_bytes=output.stat().st_size,
+                        media_type="text/plain",
+                        encoding="utf-8",
                     ),
                 ),
             )
 
         self.backend.on_launch = complete
+
+    def prepare_and_dispatch(self, **overrides):
+        values = {
+            "store": self.store,
+            "lease": self.lease,
+            "adapter": self.adapter,
+            "mission_bundle": self.mission,
+            "session_id": "session.1",
+            "configuration": self.configuration,
+            "repo_root": REPO_ROOT,
+        }
+        values.update(overrides)
+        prepare_mission_session_attempt(**values)
+        dispatch_values = {
+            key: values[key]
+            for key in (
+                "store",
+                "lease",
+                "adapter",
+                "mission_bundle",
+                "session_id",
+                "repo_root",
+            )
+        }
+        if "actor" in values:
+            dispatch_values["actor"] = values["actor"]
+        return dispatch_prepared_mission_session_attempt(**dispatch_values)
 
     def test_fresh_success_materializes_ordinary_evidence_before_settlement(self) -> None:
         self.arrange_success()
@@ -202,7 +190,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             "verify_sealed_artifacts",
             wraps=self.adapter.verify_sealed_artifacts,
         ) as verified:
-            outcome = execute_mission_session_attempt(
+            outcome = self.prepare_and_dispatch(
                 store=self.store,
                 lease=self.lease,
                 adapter=self.adapter,
@@ -219,9 +207,16 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         self.assertIsNotNone(snapshot.intent)
         self.assertIsNotNone(snapshot.prepared_binding)
         self.assertEqual(len(snapshot.result_receipts), 1)
+        result_envelope = snapshot.result_receipts[0]["envelope"]
+        self.assertEqual(result_envelope["schema_version"], 5)
+        self.assertEqual(result_envelope["branch_id"], "branch.theta")
+        self.assertEqual(result_envelope["strategy_id"], "strategy.theta.1")
         self.assertIsNotNone(snapshot.attempt_reference)
         self.assertIsNotNone(snapshot.evidence_binding)
         self.assertIsNotNone(snapshot.settlement)
+        self.assertEqual(snapshot.settlement["settlement_contract_version"], 7)
+        self.assertEqual(len(snapshot.dispositions), 1)
+        self.assertEqual(snapshot.dispositions[0]["action"], "semantic_pending")
         self.assertEqual(
             snapshot.settlement["evidence_binding_id"],
             snapshot.evidence_binding["binding_id"],
@@ -230,6 +225,17 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             snapshot.evidence_binding["result_digest"],
             snapshot.result_receipts[0]["envelope_digest"],
         )
+        current_mission = self.store.read_mission_runtime_snapshot().mission_bundle
+        frozen_intent = validate_session_execution_intent(
+            deep_thaw(snapshot.intent["envelope"]),
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(frozen_intent.ok, frozen_intent.failure)
+        retained = validate_frozen_intent_binding(
+            frozen_intent.value,
+            current_mission,
+        )
+        self.assertTrue(retained.ok, retained.failure)
         recovery = derive_mission_attempt_recovery_readback(
             self.store,
             session_id="session.1",
@@ -238,6 +244,316 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         self.assertEqual(recovery.classification, "settled")
         self.assertFalse(recovery.blind_relaunch_permitted)
         self.store.verify_integrity()
+
+    def test_large_complete_packet_reaches_durable_semantic_close(self) -> None:
+        session = next(
+            item
+            for item in self.mission.document["sessions"]
+            if item["session_id"] == "session.1"
+        )
+        self.assertGreater(session["context_packet_byte_length"], 262_144)
+        self.fixture.arrange_output(self.fixture.exact_output())
+        self.fixture.execute()
+
+        verified, outcome = autonomous_loop_reload_and_close_semantic_session(
+            self.fixture,
+            session_id="session.1",
+            command_id="mission-attempt-runtime.semantic-close",
+        )
+
+        self.assertGreater(outcome.project_commit, 0)
+        current = self.store.read_mission_runtime_snapshot().mission_bundle
+        closed = next(
+            item
+            for item in current.document["sessions"]
+            if item["session_id"] == "session.1"
+        )
+        self.assertEqual(closed["lifecycle"], "closed")
+        self.assertEqual(
+            closed["semantic_outcome_binding"]["result_digest"],
+            verified.result_digest,
+        )
+        self.assertEqual(self.backend.launch_calls, 1)
+        self.store.verify_integrity()
+
+    def test_closed_current_session_without_contract7_accounting_fails_control_read(
+        self,
+    ) -> None:
+        self.fixture.arrange_output(self.fixture.exact_output())
+        self.fixture.execute()
+        autonomous_loop_reload_and_close_semantic_session(
+            self.fixture,
+            session_id="session.1",
+            command_id="mission-attempt-runtime.missing-final-accounting",
+        )
+
+        connection = sqlite3.connect(self.paths.database)
+        try:
+            connection.execute(
+                "DELETE FROM session_settlement WHERE session_id = ? ",
+                ("session.1",),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "closed current Session lacks Store-owned contract-7 final accounting",
+        ):
+            self.store.read_mission_runtime_snapshot()
+
+    def test_sealed_cumulative_charge_blocks_next_proposal_after_peak_release(
+        self,
+    ) -> None:
+        self.fixture.arrange_output(self.fixture.exact_output())
+        self.fixture.execute()
+        autonomous_loop_reload_and_close_semantic_session(
+            self.fixture,
+            session_id="session.1",
+            command_id="mission-attempt-runtime.cumulative-ceiling",
+        )
+
+        settled = self.store.read_mission_runtime_snapshot()
+        usage = settled.research_control.current_authorization_resource_usage[
+            "auth.child.2"
+        ]
+        for resource_kind in CURRENT_PEAK_RESOURCE_KINDS:
+            self.assertEqual(usage[resource_kind], 0)
+        for resource_kind in CURRENT_CUMULATIVE_RESOURCE_KINDS:
+            self.assertGreater(usage[resource_kind], 0)
+
+        composed = autonomous_loop_compose_store_context(
+            store=self.store,
+            canonical_snapshot=self.fixture.canonical_snapshot,
+            projections=self.fixture.projections,
+            topology="branch_work",
+            session_id="session.after-settlement.1",
+            context_id="context.after-settlement.1",
+            semantic_output_kind="research_synthesis_outcome",
+            strategy_id="strategy.theta.1",
+            program_revision="program.theta@1",
+            repo_root=REPO_ROOT,
+        )
+        before = self.store.read_metadata()
+        with self.assertRaises(MissionRuntimeError) as captured:
+            plan_and_activate_branch_work_session(
+                self.store,
+                adapter=self.adapter,
+                lease=self.lease,
+                canonical_snapshot=self.fixture.canonical_snapshot,
+                projections=self.fixture.projections,
+                request=BranchWorkSessionRequest(
+                    composed_context=composed,
+                    resource_reservations=current_attempt_reservations(
+                        identity_prefix="reservation.after-settlement",
+                        max_output_bytes=self.fixture.max_output_bytes,
+                    ),
+                    attempt_policy=current_single_attempt_policy(),
+                ),
+                actor="mission-attempt-runtime-test",
+            )
+        self.assertEqual(captured.exception.code, "mission_accounting_invalid")
+        self.assertIn(
+            "attempt_count exceeds the effective authorization ceiling",
+            captured.exception.message,
+        )
+        self.assertEqual(self.store.read_metadata(), before)
+
+    def test_branch_work_v5_intent_forbids_nonowning_input_references(self) -> None:
+        intent = build_mission_session_execution_intent(
+            self.mission,
+            store=self.store,
+            session_id="session.1",
+            configuration=self.configuration,
+            adapter=self.adapter,
+            repo_root=REPO_ROOT,
+        )
+        self.assertEqual(intent.document["schema_version"], 5)
+        self.assertEqual(intent.document["result_schema_version"], 5)
+        self.assertEqual(intent.document["topology"], "branch_work")
+        self.assertEqual(intent.document["input_references"], ())
+        self.assertEqual(
+            workstation_attempt_intent(intent).binding_schema,
+            "wc.research_attempt_intent_binding.v5",
+        )
+
+        tampered = deep_thaw(intent.document)
+        tampered["input_references"] = [
+            {
+                "kind": "branch",
+                "identity": "branch.theta",
+                "revision": 1,
+            }
+        ]
+        tampered["semantic_intent_sha256"] = session_semantic_intent_digest(
+            tampered
+        )
+        rejected = validate_session_execution_intent(tampered, repo_root=REPO_ROOT)
+        self.assertFalse(rejected.ok)
+        self.assertEqual(rejected.failure.code, "attempt_contract_invalid")
+        self.assertIn("input_references", rejected.failure.location)
+
+        support = deep_thaw(intent.document)
+        support.update(
+            {
+                "topology": "mission_support",
+                "session_function": "strategy_work",
+                "branch_id": None,
+                "branch_digest": None,
+                "branch_revision": None,
+                "strategy_id": None,
+                "strategy_digest": None,
+                "strategy_revision": None,
+                "input_references": [
+                    {
+                        "kind": "branch",
+                        "identity": "branch.theta",
+                        "revision": 1,
+                    }
+                ],
+            }
+        )
+        support["semantic_intent_sha256"] = session_semantic_intent_digest(support)
+        supported = validate_session_execution_intent(support, repo_root=REPO_ROOT)
+        self.assertTrue(supported.ok, supported.failure)
+        support["input_references"] = []
+        support["semantic_intent_sha256"] = session_semantic_intent_digest(support)
+        rejected = validate_session_execution_intent(support, repo_root=REPO_ROOT)
+        self.assertFalse(rejected.ok)
+        self.assertIn("input_references", rejected.failure.location)
+
+    def test_prompt_authority_is_derived_only_from_the_persisted_session_packet(
+        self,
+    ) -> None:
+        self.assertNotIn(
+            "prompt_path",
+            MissionAttemptExecutionConfiguration.__dataclass_fields__,
+        )
+        self.assertNotIn(
+            "prompt_digest",
+            MissionAttemptExecutionConfiguration.__dataclass_fields__,
+        )
+        intent = build_mission_session_execution_intent(
+            self.mission,
+            store=self.store,
+            session_id="session.1",
+            configuration=self.configuration,
+            adapter=self.adapter,
+            repo_root=REPO_ROOT,
+        )
+        session = next(
+            item
+            for item in self.mission.document["sessions"]
+            if item["session_id"] == "session.1"
+        )
+        expected_path = EvidenceCAS(self.store.paths).path_for_digest(
+            session["context_packet_sha256"]
+        ).resolve()
+        self.assertEqual(intent.document["prompt_digest"], session["context_packet_sha256"])
+        self.assertEqual(Path(intent.document["prompt_path"]), expected_path)
+        workstation = workstation_attempt_intent(intent)
+        self.assertEqual(workstation.prompt_digest, session["context_packet_sha256"])
+        self.assertEqual(Path(workstation.prompt_path), expected_path)
+
+        original = expected_path.read_bytes()
+        expected_path.chmod(stat.S_IREAD | stat.S_IWRITE)
+        expected_path.write_bytes(original + b"\n")
+        with self.assertRaises(MissionAttemptRuntimeError) as captured:
+            build_mission_session_execution_intent(
+                self.mission,
+                store=self.store,
+                session_id="session.1",
+                configuration=self.configuration,
+            adapter=self.adapter,
+                repo_root=REPO_ROOT,
+            )
+        self.assertEqual(captured.exception.code, "context_packet_source_invalid")
+
+    def test_v4_result_forbids_partial_branch_strategy_ownership(self) -> None:
+        self.arrange_success()
+        outcome = self.prepare_and_dispatch()
+        snapshot = self.store.read_mission_attempt_snapshot(
+            session_id=outcome.session_id
+        )
+        result = deep_thaw(snapshot.result_receipts[0]["envelope"])
+        self.assertEqual(result["schema_version"], 5)
+        result["strategy_id"] = None
+        rejected = validate_attempt_result_envelope(
+            result,
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(rejected.ok)
+        self.assertEqual(rejected.failure.code, "attempt_contract_invalid")
+        self.assertIn("branch_id", rejected.failure.location)
+
+    def test_prepare_and_reconcile_never_dispatch_until_deliberate_dispatch(self) -> None:
+        self.arrange_success()
+        prepared = prepare_mission_session_attempt(
+            store=self.store,
+            lease=self.lease,
+            adapter=self.adapter,
+            mission_bundle=self.mission,
+            session_id="session.1",
+            configuration=self.configuration,
+            repo_root=REPO_ROOT,
+        )
+        self.assertEqual(prepared.status, "prepared")
+        self.assertFalse(prepared.provider_launch_performed)
+        self.assertEqual(self.backend.launch_calls, 0)
+
+        recovered = reconcile_mission_session_attempt(
+            store=self.store,
+            lease=self.lease,
+            adapter=self.adapter,
+            mission_bundle=self.mission,
+            session_id="session.1",
+            repo_root=REPO_ROOT,
+        )
+        self.assertEqual(recovered.status, "prepared")
+        self.assertFalse(recovered.provider_launch_performed)
+        self.assertEqual(self.backend.launch_calls, 0)
+
+        dispatched = dispatch_prepared_mission_session_attempt(
+            store=self.store,
+            lease=self.lease,
+            adapter=self.adapter,
+            mission_bundle=self.mission,
+            session_id="session.1",
+            repo_root=REPO_ROOT,
+        )
+        self.assertEqual(dispatched.status, "settled")
+        self.assertTrue(dispatched.provider_launch_performed)
+        self.assertEqual(self.backend.launch_calls, 1)
+
+        # Once the exact Store settlement exists, replay consumes that durable
+        # terminal chain.  It must not re-evaluate historical Branch/Strategy
+        # revisions, which may have advanced after semantic Session closure.
+        with patch(
+            "research_core.mission_attempt_runtime.validate_frozen_intent_binding",
+            side_effect=AssertionError("settled replay revalidated mutable topology"),
+        ):
+            replay = dispatch_prepared_mission_session_attempt(
+                store=self.store,
+                lease=self.lease,
+                adapter=self.adapter,
+                mission_bundle=self.mission,
+                session_id="session.1",
+                repo_root=REPO_ROOT,
+            )
+            reconciled = reconcile_mission_session_attempt(
+                store=self.store,
+                lease=self.lease,
+                adapter=self.adapter,
+                mission_bundle=self.mission,
+                session_id="session.1",
+                repo_root=REPO_ROOT,
+            )
+        self.assertEqual(replay.status, "settled")
+        self.assertFalse(replay.provider_launch_performed)
+        self.assertEqual(reconciled.status, "settled")
+        self.assertFalse(reconciled.provider_launch_performed)
+        self.assertEqual(self.backend.launch_calls, 1)
 
     def test_artifact_change_between_verification_and_ingestion_blocks_evidence(self) -> None:
         self.arrange_success()
@@ -258,7 +574,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             side_effect=verify_then_tamper,
         ):
             with self.assertRaises(MissionAttemptRuntimeError) as captured:
-                execute_mission_session_attempt(
+                self.prepare_and_dispatch(
                     store=self.store,
                     lease=self.lease,
                     adapter=self.adapter,
@@ -283,7 +599,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
 
     def test_unknown_result_preserves_reservations_and_never_settles(self) -> None:
         self.backend.next_launch_error = "unknown"
-        outcome = execute_mission_session_attempt(
+        outcome = self.prepare_and_dispatch(
             store=self.store,
             lease=self.lease,
             adapter=self.adapter,
@@ -294,7 +610,18 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(outcome.status, "blocked_unknown")
         snapshot = self.store.read_mission_attempt_snapshot(session_id="session.1")
-        self.assertIsNone(snapshot.attempt_reference)
+        self.assertIsNotNone(snapshot.attempt_reference)
+        self.assertEqual(
+            snapshot.result_receipts[0]["envelope"]["lifecycle"],
+            "unknown",
+        )
+        self.assertEqual(
+            snapshot.result_receipts[0]["envelope"][
+                "termination_observation"
+            ]["termination_class"],
+            "unknown_effect",
+        )
+        self.assertFalse(snapshot.dispositions)
         self.assertIsNone(snapshot.evidence_binding)
         self.assertIsNone(snapshot.settlement)
         recovery = derive_mission_attempt_recovery_readback(
@@ -324,7 +651,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             side_effect=InjectedCrash(),
         ) as blocked_settlement:
             with self.assertRaises(InjectedCrash):
-                execute_mission_session_attempt(
+                self.prepare_and_dispatch(
                     store=self.store,
                     lease=self.lease,
                     adapter=self.adapter,
@@ -398,7 +725,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
 
         crashing = self.make_adapter(failure_injector=crash)
         with self.assertRaises(InjectedCrash):
-            execute_mission_session_attempt(
+            self.prepare_and_dispatch(
                 store=self.store,
                 lease=self.lease,
                 adapter=crashing,
@@ -444,7 +771,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             side_effect=commit_then_crash,
         ):
             with self.assertRaises(InjectedCrash):
-                execute_mission_session_attempt(
+                self.prepare_and_dispatch(
                     store=self.store,
                     lease=self.lease,
                     adapter=self.adapter,
@@ -482,8 +809,10 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
     def test_pre_binding_crash_gap_reconstructs_prepared_without_dispatch(self) -> None:
         intent = build_mission_session_execution_intent(
             self.mission,
+            store=self.store,
             session_id="session.1",
             configuration=self.configuration,
+            adapter=self.adapter,
             repo_root=REPO_ROOT,
         )
         self.store.persist_session_execution_intent(
@@ -520,8 +849,10 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
     def test_intent_only_restart_prepares_once_without_dispatch(self) -> None:
         intent = build_mission_session_execution_intent(
             self.mission,
+            store=self.store,
             session_id="session.1",
             configuration=self.configuration,
+            adapter=self.adapter,
             repo_root=REPO_ROOT,
         )
         self.store.persist_session_execution_intent(
@@ -569,8 +900,10 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         custom_fence_id = "fence.caller-selected"
         intent = build_mission_session_execution_intent(
             self.mission,
+            store=self.store,
             session_id="session.1",
             configuration=self.configuration,
+            adapter=self.adapter,
             repo_root=REPO_ROOT,
             provider_fence_id=custom_fence_id,
         )
@@ -606,11 +939,11 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             session_id="session.1"
         )
         self.assertEqual(
-            prepared_snapshot.prepared_binding["fence_id"],
+            prepared_snapshot.prepared_binding.fence_id,
             fence.fence_id,
         )
         self.assertEqual(
-            prepared_snapshot.prepared_binding["fence_digest"],
+            prepared_snapshot.prepared_binding.fence_digest,
             fence.binding_digest,
         )
 
@@ -627,9 +960,9 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         self.assertFalse(settled.provider_launch_performed)
         self.assertEqual(self.backend.launch_calls, 1)
         snapshot = self.store.read_mission_attempt_snapshot(session_id="session.1")
-        self.assertEqual(snapshot.prepared_binding["fence_id"], fence.fence_id)
+        self.assertEqual(snapshot.prepared_binding.fence_id, fence.fence_id)
         self.assertEqual(
-            snapshot.prepared_binding["fence_digest"],
+            snapshot.prepared_binding.fence_digest,
             fence.binding_digest,
         )
         self.assertEqual(
@@ -647,8 +980,10 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         custom_fence_id = "fence.caller-selected-before-crash"
         expected_intent = build_mission_session_execution_intent(
             self.mission,
+            store=self.store,
             session_id="session.1",
             configuration=self.configuration,
+            adapter=self.adapter,
             repo_root=REPO_ROOT,
             provider_fence_id=custom_fence_id,
         )
@@ -668,7 +1003,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             side_effect=persist_then_crash,
         ):
             with self.assertRaises(InjectedCrash):
-                execute_mission_session_attempt(
+                self.prepare_and_dispatch(
                     store=self.store,
                     lease=self.lease,
                     adapter=self.adapter,
@@ -709,9 +1044,9 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         self.assertEqual(self.backend.launch_calls, 0)
         self.assertEqual(len(self.journal.list_attempts()), 1)
         prepared = self.store.read_mission_attempt_snapshot(session_id="session.1")
-        self.assertEqual(prepared.prepared_binding["fence_id"], custom_fence_id)
+        self.assertEqual(prepared.prepared_binding.fence_id, custom_fence_id)
         self.assertEqual(
-            prepared.prepared_binding["fence_digest"],
+            prepared.prepared_binding.fence_digest,
             expected_fence.binding_digest,
         )
 
@@ -728,7 +1063,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         self.assertFalse(settled.provider_launch_performed)
         self.assertEqual(self.backend.launch_calls, 1)
         snapshot = self.store.read_mission_attempt_snapshot(session_id="session.1")
-        self.assertEqual(snapshot.prepared_binding["fence_id"], custom_fence_id)
+        self.assertEqual(snapshot.prepared_binding.fence_id, custom_fence_id)
         self.assertEqual(
             snapshot.result_receipts[0]["envelope"]["provider_fence_id"],
             custom_fence_id,
@@ -742,8 +1077,10 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
     def test_fresh_prepare_fence_mismatch_blocks_before_dispatch(self) -> None:
         intent = build_mission_session_execution_intent(
             self.mission,
+            store=self.store,
             session_id="session.1",
             configuration=self.configuration,
+            adapter=self.adapter,
             repo_root=REPO_ROOT,
         )
         actual_fence = workstation_execution_fence(
@@ -766,7 +1103,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             side_effect=prepare_under_other_fence,
         ):
             with self.assertRaises(MissionAttemptRuntimeError) as captured:
-                execute_mission_session_attempt(
+                self.prepare_and_dispatch(
                     store=self.store,
                     lease=self.lease,
                     adapter=self.adapter,
@@ -802,7 +1139,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
 
         with patch.object(self.adapter, "dispatch", side_effect=false_terminal):
             with self.assertRaises(MissionAttemptRuntimeError) as captured:
-                execute_mission_session_attempt(
+                self.prepare_and_dispatch(
                     store=self.store,
                     lease=self.lease,
                     adapter=self.adapter,
@@ -820,7 +1157,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         self.assertFalse(snapshot.result_receipts)
         self.assertIsNone(snapshot.evidence_binding)
         self.assertIsNone(snapshot.settlement)
-        journal_record = self.journal.get_attempt(snapshot.prepared_binding["attempt_id"])
+        journal_record = self.journal.get_attempt(snapshot.prepared_binding.attempt_id)
         self.assertEqual(journal_record.state, AttemptState.LAUNCH_REQUESTED)
         self.assertEqual(self.backend.launch_calls, 0)
 
@@ -836,7 +1173,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
 
         with patch.object(self.adapter, "dispatch", side_effect=stale_after_terminal):
             with self.assertRaises(MissionAttemptRuntimeError) as captured:
-                execute_mission_session_attempt(
+                self.prepare_and_dispatch(
                     store=self.store,
                     lease=self.lease,
                     adapter=self.adapter,
@@ -854,7 +1191,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         self.assertIsNone(before.evidence_binding)
         self.assertIsNone(before.settlement)
         self.assertEqual(
-            self.journal.get_attempt(before.prepared_binding["attempt_id"]).state,
+            self.journal.get_attempt(before.prepared_binding.attempt_id).state,
             AttemptState.SUCCEEDED,
         )
 
@@ -877,7 +1214,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             side_effect=InjectedCrash(),
         ):
             with self.assertRaises(InjectedCrash):
-                execute_mission_session_attempt(
+                self.prepare_and_dispatch(
                     store=self.store,
                     lease=self.lease,
                     adapter=self.adapter,
@@ -893,11 +1230,21 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             snapshot.intent["envelope"],
             repo_root=REPO_ROOT,
         )
+        self.assertTrue(intent_validation.ok, intent_validation.failure)
+        self.assertIsNotNone(snapshot.prepared_binding)
+        termination_observation = (
+            self.adapter.issue_attempt_termination_observation(
+                snapshot.prepared_binding.attempt_id
+            )
+        )
         result_validation = validate_attempt_result_envelope(
             snapshot.result_receipts[-1]["envelope"],
             repo_root=REPO_ROOT,
             intent=intent_validation.value,
+            termination_observation=termination_observation,
+            attempt_adapter=self.adapter,
         )
+        self.assertTrue(result_validation.ok, result_validation.failure)
         intent = intent_validation.value
         result = result_validation.value
         forged = AttemptEvidenceBinding(
@@ -911,32 +1258,32 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             closure_id=f"closure.attempt.{result.document['attempt_id']}",
             closure_digest="f" * 64,
         )
-        bound = append_workstation_attempt_reference(self.mission, intent, result)
         reservation_ids = tuple(
-            sorted(item["reservation_id"] for item in self.mission.document["reservations"])
-        )
-        settled = settle_session_once(
-            bound.value,
-            intent,
-            result,
-            settlement_id=f"settlement.{result.document['attempt_id']}",
-            reservation_ids=reservation_ids,
+            sorted(
+                item["reservation_id"]
+                for item in self.mission.document["reservations"]
+                if item["session_id"] == intent.document["session_id"]
+            )
         )
         transition = issue_attempt_settlement_transition(
             self.mission,
-            settled.value,
+            None,
             intent,
             result,
             evidence_binding=forged,
             settlement_id=f"settlement.{result.document['attempt_id']}",
             reservation_ids=reservation_ids,
+            prepared_binding=snapshot.prepared_binding,
+            termination_observation=termination_observation,
+            attempt_adapter=self.adapter,
         )
+        self.assertTrue(transition.ok, transition.failure)
         writes = []
         for kind, collection, identity_key in (
             (IdentityKind.MISSION, "missions", "mission_id"),
             (IdentityKind.SESSION, "sessions", "session_id"),
         ):
-            for record in settled.value.document[collection]:
+            for record in transition.value.after_mission.document[collection]:
                 object_id = TypedWorkspaceId(kind, record[identity_key])
                 head = self.store.get_head(object_id)
                 writes.append(
@@ -964,7 +1311,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             side_effect=InjectedCrash(),
         ):
             with self.assertRaises(InjectedCrash):
-                execute_mission_session_attempt(
+                self.prepare_and_dispatch(
                     store=self.store,
                     lease=self.lease,
                     adapter=self.adapter,

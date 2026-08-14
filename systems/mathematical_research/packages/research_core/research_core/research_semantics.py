@@ -28,8 +28,9 @@ class SessionFunction(str, Enum):
     RECOMBINATION = "recombination"
     SYNTHESIS = "synthesis"
     STRATEGY_WORK = "strategy_work"
-    ADMISSION_PREPARATION = "admission_preparation"
-    VALIDATION = "validation"
+    ADMISSION_CASE = "admission_case"
+    ADMISSION_REVIEW = "admission_review"
+    ADMISSION_DECISION = "admission_decision"
     CALIBRATION = "calibration"
 
 
