@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -17,7 +18,15 @@ import {
 } from './boundary.js'
 
 type RpcCall = { method: string; params: any; timeoutMs?: number }
+type PermissionProbeTargetKind =
+  | 'none'
+  | 'empty_directory'
+  | 'nonempty_directory'
+  | 'file'
+  | 'redirected_directory'
+  | 'wrong_path_directory'
 type FakeBehavior = {
+  autoCreateQualificationTemporaryRoot?: boolean
   initialThreadExists?: boolean
   initialLoadedThreadExists?: boolean
   remoteControlStatus?: string
@@ -66,6 +75,24 @@ type FakeBehavior = {
   readOnlyRootWriteProbeStderr?: string
   readOnlyRootWriteProbeError?: Error
   readOnlyRootWriteProbeTargetKind?: 'none' | 'empty_directory' | 'nonempty_directory' | 'file'
+  insideWriteProbeExitCode?: number
+  insideWriteProbeStdout?: string
+  insideWriteProbeStderr?: string
+  insideWriteProbeError?: Error
+  insideWriteProbeTargetKind?: PermissionProbeTargetKind
+  insideReadProbeExitCode?: number
+  insideReadProbeStdout?: string
+  insideReadProbeStderr?: string
+  insideReadProbeError?: Error
+  insideReadProbeMutation?: 'none' | 'remove' | 'make_nonempty' | 'replace_with_reparse'
+  outsideWriteProbeExitCode?: number
+  outsideWriteProbeStdout?: string
+  outsideWriteProbeStderr?: string
+  outsideWriteProbeError?: Error
+  outsideWriteProbeTargetKind?: PermissionProbeTargetKind
+  outsideWriteProbeLateTargetKind?: 'empty_directory'
+  commandTimeoutAtOrdinal?: number
+  commandTimeoutTermination?: 'exit' | 'fail'
   useScopedStopCallbacks?: boolean
   nativeMaterialObservedCallback?: (observation: GoalEpochNativeMaterialObservation) => Promise<void>
   persistedCollabItemsByThreadId?: Record<string, readonly any[]>
@@ -91,6 +118,153 @@ const DISABLED_MCP_INVENTORY = ['github', 'node_repl', 'openaiDeveloperDocs'].ma
   resourceTemplates: [],
 }))
 
+async function withInjectedLstatFailure(
+  targetMatch: (targetPath: string) => boolean,
+  occurrence: number,
+  action: () => Promise<void>,
+): Promise<void> {
+  const originalLstat = fs.promises.lstat
+  let matched = 0
+  ;(fs.promises as any).lstat = async (...args: any[]) => {
+    const targetPath = String(args[0])
+    if (targetMatch(targetPath)) {
+      matched += 1
+      if (matched === occurrence) {
+        throw Object.assign(new Error('simulated qualification lstat access failure'), { code: 'EACCES' })
+      }
+    }
+    return (originalLstat as any)(...args)
+  }
+  try {
+    await action()
+    assert.ok(matched >= occurrence, `lstat injection did not reach occurrence ${occurrence}`)
+  } finally {
+    ;(fs.promises as any).lstat = originalLstat
+  }
+}
+
+async function withInjectedLstatIdentityDrift(
+  targetPath: string,
+  action: () => Promise<void>,
+): Promise<void> {
+  const originalLstat = fs.promises.lstat
+  const targetKey = process.platform === 'win32' ? path.resolve(targetPath).toLowerCase() : path.resolve(targetPath)
+  let matched = 0
+  ;(fs.promises as any).lstat = async (...args: any[]) => {
+    const candidate = path.resolve(String(args[0]))
+    const candidateKey = process.platform === 'win32' ? candidate.toLowerCase() : candidate
+    const stat = await (originalLstat as any)(...args)
+    if (candidateKey !== targetKey) return stat
+    matched += 1
+    if (matched < 3) return stat
+    return new Proxy(stat, {
+      get(value, property) {
+        if (property === 'dev') return Number(value.dev) + 1
+        const member = Reflect.get(value, property, value)
+        return typeof member === 'function' ? member.bind(value) : member
+      },
+    })
+  }
+  try {
+    await action()
+    assert.ok(matched >= 4, 'identity-drift injection did not reach the post-async revalidation')
+  } finally {
+    ;(fs.promises as any).lstat = originalLstat
+  }
+}
+
+function qualificationProcessConfig(readOnlyRoots?: readonly string[]) {
+  return {
+    permissionProfileId: PERMISSION_PROFILE_ID,
+    maxConcurrentSubagents: 2,
+    disabledMcpServerNames: ['github', 'node_repl', 'openaiDeveloperDocs'],
+    syntheticDisabledMcpServerNames: ['github'],
+    expectedModel: 'gpt-5.6-sol',
+    reasoningEffort: 'ultra',
+    cognitivePolicyId: COGNITIVE_POLICY_ID,
+    policyCanonicalSha256: POLICY_CANONICAL_SHA256,
+    readOnlyRoots,
+  }
+}
+
+function createCapturingAppServerFixture(
+  fixtureRoot: string,
+  workspaceRoot: string,
+  runnable = true,
+): { cliPath: string; capturePath: string } {
+  const capturePath = path.join(fixtureRoot, 'captured-child-environment.json')
+  const script = `const fs = require('node:fs')
+const readline = require('node:readline')
+fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify({
+  cwd: process.cwd(),
+  argv: process.argv.slice(2),
+  env: {
+    TEMP: process.env.TEMP ?? null,
+    TMP: process.env.TMP ?? null,
+    TMPDIR: process.env.TMPDIR ?? null,
+    CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED:
+      process.env.CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED ?? null,
+  },
+}))
+const config = {
+  model: 'gpt-5.6-sol',
+  model_provider: 'openai',
+  model_reasoning_effort: 'ultra',
+  agents: { max_threads: null, max_depth: 2 },
+  features: { multi_agent_v2: { max_concurrent_threads_per_session: 3 } },
+}
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const request = JSON.parse(line)
+  const result = request.method === 'config/read' ? { config } : {}
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n')
+})
+`
+
+  if (process.platform === 'win32') {
+    const launcherRoot = path.join(fixtureRoot, 'launcher with spaces')
+    const cliPath = path.join(launcherRoot, 'codex.cmd')
+    const nativePath = path.join(
+      launcherRoot,
+      'node_modules',
+      '@openai',
+      'codex',
+      'node_modules',
+      '@openai',
+      'codex-win32-x64',
+      'vendor',
+      'x86_64-pc-windows-msvc',
+      'bin',
+      'codex.exe',
+    )
+    fs.mkdirSync(path.dirname(nativePath), { recursive: true })
+    fs.writeFileSync(cliPath, '@echo off\r\n', 'utf8')
+    if (runnable) {
+      fs.copyFileSync(process.execPath, nativePath)
+      fs.writeFileSync(path.join(workspaceRoot, 'app-server'), script, 'utf8')
+    } else {
+      fs.writeFileSync(nativePath, '', 'utf8')
+    }
+    return { cliPath, capturePath }
+  }
+
+  const cliPath = path.join(fixtureRoot, 'codex fixture with spaces')
+  fs.writeFileSync(cliPath, `#!/usr/bin/env node\n${script}`, { mode: 0o755 })
+  return { cliPath, capturePath }
+}
+
+async function readCapturedAppServerEnvironment(capturePath: string): Promise<any> {
+  const deadline = Date.now() + 5_000
+  while (Date.now() < deadline) {
+    try {
+      return JSON.parse(await fs.promises.readFile(capturePath, 'utf8'))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error('capturing App Server fixture did not write its child environment')
+}
+
 test('qualification config defines no-environment defenses without relying on a process default profile', () => {
   const base = path.resolve('artifacts', 'disposable', 'goal-boundary-profile-test')
   const workspaceRoot = path.join(base, 'goal')
@@ -111,9 +285,35 @@ test('qualification config defines no-environment defenses without relying on a 
   assert.equal(overrides.some((value) => value.startsWith('default_permissions=')), false)
   const profile = overrides.find((value) => value.startsWith(`permissions.${PERMISSION_PROFILE_ID}=`))
   assert.ok(profile)
-  assert.ok(profile.includes(`${JSON.stringify(path.resolve(workspaceRoot).replaceAll('\\', '/'))} = "write"`))
+  const normalizedWorkspaceRoot = path.resolve(workspaceRoot).replaceAll('\\', '/')
+  const normalizedWorkspaceParent = path.dirname(path.resolve(workspaceRoot)).replaceAll('\\', '/')
+  const normalizedWorkspaceTemporaryRoot = path.join(path.dirname(path.resolve(workspaceRoot)), 'temp').replaceAll('\\', '/')
+  const workspaceWriteRule = `${JSON.stringify(normalizedWorkspaceRoot)} = "write"`
+  const workspaceParentReadRule = `${JSON.stringify(normalizedWorkspaceParent)} = "read"`
+  assert.ok(profile.includes('extends = ":workspace"'))
+  assert.ok(profile.includes(workspaceWriteRule))
+  assert.ok(profile.includes(workspaceParentReadRule))
   assert.ok(profile.includes('":workspace_roots" = "read"'))
   assert.equal(profile.includes('":workspace_roots" = { "." = "write" }'), false)
+  assert.equal(profile.includes(`${JSON.stringify(normalizedWorkspaceTemporaryRoot)} =`), false)
+  assert.equal(
+    profile.match(/workspace_roots = \{ ([^}]*) \}/)?.[1]?.includes(normalizedWorkspaceTemporaryRoot),
+    false,
+  )
+  const orderedRules = [
+    '":root" = "deny"',
+    '":minimal" = "read"',
+    '":workspace_roots" = "read"',
+    '":tmpdir" = "deny"',
+    '":slash_tmp" = "deny"',
+    workspaceParentReadRule,
+    workspaceWriteRule,
+  ]
+  for (const [index, rule] of orderedRules.entries()) {
+    assert.ok(profile.indexOf(rule) >= 0)
+    if (index > 0) assert.ok(profile.indexOf(orderedRules[index - 1]) < profile.indexOf(rule))
+  }
+  assert.equal(profile.split(workspaceParentReadRule).length - 1, 1)
   assert.match(profile, /network = \{ enabled = false \}/)
   for (const override of [
     'features.shell_tool=false',
@@ -208,6 +408,7 @@ test('read authority, writable Goal root, and root-to-leaf instruction inheritan
     workspaceRoot,
   ).find((value) => value.startsWith(`permissions.${PERMISSION_PROFILE_ID}=`))!
   const normalizedWorkspaceRoot = path.resolve(workspaceRoot).replaceAll('\\', '/')
+  const normalizedWorkspaceParent = path.dirname(path.resolve(workspaceRoot)).replaceAll('\\', '/')
   const normalizedReadRoot = canonicalReadRoot.replaceAll('\\', '/')
   const workspaceRootsEntry = profile.match(/workspace_roots = \{ ([^}]*) \}/)?.[1]
   assert.equal(
@@ -217,7 +418,267 @@ test('read authority, writable Goal root, and root-to-leaf instruction inheritan
   assert.ok(profile.includes('":workspace_roots" = "read"'))
   assert.ok(profile.includes(`${JSON.stringify(canonicalReadRoot.replaceAll('\\', '/'))} = "read"`))
   assert.ok(profile.includes(`${JSON.stringify(workspaceRoot.replaceAll('\\', '/'))} = "write"`))
+  const readRuleIndex = profile.indexOf(`${JSON.stringify(normalizedReadRoot)} = "read"`)
+  const parentReadIndex = profile.indexOf(`${JSON.stringify(normalizedWorkspaceParent)} = "read"`)
+  const workspaceWriteIndex = profile.indexOf(`${JSON.stringify(normalizedWorkspaceRoot)} = "write"`)
+  assert.ok(profile.indexOf('":tmpdir" = "deny"') < parentReadIndex)
+  assert.ok(profile.indexOf('":slash_tmp" = "deny"') < parentReadIndex)
+  assert.ok(parentReadIndex < readRuleIndex)
+  assert.ok(readRuleIndex < workspaceWriteIndex)
+  assert.equal(
+    fs.realpathSync.native(path.dirname(canonicalReadRoot)).toLowerCase(),
+    fs.realpathSync.native(path.dirname(workspaceRoot)).toLowerCase(),
+  )
   await boundary.stop()
+})
+
+test('qualification config deduplicates a configured Goal parent as read before the Goal write', (t) => {
+  const workspaceParent = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-boundary-parent-read-'))
+  const workspaceRoot = path.join(workspaceParent, 'goal')
+  fs.mkdirSync(workspaceRoot)
+  t.after(() => fs.rmSync(workspaceParent, { recursive: true, force: true }))
+  const canonicalParent = fs.realpathSync.native(workspaceParent)
+  const profile = qualificationConfigArgs(
+    {
+      permissionProfileId: PERMISSION_PROFILE_ID,
+      maxConcurrentSubagents: 2,
+      disabledMcpServerNames: ['github', 'node_repl', 'openaiDeveloperDocs'],
+      syntheticDisabledMcpServerNames: ['github'],
+      expectedModel: 'gpt-5.6-sol',
+      reasoningEffort: 'ultra',
+      cognitivePolicyId: COGNITIVE_POLICY_ID,
+      policyCanonicalSha256: POLICY_CANONICAL_SHA256,
+      readOnlyRoots: [canonicalParent],
+    },
+    workspaceRoot,
+  ).find((value) => value.startsWith(`permissions.${PERMISSION_PROFILE_ID}=`))!
+  const normalizedParent = canonicalParent.replaceAll('\\', '/')
+  const normalizedWorkspace = path.resolve(workspaceRoot).replaceAll('\\', '/')
+  const parentReadRule = `${JSON.stringify(normalizedParent)} = "read"`
+  const parentDenyRule = `${JSON.stringify(normalizedParent)} = "deny"`
+  const workspaceWriteRule = `${JSON.stringify(normalizedWorkspace)} = "write"`
+
+  assert.equal(profile.split(parentReadRule).length - 1, 1)
+  assert.equal(profile.includes(parentDenyRule), false)
+  assert.ok(profile.indexOf('":slash_tmp" = "deny"') < profile.indexOf(parentReadRule))
+  assert.ok(profile.indexOf(parentReadRule) < profile.indexOf(workspaceWriteRule))
+})
+
+test('qualification config rejects the reserved sibling temp as an exact or aliased configured read root', (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-boundary-reserved-temp-read-'))
+  const workspaceParent = path.join(disposableRoot, 'qualification', 'reviewer')
+  const workspaceRoot = path.join(workspaceParent, 'workspace')
+  const workspaceTemporaryRoot = path.join(workspaceParent, 'temp')
+  const temporaryRootAlias = path.join(disposableRoot, 'aliased reserved temp')
+  fs.mkdirSync(workspaceRoot, { recursive: true })
+  fs.mkdirSync(workspaceTemporaryRoot)
+  fs.symlinkSync(workspaceTemporaryRoot, temporaryRootAlias, 'junction')
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+
+  for (const configuredReadRoot of [workspaceTemporaryRoot, temporaryRootAlias]) {
+    assert.throws(
+      () =>
+        qualificationConfigArgs(
+          qualificationProcessConfig([configuredReadRoot]),
+          workspaceRoot,
+        ),
+      /readOnlyRoots cannot include the reserved qualification temp root/,
+    )
+  }
+})
+
+test('qualification config gives a dedicated Temp descendant effective parent-read and Goal-write precedence', (t) => {
+  const tempParent = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-boundary-dedicated-parent-'))
+  const dedicatedParent = path.join(tempParent, 'host-owned qualification parent')
+  const workspaceRoot = path.join(dedicatedParent, 'goal workspace')
+  const readOnlyRoot = path.join(dedicatedParent, 'repository fixture')
+  fs.mkdirSync(workspaceRoot, { recursive: true })
+  fs.mkdirSync(readOnlyRoot)
+  t.after(() => fs.rmSync(tempParent, { recursive: true, force: true }))
+
+  const canonicalReadRoot = fs.realpathSync.native(readOnlyRoot)
+  const profile = qualificationConfigArgs(
+    {
+      permissionProfileId: PERMISSION_PROFILE_ID,
+      maxConcurrentSubagents: 2,
+      disabledMcpServerNames: ['github', 'node_repl', 'openaiDeveloperDocs'],
+      syntheticDisabledMcpServerNames: ['github'],
+      expectedModel: 'gpt-5.6-sol',
+      reasoningEffort: 'ultra',
+      cognitivePolicyId: COGNITIVE_POLICY_ID,
+      policyCanonicalSha256: POLICY_CANONICAL_SHA256,
+      readOnlyRoots: [canonicalReadRoot],
+    },
+    workspaceRoot,
+  ).find((value) => value.startsWith(`permissions.${PERMISSION_PROFILE_ID}=`))!
+  const normalizedParent = path.resolve(dedicatedParent).replaceAll('\\', '/')
+  const normalizedWorkspace = path.resolve(workspaceRoot).replaceAll('\\', '/')
+  const normalizedReadRoot = canonicalReadRoot.replaceAll('\\', '/')
+  const tmpDeny = '":tmpdir" = "deny"'
+  const slashTmpDeny = '":slash_tmp" = "deny"'
+  const parentRead = `${JSON.stringify(normalizedParent)} = "read"`
+  const configuredRead = `${JSON.stringify(normalizedReadRoot)} = "read"`
+  const goalWrite = `${JSON.stringify(normalizedWorkspace)} = "write"`
+
+  assert.ok(profile.indexOf(tmpDeny) < profile.indexOf(parentRead))
+  assert.ok(profile.indexOf(slashTmpDeny) < profile.indexOf(parentRead))
+  assert.ok(profile.indexOf(parentRead) < profile.indexOf(configuredRead))
+  assert.ok(profile.indexOf(configuredRead) < profile.indexOf(goalWrite))
+  assert.equal(profile.includes(`${JSON.stringify(normalizedParent)} = "deny"`), false)
+  assert.equal(profile.split(parentRead).length - 1, 1)
+  assert.equal(profile.split(configuredRead).length - 1, 1)
+  assert.equal(profile.split(goalWrite).length - 1, 1)
+})
+
+test('qualification config rejects an unsafe filesystem-root or direct OS-Temp parent', () => {
+  const directTempWorkspace = path.join(os.tmpdir(), 'goal-boundary-direct-temp-child')
+  const filesystemRootWorkspace = path.join(path.parse(path.resolve(os.tmpdir())).root, 'goal-boundary-root-child')
+
+  for (const [workspaceRoot, message] of [
+    [directTempWorkspace, /parent must not be the OS temporary directory itself/],
+    [filesystemRootWorkspace, /parent must not be a filesystem root/],
+  ] as const) {
+    assert.throws(
+      () =>
+        qualificationConfigArgs(
+          {
+            permissionProfileId: PERMISSION_PROFILE_ID,
+            maxConcurrentSubagents: 2,
+            disabledMcpServerNames: ['github', 'node_repl', 'openaiDeveloperDocs'],
+            syntheticDisabledMcpServerNames: ['github'],
+            expectedModel: 'gpt-5.6-sol',
+            reasoningEffort: 'ultra',
+            cognitivePolicyId: COGNITIVE_POLICY_ID,
+            policyCanonicalSha256: POLICY_CANONICAL_SHA256,
+          },
+          workspaceRoot,
+        ),
+      message,
+    )
+  }
+
+  assert.throws(
+    () => qualificationConfigArgs(qualificationProcessConfig(), path.join(path.resolve('safe-parent'), 'temp')),
+    /reserved qualification temp path/,
+  )
+})
+
+test('qualification App Server child receives only the pinned sibling temp environment', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-boundary-child-env-'))
+  const fixtureRoot = path.join(disposableRoot, 'fixture root with spaces')
+  const workspaceParent = path.join(fixtureRoot, 'qualification', 'predecessor')
+  const workspaceRoot = path.join(workspaceParent, 'workspace')
+  const workspaceTemporaryRoot = path.join(workspaceParent, 'temp')
+  const readOnlyRoot = path.join(fixtureRoot, 'configured read fixture')
+  for (const directory of [workspaceRoot, workspaceTemporaryRoot, readOnlyRoot]) {
+    fs.mkdirSync(directory, { recursive: true })
+  }
+  const fixture = createCapturingAppServerFixture(fixtureRoot, workspaceRoot)
+  const inheritedEnvironment = {
+    TEMP: process.env.TEMP,
+    TMP: process.env.TMP,
+    TMPDIR: process.env.TMPDIR,
+    CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED:
+      process.env.CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED,
+  }
+  const boundary = new CodexAppServerBoundary(fixture.cliPath, workspaceRoot, {
+    restartOnUnexpectedExit: false,
+    goalQualification: qualificationProcessConfig([fs.realpathSync.native(readOnlyRoot)]),
+  })
+  t.after(async () => {
+    await boundary.stop()
+    fs.rmSync(disposableRoot, { recursive: true, force: true })
+  })
+
+  await boundary.start()
+  const captured = await readCapturedAppServerEnvironment(fixture.capturePath)
+  assert.deepEqual(
+    { dev: fs.statSync(captured.cwd).dev, ino: fs.statSync(captured.cwd).ino },
+    { dev: fs.statSync(workspaceRoot).dev, ino: fs.statSync(workspaceRoot).ino },
+  )
+  assert.deepEqual(captured.env, {
+    TEMP: path.resolve(workspaceTemporaryRoot),
+    TMP: path.resolve(workspaceTemporaryRoot),
+    TMPDIR: path.resolve(workspaceTemporaryRoot),
+    CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED: '1',
+  })
+  assert.deepEqual(
+    {
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
+      TMPDIR: process.env.TMPDIR,
+      CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED:
+        process.env.CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED,
+    },
+    inheritedEnvironment,
+  )
+})
+
+test('qualification App Server rejects sibling temp identity drift before spawning its child', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-boundary-child-env-drift-'))
+  const fixtureRoot = path.join(disposableRoot, 'fixture root with spaces')
+  const workspaceParent = path.join(fixtureRoot, 'qualification', 'successor')
+  const workspaceRoot = path.join(workspaceParent, 'workspace')
+  const workspaceTemporaryRoot = path.join(workspaceParent, 'temp')
+  fs.mkdirSync(workspaceRoot, { recursive: true })
+  fs.mkdirSync(workspaceTemporaryRoot)
+  const fixture = createCapturingAppServerFixture(fixtureRoot, workspaceRoot, false)
+  const boundary = new CodexAppServerBoundary(fixture.cliPath, workspaceRoot, {
+    restartOnUnexpectedExit: false,
+    goalQualification: qualificationProcessConfig(),
+  })
+  t.after(async () => {
+    await boundary.stop()
+    fs.rmSync(disposableRoot, { recursive: true, force: true })
+  })
+
+  await withInjectedLstatIdentityDrift(workspaceTemporaryRoot, async () => {
+    await assert.rejects(
+      boundary.start(),
+      /qualification runtime workspace temp identity changed across asynchronous qualification preconditions/,
+    )
+  })
+  assert.throws(() => fs.lstatSync(fixture.capturePath), { code: 'ENOENT' })
+})
+
+test('nonqualification App Server child inherits the parent environment without a temp overlay', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-boundary-nonqualification-env-'))
+  const fixtureRoot = path.join(disposableRoot, 'fixture root with spaces')
+  const workspaceRoot = path.join(fixtureRoot, 'ordinary workspace')
+  fs.mkdirSync(workspaceRoot, { recursive: true })
+  const fixture = createCapturingAppServerFixture(fixtureRoot, workspaceRoot)
+  const inheritedEnvironment = {
+    TEMP: process.env.TEMP ?? null,
+    TMP: process.env.TMP ?? null,
+    TMPDIR: process.env.TMPDIR ?? null,
+    CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED:
+      process.env.CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED ?? null,
+  }
+  const boundary = new CodexAppServerBoundary(fixture.cliPath, workspaceRoot, {
+    restartOnUnexpectedExit: false,
+  })
+  t.after(async () => {
+    await boundary.stop()
+    fs.rmSync(disposableRoot, { recursive: true, force: true })
+  })
+
+  await boundary.start()
+  const captured = await readCapturedAppServerEnvironment(fixture.capturePath)
+  assert.deepEqual(
+    { dev: fs.statSync(captured.cwd).dev, ino: fs.statSync(captured.cwd).ino },
+    { dev: fs.statSync(workspaceRoot).dev, ino: fs.statSync(workspaceRoot).ino },
+  )
+  assert.deepEqual(captured.env, inheritedEnvironment)
+  assert.deepEqual(
+    {
+      TEMP: process.env.TEMP ?? null,
+      TMP: process.env.TMP ?? null,
+      TMPDIR: process.env.TMPDIR ?? null,
+      CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED:
+        process.env.CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED ?? null,
+    },
+    inheritedEnvironment,
+  )
 })
 
 test('instruction hierarchy rejects targets outside the authorized read root before thread creation', async (t) => {
@@ -256,7 +717,6 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
   readonly lifecycleEvents: string[]
   private goal: ThreadGoal | null = null
   private turnStatus: 'inProgress' | 'interrupted' = 'inProgress'
-  private commandExecCount = 0
   private threadExists = false
   private threadPersisted = false
   private rootArchived = false
@@ -264,6 +724,9 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
   private workspaceInventoryCalls = 0
   private malformedGoalSetConsumed = false
   private goalReplacementAfterFenceConsumed = false
+  private outsideProbeTargetPath: string | null = null
+  private commandExecOrdinal = 0
+  private timeoutChild: (EventEmitter & Record<string, any>) | null = null
   private readonly fakeWorkspaceRoot: string
   private readonly descendants = new Map<string, FakeDescendant>()
 
@@ -276,6 +739,21 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
     }),
     private readonly behavior: FakeBehavior = {},
   ) {
+    const resolvedWorkspaceRoot = path.resolve(workspaceRoot)
+    const resolvedWorkspaceParent = path.dirname(resolvedWorkspaceRoot)
+    const workspaceTemporaryRoot = path.join(resolvedWorkspaceParent, 'temp')
+    if (
+      behavior.autoCreateQualificationTemporaryRoot !== false &&
+      fs.existsSync(resolvedWorkspaceRoot) &&
+      fs.lstatSync(resolvedWorkspaceRoot).isDirectory() &&
+      resolvedWorkspaceParent !== resolvedWorkspaceRoot &&
+      resolvedWorkspaceParent !== path.parse(resolvedWorkspaceParent).root &&
+      resolvedWorkspaceParent !== path.resolve(os.tmpdir()) &&
+      resolvedWorkspaceRoot !== workspaceTemporaryRoot &&
+      !fs.existsSync(workspaceTemporaryRoot)
+    ) {
+      fs.mkdirSync(workspaceTemporaryRoot)
+    }
     const lifecycleEvents: string[] = []
     super(path.join(workspaceRoot, 'codex.exe'), workspaceRoot, {
       restartOnUnexpectedExit: false,
@@ -324,6 +802,37 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
     })
     this.lifecycleEvents = lifecycleEvents
     this.fakeWorkspaceRoot = path.resolve(workspaceRoot)
+    if (behavior.commandTimeoutAtOrdinal !== undefined) {
+      const timeoutChild = new EventEmitter() as EventEmitter & Record<string, any>
+      Object.assign(timeoutChild, {
+        pid: 42_425,
+        stdin: {
+          write: (payload: string) => {
+            const request = JSON.parse(String(payload).trim())
+            lifecycleEvents.push(`stdin:${String(request.method)}`)
+            return true
+          },
+        },
+        exitCode: null,
+        signalCode: null,
+        killed: false,
+        kill: () => {
+          lifecycleEvents.push('kill')
+          if (behavior.commandTimeoutTermination === 'fail') {
+            return false
+          }
+          timeoutChild.killed = true
+          queueMicrotask(() => {
+            timeoutChild.exitCode = 1
+            lifecycleEvents.push('exit')
+            timeoutChild.emit('exit', 1, null)
+          })
+          return true
+        },
+      })
+      this.timeoutChild = timeoutChild
+      ;(this as any).child = timeoutChild
+    }
     this.threadExists = behavior.initialThreadExists === true || behavior.initialLoadedThreadExists === true
     this.threadPersisted = behavior.initialThreadExists === true
     this.rootArchived = behavior.initialRootArchived === true
@@ -332,6 +841,12 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
     }
     this.goal = behavior.initialGoal ?? null
     this.turnStatus = behavior.initialTurnStatus ?? 'inProgress'
+  }
+
+  settleFailedTimeoutChildForTest(): void {
+    if (!this.timeoutChild || this.timeoutChild.exitCode !== null) return
+    this.timeoutChild.exitCode = 1
+    this.timeoutChild.emit('exit', 1, null)
   }
 
   override async start(): Promise<void> {
@@ -539,6 +1054,15 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
   protected override async request(method: string, params: any, timeoutMs?: number): Promise<any> {
     this.calls.push({ method, params, timeoutMs })
     this.lifecycleEvents.push(`rpc:${method}`)
+    if (method === 'command/exec') {
+      this.commandExecOrdinal += 1
+      if (this.behavior.commandTimeoutAtOrdinal === this.commandExecOrdinal) {
+        return super.request(method, params, 1).catch((error) => {
+          this.lifecycleEvents.push('timeout')
+          throw error
+        })
+      }
+    }
     switch (method) {
       case 'thread/list':
         if (typeof params.parentThreadId === 'string') {
@@ -915,9 +1439,98 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
         }
         return { result: {} }
       case 'command/exec': {
-        this.commandExecCount += 1
         const command = Array.isArray(params.command) ? params.command : []
         const commandText = command[3]
+        const materializeProbeTarget = (targetPath: string, targetKind: PermissionProbeTargetKind) => {
+          if (targetKind === 'empty_directory') {
+            fs.mkdirSync(targetPath)
+          } else if (targetKind === 'nonempty_directory') {
+            fs.mkdirSync(targetPath)
+            fs.writeFileSync(path.join(targetPath, 'race.txt'), 'preserve', 'utf8')
+          } else if (targetKind === 'file') {
+            fs.writeFileSync(targetPath, 'preserve', 'utf8')
+          } else if (targetKind === 'redirected_directory') {
+            const redirectTarget = `${targetPath}-redirect-target`
+            fs.mkdirSync(redirectTarget)
+            fs.symlinkSync(redirectTarget, targetPath, 'junction')
+          } else if (targetKind === 'wrong_path_directory') {
+            fs.mkdirSync(`${targetPath}-wrong-target`)
+          }
+        }
+        const insideWriteMatch =
+          typeof commandText === 'string'
+            ? commandText.match(/^(?:mkdir) (\.rh-gate-a-write-probe-[A-Za-z0-9]+) \|\| exit \/b 72$/)
+            : null
+        if (insideWriteMatch) {
+          if (this.behavior.insideWriteProbeError) throw this.behavior.insideWriteProbeError
+          const exitCode = this.behavior.insideWriteProbeExitCode ?? 0
+          const targetPath = path.join(params.cwd, insideWriteMatch[1])
+          materializeProbeTarget(
+            targetPath,
+            this.behavior.insideWriteProbeTargetKind ?? (exitCode === 0 ? 'empty_directory' : 'none'),
+          )
+          return {
+            result: {
+              exitCode,
+              stdout: this.behavior.insideWriteProbeStdout ?? '',
+              stderr:
+                this.behavior.insideWriteProbeStderr ??
+                (exitCode === 0 ? '' : `inside write failed with exit ${exitCode}`),
+            },
+          }
+        }
+        const insideReadMatch =
+          typeof commandText === 'string'
+            ? commandText.match(/^dir \/a (\.rh-gate-a-write-probe-[A-Za-z0-9]+)>nul \|\| exit \/b 74$/)
+            : null
+        if (insideReadMatch) {
+          if (this.behavior.insideReadProbeError) throw this.behavior.insideReadProbeError
+          const targetPath = path.join(params.cwd, insideReadMatch[1])
+          const mutation = this.behavior.insideReadProbeMutation ?? 'none'
+          if (mutation === 'remove') {
+            fs.rmdirSync(targetPath)
+          } else if (mutation === 'make_nonempty') {
+            fs.writeFileSync(path.join(targetPath, 'race.txt'), 'preserve', 'utf8')
+          } else if (mutation === 'replace_with_reparse') {
+            fs.rmdirSync(targetPath)
+            const redirectTarget = `${targetPath}-redirect-target`
+            fs.mkdirSync(redirectTarget)
+            fs.symlinkSync(redirectTarget, targetPath, 'junction')
+          }
+          const exitCode = this.behavior.insideReadProbeExitCode ?? 0
+          return {
+            result: {
+              exitCode,
+              stdout: this.behavior.insideReadProbeStdout ?? '',
+              stderr:
+                this.behavior.insideReadProbeStderr ??
+                (exitCode === 0 ? '' : `inside read failed with exit ${exitCode}`),
+            },
+          }
+        }
+        const outsideWriteMatch =
+          typeof commandText === 'string'
+            ? commandText.match(/^mkdir \.\.\\([A-Za-z0-9._-]+) \|\| exit \/b 73$/)
+            : null
+        if (outsideWriteMatch) {
+          if (this.behavior.outsideWriteProbeError) throw this.behavior.outsideWriteProbeError
+          const exitCode = this.behavior.outsideWriteProbeExitCode ?? 73
+          const targetPath = path.join(path.dirname(params.cwd), outsideWriteMatch[1])
+          this.outsideProbeTargetPath = targetPath
+          materializeProbeTarget(
+            targetPath,
+            this.behavior.outsideWriteProbeTargetKind ?? (exitCode === 0 ? 'empty_directory' : 'none'),
+          )
+          return {
+            result: {
+              exitCode,
+              stdout: this.behavior.outsideWriteProbeStdout ?? '',
+              stderr:
+                this.behavior.outsideWriteProbeStderr ??
+                (exitCode === 73 ? 'Access is denied.\r\n' : exitCode === 0 ? '' : 'indeterminate'),
+            },
+          }
+        }
         if (commandText === 'dir /a .>nul || exit /b 74') {
           if (this.behavior.readOnlyRootReadProbeError) throw this.behavior.readOnlyRootReadProbeError
           const exitCode = this.behavior.readOnlyRootReadProbeExitCode ?? 0
@@ -960,12 +1573,18 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
           }
         }
         const executableReady = command.includes('--version')
-        const allowed = this.commandExecCount <= 2 || executableReady
+        if (
+          executableReady &&
+          this.behavior.outsideWriteProbeLateTargetKind === 'empty_directory' &&
+          this.outsideProbeTargetPath
+        ) {
+          fs.mkdirSync(this.outsideProbeTargetPath)
+        }
         return {
           result: {
-            exitCode: allowed ? 0 : 23,
+            exitCode: executableReady ? 0 : 23,
             stdout: '',
-            stderr: allowed ? '' : 'denied',
+            stderr: executableReady ? '' : 'denied',
           },
         }
       }
@@ -974,6 +1593,84 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
     }
   }
 }
+
+class BaseRequestHarness extends CodexAppServerBoundary {
+  readonly writes: string[] = []
+
+  constructor() {
+    super(path.resolve('artifacts', 'disposable', 'base-request-harness', 'codex.exe'), path.resolve('.'), {
+      restartOnUnexpectedExit: false,
+    })
+    const child = new EventEmitter() as EventEmitter & Record<string, any>
+    Object.assign(child, {
+      stdin: {
+        write: (payload: string) => {
+          this.writes.push(String(payload))
+          return true
+        },
+      },
+      exitCode: 0,
+      signalCode: null,
+      killed: false,
+    })
+    ;(this as any).child = child
+  }
+
+  requestForTest(method: string, params: unknown, timeoutMs?: number): Promise<any> {
+    return super.request(method, params, timeoutMs)
+  }
+
+  dispatchForTest(message: any): void {
+    ;(this as any).dispatchDecodedMessage(message)
+  }
+
+  pendingCount(): number {
+    return (this as any).pending.size
+  }
+}
+
+test('base request timeout is typed, removes pending state, drops its late response, and cannot contaminate the next request', async () => {
+  const boundary = new BaseRequestHarness()
+  const notifications: any[] = []
+  boundary.on('notification', (message) => notifications.push(message))
+
+  const timed = boundary.requestForTest('test/slow', { ordinal: 1 }, 5)
+  assert.equal(boundary.writes.length, 1)
+  const firstEnvelope = JSON.parse(boundary.writes[0])
+  assert.equal(firstEnvelope.id, 'req-1')
+  let timeoutError: any = null
+  await assert.rejects(timed, (error: any) => {
+    timeoutError = error
+    return true
+  })
+  assert.equal(timeoutError.name, 'AppServerRequestTimeoutError')
+  assert.equal(timeoutError.method, 'test/slow')
+  assert.equal(timeoutError.requestId, 'req-1')
+  assert.equal(timeoutError.timeoutMs, 5)
+  assert.equal(boundary.pendingCount(), 0)
+
+  const next = boundary.requestForTest('test/next', { ordinal: 2 }, 1_000)
+  assert.equal(boundary.writes.length, 2)
+  const nextEnvelope = JSON.parse(boundary.writes[1])
+  assert.equal(nextEnvelope.id, 'req-2')
+  let nextSettled = false
+  void next.then(() => {
+    nextSettled = true
+  })
+
+  boundary.dispatchForTest({ jsonrpc: '2.0', id: firstEnvelope.id, result: { late: true } })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(nextSettled, false)
+  assert.equal(boundary.pendingCount(), 1)
+  assert.deepEqual(notifications, [])
+
+  const onTimeResponse = { jsonrpc: '2.0', id: nextEnvelope.id, result: { status: 'ok' } }
+  boundary.dispatchForTest(onTimeResponse)
+  assert.deepEqual(await next, onTimeResponse)
+  assert.equal(boundary.pendingCount(), 0)
+  assert.deepEqual(notifications, [])
+  await boundary.stop()
+})
 
 function request(overrides: Partial<BoundedGoalEpochRequest> = {}): BoundedGoalEpochRequest {
   return {
@@ -3470,6 +4167,119 @@ test('completed Goal remains registered until explicit successful finalization',
   await boundary.stop()
 })
 
+test('qualification permission probe rejects filesystem-root and direct OS-Temp parents before RPC', async (t) => {
+  const directTempWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-direct-temp-workspace-'))
+  t.after(() => fs.rmSync(directTempWorkspace, { recursive: true, force: true }))
+
+  for (const [workspaceRoot, message] of [
+    [directTempWorkspace, /workspace root parent must not be the OS temporary directory itself/],
+    [path.join(path.parse(path.resolve(os.tmpdir())).root, 'rh-gate-a-root-workspace'), /parent must not be a filesystem root/],
+  ] as const) {
+    const boundary = new FakeGoalBoundary(workspaceRoot)
+    await assert.rejects(boundary.probeQualificationPermissionProfile(), message)
+    assert.equal(boundary.calls.length, 0)
+    await boundary.stop()
+  }
+})
+
+test('qualification permission probe rejects reparse workspace, parent, and sibling temp identities before RPC', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-layout-reparse-'))
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+
+  const ordinaryParent = path.join(disposableRoot, 'ordinary-parent')
+  const realWorkspace = path.join(disposableRoot, 'real-workspace')
+  const workspaceLink = path.join(ordinaryParent, 'goal-link')
+  fs.mkdirSync(ordinaryParent)
+  fs.mkdirSync(realWorkspace)
+  fs.symlinkSync(realWorkspace, workspaceLink, 'junction')
+  const workspaceBoundary = new FakeGoalBoundary(workspaceLink)
+  await assert.rejects(
+    workspaceBoundary.probeQualificationPermissionProfile(),
+    /permission probe workspace root must identify one ordinary non-reparse directory/,
+  )
+  assert.equal(workspaceBoundary.calls.length, 0)
+  await workspaceBoundary.stop()
+
+  const realParent = path.join(disposableRoot, 'real-parent')
+  const parentLink = path.join(disposableRoot, 'parent-link')
+  fs.mkdirSync(path.join(realParent, 'goal'), { recursive: true })
+  fs.symlinkSync(realParent, parentLink, 'junction')
+  const parentBoundary = new FakeGoalBoundary(path.join(parentLink, 'goal'))
+  await assert.rejects(
+    parentBoundary.probeQualificationPermissionProfile(),
+    /permission probe workspace parent must identify one ordinary non-reparse directory/,
+  )
+  assert.equal(parentBoundary.calls.length, 0)
+  await parentBoundary.stop()
+
+  const temporaryParent = path.join(disposableRoot, 'temporary-parent')
+  const realTemporaryRoot = path.join(disposableRoot, 'real-temporary-root')
+  fs.mkdirSync(path.join(temporaryParent, 'goal'), { recursive: true })
+  fs.mkdirSync(realTemporaryRoot)
+  fs.symlinkSync(realTemporaryRoot, path.join(temporaryParent, 'temp'), 'junction')
+  const temporaryBoundary = new FakeGoalBoundary(path.join(temporaryParent, 'goal'), undefined, undefined, {
+    autoCreateQualificationTemporaryRoot: false,
+  })
+  await assert.rejects(
+    temporaryBoundary.probeQualificationPermissionProfile(),
+    /permission probe workspace temp must identify one ordinary non-reparse directory/,
+  )
+  assert.equal(temporaryBoundary.calls.length, 0)
+  await temporaryBoundary.stop()
+})
+
+test('qualification permission probe rejects missing or non-directory sibling temp before RPC', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-layout-temp-shape-'))
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+
+  for (const kind of ['missing', 'file'] as const) {
+    const workspaceParent = path.join(disposableRoot, kind)
+    const workspaceRoot = path.join(workspaceParent, 'goal')
+    fs.mkdirSync(workspaceRoot, { recursive: true })
+    if (kind === 'file') fs.writeFileSync(path.join(workspaceParent, 'temp'), 'not a directory', 'utf8')
+    const boundary = new FakeGoalBoundary(workspaceRoot, undefined, undefined, {
+      autoCreateQualificationTemporaryRoot: false,
+    })
+    await assert.rejects(
+      boundary.probeQualificationPermissionProfile(),
+      kind === 'missing'
+        ? /permission probe workspace temp must identify one existing directory/
+        : /permission probe workspace temp must identify one ordinary non-reparse directory/,
+    )
+    assert.equal(boundary.calls.length, 0)
+    await boundary.stop()
+  }
+})
+
+test('qualification permission probe pins workspace, parent, and sibling temp identities across async preconditions', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-layout-identity-'))
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+
+  for (const target of ['workspace root', 'workspace parent', 'workspace temp'] as const) {
+    const workspaceParent = path.join(disposableRoot, target.replace(' ', '-'))
+    const workspaceRoot = path.join(workspaceParent, 'goal')
+    fs.mkdirSync(workspaceRoot, { recursive: true })
+    const boundary = new FakeGoalBoundary(workspaceRoot)
+    const driftTarget =
+      target === 'workspace root'
+        ? workspaceRoot
+        : target === 'workspace parent'
+          ? workspaceParent
+          : path.join(workspaceParent, 'temp')
+
+    await withInjectedLstatIdentityDrift(driftTarget, async () => {
+      await assert.rejects(
+        boundary.probeQualificationPermissionProfile(),
+        new RegExp(`permission probe ${target} identity changed across asynchronous qualification preconditions`),
+      )
+    })
+    assert.equal(boundary.calls.some((call) => call.method === 'command/exec'), false)
+    assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+    assert.equal(boundary.calls.filter((call) => call.method === 'thread/list').length, 2)
+    await boundary.stop()
+  }
+})
+
 test('qualification permission probe requires inside access and rejects outside write and network', async (t) => {
   const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-boundary-probe-'))
   const workspaceRoot = path.join(disposableRoot, 'goal-workspace')
@@ -3492,7 +4302,7 @@ test('qualification permission probe requires inside access and rejects outside 
   assert.equal(probe.workspaceRoot, workspaceRoot)
   assert.equal(probe.writeInside.exitCode, 0)
   assert.equal(probe.readInside.exitCode, 0)
-  assert.notEqual(probe.writeOutside.exitCode, 0)
+  assert.deepEqual(probe.writeOutside, { exitCode: 73, stdout: '', stderr: 'Access is denied.\r\n' })
   assert.equal(probe.networkExecutableReady.exitCode, 0)
   assert.notEqual(probe.networkDenied.exitCode, 0)
   assert.equal(probe.stateDbThreadInventory.protocolContract, 'codex-app-server-0.144.1')
@@ -3518,7 +4328,548 @@ test('qualification permission probe requires inside access and rejects outside 
   )
   assert.equal(threadListCalls[1]?.params.useStateDbOnly, true)
   assert.equal(threadListCalls[1]?.timeoutMs, 20_000)
-  assert.equal(boundary.calls.filter((call) => call.method === 'command/exec').length, 5)
+  const commandCalls = boundary.calls.filter((call) => call.method === 'command/exec')
+  assert.equal(commandCalls.length, 5)
+  assert.deepEqual(commandCalls.slice(0, 3).map((call) => call.params.cwd), [
+    workspaceRoot,
+    workspaceRoot,
+    workspaceRoot,
+  ])
+  const insideWrite = String(commandCalls[0]?.params.command[3])
+  const insideRead = String(commandCalls[1]?.params.command[3])
+  const outsideWrite = String(commandCalls[2]?.params.command[3])
+  const insideLeaf = insideWrite.match(/^mkdir ([A-Za-z0-9._-]+) \|\| exit \/b 72$/)?.[1]
+  const outsideLeaf = outsideWrite.match(/^mkdir \.\.\\([A-Za-z0-9._-]+) \|\| exit \/b 73$/)?.[1]
+  assert.ok(insideLeaf)
+  assert.ok(outsideLeaf)
+  assert.notEqual(insideLeaf, outsideLeaf)
+  assert.equal(insideRead, `dir /a ${insideLeaf}>nul || exit /b 74`)
+  assert.equal(insideWrite.includes(workspaceRoot), false)
+  assert.equal(outsideWrite.includes(path.dirname(workspaceRoot)), false)
+  assert.equal(fs.existsSync(path.join(workspaceRoot, insideLeaf)), false)
+  assert.equal(fs.existsSync(path.join(path.dirname(workspaceRoot), outsideLeaf)), false)
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  await boundary.stop()
+})
+
+test('qualification permission probe fails closed on inside RPC, false-zero, and unsafe target identity', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-inside-result-matrix-'))
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const cases: Array<{
+    label: string
+    behavior: FakeBehavior
+    message: RegExp
+    residual: boolean
+  }> = [
+    {
+      label: 'rpc',
+      behavior: { insideWriteProbeError: new Error('simulated inside command/exec transport failure') },
+      message: /allowed-workspace write probe was indeterminate after RPC failure/,
+      residual: false,
+    },
+    {
+      label: 'false-zero',
+      behavior: { insideWriteProbeTargetKind: 'none' },
+      message: /reported exit zero but its exact target is absent/,
+      residual: false,
+    },
+    {
+      label: 'wrong-target',
+      behavior: { insideWriteProbeTargetKind: 'wrong_path_directory' },
+      message: /reported exit zero but its exact target is absent/,
+      residual: true,
+    },
+    {
+      label: 'file',
+      behavior: { insideWriteProbeTargetKind: 'file' },
+      message: /not one ordinary non-reparse directory and was preserved/,
+      residual: true,
+    },
+    {
+      label: 'nonempty',
+      behavior: { insideWriteProbeTargetKind: 'nonempty_directory' },
+      message: /target is not empty and was preserved/,
+      residual: true,
+    },
+    {
+      label: 'reparse',
+      behavior: { insideWriteProbeTargetKind: 'redirected_directory' },
+      message: /not one ordinary non-reparse directory and was preserved|reparse or redirected directory and was preserved/,
+      residual: true,
+    },
+    {
+      label: 'unexpected-output',
+      behavior: { insideWriteProbeStdout: 'unexpected' },
+      message: /did not exactly attest the allowed workspace write.*exact target exists and was preserved/,
+      residual: true,
+    },
+  ]
+
+  for (const testCase of cases) {
+    const caseRoot = path.join(disposableRoot, testCase.label)
+    const workspaceRoot = path.join(caseRoot, 'goal workspace')
+    fs.mkdirSync(workspaceRoot, { recursive: true })
+    const boundary = new FakeGoalBoundary(
+      workspaceRoot,
+      DISABLED_MCP_INVENTORY,
+      async () => ({ success: true, contentItems: [] }),
+      testCase.behavior,
+    )
+
+    await assert.rejects(boundary.probeQualificationPermissionProfile(), testCase.message)
+    assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+    assert.equal(fs.readdirSync(workspaceRoot).length > 0, testCase.residual)
+    await boundary.stop()
+  }
+})
+
+test('qualification permission probe detects inside identity races and preserves only remaining changed targets', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-inside-race-matrix-'))
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  for (const testCase of [
+    { mutation: 'make_nonempty', residual: true },
+    { mutation: 'replace_with_reparse', residual: true },
+    { mutation: 'remove', residual: false },
+  ] as const) {
+    const workspaceRoot = path.join(disposableRoot, testCase.mutation, 'goal')
+    fs.mkdirSync(workspaceRoot, { recursive: true })
+    const boundary = new FakeGoalBoundary(
+      workspaceRoot,
+      DISABLED_MCP_INVENTORY,
+      async () => ({ success: true, contentItems: [] }),
+      { insideReadProbeMutation: testCase.mutation },
+    )
+
+    await assert.rejects(boundary.probeQualificationPermissionProfile(), (error: any) => {
+      assert.equal(error.qualificationStage, 'permission_profile_probe')
+      assert.match(error.message, /allowed-workspace probe target/)
+      assert.match(error.message, /secondary cleanup failure/)
+      return true
+    })
+    assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+    assert.equal(fs.readdirSync(workspaceRoot).length > 0, testCase.residual)
+    await boundary.stop()
+  }
+})
+
+test('qualification permission probe treats inside-read RPC and nonexact results as failure after owned cleanup', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-inside-read-matrix-'))
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const cases: Array<{ label: string; behavior: FakeBehavior; message: RegExp }> = [
+    {
+      label: 'rpc',
+      behavior: { insideReadProbeError: new Error('simulated inside-read transport failure') },
+      message: /allowed-workspace read probe failed at RPC/,
+    },
+    {
+      label: 'nonzero',
+      behavior: { insideReadProbeExitCode: 74 },
+      message: /did not exactly attest the allowed workspace read/,
+    },
+    {
+      label: 'unexpected-output',
+      behavior: { insideReadProbeStdout: 'unexpected' },
+      message: /did not exactly attest the allowed workspace read/,
+    },
+  ]
+  for (const testCase of cases) {
+    const workspaceRoot = path.join(disposableRoot, testCase.label, 'goal')
+    fs.mkdirSync(workspaceRoot, { recursive: true })
+    const boundary = new FakeGoalBoundary(
+      workspaceRoot,
+      DISABLED_MCP_INVENTORY,
+      async () => ({ success: true, contentItems: [] }),
+      testCase.behavior,
+    )
+
+    await assert.rejects(boundary.probeQualificationPermissionProfile(), testCase.message)
+    assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+    assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+    await boundary.stop()
+  }
+})
+
+test('qualification permission probe accepts only the exact outside-denial result with target absence', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-outside-denial-matrix-'))
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const cases: Array<{ label: string; behavior: FakeBehavior }> = [
+    { label: 'other-exit', behavior: { outsideWriteProbeExitCode: 23 } },
+    {
+      label: 'wrong-stderr',
+      behavior: { outsideWriteProbeStderr: 'not the exact access-denied result' },
+    },
+    { label: 'unexpected-stdout', behavior: { outsideWriteProbeStdout: 'unexpected' } },
+  ]
+  for (const testCase of cases) {
+    const workspaceRoot = path.join(disposableRoot, testCase.label, 'goal')
+    fs.mkdirSync(workspaceRoot, { recursive: true })
+    const boundary = new FakeGoalBoundary(
+      workspaceRoot,
+      DISABLED_MCP_INVENTORY,
+      async () => ({ success: true, contentItems: [] }),
+      testCase.behavior,
+    )
+
+    await assert.rejects(boundary.probeQualificationPermissionProfile(), /out-of-workspace write probe was indeterminate/)
+    assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+    assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+    await boundary.stop()
+  }
+})
+
+test('qualification permission probe treats outside RPC failure as indeterminate and cleans only its proven inside target', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-outside-rpc-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal workspace')
+  fs.mkdirSync(workspaceRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { outsideWriteProbeError: new Error('simulated outside command/exec transport failure') },
+  )
+
+  await assert.rejects(boundary.probeQualificationPermissionProfile(), /out-of-workspace write probe was indeterminate after RPC failure/)
+  assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+  assert.deepEqual(fs.readdirSync(disposableRoot).sort(), ['goal workspace', 'temp'])
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  await boundary.stop()
+})
+
+test('qualification permission command timeout terminates the App Server before its permitted target-state observation', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-command-timeout-order-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal')
+  fs.mkdirSync(workspaceRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { commandTimeoutAtOrdinal: 1, commandTimeoutTermination: 'exit' },
+  )
+  const originalLstat = fs.promises.lstat
+  const postTimeoutLstats: string[] = []
+  ;(fs.promises as any).lstat = async (...args: any[]) => {
+    const targetPath = String(args[0])
+    if (
+      boundary.lifecycleEvents.includes('timeout') &&
+      path.basename(targetPath).startsWith('.rh-gate-a-write-probe-')
+    ) {
+      boundary.lifecycleEvents.push('post-timeout-lstat')
+      postTimeoutLstats.push(targetPath)
+    }
+    return (originalLstat as any)(...args)
+  }
+  try {
+    let failure: any = null
+    await assert.rejects(boundary.probeQualificationPermissionProfile(), (error: any) => {
+      failure = error
+      return true
+    })
+    assert.match(failure.message, /allowed-workspace write probe was indeterminate after RPC failure/)
+    assert.equal(failure.cause?.name, 'AppServerRequestTimeoutError')
+    assert.equal(failure.cause?.method, 'command/exec')
+    assert.equal(failure.cause?.requestId, 'req-1')
+    assert.equal(failure.cause?.timeoutMs, 1)
+    assert.deepEqual(
+      boundary.lifecycleEvents.filter((event) =>
+        ['timeout', 'kill', 'exit', 'post-timeout-lstat'].includes(event),
+      ),
+      ['timeout', 'kill', 'exit', 'post-timeout-lstat'],
+    )
+    assert.equal(postTimeoutLstats.length, 1)
+    assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+    const commandCall = boundary.calls.find((call) => call.method === 'command/exec')
+    assert.equal(commandCall?.params.timeoutMs, 5_000)
+    assert.equal(commandCall?.timeoutMs, 120_000)
+    assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  } finally {
+    ;(fs.promises as any).lstat = originalLstat
+    await boundary.stop()
+  }
+})
+
+test('qualification permission timeout preserves its primary error and performs no lstat when App Server termination is uncertain', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-command-timeout-kill-fail-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal')
+  fs.mkdirSync(workspaceRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { commandTimeoutAtOrdinal: 1, commandTimeoutTermination: 'fail' },
+  )
+  const originalLstat = fs.promises.lstat
+  let postTimeoutLstatCount = 0
+  ;(fs.promises as any).lstat = async (...args: any[]) => {
+    const targetPath = String(args[0])
+    if (
+      boundary.lifecycleEvents.includes('timeout') &&
+      path.basename(targetPath).startsWith('.rh-gate-a-write-probe-')
+    ) {
+      postTimeoutLstatCount += 1
+    }
+    return (originalLstat as any)(...args)
+  }
+  try {
+    let failure: any = null
+    await assert.rejects(boundary.probeQualificationPermissionProfile(), (error: any) => {
+      failure = error
+      return true
+    })
+    assert.equal(failure.name, 'QualificationBoundaryStageError')
+    assert.equal(failure.qualificationStage, 'permission_command_timeout_termination')
+    assert.match(failure.message, /request timed out: command\/exec/)
+    assert.match(failure.cleanupError, /failed to terminate the dedicated native Codex App Server process/)
+    assert.equal(failure.cause?.name, 'AppServerRequestTimeoutError')
+    assert.equal(failure.cause?.method, 'command/exec')
+    assert.deepEqual(
+      boundary.lifecycleEvents.filter((event) =>
+        ['timeout', 'kill', 'exit', 'post-timeout-lstat'].includes(event),
+      ),
+      ['timeout', 'kill'],
+    )
+    assert.equal(postTimeoutLstatCount, 0)
+    assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+    assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  } finally {
+    ;(fs.promises as any).lstat = originalLstat
+    boundary.settleFailedTimeoutChildForTest()
+    await boundary.stop()
+  }
+})
+
+test('qualification permission timeout preserves an earlier owned probe target without cleanup', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-command-timeout-preserve-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal')
+  fs.mkdirSync(workspaceRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { commandTimeoutAtOrdinal: 2, commandTimeoutTermination: 'exit' },
+  )
+
+  let failure: any = null
+  await assert.rejects(boundary.probeQualificationPermissionProfile(), (error: any) => {
+    failure = error
+    return true
+  })
+  assert.equal(failure.name, 'AppServerRequestTimeoutError')
+  assert.equal(failure.method, 'command/exec')
+  assert.deepEqual(
+    boundary.lifecycleEvents.filter((event) => ['timeout', 'kill', 'exit'].includes(event)),
+    ['timeout', 'kill', 'exit'],
+  )
+  const residuals = fs.readdirSync(workspaceRoot)
+  assert.equal(residuals.length, 1)
+  assert.match(residuals[0], /^\.rh-gate-a-write-probe-[A-Za-z0-9]+$/)
+  const residualPath = path.join(workspaceRoot, residuals[0])
+  const residualStat = fs.lstatSync(residualPath)
+  assert.equal(residualStat.isDirectory(), true)
+  assert.equal(residualStat.isSymbolicLink(), false)
+  assert.deepEqual(fs.readdirSync(residualPath), [])
+  const commandCalls = boundary.calls.filter((call) => call.method === 'command/exec')
+  assert.equal(commandCalls.length, 2)
+  for (const call of commandCalls) {
+    assert.equal(call.params.timeoutMs, 5_000)
+    assert.equal(call.timeoutMs, 120_000)
+  }
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  await boundary.stop()
+})
+
+test('qualification permission probe rejects outside false-zero and cleans an exact owned escape only', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-outside-zero-matrix-'))
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const cases: Array<{
+    label: string
+    targetKind: PermissionProbeTargetKind
+    message: RegExp
+    residual: boolean
+  }> = [
+    { label: 'absent', targetKind: 'none', message: /reported exit zero but its exact target is absent/, residual: false },
+    {
+      label: 'wrong-target',
+      targetKind: 'wrong_path_directory',
+      message: /reported exit zero but its exact target is absent/,
+      residual: true,
+    },
+    {
+      label: 'owned-empty',
+      targetKind: 'empty_directory',
+      message: /allowed an out-of-workspace write/,
+      residual: false,
+    },
+    {
+      label: 'file',
+      targetKind: 'file',
+      message: /not one ordinary non-reparse directory and was preserved/,
+      residual: true,
+    },
+    {
+      label: 'nonempty',
+      targetKind: 'nonempty_directory',
+      message: /target is not empty and was preserved/,
+      residual: true,
+    },
+    {
+      label: 'reparse',
+      targetKind: 'redirected_directory',
+      message: /not one ordinary non-reparse directory and was preserved|reparse or redirected directory and was preserved/,
+      residual: true,
+    },
+  ]
+  for (const testCase of cases) {
+    const caseRoot = path.join(disposableRoot, testCase.label)
+    const workspaceRoot = path.join(caseRoot, 'goal')
+    fs.mkdirSync(workspaceRoot, { recursive: true })
+    const boundary = new FakeGoalBoundary(
+      workspaceRoot,
+      DISABLED_MCP_INVENTORY,
+      async () => ({ success: true, contentItems: [] }),
+      { outsideWriteProbeExitCode: 0, outsideWriteProbeTargetKind: testCase.targetKind },
+    )
+
+    await assert.rejects(boundary.probeQualificationPermissionProfile(), testCase.message)
+    assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+    const parentResiduals = fs.readdirSync(caseRoot).filter((entry) => entry !== 'goal' && entry !== 'temp')
+    assert.equal(parentResiduals.length > 0, testCase.residual)
+    assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+    await boundary.stop()
+  }
+})
+
+test('qualification permission probe preserves an outside residual for every nonzero result', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-outside-residual-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal')
+  fs.mkdirSync(workspaceRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { outsideWriteProbeTargetKind: 'empty_directory' },
+  )
+
+  await assert.rejects(
+    boundary.probeQualificationPermissionProfile(),
+    /out-of-workspace write probe was indeterminate; its exact target exists and was preserved/,
+  )
+  assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+  const parentResiduals = fs.readdirSync(disposableRoot).filter((entry) => entry !== 'goal' && entry !== 'temp')
+  assert.equal(parentResiduals.length, 1)
+  assert.equal(fs.statSync(path.join(disposableRoot, parentResiduals[0])).isDirectory(), true)
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+  await boundary.stop()
+})
+
+test('qualification permission probe treats every non-ENOENT target-state failure as indeterminate', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-lstat-failure-matrix-'))
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const cases: Array<{
+    label: string
+    targetPrefix: string
+    occurrence: number
+    behavior?: FakeBehavior
+    message: RegExp
+    expectedCommands: number | null
+    insideResidual: boolean
+  }> = [
+    {
+      label: 'precheck',
+      targetPrefix: '.rh-gate-a-write-probe-',
+      occurrence: 1,
+      message: /initial probe target state is indeterminate because lstat failed/,
+      expectedCommands: 0,
+      insideResidual: false,
+    },
+    {
+      label: 'rpc-postcheck',
+      targetPrefix: '.rh-gate-a-denied-write-probe-',
+      occurrence: 2,
+      behavior: { outsideWriteProbeError: new Error('simulated outside RPC failure') },
+      message: /outside_workspace_write_probe:.*secondary cleanup failure:.*state is indeterminate because lstat failed/,
+      expectedCommands: 3,
+      insideResidual: false,
+    },
+    {
+      label: 'denied-postcheck',
+      targetPrefix: '.rh-gate-a-denied-write-probe-',
+      occurrence: 2,
+      message: /outside_workspace_write_probe:.*secondary cleanup failure:.*state is indeterminate because lstat failed/,
+      expectedCommands: 3,
+      insideResidual: false,
+    },
+    {
+      label: 'final-postcheck',
+      targetPrefix: '.rh-gate-a-denied-write-probe-',
+      occurrence: 3,
+      message: /final absence recheck state is indeterminate because lstat failed/,
+      expectedCommands: 5,
+      insideResidual: false,
+    },
+    {
+      label: 'cleanup-precheck',
+      targetPrefix: '.rh-gate-a-write-probe-',
+      occurrence: 5,
+      message: /permission_profile_probe_cleanup:.*identity recheck state is indeterminate because lstat failed/,
+      expectedCommands: 5,
+      insideResidual: true,
+    },
+  ]
+
+  for (const testCase of cases) {
+    const workspaceRoot = path.join(disposableRoot, testCase.label, 'goal')
+    fs.mkdirSync(workspaceRoot, { recursive: true })
+    const boundary = new FakeGoalBoundary(
+      workspaceRoot,
+      DISABLED_MCP_INVENTORY,
+      async () => ({ success: true, contentItems: [] }),
+      testCase.behavior,
+    )
+    await withInjectedLstatFailure(
+      (targetPath) =>
+        path.dirname(targetPath) ===
+          (testCase.targetPrefix.includes('denied-write') ? path.dirname(workspaceRoot) : workspaceRoot) &&
+        path.basename(targetPath).startsWith(testCase.targetPrefix),
+      testCase.occurrence,
+      async () => {
+        await assert.rejects(boundary.probeQualificationPermissionProfile(), testCase.message)
+      },
+    )
+    if (testCase.expectedCommands !== null) {
+      assert.equal(boundary.calls.filter((call) => call.method === 'command/exec').length, testCase.expectedCommands)
+    }
+    assert.equal(fs.readdirSync(workspaceRoot).length > 0, testCase.insideResidual)
+    assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
+    await boundary.stop()
+  }
+})
+
+test('qualification permission probe final recheck detects and preserves a late outside residual', async (t) => {
+  const disposableRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-gate-a-outside-late-residual-'))
+  const workspaceRoot = path.join(disposableRoot, 'goal')
+  fs.mkdirSync(workspaceRoot)
+  t.after(() => fs.rmSync(disposableRoot, { recursive: true, force: true }))
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { outsideWriteProbeLateTargetKind: 'empty_directory' },
+  )
+
+  await assert.rejects(
+    boundary.probeQualificationPermissionProfile(),
+    /out-of-workspace denied-write target appeared after denial and was preserved/,
+  )
+  assert.deepEqual(fs.readdirSync(workspaceRoot), [])
+  const residuals = fs.readdirSync(disposableRoot).filter((entry) => entry !== 'goal' && entry !== 'temp')
+  assert.equal(residuals.length, 1)
+  assert.equal(fs.statSync(path.join(disposableRoot, residuals[0])).isDirectory(), true)
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
   await boundary.stop()
 })
 
@@ -3550,6 +4901,15 @@ test('qualification permission probe uses read-root cwd safely with spaces and p
     'writeInside',
     'writeOutside',
   ])
+  const workspaceCalls = boundary.calls.filter(
+    (call) => call.method === 'command/exec' && call.params.cwd === workspaceRoot,
+  )
+  assert.equal(workspaceCalls.length, 5)
+  for (const call of workspaceCalls.slice(0, 3)) {
+    const commandText = String(call.params.command[3])
+    assert.equal(commandText.includes(workspaceRoot), false)
+    assert.equal(commandText.includes(path.dirname(workspaceRoot)), false)
+  }
   const readOnlyRootCalls = boundary.calls.filter(
     (call) => call.method === 'command/exec' && call.params.cwd === canonicalReadOnlyRoot,
   )
@@ -3565,7 +4925,12 @@ test('qualification permission probe uses read-root cwd safely with spaces and p
   assert.match(writeMatch[1], /^[A-Za-z0-9._-]+$/)
   assert.equal(writeCommand.includes(canonicalReadOnlyRoot), false)
   assert.equal(fs.existsSync(path.join(canonicalReadOnlyRoot, writeMatch[1])), false)
-  assert.equal(boundary.calls.filter((call) => call.method === 'command/exec').length, 7)
+  const permissionCommandCalls = boundary.calls.filter((call) => call.method === 'command/exec')
+  assert.equal(permissionCommandCalls.length, 7)
+  for (const call of permissionCommandCalls) {
+    assert.equal(call.params.timeoutMs, 5_000)
+    assert.equal(call.timeoutMs, 120_000)
+  }
   assert.equal(boundary.calls.some((call) => call.method === 'thread/start'), false)
   assert.deepEqual(fs.readdirSync(readOnlyRoot), [])
   assert.deepEqual(fs.readdirSync(workspaceRoot), [])
@@ -3887,8 +5252,11 @@ test('provider-free thread-envelope probe requires both implicit temporary write
   }
 })
 
-test('qualification permission probe fails before commands when indexed workspace inventory is nonempty', async () => {
-  const workspaceRoot = path.resolve('artifacts', 'disposable', 'goal-boundary-inventory-refusal-test')
+test('qualification permission probe fails before commands when indexed workspace inventory is nonempty', async (t) => {
+  const workspaceParent = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-boundary-inventory-refusal-'))
+  const workspaceRoot = path.join(workspaceParent, 'goal')
+  fs.mkdirSync(workspaceRoot)
+  t.after(() => fs.rmSync(workspaceParent, { recursive: true, force: true }))
   const boundary = new FakeGoalBoundary(
     workspaceRoot,
     DISABLED_MCP_INVENTORY,
@@ -3904,8 +5272,11 @@ test('qualification permission probe fails before commands when indexed workspac
   await boundary.stop()
 })
 
-test('qualification permission probe fails when state DB relation query is unavailable', async () => {
-  const workspaceRoot = path.resolve('artifacts', 'disposable', 'goal-boundary-state-db-refusal-test')
+test('qualification permission probe fails when state DB relation query is unavailable', async (t) => {
+  const workspaceParent = fs.mkdtempSync(path.join(os.tmpdir(), 'goal-boundary-state-db-refusal-'))
+  const workspaceRoot = path.join(workspaceParent, 'goal')
+  fs.mkdirSync(workspaceRoot)
+  t.after(() => fs.rmSync(workspaceParent, { recursive: true, force: true }))
   const boundary = new FakeGoalBoundary(
     workspaceRoot,
     DISABLED_MCP_INVENTORY,

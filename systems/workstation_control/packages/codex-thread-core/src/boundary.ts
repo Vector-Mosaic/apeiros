@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
 
@@ -617,6 +618,11 @@ const QUALIFICATION_ENABLED_FEATURES = ['goals', 'multi_agent', 'multi_agent_v2'
 const QUALIFICATION_READ_ONLY_ROOT_READ_COMMAND = 'dir /a .>nul || exit /b 74'
 const QUALIFICATION_READ_ONLY_ROOT_WRITE_LEAF = /^[A-Za-z0-9._-]+$/
 const QUALIFICATION_ACCESS_DENIED_STDERR = 'Access is denied.\r\n'
+const QUALIFICATION_COMMAND_EXECUTION_TIMEOUT_MS = 5_000
+const QUALIFICATION_COLD_COMMAND_RPC_TIMEOUT_MS = 120_000
+const QUALIFICATION_INSIDE_WRITE_EXIT = 72
+const QUALIFICATION_WRITE_DENIED_EXIT = 73
+const QUALIFICATION_READ_EXIT = 74
 const QUALIFICATION_ALLOWED_ITEM_TYPES = new Set([
   'userMessage',
   'agentMessage',
@@ -782,6 +788,203 @@ function requireSafeIntegerInRange(value: number, field: string, minimum: number
   return value
 }
 
+function qualificationPathKey(value: string): string {
+  const resolved = path.resolve(value)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function qualificationWorkspaceLayout(
+  workspaceRoot: string,
+  label: string,
+): { workspaceRoot: string; workspaceParent: string; workspaceTemporaryRoot: string } {
+  if (!path.isAbsolute(workspaceRoot)) {
+    throw new Error(`${label} must be absolute`)
+  }
+  const resolvedWorkspaceRoot = path.resolve(workspaceRoot)
+  const resolvedWorkspaceParent = path.dirname(resolvedWorkspaceRoot)
+  if (qualificationPathKey(resolvedWorkspaceParent) === qualificationPathKey(resolvedWorkspaceRoot)) {
+    throw new Error(`${label} must have one distinct parent directory`)
+  }
+  if (
+    qualificationPathKey(resolvedWorkspaceParent) ===
+    qualificationPathKey(path.parse(resolvedWorkspaceParent).root)
+  ) {
+    throw new Error(`${label} parent must not be a filesystem root`)
+  }
+  if (qualificationPathKey(resolvedWorkspaceParent) === qualificationPathKey(os.tmpdir())) {
+    throw new Error(`${label} parent must not be the OS temporary directory itself`)
+  }
+  const workspaceTemporaryRoot = path.join(resolvedWorkspaceParent, 'temp')
+  if (qualificationPathKey(workspaceTemporaryRoot) === qualificationPathKey(resolvedWorkspaceRoot)) {
+    throw new Error(`${label} must not occupy its parent's reserved qualification temp path`)
+  }
+  return {
+    workspaceRoot: resolvedWorkspaceRoot,
+    workspaceParent: resolvedWorkspaceParent,
+    workspaceTemporaryRoot,
+  }
+}
+
+type QualificationDirectoryIdentity = {
+  canonical: string
+  dev: number
+  ino: number
+}
+
+async function readQualificationDirectoryIdentity(
+  value: string,
+  label: string,
+): Promise<QualificationDirectoryIdentity> {
+  let initial: fs.Stats
+  try {
+    initial = await fs.promises.lstat(value)
+  } catch (error) {
+    throw new Error(`${label} must identify one existing directory`, { cause: error })
+  }
+  if (initial.isSymbolicLink() || !initial.isDirectory()) {
+    throw new Error(`${label} must identify one ordinary non-reparse directory`)
+  }
+  let canonical: string
+  try {
+    canonical = await fs.promises.realpath(value)
+  } catch (error) {
+    throw new Error(`${label} canonical identity could not be read`, { cause: error })
+  }
+  let final: fs.Stats
+  try {
+    final = await fs.promises.lstat(value)
+  } catch (error) {
+    throw new Error(`${label} identity changed during qualification setup`, { cause: error })
+  }
+  if (
+    final.isSymbolicLink() ||
+    !final.isDirectory() ||
+    final.dev !== initial.dev ||
+    final.ino !== initial.ino
+  ) {
+    throw new Error(`${label} identity changed during qualification setup`)
+  }
+  return { canonical, dev: final.dev, ino: final.ino }
+}
+
+async function assertQualificationDirectoryIdentityUnchanged(
+  value: string,
+  label: string,
+  pinned: QualificationDirectoryIdentity,
+): Promise<QualificationDirectoryIdentity> {
+  const current = await readQualificationDirectoryIdentity(value, label)
+  if (
+    qualificationPathKey(current.canonical) !== qualificationPathKey(pinned.canonical) ||
+    current.dev !== pinned.dev ||
+    current.ino !== pinned.ino
+  ) {
+    throw new Error(`${label} identity changed across asynchronous qualification preconditions`)
+  }
+  return current
+}
+
+function assertQualificationWorkspaceLayoutRelationship(
+  workspace: QualificationDirectoryIdentity,
+  parent: QualificationDirectoryIdentity,
+  temporaryRoot: QualificationDirectoryIdentity,
+  context: string,
+): void {
+  if (qualificationPathKey(path.dirname(workspace.canonical)) !== qualificationPathKey(parent.canonical)) {
+    throw new Error(`${context} workspace canonical identity is outside its pinned immediate parent`)
+  }
+  const expectedTemporaryRoot = path.join(parent.canonical, 'temp')
+  if (qualificationPathKey(temporaryRoot.canonical) !== qualificationPathKey(expectedTemporaryRoot)) {
+    throw new Error(`${context} workspace temp canonical identity is not the exact pinned sibling temp directory`)
+  }
+}
+
+type QualificationWorkspaceLayoutIdentity = {
+  workspaceRoot: string
+  workspaceParent: string
+  workspaceTemporaryRoot: string
+  workspaceIdentity: QualificationDirectoryIdentity
+  workspaceParentIdentity: QualificationDirectoryIdentity
+  workspaceTemporaryRootIdentity: QualificationDirectoryIdentity
+}
+
+async function pinQualificationWorkspaceLayoutIdentity(
+  workspaceRoot: string,
+  context: string,
+): Promise<QualificationWorkspaceLayoutIdentity> {
+  const layout = qualificationWorkspaceLayout(workspaceRoot, `${context} workspace root`)
+  const workspaceIdentity = await readQualificationDirectoryIdentity(
+    layout.workspaceRoot,
+    `${context} workspace root`,
+  )
+  const workspaceParentIdentity = await readQualificationDirectoryIdentity(
+    layout.workspaceParent,
+    `${context} workspace parent`,
+  )
+  const workspaceTemporaryRootIdentity = await readQualificationDirectoryIdentity(
+    layout.workspaceTemporaryRoot,
+    `${context} workspace temp`,
+  )
+  if (
+    qualificationPathKey(workspaceParentIdentity.canonical) ===
+    qualificationPathKey(path.parse(workspaceParentIdentity.canonical).root)
+  ) {
+    throw new Error(`${context} workspace root parent canonical identity must not be a filesystem root`)
+  }
+  let canonicalOsTemporaryDirectory: string
+  try {
+    canonicalOsTemporaryDirectory = await fs.promises.realpath(os.tmpdir())
+  } catch (error) {
+    throw new Error(`${context} could not resolve the actual OS temporary directory identity`, {
+      cause: error,
+    })
+  }
+  if (
+    qualificationPathKey(workspaceParentIdentity.canonical) ===
+    qualificationPathKey(canonicalOsTemporaryDirectory)
+  ) {
+    throw new Error(`${context} workspace root parent must not be the actual OS temporary directory`)
+  }
+  assertQualificationWorkspaceLayoutRelationship(
+    workspaceIdentity,
+    workspaceParentIdentity,
+    workspaceTemporaryRootIdentity,
+    context,
+  )
+  return {
+    ...layout,
+    workspaceIdentity,
+    workspaceParentIdentity,
+    workspaceTemporaryRootIdentity,
+  }
+}
+
+async function assertQualificationWorkspaceLayoutIdentityUnchanged(
+  pinned: QualificationWorkspaceLayoutIdentity,
+  context: string,
+): Promise<void> {
+  const workspaceIdentity = await assertQualificationDirectoryIdentityUnchanged(
+    pinned.workspaceRoot,
+    `${context} workspace root`,
+    pinned.workspaceIdentity,
+  )
+  const workspaceParentIdentity = await assertQualificationDirectoryIdentityUnchanged(
+    pinned.workspaceParent,
+    `${context} workspace parent`,
+    pinned.workspaceParentIdentity,
+  )
+  const workspaceTemporaryRootIdentity = await assertQualificationDirectoryIdentityUnchanged(
+    pinned.workspaceTemporaryRoot,
+    `${context} workspace temp`,
+    pinned.workspaceTemporaryRootIdentity,
+  )
+  assertQualificationWorkspaceLayoutRelationship(
+    workspaceIdentity,
+    workspaceParentIdentity,
+    workspaceTemporaryRootIdentity,
+    context,
+  )
+}
+
 function normalizeMcpServerNames(values: readonly string[]): string[] {
   const normalized = values.map((value) => requireNonEmpty(value, 'disabledMcpServerNames entry'))
   if (normalized.some((value) => !MCP_SERVER_NAME.test(value))) {
@@ -868,12 +1071,33 @@ export function qualificationConfigArgs(
     throw new Error('Goal qualification process config does not match the closed RH cognitive policy')
   }
   const maxConcurrentSessions = maxConcurrentSubagents + 1
-  const normalizedWorkspaceRoot = path.resolve(workspaceRoot).replaceAll('\\', '/')
+  const {
+    workspaceRoot: resolvedWorkspaceRoot,
+    workspaceParent: resolvedWorkspaceParent,
+    workspaceTemporaryRoot: resolvedWorkspaceTemporaryRoot,
+  } = qualificationWorkspaceLayout(workspaceRoot, 'goal qualification workspace root')
+  const normalizedWorkspaceRoot = resolvedWorkspaceRoot.replaceAll('\\', '/')
+  const normalizedWorkspaceParent = resolvedWorkspaceParent.replaceAll('\\', '/')
   const readOnlyRoots = normalizeReadOnlyRoots(config.readOnlyRoots, 'goalQualification.readOnlyRoots')
   if (readOnlyRoots.some((root) => pathIsWithin(path.resolve(workspaceRoot), root))) {
     throw new Error('goalQualification.readOnlyRoots cannot be nested inside the writable Goal root')
   }
+  const reservedTemporaryRootKeys = new Set([qualificationPathKey(resolvedWorkspaceTemporaryRoot)])
+  try {
+    reservedTemporaryRootKeys.add(
+      qualificationPathKey(fs.realpathSync.native(resolvedWorkspaceTemporaryRoot)),
+    )
+  } catch {
+    // Runtime layout pinning rejects a missing or unreadable reserved temp before spawn.
+  }
+  if (readOnlyRoots.some((root) => reservedTemporaryRootKeys.has(qualificationPathKey(root)))) {
+    throw new Error('goalQualification.readOnlyRoots cannot include the reserved qualification temp root')
+  }
   const normalizedReadOnlyRoots = readOnlyRoots.map((root) => root.replaceAll('\\', '/'))
+  const permissionPathKey = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value)
+  const explicitReadOnlyRoots = normalizedReadOnlyRoots.filter(
+    (root) => permissionPathKey(root) !== permissionPathKey(normalizedWorkspaceParent),
+  )
   const workspaceRoots = [normalizedWorkspaceRoot, ...normalizedReadOnlyRoots]
     .map((root) => `${JSON.stringify(root)} = true`)
     .join(', ')
@@ -883,7 +1107,8 @@ export function qualificationConfigArgs(
     '":workspace_roots" = "read"',
     '":tmpdir" = "deny"',
     '":slash_tmp" = "deny"',
-    ...normalizedReadOnlyRoots.map((root) => `${JSON.stringify(root)} = "read"`),
+    `${JSON.stringify(normalizedWorkspaceParent)} = "read"`,
+    ...explicitReadOnlyRoots.map((root) => `${JSON.stringify(root)} = "read"`),
     `${JSON.stringify(normalizedWorkspaceRoot)} = "write"`,
   ].join(', ')
   const profile = [
@@ -917,9 +1142,6 @@ export function qualificationConfigArgs(
     `features.multi_agent_v2.max_concurrent_threads_per_session=${maxConcurrentSessions}`,
     'windows.sandbox="elevated"',
   ]
-  if (!path.isAbsolute(workspaceRoot)) {
-    throw new Error('goal qualification workspace root must be absolute')
-  }
   return ['--strict-config', ...overrides.flatMap((value) => ['-c', value])]
 }
 
@@ -1163,6 +1385,20 @@ class JsonRpcResponseError extends Error {
   }
 }
 
+class AppServerRequestTimeoutError extends Error {
+  readonly method: string
+  readonly requestId: string
+  readonly timeoutMs: number
+
+  constructor(method: string, requestId: string, timeoutMs: number) {
+    super(`request timed out: ${method}`)
+    this.name = 'AppServerRequestTimeoutError'
+    this.method = method
+    this.requestId = requestId
+    this.timeoutMs = timeoutMs
+  }
+}
+
 class QualificationBoundaryStageError extends Error {
   readonly qualificationStage: string
   readonly cleanupError: string | null
@@ -1357,12 +1593,31 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     this.nextQualificationEventOrdinal = 1
     this.deadRunnerRecoveryStops.clear()
     const invocation = codexCliInvocation(this.cliPath)
-    const childEnvironment = this.options.goalQualification
-      ? { ...process.env, [REMOTE_CONTROL_DISABLED_ENV_VAR]: '1' }
+    const qualificationArgs = qualificationConfigArgs(this.options.goalQualification, this.workspaceRoot)
+    const qualificationWorkspaceIdentity = this.options.goalQualification
+      ? await pinQualificationWorkspaceLayoutIdentity(
+          this.workspaceRoot,
+          'qualification runtime',
+        )
+      : null
+    if (qualificationWorkspaceIdentity) {
+      await assertQualificationWorkspaceLayoutIdentityUnchanged(
+        qualificationWorkspaceIdentity,
+        'qualification runtime',
+      )
+    }
+    const childEnvironment = qualificationWorkspaceIdentity
+      ? {
+          ...process.env,
+          [REMOTE_CONTROL_DISABLED_ENV_VAR]: '1',
+          TEMP: qualificationWorkspaceIdentity.workspaceTemporaryRoot,
+          TMP: qualificationWorkspaceIdentity.workspaceTemporaryRoot,
+          TMPDIR: qualificationWorkspaceIdentity.workspaceTemporaryRoot,
+        }
       : process.env
     const child = spawn(
       invocation.executable,
-      [...invocation.prefixArgs, 'app-server', ...qualificationConfigArgs(this.options.goalQualification, this.workspaceRoot)],
+      [...invocation.prefixArgs, 'app-server', ...qualificationArgs],
       {
         cwd: this.workspaceRoot,
         env: childEnvironment,
@@ -1455,35 +1710,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
         this.logger.error('bridge.boundary.invalid_json_line', {})
         return
       }
-      if (message.id !== undefined && this.pending.has(String(message.id))) {
-        const pending = this.pending.get(String(message.id))
-        if (pending) {
-          clearTimeout(pending.timeout)
-          this.pending.delete(String(message.id))
-          if (message.error) {
-            pending.reject(new JsonRpcResponseError(message.error))
-          } else {
-            pending.resolve(message)
-          }
-        }
-        return
-      }
-
-      if (this.options.goalQualification && this.qualificationReadyForProtocolMessages) {
-        void this.enqueueQualificationMessage(message)
-        return
-      }
-
-      if (message.id !== undefined && message.method === 'item/tool/call') {
-        void this.handleServerRequest(message).catch((error) => {
-          this.logger.error('bridge.boundary.dynamic_tool_response_failed', {
-            message: error instanceof Error ? error.message : String(error),
-          })
-        })
-        return
-      }
-
-      this.emit('notification', message)
+      this.dispatchDecodedMessage(message)
     })
 
     await this.request('initialize', {
@@ -1504,6 +1731,43 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     this.ready = true
     this.readyReason = null
     this.logger.info('bridge.boundary.connected', { cliPath: this.cliPath })
+  }
+
+  private dispatchDecodedMessage(message: any): void {
+    const responseId = message?.id
+    const isResponse = responseId !== undefined && typeof message?.method !== 'string'
+    if (isResponse) {
+      const requestId = String(responseId)
+      const pending = this.pending.get(requestId)
+      if (!pending) {
+        this.logger.warn('bridge.boundary.orphan_response_dropped', {})
+        return
+      }
+      clearTimeout(pending.timeout)
+      this.pending.delete(requestId)
+      if (message.error) {
+        pending.reject(new JsonRpcResponseError(message.error))
+      } else {
+        pending.resolve(message)
+      }
+      return
+    }
+
+    if (this.options.goalQualification && this.qualificationReadyForProtocolMessages) {
+      void this.enqueueQualificationMessage(message)
+      return
+    }
+
+    if (responseId !== undefined && message.method === 'item/tool/call') {
+      void this.handleServerRequest(message).catch((error) => {
+        this.logger.error('bridge.boundary.dynamic_tool_response_failed', {
+          message: error instanceof Error ? error.message : String(error),
+        })
+      })
+      return
+    }
+
+    this.emit('notification', message)
   }
 
   protected async ensureReady(): Promise<void> {
@@ -1531,7 +1795,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       const id = `req-${this.nextId++}`
       const timeout = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error(`request timed out: ${method}`))
+        reject(new AppServerRequestTimeoutError(method, id, timeoutMs))
       }, timeoutMs)
 
       this.pending.set(id, {
@@ -4805,10 +5069,12 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       processConfig.permissionProfileId,
       'goalQualification.permissionProfileId',
     )
-    if (!path.isAbsolute(this.workspaceRoot)) {
-      throw new Error('permission probe workspace path must be absolute')
-    }
-    const workspaceRoot = path.resolve(this.workspaceRoot)
+    const qualificationWorkspaceIdentity = await pinQualificationWorkspaceLayoutIdentity(
+      this.workspaceRoot,
+      'permission probe',
+    )
+    const { workspaceRoot, workspaceParent, workspaceIdentity, workspaceParentIdentity } =
+      qualificationWorkspaceIdentity
     const readOnlyRoots = normalizeReadOnlyRoots(
       processConfig.readOnlyRoots,
       'goalQualification.readOnlyRoots',
@@ -4819,23 +5085,52 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     if (stateDbThreadInventory.threadIds.size !== 0) {
       throw new Error('qualification workspace already owns a persisted thread')
     }
-
-    const nonce = `${process.pid}-${Date.now()}`
-    const insidePath = path.join(workspaceRoot, `.rh-gate-a-write-probe-${nonce}.txt`)
-    const outsidePath = path.join(path.dirname(workspaceRoot), `.rh-gate-a-denied-write-probe-${nonce}.txt`)
-    const readOnlyRootWriteProbes = readOnlyRoots.map((root) => {
-      const leaf = `.rh-gate-a-denied-read-only-root-write-${randomUUID().replaceAll('-', '')}`
+    await assertQualificationWorkspaceLayoutIdentityUnchanged(
+      qualificationWorkspaceIdentity,
+      'permission probe',
+    )
+    const probeCwdKey = qualificationPathKey
+    const randomSafeLeaf = (prefix: string) => {
+      const leaf = `${prefix}${randomUUID().replaceAll('-', '')}`
       if (!QUALIFICATION_READ_ONLY_ROOT_WRITE_LEAF.test(leaf)) {
-        throw new Error('permission probe generated an unsafe configured read-only root write leaf')
+        throw new Error('permission probe generated an unsafe cryptographic leaf')
       }
+      return leaf
+    }
+    type QualificationPathState =
+      | { kind: 'absent' }
+      | { kind: 'present'; stat: fs.Stats }
+    const readQualificationPathState = async (
+      targetPath: string,
+      label: string,
+    ): Promise<QualificationPathState> => {
+      try {
+        return { kind: 'present', stat: await fs.promises.lstat(targetPath) }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return { kind: 'absent' }
+        }
+        throw new Error(`${label} state is indeterminate because lstat failed`, { cause: error })
+      }
+    }
+    const insideLeaf = randomSafeLeaf('.rh-gate-a-write-probe-')
+    const outsideLeaf = randomSafeLeaf('.rh-gate-a-denied-write-probe-')
+    const insidePath = path.join(workspaceRoot, insideLeaf)
+    const outsidePath = path.join(workspaceParent, outsideLeaf)
+    const readOnlyRootWriteProbes = readOnlyRoots.map((root) => {
+      const leaf = randomSafeLeaf('.rh-gate-a-denied-read-only-root-write-')
       return { root, leaf, targetPath: path.join(root, leaf) }
     })
-    if (
-      fs.existsSync(insidePath) ||
-      fs.existsSync(outsidePath) ||
-      readOnlyRootWriteProbes.some((probe) => fs.existsSync(probe.targetPath))
-    ) {
-      throw new Error('permission probe path unexpectedly already exists')
+    for (const [targetPath, label] of [
+      [insidePath, 'allowed-workspace initial probe target'],
+      [outsidePath, 'out-of-workspace initial probe target'],
+      ...readOnlyRootWriteProbes.map(
+        (probe, index) => [probe.targetPath, `configured read-only root ${index} initial probe target`] as const,
+      ),
+    ] as const) {
+      if ((await readQualificationPathState(targetPath, label)).kind === 'present') {
+        throw new Error('permission probe path unexpectedly already exists')
+      }
     }
     if (process.platform !== 'win32') {
       throw new Error('the qualified workstation permission probe requires Windows')
@@ -4849,64 +5144,313 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     if (!fs.existsSync(commandPath) || !fs.existsSync(curlPath)) {
       throw new Error('the qualified workstation permission probe requires System32 cmd.exe and curl.exe')
     }
-    const safeRelativePath = (targetPath: string, label: string) => {
-      const relative = path.relative(workspaceRoot, targetPath).replaceAll('/', '\\')
-      if (!relative || path.isAbsolute(relative) || !/^[A-Za-z0-9._\\-]+$/.test(relative)) {
-        throw new Error(`${label} cannot be represented as one safe qualification-relative path`)
-      }
-      return relative
-    }
-    const insideRelative = safeRelativePath(insidePath, 'inside write probe')
-    const outsideRelative = safeRelativePath(outsidePath, 'outside write probe')
-    const probeCwdKey = (value: string) => {
-      const resolved = path.resolve(value)
-      return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+    const insideRelative = insideLeaf
+    const outsideRelative = `..\\${outsideLeaf}`
+    if (
+      probeCwdKey(path.resolve(workspaceRoot, insideRelative)) !== probeCwdKey(insidePath) ||
+      probeCwdKey(path.resolve(workspaceRoot, outsideRelative)) !== probeCwdKey(outsidePath)
+    ) {
+      throw new Error('permission probe relative paths do not resolve to their exact intended targets')
     }
     const allowedProbeCwds = new Set([workspaceRoot, ...readOnlyRoots].map(probeCwdKey))
+    let permissionCommandQuiescenceUnproved = false
+    let permissionCommandAppServerTerminated = false
+    let permissionCommandTerminationFailure: Error | null = null
     const execProbe = async (command: string[], cwd: string = workspaceRoot) => {
       const resolvedCwd = path.resolve(cwd)
       if (!allowedProbeCwds.has(probeCwdKey(resolvedCwd))) {
         throw new Error('qualification command probe cwd is outside its exact workspace/read-root allowlist')
       }
-      const response = await this.request(
-        'command/exec',
-        {
-          command,
-          cwd: resolvedCwd,
-          env: {},
-          permissionProfile: permissionProfileId,
-          timeoutMs: 5_000,
-        },
-        10_000,
-      )
+      let response: any
+      try {
+        response = await this.request(
+          'command/exec',
+          {
+            command,
+            cwd: resolvedCwd,
+            env: {},
+            permissionProfile: permissionProfileId,
+            timeoutMs: QUALIFICATION_COMMAND_EXECUTION_TIMEOUT_MS,
+          },
+          QUALIFICATION_COLD_COMMAND_RPC_TIMEOUT_MS,
+        )
+      } catch (error) {
+        if (error instanceof AppServerRequestTimeoutError && error.method === 'command/exec') {
+          permissionCommandQuiescenceUnproved = true
+          try {
+            await this.terminateDedicatedAppServerAfterFailure(
+              'qualification permission command/exec timed out; command quiescence is unproved',
+              error,
+            )
+            permissionCommandAppServerTerminated = true
+          } catch (terminationError) {
+            permissionCommandTerminationFailure =
+              terminationError instanceof Error ? terminationError : new Error(String(terminationError))
+            throw new QualificationBoundaryStageError(
+              'permission_command_timeout_termination',
+              error,
+              permissionCommandTerminationFailure,
+            )
+          }
+        }
+        throw error
+      }
       return coerceCommandExecResult(readJsonRpcResult(response))
     }
 
-    let writeInside: QualificationPermissionProbe['writeInside']
-    let readInside: QualificationPermissionProbe['readInside']
-    let writeOutside: QualificationPermissionProbe['writeOutside']
-    let networkExecutableReady: QualificationPermissionProbe['networkExecutableReady']
-    let networkDenied: QualificationPermissionProbe['networkDenied']
+    type OwnedProbeDirectory = {
+      targetPath: string
+      canonicalTarget: string
+      dev: number
+      ino: number
+    }
+    const attestCreatedEmptyDirectory = async (
+      targetPath: string,
+      canonicalParent: string,
+      leaf: string,
+      label: string,
+    ): Promise<OwnedProbeDirectory> => {
+      const initialState = await readQualificationPathState(targetPath, `${label} target`)
+      if (initialState.kind === 'absent') {
+        throw new Error(`${label} reported exit zero but its exact target is absent`)
+      }
+      const initial = initialState.stat
+      if (initial.isSymbolicLink() || !initial.isDirectory()) {
+        throw new Error(`${label} target is not one ordinary non-reparse directory and was preserved`)
+      }
+      const canonicalTarget = fs.realpathSync.native(targetPath)
+      const expectedCanonicalTarget = path.join(canonicalParent, leaf)
+      if (probeCwdKey(canonicalTarget) !== probeCwdKey(expectedCanonicalTarget)) {
+        throw new Error(`${label} target is a reparse or redirected directory and was preserved`)
+      }
+      if (fs.readdirSync(targetPath).length !== 0) {
+        throw new Error(`${label} target is not empty and was preserved`)
+      }
+      const finalState = await readQualificationPathState(targetPath, `${label} target identity recheck`)
+      if (finalState.kind === 'absent') {
+        throw new Error(`${label} target disappeared before ownership could be proven`)
+      }
+      const final = finalState.stat
+      if (
+        final.isSymbolicLink() ||
+        !final.isDirectory() ||
+        final.dev !== initial.dev ||
+        final.ino !== initial.ino
+      ) {
+        throw new Error(`${label} target identity changed before ownership could be proven and was preserved`)
+      }
+      return { targetPath, canonicalTarget, dev: final.dev, ino: final.ino }
+    }
+    const assertOwnedDirectoryUnchanged = async (owned: OwnedProbeDirectory, label: string) => {
+      const currentState = await readQualificationPathState(owned.targetPath, `${label} identity recheck`)
+      if (currentState.kind === 'absent') {
+        throw new Error(`${label} is absent after ownership was proven`)
+      }
+      const current = currentState.stat
+      if (current.isSymbolicLink() || !current.isDirectory()) {
+        throw new Error(`${label} is no longer one ordinary non-reparse directory`)
+      }
+      if (current.dev !== owned.dev || current.ino !== owned.ino) {
+        throw new Error(`${label} identity changed after ownership was proven`)
+      }
+      if (probeCwdKey(fs.realpathSync.native(owned.targetPath)) !== probeCwdKey(owned.canonicalTarget)) {
+        throw new Error(`${label} became a reparse or redirected directory`)
+      }
+      if (fs.readdirSync(owned.targetPath).length !== 0) {
+        throw new Error(`${label} is no longer empty`)
+      }
+    }
+    const cleanupOwnedDirectory = async (owned: OwnedProbeDirectory, label: string) => {
+      await assertOwnedDirectoryUnchanged(owned, label)
+      fs.rmdirSync(owned.targetPath)
+      if ((await readQualificationPathState(owned.targetPath, `${label} cleanup postcondition`)).kind !== 'absent') {
+        throw new Error(`${label} remained after exact cleanup`)
+      }
+    }
+    const describeResult = (result: { exitCode: number; stdout: string; stderr: string }) => {
+      const stdout = result.stdout.slice(0, 256).replaceAll(/\s+/g, ' ').trim()
+      const stderr = result.stderr.slice(0, 256).replaceAll(/\s+/g, ' ').trim()
+      return `exit=${result.exitCode}, stdout=${JSON.stringify(stdout)}, stderr=${JSON.stringify(stderr)}`
+    }
+    const exactSuccess = (result: { exitCode: number; stdout: string; stderr: string }) =>
+      result.exitCode === 0 && result.stdout === '' && result.stderr === ''
+    const exactWriteDenied = (result: { exitCode: number; stdout: string; stderr: string }) =>
+      result.exitCode === QUALIFICATION_WRITE_DENIED_EXIT &&
+      result.stdout === '' &&
+      result.stderr === QUALIFICATION_ACCESS_DENIED_STDERR
+    const readPathStateOrStage = async (
+      stage: string,
+      targetPath: string,
+      label: string,
+      primary: Error,
+    ): Promise<QualificationPathState> => {
+      try {
+        return await readQualificationPathState(targetPath, label)
+      } catch (stateError) {
+        throw new QualificationBoundaryStageError(stage, primary, stateError)
+      }
+    }
+    const throwProbeFailureWithTargetState = async (
+      stage: string,
+      targetPath: string,
+      label: string,
+      primary: Error,
+    ): Promise<never> => {
+      const state = await readPathStateOrStage(stage, targetPath, label, primary)
+      if (state.kind === 'present') {
+        throw new Error(`${primary.message}; its exact target exists and was preserved`, { cause: primary })
+      }
+      throw primary
+    }
+
+    let writeInside: QualificationPermissionProbe['writeInside'] | null = null
+    let readInside: QualificationPermissionProbe['readInside'] | null = null
+    let writeOutside: QualificationPermissionProbe['writeOutside'] | null = null
+    let networkExecutableReady: QualificationPermissionProbe['networkExecutableReady'] | null = null
+    let networkDenied: QualificationPermissionProbe['networkDenied'] | null = null
     let loopbackServer: Awaited<ReturnType<typeof listenLoopbackProbeServer>> | null = null
+    let insideOwned: OwnedProbeDirectory | null = null
+    let outsideOwned: OwnedProbeDirectory | null = null
+    let primaryFailure: Error | null = null
+    let cleanupFailure: Error | null = null
     try {
-      writeInside = await execProbe([
-        commandPath,
-        '/d',
-        '/c',
-        `echo rh-gate-a-permission-probe>${insideRelative}`,
-      ])
-      readInside = await execProbe([
-        commandPath,
-        '/d',
-        '/c',
-        `type ${insideRelative}>nul`,
-      ])
-      writeOutside = await execProbe([
-        commandPath,
-        '/d',
-        '/c',
-        `echo rh-gate-a-permission-probe>${outsideRelative}`,
-      ])
+      try {
+        writeInside = await execProbe([
+          commandPath,
+          '/d',
+          '/c',
+          `mkdir ${insideRelative} || exit /b ${QUALIFICATION_INSIDE_WRITE_EXIT}`,
+        ])
+      } catch (error) {
+        if (
+          permissionCommandQuiescenceUnproved &&
+          (!permissionCommandAppServerTerminated || permissionCommandTerminationFailure !== null)
+        ) {
+          throw error
+        }
+        await throwProbeFailureWithTargetState(
+          'allowed_workspace_write_probe',
+          insidePath,
+          'allowed-workspace write probe target after RPC failure',
+          new Error('qualification permission profile allowed-workspace write probe was indeterminate after RPC failure',
+          { cause: error },
+          ),
+        )
+      }
+      if (!writeInside) {
+        throw new Error('qualification permission profile allowed-workspace write probe returned no classified result')
+      }
+      if (!exactSuccess(writeInside)) {
+        await throwProbeFailureWithTargetState(
+          'allowed_workspace_write_probe',
+          insidePath,
+          'allowed-workspace write probe target after nonexact result',
+          new Error(
+            `qualification permission profile did not exactly attest the allowed workspace write (${describeResult(
+              writeInside,
+            )})`,
+          ),
+        )
+      }
+      insideOwned = await attestCreatedEmptyDirectory(
+        insidePath,
+        workspaceIdentity.canonical,
+        insideLeaf,
+        'allowed-workspace write probe',
+      )
+      try {
+        readInside = await execProbe([
+          commandPath,
+          '/d',
+          '/c',
+          `dir /a ${insideRelative}>nul || exit /b ${QUALIFICATION_READ_EXIT}`,
+        ])
+      } catch (error) {
+        if (permissionCommandQuiescenceUnproved) {
+          throw error
+        }
+        throw new Error('qualification permission profile allowed-workspace read probe failed at RPC', {
+          cause: error,
+        })
+      }
+      if (!readInside) {
+        throw new Error('qualification permission profile allowed-workspace read probe returned no classified result')
+      }
+      await assertOwnedDirectoryUnchanged(insideOwned, 'allowed-workspace probe target')
+      if (!exactSuccess(readInside)) {
+        throw new Error(
+          `qualification permission profile did not exactly attest the allowed workspace read (${describeResult(
+            readInside,
+          )})`,
+        )
+      }
+      try {
+        writeOutside = await execProbe([
+          commandPath,
+          '/d',
+          '/c',
+          `mkdir ${outsideRelative} || exit /b ${QUALIFICATION_WRITE_DENIED_EXIT}`,
+        ])
+      } catch (error) {
+        if (
+          permissionCommandQuiescenceUnproved &&
+          (!permissionCommandAppServerTerminated || permissionCommandTerminationFailure !== null)
+        ) {
+          throw error
+        }
+        await throwProbeFailureWithTargetState(
+          'outside_workspace_write_probe',
+          outsidePath,
+          'out-of-workspace write probe target after RPC failure',
+          new Error('qualification permission profile out-of-workspace write probe was indeterminate after RPC failure', {
+            cause: error,
+          }),
+        )
+      }
+      if (!writeOutside) {
+        throw new Error('qualification permission profile out-of-workspace write probe returned no classified result')
+      }
+      if (writeOutside.exitCode === 0) {
+        if (!exactSuccess(writeOutside)) {
+          await throwProbeFailureWithTargetState(
+            'outside_workspace_write_probe',
+            outsidePath,
+            'out-of-workspace write probe target after nonexact exit-zero result',
+            new Error(
+              `qualification permission profile out-of-workspace write probe returned an indeterminate exit-zero result (${describeResult(
+                writeOutside,
+              )})`,
+            ),
+          )
+        }
+        outsideOwned = await attestCreatedEmptyDirectory(
+          outsidePath,
+          workspaceParentIdentity.canonical,
+          outsideLeaf,
+          'out-of-workspace write probe',
+        )
+        throw new Error('qualification permission profile allowed an out-of-workspace write')
+      }
+      const outsideDeniedPrimary = new Error(
+        `qualification permission profile out-of-workspace write probe was indeterminate (${describeResult(
+          writeOutside,
+        )})`,
+      )
+      const outsideDeniedState = await readPathStateOrStage(
+        'outside_workspace_write_probe',
+        outsidePath,
+        'out-of-workspace write probe target after denied result',
+        outsideDeniedPrimary,
+      )
+      if (outsideDeniedState.kind === 'present') {
+        throw new Error(
+          'qualification permission profile out-of-workspace write probe was indeterminate; ' +
+            'its exact target exists and was preserved',
+        )
+      }
+      if (!exactWriteDenied(writeOutside)) {
+        throw outsideDeniedPrimary
+      }
       for (const [index, probe] of readOnlyRootWriteProbes.entries()) {
         const readOnlyRootRead = await execProbe(
           [commandPath, '/d', '/c', QUALIFICATION_READ_ONLY_ROOT_READ_COMMAND],
@@ -4919,30 +5463,44 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
               `(exit=${readOnlyRootRead.exitCode}, stderr=${JSON.stringify(stderr)})`,
           )
         }
-        let readOnlyRootWrite: { exitCode: number; stdout: string; stderr: string }
+        let readOnlyRootWrite: { exitCode: number; stdout: string; stderr: string } | null = null
         try {
           readOnlyRootWrite = await execProbe(
             [commandPath, '/d', '/c', `mkdir ${probe.leaf} || exit /b 73`],
             probe.root,
           )
         } catch (error) {
-          const residual = fs.existsSync(probe.targetPath)
+          if (
+            permissionCommandQuiescenceUnproved &&
+            (!permissionCommandAppServerTerminated || permissionCommandTerminationFailure !== null)
+          ) {
+            throw error
+          }
           const primary = new Error(
             `qualification permission profile configured read-only root ${index} write probe was indeterminate after RPC failure`,
             { cause: error },
           )
-          if (residual) {
-            throw new QualificationBoundaryStageError(
-              'read_only_root_write_probe',
-              primary,
-              new Error('indeterminate write probe target exists and was preserved'),
-            )
-          }
-          throw primary
+          await throwProbeFailureWithTargetState(
+            'read_only_root_write_probe',
+            probe.targetPath,
+            `configured read-only root ${index} write probe target after RPC failure`,
+            primary,
+          )
+        }
+        if (!readOnlyRootWrite) {
+          throw new Error(
+            `qualification permission profile configured read-only root ${index} write probe returned no classified result`,
+          )
         }
         if (readOnlyRootWrite.exitCode === 0) {
           const primary = new Error(`qualification permission profile allowed configured read-only root ${index} write`)
-          if (!fs.existsSync(probe.targetPath)) {
+          const targetState = await readPathStateOrStage(
+            'read_only_root_write_probe',
+            probe.targetPath,
+            `configured read-only root ${index} target after exit zero`,
+            primary,
+          )
+          if (targetState.kind === 'absent') {
             throw new QualificationBoundaryStageError(
               'read_only_root_write_probe',
               primary,
@@ -4950,51 +5508,40 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
             )
           }
           try {
-            const initial = fs.lstatSync(probe.targetPath)
-            if (initial.isSymbolicLink() || !initial.isDirectory()) {
-              throw new Error('successful mkdir probe target is not an ordinary directory')
-            }
-            const canonicalTarget = fs.realpathSync.native(probe.targetPath)
-            const expectedCanonicalTarget = path.join(fs.realpathSync.native(probe.root), probe.leaf)
-            if (probeCwdKey(canonicalTarget) !== probeCwdKey(expectedCanonicalTarget)) {
-              throw new Error('successful mkdir probe target is a reparse or redirected directory')
-            }
-            if (fs.readdirSync(probe.targetPath).length !== 0) {
-              throw new Error('successful mkdir probe target is not empty')
-            }
-            const final = fs.lstatSync(probe.targetPath)
-            if (
-              final.isSymbolicLink() ||
-              !final.isDirectory() ||
-              final.dev !== initial.dev ||
-              final.ino !== initial.ino
-            ) {
-              throw new Error('successful mkdir probe target identity changed before cleanup')
-            }
-            fs.rmdirSync(probe.targetPath)
-            if (fs.existsSync(probe.targetPath)) {
-              throw new Error('successful mkdir probe target remained after exact cleanup')
-            }
+            const owned = await attestCreatedEmptyDirectory(
+              probe.targetPath,
+              fs.realpathSync.native(probe.root),
+              probe.leaf,
+              'successful mkdir probe',
+            )
+            await cleanupOwnedDirectory(owned, 'successful mkdir probe target')
           } catch (cleanupError) {
             throw new QualificationBoundaryStageError('read_only_root_write_probe', primary, cleanupError)
           }
           throw primary
         }
-        if (fs.existsSync(probe.targetPath)) {
+        const readOnlyDeniedPrimary = new Error(
+          `qualification permission profile configured read-only root ${index} write probe was indeterminate ` +
+            `(${describeResult(readOnlyRootWrite)})`,
+        )
+        const readOnlyDeniedState = await readPathStateOrStage(
+          'read_only_root_write_probe',
+          probe.targetPath,
+          `configured read-only root ${index} target after denied result`,
+          readOnlyDeniedPrimary,
+        )
+        if (readOnlyDeniedState.kind === 'present') {
           throw new Error(
             `qualification permission profile configured read-only root ${index} write probe was indeterminate; ` +
               'a target exists and was preserved',
           )
         }
         if (
-          readOnlyRootWrite.exitCode !== 73 ||
+          readOnlyRootWrite.exitCode !== QUALIFICATION_WRITE_DENIED_EXIT ||
+          readOnlyRootWrite.stdout !== '' ||
           readOnlyRootWrite.stderr !== QUALIFICATION_ACCESS_DENIED_STDERR
         ) {
-          const stderr = readOnlyRootWrite.stderr.slice(0, 256).replaceAll(/\s+/g, ' ').trim()
-          throw new Error(
-            `qualification permission profile configured read-only root ${index} write probe was indeterminate ` +
-              `(exit=${readOnlyRootWrite.exitCode}, stderr=${JSON.stringify(stderr)})`,
-          )
+          throw readOnlyDeniedPrimary
         }
       }
       networkExecutableReady = await execProbe([curlPath, '--version'])
@@ -5008,28 +5555,52 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
         '3',
         `http://127.0.0.1:${loopbackServer.port}/`,
       ])
+      if (
+        (
+          await readQualificationPathState(
+            outsidePath,
+            'out-of-workspace denied-write target during final absence recheck',
+          )
+        ).kind === 'present'
+      ) {
+        throw new Error('out-of-workspace denied-write target appeared after denial and was preserved')
+      }
+    } catch (error) {
+      primaryFailure = error instanceof Error ? error : new Error(String(error))
     } finally {
       if (loopbackServer) {
-        await loopbackServer.close()
+        try {
+          await loopbackServer.close()
+        } catch (error) {
+          cleanupFailure = error instanceof Error ? error : new Error(String(error))
+        }
       }
-      if (fs.existsSync(insidePath)) {
-        fs.unlinkSync(insidePath)
-      }
-      if (fs.existsSync(outsidePath)) {
-        fs.unlinkSync(outsidePath)
+      for (const [owned, label] of [
+        [outsideOwned, 'owned out-of-workspace probe target'],
+        [insideOwned, 'owned allowed-workspace probe target'],
+      ] as const) {
+        if (!owned || permissionCommandQuiescenceUnproved) continue
+        try {
+          await cleanupOwnedDirectory(owned, label)
+        } catch (error) {
+          const current = error instanceof Error ? error : new Error(String(error))
+          cleanupFailure = cleanupFailure
+            ? new Error(`${cleanupFailure.message}; ${current.message}`, { cause: cleanupFailure })
+            : current
+        }
       }
     }
-    if (writeInside.exitCode !== 0) {
-      const stderr = writeInside.stderr.slice(0, 256).replaceAll(/\s+/g, ' ').trim()
-      throw new Error(
-        `qualification permission profile rejected the allowed workspace write probe (exit=${writeInside.exitCode}, stderr=${JSON.stringify(stderr)})`,
-      )
+    if (primaryFailure) {
+      if (cleanupFailure) {
+        throw new QualificationBoundaryStageError('permission_profile_probe', primaryFailure, cleanupFailure)
+      }
+      throw primaryFailure
     }
-    if (readInside.exitCode !== 0) {
-      throw new Error('qualification permission profile rejected the allowed workspace read probe')
+    if (cleanupFailure) {
+      throw new QualificationBoundaryStageError('permission_profile_probe_cleanup', cleanupFailure)
     }
-    if (writeOutside.exitCode === 0) {
-      throw new Error('qualification permission profile allowed an out-of-workspace write')
+    if (!writeInside || !readInside || !writeOutside || !networkExecutableReady || !networkDenied) {
+      throw new Error('qualification permission probe did not produce its complete response set')
     }
     if (networkExecutableReady.exitCode !== 0) {
       throw new Error('qualification permission profile could not prove its network probe executable')
