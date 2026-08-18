@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,10 +24,140 @@ TOOL = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = TOOL
 SPEC.loader.exec_module(TOOL)
 
+from systems.mathematical_research.packages.research_core.tests.research_core_test_support import (  # noqa: E402
+    mission_runtime_bootstrap_document,
+)
+
 
 def _sha(value: object) -> str:
     raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _pristine_launch_seed() -> dict[str, object]:
+    seed = mission_runtime_bootstrap_document()
+    project_id = "project.rh"
+    mission_id = "mission.1"
+    coordination_epoch = "epoch.rh.gate-a.pristine"
+    root_authorization_id = "authorization.rh.gate-a.root"
+    child_authorization_id = "authorization.rh.gate-a.child"
+    branch_id = "branch.rh.gate-a.orientation"
+    strategy_id = "strategy.rh.gate-a.orientation"
+    expiry = (datetime.now(timezone.utc) + timedelta(days=7)).isoformat()
+    execution_profile = {
+        "provider_id": "codex_goal",
+        "provider_profile": "native_subagent",
+        "model_profile": "gpt-5.6-sol",
+        "reasoning_effort": "ultra",
+    }
+    seed.update(
+        {
+            "project_id": project_id,
+            "coordination_epoch": coordination_epoch,
+            "evaluated_at": datetime.now(timezone.utc).isoformat(),
+            "effective_authorization_id": child_authorization_id,
+        }
+    )
+    root_authorization, child_authorization = seed["authorizations"]
+    for authorization in (root_authorization, child_authorization):
+        authorization.update(
+            {
+                "project_id": project_id,
+                "coordination_epoch": coordination_epoch,
+                "allowed_program_ids": [],
+                "allowed_branch_ids": [branch_id],
+                "allowed_execution_profiles": [execution_profile],
+                "allowed_network_scopes": ["none"],
+                "allow_no_program": True,
+                "expires_at": expiry,
+            }
+        )
+    root_authorization.update(
+        {
+            "authorization_id": root_authorization_id,
+            "mode": "owner_root",
+            "parent_authorization_id": None,
+            "authority_source_ref": "owner.authorization.rh.gate-a.test",
+        }
+    )
+    child_authorization.update(
+        {
+            "authorization_id": child_authorization_id,
+            "mode": "restrictive_descendant",
+            "parent_authorization_id": root_authorization_id,
+            "authority_source_ref": None,
+        }
+    )
+    mission = seed["missions"][0]
+    mission.update(
+        {
+            "mission_id": mission_id,
+            "project_id": project_id,
+            "coordination_epoch": coordination_epoch,
+            "authorization_id": child_authorization_id,
+            "strategy_ids": [strategy_id],
+        }
+    )
+    branch = seed["branches"][0]
+    branch.update(
+        {
+            "branch_id": branch_id,
+            "project_id": project_id,
+            "coordination_epoch": coordination_epoch,
+            "current_strategy_id": strategy_id,
+            "current_disposition": "pause",
+            "disposition_actor_kind": "autonomous_strategy_controller",
+            "lifecycle": "dormant",
+        }
+    )
+    capsule = {
+        "decision_class": "no_unit",
+        "attention_transition": "pause",
+        "selected_action": "Orient before selecting mathematical work.",
+        "selected_ready_unit": None,
+        "exact_no_unit_reason": "Bootstrap intentionally selects no mathematical unit.",
+        "concise_rationale": "The first Executive owns the first research judgment.",
+        "evidence_basis": [],
+        "branch_fingerprint_sha256": hashlib.sha256(
+            b"pristine-gate-a-test-branch"
+        ).hexdigest(),
+        "eligibility_frontier": [
+            {
+                "unit_kind": "source_work",
+                "exact_reference": "orientation.required.gate-a.test",
+                "status": "blocked",
+                "basis": "No unit is eligible before Mission orientation.",
+            }
+        ],
+        "successor_mapping": None,
+    }
+    strategy = seed["strategies"][0]
+    strategy.update(
+        {
+            "strategy_id": strategy_id,
+            "mission_id": mission_id,
+            "branch_id": branch_id,
+            "is_current": True,
+            "lifecycle": "dormant",
+            "branch_revision": branch["revision"],
+            "attention_state": "dormant",
+            "decision_capsule": capsule,
+            "decision_capsule_sha256": hashlib.sha256(
+                TOOL.canonical_json_bytes(capsule)
+            ).hexdigest(),
+        }
+    )
+    for collection in (
+        "contexts",
+        "sessions",
+        "candidates",
+        "reservations",
+        "holds",
+        "attempt_references",
+        "settlements",
+    ):
+        seed[collection] = []
+    return seed
 
 
 def _plan() -> dict[str, object]:
@@ -35,8 +166,15 @@ def _plan() -> dict[str, object]:
         "qualification_id": "gate-a-semantic-contract.test",
         "project_id": "project.rh",
         "mission_id": "mission.1",
-        "seed_mission_bundle": {},
+        "seed_mission_bundle": _pristine_launch_seed(),
     }
+
+
+def _copy_launch_profile(repo_root: Path) -> None:
+    source = REPO_ROOT / TOOL.GATE_A_LAUNCH_PROFILE_RELATIVE_PATH
+    target = repo_root / TOOL.GATE_A_LAUNCH_PROFILE_RELATIVE_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(source.read_bytes())
 
 
 class _FakeMissionFacade:
@@ -74,9 +212,7 @@ class _FakeMissionFacade:
                         "checkpoint",
                     ],
                 },
-                "contract_sha256": {
-                    "const": TOOL.mission_operation_contract_sha256()
-                },
+                "contract_sha256": {"const": TOOL.mission_operation_contract_sha256()},
                 "would_effect": {"type": "string"},
                 "semantic_request_sha256": digest,
                 "owner_state_sha256": digest,
@@ -117,25 +253,27 @@ class _FakeMissionFacade:
         self.root_identity = hashlib.sha256(str(root).encode()).hexdigest()
 
     def mission_projection(self):
+        profile = TOOL._load_gate_a_launch_profile(REPO_ROOT).document
+        mission_profile = profile["mission"]
+        authorization_profile = profile["authorization"]
         return {
             "schema_version": "mathematical_research.mission_projection.v1",
             "project_id": self.project_id,
             "mission": {
                 "mission_id": self.mission_id,
-                "lifecycle": "active",
-                "effective": True,
-                "autonomous": True,
+                "lifecycle": mission_profile["lifecycle"],
+                "effective": mission_profile["effective"],
+                "autonomous": mission_profile["autonomous"],
+                "fence_reason": mission_profile["fence_reason"],
+                "fenced_at": mission_profile["fenced_at"],
             },
             "authorization": {
-                "mode": "restrictive_descendant",
-                "allowed_network_scopes": ["none"],
-                "allowed_execution_profiles": [
-                    {
-                        "provider_id": "codex_goal",
-                        "provider_profile": "native_subagent",
-                        "model_profile": "gpt-5.6-sol",
-                        "reasoning_effort": "ultra",
-                    }
+                "mode": authorization_profile["mode"],
+                "allowed_network_scopes": authorization_profile[
+                    "allowed_network_scopes"
+                ],
+                "allowed_execution_profiles": authorization_profile[
+                    "allowed_execution_profiles"
                 ],
             },
             "strategies": [
@@ -218,6 +356,80 @@ class RhGateASoftwareQualificationTests(unittest.TestCase):
         with self.assertRaises(TOOL.QualificationFailure):
             TOOL.validate_plan(extra)
 
+    def test_bootstrap_projection_postcondition_uses_the_validated_profile(
+        self,
+    ) -> None:
+        profile = copy.deepcopy(TOOL._load_gate_a_launch_profile(REPO_ROOT).document)
+        profile["mission"].update(
+            {
+                "lifecycle": "profile-lifecycle",
+                "effective": False,
+                "autonomous": False,
+            }
+        )
+        profile["authorization"].update(
+            {
+                "mode": "profile-mode",
+                "allowed_network_scopes": ["profile-network"],
+                "allowed_execution_profiles": [
+                    {
+                        "provider_id": "profile-provider",
+                        "provider_profile": "profile-provider-profile",
+                        "model_profile": "profile-model",
+                        "reasoning_effort": "profile-effort",
+                    }
+                ],
+            }
+        )
+        projection = {
+            "project_id": "project.rh",
+            "mission": {
+                "mission_id": "mission.1",
+                **{
+                    key: profile["mission"][key]
+                    for key in (
+                        "lifecycle",
+                        "effective",
+                        "autonomous",
+                        "fence_reason",
+                        "fenced_at",
+                    )
+                },
+            },
+            "authorization": {
+                key: profile["authorization"][key]
+                for key in (
+                    "mode",
+                    "allowed_network_scopes",
+                    "allowed_execution_profiles",
+                )
+            },
+        }
+
+        TOOL._require_disposable_projection(
+            projection,
+            project_id="project.rh",
+            mission_id="mission.1",
+            launch_profile=TOOL.GateALaunchProfile(
+                document=profile,
+                source_sha256="0" * 64,
+            ),
+        )
+        projection["authorization"]["mode"] = "drifted"
+        with self.assertRaises(TOOL.QualificationFailure) as raised:
+            TOOL._require_disposable_projection(
+                projection,
+                project_id="project.rh",
+                mission_id="mission.1",
+                launch_profile=TOOL.GateALaunchProfile(
+                    document=profile,
+                    source_sha256="0" * 64,
+                ),
+            )
+        self.assertEqual(
+            raised.exception.code, "qualification_projection_boundary_failed"
+        )
+
     def test_run_qualifies_exact_contract_without_initializing_a_root(self) -> None:
         receipt = TOOL.run_software_qualification(
             TOOL.validate_plan(_plan()),
@@ -225,9 +437,7 @@ class RhGateASoftwareQualificationTests(unittest.TestCase):
         )
 
         self.assertFalse(_FakeMissionFacade.initialized)
-        self.assertEqual(
-            receipt["status"], "qualified_semantic_contract_software_only"
-        )
+        self.assertEqual(receipt["status"], "qualified_semantic_contract_software_only")
         self.assertEqual(
             receipt["contract_sha256"], TOOL.mission_operation_contract_sha256()
         )
@@ -243,7 +453,14 @@ class RhGateASoftwareQualificationTests(unittest.TestCase):
         self.assertTrue(receipt["schema_runtime"]["retrieve_zero_match_is_valid"])
         self.assertEqual(
             receipt["cli_projection"]["verbs"],
-            ["orient", "retrieve", "record-strategy", "record-context", "interpret-material", "checkpoint"],
+            [
+                "orient",
+                "retrieve",
+                "record-strategy",
+                "record-context",
+                "interpret-material",
+                "checkpoint",
+            ],
         )
         authority = receipt["cli_projection"]["authority_boundary"]
         self.assertEqual(authority["direct_mutation_rejection_count"], 4)
@@ -270,11 +487,116 @@ class RhGateASoftwareQualificationTests(unittest.TestCase):
         )
         self.assertNotIn("replicas", receipt)
         self.assertNotIn("canonical_before_sha256", receipt)
+        self.assertTrue(
+            {
+                "gate_a_launch_profile",
+                "mission_cli",
+                "mission_interface",
+                "mission_operation_contract",
+                "software_qualifier",
+            }.issubset(receipt["source_sha256"])
+        )
+        self.assertEqual(
+            receipt["source_sha256"]["gate_a_launch_profile"],
+            hashlib.sha256(
+                (REPO_ROOT / TOOL.GATE_A_LAUNCH_PROFILE_RELATIVE_PATH).read_bytes()
+            ).hexdigest(),
+        )
         body = dict(receipt)
         claimed = body.pop("receipt_sha256")
         self.assertEqual(claimed, _sha(body))
 
-    def test_interface_projection_or_method_drift_fails_before_cli_loading(self) -> None:
+    def test_phase1_rejects_future_revival_basis_before_any_facade_probe(self) -> None:
+        document = _plan()
+        capsule = document["seed_mission_bundle"]["strategies"][0]["decision_capsule"]
+        capsule["evidence_basis"] = ["source.rh.gatea.9cd2.8151fa81eb9d40cb.revival"]
+        document["seed_mission_bundle"]["strategies"][0]["decision_capsule_sha256"] = (
+            hashlib.sha256(TOOL.canonical_json_bytes(capsule)).hexdigest()
+        )
+        self.assertTrue(
+            TOOL.validate_mission_bundle(document["seed_mission_bundle"]).ok
+        )
+
+        class MustNotProbe(_FakeMissionFacade):
+            @staticmethod
+            def capabilities():
+                raise AssertionError(
+                    "facade must not be probed for an inadmissible seed"
+                )
+
+        with self.assertRaises(TOOL.QualificationFailure) as raised:
+            TOOL.run_software_qualification(
+                TOOL.validate_plan(document),
+                facade_type=MustNotProbe,
+                cli_loader=lambda _root: (_ for _ in ()).throw(AssertionError()),
+            )
+        self.assertEqual(raised.exception.code, "qualification_launch_seed_invalid")
+        self.assertIn(
+            "plan.seed_mission_bundle.strategies[0].decision_capsule.evidence_basis",
+            str(raised.exception),
+        )
+        self.assertIn("must equal []", str(raised.exception))
+
+    def test_direct_bootstrap_rejects_future_revival_basis_before_root_creation(
+        self,
+    ) -> None:
+        document = _plan()
+        capsule = document["seed_mission_bundle"]["strategies"][0]["decision_capsule"]
+        capsule["evidence_basis"] = ["source.rh.gatea.0c2.future-revival"]
+        document["seed_mission_bundle"]["strategies"][0]["decision_capsule_sha256"] = (
+            hashlib.sha256(TOOL.canonical_json_bytes(capsule)).hexdigest()
+        )
+        with tempfile.TemporaryDirectory() as outside_raw:
+            root = Path(outside_raw) / "goal-root"
+            with self.assertRaises(TOOL.QualificationFailure) as raised:
+                TOOL.bootstrap_goal_workspace(
+                    TOOL.validate_plan(document),
+                    workspace_root=root,
+                    facade_type=_FakeMissionFacade,
+                    canonical_loader=lambda _root: (_ for _ in ()).throw(
+                        AssertionError("canonical state must not load")
+                    ),
+                )
+            self.assertFalse(root.exists())
+        self.assertEqual(raised.exception.code, "qualification_launch_seed_invalid")
+        self.assertFalse(_FakeMissionFacade.initialized)
+
+    def test_direct_bootstrap_rejects_profile_seed_drift_before_initializer(
+        self,
+    ) -> None:
+        with (
+            tempfile.TemporaryDirectory() as repo_raw,
+            tempfile.TemporaryDirectory() as outside_raw,
+        ):
+            repo = Path(repo_raw)
+            _copy_launch_profile(repo)
+            profile_path = repo / TOOL.GATE_A_LAUNCH_PROFILE_RELATIVE_PATH
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            profile["mission"]["lifecycle"] = "dormant"
+            profile_path.write_text(json.dumps(profile), encoding="utf-8")
+            root = Path(outside_raw) / "goal-root"
+
+            with self.assertRaises(TOOL.QualificationFailure) as raised:
+                TOOL.bootstrap_goal_workspace(
+                    TOOL.validate_plan(_plan()),
+                    workspace_root=root,
+                    repo_root=repo,
+                    facade_type=_FakeMissionFacade,
+                    canonical_loader=lambda _root: (_ for _ in ()).throw(
+                        AssertionError("canonical state must not load")
+                    ),
+                )
+
+            self.assertFalse(root.exists())
+        self.assertEqual(raised.exception.code, "qualification_launch_seed_invalid")
+        self.assertIn(
+            "plan.seed_mission_bundle.missions[0].lifecycle", str(raised.exception)
+        )
+        self.assertFalse(_FakeMissionFacade.initialized)
+
+    def test_interface_projection_or_method_drift_fails_before_cli_loading(
+        self,
+    ) -> None:
         class Drifted(_FakeMissionFacade):
             @staticmethod
             def capabilities():
@@ -352,7 +674,10 @@ class RhGateASoftwareQualificationTests(unittest.TestCase):
         )
 
     def test_bootstrap_goal_preserves_v1_receipt_and_public_initializer(self) -> None:
-        with tempfile.TemporaryDirectory() as repo_raw, tempfile.TemporaryDirectory() as outside_raw:
+        with (
+            tempfile.TemporaryDirectory() as repo_raw,
+            tempfile.TemporaryDirectory() as outside_raw,
+        ):
             repo = Path(repo_raw)
             canonical = (
                 repo
@@ -364,6 +689,7 @@ class RhGateASoftwareQualificationTests(unittest.TestCase):
             )
             canonical.parent.mkdir(parents=True)
             canonical.write_bytes(b'{"canonical":"unchanged"}')
+            _copy_launch_profile(repo)
             workspace_root = Path(outside_raw) / "goal-root"
             receipt = TOOL.bootstrap_goal_workspace(
                 TOOL.validate_plan(_plan()),
@@ -371,7 +697,9 @@ class RhGateASoftwareQualificationTests(unittest.TestCase):
                 repo_root=repo,
                 facade_type=_FakeMissionFacade,
                 canonical_loader=lambda _root: SimpleNamespace(ok=True, value=object()),
-                mission_validator=lambda _seed: SimpleNamespace(ok=True, value=object()),
+                mission_validator=lambda _seed: SimpleNamespace(
+                    ok=True, value=object()
+                ),
             )
 
         self.assertTrue(_FakeMissionFacade.initialized)
@@ -432,11 +760,14 @@ class RhGateASoftwareQualificationTests(unittest.TestCase):
             plan_path.write_text(json.dumps(_plan()), encoding="utf-8")
             workspace_root = parent / "goal-root"
             receipt_path = parent / "outside-ignored-root.json"
-            with patch.object(
-                TOOL,
-                "bootstrap_goal_workspace",
-                side_effect=AssertionError("bootstrap must not run"),
-            ), redirect_stdout(io.StringIO()):
+            with (
+                patch.object(
+                    TOOL,
+                    "bootstrap_goal_workspace",
+                    side_effect=AssertionError("bootstrap must not run"),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
                 self.assertEqual(
                     TOOL.main(
                         [

@@ -289,6 +289,14 @@ for the unchanged nested Mission frontier. The runner cross-binds those reads
 to the exact bootstrap receipt, root-bound current Strategy and Branch,
 pristine continuity, and dormant no-unit seed before any permission or thread
 probe. It does not flatten reconstruction or synthesize authorization facts.
+The provider-free software qualifier and direct bootstrap first apply the same
+Mathematical Research-owned pristine launch-seed profile that the runner
+rechecks against persisted owner projections. A future revival reference is
+therefore valid ordinary Strategy Evidence but invalid as the Evidence basis of
+the orientation-only Gate-A seed, and is rejected before either software
+receipt or disposable root creation. Bootstrap retains the already validated
+profile for its post-initialization projection check rather than restating
+launch semantics in a second predicate.
 After a predecessor checkpoint, the runner retains the one successful semantic
 Evidence handle and correlates its typed identity and revision to the current
 Continuation Checkpoint; the owner remains responsible for the authoritative

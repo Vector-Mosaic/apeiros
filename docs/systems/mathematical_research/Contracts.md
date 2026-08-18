@@ -271,6 +271,24 @@ references before provider-free probes. Cross-domain predecessor handoff maps
 the successful semantic Evidence handle to the current Continuation Checkpoint
 by kind, identity, and revision, passes that handle unchanged, and leaves the
 authoritative Evidence payload-digest comparison to successor epoch-open.
+`contracts/rh_gate_a_pristine_launch_seed_profile.v1.json` is the one
+qualification-specific owner of the pristine launch-seed meaning shared by the
+software qualifier, bootstrap, and terminal runner check. It requires the
+fresh active Mission, restrictive Sol/Ultra authorization ancestry, one dormant
+no-unit Strategy and Branch, an empty Strategy Evidence basis, and empty
+pre-research collections. The general Mission bundle contract remains broader;
+a generally valid dormant Strategy may carry Evidence in ordinary Mission
+state. A Gate-A seed outside this narrower profile fails provider-free software
+qualification and direct bootstrap before a receipt or Mission root is created.
+The software receipt's `source_sha256` object is an open, additive inventory of
+named qualification sources rather than a closed public vocabulary. Its
+`gate_a_launch_profile` entry records the SHA-256 of the exact raw profile bytes
+validated by Phase1; adding a named source preserves the v2 receipt schema and
+all existing source entries. Bootstrap carries that same validated profile
+document and raw-byte identity through initialization and its projection
+postcondition, while the terminal runner loads the same canonical profile path.
+No existing digest field is redefined and the closed bootstrap and runner
+schemas remain unchanged.
 The contract is exercised by the focused provider-free Gate-A source target, but
 that target does not establish an exact pushed-building full-system `SYS-CI`
 qualification. The contract remains `preactivation_only`: it does not establish
