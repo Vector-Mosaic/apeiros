@@ -20,11 +20,13 @@ for value in (PACKAGE_ROOT, Path(__file__).resolve().parent):
         sys.path.insert(0, str(value))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.context_catalog import parse_native_context_handle  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
     commit_executive_epoch,
     prepare_executive_epoch_record,
+    read_continuity_entry,
 )
 from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
@@ -644,6 +646,73 @@ class MissionInterfaceTests(unittest.TestCase):
             checkpoint_handle,
         )
         self.assertEqual(canonical_json_bytes(first), canonical_json_bytes(second))
+        body = {
+            key: value
+            for key, value in first.items()
+            if key != "projection_sha256"
+        }
+        self.assertEqual(
+            first["projection_sha256"],
+            hashlib.sha256(canonical_json_bytes(body)).hexdigest(),
+        )
+        self.assertEqual(dict(self.store.read_metadata()), metadata_before)
+
+    def test_reconstruction_round_trips_exact_failed_epoch_handle_without_writing(
+        self,
+    ) -> None:
+        self.interface.open_executive_epoch_from_owner(
+            self._host_predecessor_binding()
+        )
+        failed = self.interface.record_failed_executive_epoch_from_owner(
+            {"reason": "boundary_failure"}
+        )
+        failed_epoch_handle = failed["failed_epoch_handle"]
+        metadata_before = dict(self.store.read_metadata())
+
+        first = self.interface.reconstruct()
+        reopened = MissionInterface.open(
+            self.store.paths.root,
+            expected_project_id="project.rh",
+            expected_mission_id="mission.1",
+        )
+        second = reopened.reconstruct()
+
+        self.assertIsNone(first["current_checkpoint"])
+        failed_interval = first["failed_epoch_interval"]
+        self.assertEqual(failed_interval["record_handle"], failed_epoch_handle)
+        self.assertEqual(
+            second["failed_epoch_interval"]["record_handle"],
+            failed_epoch_handle,
+        )
+        self.assertEqual(canonical_json_bytes(first), canonical_json_bytes(second))
+        parsed_handle = parse_native_context_handle(failed_epoch_handle)
+        self.assertEqual(parsed_handle["kind"], "evidence")
+        self.assertEqual(
+            parsed_handle["identity"], failed_interval["reference"]["identity"]
+        )
+        self.assertEqual(
+            parsed_handle["revision"], failed_interval["reference"]["revision"]
+        )
+        persisted_entry = read_continuity_entry(
+            self.store,
+            cas=self.cas,
+            mission_id="mission.1",
+            revision=int(failed_interval["reference"]["revision"]),
+        )
+        self.assertEqual(
+            parsed_handle["payload_sha256"],
+            persisted_entry.evidence_payload_digest,
+        )
+        self.assertEqual(
+            failed_interval["reference"]["digest_sha256"],
+            hashlib.sha256(
+                canonical_json_bytes(failed_interval["document"])
+            ).hexdigest(),
+        )
+        self.assertNotEqual(
+            parsed_handle["payload_sha256"],
+            failed_interval["reference"]["digest_sha256"],
+        )
         body = {
             key: value
             for key, value in first.items()

@@ -30,14 +30,15 @@ import {
   type CompatiblePredecessorRelease,
   type MissionHostConfig,
 } from './config.js'
-import type {
-  ExecutiveEpochBinding,
-  GoalStopContext,
-  JsonObject,
-  MissionHostRole,
-  MissionOwnerBridge,
-  OpenExecutiveEpochInput,
-  SemanticOperationBinding,
+import {
+  MissionBridgeError,
+  type ExecutiveEpochBinding,
+  type GoalStopContext,
+  type JsonObject,
+  type MissionHostRole,
+  type MissionOwnerBridge,
+  type OpenExecutiveEpochInput,
+  type SemanticOperationBinding,
 } from './mission-bridge.js'
 import {
   HOST_STATE_SCHEMA_VERSION,
@@ -954,8 +955,12 @@ const INCIDENT_CONTINUITY_IDENTITY = 'mission-continuity:mission.rh'
 const INCIDENT_SOURCE_THREAD_ID = 'thread.2ce9-active'
 const INCIDENT_CONTEXTUAL_THREAD_ID = 'thread.contextual-replacement'
 
-function incidentContinuityHandle(revision: number, digestDigit: string): string {
-  return `ctxh1/evidence/${encodeURIComponent(INCIDENT_CONTINUITY_IDENTITY)}/${revision}/${digestDigit.repeat(64)}`
+function incidentContinuityHandle(
+  revision: number,
+  digestDigit: string,
+  identity = INCIDENT_CONTINUITY_IDENTITY,
+): string {
+  return `ctxh1/evidence/${encodeURIComponent(identity)}/${revision}/${digestDigit.repeat(64)}`
 }
 
 const INCIDENT_REV2 = incidentContinuityHandle(2, '2')
@@ -1101,7 +1106,10 @@ class IncidentBridge implements MissionOwnerBridge {
   headKind: 'failed_executive_epoch' | 'executive_epoch' | 'continuation_checkpoint' =
     'failed_executive_epoch'
   headRevision = 6
-  headDigestDigit = '6'
+  headDigestDigit = '9'
+  headPayloadDigestDigit = '6'
+  recordHandleIdentity = INCIDENT_CONTINUITY_IDENTITY
+  recordHandleRevision = 6
   failedExecutiveEpochId = 'epoch.2ce9-active'
   failureReason: GoalEpochStopReason = 'dead_runner_recovery'
   committedMaterialReferences: unknown[] = []
@@ -1109,6 +1117,8 @@ class IncidentBridge implements MissionOwnerBridge {
   mathematicalEffect = 'none'
   strategyEffect = 'none'
   currentCheckpoint: JsonObject | null = null
+  rejectOwnerOpen = false
+  lostOwnerOpenResponses = 0
 
   constructor(
     private readonly hostConfig: MissionHostConfig,
@@ -1124,6 +1134,9 @@ class IncidentBridge implements MissionOwnerBridge {
     this.headKind = 'failed_executive_epoch'
     this.headRevision = revision
     this.headDigestDigit = String(revision)
+    this.headPayloadDigestDigit = String(revision)
+    this.recordHandleIdentity = INCIDENT_CONTINUITY_IDENTITY
+    this.recordHandleRevision = revision
     this.failedExecutiveEpochId = executiveEpochId
     this.failureReason = reason
     this.currentCheckpoint = null
@@ -1158,6 +1171,11 @@ class IncidentBridge implements MissionOwnerBridge {
     const reference = this.reference()
     return {
       reference,
+      record_handle: incidentContinuityHandle(
+        this.recordHandleRevision,
+        this.headPayloadDigestDigit,
+        this.recordHandleIdentity,
+      ),
       document: {
         canonical_effect: this.canonicalEffect,
         committed_material_references: structuredClone(this.committedMaterialReferences),
@@ -1201,6 +1219,13 @@ class IncidentBridge implements MissionOwnerBridge {
     this.events.push(
       `open:${input.role}:${input.openingDisposition}:${input.predecessorCheckpointHandle ?? 'none'}`,
     )
+    if (this.rejectOwnerOpen) {
+      throw new MissionBridgeError(
+        'RH Mission owner rejected host action open_executive_epoch',
+        1,
+        [{ code: 'invalid_invocation', message: 'unretained owner detail' }],
+      )
+    }
     const replayed = this.headKind === 'executive_epoch' && this.headRevision === 7
     if (replayed) {
       this.events.push('owner:open-replay:7')
@@ -1209,6 +1234,10 @@ class IncidentBridge implements MissionOwnerBridge {
     this.headRevision = 7
     this.headDigestDigit = '7'
     this.currentCheckpoint = null
+    if (this.lostOwnerOpenResponses > 0) {
+      this.lostOwnerOpenResponses -= 1
+      throw new MissionBridgeError('RH Mission bridge emitted no JSON result object', 1)
+    }
     return {
       executive_epoch_handle: INCIDENT_REV7,
       executive_epoch_id: `epoch.${input.rootThreadId}`,
@@ -1462,15 +1491,130 @@ class ContextualFailureBoundary implements CodexEpochBoundary {
   }
 }
 
+class ContextualOwnerOpenFailureBoundary implements CodexEpochBoundary {
+  private request: BoundedGoalEpochRequest | null = null
+  readCalls = 0
+  stopCalls = 0
+  diagnostic: JsonObject | null = null
+
+  constructor(
+    private readonly events: string[],
+    private readonly workspaceRoot: string,
+    private readonly callbacks: CodexEpochBoundaryCallbacks,
+  ) {}
+
+  async start(): Promise<void> {
+    this.events.push('boundary:contextual-owner-open-start')
+  }
+
+  async stop(): Promise<void> {
+    this.events.push('boundary:contextual-owner-open-boundary-stop')
+  }
+
+  async startBoundedGoalEpoch(request: BoundedGoalEpochRequest): Promise<BoundedGoalEpochHandle> {
+    this.request = request
+    this.events.push('boundary:start-epoch:1')
+    await this.callbacks.onEpochIdentityMaterialized({
+      threadId: INCIDENT_CONTEXTUAL_THREAD_ID,
+      workspaceRoot: this.workspaceRoot,
+      sessionId: INCIDENT_CONTEXTUAL_THREAD_ID,
+      appServerPid: 2002,
+    })
+    return {
+      threadId: INCIDENT_CONTEXTUAL_THREAD_ID,
+      turnId: 'turn.contextual-replacement',
+      goal: {
+        threadId: INCIDENT_CONTEXTUAL_THREAD_ID,
+        objective: request.objective,
+        status: 'active',
+        tokenBudget: request.tokenBudget,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      workspaceRoot: this.workspaceRoot,
+      deadlineAt: '2026-08-19T23:00:00Z',
+      instructionSources: [],
+      limits: {
+        tokenBudget: request.tokenBudget,
+        wallClockMs: request.wallClockMs,
+        maxConcurrentSubagents: request.maxConcurrentSubagents,
+        networkAccess: false,
+        writableRoots: [this.workspaceRoot],
+        readOnlyRoots: ['/release'],
+        dynamicTools: 2,
+        environments: 0,
+        selectedCapabilityRoots: 0,
+        exposedMcpTools: 0,
+        modelLocalFilesystemTools: 0,
+        modelNetworkTools: 0,
+        nativeSubagentsInheritNoEnvironment: true,
+        nativeSubagentsInheritInstructionSources: true,
+        toolSurfaceContract: 'no-environment-v1',
+        permissionProfileId: request.permissionProfileId,
+      },
+    }
+  }
+
+  async readGoalEpochState(): Promise<GoalEpochState> {
+    assert.ok(this.request)
+    this.readCalls += 1
+    assert.equal(this.readCalls, 1, 'owner-open failure must not continue the Goal')
+    const disposition = await this.callbacks.onDynamicToolCall({
+      threadId: INCIDENT_CONTEXTUAL_THREAD_ID,
+      turnId: 'turn.contextual-replacement',
+      callId: 'disposition.contextual',
+      tool: 'rh_successor_disposition',
+      namespace: null,
+      arguments: { disposition: 'adopt' },
+      qualificationEventOrdinal: 1,
+    })
+    assert.equal(disposition.success, false)
+    const content = disposition.contentItems[0]
+    assert.equal(content?.type, 'inputText')
+    this.diagnostic = JSON.parse(content?.text ?? '') as JsonObject
+    return {
+      goal: null,
+      threadStatus: 'idle',
+      activeTurnId: null,
+      descendants: [],
+      nativeDelegations: [],
+      nativeMaterialObservations: [],
+      modelAttestation: null,
+    }
+  }
+
+  async stopBoundedGoalEpoch(
+    threadId: string,
+    reason: GoalEpochStopReason,
+  ): Promise<GoalEpochStopResult> {
+    this.stopCalls += 1
+    this.events.push(`boundary:contextual-owner-open-stop:${reason}`)
+    await this.callbacks.onGoalTermination({
+      threadId,
+      turnId: 'turn.contextual-replacement',
+      reason,
+      containmentScope: 'goal_local',
+    })
+    return { threadId, goal: null, interruptedTurnId: 'turn.contextual-replacement', goalCleared: true }
+  }
+
+  async finalizeCompletedGoalEpoch(): Promise<GoalEpochState> {
+    throw new Error('owner-open rejection must not finalize')
+  }
+}
+
 class IncidentBoundaryFactory implements CodexEpochBoundaryFactory {
   readonly requests: BoundedGoalEpochRequest[] = []
   creates = 0
+  ownerOpenFailureBoundary: ContextualOwnerOpenFailureBoundary | null = null
 
   constructor(
     private readonly events: string[],
     private readonly sourceActive: NonNullable<MissionHostState['activeEpoch']>,
     private readonly recoveryDisposition: RecoveryDisposition = 'active_root_stopped_and_archived',
-    private readonly finalMode: 'stop' | 'checkpoint' | 'fail' = 'stop',
+    private readonly finalMode: 'stop' | 'checkpoint' | 'fail' | 'owner_open_reject' = 'stop',
   ) {}
 
   create(workspaceRoot: string, callbacks: CodexEpochBoundaryCallbacks): CodexEpochBoundary {
@@ -1485,6 +1629,14 @@ class IncidentBoundaryFactory implements CodexEpochBoundaryFactory {
     }
     if (this.finalMode === 'fail') {
       return new ContextualFailureBoundary(this.events, workspaceRoot, callbacks)
+    }
+    if (this.finalMode === 'owner_open_reject') {
+      this.ownerOpenFailureBoundary = new ContextualOwnerOpenFailureBoundary(
+        this.events,
+        workspaceRoot,
+        callbacks,
+      )
+      return this.ownerOpenFailureBoundary
     }
     return new FakeBoundary(
       this.events,
@@ -1511,6 +1663,34 @@ class FailOnceAdoptionStore extends MemoryStateStore {
     if (!this.failed && state.releaseSha === this.targetReleaseSha && state.releaseTransitions?.length === 3) {
       this.failed = true
       throw new Error('injected one-shot adoption save failure')
+    }
+    await super.save(state)
+  }
+}
+
+class FailOnceOwnerOpenStore extends MemoryStateStore {
+  private failed = false
+
+  override async save(state: MissionHostState): Promise<void> {
+    if (
+      !this.failed &&
+      state.activeEpoch?.openingDisposition === 'adopt' &&
+      state.activeEpoch.executiveEpochHandle === INCIDENT_REV7
+    ) {
+      this.failed = true
+      throw new Error('injected owner-open Host save failure')
+    }
+    await super.save(state)
+  }
+}
+
+class FailOnceTerminalContainmentStore extends MemoryStateStore {
+  private failed = false
+
+  override async save(state: MissionHostState): Promise<void> {
+    if (!this.failed && state.activeEpoch === null && state.recoveryTerminalFailure !== null) {
+      this.failed = true
+      throw new Error('injected terminal containment save failure')
     }
     await super.save(state)
   }
@@ -1779,6 +1959,14 @@ for (const [finalMode, recoveryDisposition] of [
     const hostConfig = config()
     const source = source2ce9State(hostConfig)
     const bridge = new IncidentBridge(hostConfig, events)
+    const ownerProjection = await bridge.reconstruct('host')
+    const failedInterval = ownerProjection.failed_epoch_interval as JsonObject
+    const failedReference = failedInterval.reference as JsonObject
+    assert.equal(failedInterval.record_handle, INCIDENT_REV6)
+    assert.notEqual(
+      String(failedInterval.record_handle).split('/').at(-1),
+      failedReference.digest_sha256,
+    )
     const store = new MemoryStateStore(source, events)
     const factory = new IncidentBoundaryFactory(
       events,
@@ -1846,6 +2034,372 @@ for (const [finalMode, recoveryDisposition] of [
     assert.deepEqual(store.state.completedEpochReceipts, receipts)
   })
 }
+
+test('contextual successor owner-open rejection terminalizes immediately without continuation or owner fabrication', async () => {
+  const events: string[] = []
+  const diagnostics: JsonObject[] = []
+  const hostConfig = config()
+  const source = source2ce9State(hostConfig)
+  const bridge = new IncidentBridge(hostConfig, events)
+  bridge.rejectOwnerOpen = true
+  const store = new MemoryStateStore(source, events)
+  const factory = new IncidentBoundaryFactory(
+    events,
+    source.activeEpoch!,
+    'active_root_stopped_and_archived',
+    'owner_open_reject',
+  )
+
+  const result = await new MissionHost(
+    hostConfig,
+    bridge,
+    factory,
+    store,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+    (diagnostic) => diagnostics.push({ ...diagnostic }),
+  ).run()
+
+  assert.equal(result.status, 'recovery_successor_failed')
+  assert.equal(result.completedEpochs, 0)
+  assert.equal(factory.creates, 2)
+  assert.equal(factory.ownerOpenFailureBoundary?.readCalls, 1)
+  assert.equal(factory.ownerOpenFailureBoundary?.stopCalls, 1)
+  assert.deepEqual(diagnostics, [
+    {
+      event: 'rh_mission_host.successor_owner_open_failed',
+      stage: 'successor_owner_open',
+      error_type: 'MissionBridgeError',
+      bridge_exit_code: 1,
+      owner_error_count: 1,
+    },
+  ])
+  assert.deepEqual(factory.ownerOpenFailureBoundary?.diagnostic, {
+    status: 'error',
+    error: {
+      type: 'MissionBridgeError',
+      message: 'RH Mission owner rejected host action open_executive_epoch',
+      stage: 'successor_owner_open',
+      exit_code: 1,
+      owner_error_count: 1,
+    },
+  })
+  assert.equal(
+    JSON.stringify(factory.ownerOpenFailureBoundary?.diagnostic).includes('unretained owner detail'),
+    false,
+  )
+  assert.equal(store.state.activeEpoch, null)
+  assert.equal(store.state.continuity?.handle, INCIDENT_REV6)
+  assert.equal(store.state.completedEpochReceipts.length, 0)
+  assert.equal(store.state.releaseTransitions?.length, 3)
+  assert.deepEqual(store.state.recoveryTerminalFailure, {
+    sourceContinuityHandle: INCIDENT_REV6,
+    replacementThreadId: INCIDENT_CONTEXTUAL_THREAD_ID,
+    reason: 'boundary_failure',
+    ownerFailedContinuityHandle: null,
+  })
+  assert.equal(
+    store.saves.some(
+      (saved) =>
+        saved.activeEpoch?.threadId === INCIDENT_CONTEXTUAL_THREAD_ID &&
+        saved.activeEpoch.openingDisposition === 'adopt' &&
+        saved.activeEpoch.executiveEpochHandle === null,
+    ),
+    true,
+  )
+  assert.equal(events.filter((event) => event.startsWith('open:fresh_successor:adopt:')).length, 1)
+  assert.equal(events.includes('terminate:fresh_successor'), false)
+  assert.equal(events.includes('failed:fresh_successor'), false)
+  assert.equal(events.filter((event) => event === 'boundary:start-epoch:1').length, 1)
+
+  const restartFactory = new FakeBoundaryFactory(events)
+  const restarted = await new MissionHost(
+    hostConfig,
+    bridge,
+    restartFactory,
+    store,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+  ).run()
+  assert.equal(restarted.status, 'recovery_successor_failed')
+  assert.equal(restartFactory.boundaries.length, 0)
+  assert.equal(store.state.releaseTransitions?.length, 3)
+})
+
+test('owner commit before Host handle save replays exact rev7 and terminalizes the same contextual Goal once', async () => {
+  const events: string[] = []
+  const diagnostics: JsonObject[] = []
+  const hostConfig = config()
+  const source = source2ce9State(hostConfig)
+  const bridge = new IncidentBridge(hostConfig, events)
+  const store = new FailOnceOwnerOpenStore(source, events)
+  const factory = new IncidentBoundaryFactory(
+    events,
+    source.activeEpoch!,
+    'active_root_stopped_and_archived',
+    'fail',
+  )
+
+  const result = await new MissionHost(
+    hostConfig,
+    bridge,
+    factory,
+    store,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+    (diagnostic) => diagnostics.push({ ...diagnostic }),
+  ).run()
+
+  assert.equal(result.status, 'recovery_successor_failed')
+  assert.equal(factory.creates, 2)
+  assert.deepEqual(diagnostics, [
+    {
+      event: 'rh_mission_host.successor_owner_open_failed',
+      stage: 'successor_owner_open',
+      error_type: 'MissionHostError',
+      bridge_exit_code: null,
+      owner_error_count: null,
+    },
+  ])
+  assert.equal(store.state.activeEpoch, null)
+  assert.equal(store.state.continuity?.handle, INCIDENT_REV8)
+  assert.equal(store.state.releaseTransitions?.length, 3)
+  assert.deepEqual(store.state.recoveryTerminalFailure, {
+    sourceContinuityHandle: INCIDENT_REV6,
+    replacementThreadId: INCIDENT_CONTEXTUAL_THREAD_ID,
+    reason: 'boundary_failure',
+    ownerFailedContinuityHandle: INCIDENT_REV8,
+  })
+  assert.equal(events.filter((event) => event.startsWith('open:fresh_successor:adopt:')).length, 2)
+  assert.equal(events.filter((event) => event === 'owner:open-replay:7').length, 1)
+  assert.equal(events.filter((event) => event === 'terminate:fresh_successor').length, 1)
+  assert.equal(events.filter((event) => event === 'failed:fresh_successor').length, 1)
+  assert.equal(events.filter((event) => event === 'boundary:start-epoch:1').length, 1)
+  assert.equal(store.saves.some((saved) => saved.activeEpoch?.executiveEpochHandle === INCIDENT_REV7), true)
+
+  const restartFactory = new FakeBoundaryFactory(events)
+  const restarted = await new MissionHost(
+    hostConfig,
+    bridge,
+    restartFactory,
+    store,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+  ).run()
+  assert.equal(restarted.status, 'recovery_successor_failed')
+  assert.equal(restartFactory.boundaries.length, 0)
+  assert.equal(store.state.releaseTransitions?.length, 3)
+})
+
+test('lost rev7 response plus ambiguous replay preserves active intent and restart binds the exact owner head', async () => {
+  const events: string[] = []
+  const diagnostics: JsonObject[] = []
+  const hostConfig = config()
+  const source = source2ce9State(hostConfig)
+  const bridge = new IncidentBridge(hostConfig, events)
+  bridge.lostOwnerOpenResponses = 2
+  const store = new MemoryStateStore(source, events)
+  const factory = new IncidentBoundaryFactory(
+    events,
+    source.activeEpoch!,
+    'active_root_stopped_and_archived',
+    'owner_open_reject',
+  )
+
+  await assert.rejects(
+    () =>
+      new MissionHost(
+        hostConfig,
+        bridge,
+        factory,
+        store,
+        async () => undefined,
+        undefined,
+        compatibleRelease,
+        (diagnostic) => diagnostics.push({ ...diagnostic }),
+      ).run(),
+    /successor owner open outcome is ambiguous and requires restart reconciliation/,
+  )
+
+  assert.equal(factory.ownerOpenFailureBoundary?.readCalls, 1)
+  assert.equal(factory.ownerOpenFailureBoundary?.stopCalls, 0)
+  assert.deepEqual(diagnostics, [
+    {
+      event: 'rh_mission_host.successor_owner_open_failed',
+      stage: 'successor_owner_open',
+      error_type: 'MissionBridgeError',
+      bridge_exit_code: 1,
+      owner_error_count: 0,
+    },
+  ])
+  assert.equal(store.state.activeEpoch?.openingDisposition, 'adopt')
+  assert.equal(store.state.activeEpoch?.executiveEpochHandle, null)
+  assert.equal(store.state.activeEpoch?.executiveEpochId, null)
+  assert.equal(store.state.continuity?.handle, INCIDENT_REV6)
+  assert.equal(store.state.recoveryTerminalFailure, null)
+  assert.equal(store.state.releaseTransitions?.length, 3)
+  assert.equal(events.includes('terminate:fresh_successor'), false)
+  assert.equal(events.includes('failed:fresh_successor'), false)
+
+  const durableActive = structuredClone(store.state.activeEpoch!)
+  const restartFactory = new IncidentBoundaryFactory(events, durableActive)
+  const restarted = await new MissionHost(
+    hostConfig,
+    bridge,
+    restartFactory,
+    store,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+  ).run()
+
+  assert.equal(restarted.status, 'recovery_successor_failed')
+  assert.equal(store.state.activeEpoch, null)
+  assert.equal(store.state.continuity?.handle, INCIDENT_REV8)
+  assert.deepEqual(store.state.recoveryTerminalFailure, {
+    sourceContinuityHandle: INCIDENT_REV6,
+    replacementThreadId: INCIDENT_CONTEXTUAL_THREAD_ID,
+    reason: 'dead_runner_recovery',
+    ownerFailedContinuityHandle: INCIDENT_REV8,
+  })
+  assert.equal(store.state.releaseTransitions?.length, 3)
+  assert.equal(events.filter((event) => event.startsWith('open:fresh_successor:adopt:')).length, 3)
+  assert.equal(events.filter((event) => event === 'owner:open-replay:7').length, 2)
+  assert.equal(events.filter((event) => event === 'terminate:fresh_successor').length, 1)
+  assert.equal(events.filter((event) => event === 'failed:fresh_successor').length, 1)
+})
+
+test('failed pre-handle terminal save leaves durable intent and restart terminalizes without owner mutation', async () => {
+  const events: string[] = []
+  const hostConfig = config()
+  const source = source2ce9State(hostConfig)
+  const bridge = new IncidentBridge(hostConfig, events)
+  bridge.rejectOwnerOpen = true
+  const store = new FailOnceTerminalContainmentStore(source, events)
+  const factory = new IncidentBoundaryFactory(
+    events,
+    source.activeEpoch!,
+    'active_root_stopped_and_archived',
+    'owner_open_reject',
+  )
+
+  await assert.rejects(
+    () =>
+      new MissionHost(
+        hostConfig,
+        bridge,
+        factory,
+        store,
+        async () => undefined,
+        undefined,
+        compatibleRelease,
+        () => undefined,
+      ).run(),
+    /successor owner open outcome is ambiguous and requires restart reconciliation/,
+  )
+
+  assert.equal(factory.ownerOpenFailureBoundary?.readCalls, 1)
+  assert.equal(factory.ownerOpenFailureBoundary?.stopCalls, 1)
+  assert.equal(store.state.activeEpoch?.openingDisposition, 'adopt')
+  assert.equal(store.state.activeEpoch?.executiveEpochHandle, null)
+  assert.equal(store.state.activeEpoch?.executiveEpochId, null)
+  assert.equal(store.state.continuity?.handle, INCIDENT_REV6)
+  assert.equal(store.state.recoveryTerminalFailure, null)
+  assert.equal(store.state.releaseTransitions?.length, 3)
+  assert.equal(events.includes('terminate:fresh_successor'), false)
+  assert.equal(events.includes('failed:fresh_successor'), false)
+
+  const durableActive = structuredClone(store.state.activeEpoch!)
+  const restartFactory = new IncidentBoundaryFactory(events, durableActive, 'already_archived_verified')
+  const restarted = await new MissionHost(
+    hostConfig,
+    bridge,
+    restartFactory,
+    store,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+  ).run()
+
+  assert.equal(restarted.status, 'recovery_successor_failed')
+  assert.equal(store.state.activeEpoch, null)
+  assert.equal(store.state.continuity?.handle, INCIDENT_REV6)
+  assert.deepEqual(store.state.recoveryTerminalFailure, {
+    sourceContinuityHandle: INCIDENT_REV6,
+    replacementThreadId: INCIDENT_CONTEXTUAL_THREAD_ID,
+    reason: 'dead_runner_recovery',
+    ownerFailedContinuityHandle: null,
+  })
+  assert.equal(store.state.releaseTransitions?.length, 3)
+  assert.equal(events.filter((event) => event.startsWith('open:fresh_successor:adopt:')).length, 1)
+  assert.equal(events.filter((event) => event === 'terminate:fresh_successor').length, 0)
+  assert.equal(events.filter((event) => event === 'failed:fresh_successor').length, 0)
+})
+
+test('failed post-rev7 terminal save retains active Host state and restart adopts rev8 without duplicate owner calls', async () => {
+  const events: string[] = []
+  const hostConfig = config()
+  const source = source2ce9State(hostConfig)
+  const bridge = new IncidentBridge(hostConfig, events)
+  const store = new FailOnceTerminalContainmentStore(source, events)
+  const factory = new IncidentBoundaryFactory(
+    events,
+    source.activeEpoch!,
+    'active_root_stopped_and_archived',
+    'fail',
+  )
+
+  await assert.rejects(
+    () =>
+      new MissionHost(
+        hostConfig,
+        bridge,
+        factory,
+        store,
+        async () => undefined,
+        undefined,
+        compatibleRelease,
+      ).run(),
+    /containment did not complete/,
+  )
+
+  assert.equal(store.state.activeEpoch?.openingDisposition, 'adopt')
+  assert.equal(store.state.activeEpoch?.executiveEpochHandle, INCIDENT_REV7)
+  assert.equal(store.state.continuity?.handle, INCIDENT_REV6)
+  assert.equal(store.state.recoveryTerminalFailure, null)
+  assert.equal(store.state.releaseTransitions?.length, 3)
+  assert.equal(events.filter((event) => event === 'terminate:fresh_successor').length, 1)
+  assert.equal(events.filter((event) => event === 'failed:fresh_successor').length, 1)
+
+  const durableActive = structuredClone(store.state.activeEpoch!)
+  const restartFactory = new IncidentBoundaryFactory(events, durableActive, 'already_archived_verified')
+  const restarted = await new MissionHost(
+    hostConfig,
+    bridge,
+    restartFactory,
+    store,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+  ).run()
+
+  assert.equal(restarted.status, 'recovery_successor_failed')
+  assert.equal(store.state.activeEpoch, null)
+  assert.equal(store.state.continuity?.handle, INCIDENT_REV8)
+  assert.deepEqual(store.state.recoveryTerminalFailure, {
+    sourceContinuityHandle: INCIDENT_REV6,
+    replacementThreadId: INCIDENT_CONTEXTUAL_THREAD_ID,
+    reason: 'boundary_failure',
+    ownerFailedContinuityHandle: INCIDENT_REV8,
+  })
+  assert.equal(store.state.releaseTransitions?.length, 3)
+  assert.equal(events.filter((event) => event === 'terminate:fresh_successor').length, 1)
+  assert.equal(events.filter((event) => event === 'failed:fresh_successor').length, 1)
+})
 
 test('one contextual replacement failure is terminal and restart cannot start another Goal or fourth edge', async () => {
   const events: string[] = []
@@ -1950,7 +2504,7 @@ test('restart after contextual identity persistence but before disposition is te
   assert.equal(events.some((event) => event.startsWith('boundary:start-epoch:')), false)
 })
 
-test('restart after contextual adopt persistence opens rev7 once and records one rev8 terminal failure', async () => {
+test('restart after contextual adopt persistence with unchanged owner terminalizes without opening rev7', async () => {
   const events: string[] = []
   const hostConfig = config()
   const active = contextualActive(hostConfig)
@@ -1973,18 +2527,18 @@ test('restart after contextual adopt persistence opens rev7 once and records one
   assert.equal(result.status, 'recovery_successor_failed')
   assert.equal(factory.creates, 1)
   assert.equal(store.state.activeEpoch, null)
-  assert.equal(store.state.continuity?.handle, INCIDENT_REV8)
+  assert.equal(store.state.continuity?.handle, INCIDENT_REV6)
   assert.equal(store.state.releaseTransitions?.length, 3)
   assert.deepEqual(store.state.recoveryTerminalFailure, {
     sourceContinuityHandle: INCIDENT_REV6,
     replacementThreadId: active.threadId,
     reason: 'dead_runner_recovery',
-    ownerFailedContinuityHandle: INCIDENT_REV8,
+    ownerFailedContinuityHandle: null,
   })
-  assert.equal(events.filter((event) => event.startsWith('open:fresh_successor:adopt:')).length, 1)
+  assert.equal(events.filter((event) => event.startsWith('open:fresh_successor:adopt:')).length, 0)
   assert.equal(events.includes('owner:open-replay:7'), false)
-  assert.equal(events.filter((event) => event === 'terminate:fresh_successor').length, 1)
-  assert.equal(events.filter((event) => event === 'failed:fresh_successor').length, 1)
+  assert.equal(events.filter((event) => event === 'terminate:fresh_successor').length, 0)
+  assert.equal(events.filter((event) => event === 'failed:fresh_successor').length, 0)
   assert.equal(events.some((event) => event.startsWith('boundary:start-epoch:')), false)
 })
 
@@ -2120,6 +2674,10 @@ test('2ce9 cleanup plus failed atomic save retries from the unchanged source wit
 
 for (const [label, mutate] of [
   ['revision 7 instead of 6', (bridge: IncidentBridge) => { bridge.headRevision = 7 }],
+  ['record-handle identity mismatch', (bridge: IncidentBridge) => {
+    bridge.recordHandleIdentity = 'mission-continuity:other'
+  }],
+  ['record-handle revision mismatch', (bridge: IncidentBridge) => { bridge.recordHandleRevision = 5 }],
   ['committed material', (bridge: IncidentBridge) => { bridge.committedMaterialReferences = ['material:x'] }],
   ['canonical effect', (bridge: IncidentBridge) => { bridge.canonicalEffect = 'changed' }],
   ['mathematical effect', (bridge: IncidentBridge) => { bridge.mathematicalEffect = 'changed' }],

@@ -235,9 +235,21 @@ type ReleaseCompatibilityVerifier = (
   config: MissionHostConfig,
   predecessorReleaseSha: string,
 ) => CompatiblePredecessorRelease
+type SuccessorOwnerOpenDiagnostic = Readonly<{
+  event: 'rh_mission_host.successor_owner_open_failed'
+  stage: 'successor_owner_open'
+  error_type: 'MissionBridgeError' | 'MissionHostError'
+  bridge_exit_code: number | null
+  owner_error_count: number | null
+}>
+type HostDiagnosticSink = (diagnostic: SuccessorOwnerOpenDiagnostic) => void
 type EpochMonitorResult =
   | Readonly<{ status: 'completed'; continuity: ContinuityState }>
   | Readonly<{ status: 'operator_stop' }>
+type OwnerOpenHeadAfterFailure =
+  | Readonly<{ status: 'unchanged' }>
+  | Readonly<{ status: 'advanced'; identity: string; revision: number }>
+  | Readonly<{ status: 'ambiguous' }>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -312,20 +324,6 @@ function parseContinuityHandle(handle: string): ParsedContinuityHandle | null {
     revision: Number(match[2]),
     digestSha256: match[3]!,
   }
-}
-
-function continuityHandleFromReference(reference: Record<string, unknown>): string | null {
-  if (
-    typeof reference.identity !== 'string' ||
-    !reference.identity ||
-    !Number.isSafeInteger(reference.revision) ||
-    (reference.revision as number) <= 0 ||
-    typeof reference.digest_sha256 !== 'string' ||
-    !/^[0-9a-f]{64}$/.test(reference.digest_sha256)
-  ) {
-    return null
-  }
-  return `ctxh1/evidence/${encodeURIComponent(reference.identity)}/${String(reference.revision)}/${reference.digest_sha256}`
 }
 
 function handlesFormExactContinuitySequence(handles: readonly string[]): boolean {
@@ -1245,15 +1243,45 @@ async function requireFreshGoalWorkspace(config: MissionHostConfig, workspaceRoo
   }
 }
 
-function safeDynamicToolFailure(error: unknown): DynamicToolCallResult {
-  const detail =
-    error instanceof MissionBridgeError
+function safeDynamicToolFailure(
+  error: unknown,
+  stage?: 'successor_owner_open',
+): DynamicToolCallResult {
+  const detail = stage
+    ? error instanceof MissionBridgeError
+      ? {
+          type: error.name,
+          message: error.message,
+          stage,
+          exit_code: error.exitCode,
+          owner_error_count: error.ownerErrors.length,
+        }
+      : {
+          type: 'MissionHostError',
+          message: 'RH Mission successor owner open failed',
+          stage,
+        }
+    : error instanceof MissionBridgeError
       ? { type: error.name, message: error.message, owner_errors: error.ownerErrors }
       : { type: 'MissionHostError', message: error instanceof Error ? error.message : String(error) }
   return {
     success: false,
     contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'error', error: detail }) }],
   }
+}
+
+function successorOwnerOpenDiagnostic(error: unknown): SuccessorOwnerOpenDiagnostic {
+  return {
+    event: 'rh_mission_host.successor_owner_open_failed',
+    stage: 'successor_owner_open',
+    error_type: error instanceof MissionBridgeError ? 'MissionBridgeError' : 'MissionHostError',
+    bridge_exit_code: error instanceof MissionBridgeError ? error.exitCode : null,
+    owner_error_count: error instanceof MissionBridgeError ? error.ownerErrors.length : null,
+  }
+}
+
+const defaultHostDiagnosticSink: HostDiagnosticSink = (diagnostic) => {
+  process.stderr.write(`${JSON.stringify({ status: 'diagnostic', diagnostic })}\n`)
 }
 
 function checkpointFromCall(
@@ -1311,6 +1339,120 @@ function reconstructionHasExactContinuity(reconstruction: JsonObject, continuity
   }
   const expectedKind = continuity.kind === 'checkpoint' ? 'continuation_checkpoint' : continuity.kind
   return head.kind === expectedKind && head.identity === match[1] && head.revision === Number(match[2])
+}
+
+function ownerOpenHeadAfterFailure(
+  reconstruction: JsonObject,
+  predecessor: ContinuityState | null,
+  config: MissionHostConfig,
+): OwnerOpenHeadAfterFailure {
+  if (!predecessor) {
+    return { status: 'ambiguous' }
+  }
+  const predecessorHandle = parseContinuityHandle(predecessor.handle)
+  const head = reconstruction.continuity_head
+  if (!predecessorHandle || !isRecord(head)) {
+    return { status: 'ambiguous' }
+  }
+
+  const closedCurrentHead =
+    exactKeys(head, [
+      'digest_sha256',
+      'head_role',
+      'identity',
+      'kind',
+      'owner',
+      'project_id',
+      'revision',
+      'root_identity',
+    ]) &&
+    head.owner === 'executive_continuity' &&
+    head.head_role === 'current' &&
+    head.project_id === config.projectId &&
+    typeof head.digest_sha256 === 'string' &&
+    /^[0-9a-f]{64}$/.test(head.digest_sha256) &&
+    typeof head.root_identity === 'string' &&
+    /^[0-9a-f]{64}$/.test(head.root_identity)
+  const noOwnerEffects =
+    reconstruction.canonical_effect === 'none' &&
+    reconstruction.mathematical_effect === 'none' &&
+    reconstruction.strategy_effect === 'none'
+
+  const expectedPredecessorKind =
+    predecessor.kind === 'checkpoint'
+      ? 'continuation_checkpoint'
+      : predecessor.kind === 'failed_epoch'
+        ? 'failed_executive_epoch'
+        : 'executive_epoch'
+  if (
+    head.kind === expectedPredecessorKind &&
+    head.identity === predecessorHandle.identity &&
+    head.revision === predecessorHandle.revision
+  ) {
+    const projection =
+      predecessor.kind === 'failed_epoch'
+        ? reconstruction.failed_epoch_interval
+        : predecessor.kind === 'checkpoint'
+          ? reconstruction.current_checkpoint
+          : null
+    const reference = isRecord(projection) ? projection.reference : null
+    if (
+      !closedCurrentHead ||
+      !isRecord(projection) ||
+      !exactKeys(projection, ['document', 'record_handle', 'reference']) ||
+      projection.record_handle !== predecessor.handle ||
+      !isRecord(reference) ||
+      !exactKeys(reference, [
+        'digest_sha256',
+        'head_role',
+        'identity',
+        'kind',
+        'owner',
+        'project_id',
+        'revision',
+        'root_identity',
+      ]) ||
+      reference.kind !== expectedPredecessorKind ||
+      reference.identity !== predecessorHandle.identity ||
+      reference.revision !== predecessorHandle.revision ||
+      reference.digest_sha256 !== head.digest_sha256 ||
+      reference.head_role !== head.head_role ||
+      reference.owner !== head.owner ||
+      reference.project_id !== head.project_id ||
+      reference.root_identity !== head.root_identity ||
+      !isRecord(projection.document) ||
+      projection.document.kind !== expectedPredecessorKind ||
+      projection.document.continuity_evidence_id !== predecessorHandle.identity ||
+      projection.document.continuity_revision !== predecessorHandle.revision ||
+      (predecessor.kind === 'failed_epoch' &&
+        (reconstruction.current_checkpoint !== null ||
+          !noOwnerEffects ||
+          projection.document.canonical_effect !== 'none' ||
+          projection.document.mathematical_effect !== 'none' ||
+          !Array.isArray(projection.document.committed_material_references) ||
+          projection.document.committed_material_references.length !== 0))
+    ) {
+      return { status: 'ambiguous' }
+    }
+    return { status: 'unchanged' }
+  }
+
+  if (
+    closedCurrentHead &&
+    noOwnerEffects &&
+    head.kind === 'executive_epoch' &&
+    head.identity === predecessorHandle.identity &&
+    head.revision === predecessorHandle.revision + 1 &&
+    reconstruction.failed_epoch_interval === null &&
+    reconstruction.current_checkpoint === null
+  ) {
+    return {
+      status: 'advanced',
+      identity: predecessorHandle.identity,
+      revision: predecessorHandle.revision + 1,
+    }
+  }
+  return { status: 'ambiguous' }
 }
 
 function ownerCommittedCheckpointFromIntent(
@@ -1375,14 +1517,17 @@ function ownerCommittedFailedEpochFromActive(
     return null
   }
   const interval = reconstruction.failed_epoch_interval
-  if (!isRecord(interval) || !exactKeys(interval, ['document', 'reference'])) {
+  if (!isRecord(interval) || !exactKeys(interval, ['document', 'record_handle', 'reference'])) {
     throw new Error('Mission reconstruction omitted the exact failed Executive Epoch interval')
   }
   const reference = interval.reference
   const document = interval.document
+  const handle = typeof interval.record_handle === 'string' ? interval.record_handle : ''
+  const parsedHandle = parseContinuityHandle(handle)
   if (
     !isRecord(reference) ||
     !isRecord(document) ||
+    parsedHandle === null ||
     !exactKeys(reference, [
       'digest_sha256',
       'head_role',
@@ -1420,10 +1565,8 @@ function ownerCommittedFailedEpochFromActive(
   ) {
     throw new Error('Mission reconstruction failed Executive Epoch has the wrong closed owner shape')
   }
-  const handle = continuityHandleFromReference(reference)
   const reason = document.failure_reason
   if (
-    handle === null ||
     !exactKeys(head, [
       'digest_sha256',
       'head_role',
@@ -1439,6 +1582,14 @@ function ownerCommittedFailedEpochFromActive(
     reference.owner !== 'executive_continuity' ||
     reference.head_role !== 'current' ||
     reference.project_id !== config.projectId ||
+    typeof reference.identity !== 'string' ||
+    !reference.identity ||
+    !Number.isSafeInteger(reference.revision) ||
+    (reference.revision as number) <= 0 ||
+    typeof reference.digest_sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(reference.digest_sha256) ||
+    parsedHandle.identity !== reference.identity ||
+    parsedHandle.revision !== reference.revision ||
     typeof reason !== 'string' ||
     !GOAL_STOP_REASONS.has(reason as GoalEpochStopReason) ||
     document.schema_version !== 1 ||
@@ -1497,6 +1648,7 @@ export class MissionHost {
   private activeEpoch: ActiveEpochState | null = null
   private activeBoundary: CodexEpochBoundary | null = null
   private recoveringCommittedContinuity = false
+  private successorOwnerOpenFatal: Error | null = null
 
   constructor(
     private readonly config: MissionHostConfig,
@@ -1506,6 +1658,7 @@ export class MissionHost {
     private readonly sleep: Sleep = defaultSleep,
     private readonly allocateGoalWorkspace: GoalWorkspaceAllocator = () => allocateEmptyGoalWorkspace(config),
     private readonly verifyReleaseCompatibility: ReleaseCompatibilityVerifier = verifyCompatiblePredecessorRelease,
+    private readonly diagnosticSink: HostDiagnosticSink = defaultHostDiagnosticSink,
   ) {
     this.bridge = typeof bridgeSource === 'function' ? null : bridgeSource
   }
@@ -1599,11 +1752,13 @@ export class MissionHost {
     this.state = adopted
   }
 
-  private isContextualRecoveryReplacement(active: ActiveEpochState | null): active is ActiveEpochState {
+  private isContextualRecoveryReplacement(
+    active: ActiveEpochState | null,
+    state = this.requireState(),
+  ): active is ActiveEpochState {
     if (!active) {
       return false
     }
-    const state = this.requireState()
     const transitions = state.releaseTransitions ?? []
     const latestFailed = transitions.at(-1)?.reconciledContinuity
     return (
@@ -1616,14 +1771,14 @@ export class MissionHost {
     )
   }
 
-  private markContextualRecoveryFailure(
+  private contextualRecoveryFailure(
+    state: MissionHostState,
     active: ActiveEpochState,
     reason: GoalEpochStopReason,
-  ): void {
-    if (!this.isContextualRecoveryReplacement(active)) {
-      return
+  ): RecoveryTerminalFailureState | null {
+    if (!this.isContextualRecoveryReplacement(active, state)) {
+      return null
     }
-    const state = this.requireState()
     const sourceContinuityHandle = state.releaseTransitions!.at(-1)!.reconciledContinuity!.handle
     let ownerFailedContinuityHandle: string | null = null
     if (state.continuity?.epochThreadId === active.threadId) {
@@ -1634,7 +1789,7 @@ export class MissionHost {
     } else if (active.executiveEpochHandle !== null) {
       throw new Error('contextual recovery replacement owner interval remained unterminated')
     }
-    state.recoveryTerminalFailure = {
+    return {
       sourceContinuityHandle,
       replacementThreadId: active.threadId,
       reason,
@@ -2111,7 +2266,10 @@ export class MissionHost {
     }
   }
 
-  private async openActiveEpoch(active: ActiveEpochState): Promise<JsonObject> {
+  private async openActiveEpoch(
+    active: ActiveEpochState,
+    expectedOwnerHead?: Readonly<{ identity: string; revision: number }>,
+  ): Promise<JsonObject> {
     const openingDisposition = active.openingDisposition
     if (
       openingDisposition === null ||
@@ -2129,24 +2287,94 @@ export class MissionHost {
     if (opened.opening_disposition !== openingDisposition) {
       throw new Error('Mission owner returned a different Executive Epoch opening disposition')
     }
+    if (opened.canonical_effect !== 'none') {
+      throw new Error('Mission owner Executive Epoch open returned a canonical effect')
+    }
+    const parsedHandle = parseContinuityHandle(executiveEpochHandle)
+    if (
+      expectedOwnerHead &&
+      (opened.replayed !== true ||
+        parsedHandle?.identity !== expectedOwnerHead.identity ||
+        parsedHandle.revision !== expectedOwnerHead.revision)
+    ) {
+      throw new Error('Mission owner replay differs from the reconstructed Executive Epoch head')
+    }
     if (active.executiveEpochHandle && active.executiveEpochHandle !== executiveEpochHandle) {
       throw new Error('Mission owner replay returned a different Executive Epoch handle')
     }
     if (active.executiveEpochId && active.executiveEpochId !== executiveEpochId) {
       throw new Error('Mission owner replay returned a different Executive Epoch identity')
     }
+    const state = this.requireState()
+    const priorExecutiveEpochHandle = active.executiveEpochHandle
+    const priorExecutiveEpochId = active.executiveEpochId
+    const priorContinuity = structuredClone(state.continuity)
+    const priorUpdatedAt = state.updatedAt
     active.executiveEpochHandle = executiveEpochHandle
     active.executiveEpochId = executiveEpochId
     if (active.role === 'fresh_successor' && openingDisposition === 'stop') {
-      this.requireState().continuity = {
+      state.continuity = {
         kind: 'executive_epoch',
         handle: executiveEpochHandle,
         disposition: 'stop',
         epochThreadId: active.threadId,
       }
     }
-    await this.saveState()
+    try {
+      await this.saveState()
+    } catch (error) {
+      active.executiveEpochHandle = priorExecutiveEpochHandle
+      active.executiveEpochId = priorExecutiveEpochId
+      state.continuity = priorContinuity
+      state.updatedAt = priorUpdatedAt
+      throw error
+    }
     return opened
+  }
+
+  private deferAmbiguousSuccessorOwnerOpen(): void {
+    if (this.successorOwnerOpenFatal !== null) {
+      return
+    }
+    const failure = new Error(
+      'RH Mission successor owner open outcome is ambiguous and requires restart reconciliation',
+    )
+    failure.name = 'AmbiguousSuccessorOwnerOpenError'
+    this.successorOwnerOpenFatal = failure
+  }
+
+  private async reconcileSuccessorOwnerOpenFailure(active: ActiveEpochState): Promise<JsonObject | null> {
+    let reconstruction: JsonObject
+    try {
+      reconstruction = await this.requireBridge().reconstruct('host')
+    } catch {
+      this.deferAmbiguousSuccessorOwnerOpen()
+      return null
+    }
+    const predecessor = this.requireState().continuity
+    if (!predecessor || active.predecessorCheckpointHandle !== predecessor.handle) {
+      this.deferAmbiguousSuccessorOwnerOpen()
+      return null
+    }
+    const ownerHead = ownerOpenHeadAfterFailure(reconstruction, predecessor, this.config)
+    if (ownerHead.status === 'unchanged') {
+      try {
+        await this.containActive('boundary_failure')
+      } catch {
+        this.deferAmbiguousSuccessorOwnerOpen()
+      }
+      return null
+    }
+    if (ownerHead.status === 'advanced') {
+      try {
+        return await this.openActiveEpoch(active, ownerHead)
+      } catch {
+        this.deferAmbiguousSuccessorOwnerOpen()
+        return null
+      }
+    }
+    this.deferAmbiguousSuccessorOwnerOpen()
+    return null
   }
 
   async onEpochIdentityMaterialized(identity: GoalEpochMaterializedIdentity): Promise<void> {
@@ -2399,7 +2627,22 @@ export class MissionHost {
           active.openingDisposition = disposition
           await this.saveState()
         }
-        const opened = await this.openActiveEpoch(active)
+        let opened: JsonObject
+        try {
+          opened = await this.openActiveEpoch(active)
+        } catch (error) {
+          const failure = safeDynamicToolFailure(error, 'successor_owner_open')
+          try {
+            this.diagnosticSink(successorOwnerOpenDiagnostic(error))
+          } catch {
+            // A diagnostic sink cannot reopen or delay the already-failed owner boundary.
+          }
+          const reconciled = await this.reconcileSuccessorOwnerOpenFailure(active)
+          if (reconciled === null) {
+            return failure
+          }
+          opened = reconciled
+        }
         return {
           success: true,
           contentItems: [
@@ -2514,16 +2757,16 @@ export class MissionHost {
     await this.requireBridge().fenceMission(context as GoalStopContext, this.activeBinding())
   }
 
-  private async recordFailedEpoch(active: ActiveEpochState, context: GoalStopContext): Promise<void> {
+  private async recordFailedEpoch(active: ActiveEpochState, context: GoalStopContext): Promise<ContinuityState> {
     const state = this.requireState()
     if (
       state.continuity?.epochThreadId === active.threadId &&
       state.continuity.kind !== 'executive_epoch'
     ) {
-      return
+      return state.continuity
     }
     const failed = await this.requireBridge().recordFailedExecutiveEpoch(context, this.activeBinding())
-    state.continuity = {
+    return {
       kind: 'failed_epoch',
       handle: requiredText(failed.failed_epoch_handle, 'failed Executive Epoch handle'),
       disposition: null,
@@ -2573,12 +2816,34 @@ export class MissionHost {
         throw new Error('Mission owner contextual failed continuity changed during Goal cleanup')
       }
       state.continuity = verifiedOwnerFailure.continuity
-      this.markContextualRecoveryFailure(active, verifiedOwnerFailure.reason)
+      state.recoveryTerminalFailure = this.contextualRecoveryFailure(
+        state,
+        active,
+        verifiedOwnerFailure.reason,
+      )
       state.activeEpoch = null
       this.activeEpoch = null
       this.pendingCheckpoint = null
       await this.saveState()
       return verifiedReconstruction
+    }
+
+    let contextualPreHandleOwnerHead: OwnerOpenHeadAfterFailure | null = null
+    if (
+      this.isContextualRecoveryReplacement(active) &&
+      active.executiveEpochHandle === null &&
+      active.openingDisposition !== null
+    ) {
+      const predecessor = state.continuity
+      if (!predecessor || active.predecessorCheckpointHandle !== predecessor.handle) {
+        contextualPreHandleOwnerHead = { status: 'ambiguous' }
+      } else {
+        contextualPreHandleOwnerHead = ownerOpenHeadAfterFailure(reconstruction, predecessor, this.config)
+      }
+      if (contextualPreHandleOwnerHead.status === 'ambiguous') {
+        this.deferAmbiguousSuccessorOwnerOpen()
+        throw this.successorOwnerOpenFatal!
+      }
     }
 
     const persistedContinuity = operationalContinuity(active)
@@ -2604,8 +2869,15 @@ export class MissionHost {
       this.pendingCheckpoint = null
     }
     await this.withBoundaryInstance(active.workspaceRoot, async (boundary) => {
-      if (!active.executiveEpochHandle && active.openingDisposition !== null) {
-        await this.openActiveEpoch(active)
+      if (
+        !active.executiveEpochHandle &&
+        active.openingDisposition !== null &&
+        contextualPreHandleOwnerHead?.status !== 'unchanged'
+      ) {
+        await this.openActiveEpoch(
+          active,
+          contextualPreHandleOwnerHead?.status === 'advanced' ? contextualPreHandleOwnerHead : undefined,
+        )
       }
 
       const recoveryContinuity =
@@ -2648,14 +2920,14 @@ export class MissionHost {
         state.continuity?.epochThreadId === active.threadId &&
         state.continuity.kind !== 'executive_epoch'
       if (!alreadyTerminal && active.executiveEpochHandle) {
-        await this.recordFailedEpoch(active, {
+        state.continuity = await this.recordFailedEpoch(active, {
           threadId: active.threadId,
           turnId: active.rootTurnId,
           reason: 'dead_runner_recovery',
           containmentScope: 'goal_local',
         })
       }
-      this.markContextualRecoveryFailure(active, 'dead_runner_recovery')
+      state.recoveryTerminalFailure = this.contextualRecoveryFailure(state, active, 'dead_runner_recovery')
       state.activeEpoch = null
       this.activeEpoch = null
       this.pendingCheckpoint = null
@@ -2752,11 +3024,12 @@ export class MissionHost {
       return
     }
     await boundary.stopBoundedGoalEpoch(active.threadId, reason)
+    let nextContinuity = state.continuity
     if (
       active.executiveEpochHandle &&
       (state.continuity?.epochThreadId !== active.threadId || state.continuity.kind === 'executive_epoch')
     ) {
-      await this.recordFailedEpoch(active, {
+      nextContinuity = await this.recordFailedEpoch(active, {
         threadId: active.threadId,
         turnId: active.rootTurnId,
         reason,
@@ -2765,11 +3038,18 @@ export class MissionHost {
           : 'goal_local',
       })
     }
-    this.markContextualRecoveryFailure(active, reason)
-    state.activeEpoch = null
+    const candidate = structuredClone(state)
+    candidate.continuity = structuredClone(nextContinuity)
+    const terminalFailure = this.contextualRecoveryFailure(candidate, active, reason)
+    if (terminalFailure !== null) {
+      candidate.recoveryTerminalFailure = terminalFailure
+    }
+    candidate.activeEpoch = null
+    candidate.updatedAt = new Date().toISOString()
+    await this.stateStore.save(candidate)
+    this.state = candidate
     this.activeEpoch = null
     this.pendingCheckpoint = null
-    await this.saveState()
   }
 
   private async monitorEpoch(
@@ -2779,10 +3059,16 @@ export class MissionHost {
     signal?: AbortSignal,
   ): Promise<EpochMonitorResult> {
     for (;;) {
+      if (this.successorOwnerOpenFatal !== null) {
+        throw this.successorOwnerOpenFatal
+      }
       if (signal?.aborted) {
         return { status: 'operator_stop' }
       }
       const observed = await boundary.readGoalEpochState(handle.threadId)
+      if (this.successorOwnerOpenFatal !== null) {
+        throw this.successorOwnerOpenFatal
+      }
       if (observed.goal?.status === 'complete' && observed.activeTurnId === null) {
         this.assertNativeCompletionContract(role, observed)
         const active = this.activeEpoch
@@ -2854,6 +3140,9 @@ export class MissionHost {
           this.goalRequest(role, objective, successorReconstruction),
         )
       } catch (error) {
+        if (this.successorOwnerOpenFatal !== null) {
+          throw error
+        }
         if (
           this.activeEpoch?.executiveEpochHandle ||
           this.isContextualRecoveryReplacement(this.activeEpoch)
@@ -2889,6 +3178,9 @@ export class MissionHost {
         }
         return monitored.continuity
       } catch (error) {
+        if (this.successorOwnerOpenFatal !== null) {
+          throw error
+        }
         if (this.activeEpoch && !containmentAttempted) {
           try {
             await this.containActive('boundary_failure', boundary)
@@ -2902,6 +3194,7 @@ export class MissionHost {
   }
 
   async run(signal?: AbortSignal): Promise<MissionHostRunResult> {
+    this.successorOwnerOpenFatal = null
     this.state = await this.stateStore.load()
     const provisionalCompatibility =
       this.state.releaseSha !== this.config.releaseSha

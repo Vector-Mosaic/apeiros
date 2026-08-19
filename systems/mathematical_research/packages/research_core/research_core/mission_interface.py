@@ -1856,32 +1856,59 @@ class MissionInterface:
                 mission_id=self._mission_id,
             )
         )
+        failed_interval = projection["failed_epoch_interval"]
+        if failed_interval is not None:
+            reference = failed_interval["reference"]
+            entry = read_continuity_entry(
+                self._store,
+                cas=self._cas,
+                mission_id=self._mission_id,
+                revision=int(reference["revision"]),
+            )
+            if (
+                entry.entry_kind != "failed_executive_epoch"
+                or entry.evidence_id != reference["identity"]
+                or entry.evidence_revision != int(reference["revision"])
+                or entry.document_sha256 != reference["digest_sha256"]
+                or deep_thaw(entry.record.document) != failed_interval["document"]
+            ):
+                raise WorkspaceIntegrityError(
+                    "reconstructed failed interval handle differs from durable continuity history"
+                )
+            failed_interval["record_handle"] = self._result_handle(
+                "evidence",
+                entry.evidence_id,
+                entry.evidence_revision,
+                entry.evidence_payload_digest,
+            )
+
         checkpoint = projection["current_checkpoint"]
-        if checkpoint is None:
+        if checkpoint is None and failed_interval is None:
             return projection
 
-        reference = checkpoint["reference"]
-        entry = read_continuity_entry(
-            self._store,
-            cas=self._cas,
-            mission_id=self._mission_id,
-            revision=int(reference["revision"]),
-        )
-        if (
-            entry.entry_kind != "continuation_checkpoint"
-            or entry.evidence_id != reference["identity"]
-            or entry.document_sha256 != reference["digest_sha256"]
-            or deep_thaw(entry.record.document) != checkpoint["document"]
-        ):
-            raise WorkspaceIntegrityError(
-                "reconstructed checkpoint handle differs from durable continuity history"
+        if checkpoint is not None:
+            reference = checkpoint["reference"]
+            entry = read_continuity_entry(
+                self._store,
+                cas=self._cas,
+                mission_id=self._mission_id,
+                revision=int(reference["revision"]),
             )
-        checkpoint["record_handle"] = self._result_handle(
-            "evidence",
-            entry.evidence_id,
-            entry.evidence_revision,
-            entry.evidence_payload_digest,
-        )
+            if (
+                entry.entry_kind != "continuation_checkpoint"
+                or entry.evidence_id != reference["identity"]
+                or entry.document_sha256 != reference["digest_sha256"]
+                or deep_thaw(entry.record.document) != checkpoint["document"]
+            ):
+                raise WorkspaceIntegrityError(
+                    "reconstructed checkpoint handle differs from durable continuity history"
+                )
+            checkpoint["record_handle"] = self._result_handle(
+                "evidence",
+                entry.evidence_id,
+                entry.evidence_revision,
+                entry.evidence_payload_digest,
+            )
 
         snapshot = self._snapshot()
         store_binding = projection["store_binding"]
