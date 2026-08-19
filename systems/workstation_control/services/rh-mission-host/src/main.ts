@@ -6,7 +6,11 @@ import {
   verifyPinnedRelease,
 } from './config.js'
 import { PythonMissionBridge } from './mission-bridge.js'
-import { MissionHost, type CodexEpochBoundaryFactory } from './mission-host.js'
+import {
+  MissionHost,
+  type CodexEpochBoundaryFactory,
+  type MissionOwnerBridgeFactory,
+} from './mission-host.js'
 
 function safeError(error: unknown): Record<string, unknown> {
   if (error instanceof AggregateError) {
@@ -29,7 +33,8 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
   const config = readMissionHostConfigFromEnvironment(env)
   verifyPinnedRelease(config)
   const lock = await acquireRuntimeLock(config.lockPath, config.releaseSha)
-  const bridge = new PythonMissionBridge(config)
+  const bridgeFactory: MissionOwnerBridgeFactory = (qualificationId) =>
+    new PythonMissionBridge({ ...config, qualificationId })
   const boundaryFactory: CodexEpochBoundaryFactory = {
     create(goalWorkspaceRoot, callbacks) {
       return new CodexAppServerBoundary(config.codexCliPath, goalWorkspaceRoot, {
@@ -54,7 +59,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
       })
     },
   }
-  const host = new MissionHost(config, bridge, boundaryFactory)
+  const host = new MissionHost(config, bridgeFactory, boundaryFactory)
   const abortController = new AbortController()
   const requestStop = () => abortController.abort()
   process.once('SIGINT', requestStop)

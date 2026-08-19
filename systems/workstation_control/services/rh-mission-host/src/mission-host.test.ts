@@ -23,6 +23,8 @@ import {
   PINNED_MODEL,
   PINNED_MODEL_PROVIDER,
   PINNED_REASONING_EFFORT,
+  PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA,
+  type CompatiblePredecessorRelease,
   type MissionHostConfig,
 } from './config.js'
 import type {
@@ -36,6 +38,7 @@ import type {
 } from './mission-bridge.js'
 import {
   HOST_STATE_SCHEMA_VERSION,
+  LEGACY_HOST_STATE_SCHEMA_VERSION,
   MissionHost,
   type CodexEpochBoundary,
   type CodexEpochBoundaryCallbacks,
@@ -76,6 +79,8 @@ function config(): MissionHostConfig {
     runtimeContractPath:
       '/release/systems/mathematical_research/contracts/rh_autonomous_mission_runtime.v1.json',
     runtimeContractSha256: 'e'.repeat(64),
+    cognitivePolicyPath:
+      '/release/systems/mathematical_research/contracts/rh_cognitive_execution_policy.v1.json',
     missionWorkspaceRoot,
     goalsRoot: path.join(root, 'goals'),
     runtimeDir: path.join(root, 'runtime'),
@@ -132,7 +137,10 @@ function config(): MissionHostConfig {
 class MemoryStateStore implements MissionHostStateStore {
   readonly saves: MissionHostState[] = []
 
-  constructor(public state: MissionHostState) {}
+  constructor(
+    public state: MissionHostState,
+    private readonly events?: string[],
+  ) {}
 
   async load(): Promise<MissionHostState> {
     return structuredClone(this.state)
@@ -141,6 +149,9 @@ class MemoryStateStore implements MissionHostStateStore {
   async save(state: MissionHostState): Promise<void> {
     this.state = structuredClone(state)
     this.saves.push(structuredClone(state))
+    this.events?.push(
+      `state:save:${state.schemaVersion}:${state.releaseSha}:${state.activeEpoch?.threadId ?? 'none'}`,
+    )
   }
 }
 
@@ -154,8 +165,34 @@ function initialState(overrides: Partial<MissionHostState> = {}): MissionHostSta
     activeEpoch: null,
     continuity: null,
     completedEpochReceipts: [],
+    releaseTransitions: [],
     updatedAt: '2026-08-18T00:00:00Z',
     ...overrides,
+  }
+}
+
+const COMPATIBILITY_DIGEST = '4'.repeat(64)
+
+function legacyState(overrides: Partial<MissionHostState> = {}): MissionHostState {
+  const state = initialState({
+    schemaVersion: LEGACY_HOST_STATE_SCHEMA_VERSION,
+    releaseSha: PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA,
+    qualificationId: 'qualification.rh.persisted-d51',
+    ...overrides,
+  })
+  delete state.releaseTransitions
+  return state
+}
+
+function compatibleRelease(
+  hostConfig: MissionHostConfig,
+  predecessorReleaseSha: string,
+): CompatiblePredecessorRelease {
+  assert.equal(predecessorReleaseSha, PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA)
+  return {
+    fromReleaseSha: predecessorReleaseSha,
+    toReleaseSha: hostConfig.releaseSha,
+    compatibilityDigest: COMPATIBILITY_DIGEST,
   }
 }
 
@@ -800,6 +837,37 @@ function completedNativeFixture(threadId: string): {
   }
 }
 
+function failedActivePredecessor(hostConfig: MissionHostConfig): NonNullable<MissionHostState['activeEpoch']> {
+  const workspaceRoot = path.join(hostConfig.goalsRoot, 'epoch-dead-v1')
+  fs.mkdirSync(workspaceRoot, { recursive: true })
+  return {
+    role: 'predecessor',
+    phase: 'registered',
+    threadId: 'thread.dead-v1',
+    rootTurnId: 'turn.dead-v1',
+    sessionId: 'session.dead-v1',
+    appServerPid: 999,
+    objective: 'Advance one exact RH research frontier.',
+    tokenBudget: 10_000,
+    wallClockMs: 60_000,
+    maxConcurrentSubagents: 2,
+    workspaceRoot,
+    predecessorCheckpointHandle: null,
+    openingDisposition: 'initial',
+    executiveEpochHandle: `ctxh1/evidence/epoch.thread.dead-v1/1/${'e'.repeat(64)}`,
+    executiveEpochId: 'epoch.thread.dead-v1',
+    operational: {
+      nativeChildren: [],
+      strategyHandle: null,
+      strategyEventOrdinal: null,
+      checkpointIntent: null,
+      checkpointHandle: null,
+      checkpointDisposition: null,
+      checkpointEventOrdinal: null,
+    },
+  }
+}
+
 class CheckpointRecoveryBoundary implements CodexEpochBoundary {
   private stopped = false
 
@@ -892,13 +960,54 @@ class RecoveryThenSuccessorFactory implements CodexEpochBoundaryFactory {
   constructor(
     private readonly events: string[],
     private readonly fixture: ReturnType<typeof completedNativeFixture>,
+    private readonly scenario: BoundaryScenario = 'valid',
   ) {}
 
   create(workspaceRoot: string, callbacks: CodexEpochBoundaryCallbacks): CodexEpochBoundary {
     const index = this.count++
     return index === 0
       ? new CheckpointRecoveryBoundary(this.events, callbacks, this.fixture)
-      : new FakeBoundary(this.events, workspaceRoot, callbacks, index, this.requests, 'valid')
+      : new FakeBoundary(this.events, workspaceRoot, callbacks, index, this.requests, this.scenario)
+  }
+}
+
+class FailingRecoveryFactory implements CodexEpochBoundaryFactory {
+  startEpochCalls = 0
+
+  constructor(private readonly events: string[]) {}
+
+  create(): CodexEpochBoundary {
+    return {
+      start: async () => {
+        this.events.push('boundary:failing-recovery-start')
+      },
+      stop: async () => {
+        this.events.push('boundary:failing-recovery-stop')
+      },
+      startBoundedGoalEpoch: async () => {
+        this.startEpochCalls += 1
+        throw new Error('fresh Goal must not start during failed reconciliation')
+      },
+      readGoalEpochState: async () => {
+        throw new Error('failed reconciliation must not read terminal Goal state')
+      },
+      stopBoundedGoalEpoch: async () => {
+        this.events.push('boundary:failing-dead-runner-stop')
+        throw new Error('injected dead-runner reconciliation failure')
+      },
+      finalizeCompletedGoalEpoch: async () => {
+        throw new Error('failed reconciliation must not finalize')
+      },
+    }
+  }
+}
+
+class AdoptionFailStateStore extends MemoryStateStore {
+  override async save(state: MissionHostState): Promise<void> {
+    if (state.schemaVersion === HOST_STATE_SCHEMA_VERSION) {
+      throw new Error('injected atomic adoption failure')
+    }
+    await super.save(state)
   }
 }
 
@@ -1333,3 +1442,278 @@ test('restart records a failed epoch when native capture exists without a checkp
     epochThreadId: 'thread.dead',
   })
 })
+
+test('compatible active v1 state reconciles under persisted qualification and adopts v2 before any new Goal', async () => {
+  const events: string[] = []
+  const boundQualifications: string[] = []
+  const bridge = new FakeBridge(events)
+  bridge.continuityPresent = true
+  bridge.continuityHead = { kind: 'executive_epoch', identity: 'epoch.thread.dead-v1', revision: 1 }
+  const hostConfig = config()
+  const fixture = completedNativeFixture('thread.dead-v1')
+  const store = new MemoryStateStore(
+    legacyState({ activeEpoch: failedActivePredecessor(hostConfig) }),
+    events,
+  )
+  const factory = new RecoveryThenSuccessorFactory(events, fixture)
+  const controller = new AbortController()
+  controller.abort()
+
+  const result = await new MissionHost(
+    hostConfig,
+    (qualificationId) => {
+      boundQualifications.push(qualificationId)
+      return bridge
+    },
+    factory,
+    store,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+  ).run(controller.signal)
+
+  assert.equal(result.status, 'operator_stopped')
+  assert.equal(result.completedEpochs, 0)
+  assert.equal(factory.requests.length, 0)
+  assert.equal(events.some((event) => event.startsWith('boundary:start-epoch:')), false)
+  assert.deepEqual(boundQualifications, ['qualification.rh.persisted-d51'])
+  assert.equal(store.state.schemaVersion, HOST_STATE_SCHEMA_VERSION)
+  assert.equal(store.state.releaseSha, hostConfig.releaseSha)
+  assert.equal(store.state.qualificationId, 'qualification.rh.persisted-d51')
+  assert.equal(store.state.activeEpoch, null)
+  assert.deepEqual(store.state.continuity, {
+    kind: 'failed_epoch',
+    handle: 'failed:thread.dead-v1',
+    disposition: null,
+    epochThreadId: 'thread.dead-v1',
+  })
+  assert.equal(store.state.completedEpochReceipts.length, 0)
+  assert.equal(store.state.releaseTransitions?.length, 1)
+  const transition = store.state.releaseTransitions?.[0]
+  assert.deepEqual(Object.keys(transition ?? {}).sort(), [
+    'compatibilityDigest',
+    'fromReleaseSha',
+    'reconciledContinuity',
+    'sourceActiveEpochThreadId',
+    'toReleaseSha',
+    'transitionedAt',
+  ])
+  assert.equal(transition?.fromReleaseSha, PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA)
+  assert.equal(transition?.toReleaseSha, hostConfig.releaseSha)
+  assert.equal(transition?.sourceActiveEpochThreadId, 'thread.dead-v1')
+  assert.deepEqual(transition?.reconciledContinuity, {
+    kind: 'failed_epoch',
+    handle: 'failed:thread.dead-v1',
+  })
+  assert.equal(transition?.compatibilityDigest, COMPATIBILITY_DIGEST)
+  assert.equal(Number.isFinite(Date.parse(transition?.transitionedAt ?? '')), true)
+  const firstV2Save = store.saves.findIndex((saved) => saved.schemaVersion === HOST_STATE_SCHEMA_VERSION)
+  assert.notEqual(firstV2Save, -1)
+  assert.equal(
+    store.saves.slice(0, firstV2Save).every(
+      (saved) =>
+        saved.schemaVersion === LEGACY_HOST_STATE_SCHEMA_VERSION &&
+        saved.releaseSha === PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA,
+    ),
+    true,
+  )
+
+  const transitionSnapshot = structuredClone(store.state.releaseTransitions)
+  const restartFactory = new FakeBoundaryFactory(events)
+  const restarted = await new MissionHost(
+    hostConfig,
+    (qualificationId) => {
+      boundQualifications.push(qualificationId)
+      return bridge
+    },
+    restartFactory,
+    store,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+  ).run(controller.signal)
+  assert.equal(restarted.status, 'operator_stopped')
+  assert.equal(restartFactory.boundaries.length, 0)
+  assert.deepEqual(boundQualifications, [
+    'qualification.rh.persisted-d51',
+    'qualification.rh.persisted-d51',
+  ])
+  assert.deepEqual(store.state.releaseTransitions, transitionSnapshot)
+})
+
+test('v1 reconciliation or atomic adoption failure retains old release attribution and starts no Goal', async () => {
+  const reconciliationEvents: string[] = []
+  const reconciliationBridge = new FakeBridge(reconciliationEvents)
+  reconciliationBridge.continuityPresent = true
+  reconciliationBridge.continuityHead = {
+    kind: 'executive_epoch',
+    identity: 'epoch.thread.dead-v1',
+    revision: 1,
+  }
+  const reconciliationConfig = config()
+  const reconciliationStore = new MemoryStateStore(
+    legacyState({ activeEpoch: failedActivePredecessor(reconciliationConfig) }),
+  )
+  const failingFactory = new FailingRecoveryFactory(reconciliationEvents)
+  await assert.rejects(
+    () =>
+      new MissionHost(
+        reconciliationConfig,
+        reconciliationBridge,
+        failingFactory,
+        reconciliationStore,
+        async () => undefined,
+        undefined,
+        compatibleRelease,
+      ).run(),
+    /injected dead-runner reconciliation failure/,
+  )
+  assert.equal(reconciliationStore.state.schemaVersion, LEGACY_HOST_STATE_SCHEMA_VERSION)
+  assert.equal(reconciliationStore.state.releaseSha, PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA)
+  assert.equal(reconciliationStore.state.activeEpoch?.threadId, 'thread.dead-v1')
+  assert.equal(failingFactory.startEpochCalls, 0)
+
+  const adoptionEvents: string[] = []
+  const adoptionBridge = new FakeBridge(adoptionEvents)
+  adoptionBridge.continuityPresent = true
+  adoptionBridge.continuityHead = { kind: 'executive_epoch', identity: 'epoch.thread.dead-v1', revision: 1 }
+  const adoptionConfig = config()
+  const adoptionStore = new AdoptionFailStateStore(
+    legacyState({ activeEpoch: failedActivePredecessor(adoptionConfig) }),
+  )
+  const adoptionFactory = new RecoveryThenSuccessorFactory(
+    adoptionEvents,
+    completedNativeFixture('thread.dead-v1'),
+  )
+  await assert.rejects(
+    () =>
+      new MissionHost(
+        adoptionConfig,
+        adoptionBridge,
+        adoptionFactory,
+        adoptionStore,
+        async () => undefined,
+        undefined,
+        compatibleRelease,
+      ).run(),
+    /injected atomic adoption failure/,
+  )
+  assert.equal(adoptionStore.state.schemaVersion, LEGACY_HOST_STATE_SCHEMA_VERSION)
+  assert.equal(adoptionStore.state.releaseSha, PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA)
+  assert.equal(adoptionStore.state.activeEpoch, null)
+  assert.equal(adoptionStore.state.continuity?.kind, 'failed_epoch')
+  assert.equal(adoptionFactory.requests.length, 0)
+  assert.equal(adoptionEvents.some((event) => event.startsWith('boundary:start-epoch:')), false)
+
+  const retryStore = new MemoryStateStore(structuredClone(adoptionStore.state))
+  const retryFactory = new FakeBoundaryFactory(adoptionEvents)
+  const retryController = new AbortController()
+  retryController.abort()
+  const retryResult = await new MissionHost(
+    adoptionConfig,
+    adoptionBridge,
+    retryFactory,
+    retryStore,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+  ).run(retryController.signal)
+  assert.equal(retryResult.status, 'operator_stopped')
+  assert.equal(retryFactory.boundaries.length, 0)
+  assert.equal(retryStore.state.schemaVersion, HOST_STATE_SCHEMA_VERSION)
+  assert.equal(retryStore.state.releaseTransitions?.[0]?.sourceActiveEpochThreadId, 'thread.dead-v1')
+})
+
+test('failed-epoch recovery successor stop commits one receipt and retains natural stop status', async () => {
+  const events: string[] = []
+  const bridge = new FakeBridge(events)
+  bridge.continuityPresent = true
+  bridge.continuityHead = { kind: 'executive_epoch', identity: 'epoch.thread.dead-v1', revision: 1 }
+  const hostConfig = config()
+  const store = new MemoryStateStore(
+    legacyState({ activeEpoch: failedActivePredecessor(hostConfig) }),
+    events,
+  )
+  const factory = new RecoveryThenSuccessorFactory(events, completedNativeFixture('thread.dead-v1'))
+
+  const result = await new MissionHost(
+    hostConfig,
+    bridge,
+    factory,
+    store,
+    async () => undefined,
+    undefined,
+    compatibleRelease,
+  ).run()
+
+  assert.equal(result.status, 'stopped_by_successor')
+  assert.equal(result.completedEpochs, 1)
+  assert.equal(store.state.completedEpochReceipts.length, 1)
+  assert.equal(store.state.completedEpochReceipts[0]?.role, 'fresh_successor')
+  assert.equal(store.state.completedEpochReceipts[0]?.predecessorCheckpointHandle, 'failed:thread.dead-v1')
+  assert.equal(store.state.completedEpochReceipts[0]?.openingDisposition, 'stop')
+  const adoptionEvent = events.findIndex((event) =>
+    event.startsWith(`state:save:${HOST_STATE_SCHEMA_VERSION}:${hostConfig.releaseSha}:none`),
+  )
+  const successorGoalEvent = events.indexOf('boundary:start-epoch:1')
+  assert.ok(adoptionEvent >= 0 && successorGoalEvent > adoptionEvent)
+  assert.equal(events.includes('boundary:start-epoch:2'), false)
+})
+
+for (const disposition of ['adopt', 'revise'] as const) {
+  test(`failed-epoch recovery successor ${disposition} stops at one restart-stable recovery boundary`, async () => {
+    const events: string[] = []
+    const bridge = new FakeBridge(events)
+    bridge.continuityPresent = true
+    bridge.continuityHead = { kind: 'executive_epoch', identity: 'epoch.thread.dead-v1', revision: 1 }
+    const hostConfig = config()
+    const store = new MemoryStateStore(
+      legacyState({ activeEpoch: failedActivePredecessor(hostConfig) }),
+      events,
+    )
+    const scenario = disposition === 'adopt' ? 'successor_adopt_then_stop' : 'successor_revise_then_stop'
+    const factory = new RecoveryThenSuccessorFactory(
+      events,
+      completedNativeFixture('thread.dead-v1'),
+      scenario,
+    )
+
+    const result = await new MissionHost(
+      hostConfig,
+      bridge,
+      factory,
+      store,
+      async () => undefined,
+      undefined,
+      compatibleRelease,
+    ).run()
+
+    assert.equal(result.status, 'recovery_successor_boundary')
+    assert.equal(result.completedEpochs, 1)
+    assert.equal(store.state.completedEpochReceipts.length, 1)
+    assert.equal(store.state.completedEpochReceipts[0]?.openingDisposition, disposition)
+    assert.equal(store.state.completedEpochReceipts[0]?.predecessorCheckpointHandle, 'failed:thread.dead-v1')
+    assert.equal(factory.requests.length, 1)
+    assert.equal(events.includes('boundary:start-epoch:2'), false)
+    const adoptionEvent = events.findIndex((event) =>
+      event.startsWith(`state:save:${HOST_STATE_SCHEMA_VERSION}:${hostConfig.releaseSha}:none`),
+    )
+    assert.ok(adoptionEvent >= 0 && events.indexOf('boundary:start-epoch:1') > adoptionEvent)
+
+    const receiptSnapshot = structuredClone(store.state.completedEpochReceipts)
+    const restartFactory = new FakeBoundaryFactory(events)
+    const restarted = await new MissionHost(
+      hostConfig,
+      bridge,
+      restartFactory,
+      store,
+      async () => undefined,
+      undefined,
+      compatibleRelease,
+    ).run()
+    assert.equal(restarted.status, 'recovery_successor_boundary')
+    assert.equal(restarted.completedEpochs, 0)
+    assert.equal(restartFactory.boundaries.length, 0)
+    assert.deepEqual(store.state.completedEpochReceipts, receiptSnapshot)
+  })
+}

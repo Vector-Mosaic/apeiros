@@ -8,15 +8,23 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+  PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA,
   acquireRuntimeLock,
+  qualificationIdForRelease,
   readMissionHostConfig,
   readMissionHostConfigFromEnvironment,
   sha256CanonicalJson,
+  verifyCompatiblePredecessorRelease,
   verifyPinnedRelease,
   type MissionHostPathOverrides,
 } from './config.js'
+import {
+  JsonMissionHostStateStore,
+  LEGACY_HOST_STATE_SCHEMA_VERSION,
+} from './mission-host.js'
 
 const RELEASE_SHA = 'a'.repeat(40)
+const PREDECESSOR_RELEASE_SHA = PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA
 const CONTRACT_SHA = 'b'.repeat(64)
 const OBJECTIVE =
   'Advance the current Riemann Hypothesis frontier by selecting the highest-value mathematically credible route, obtaining exactly one constructive and one hostile independent native analysis, preserving and interpreting both, synthesizing the resulting Strategy, and committing a truthful Continuation Checkpoint.'
@@ -108,6 +116,13 @@ function fixture(): Fixture {
     'contracts',
     'rh_autonomous_mission_seed.v1.json',
   )
+  const cognitivePolicyPath = path.join(
+    repoRoot,
+    'systems',
+    'mathematical_research',
+    'contracts',
+    'rh_cognitive_execution_policy.v1.json',
+  )
   const projectionPath = path.join(repoRoot, '.vector-mosaic-rh-mission-model-projection.json')
   const releaseRecordPath = path.join(repoRoot, '.vector-mosaic-rh-mission-release.json')
   const pythonPath = path.join(root, 'python3')
@@ -122,6 +137,16 @@ function fixture(): Fixture {
   fs.writeFileSync(codexCliPath, '')
   fs.writeFileSync(runtimeContractPath, `${JSON.stringify(runtimeContract(), null, 2)}\n`)
   fs.writeFileSync(missionSeedPath, '{"schema_version":6,"kind":"research_mission_bundle"}\n')
+  fs.copyFileSync(
+    path.join(
+      REPO_ROOT,
+      'systems',
+      'mathematical_research',
+      'contracts',
+      'rh_cognitive_execution_policy.v1.json',
+    ),
+    cognitivePolicyPath,
+  )
 
   const inputSchema = { type: 'object', additionalProperties: false }
   const resultSchemas = Object.fromEntries(
@@ -192,6 +217,34 @@ function fixture(): Fixture {
       codexCliPath,
     },
   }
+}
+
+function predecessorSibling(
+  built: Fixture,
+  releaseSha: string,
+  mutate?: (root: string, record: Record<string, unknown>) => void,
+): string {
+  const predecessorRoot = path.join(built.root, releaseSha)
+  fs.cpSync(built.repoRoot, predecessorRoot, { recursive: true, errorOnExist: true })
+  const recordPath = path.join(predecessorRoot, '.vector-mosaic-rh-mission-release.json')
+  const record = JSON.parse(fs.readFileSync(recordPath, 'utf8')) as Record<string, unknown>
+  record.release_sha = releaseSha
+  record.bundle_sha256 = releaseSha[0]!.repeat(64)
+  record.bundle_size = 2048
+  const entrypointPath = path.join(
+    predecessorRoot,
+    'systems',
+    'workstation_control',
+    'services',
+    'rh-mission-host',
+    'dist',
+    'main.js',
+  )
+  fs.appendFileSync(entrypointPath, '// predecessor implementation\n')
+  record.entrypoint_sha256 = sha256File(entrypointPath)
+  mutate?.(predecessorRoot, record)
+  fs.writeFileSync(recordPath, JSON.stringify(record))
+  return predecessorRoot
 }
 
 test('config consumes the closed owner runtime contract and root-owned release record', () => {
@@ -323,6 +376,125 @@ test('config rejects the obsolete projection that omits owner result schemas', (
   fs.writeFileSync(built.releaseRecordPath, JSON.stringify(record))
 
   assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /wrong closed shape/)
+})
+
+test('compatible predecessor verification accepts only an exact immutable semantic/runtime sibling', () => {
+  const built = fixture()
+  const config = readMissionHostConfig('mission.rh', built.overrides)
+  predecessorSibling(built, PREDECESSOR_RELEASE_SHA)
+
+  const verified = verifyCompatiblePredecessorRelease(config, PREDECESSOR_RELEASE_SHA)
+  assert.deepEqual(verified, {
+    fromReleaseSha: PREDECESSOR_RELEASE_SHA,
+    toReleaseSha: RELEASE_SHA,
+    compatibilityDigest: verified.compatibilityDigest,
+  })
+  assert.match(verified.compatibilityDigest, /^[0-9a-f]{64}$/)
+  assert.equal(
+    verifyCompatiblePredecessorRelease(config, PREDECESSOR_RELEASE_SHA).compatibilityDigest,
+    verified.compatibilityDigest,
+  )
+
+  const codexFixture = fixture()
+  const codexConfig = readMissionHostConfig('mission.rh', codexFixture.overrides)
+  predecessorSibling(codexFixture, PREDECESSOR_RELEASE_SHA, (_root, record) => {
+    record.codex_version = '0.143.0'
+  })
+  assert.throws(
+    () => verifyCompatiblePredecessorRelease(codexConfig, PREDECESSOR_RELEASE_SHA),
+    /not contract-compatible/,
+  )
+
+  const seedFixture = fixture()
+  const seedConfig = readMissionHostConfig('mission.rh', seedFixture.overrides)
+  predecessorSibling(seedFixture, PREDECESSOR_RELEASE_SHA, (root) => {
+    fs.appendFileSync(
+      path.join(
+        root,
+        'systems',
+        'mathematical_research',
+        'contracts',
+        'rh_autonomous_mission_seed.v1.json',
+      ),
+      '{}\n',
+    )
+  })
+  assert.throws(
+    () => verifyCompatiblePredecessorRelease(seedConfig, PREDECESSOR_RELEASE_SHA),
+    /Mission seed differs from its root-owned release record/,
+  )
+
+  const policyFixture = fixture()
+  const policyConfig = readMissionHostConfig('mission.rh', policyFixture.overrides)
+  predecessorSibling(policyFixture, PREDECESSOR_RELEASE_SHA, (root) => {
+    const policyPath = path.join(
+      root,
+      'systems',
+      'mathematical_research',
+      'contracts',
+      'rh_cognitive_execution_policy.v1.json',
+    )
+    const policy = JSON.parse(fs.readFileSync(policyPath, 'utf8')) as Record<string, unknown>
+    policy.model = 'gpt-5.5'
+    fs.writeFileSync(policyPath, JSON.stringify(policy))
+  })
+  assert.throws(
+    () => verifyCompatiblePredecessorRelease(policyConfig, PREDECESSOR_RELEASE_SHA),
+    /cognitive execution policy differs/,
+  )
+
+  assert.throws(() => verifyCompatiblePredecessorRelease(config, RELEASE_SHA), /distinct immutable release sibling/)
+  assert.throws(() => verifyCompatiblePredecessorRelease(config, 'not-a-sha'), /distinct immutable release sibling/)
+  const missingFixture = fixture()
+  const missingConfig = readMissionHostConfig('mission.rh', missingFixture.overrides)
+  assert.throws(
+    () => verifyCompatiblePredecessorRelease(missingConfig, PREDECESSOR_RELEASE_SHA),
+    /predecessor release root does not exist/,
+  )
+})
+
+test('JSON state store accepts only the compatible attributable v1 predecessor source', async () => {
+  const built = fixture()
+  const config = readMissionHostConfig('mission.rh', built.overrides)
+  predecessorSibling(built, PREDECESSOR_RELEASE_SHA)
+  fs.mkdirSync(path.dirname(config.statePath), { recursive: true })
+  const v1 = {
+    schemaVersion: LEGACY_HOST_STATE_SCHEMA_VERSION,
+    releaseSha: PREDECESSOR_RELEASE_SHA,
+    projectId: config.projectId,
+    missionId: config.missionId,
+    qualificationId: qualificationIdForRelease(config.missionId, PREDECESSOR_RELEASE_SHA),
+    activeEpoch: null,
+    continuity: null,
+    completedEpochReceipts: [],
+    updatedAt: '2026-08-19T00:00:00Z',
+  }
+  fs.writeFileSync(config.statePath, JSON.stringify(v1))
+  const loaded = await new JsonMissionHostStateStore(config).load()
+  assert.equal(loaded.schemaVersion, LEGACY_HOST_STATE_SCHEMA_VERSION)
+  assert.equal(loaded.releaseSha, PREDECESSOR_RELEASE_SHA)
+
+  fs.writeFileSync(
+    config.statePath,
+    JSON.stringify({ ...v1, qualificationId: 'qualification.rh-mission.unrelated' }),
+  )
+  await assert.rejects(
+    () => new JsonMissionHostStateStore(config).load(),
+    /not one attributable provisional predecessor/,
+  )
+
+  fs.writeFileSync(
+    config.statePath,
+    JSON.stringify({
+      ...v1,
+      releaseSha: RELEASE_SHA,
+      qualificationId: config.qualificationId,
+    }),
+  )
+  await assert.rejects(
+    () => new JsonMissionHostStateStore(config).load(),
+    /not one attributable provisional predecessor/,
+  )
 })
 
 test('runtime lock rejects a second live owner and releases by token', async () => {

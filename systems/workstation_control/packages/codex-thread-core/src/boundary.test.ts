@@ -70,6 +70,7 @@ type FakeBehavior = {
     string,
     { model?: string; modelProvider?: string; reasoningEffort?: string }
   >
+  resumeThreadOverridesByThreadId?: Record<string, Record<string, unknown>>
   readOnlyRoots?: readonly string[]
   readOnlyRootReadProbeExitCode?: number
   readOnlyRootReadProbeError?: Error
@@ -113,6 +114,9 @@ const PERMISSION_PROFILE_ID = 'rh-gate-a-qualification-7f4a1d2c9e5b4a6f8d0c3b2a1
 const LINUX_PERMISSION_PROFILE_ID = 'rh-mission-linux-7f4a1d2c9e5b4a6f8d0c3b2a1e9f7d6c'
 const COGNITIVE_POLICY_ID = 'rh.cognitive_execution.openai.gpt-5.6-sol.ultra.v1'
 const POLICY_CANONICAL_SHA256 = 'a61babe65d78a4bd136c6e446756cd00e8bc7d029b6cb4928a8e4901ff88898e'
+const FAKE_DESCENDANT_AGENT_PATH = '/root/rh-research-worker'
+const FAKE_DESCENDANT_AGENT_NICKNAME = 'Noether the 2nd'
+const FAKE_DESCENDANT_AGENT_ROLE: string | null = null
 const DISABLED_MCP_INVENTORY = ['github', 'node_repl', 'openaiDeveloperDocs'].map((name) => ({
   name,
   serverInfo: null,
@@ -120,6 +124,27 @@ const DISABLED_MCP_INVENTORY = ['github', 'node_repl', 'openaiDeveloperDocs'].ma
   resources: [],
   resourceTemplates: [],
 }))
+
+function setFakeDescendantAgentIdentity(
+  thread: any,
+  overrides: {
+    agentPath?: unknown
+    agentNickname?: unknown
+    agentRole?: unknown
+  },
+): void {
+  const source = thread.source.subAgent.thread_spawn
+  const agentPath = Object.hasOwn(overrides, 'agentPath') ? overrides.agentPath : source.agent_path
+  const agentNickname = Object.hasOwn(overrides, 'agentNickname')
+    ? overrides.agentNickname
+    : source.agent_nickname
+  const agentRole = Object.hasOwn(overrides, 'agentRole') ? overrides.agentRole : source.agent_role
+  source.agent_path = agentPath
+  source.agent_nickname = agentNickname
+  source.agent_role = agentRole
+  thread.agentNickname = agentNickname
+  thread.agentRole = agentRole
+}
 
 async function withInjectedLstatFailure(
   targetMatch: (targetPath: string) => boolean,
@@ -978,14 +1003,14 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
           thread_spawn: {
             parent_thread_id: parentThreadId,
             depth,
-            agent_path: null,
-            agent_nickname: null,
-            agent_role: null,
+            agent_path: FAKE_DESCENDANT_AGENT_PATH,
+            agent_nickname: FAKE_DESCENDANT_AGENT_NICKNAME,
+            agent_role: FAKE_DESCENDANT_AGENT_ROLE,
           },
         },
       },
-      agentNickname: null,
-      agentRole: null,
+      agentNickname: FAKE_DESCENDANT_AGENT_NICKNAME,
+      agentRole: FAKE_DESCENDANT_AGENT_ROLE,
       turns: [],
       ...overrides,
     }
@@ -1286,11 +1311,13 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
         const resumedReasoningEffort =
           resumeOverride?.reasoningEffort ?? this.behavior.resumedReasoningEffort ?? 'ultra'
         const descendant = this.descendants.get(params.threadId)
+        const resumeThreadOverride = this.behavior.resumeThreadOverridesByThreadId?.[params.threadId]
         const thread = descendant
           ? {
               ...descendant.thread,
               modelProvider: resumedModelProvider,
               turns: [],
+              ...resumeThreadOverride,
             }
           : {
               id: 'thread.gate-a',
@@ -3139,6 +3166,196 @@ test('a descendant rh_mission request is rejected before the handler and termina
   const fenceIndex = boundary.lifecycleEvents.indexOf('goal:boundary_failure')
   assert.ok(responseIndex >= 0 && fenceIndex > responseIndex)
   await boundary.stop()
+})
+
+test('native descendant identity survives state-DB status reconciliation before live start and resume', async () => {
+  const boundary = new FakeGoalBoundary(
+    path.resolve('artifacts', 'disposable', 'goal-boundary-descendant-status-before-start-test'),
+  )
+  const violations: any[] = []
+  boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+  const handle = await boundary.startBoundedGoalEpoch(request())
+  const child = boundary.nativeDescendantThread('thread.child', handle.threadId, 1)
+  setFakeDescendantAgentIdentity(child, { agentRole: 'constructive researcher' })
+  boundary.persistNativeDescendant(child, 'turn.child')
+
+  assert.equal(
+    await boundary.dispatchNotification({
+      jsonrpc: '2.0',
+      method: 'thread/status/changed',
+      params: { threadId: child.id, status: 'active' },
+    }),
+    true,
+  )
+  assert.equal(
+    await boundary.dispatchNotification({
+      jsonrpc: '2.0',
+      method: 'thread/started',
+      params: { thread: child },
+    }),
+    true,
+  )
+  assert.equal(
+    await boundary.dispatchNotification({
+      jsonrpc: '2.0',
+      method: 'turn/started',
+      params: {
+        threadId: child.id,
+        turn: {
+          id: 'turn.child',
+          items: [],
+          itemsView: 'notLoaded',
+          status: 'inProgress',
+          error: null,
+          startedAt: 1_723_500_101,
+          completedAt: null,
+          durationMs: null,
+        },
+      },
+    }),
+    true,
+  )
+  assert.deepEqual(violations, [])
+  assert.equal(
+    boundary.calls.filter(
+      (call) => call.method === 'thread/resume' && call.params.threadId === child.id,
+    ).length,
+    2,
+  )
+  await boundary.completeNativeDescendant(child.id)
+  await boundary.stop()
+})
+
+test('native descendant live identity rejects invalid official metadata types and top-level mirrors', async () => {
+  const variants: readonly {
+    name: string
+    mutate: (thread: any) => void
+  }[] = [
+    { name: 'path-type', mutate: (thread) => setFakeDescendantAgentIdentity(thread, { agentPath: 7 }) },
+    { name: 'path-empty', mutate: (thread) => setFakeDescendantAgentIdentity(thread, { agentPath: ' ' }) },
+    {
+      name: 'nickname-type',
+      mutate: (thread) => setFakeDescendantAgentIdentity(thread, { agentNickname: null }),
+    },
+    {
+      name: 'nickname-empty',
+      mutate: (thread) => setFakeDescendantAgentIdentity(thread, { agentNickname: ' ' }),
+    },
+    { name: 'role-type', mutate: (thread) => setFakeDescendantAgentIdentity(thread, { agentRole: 7 }) },
+    { name: 'role-empty', mutate: (thread) => setFakeDescendantAgentIdentity(thread, { agentRole: ' ' }) },
+    { name: 'nickname-mirror', mutate: (thread) => void (thread.agentNickname = 'Gauss the 2nd') },
+    {
+      name: 'role-mirror',
+      mutate: (thread) => {
+        thread.source.subAgent.thread_spawn.agent_role = 'hostile reviewer'
+      },
+    },
+  ]
+  for (const variant of variants) {
+    const boundary = new FakeGoalBoundary(
+      path.resolve('artifacts', 'disposable', `goal-boundary-descendant-live-${variant.name}-test`),
+    )
+    const violations: any[] = []
+    boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+    const handle = await boundary.startBoundedGoalEpoch(request())
+    const child = boundary.nativeDescendantThread('thread.child', handle.threadId, 1)
+    variant.mutate(child)
+    await boundary.dispatchNotification({
+      jsonrpc: '2.0',
+      method: 'thread/started',
+      params: { thread: child },
+    })
+    await boundary.waitForFatalBoundaryFence()
+    assert.equal(violations.at(-1)?.category, 'descendant_thread_started_with_invalid_envelope')
+    await boundary.stop()
+  }
+})
+
+test('native descendant identity is immutable across repeated live and state-DB observations', async () => {
+  const variants = [
+    { name: 'path', identity: { agentPath: '/root/different-worker' } },
+    { name: 'nickname', identity: { agentNickname: 'Gauss the 2nd' } },
+    { name: 'role', identity: { agentRole: 'hostile reviewer' } },
+  ] as const
+  for (const representation of ['live', 'state-db'] as const) {
+    for (const variant of variants) {
+      const boundary = new FakeGoalBoundary(
+        path.resolve(
+          'artifacts',
+          'disposable',
+          `goal-boundary-descendant-${representation}-${variant.name}-drift-test`,
+        ),
+      )
+      const violations: any[] = []
+      boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+      const handle = await boundary.startBoundedGoalEpoch(request())
+      const child = boundary.nativeDescendantThread('thread.child', handle.threadId, 1)
+      boundary.persistNativeDescendant(child, 'turn.child')
+      await boundary.dispatchNotification({
+        jsonrpc: '2.0',
+        method: 'thread/started',
+        params: { thread: child },
+      })
+      if (representation === 'live') {
+        const changedLiveChild = structuredClone(child)
+        setFakeDescendantAgentIdentity(changedLiveChild, variant.identity)
+        await boundary.dispatchNotification({
+          jsonrpc: '2.0',
+          method: 'thread/started',
+          params: { thread: changedLiveChild },
+        })
+        await boundary.waitForFatalBoundaryFence()
+        assert.equal(violations.at(-1)?.category, 'descendant_thread_started_with_invalid_envelope')
+      } else {
+        setFakeDescendantAgentIdentity(child, variant.identity)
+        await assert.rejects(
+          boundary.readGoalEpochState(handle.threadId),
+          /qualification descendant identity changed after it was bound/,
+        )
+        setFakeDescendantAgentIdentity(child, {
+          agentPath: FAKE_DESCENDANT_AGENT_PATH,
+          agentNickname: FAKE_DESCENDANT_AGENT_NICKNAME,
+          agentRole: FAKE_DESCENDANT_AGENT_ROLE,
+        })
+      }
+      await boundary.stop()
+    }
+  }
+})
+
+test('thread resume rejects descendant path, nickname, or role drift while preserving stored identity', async () => {
+  const variants = [
+    { name: 'path', identity: { agentPath: '/root/different-worker' } },
+    { name: 'nickname', identity: { agentNickname: 'Gauss the 2nd' } },
+    { name: 'role', identity: { agentRole: 'hostile reviewer' } },
+  ] as const
+  for (const variant of variants) {
+    const behavior: FakeBehavior = {}
+    const boundary = new FakeGoalBoundary(
+      path.resolve('artifacts', 'disposable', `goal-boundary-descendant-resume-${variant.name}-test`),
+      DISABLED_MCP_INVENTORY,
+      async () => ({ success: true, contentItems: [] }),
+      behavior,
+    )
+    const violations: any[] = []
+    boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+    const handle = await boundary.startBoundedGoalEpoch(request())
+    await boundary.startNativeDescendant('thread.child', handle.threadId, 1, 'turn.child.1')
+    await boundary.completeNativeDescendant('thread.child')
+    const resumedThread = boundary.nativeDescendantThread('thread.child', handle.threadId, 1)
+    setFakeDescendantAgentIdentity(resumedThread, variant.identity)
+    behavior.resumeThreadOverridesByThreadId = {
+      'thread.child': {
+        source: resumedThread.source,
+        agentNickname: resumedThread.agentNickname,
+        agentRole: resumedThread.agentRole,
+      },
+    }
+    await boundary.startNativeDescendantTurn('thread.child', 'turn.child.2')
+    await boundary.waitForFatalBoundaryFence()
+    assert.equal(violations.at(-1)?.category, 'goal_turn_started_without_sol_ultra_attestation')
+    await boundary.stop()
+  }
 })
 
 test('native descendant start fails closed on any resumed model or reasoning-effort mismatch', async () => {

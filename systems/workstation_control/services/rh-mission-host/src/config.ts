@@ -6,9 +6,11 @@ import { fileURLToPath } from 'node:url'
 export const PINNED_MODEL_PROVIDER = 'openai' as const
 export const PINNED_MODEL = 'gpt-5.6-sol' as const
 export const PINNED_REASONING_EFFORT = 'ultra' as const
+export const PINNED_CODEX_VERSION = '0.144.1' as const
 export const PINNED_COGNITIVE_POLICY_ID = 'rh.cognitive_execution.openai.gpt-5.6-sol.ultra.v1'
 export const PINNED_COGNITIVE_POLICY_SHA256 =
   'a61babe65d78a4bd136c6e446756cd00e8bc7d029b6cb4928a8e4901ff88898e'
+export const PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA = '0000000000000000000000000000000000000000'
 
 const MODEL_PROJECTION_SCHEMA_VERSION = 'mathematical_research.mission_model_projection.v1'
 const OPERATION_CONTRACT_SCHEMA_VERSION = 'mathematical_research.mission_operation_contract.v1'
@@ -18,6 +20,8 @@ const RELEASE_RECORD_NAME = '.vector-mosaic-rh-mission-release.json'
 const MODEL_PROJECTION_NAME = '.vector-mosaic-rh-mission-model-projection.json'
 const RUNTIME_CONTRACT_RELATIVE_PATH =
   'systems/mathematical_research/contracts/rh_autonomous_mission_runtime.v1.json'
+const COGNITIVE_POLICY_RELATIVE_PATH =
+  'systems/mathematical_research/contracts/rh_cognitive_execution_policy.v1.json'
 const MISSION_SEED_RELATIVE_PATH =
   'systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json'
 const SERVICE_ENTRYPOINT_RELATIVE_PATH =
@@ -122,6 +126,7 @@ export interface MissionHostConfig {
   serviceEntrypointPath: string
   runtimeContractPath: string
   runtimeContractSha256: string
+  cognitivePolicyPath: string
   missionWorkspaceRoot: string
   goalsRoot: string
   runtimeDir: string
@@ -150,6 +155,12 @@ export interface MissionHostConfig {
   reasoningEffort: typeof PINNED_REASONING_EFFORT
   cognitivePolicyId: typeof PINNED_COGNITIVE_POLICY_ID
   policyCanonicalSha256: typeof PINNED_COGNITIVE_POLICY_SHA256
+}
+
+export interface CompatiblePredecessorRelease {
+  fromReleaseSha: string
+  toReleaseSha: string
+  compatibilityDigest: string
 }
 
 /** Path injection exists for focused tests; production obtains only mission_id from its launcher. */
@@ -371,6 +382,23 @@ function loadRuntimeContract(contractPath: string, expectedSha256: string): type
   return value as typeof EXPECTED_RUNTIME_CONTRACT
 }
 
+function loadCognitivePolicy(policyPath: string): unknown {
+  requireRootOwnedImmutablePath(policyPath, 'file', 'RH cognitive execution policy')
+  const value = readJsonFile(policyPath, 'RH cognitive execution policy')
+  if (
+    !isRecord(value) ||
+    sha256CanonicalJson(value) !== PINNED_COGNITIVE_POLICY_SHA256 ||
+    value.policy_id !== PINNED_COGNITIVE_POLICY_ID ||
+    value.provider_id !== PINNED_MODEL_PROVIDER ||
+    value.model !== PINNED_MODEL ||
+    value.session_reasoning_effort !== PINNED_REASONING_EFFORT ||
+    value.codex_app_server_version !== PINNED_CODEX_VERSION
+  ) {
+    throw new Error('RH cognitive execution policy differs from the pinned model/runtime values')
+  }
+  return value
+}
+
 function loadMissionModelProjection(projectionPath: string, expectedContractSha256: string): MissionModelProjection {
   requireRootOwnedImmutablePath(projectionPath, 'file', 'RH Mission model projection')
   const value = readJsonFile(projectionPath, 'RH Mission model projection')
@@ -431,6 +459,10 @@ function deterministicIdentity(missionId: string, releaseSha: string): string {
   return createHash('sha256').update(`${missionId}\0${releaseSha}`, 'utf8').digest('hex')
 }
 
+export function qualificationIdForRelease(missionId: string, releaseSha: string): string {
+  return `qualification.rh-mission.${deterministicIdentity(missionId, releaseSha).slice(0, 32)}`
+}
+
 export function readMissionHostConfig(
   missionIdInput: string,
   overrides: MissionHostPathOverrides = {},
@@ -470,13 +502,18 @@ export function readMissionHostConfig(
   requireRootOwnedImmutablePath(serviceEntrypointPath, 'file', 'RH Mission Host entrypoint')
 
   const releaseRecord = loadReleaseRecord(releaseRecordPath)
+  if (releaseRecord.codexVersion !== PINNED_CODEX_VERSION) {
+    throw new Error('RH Mission release record differs from the pinned Codex runtime version')
+  }
   if (path.basename(repoRoot) !== releaseRecord.releaseSha) {
     throw new Error('RH Mission release root does not name the release recorded by the root-owned record')
   }
   const runtimeContractPath = path.join(repoRoot, ...releaseRecord.runtimeContractPath.split('/'))
+  const cognitivePolicyPath = path.join(repoRoot, ...COGNITIVE_POLICY_RELATIVE_PATH.split('/'))
   const missionSeedPath = path.join(repoRoot, ...releaseRecord.missionSeedPath.split('/'))
   const missionModelProjectionPath = path.join(repoRoot, releaseRecord.modelProjectionPath)
   const runtimeContract = loadRuntimeContract(runtimeContractPath, releaseRecord.runtimeContractSha256)
+  loadCognitivePolicy(cognitivePolicyPath)
   requireRootOwnedImmutablePath(missionSeedPath, 'file', 'RH autonomous Mission genesis seed')
   const missionModelProjection = loadMissionModelProjection(
     missionModelProjectionPath,
@@ -509,6 +546,7 @@ export function readMissionHostConfig(
     serviceEntrypointPath,
     runtimeContractPath,
     runtimeContractSha256: releaseRecord.runtimeContractSha256,
+    cognitivePolicyPath,
     missionWorkspaceRoot,
     goalsRoot,
     runtimeDir,
@@ -521,7 +559,7 @@ export function readMissionHostConfig(
     missionModelProjection,
     projectId: runtimeContract.project_id,
     missionId,
-    qualificationId: `qualification.rh-mission.${identityDigest.slice(0, 32)}`,
+    qualificationId: qualificationIdForRelease(missionId, releaseRecord.releaseSha),
     objective: runtimeContract.objective,
     tokenBudget: runtimeContract.resource_limits.token_budget,
     wallClockMs: runtimeContract.resource_limits.wall_clock_ms,
@@ -610,7 +648,105 @@ export function verifyPinnedRelease(config: MissionHostConfig): void {
     throw new Error('RH Mission release verification changed after configuration load')
   }
   loadRuntimeContract(config.runtimeContractPath, record.runtimeContractSha256)
+  loadCognitivePolicy(config.cognitivePolicyPath)
   loadMissionModelProjection(config.missionModelProjectionPath, record.operationContractSha256)
+}
+
+export function verifyCompatiblePredecessorRelease(
+  config: MissionHostConfig,
+  predecessorReleaseSha: string,
+): CompatiblePredecessorRelease {
+  if (
+    predecessorReleaseSha !== PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA ||
+    !RELEASE_SHA.test(predecessorReleaseSha) ||
+    predecessorReleaseSha === config.releaseSha ||
+    path.basename(config.repoRoot) !== config.releaseSha
+  ) {
+    throw new Error('RH Mission predecessor release identity is not one distinct immutable release sibling')
+  }
+
+  verifyPinnedRelease(config)
+  const releasesRoot = path.dirname(config.repoRoot)
+  const predecessorRoot = path.join(releasesRoot, predecessorReleaseSha)
+  if (path.dirname(predecessorRoot) !== releasesRoot || path.basename(predecessorRoot) !== predecessorReleaseSha) {
+    throw new Error('RH Mission predecessor release resolved outside the immutable releases root')
+  }
+  requireRootOwnedImmutablePath(predecessorRoot, 'directory', 'RH Mission predecessor release root')
+  if (process.platform !== 'win32' && fs.realpathSync.native(predecessorRoot) !== predecessorRoot) {
+    throw new Error('RH Mission predecessor release root must be its exact non-symlinked release path')
+  }
+
+  const predecessorRecordPath = path.join(predecessorRoot, RELEASE_RECORD_NAME)
+  const predecessorRecord = loadReleaseRecord(predecessorRecordPath)
+  if (predecessorRecord.releaseSha !== predecessorReleaseSha) {
+    throw new Error('RH Mission predecessor release record differs from its immutable sibling identity')
+  }
+  const predecessorEntrypointPath = path.join(
+    predecessorRoot,
+    ...SERVICE_ENTRYPOINT_RELATIVE_PATH.split('/'),
+  )
+  const predecessorRuntimeContractPath = path.join(
+    predecessorRoot,
+    ...predecessorRecord.runtimeContractPath.split('/'),
+  )
+  const predecessorMissionSeedPath = path.join(
+    predecessorRoot,
+    ...predecessorRecord.missionSeedPath.split('/'),
+  )
+  const predecessorProjectionPath = path.join(predecessorRoot, predecessorRecord.modelProjectionPath)
+  const predecessorCognitivePolicyPath = path.join(
+    predecessorRoot,
+    ...COGNITIVE_POLICY_RELATIVE_PATH.split('/'),
+  )
+
+  for (const [filePath, expectedSha256, label] of [
+    [predecessorEntrypointPath, predecessorRecord.entrypointSha256, 'entrypoint'],
+    [predecessorRuntimeContractPath, predecessorRecord.runtimeContractSha256, 'runtime contract'],
+    [predecessorMissionSeedPath, predecessorRecord.missionSeedSha256, 'Mission seed'],
+    [predecessorProjectionPath, predecessorRecord.modelProjectionSha256, 'model projection'],
+  ] as const) {
+    requireRootOwnedImmutablePath(filePath, 'file', `RH Mission predecessor ${label}`)
+    if (fileSha256(filePath) !== expectedSha256) {
+      throw new Error(`RH Mission predecessor ${label} differs from its root-owned release record`)
+    }
+  }
+
+  loadRuntimeContract(predecessorRuntimeContractPath, predecessorRecord.runtimeContractSha256)
+  loadMissionModelProjection(predecessorProjectionPath, predecessorRecord.operationContractSha256)
+  loadCognitivePolicy(predecessorCognitivePolicyPath)
+
+  const compatibility = {
+    schemaVersion: 'workstation_control.rh_mission_release_compatibility.v1',
+    fromReleaseSha: predecessorReleaseSha,
+    toReleaseSha: config.releaseSha,
+    codexVersion: config.releaseRecord.codexVersion,
+    servicePackage: config.releaseRecord.servicePackage,
+    runtimeContractSha256: config.releaseRecord.runtimeContractSha256,
+    missionSeedSha256: config.releaseRecord.missionSeedSha256,
+    operationContractSha256: config.releaseRecord.operationContractSha256,
+    modelProjectionSha256: config.releaseRecord.modelProjectionSha256,
+    cognitivePolicyId: config.cognitivePolicyId,
+    cognitivePolicyCanonicalSha256: config.policyCanonicalSha256,
+    modelProvider: config.expectedModelProvider,
+    model: config.expectedModel,
+    reasoningEffort: config.reasoningEffort,
+  }
+  if (
+    predecessorRecord.codexVersion !== compatibility.codexVersion ||
+    predecessorRecord.servicePackage !== compatibility.servicePackage ||
+    predecessorRecord.runtimeContractSha256 !== compatibility.runtimeContractSha256 ||
+    predecessorRecord.missionSeedSha256 !== compatibility.missionSeedSha256 ||
+    predecessorRecord.operationContractSha256 !== compatibility.operationContractSha256 ||
+    predecessorRecord.modelProjectionSha256 !== compatibility.modelProjectionSha256
+  ) {
+    throw new Error('RH Mission predecessor release is not contract-compatible with the active release')
+  }
+
+  return {
+    fromReleaseSha: predecessorReleaseSha,
+    toReleaseSha: config.releaseSha,
+    compatibilityDigest: sha256CanonicalJson(compatibility),
+  }
 }
 
 function pidAlive(pid: number): boolean {

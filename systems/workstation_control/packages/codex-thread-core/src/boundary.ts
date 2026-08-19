@@ -453,6 +453,9 @@ type QualificationDescendantRuntime = {
   sessionId: string
   workspaceRoot: string
   depth: number
+  agentPath: string | null
+  agentNickname: string
+  agentRole: string | null
   turnId: string | null
   turnCount: number
   terminalStatus: 'completed' | 'interrupted' | 'failed' | null
@@ -1929,6 +1932,32 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     return null
   }
 
+  private qualificationDescendantAgentIdentity(thread: any): {
+    source: any
+    agentPath: string | null
+    agentNickname: string
+    agentRole: string | null
+  } {
+    const source = thread?.source?.subAgent?.thread_spawn
+    const agentPath = source?.agent_path
+    const agentNickname = source?.agent_nickname
+    const agentRole = source?.agent_role
+    if (
+      !source ||
+      typeof source !== 'object' ||
+      Array.isArray(source) ||
+      (agentPath !== null && (typeof agentPath !== 'string' || !agentPath.trim())) ||
+      typeof agentNickname !== 'string' ||
+      !agentNickname.trim() ||
+      (agentRole !== null && (typeof agentRole !== 'string' || !agentRole.trim())) ||
+      thread?.agentNickname !== agentNickname ||
+      thread?.agentRole !== agentRole
+    ) {
+      throw new Error('qualification descendant has invalid native agent identity metadata')
+    }
+    return { source, agentPath, agentNickname, agentRole }
+  }
+
   private validateAndRegisterQualificationDescendant(
     rootThreadId: string,
     runtime: BoundedGoalEpochRuntime,
@@ -1948,7 +1977,8 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     if (!parentBinding || parentBinding.rootThreadId !== rootThreadId) {
       throw new Error('qualification descendant parent is outside the exact bounded Goal tree')
     }
-    const source = thread?.source?.subAgent?.thread_spawn
+    const { source, agentPath, agentNickname, agentRole } =
+      this.qualificationDescendantAgentIdentity(thread)
     const expectedDepth = (parentBinding.descendant?.depth ?? 0) + 1
     // Pinned app-server v0.144.1 preserves the shared root session in a live
     // ThreadStartedNotification, but thread/list reconstructs stored Threads
@@ -1961,16 +1991,9 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       path.resolve(String(thread?.cwd)) !== runtime.workspaceRoot ||
       thread?.threadSource !== 'subagent' ||
       thread?.ephemeral !== false ||
-      !source ||
-      typeof source !== 'object' ||
       source.parent_thread_id !== parentThreadId ||
       !Number.isSafeInteger(source.depth) ||
       source.depth !== expectedDepth ||
-      source.agent_path !== null ||
-      source.agent_nickname !== null ||
-      source.agent_role !== null ||
-      thread?.agentNickname !== null ||
-      thread?.agentRole !== null ||
       !Array.isArray(thread?.turns) ||
       thread.turns.length !== 0
     ) {
@@ -1983,6 +2006,9 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
         existing.sessionId !== runtime.sessionId ||
         existing.workspaceRoot !== runtime.workspaceRoot ||
         existing.depth !== expectedDepth ||
+        existing.agentPath !== agentPath ||
+        existing.agentNickname !== agentNickname ||
+        existing.agentRole !== agentRole ||
         existing.archived !== archived
       ) {
         throw new Error('qualification descendant identity changed after it was bound')
@@ -1995,6 +2021,9 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       sessionId: runtime.sessionId,
       workspaceRoot: runtime.workspaceRoot,
       depth: expectedDepth,
+      agentPath,
+      agentNickname,
+      agentRole,
       turnId: null,
       turnCount: 0,
       terminalStatus: null,
@@ -2038,13 +2067,24 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       throw new Error('thread/resume did not attest the exact Sol Ultra session envelope')
     }
     if (descendant) {
+      const { source, agentPath, agentNickname, agentRole } =
+        this.qualificationDescendantAgentIdentity(thread)
       const resumedParentId = typeof thread.parentThreadId === 'string' ? thread.parentThreadId : null
       if (
         resumedParentId !== descendant.parentThreadId ||
+        thread.sessionId !== runtime.sessionId ||
         path.resolve(String(thread.cwd)) !== runtime.workspaceRoot ||
+        thread.threadSource !== 'subagent' ||
+        thread.ephemeral !== false ||
+        source.parent_thread_id !== descendant.parentThreadId ||
+        !Number.isSafeInteger(source.depth) ||
+        source.depth !== descendant.depth ||
+        agentPath !== descendant.agentPath ||
+        agentNickname !== descendant.agentNickname ||
+        agentRole !== descendant.agentRole ||
         thread.modelProvider !== RH_EXPECTED_MODEL_PROVIDER ||
-        thread.agentNickname !== null ||
-        thread.agentRole !== null
+        !Array.isArray(thread.turns) ||
+        thread.turns.length !== 0
       ) {
         throw new Error('thread/resume changed the native descendant identity envelope')
       }

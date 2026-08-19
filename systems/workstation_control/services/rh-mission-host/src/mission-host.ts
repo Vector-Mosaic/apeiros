@@ -16,7 +16,13 @@ import type {
   GoalEpochStopResult,
 } from '../../../packages/codex-thread-core/dist/index.js'
 
-import type { MissionHostConfig } from './config.js'
+import {
+  PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA,
+  qualificationIdForRelease,
+  verifyCompatiblePredecessorRelease,
+  type CompatiblePredecessorRelease,
+  type MissionHostConfig,
+} from './config.js'
 import {
   MissionBridgeError,
   type ExecutiveEpochBinding,
@@ -28,7 +34,8 @@ import {
   type SuccessorDisposition,
 } from './mission-bridge.js'
 
-export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v1'
+export const LEGACY_HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v1'
+export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v2'
 const MISSION_TOOL_NAME = 'rh_mission'
 const SUCCESSOR_DISPOSITION_TOOL_NAME = 'rh_successor_disposition'
 const SUCCESSOR_DISPOSITIONS = new Set<SuccessorDisposition>(['adopt', 'revise', 'stop'])
@@ -149,8 +156,17 @@ export interface ContinuityState {
   epochThreadId: string
 }
 
+export interface ReleaseTransition {
+  fromReleaseSha: string
+  toReleaseSha: string
+  sourceActiveEpochThreadId: string | null
+  reconciledContinuity: Readonly<Pick<ContinuityState, 'kind' | 'handle'>> | null
+  compatibilityDigest: string
+  transitionedAt: string
+}
+
 export interface MissionHostState {
-  schemaVersion: typeof HOST_STATE_SCHEMA_VERSION
+  schemaVersion: typeof HOST_STATE_SCHEMA_VERSION | typeof LEGACY_HOST_STATE_SCHEMA_VERSION
   releaseSha: string
   projectId: string
   missionId: string
@@ -158,6 +174,7 @@ export interface MissionHostState {
   activeEpoch: ActiveEpochState | null
   continuity: ContinuityState | null
   completedEpochReceipts: CompletedEpochReceipt[]
+  releaseTransitions?: ReleaseTransition[]
   updatedAt: string
 }
 
@@ -167,7 +184,11 @@ export interface MissionHostStateStore {
 }
 
 export interface MissionHostRunResult {
-  status: 'completed_epoch_limit' | 'stopped_by_successor' | 'operator_stopped'
+  status:
+    | 'completed_epoch_limit'
+    | 'stopped_by_successor'
+    | 'recovery_successor_boundary'
+    | 'operator_stopped'
   completedEpochs: number
   finalContinuity: ContinuityState | null
 }
@@ -181,6 +202,11 @@ type PendingEpochStart = Readonly<{
 
 type Sleep = (milliseconds: number) => Promise<void>
 type GoalWorkspaceAllocator = () => Promise<string>
+export type MissionOwnerBridgeFactory = (qualificationId: string) => MissionOwnerBridge
+type ReleaseCompatibilityVerifier = (
+  config: MissionHostConfig,
+  predecessorReleaseSha: string,
+) => CompatiblePredecessorRelease
 type EpochMonitorResult =
   | Readonly<{ status: 'completed'; continuity: ContinuityState }>
   | Readonly<{ status: 'operator_stop' }>
@@ -243,6 +269,7 @@ function defaultState(config: MissionHostConfig): MissionHostState {
     activeEpoch: null,
     continuity: null,
     completedEpochReceipts: [],
+    releaseTransitions: [],
     updatedAt: new Date().toISOString(),
   }
 }
@@ -567,6 +594,156 @@ function assertCompletedEpochReceipt(
   }
 }
 
+function assertReleaseTransition(
+  value: unknown,
+  config: MissionHostConfig,
+  verifyFilesystemCompatibility: boolean,
+): asserts value is ReleaseTransition {
+  if (
+    !isRecord(value) ||
+    !exactKeys(value, [
+      'fromReleaseSha',
+      'toReleaseSha',
+      'sourceActiveEpochThreadId',
+      'reconciledContinuity',
+      'compatibilityDigest',
+      'transitionedAt',
+    ]) ||
+    typeof value.fromReleaseSha !== 'string' ||
+    !/^[0-9a-f]{40}$/.test(value.fromReleaseSha) ||
+    value.fromReleaseSha === value.toReleaseSha ||
+    value.toReleaseSha !== config.releaseSha ||
+    (value.sourceActiveEpochThreadId !== null &&
+      (typeof value.sourceActiveEpochThreadId !== 'string' || !value.sourceActiveEpochThreadId)) ||
+    typeof value.compatibilityDigest !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(value.compatibilityDigest) ||
+    typeof value.transitionedAt !== 'string' ||
+    !Number.isFinite(Date.parse(value.transitionedAt))
+  ) {
+    throw new Error('RH Mission Host release transition has the wrong closed identity or shape')
+  }
+  if (value.reconciledContinuity !== null) {
+    if (
+      !isRecord(value.reconciledContinuity) ||
+      !exactKeys(value.reconciledContinuity, ['kind', 'handle']) ||
+      !['checkpoint', 'executive_epoch', 'failed_epoch'].includes(String(value.reconciledContinuity.kind)) ||
+      typeof value.reconciledContinuity.handle !== 'string' ||
+      !value.reconciledContinuity.handle
+    ) {
+      throw new Error('RH Mission Host release transition continuity provenance is invalid')
+    }
+  }
+  if (value.fromReleaseSha !== PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA) {
+    throw new Error('RH Mission Host release transition does not name the one supported v1 predecessor')
+  }
+  if (verifyFilesystemCompatibility) {
+    const verified = verifyCompatiblePredecessorRelease(config, value.fromReleaseSha)
+    if (
+      verified.toReleaseSha !== value.toReleaseSha ||
+      verified.compatibilityDigest !== value.compatibilityDigest
+    ) {
+      throw new Error('RH Mission Host release transition compatibility provenance is invalid')
+    }
+  }
+}
+
+function assertMissionHostState(
+  value: unknown,
+  config: MissionHostConfig,
+  verifyFilesystemCompatibility: boolean,
+): asserts value is MissionHostState {
+  if (!isRecord(value)) {
+    throw new Error('RH Mission Host state identity differs from the configured release/Mission')
+  }
+  const legacy = value.schemaVersion === LEGACY_HOST_STATE_SCHEMA_VERSION
+  const current = value.schemaVersion === HOST_STATE_SCHEMA_VERSION
+  if (
+    (!legacy && !current) ||
+    !exactKeys(
+      value,
+      legacy
+        ? [
+            'schemaVersion',
+            'releaseSha',
+            'projectId',
+            'missionId',
+            'qualificationId',
+            'activeEpoch',
+            'continuity',
+            'completedEpochReceipts',
+            'updatedAt',
+          ]
+        : [
+            'schemaVersion',
+            'releaseSha',
+            'projectId',
+            'missionId',
+            'qualificationId',
+            'activeEpoch',
+            'continuity',
+            'completedEpochReceipts',
+            'releaseTransitions',
+            'updatedAt',
+          ],
+    ) ||
+    value.projectId !== config.projectId ||
+    value.missionId !== config.missionId ||
+    !Array.isArray(value.completedEpochReceipts) ||
+    typeof value.updatedAt !== 'string' ||
+    !Number.isFinite(Date.parse(value.updatedAt))
+  ) {
+    throw new Error('RH Mission Host state identity differs from the configured release/Mission')
+  }
+
+  if (legacy) {
+    if (
+      typeof value.releaseSha !== 'string' ||
+      value.releaseSha !== PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA ||
+      value.releaseSha === config.releaseSha ||
+      value.qualificationId !== qualificationIdForRelease(config.missionId, value.releaseSha)
+    ) {
+      throw new Error('RH Mission Host v1 state is not one attributable provisional predecessor')
+    }
+    if (verifyFilesystemCompatibility) {
+      verifyCompatiblePredecessorRelease(config, value.releaseSha)
+    }
+  } else {
+    if (value.releaseSha !== config.releaseSha || !Array.isArray(value.releaseTransitions)) {
+      throw new Error('RH Mission Host v2 state differs from the active release identity')
+    }
+    if (value.releaseTransitions.length > 1) {
+      throw new Error('RH Mission Host v2 state contains an unsupported release-transition chain')
+    }
+    if (value.releaseTransitions.length === 0) {
+      if (value.qualificationId !== config.qualificationId) {
+        throw new Error('RH Mission Host v2 state qualification differs from its active release')
+      }
+    } else {
+      const transition = value.releaseTransitions[0]
+      assertReleaseTransition(transition, config, verifyFilesystemCompatibility)
+      if (value.qualificationId !== qualificationIdForRelease(config.missionId, transition.fromReleaseSha)) {
+        throw new Error('RH Mission Host v2 state qualification differs from its preserved release lineage')
+      }
+    }
+  }
+
+  if (value.activeEpoch !== null) {
+    assertActiveEpoch(value.activeEpoch, config)
+  }
+  if (value.continuity !== null) {
+    assertContinuity(value.continuity)
+  }
+  for (const receipt of value.completedEpochReceipts) {
+    assertCompletedEpochReceipt(receipt, config)
+  }
+  if (
+    new Set(value.completedEpochReceipts.map((receipt) => receipt.threadId)).size !==
+    value.completedEpochReceipts.length
+  ) {
+    throw new Error('RH Mission Host completed epoch receipt identities are duplicated')
+  }
+}
+
 export class JsonMissionHostStateStore implements MissionHostStateStore {
   constructor(private readonly config: MissionHostConfig) {}
 
@@ -586,48 +763,12 @@ export class JsonMissionHostStateStore implements MissionHostStateStore {
     } catch (error) {
       throw new Error('RH Mission Host state is not one JSON object', { cause: error })
     }
-    if (
-      !isRecord(value) ||
-      !exactKeys(value, [
-        'schemaVersion',
-        'releaseSha',
-        'projectId',
-        'missionId',
-        'qualificationId',
-        'activeEpoch',
-        'continuity',
-        'completedEpochReceipts',
-        'updatedAt',
-      ]) ||
-      value.schemaVersion !== HOST_STATE_SCHEMA_VERSION ||
-      value.releaseSha !== this.config.releaseSha ||
-      value.projectId !== this.config.projectId ||
-      value.missionId !== this.config.missionId ||
-      value.qualificationId !== this.config.qualificationId ||
-      !Array.isArray(value.completedEpochReceipts) ||
-      typeof value.updatedAt !== 'string'
-    ) {
-      throw new Error('RH Mission Host state identity differs from the configured release/Mission')
-    }
-    if (value.activeEpoch !== null) {
-      assertActiveEpoch(value.activeEpoch, this.config)
-    }
-    if (value.continuity !== null) {
-      assertContinuity(value.continuity)
-    }
-    for (const receipt of value.completedEpochReceipts) {
-      assertCompletedEpochReceipt(receipt, this.config)
-    }
-    if (
-      new Set(value.completedEpochReceipts.map((receipt) => receipt.threadId)).size !==
-      value.completedEpochReceipts.length
-    ) {
-      throw new Error('RH Mission Host completed epoch receipt identities are duplicated')
-    }
+    assertMissionHostState(value, this.config, true)
     return value as unknown as MissionHostState
   }
 
   async save(state: MissionHostState): Promise<void> {
+    assertMissionHostState(state, this.config, false)
     await fs.promises.mkdir(path.dirname(this.config.statePath), { recursive: true, mode: 0o700 })
     const temporaryPath = `${this.config.statePath}.${process.pid}.${randomUUID()}.tmp`
     const body = `${JSON.stringify({ ...state, updatedAt: new Date().toISOString() })}\n`
@@ -839,6 +980,7 @@ function ownerCommittedCheckpointFromIntent(
 
 export class MissionHost {
   private state: MissionHostState | null = null
+  private bridge: MissionOwnerBridge | null
   private pendingStart: PendingEpochStart | null = null
   private pendingCheckpoint: ContinuityState | null = null
   private activeEpoch: ActiveEpochState | null = null
@@ -847,12 +989,15 @@ export class MissionHost {
 
   constructor(
     private readonly config: MissionHostConfig,
-    private readonly bridge: MissionOwnerBridge,
+    private readonly bridgeSource: MissionOwnerBridge | MissionOwnerBridgeFactory,
     private readonly boundaryFactory: CodexEpochBoundaryFactory,
     private readonly stateStore: MissionHostStateStore = new JsonMissionHostStateStore(config),
     private readonly sleep: Sleep = defaultSleep,
     private readonly allocateGoalWorkspace: GoalWorkspaceAllocator = () => allocateEmptyGoalWorkspace(config),
-  ) {}
+    private readonly verifyReleaseCompatibility: ReleaseCompatibilityVerifier = verifyCompatiblePredecessorRelease,
+  ) {
+    this.bridge = typeof bridgeSource === 'function' ? null : bridgeSource
+  }
 
   private requireState(): MissionHostState {
     if (!this.state) {
@@ -861,10 +1006,99 @@ export class MissionHost {
     return this.state
   }
 
+  private bindBridge(qualificationId: string): void {
+    if (typeof this.bridgeSource === 'function') {
+      this.bridge = this.bridgeSource(qualificationId)
+    }
+    if (!this.bridge) {
+      throw new Error('RH Mission owner bridge was not constructed from persisted qualification identity')
+    }
+  }
+
+  private requireBridge(): MissionOwnerBridge {
+    if (!this.bridge) {
+      throw new Error('RH Mission owner bridge is unavailable before persisted state is loaded')
+    }
+    return this.bridge
+  }
+
   private async saveState(): Promise<void> {
     const state = this.requireState()
     state.updatedAt = new Date().toISOString()
     await this.stateStore.save(state)
+  }
+
+  private async adoptCompatibleRelease(
+    compatibility: CompatiblePredecessorRelease,
+    sourceActiveEpochThreadId: string | null,
+    reconstruction: JsonObject,
+  ): Promise<void> {
+    const state = this.requireState()
+    if (
+      state.schemaVersion !== LEGACY_HOST_STATE_SCHEMA_VERSION ||
+      state.releaseSha !== compatibility.fromReleaseSha ||
+      compatibility.toReleaseSha !== this.config.releaseSha ||
+      state.activeEpoch !== null
+    ) {
+      throw new Error('RH Mission Host cannot adopt a release before provisional reconciliation is complete')
+    }
+    const adoptionCompatibility = this.verifyReleaseCompatibility(this.config, state.releaseSha)
+    if (
+      adoptionCompatibility.toReleaseSha !== compatibility.toReleaseSha ||
+      adoptionCompatibility.compatibilityDigest !== compatibility.compatibilityDigest
+    ) {
+      throw new Error('RH Mission Host release compatibility changed during provisional reconciliation')
+    }
+    this.assertReconstructionConsistent(reconstruction)
+    const reconciledContinuity = state.continuity
+      ? { kind: state.continuity.kind, handle: state.continuity.handle }
+      : null
+    const transitionedAt = new Date().toISOString()
+    const adopted: MissionHostState = {
+      ...state,
+      schemaVersion: HOST_STATE_SCHEMA_VERSION,
+      releaseSha: compatibility.toReleaseSha,
+      releaseTransitions: [
+        {
+          fromReleaseSha: compatibility.fromReleaseSha,
+          toReleaseSha: compatibility.toReleaseSha,
+          sourceActiveEpochThreadId,
+          reconciledContinuity,
+          compatibilityDigest: compatibility.compatibilityDigest,
+          transitionedAt,
+        },
+      ],
+      updatedAt: transitionedAt,
+    }
+    await this.stateStore.save(adopted)
+    this.state = adopted
+  }
+
+  private recoverySuccessorReceipt(): CompletedEpochReceipt | null {
+    const state = this.requireState()
+    const transition = state.releaseTransitions?.[0]
+    const failed = transition?.reconciledContinuity
+    if (!failed || failed.kind !== 'failed_epoch') {
+      return null
+    }
+    const directReceipts = state.completedEpochReceipts.filter(
+      (receipt) => receipt.role === 'fresh_successor' && receipt.predecessorCheckpointHandle === failed.handle,
+    )
+    if (directReceipts.length > 1) {
+      throw new Error('RH Mission Host recovery successor boundary contains duplicate direct receipts')
+    }
+    const receipt = directReceipts[0]
+    if (!receipt) {
+      return null
+    }
+    if (
+      state.completedEpochReceipts.at(-1)?.threadId !== receipt.threadId ||
+      state.continuity?.handle !== receipt.ownerContinuityHandle ||
+      state.continuity.epochThreadId !== receipt.threadId
+    ) {
+      throw new Error('RH Mission Host recovery successor boundary was crossed or lost exact continuity')
+    }
+    return receipt
   }
 
   private callbacks(): CodexEpochBoundaryCallbacks {
@@ -1224,7 +1458,7 @@ export class MissionHost {
     ) {
       throw new Error('Executive Epoch opening disposition differs from its role')
     }
-    const opened = await this.bridge.openExecutiveEpoch(this.openInput(active))
+    const opened = await this.requireBridge().openExecutiveEpoch(this.openInput(active))
     const executiveEpochHandle = requiredText(
       opened.executive_epoch_handle,
       'open_executive_epoch.executive_epoch_handle',
@@ -1543,7 +1777,7 @@ export class MissionHost {
       }
       this.prevalidateCausalSemanticOperation(call, active)
       await this.persistCheckpointIntent(call, active)
-      const result = await this.bridge.executeSemanticOperation(call.arguments, {
+      const result = await this.requireBridge().executeSemanticOperation(call.arguments, {
         role: active.role,
         rootThreadId: active.threadId,
         rootTurnId: active.rootTurnId,
@@ -1577,7 +1811,7 @@ export class MissionHost {
   async onNativeMaterialObserved(observation: GoalEpochNativeMaterialObservation): Promise<void> {
     const receipt = this.registerNativeObservation(observation)
     await this.saveState()
-    const captured = await this.bridge.captureNativeMaterialObservation(observation, this.activeBinding())
+    const captured = await this.requireBridge().captureNativeMaterialObservation(observation, this.activeBinding())
     const ownerCaptureHandle = requiredText(
       captured.material_handle,
       'capture_native_material_observation.material_handle',
@@ -1604,7 +1838,7 @@ export class MissionHost {
     if (!active.executiveEpochHandle) {
       return
     }
-    await this.bridge.terminateGoal(context as GoalStopContext, this.activeBinding())
+    await this.requireBridge().terminateGoal(context as GoalStopContext, this.activeBinding())
   }
 
   async onMissionFence(context: CodexGoalStopContext): Promise<void> {
@@ -1612,7 +1846,7 @@ export class MissionHost {
     if (!active || context.threadId !== active.threadId || context.containmentScope !== 'mission_fence') {
       throw new Error('Mission-fence callback differs from the active Executive Epoch')
     }
-    await this.bridge.fenceMission(context as GoalStopContext, this.activeBinding())
+    await this.requireBridge().fenceMission(context as GoalStopContext, this.activeBinding())
   }
 
   private async recordFailedEpoch(active: ActiveEpochState, context: GoalStopContext): Promise<void> {
@@ -1620,7 +1854,7 @@ export class MissionHost {
     if (state.continuity?.epochThreadId === active.threadId) {
       return
     }
-    const failed = await this.bridge.recordFailedExecutiveEpoch(context, this.activeBinding())
+    const failed = await this.requireBridge().recordFailedExecutiveEpoch(context, this.activeBinding())
     state.continuity = {
       kind: 'failed_epoch',
       handle: requiredText(failed.failed_epoch_handle, 'failed Executive Epoch handle'),
@@ -1715,7 +1949,7 @@ export class MissionHost {
       this.pendingCheckpoint = null
       await this.saveState()
     })
-    return this.bridge.reconstruct('host')
+    return this.requireBridge().reconstruct('host')
   }
 
   private goalRequest(
@@ -1950,9 +2184,20 @@ export class MissionHost {
 
   async run(signal?: AbortSignal): Promise<MissionHostRunResult> {
     this.state = await this.stateStore.load()
-    let reconstruction = await this.bridge.reconstruct('host')
+    const provisionalCompatibility =
+      this.state.schemaVersion === LEGACY_HOST_STATE_SCHEMA_VERSION
+        ? this.verifyReleaseCompatibility(this.config, this.state.releaseSha)
+        : null
+    const sourceActiveEpochThreadId = provisionalCompatibility
+      ? this.state.activeEpoch?.threadId ?? this.state.continuity?.epochThreadId ?? null
+      : null
+    this.bindBridge(this.state.qualificationId)
+    let reconstruction = await this.requireBridge().reconstruct('host')
     reconstruction = await this.reconcilePersistedEpoch(reconstruction)
     this.assertReconstructionConsistent(reconstruction)
+    if (provisionalCompatibility) {
+      await this.adoptCompatibleRelease(provisionalCompatibility, sourceActiveEpochThreadId, reconstruction)
+    }
 
     let completedEpochs = 0
     const atCompletedEpochLimit = (): boolean => {
@@ -1969,6 +2214,13 @@ export class MissionHost {
     ) {
       return {
         status: 'stopped_by_successor',
+        completedEpochs,
+        finalContinuity: this.requireState().continuity,
+      }
+    }
+    if (this.recoverySuccessorReceipt()) {
+      return {
+        status: 'recovery_successor_boundary',
         completedEpochs,
         finalContinuity: this.requireState().continuity,
       }
@@ -1997,11 +2249,17 @@ export class MissionHost {
         }
       }
       completedEpochs += 1
-      reconstruction = await this.bridge.reconstruct(role, role === 'predecessor' ? 'predecessor_complete' : undefined)
+      reconstruction = await this.requireBridge().reconstruct(
+        role,
+        role === 'predecessor' ? 'predecessor_complete' : undefined,
+      )
       this.assertReconstructionConsistent(reconstruction)
       const atLimitAfterEpoch = atCompletedEpochLimit()
       if (role === 'fresh_successor' && continuity.disposition === 'stop') {
         return { status: 'stopped_by_successor', completedEpochs, finalContinuity: continuity }
+      }
+      if (this.recoverySuccessorReceipt()) {
+        return { status: 'recovery_successor_boundary', completedEpochs, finalContinuity: continuity }
       }
       if (atLimitAfterEpoch) {
         return { status: 'completed_epoch_limit', completedEpochs, finalContinuity: continuity }
