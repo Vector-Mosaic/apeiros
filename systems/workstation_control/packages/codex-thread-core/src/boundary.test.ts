@@ -1183,10 +1183,13 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
                   (descendant) => descendant.persisted && descendant.archived === params.archived,
                 )
                 // Pinned app-server v0.144.1 reconstructs stored Threads with
-                // sessionId equal to that stored thread's own id.
+                // sessionId equal to that stored thread's own id and omits the
+                // redundant public threadSource projection. The nested
+                // SessionSource remains exact.
                 .map((descendant) => ({
                   ...descendant.thread,
                   sessionId: descendant.thread.id,
+                  threadSource: null,
                 })),
               nextCursor: null,
             },

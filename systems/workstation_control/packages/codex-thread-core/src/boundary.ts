@@ -1982,14 +1982,17 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     const expectedDepth = (parentBinding.descendant?.depth ?? 0) + 1
     // Pinned app-server v0.144.1 preserves the shared root session in a live
     // ThreadStartedNotification, but thread/list reconstructs stored Threads
-    // with sessionId equal to the stored thread's own id. Keep the logical
-    // binding canonical while validating each public representation exactly.
+    // with sessionId equal to the stored thread's own id and threadSource null.
+    // The nested SessionSource remains the canonical subagent discriminator.
+    // Keep the logical binding canonical while validating each public
+    // representation exactly.
     const expectedEnvelopeSessionId = representation === 'live' ? runtime.sessionId : threadId
+    const expectedThreadSource = representation === 'live' ? 'subagent' : null
     if (
       typeof thread?.sessionId !== 'string' ||
       thread.sessionId !== expectedEnvelopeSessionId ||
       path.resolve(String(thread?.cwd)) !== runtime.workspaceRoot ||
-      thread?.threadSource !== 'subagent' ||
+      thread?.threadSource !== expectedThreadSource ||
       thread?.ephemeral !== false ||
       source.parent_thread_id !== parentThreadId ||
       !Number.isSafeInteger(source.depth) ||
