@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import unittest
@@ -14,8 +15,12 @@ if str(PACKAGE_ROOT) not in sys.path:
 from research_core.workspace_paths import (  # noqa: E402
     WorkspacePathError,
     WorkspacePaths,
+    _issue_principal_attestation,
+    attest_current_principal,
     default_workspace_root,
     normalize_logical_path,
+    stable_principal_owner_binding,
+    verify_principal_attestation,
 )
 
 
@@ -158,6 +163,73 @@ class WorkspacePathTests(unittest.TestCase):
             root.mkdir()
             with self.assertRaisesRegex(WorkspacePathError, "identity changed"):
                 paths.revalidate_physical(require_root=True)
+
+    def test_linux_principal_attestation_is_sealed_process_and_user_bound(self) -> None:
+        def issue(*, uid: int, name: str, session_id: int):
+            return _issue_principal_attestation(
+                {
+                    "host_name": "rh-remote-host-worker",
+                    "principal_name": name,
+                    "principal_sid": f"linux-uid:{uid}:effective-uid:{uid}",
+                    "session_id": session_id,
+                    "process_id": os.getpid(),
+                },
+                platform_family="linux",
+            )
+
+        principal = issue(uid=1000, name="rh-runtime", session_id=7)
+        same_principal = issue(uid=1000, name="renamed-runtime", session_id=99)
+        foreign_principal = issue(uid=2000, name="other-runtime", session_id=7)
+        verify_principal_attestation(principal)
+        self.assertEqual(principal.platform_family, "linux")
+        self.assertEqual(
+            stable_principal_owner_binding(principal),
+            stable_principal_owner_binding(same_principal),
+        )
+        self.assertNotEqual(
+            stable_principal_owner_binding(principal),
+            stable_principal_owner_binding(foreign_principal),
+        )
+
+        object.__setattr__(principal, "principal_sid", "linux-uid:0:effective-uid:0")
+        with self.assertRaisesRegex(WorkspacePathError, "seal"):
+            verify_principal_attestation(principal)
+
+        with self.assertRaisesRegex(WorkspacePathError, "this process"):
+            _issue_principal_attestation(
+                {
+                    "host_name": "rh-remote-host-worker",
+                    "principal_name": "rh-runtime",
+                    "principal_sid": "linux-uid:1000:effective-uid:1000",
+                    "session_id": 7,
+                    "process_id": os.getpid() + 1,
+                },
+                platform_family="linux",
+            )
+
+    def test_current_principal_dispatches_to_linux_os_material(self) -> None:
+        material = {
+            "host_name": "rh-remote-host-worker",
+            "principal_name": "rh-runtime",
+            "principal_sid": "linux-uid:1000:effective-uid:1000",
+            "session_id": 7,
+            "process_id": os.getpid(),
+        }
+        with (
+            patch(
+                "research_core.workspace_paths._platform_family",
+                return_value="linux",
+            ),
+            patch("research_core.workspace_paths.os.name", "posix"),
+            patch(
+                "research_core.workspace_paths._linux_principal_material",
+                return_value=material,
+            ),
+        ):
+            attestation = attest_current_principal()
+        verify_principal_attestation(attestation)
+        self.assertEqual(attestation.platform_family, "linux")
+        self.assertEqual(attestation.principal_sid, material["principal_sid"])
 
 
 if __name__ == "__main__":

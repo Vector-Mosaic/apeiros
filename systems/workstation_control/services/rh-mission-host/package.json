@@ -1,0 +1,19 @@
+{
+  "name": "@workstation-control/rh-mission-host",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "pnpm --workspace-root --filter @workstation-control/remote-core build && pnpm --workspace-root --filter @workstation-control/codex-thread-core build && tsc -b --force",
+    "typecheck": "pnpm run build",
+    "test": "pnpm run build && node ../../ops/run_node_tests.mjs run dist",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "@workstation-control/codex-thread-core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "typescript": "~5.8.3"
+  }
+}

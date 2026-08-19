@@ -14,6 +14,7 @@ import {
   type DynamicToolCallResult,
   type GoalEpochMaterializedIdentity,
   type GoalEpochNativeMaterialObservation,
+  type GoalQualificationRuntimeProfile,
   type ThreadGoal,
 } from './boundary.js'
 
@@ -26,6 +27,7 @@ type PermissionProbeTargetKind =
   | 'redirected_directory'
   | 'wrong_path_directory'
 type FakeBehavior = {
+  runtimeProfile?: GoalQualificationRuntimeProfile
   autoCreateQualificationTemporaryRoot?: boolean
   initialThreadExists?: boolean
   initialLoadedThreadExists?: boolean
@@ -108,6 +110,7 @@ type FakeDescendant = {
 }
 
 const PERMISSION_PROFILE_ID = 'rh-gate-a-qualification-7f4a1d2c9e5b4a6f8d0c3b2a1e9f7d6c'
+const LINUX_PERMISSION_PROFILE_ID = 'rh-mission-linux-7f4a1d2c9e5b4a6f8d0c3b2a1e9f7d6c'
 const COGNITIVE_POLICY_ID = 'rh.cognitive_execution.openai.gpt-5.6-sol.ultra.v1'
 const POLICY_CANONICAL_SHA256 = 'a61babe65d78a4bd136c6e446756cd00e8bc7d029b6cb4928a8e4901ff88898e'
 const DISABLED_MCP_INVENTORY = ['github', 'node_repl', 'openaiDeveloperDocs'].map((name) => ({
@@ -173,9 +176,16 @@ async function withInjectedLstatIdentityDrift(
   }
 }
 
-function qualificationProcessConfig(readOnlyRoots?: readonly string[]) {
+function qualificationProcessConfig(
+  readOnlyRoots?: readonly string[],
+  runtimeProfile?: GoalQualificationRuntimeProfile,
+) {
   return {
-    permissionProfileId: PERMISSION_PROFILE_ID,
+    ...(runtimeProfile ? { runtimeProfile } : {}),
+    permissionProfileId:
+      runtimeProfile === 'linux_rh_mission'
+        ? LINUX_PERMISSION_PROFILE_ID
+        : PERMISSION_PROFILE_ID,
     maxConcurrentSubagents: 2,
     disabledMcpServerNames: ['github', 'node_repl', 'openaiDeveloperDocs'],
     syntheticDisabledMcpServerNames: ['github'],
@@ -336,7 +346,38 @@ test('qualification config defines no-environment defenses without relying on a 
   }
   assert.ok(overrides.includes('agents.max_depth=2'))
   assert.ok(overrides.includes('features.multi_agent_v2.max_concurrent_threads_per_session=3'))
+  assert.ok(overrides.includes('windows.sandbox="elevated"'))
   assert.equal(overrides.some((value) => value.startsWith('agents.max_threads=')), false)
+})
+
+test('Linux RH Mission config preserves the closed process policy without a Windows sandbox override', () => {
+  const workspaceRoot = path.resolve('artifacts', 'disposable', 'linux-rh-mission-profile-test', 'goal')
+  const args = qualificationConfigArgs(
+    qualificationProcessConfig(undefined, 'linux_rh_mission'),
+    workspaceRoot,
+  )
+  const overrides = args.filter((value, index) => args[index - 1] === '-c')
+  const profile = overrides.find(
+    (value) => value.startsWith(`permissions.${LINUX_PERMISSION_PROFILE_ID}=`),
+  )
+
+  assert.ok(profile)
+  assert.ok(profile.includes('description = "RH Mission Linux workspace confinement"'))
+  assert.ok(profile.includes('network = { enabled = false }'))
+  assert.equal(overrides.some((value) => value.startsWith('windows.sandbox=')), false)
+  for (const override of [
+    'model="gpt-5.6-sol"',
+    'model_provider="openai"',
+    'model_reasoning_effort="ultra"',
+    'features.multi_agent=true',
+    'features.multi_agent_v2=true',
+    'features.goals=true',
+    'orchestrator.skills.enabled=false',
+    'orchestrator.mcp.enabled=false',
+    'tools.experimental_request_user_input.enabled=false',
+  ]) {
+    assert.ok(overrides.includes(override), `missing Linux RH Mission override: ${override}`)
+  }
 })
 
 test('read authority, writable Goal root, and root-to-leaf instruction inheritance stay exact and separate', async (t) => {
@@ -758,7 +799,11 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
     super(path.join(workspaceRoot, 'codex.exe'), workspaceRoot, {
       restartOnUnexpectedExit: false,
       goalQualification: {
-        permissionProfileId: PERMISSION_PROFILE_ID,
+        ...(behavior.runtimeProfile ? { runtimeProfile: behavior.runtimeProfile } : {}),
+        permissionProfileId:
+          behavior.runtimeProfile === 'linux_rh_mission'
+            ? LINUX_PERMISSION_PROFILE_ID
+            : PERMISSION_PROFILE_ID,
         maxConcurrentSubagents: 2,
         disabledMcpServerNames: ['github', 'node_repl', 'openaiDeveloperDocs'],
         syntheticDisabledMcpServerNames: ['github'],
@@ -4123,6 +4168,55 @@ test('bounded Goal validates the caller-authored envelope before creating a thre
       /does not match the closed RH cognitive execution policy/,
     )
   }
+  assert.equal(boundary.calls.length, 0)
+  await boundary.stop()
+})
+
+test('Linux RH Mission profile uses the existing bounded Goal path with pinned model and no fallback', async () => {
+  const workspaceRoot = path.resolve('artifacts', 'disposable', 'linux-rh-mission-bounded-goal-test')
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { runtimeProfile: 'linux_rh_mission' },
+  )
+  const handle = await boundary.startBoundedGoalEpoch(
+    request({ permissionProfileId: LINUX_PERMISSION_PROFILE_ID }),
+  )
+  const threadStart = boundary.calls.find((call) => call.method === 'thread/start')
+  const state = await boundary.readGoalEpochState(handle.threadId)
+
+  assert.equal(handle.limits.permissionProfileId, LINUX_PERMISSION_PROFILE_ID)
+  assert.equal(threadStart?.params.permissions, LINUX_PERMISSION_PROFILE_ID)
+  assert.equal(threadStart?.params.modelProvider, 'openai')
+  assert.equal(threadStart?.params.model, 'gpt-5.6-sol')
+  assert.equal(threadStart?.params.allowProviderModelFallback, false)
+  assert.equal(state.modelAttestation?.expected.provider, 'openai')
+  assert.equal(state.modelAttestation?.expected.model, 'gpt-5.6-sol')
+  assert.equal(state.modelAttestation?.expected.sessionReasoningEffort, 'ultra')
+  await boundary.stopBoundedGoalEpoch(handle.threadId, 'operator_stop')
+  await boundary.stop()
+})
+
+test('Linux RH Mission profile rejects the Windows permission probe before filesystem or RPC activity', async () => {
+  const workspaceRoot = path.resolve(
+    'artifacts',
+    'disposable',
+    'linux-rh-mission-no-windows-probe-test',
+  )
+  const boundary = new FakeGoalBoundary(
+    workspaceRoot,
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { runtimeProfile: 'linux_rh_mission' },
+  )
+
+  assert.equal(fs.existsSync(workspaceRoot), false)
+  await assert.rejects(
+    boundary.probeQualificationPermissionProfile(),
+    /Windows qualification permission probe is unavailable for the Linux RH Mission profile/,
+  )
+  assert.equal(fs.existsSync(workspaceRoot), false)
   assert.equal(boundary.calls.length, 0)
   await boundary.stop()
 })

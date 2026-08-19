@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import io
 import json
 import subprocess
@@ -91,7 +92,7 @@ def _epoch_projection(
             "state": "open",
             "entry": {
                 "document": {
-                    "opening_disposition": "undecided" if successor else "initial",
+                    "opening_disposition": "revise" if successor else "initial",
                     "goal_thread_id": root_thread_id,
                 },
                 "evidence_id": reference["identity"],
@@ -194,12 +195,13 @@ class RhMissionCliTests(unittest.TestCase):
         payload = json.loads(usage.stdout)
         self.assertEqual(payload["schema_version"], "tool_usage.v1")
         self.assertEqual(payload["tool_id"], TOOL.TOOL_ID)
-        self.assertEqual(payload["lifecycle"], "preactivation")
+        self.assertEqual(payload["lifecycle"], "noncanonical_runtime")
         self.assertEqual(
             [item["name"] for item in payload["verbs"]],
             [
                 "usage",
                 "capabilities",
+                "owner-genesis",
                 "host-bridge",
                 "orient",
                 "retrieve",
@@ -249,6 +251,135 @@ class RhMissionCliTests(unittest.TestCase):
             ],
         )
         self.assertEqual(result["data"]["canonical_effect"], "none")
+
+    def test_host_binding_maps_only_authorized_successor_dispositions(self) -> None:
+        for disposition in ("adopt", "revise"):
+            epoch, handle = _epoch_projection(successor=True)
+            epoch["entry"]["document"]["opening_disposition"] = disposition
+            binding = TOOL._current_epoch_binding(
+                SimpleNamespace(current_epoch=lambda: epoch)
+            )
+            self.assertEqual(
+                binding,
+                {
+                    "role": "fresh_successor",
+                    "rootThreadId": "thread.root",
+                    "executiveEpochHandle": handle,
+                },
+            )
+
+        stopped, _handle = _epoch_projection(successor=True)
+        stopped["state"] = "closed"
+        stopped["entry"]["document"]["opening_disposition"] = "stop"
+        with self.assertRaisesRegex(
+            TOOL.MissionInterfaceError,
+            "not bound to one open executive epoch",
+        ):
+            TOOL._current_epoch_binding(SimpleNamespace(current_epoch=lambda: stopped))
+
+    def test_owner_genesis_creates_one_real_noncanonical_mission_from_exact_owner_input(
+        self,
+    ) -> None:
+        seed_path = (
+            REPO_ROOT
+            / "systems"
+            / "mathematical_research"
+            / "contracts"
+            / "rh_autonomous_mission_seed.v1.json"
+        )
+        seed = json.loads(seed_path.read_text(encoding="utf-8"))
+        canonical_result = TOOL.load_canonical_snapshot(REPO_ROOT)
+        self.assertTrue(canonical_result.ok, canonical_result.failure)
+        canonical = canonical_result.value
+        assert canonical is not None
+        validated = TOOL.validate_mission_bundle(seed)
+        self.assertTrue(validated.ok, validated.failure)
+        bundle = validated.value
+        assert bundle is not None
+        source_commit = "a" * 40
+        authority_source_ref = "owner.authorization.research operator.rh.autonomous.20260818"
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace = (root / "mission").resolve()
+            release_record = root / "release.json"
+            release_record.write_text(
+                json.dumps(
+                    {
+                        "schema_version": TOOL.MISSION_RELEASE_RECORD_SCHEMA_VERSION,
+                        "release_sha": source_commit,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            owner_command_id = "owner-genesis:" + hashlib.sha256(
+                TOOL.canonical_json_bytes(
+                    {
+                        "project_id": "project.riemann_hypothesis",
+                        "mission_id": "mission.example.rh.fixture1",
+                        "workspace_root": str(workspace),
+                        "source_commit": source_commit,
+                        "canonical_state_sha256": canonical.raw_sha256,
+                        "mission_bundle_sha256": bundle.digest_sha256,
+                        "authority_source_ref": authority_source_ref,
+                    }
+                )
+            ).hexdigest()
+            request_path = root / "owner-genesis.json"
+            request_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": TOOL.MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION,
+                        "binding": {
+                            "project_id": "project.riemann_hypothesis",
+                            "mission_id": "mission.example.rh.fixture1",
+                            "workspace_root": str(workspace),
+                            "source_commit": source_commit,
+                            "canonical_state_sha256": canonical.raw_sha256,
+                            "mission_bundle_sha256": bundle.digest_sha256,
+                            "authority_source_ref": authority_source_ref,
+                            "owner_command_id": owner_command_id,
+                        },
+                        "mission_bundle": seed,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stream = io.StringIO()
+            with (
+                patch.object(TOOL, "MISSION_RELEASE_RECORD_PATH", release_record),
+                redirect_stdout(stream),
+            ):
+                exit_code = TOOL.main(
+                    [
+                        "owner-genesis",
+                        "--workspace-root",
+                        str(workspace),
+                        "--project-id",
+                        "project.riemann_hypothesis",
+                        "--mission-id",
+                        "mission.example.rh.fixture1",
+                        "--request",
+                        str(request_path.resolve()),
+                        "--format",
+                        "json",
+                    ]
+                )
+            payload = json.loads(stream.getvalue())
+            self.assertEqual(exit_code, 0, payload)
+            self.assertEqual(payload["data"]["status"], "initialized")
+            self.assertEqual(payload["data"]["owner_command_id"], owner_command_id)
+            self.assertEqual(payload["data"]["provider_effect"], "none")
+            self.assertEqual(payload["data"]["canonical_effect"], "none")
+            reopened = TOOL.MissionInterface.open(
+                workspace,
+                "project.riemann_hypothesis",
+                "mission.example.rh.fixture1",
+            )
+            self.assertEqual(
+                reopened.mission_projection()["mission"]["mission_id"],
+                "mission.example.rh.fixture1",
+            )
 
     def test_request_loader_rejects_duplicate_keys_and_relative_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -107,6 +107,7 @@ _Clock = Callable[[], datetime]
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _ACTOR = "coordinating-codex"
 _DISPOSABLE_BOOTSTRAP_ACTOR = "rh-mission-qualification-bootstrap"
+_OWNER_BOOTSTRAP_ACTOR = "rh-mission-owner-genesis"
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 
 
@@ -398,6 +399,63 @@ def _authorization_runtime_snapshot(
     }
 
 
+def _owner_genesis_authorization_runtime(
+    document: Mapping[str, Any],
+    *,
+    mission_id: str,
+    authority_source_ref: str,
+    evaluated_at: datetime,
+) -> Mapping[str, Any]:
+    """Validate the effective owner-root ancestry for one real Mission genesis."""
+
+    runtime = _authorization_runtime_snapshot(
+        document,
+        mission_id=mission_id,
+        evaluated_at=evaluated_at,
+    )
+    if not runtime["valid_now"]:
+        raise MissionInterfaceError(
+            "mission_authorization_expired",
+            "Owner Mission authorization is expired at trusted host time.",
+        )
+    authorizations = {
+        item["authorization_id"]: item for item in document["authorizations"]
+    }
+    chain = [
+        authorizations[authorization_id]
+        for authorization_id in runtime["chain_authorization_ids"]
+    ]
+    if (
+        not chain
+        or chain[-1]["mode"] != "owner_root"
+        or chain[-1]["parent_authorization_id"] is not None
+        or any(
+            item["mode"]
+            not in {"owner_root", "owner_expansion", "restrictive_descendant"}
+            for item in chain
+        )
+    ):
+        raise MissionInterfaceError(
+            "mission_authorization_invalid",
+            "Owner Mission genesis requires one owner-root-to-effective authorization chain.",
+        )
+    effective_source = next(
+        (
+            item["authority_source_ref"]
+            for item in chain
+            if isinstance(item["authority_source_ref"], str)
+            and item["authority_source_ref"].strip()
+        ),
+        None,
+    )
+    if effective_source != authority_source_ref:
+        raise MissionInterfaceError(
+            "mission_authorization_invalid",
+            "Explicit owner authority_source_ref differs from the effective authorization chain.",
+        )
+    return runtime
+
+
 class MissionInterfaceError(RuntimeError):
     """Safe application-boundary failure with one stable error code."""
 
@@ -436,7 +494,7 @@ def _serialize_continuity_entry(entry: Any) -> dict[str, Any]:
 
 
 class MissionInterface:
-    """Thin facade over one existing disposable Mission workspace."""
+    """Thin facade over one existing proof-neutral Mission workspace."""
 
     def __init__(
         self,
@@ -587,6 +645,135 @@ class MissionInterface:
             expected_mission_id=mission_id,
         )
 
+    @classmethod
+    def initialize_from_owner(
+        cls,
+        workspace_root: str | Path,
+        *,
+        project_id: str,
+        mission_id: str,
+        canonical_snapshot: CanonicalStateSnapshot,
+        mission_bundle: MissionBundle,
+        authority_source_ref: str,
+        owner_command_id: str,
+    ) -> "MissionInterface":
+        """Create one real, proof-neutral Mission workspace from exact owner input.
+
+        The caller supplies all Mission meaning.  This seam only validates the
+        exact live authority, reserves one absent local root, establishes the
+        sole Store writer under the current OS principal, and persists that
+        exact bundle.  It performs no provider, canonical, or public effect.
+        """
+
+        if type(canonical_snapshot) is not CanonicalStateSnapshot:
+            raise TypeError(
+                "owner initialization requires an exact CanonicalStateSnapshot"
+            )
+        canonical_snapshot.verify_issued()
+        if type(mission_bundle) is not MissionBundle:
+            raise TypeError("owner initialization requires an exact MissionBundle")
+        validated = validate_mission_bundle(deep_thaw(mission_bundle.document))
+        if (
+            not validated.ok
+            or validated.value is None
+            or validated.value.digest_sha256 != mission_bundle.digest_sha256
+        ):
+            raise MissionInterfaceError(
+                "mission_interface_seed_invalid",
+                "Caller-supplied owner Mission is not one exact validated MissionBundle.",
+            )
+        project_id = _require_text(project_id, "project_id")
+        mission_id = _require_text(mission_id, "mission_id")
+        authority_source_ref = _require_text(
+            authority_source_ref,
+            "authority_source_ref",
+        )
+        owner_command_id = _require_text(owner_command_id, "owner_command_id")
+        missions = [
+            item
+            for item in mission_bundle.document["missions"]
+            if item["mission_id"] == mission_id
+        ]
+        if (
+            mission_bundle.document["project_id"] != project_id
+            or len(missions) != 1
+            or missions[0]["lifecycle"] != "active"
+            or not missions[0]["effective"]
+            or not missions[0]["autonomous"]
+        ):
+            raise MissionInterfaceError(
+                "mission_interface_seed_invalid",
+                "Caller-supplied owner Mission does not contain the exact active, "
+                "effective, autonomous project/Mission identity.",
+            )
+        if (
+            mission_bundle.document["candidates"]
+            or mission_bundle.document["contexts"]
+            or mission_bundle.document["sessions"]
+            or mission_bundle.document["reservations"]
+        ):
+            raise MissionInterfaceError(
+                "mission_interface_seed_invalid",
+                "Owner Mission genesis must use the existing empty-topology bootstrap boundary.",
+            )
+        _owner_genesis_authorization_runtime(
+            mission_bundle.document,
+            mission_id=mission_id,
+            authority_source_ref=authority_source_ref,
+            evaluated_at=_host_utc_now(),
+        )
+        attestation = attest_current_principal()
+        owner_binding = stable_principal_owner_binding(attestation)
+
+        paths = WorkspacePaths.from_root(workspace_root)
+        if paths.root.exists() or paths.root.is_symlink() or paths.database.exists():
+            raise MissionInterfaceError(
+                "mission_interface_workspace_collision",
+                "Owner Mission genesis requires one absent workspace root.",
+            )
+        paths.revalidate_physical()
+        try:
+            paths.root.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as exc:
+            raise MissionInterfaceError(
+                "mission_interface_workspace_collision",
+                "Owner Mission workspace root collided during genesis.",
+            ) from exc
+        paths = WorkspacePaths.from_root(paths.root)
+        store = WorkspaceStore.initialize_mission_runtime(
+            paths,
+            project_id=project_id,
+            canonical_snapshot=canonical_snapshot,
+            actor=_OWNER_BOOTSTRAP_ACTOR,
+        )
+        metadata = store.read_metadata()
+        lease = store.claim_writer(
+            owner=owner_binding,
+            creation_basis=f"owner-authorized-rh-mission-genesis:{owner_command_id}",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+        )
+        metadata = store.read_metadata()
+        store.persist_mission_runtime_bundle(
+            mission_bundle,
+            lease=lease,
+            command_id=owner_command_id,
+            actor=_OWNER_BOOTSTRAP_ACTOR,
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+        )
+        return cls(
+            store=store,
+            cas=EvidenceCAS(store.paths),
+            expected_mission_id=mission_id,
+        )
+
     @property
     def workspace_root(self) -> Path:
         return self._store.paths.root
@@ -618,6 +805,10 @@ class MissionInterface:
                 "initialize_disposable": {
                     "available": True,
                     "effect": "qualification_only_disposable_genesis",
+                },
+                "initialize_from_owner": {
+                    "available": True,
+                    "effect": "owner_authorized_noncanonical_genesis",
                 },
                 "open_executive_epoch_from_owner": {
                     "available": True,
@@ -1658,18 +1849,65 @@ class MissionInterface:
         )
 
     def reconstruct(self) -> Mapping[str, Any]:
-        return deep_thaw(
+        projection = deep_thaw(
             reconstruct_mission_frontier(
                 self._store,
                 cas=self._cas,
                 mission_id=self._mission_id,
             )
         )
+        checkpoint = projection["current_checkpoint"]
+        if checkpoint is None:
+            return projection
+
+        reference = checkpoint["reference"]
+        entry = read_continuity_entry(
+            self._store,
+            cas=self._cas,
+            mission_id=self._mission_id,
+            revision=int(reference["revision"]),
+        )
+        if (
+            entry.entry_kind != "continuation_checkpoint"
+            or entry.evidence_id != reference["identity"]
+            or entry.document_sha256 != reference["digest_sha256"]
+            or deep_thaw(entry.record.document) != checkpoint["document"]
+        ):
+            raise WorkspaceIntegrityError(
+                "reconstructed checkpoint handle differs from durable continuity history"
+            )
+        checkpoint["record_handle"] = self._result_handle(
+            "evidence",
+            entry.evidence_id,
+            entry.evidence_revision,
+            entry.evidence_payload_digest,
+        )
+
+        snapshot = self._snapshot()
+        store_binding = projection["store_binding"]
+        if (
+            snapshot.project_commit != store_binding["project_commit"]
+            or snapshot.root_digest != store_binding["root_digest"]
+            or snapshot.canonical_authority_digest
+            != store_binding["canonical_authority_digest"]
+        ):
+            raise StaleCommandError(
+                "Mission state changed while projecting its checkpoint handle"
+            )
+        body = {
+            key: value
+            for key, value in projection.items()
+            if key != "projection_sha256"
+        }
+        projection["projection_sha256"] = hashlib.sha256(
+            canonical_json_bytes(body)
+        ).hexdigest()
+        return projection
 
     def open_executive_epoch_from_owner(
         self, binding: Mapping[str, Any]
     ) -> Mapping[str, Any]:
-        """Open one host-bound epoch from validated plan facts, never model input."""
+        """Open one host-bound epoch from one validated owner binding."""
 
         keys = {
             "qualificationId",
@@ -1704,6 +1942,26 @@ class MissionInterface:
         if role not in {"predecessor", "fresh_successor"}:
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid", "role is not an executive role."
+            )
+        opening = _require_text(
+            binding["openingDisposition"], "openingDisposition"
+        )
+        allowed_openings = (
+            {"initial"}
+            if role == "predecessor"
+            else {"adopt", "revise", "stop"}
+        )
+        if opening not in allowed_openings:
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                (
+                    "predecessor openingDisposition must be initial."
+                    if role == "predecessor"
+                    else (
+                        "fresh_successor openingDisposition must be exactly "
+                        "adopt, revise, or stop."
+                    )
+                ),
             )
         token_budget = binding["tokenBudget"]
         wall_clock_ms = binding["wallClockMs"]
@@ -1774,7 +2032,6 @@ class MissionInterface:
                     str(predecessor["evidence_payload_digest"]),
                 )
             )
-            expected_opening = "initial" if role == "predecessor" else "undecided"
             if (
                 document["goal_thread_id"] != binding["rootThreadId"]
                 or document["objective"] != binding["objective"]
@@ -1783,8 +2040,7 @@ class MissionInterface:
                 != deep_thaw(expected_resource_limits)
                 or tuple(document["validation_criteria"]) != expected_validation
                 or tuple(document["stopping_conditions"]) != expected_stopping
-                or document["opening_disposition"] != expected_opening
-                or binding["openingDisposition"] != expected_opening
+                or document["opening_disposition"] != opening
                 or binding["predecessorCheckpointHandle"]
                 != recorded_predecessor_handle
             ):
@@ -1799,15 +2055,10 @@ class MissionInterface:
                     current.evidence_payload_digest,
                 ),
                 "executive_epoch_id": epoch_id,
-                "opening_disposition": expected_opening,
+                "opening_disposition": opening,
                 "replayed": True,
                 "canonical_effect": "none",
             }
-        opening = "initial" if current is None else "undecided"
-        if binding["openingDisposition"] != opening:
-            raise StaleCommandError(
-                "host opening disposition differs from durable continuity state"
-            )
         predecessor_handle = binding["predecessorCheckpointHandle"]
         if current is None:
             if predecessor_handle is not None:

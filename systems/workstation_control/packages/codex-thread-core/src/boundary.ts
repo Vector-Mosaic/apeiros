@@ -134,7 +134,13 @@ export type DynamicToolCallResult = {
   contentItems: readonly { type: 'inputText'; text: string }[]
 }
 
+export type GoalQualificationRuntimeProfile =
+  | 'windows_gate_a_qualification'
+  | 'linux_rh_mission'
+
 export type GoalQualificationProcessConfig = {
+  /** Omission preserves the original Windows Gate-A process behavior. */
+  runtimeProfile?: GoalQualificationRuntimeProfile
   permissionProfileId: string
   maxConcurrentSubagents: number
   disabledMcpServerNames: readonly string[]
@@ -570,6 +576,8 @@ const GOAL_OBJECTIVE_MAX_CHARS = 4_000
 const GOAL_WALL_CLOCK_MIN_MS = 1_000
 const GOAL_WALL_CLOCK_MAX_MS = 7 * 24 * 60 * 60 * 1_000
 const MAX_CONCURRENT_SUBAGENTS = 16
+const WINDOWS_GATE_A_QUALIFICATION_PROFILE = 'windows_gate_a_qualification' as const
+const LINUX_RH_MISSION_PROFILE = 'linux_rh_mission' as const
 const RH_COGNITIVE_POLICY_ID = 'rh.cognitive_execution.openai.gpt-5.6-sol.ultra.v1'
 const RH_POLICY_CANONICAL_SHA256 = 'a61babe65d78a4bd136c6e446756cd00e8bc7d029b6cb4928a8e4901ff88898e'
 const RH_EXPECTED_MODEL_PROVIDER = 'openai' as const
@@ -1029,6 +1037,43 @@ function qualificationFeatureConfig(): Record<string, boolean> {
   ])
 }
 
+function qualificationRuntimeProfile(
+  config: GoalQualificationProcessConfig,
+): GoalQualificationRuntimeProfile {
+  const runtimeProfile = config.runtimeProfile ?? WINDOWS_GATE_A_QUALIFICATION_PROFILE
+  if (
+    runtimeProfile !== WINDOWS_GATE_A_QUALIFICATION_PROFILE &&
+    runtimeProfile !== LINUX_RH_MISSION_PROFILE
+  ) {
+    throw new Error('goalQualification.runtimeProfile is not supported')
+  }
+  return runtimeProfile
+}
+
+function requireQualificationPermissionProfileId(
+  value: string,
+  runtimeProfile: GoalQualificationRuntimeProfile,
+  label: string,
+): string {
+  const permissionProfileId = requireNonEmpty(value, label)
+  const requiredPrefix =
+    runtimeProfile === LINUX_RH_MISSION_PROFILE
+      ? 'rh-mission-linux-'
+      : 'rh-gate-a-qualification-'
+  if (
+    !permissionProfileId.startsWith(requiredPrefix) ||
+    permissionProfileId.length < 40 ||
+    !DYNAMIC_TOOL_NAME.test(permissionProfileId)
+  ) {
+    const profileLabel =
+      runtimeProfile === LINUX_RH_MISSION_PROFILE
+        ? 'RH Mission Linux profile'
+        : 'RH Gate A qualification profile'
+    throw new Error(`${label} must be a unique ${profileLabel}`)
+  }
+  return permissionProfileId
+}
+
 export function qualificationConfigArgs(
   config: GoalQualificationProcessConfig | undefined,
   workspaceRoot: string,
@@ -1036,14 +1081,12 @@ export function qualificationConfigArgs(
   if (!config) {
     return []
   }
-  const permissionProfileId = requireNonEmpty(config.permissionProfileId, 'goalQualification.permissionProfileId')
-  if (
-    !permissionProfileId.startsWith('rh-gate-a-qualification-') ||
-    permissionProfileId.length < 40 ||
-    !DYNAMIC_TOOL_NAME.test(permissionProfileId)
-  ) {
-    throw new Error('goalQualification.permissionProfileId must be a unique RH Gate A qualification profile')
-  }
+  const runtimeProfile = qualificationRuntimeProfile(config)
+  const permissionProfileId = requireQualificationPermissionProfileId(
+    config.permissionProfileId,
+    runtimeProfile,
+    'goalQualification.permissionProfileId',
+  )
   const maxConcurrentSubagents = requireSafeIntegerInRange(
     config.maxConcurrentSubagents,
     'goalQualification.maxConcurrentSubagents',
@@ -1111,8 +1154,12 @@ export function qualificationConfigArgs(
     ...explicitReadOnlyRoots.map((root) => `${JSON.stringify(root)} = "read"`),
     `${JSON.stringify(normalizedWorkspaceRoot)} = "write"`,
   ].join(', ')
+  const profileDescription =
+    runtimeProfile === LINUX_RH_MISSION_PROFILE
+      ? 'RH Mission Linux workspace confinement'
+      : 'RH Gate A qualification-only workspace confinement'
   const profile = [
-    '{ description = "RH Gate A qualification-only workspace confinement"',
+    `{ description = ${JSON.stringify(profileDescription)}`,
     'extends = ":workspace"',
     `workspace_roots = { ${workspaceRoots} }`,
     `filesystem = { ${filesystemEntries} }`,
@@ -1140,7 +1187,9 @@ export function qualificationConfigArgs(
     'tools.experimental_request_user_input.enabled=false',
     ...Object.entries(qualificationFeatureConfig()).map(([name, enabled]) => `features.${name}=${enabled}`),
     `features.multi_agent_v2.max_concurrent_threads_per_session=${maxConcurrentSessions}`,
-    'windows.sandbox="elevated"',
+    ...(runtimeProfile === WINDOWS_GATE_A_QUALIFICATION_PROFILE
+      ? ['windows.sandbox="elevated"']
+      : []),
   ]
   return ['--strict-config', ...overrides.flatMap((value) => ['-c', value])]
 }
@@ -3385,6 +3434,10 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
   }
 
   private validateBoundedGoalEpochRequest(request: BoundedGoalEpochRequest): ValidatedBoundedGoalEpochRequest {
+    const processConfig = this.options.goalQualification
+    const runtimeProfile = processConfig
+      ? qualificationRuntimeProfile(processConfig)
+      : WINDOWS_GATE_A_QUALIFICATION_PROFILE
     const objective = requireNonEmpty(request.objective, 'objective')
     if (objective.length > GOAL_OBJECTIVE_MAX_CHARS) {
       throw new Error(`objective must not exceed ${GOAL_OBJECTIVE_MAX_CHARS} characters`)
@@ -3403,14 +3456,11 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       1,
       MAX_CONCURRENT_SUBAGENTS,
     )
-    const permissionProfileId = requireNonEmpty(request.permissionProfileId, 'permissionProfileId')
-    if (
-      !permissionProfileId.startsWith('rh-gate-a-qualification-') ||
-      permissionProfileId.length < 40 ||
-      !DYNAMIC_TOOL_NAME.test(permissionProfileId)
-    ) {
-      throw new Error('permissionProfileId must be a unique RH Gate A qualification profile')
-    }
+    const permissionProfileId = requireQualificationPermissionProfileId(
+      request.permissionProfileId,
+      runtimeProfile,
+      'permissionProfileId',
+    )
     if (request.expectedModelProvider !== 'openai') {
       throw new Error('expectedModelProvider must remain openai for the qualified Gate A lane')
     }
@@ -3438,7 +3488,6 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     }
     const instructionSources = resolveInstructionHierarchy(request.instructionHierarchy, readOnlyRoots)
     const disabledMcpServerNames = normalizeMcpServerNames(request.disabledMcpServerNames)
-    const processConfig = this.options.goalQualification
     if (!processConfig) {
       throw new Error('bounded Goal requires an exact process-wide qualification configuration')
     }
@@ -5064,6 +5113,9 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     const processConfig = this.options.goalQualification
     if (!processConfig) {
       throw new Error('permission probe requires the process-wide qualification configuration')
+    }
+    if (qualificationRuntimeProfile(processConfig) === LINUX_RH_MISSION_PROFILE) {
+      throw new Error('the Windows qualification permission probe is unavailable for the Linux RH Mission profile')
     }
     const permissionProfileId = requireNonEmpty(
       processConfig.permissionProfileId,

@@ -1,0 +1,195 @@
+{
+  "schema_version": 6,
+  "kind": "research_mission_bundle",
+  "authority_class": "non_authoritative",
+  "coordination_mode": "bounded_autonomous_control",
+  "project_id": "project.riemann_hypothesis",
+  "coordination_epoch": "epoch.rh.autonomous.1",
+  "evaluated_at": "2026-08-18T22:30:00Z",
+  "effective_authorization_id": "authorization.rh.runtime.1",
+  "authorizations": [
+    {
+      "authorization_id": "authorization.rh.owner.1",
+      "project_id": "project.riemann_hypothesis",
+      "coordination_epoch": "epoch.rh.autonomous.1",
+      "authorization_revision": 1,
+      "control_revision": 1,
+      "mode": "owner_root",
+      "parent_authorization_id": null,
+      "authority_source_ref": "owner.authorization.research operator.rh.autonomous.20260818",
+      "allowed_program_ids": [],
+      "allowed_branch_ids": [
+        "branch.rh.primary"
+      ],
+      "allowed_actions": [
+        "execute_session",
+        "prepare_session",
+        "record_evidence"
+      ],
+      "allowed_tools": [
+        "rh_mission"
+      ],
+      "allowed_execution_profiles": [
+        {
+          "provider_id": "codex_goal",
+          "provider_profile": "native_subagent",
+          "model_profile": "gpt-5.6-sol",
+          "reasoning_effort": "ultra"
+        }
+      ],
+      "allowed_security_classifications": [
+        "internal",
+        "sensitive"
+      ],
+      "allowed_network_scopes": [
+        "none"
+      ],
+      "resource_ceilings": {
+        "session_count": 1024,
+        "attempt_count": 128,
+        "vcpu_hours": 10000,
+        "vcpu": 32,
+        "vcpu_seconds": 36000000,
+        "memory_mb": 32768,
+        "disk_mb": 200000,
+        "retained_disk_mb": 160000,
+        "timeout_seconds": 21600,
+        "runtime_seconds": 18000,
+        "output_bytes": 134217728,
+        "context_utf8_bytes": 8388608,
+        "context_references": 50000,
+        "context_attachment_count": 128,
+        "context_attachment_bytes": 134217728
+      },
+      "allow_no_program": true,
+      "expires_at": "2036-08-18T00:00:00Z"
+    },
+    {
+      "authorization_id": "authorization.rh.runtime.1",
+      "project_id": "project.riemann_hypothesis",
+      "coordination_epoch": "epoch.rh.autonomous.1",
+      "authorization_revision": 2,
+      "control_revision": 2,
+      "mode": "restrictive_descendant",
+      "parent_authorization_id": "authorization.rh.owner.1",
+      "authority_source_ref": null,
+      "allowed_program_ids": [],
+      "allowed_branch_ids": [
+        "branch.rh.primary"
+      ],
+      "allowed_actions": [
+        "execute_session",
+        "prepare_session",
+        "record_evidence"
+      ],
+      "allowed_tools": [
+        "rh_mission"
+      ],
+      "allowed_execution_profiles": [
+        {
+          "provider_id": "codex_goal",
+          "provider_profile": "native_subagent",
+          "model_profile": "gpt-5.6-sol",
+          "reasoning_effort": "ultra"
+        }
+      ],
+      "allowed_security_classifications": [
+        "internal"
+      ],
+      "allowed_network_scopes": [
+        "none"
+      ],
+      "resource_ceilings": {
+        "session_count": 512,
+        "attempt_count": 64,
+        "vcpu_hours": 5000,
+        "vcpu": 16,
+        "vcpu_seconds": 18000000,
+        "memory_mb": 24576,
+        "disk_mb": 120000,
+        "retained_disk_mb": 100000,
+        "timeout_seconds": 21600,
+        "runtime_seconds": 18000,
+        "output_bytes": 67108864,
+        "context_utf8_bytes": 6291456,
+        "context_references": 25000,
+        "context_attachment_count": 64,
+        "context_attachment_bytes": 67108864
+      },
+      "allow_no_program": true,
+      "expires_at": "2036-08-18T00:00:00Z"
+    }
+  ],
+  "missions": [
+    {
+      "mission_id": "mission.example.rh.fixture1",
+      "revision": 1,
+      "project_id": "project.riemann_hypothesis",
+      "coordination_epoch": "epoch.rh.autonomous.1",
+      "authorization_id": "authorization.rh.runtime.1",
+      "control_revision": 2,
+      "lifecycle": "active",
+      "fence_reason": null,
+      "fenced_at": null,
+      "autonomous": true,
+      "effective": true,
+      "strategy_ids": [
+        "strategy.rh.primary.1"
+      ],
+      "unresolved_decision_bundle_ceiling": 16
+    }
+  ],
+  "branches": [
+    {
+      "branch_id": "branch.rh.primary",
+      "revision": 1,
+      "project_id": "project.riemann_hypothesis",
+      "coordination_epoch": "epoch.rh.autonomous.1",
+      "current_strategy_id": "strategy.rh.primary.1",
+      "current_disposition": "continue",
+      "disposition_actor_kind": "autonomous_strategy_controller",
+      "lifecycle": "active"
+    }
+  ],
+  "strategies": [
+    {
+      "strategy_id": "strategy.rh.primary.1",
+      "revision": 1,
+      "mission_id": "mission.example.rh.fixture1",
+      "branch_id": "branch.rh.primary",
+      "is_current": true,
+      "lifecycle": "active",
+      "branch_revision": 1,
+      "attention_state": "active",
+      "decision_capsule": {
+        "decision_class": "ordinary_continuation",
+        "attention_transition": "continue",
+        "selected_action": "Run the first autonomous executive epoch against the current canonical RH frontier.",
+        "selected_ready_unit": {
+          "unit_kind": "source_work",
+          "exact_reference": "systems/mathematical_research/projects/riemann_hypothesis/research_state.json#project.active_target",
+          "question": "Which mathematically credible route offers the highest expected progress from the current RH frontier, and what survives independent hostile analysis?",
+          "decisive_discriminator": "A constructive route and an independent hostile analysis either identify a stronger justified continuation or expose a precise obstruction that changes Strategy.",
+          "expected_decision_consequence": "Continue, revise, or stop the selected route using the preserved analyses and their explicit limitations.",
+          "stop_or_reconsideration_condition": "Reconsider as soon as the selected route depends on an unjustified implication, hidden hypothesis, invalid asymptotic interchange, or evidence contradicted by the hostile analysis.",
+          "output_contract_sha256": "ef9147fa94a9bb8c3c4cc77ae8752301407059c1c67b99a5743b283acc3a0b0a",
+          "resolution_requirement_ref": null
+        },
+        "exact_no_unit_reason": null,
+        "concise_rationale": "The current canonical frontier should be attacked directly by a constructive executive and an independent hostile critic before the next Strategy decision.",
+        "evidence_basis": [],
+        "branch_fingerprint_sha256": "7e13fb8ebb4ed4b44cdb80d783a3d6b918fad5e2ad8b9e5909d758dbf7144fc4",
+        "eligibility_frontier": [],
+        "successor_mapping": null
+      },
+      "decision_capsule_sha256": "cc6eb24cb4471d7387a2f7019be757155f71d7e75baa712f96d7da40728269c1"
+    }
+  ],
+  "contexts": [],
+  "sessions": [],
+  "candidates": [],
+  "reservations": [],
+  "holds": [],
+  "attempt_references": [],
+  "settlements": []
+}

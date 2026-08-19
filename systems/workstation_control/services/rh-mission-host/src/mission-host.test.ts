@@ -1,0 +1,1276 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+import type {
+  BoundedGoalEpochHandle,
+  BoundedGoalEpochRequest,
+  GoalEpochNativeMaterialObservation,
+  GoalEpochNativeDelegationState,
+  GoalEpochNativeMaterialObservationReceipt,
+  GoalEpochState,
+  GoalEpochStopContext,
+  GoalEpochStopReason,
+  GoalEpochStopResult,
+} from '../../../packages/codex-thread-core/dist/index.js'
+
+import {
+  PINNED_COGNITIVE_POLICY_ID,
+  PINNED_COGNITIVE_POLICY_SHA256,
+  PINNED_MODEL,
+  PINNED_MODEL_PROVIDER,
+  PINNED_REASONING_EFFORT,
+  type MissionHostConfig,
+} from './config.js'
+import type {
+  ExecutiveEpochBinding,
+  GoalStopContext,
+  JsonObject,
+  MissionHostRole,
+  MissionOwnerBridge,
+  OpenExecutiveEpochInput,
+  SemanticOperationBinding,
+} from './mission-bridge.js'
+import {
+  HOST_STATE_SCHEMA_VERSION,
+  MissionHost,
+  type CodexEpochBoundary,
+  type CodexEpochBoundaryCallbacks,
+  type CodexEpochBoundaryFactory,
+  type EpochOperationalState,
+  type MissionHostState,
+  type MissionHostStateStore,
+} from './mission-host.js'
+
+function config(): MissionHostConfig {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-mission-host-'))
+  const missionWorkspaceRoot = path.join(root, 'mission')
+  fs.mkdirSync(missionWorkspaceRoot)
+  return {
+    repoRoot: '/release',
+    releaseSha: 'a'.repeat(40),
+    releaseRecordPath: '/release/.vector-mosaic-rh-mission-release.json',
+    releaseRecord: {
+      schemaVersion: 'wc.rh_mission_host_release.v1',
+      releaseSha: 'a'.repeat(40),
+      bundleSha256: 'b'.repeat(64),
+      bundleSize: 1,
+      nodeVersion: 'v24.0.0',
+      pnpmVersion: '10.0.0',
+      codexVersion: '0.144.1',
+      servicePackage: '@workstation-control/rh-mission-host',
+      entrypointSha256: 'c'.repeat(64),
+      modelProjectionPath: '.vector-mosaic-rh-mission-model-projection.json',
+      modelProjectionSha256: 'd'.repeat(64),
+      missionSeedPath: 'systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json',
+      missionSeedSha256: 'f'.repeat(64),
+      operationContractSha256: 'b'.repeat(64),
+      runtimeContractPath:
+        'systems/mathematical_research/contracts/rh_autonomous_mission_runtime.v1.json',
+      runtimeContractSha256: 'e'.repeat(64),
+    },
+    serviceEntrypointPath: '/release/systems/workstation_control/services/rh-mission-host/dist/main.js',
+    runtimeContractPath:
+      '/release/systems/mathematical_research/contracts/rh_autonomous_mission_runtime.v1.json',
+    runtimeContractSha256: 'e'.repeat(64),
+    missionWorkspaceRoot,
+    goalsRoot: path.join(root, 'goals'),
+    runtimeDir: path.join(root, 'runtime'),
+    statePath: path.join(root, 'runtime', 'mission-host-state.json'),
+    lockPath: path.join(root, 'runtime', 'mission-host.lock.json'),
+    pythonPath: '/usr/bin/python3',
+    codexCliPath: '/usr/bin/codex',
+    missionScriptPath: '/release/scripts/tools/rh_mission.py',
+    missionModelProjectionPath: '/release/mission-model-projection.json',
+    missionModelProjection: {
+      schemaVersion: 'mathematical_research.mission_model_projection.v1',
+      contractSha256: 'b'.repeat(64),
+      inputSchemaSha256: 'c'.repeat(64),
+      allowedOperations: [
+        'orient',
+        'retrieve',
+        'record_strategy',
+        'record_context',
+        'interpret_material',
+        'checkpoint',
+      ],
+      inputSchema: { type: 'object' },
+    },
+    projectId: 'project.rh',
+    missionId: 'mission.rh',
+    qualificationId: 'qualification.rh',
+    objective: 'Advance one exact RH research frontier.',
+    tokenBudget: 10_000,
+    wallClockMs: 60_000,
+    maxConcurrentSubagents: 2,
+    pollIntervalMs: 1,
+    bridgeTimeoutMs: 1_000,
+    permissionProfileId: `rh-mission-linux-${'d'.repeat(32)}`,
+    disabledMcpServerNames: [],
+    syntheticDisabledMcpServerNames: [],
+    expectedModelProvider: PINNED_MODEL_PROVIDER,
+    expectedModel: PINNED_MODEL,
+    reasoningEffort: PINNED_REASONING_EFFORT,
+    cognitivePolicyId: PINNED_COGNITIVE_POLICY_ID,
+    policyCanonicalSha256: PINNED_COGNITIVE_POLICY_SHA256,
+  }
+}
+
+class MemoryStateStore implements MissionHostStateStore {
+  readonly saves: MissionHostState[] = []
+
+  constructor(public state: MissionHostState) {}
+
+  async load(): Promise<MissionHostState> {
+    return structuredClone(this.state)
+  }
+
+  async save(state: MissionHostState): Promise<void> {
+    this.state = structuredClone(state)
+    this.saves.push(structuredClone(state))
+  }
+}
+
+function initialState(overrides: Partial<MissionHostState> = {}): MissionHostState {
+  return {
+    schemaVersion: HOST_STATE_SCHEMA_VERSION,
+    releaseSha: 'a'.repeat(40),
+    projectId: 'project.rh',
+    missionId: 'mission.rh',
+    qualificationId: 'qualification.rh',
+    activeEpoch: null,
+    continuity: null,
+    completedEpochReceipts: [],
+    updatedAt: '2026-08-18T00:00:00Z',
+    ...overrides,
+  }
+}
+
+class FakeBridge implements MissionOwnerBridge {
+  continuityPresent = false
+  continuityHead: JsonObject | null = null
+  currentCheckpoint: JsonObject | null = null
+
+  constructor(
+    private readonly events: string[],
+    private readonly scenario: BoundaryScenario = 'valid',
+  ) {}
+
+  async reconstruct(role: MissionHostRole, phase?: 'predecessor_complete'): Promise<JsonObject> {
+    this.events.push(`reconstruct:${role}:${phase ?? 'none'}`)
+    return {
+      continuity_head: this.continuityHead ?? (this.continuityPresent ? { kind: 'terminal' } : null),
+      current_checkpoint: this.currentCheckpoint,
+    }
+  }
+
+  async openExecutiveEpoch(input: OpenExecutiveEpochInput): Promise<JsonObject> {
+    this.events.push(
+      `open:${input.role}:${input.openingDisposition}:${input.predecessorCheckpointHandle ?? 'none'}`,
+    )
+    this.continuityPresent = true
+    this.continuityHead = {
+      kind: 'executive_epoch',
+      identity: `epoch.${input.rootThreadId}`,
+      revision: 1,
+    }
+    return {
+      executive_epoch_handle: `ctxh1/evidence/epoch.${input.rootThreadId}/1/${'e'.repeat(64)}`,
+      executive_epoch_id: `epoch.${input.rootThreadId}`,
+      opening_disposition: input.openingDisposition,
+      replayed: false,
+      canonical_effect: 'none',
+    }
+  }
+
+  async executeSemanticOperation(request: unknown, binding: SemanticOperationBinding): Promise<JsonObject> {
+    const operation = (request as { operation: string }).operation
+    const input = (request as { input: Record<string, unknown> }).input
+    this.events.push(`semantic:${binding.role}:${operation}`)
+    this.continuityPresent = true
+    if (operation === 'interpret_material') {
+      const materialHandle = (input.captured_material_handles as string[])[0]
+      return {
+        schema_version: 'mathematical_research.mission_semantic_result.v1',
+        operation,
+        status: 'completed',
+        result: {
+          records: [
+            {
+              record_handle: `interpretation:${materialHandle}`,
+              revision: 1,
+              semantic_summary: 'bounded interpretation',
+            },
+          ],
+          semantic_summary: 'bounded interpretation',
+        },
+        error: null,
+      }
+    }
+    if (operation === 'record_strategy') {
+      return {
+        schema_version: 'mathematical_research.mission_semantic_result.v1',
+        operation,
+        status: 'completed',
+        result: {
+          record_handle: `strategy:${binding.rootThreadId}`,
+          revision: 1,
+          semantic_summary: 'causally grounded Strategy',
+        },
+        error: null,
+      }
+    }
+    const disposition = String(input.disposition)
+    const checkpointHandle = `ctxh1/evidence/checkpoint.${binding.rootThreadId}/2/${'c'.repeat(64)}`
+    this.continuityHead = {
+      kind: 'continuation_checkpoint',
+      identity: `checkpoint.${binding.rootThreadId}`,
+      revision: 2,
+    }
+    this.currentCheckpoint = {
+      record_handle: checkpointHandle,
+      reference: {
+        kind: 'continuation_checkpoint',
+        identity: `checkpoint.${binding.rootThreadId}`,
+        revision: 2,
+      },
+      document: {
+        kind: 'continuation_checkpoint',
+        continuity_evidence_id: `checkpoint.${binding.rootThreadId}`,
+        continuity_revision: 2,
+        executive_epoch_id: `epoch.${binding.rootThreadId}`,
+        terminal_fact: { disposition },
+      },
+    }
+    return {
+      schema_version: 'mathematical_research.mission_semantic_result.v1',
+      operation,
+      status: 'completed',
+      result: {
+        record_handle: checkpointHandle,
+        revision: 1,
+        semantic_summary: 'truthful',
+      },
+      error: null,
+    }
+  }
+
+  async captureNativeMaterialObservation(
+    observation: unknown,
+    binding: ExecutiveEpochBinding,
+  ): Promise<JsonObject> {
+    this.events.push(`capture:${binding.role}:${(observation as { observationId: string }).observationId}`)
+    return {
+      material_handle: `material:${(observation as { observationId: string }).observationId}`,
+      custody_status: 'store_cas_verified',
+    }
+  }
+
+  async terminateGoal(_context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+    this.events.push(`terminate:${binding.role}`)
+    return { status: 'contained' }
+  }
+
+  async fenceMission(_context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+    this.events.push(`fence:${binding.role}`)
+    return { status: 'fenced' }
+  }
+
+  async recordFailedExecutiveEpoch(_context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+    this.events.push(`failed:${binding.role}`)
+    this.continuityPresent = true
+    return { failed_epoch_handle: `failed:${binding.rootThreadId}` }
+  }
+}
+
+type BoundaryScenario =
+  | 'valid'
+  | 'successor_adopt_then_stop'
+  | 'successor_revise_then_stop'
+  | 'predecessor_missing_output'
+  | 'predecessor_unknown_marker'
+  | 'predecessor_duplicate_role'
+  | 'predecessor_misdepth'
+  | 'successor_nonzero_completion'
+
+class FakeBoundary implements CodexEpochBoundary {
+  private readonly completed = new Set<string>()
+  private readonly delegations = new Map<string, readonly GoalEpochNativeDelegationState[]>()
+  private readonly observations = new Map<string, readonly GoalEpochNativeMaterialObservationReceipt[]>()
+  readonly writableRoots: readonly string[]
+
+  constructor(
+    private readonly events: string[],
+    readonly workspaceRoot: string,
+    private readonly callbacks: CodexEpochBoundaryCallbacks,
+    private readonly epochIndex: number,
+    private readonly requests: BoundedGoalEpochRequest[],
+    private readonly scenario: BoundaryScenario,
+  ) {
+    this.writableRoots = [workspaceRoot]
+  }
+
+  async start(): Promise<void> {
+    this.events.push(`boundary:start:${this.epochIndex}`)
+  }
+
+  async stop(): Promise<void> {
+    this.events.push(`boundary:stop:${this.epochIndex}`)
+  }
+
+  async startBoundedGoalEpoch(request: BoundedGoalEpochRequest): Promise<BoundedGoalEpochHandle> {
+    this.requests.push(structuredClone(request))
+    const index = this.epochIndex
+    const threadId = `thread.${index}`
+    const turnId = `turn.${index}`
+    this.events.push(`boundary:start-epoch:${index}`)
+    await this.callbacks.onEpochIdentityMaterialized({
+      threadId,
+      workspaceRoot: this.workspaceRoot,
+      sessionId: `session.${index}`,
+      appServerPid: 100 + index,
+    })
+    return {
+      threadId,
+      turnId,
+      goal: {
+        threadId,
+        objective: request.objective,
+        status: 'active',
+        tokenBudget: request.tokenBudget,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      workspaceRoot: this.workspaceRoot,
+      deadlineAt: '2026-08-19T00:00:00Z',
+      instructionSources: [],
+      limits: {
+        tokenBudget: request.tokenBudget,
+        wallClockMs: request.wallClockMs,
+        maxConcurrentSubagents: request.maxConcurrentSubagents,
+        networkAccess: false,
+        writableRoots: [this.workspaceRoot],
+        readOnlyRoots: ['/release'],
+        dynamicTools: 1,
+        environments: 0,
+        selectedCapabilityRoots: 0,
+        exposedMcpTools: 0,
+        modelLocalFilesystemTools: 0,
+        modelNetworkTools: 0,
+        nativeSubagentsInheritNoEnvironment: true,
+        nativeSubagentsInheritInstructionSources: true,
+        toolSurfaceContract: 'no-environment-v1',
+        permissionProfileId: request.permissionProfileId,
+      },
+    }
+  }
+
+  async readGoalEpochState(threadId: string): Promise<GoalEpochState> {
+    if (!this.completed.has(threadId)) {
+      const index = Number(threadId.split('.')[1])
+      const nativeDelegations: GoalEpochNativeDelegationState[] = []
+      const nativeObservations: GoalEpochNativeMaterialObservationReceipt[] = []
+      const successorChoice =
+        index === 1 && this.scenario === 'successor_adopt_then_stop'
+          ? 'adopt'
+          : index === 1 && this.scenario === 'successor_revise_then_stop'
+            ? 'revise'
+            : 'stop'
+      if (index > 0) {
+        if (successorChoice !== 'stop') {
+          const denied = await this.callbacks.onDynamicToolCall({
+            threadId,
+            turnId: `turn.${index}`,
+            callId: `pre-authority.${index}`,
+            tool: 'rh_mission',
+            namespace: null,
+            arguments: { operation: 'orient', input: { focus_question: null } },
+            qualificationEventOrdinal: 5,
+          })
+          assert.equal(denied.success, false)
+          this.events.push(`assert:pre-authority-denied:${successorChoice}`)
+        }
+        const disposition = await this.callbacks.onDynamicToolCall({
+          threadId,
+          turnId: `turn.${index}`,
+          callId: `disposition.${index}`,
+          tool: 'rh_successor_disposition',
+          namespace: null,
+          arguments: { disposition: successorChoice },
+          qualificationEventOrdinal: 6,
+        })
+        assert.equal(disposition.success, true, disposition.contentItems[0]?.text)
+        if (successorChoice !== 'stop') {
+          const replayed = await this.callbacks.onDynamicToolCall({
+            threadId,
+            turnId: `turn.${index}`,
+            callId: `disposition-replay.${index}`,
+            tool: 'rh_successor_disposition',
+            namespace: null,
+            arguments: { disposition: successorChoice },
+            qualificationEventOrdinal: 7,
+          })
+          assert.equal(replayed.success, true, replayed.contentItems[0]?.text)
+          const changed = await this.callbacks.onDynamicToolCall({
+            threadId,
+            turnId: `turn.${index}`,
+            callId: `disposition-change.${index}`,
+            tool: 'rh_successor_disposition',
+            namespace: null,
+            arguments: { disposition: successorChoice === 'adopt' ? 'revise' : 'adopt' },
+            qualificationEventOrdinal: 8,
+          })
+          assert.equal(changed.success, false)
+          this.events.push(`assert:disposition-change-rejected:${successorChoice}`)
+        }
+      }
+      const researchEpoch = index === 0 || successorChoice !== 'stop'
+      if (researchEpoch) {
+        const nativeOrdinalBase = index === 0 ? 0 : 10
+        const roles = this.scenario === 'predecessor_duplicate_role'
+          ? (['constructive', 'constructive'] as const)
+          : (['constructive', 'hostile'] as const)
+        for (const [roleIndex, role] of roles.entries()) {
+          const childThreadId = `child.${index}.${roleIndex}`
+          const assignmentId = `observation.${index}.${roleIndex}.assignment`
+          const outputId = `observation.${index}.${roleIndex}.output`
+          const assignment: GoalEpochNativeMaterialObservation = {
+            observationId: assignmentId,
+            materialKind: 'assignment',
+            content:
+              this.scenario === 'predecessor_unknown_marker' && roleIndex === 0
+                ? 'Analyze constructively without a marker.'
+                : `[RH_ROLE:${role}] Analyze the selected route independently.`,
+            rootThreadId: threadId,
+            parentThreadId: threadId,
+            childThreadId,
+            depth: this.scenario === 'predecessor_misdepth' && roleIndex === 0 ? 2 : 1,
+            rootTurnId: `turn.${index}`,
+            sourceThreadId: threadId,
+            sourceTurnId: `turn.${index}`,
+            sourceCallId: `spawn.${index}.${roleIndex}`,
+            sourceTool: 'spawnAgent',
+            observedAtEventOrdinal: nativeOrdinalBase + roleIndex * 2 + 1,
+            completedAt: null,
+            provider: 'openai',
+            model: 'gpt-5.6-sol',
+            reasoningEffort: 'ultra',
+          }
+          await this.callbacks.onNativeMaterialObserved(assignment)
+          const { content: _assignmentContent, ...assignmentReceipt } = assignment
+          nativeObservations.push({
+            ...assignmentReceipt,
+            contentSha256: createHash('sha256').update(assignment.content, 'utf8').digest('hex'),
+            custodyStatus: 'delivered',
+          })
+          const omitOutput = this.scenario === 'predecessor_missing_output' && roleIndex === 1
+          if (!omitOutput) {
+            const output: GoalEpochNativeMaterialObservation = {
+              ...assignment,
+              observationId: outputId,
+              materialKind: 'output',
+              content: `exact ${role} worker output`,
+              sourceThreadId: childThreadId,
+              sourceTurnId: `child-turn.${index}.${roleIndex}`,
+              sourceCallId: `wait.${index}.${roleIndex}`,
+              sourceTool: 'wait',
+              observedAtEventOrdinal: nativeOrdinalBase + roleIndex * 2 + 2,
+              completedAt: '2026-08-18T00:00:00Z',
+            }
+            await this.callbacks.onNativeMaterialObserved(output)
+            const { content: _outputContent, ...outputReceipt } = output
+            nativeObservations.push({
+              ...outputReceipt,
+              contentSha256: createHash('sha256').update(output.content, 'utf8').digest('hex'),
+              custodyStatus: 'delivered',
+            })
+          }
+          nativeDelegations.push({
+            childThreadId,
+            parentThreadId: threadId,
+            depth: 1,
+            rootTurnId: `turn.${index}`,
+            spawnCallId: `spawn.${index}.${roleIndex}`,
+            spawnEventOrdinal: nativeOrdinalBase + roleIndex * 2 + 1,
+            renderedAssignmentSha256: createHash('sha256').update(assignment.content, 'utf8').digest('hex'),
+            outputSha256: omitOutput
+              ? null
+              : createHash('sha256').update(`exact ${role} worker output`, 'utf8').digest('hex'),
+            completedAt: omitOutput ? null : '2026-08-18T00:00:00Z',
+            completionEventOrdinal: omitOutput ? null : nativeOrdinalBase + roleIndex * 2 + 2,
+            turnCount: omitOutput ? 0 : 1,
+            terminalStatus: omitOutput ? null : 'completed',
+            assignmentObservationIds: [assignmentId],
+            outputObservationIds: omitOutput ? [] : [outputId],
+            adaptiveInteractionCount: 0,
+          })
+        }
+      } else if (this.scenario === 'successor_nonzero_completion') {
+        nativeDelegations.push({
+          childThreadId: `child.${index}.unexpected`,
+          parentThreadId: threadId,
+          depth: 1,
+          rootTurnId: `turn.${index}`,
+          spawnCallId: `spawn.${index}.unexpected`,
+          spawnEventOrdinal: 1,
+          renderedAssignmentSha256: 'a'.repeat(64),
+          outputSha256: 'b'.repeat(64),
+          completedAt: '2026-08-18T00:00:00Z',
+          completionEventOrdinal: 2,
+          turnCount: 1,
+          terminalStatus: 'completed',
+          assignmentObservationIds: ['unexpected.assignment'],
+          outputObservationIds: ['unexpected.output'],
+          adaptiveInteractionCount: 0,
+        })
+      }
+      this.delegations.set(threadId, nativeDelegations)
+      this.observations.set(threadId, nativeObservations)
+      if (researchEpoch && this.scenario !== 'predecessor_missing_output') {
+        const semanticOrdinalBase = index === 0 ? 10 : 20
+        const interpretationHandles: string[] = []
+        for (let roleIndex = 0; roleIndex < 2; roleIndex += 1) {
+          const interpreted = await this.callbacks.onDynamicToolCall({
+            threadId,
+            turnId: `turn.${index}`,
+            callId: `interpret.${roleIndex}`,
+            tool: 'rh_mission',
+            namespace: null,
+            arguments: {
+              operation: 'interpret_material',
+              input: {
+                captured_material_handles: [`material:observation.${index}.${roleIndex}.output`],
+              },
+            },
+            qualificationEventOrdinal: semanticOrdinalBase + roleIndex,
+          })
+          assert.equal(interpreted.success, true, interpreted.contentItems[0]?.text)
+          interpretationHandles.push(
+            `interpretation:material:observation.${index}.${roleIndex}.output`,
+          )
+        }
+        const strategy = await this.callbacks.onDynamicToolCall({
+          threadId,
+          turnId: `turn.${index}`,
+          callId: `strategy.${index}`,
+          tool: 'rh_mission',
+          namespace: null,
+          arguments: {
+            operation: 'record_strategy',
+            input: { evidence_basis: interpretationHandles },
+          },
+          qualificationEventOrdinal: semanticOrdinalBase + 2,
+        })
+        assert.equal(strategy.success, true, strategy.contentItems[0]?.text)
+        const checkpoint = await this.callbacks.onDynamicToolCall({
+          threadId,
+          turnId: `turn.${index}`,
+          callId: `checkpoint.${index}`,
+          tool: 'rh_mission',
+          namespace: null,
+          arguments: {
+            operation: 'checkpoint',
+            input: {
+              disposition: index === 0 ? 'continue' : successorChoice,
+              strongest_evidence: interpretationHandles.map((handle) => ({ handle, why: 'independent result' })),
+            },
+          },
+          qualificationEventOrdinal: semanticOrdinalBase + 3,
+        })
+        assert.equal(checkpoint.success, true, checkpoint.contentItems[0]?.text)
+      }
+      this.completed.add(threadId)
+    }
+    return {
+      goal: {
+        threadId,
+        objective: 'objective',
+        status: 'complete',
+        tokenBudget: 10_000,
+        tokensUsed: 1,
+        timeUsedSeconds: 1,
+        createdAt: 1,
+        updatedAt: 2,
+      },
+      threadStatus: 'idle',
+      activeTurnId: null,
+      descendants: [],
+      nativeDelegations: this.delegations.get(threadId) ?? [],
+      nativeMaterialObservations: this.observations.get(threadId) ?? [],
+      modelAttestation: {
+        protocolContract: 'codex-app-server-0.144.1-rh-cognitive-execution-v1',
+        cognitivePolicyId: PINNED_COGNITIVE_POLICY_ID,
+        policyCanonicalSha256: PINNED_COGNITIVE_POLICY_SHA256,
+        expected: {
+          provider: 'openai',
+          model: 'gpt-5.6-sol',
+          sessionReasoningEffort: 'ultra',
+          providerWireReasoningEffort: 'max',
+          providerWireReasoningEffortSource: 'cognitive_policy_derived_not_wire_observed',
+          codexAppServerVersion: '0.144.1',
+          nativeMultiAgentVersion: 'v2',
+          nativeSpawnOverridePolicy: 'forbidden',
+          maxConcurrentSubagents: 2,
+          maxConcurrentSessions: 3,
+        },
+        rootThreadId: threadId,
+        inventoryScope: 'root_and_recursive_descendants',
+        inventorySnapshotKind: 'terminal_finalization',
+        inventoryCompleteAtEventOrdinal: 20,
+        discoveredDescendantCount: (this.delegations.get(threadId) ?? []).length,
+        attestedDescendantCount: (this.delegations.get(threadId) ?? []).length,
+        accountedThreadCount: (this.delegations.get(threadId) ?? []).length + 1,
+        attestations: [],
+      },
+    }
+  }
+
+  async stopBoundedGoalEpoch(
+    threadId: string,
+    reason: GoalEpochStopReason,
+    _recovery?: Readonly<{
+      phase: 'pending' | 'registered'
+      expectedObjective: string
+      expectedTokenBudget: number
+    }>,
+  ): Promise<GoalEpochStopResult> {
+    this.events.push(`boundary:stop-epoch:${threadId}:${reason}`)
+    await this.callbacks.onGoalTermination({
+      threadId,
+      turnId: null,
+      reason,
+      containmentScope: 'goal_local',
+    } as GoalEpochStopContext)
+    return { threadId, goal: null, interruptedTurnId: null, goalCleared: true }
+  }
+
+  async finalizeCompletedGoalEpoch(threadId: string): Promise<GoalEpochState> {
+    this.events.push(`boundary:finalize:${threadId}`)
+    return this.readGoalEpochState(threadId)
+  }
+}
+
+class FakeBoundaryFactory implements CodexEpochBoundaryFactory {
+  readonly boundaries: FakeBoundary[] = []
+  readonly requests: BoundedGoalEpochRequest[] = []
+  readonly emptyAtCreation: boolean[] = []
+  startEpochCalls = 0
+
+  constructor(
+    private readonly events: string[],
+    private readonly scenario: BoundaryScenario = 'valid',
+  ) {}
+
+  create(workspaceRoot: string, callbacks: CodexEpochBoundaryCallbacks): CodexEpochBoundary {
+    const epochIndex = this.boundaries.length
+    this.emptyAtCreation.push(fs.readdirSync(workspaceRoot).length === 0)
+    const boundary = new FakeBoundary(
+      this.events,
+      workspaceRoot,
+      callbacks,
+      epochIndex,
+      this.requests,
+      this.scenario,
+    )
+    const startEpoch = boundary.startBoundedGoalEpoch.bind(boundary)
+    boundary.startBoundedGoalEpoch = async (request) => {
+      this.startEpochCalls += 1
+      return startEpoch(request)
+    }
+    this.boundaries.push(boundary)
+    return boundary
+  }
+}
+
+function completedNativeFixture(threadId: string): {
+  operational: EpochOperationalState
+  delegations: GoalEpochNativeDelegationState[]
+  observations: GoalEpochNativeMaterialObservationReceipt[]
+} {
+  const nativeChildren: EpochOperationalState['nativeChildren'] = []
+  const delegations: GoalEpochNativeDelegationState[] = []
+  const observations: GoalEpochNativeMaterialObservationReceipt[] = []
+  for (const [index, role] of (['constructive', 'hostile'] as const).entries()) {
+    const childThreadId = `child.crash.${index}`
+    const assignmentId = `observation.crash.${index}.assignment`
+    const outputId = `observation.crash.${index}.output`
+    const assignmentContent = `[RH_ROLE:${role}] exact crash-recovery assignment`
+    const outputContent = `exact crash-recovery ${role} output`
+    const assignmentSha = createHash('sha256').update(assignmentContent, 'utf8').digest('hex')
+    const outputSha = createHash('sha256').update(outputContent, 'utf8').digest('hex')
+    nativeChildren.push({
+      childThreadId,
+      role,
+      assignment: {
+        observationId: assignmentId,
+        contentSha256: assignmentSha,
+        ownerCaptureHandle: `material:${assignmentId}`,
+        eventOrdinal: index * 2 + 1,
+      },
+      output: {
+        observationId: outputId,
+        contentSha256: outputSha,
+        ownerCaptureHandle: `material:${outputId}`,
+        eventOrdinal: index * 2 + 2,
+      },
+      interpretationHandle: `interpretation:material:${outputId}`,
+      interpretationEventOrdinal: 10 + index,
+    })
+    observations.push(
+      {
+        observationId: assignmentId,
+        materialKind: 'assignment',
+        contentSha256: assignmentSha,
+        rootThreadId: threadId,
+        parentThreadId: threadId,
+        childThreadId,
+        depth: 1,
+        rootTurnId: 'turn.crash',
+        sourceThreadId: threadId,
+        sourceTurnId: 'turn.crash',
+        sourceCallId: `spawn.crash.${index}`,
+        sourceTool: 'spawnAgent',
+        observedAtEventOrdinal: index * 2 + 1,
+        completedAt: null,
+        custodyStatus: 'delivered',
+      },
+      {
+        observationId: outputId,
+        materialKind: 'output',
+        contentSha256: outputSha,
+        rootThreadId: threadId,
+        parentThreadId: threadId,
+        childThreadId,
+        depth: 1,
+        rootTurnId: 'turn.crash',
+        sourceThreadId: childThreadId,
+        sourceTurnId: `child-turn.crash.${index}`,
+        sourceCallId: `wait.crash.${index}`,
+        sourceTool: 'wait',
+        observedAtEventOrdinal: index * 2 + 2,
+        completedAt: '2026-08-18T00:00:00Z',
+        custodyStatus: 'delivered',
+      },
+    )
+    delegations.push({
+      childThreadId,
+      parentThreadId: threadId,
+      depth: 1,
+      rootTurnId: 'turn.crash',
+      spawnCallId: `spawn.crash.${index}`,
+      spawnEventOrdinal: index * 2 + 1,
+      renderedAssignmentSha256: assignmentSha,
+      outputSha256: outputSha,
+      completedAt: '2026-08-18T00:00:00Z',
+      completionEventOrdinal: index * 2 + 2,
+      turnCount: 1,
+      terminalStatus: 'completed',
+      assignmentObservationIds: [assignmentId],
+      outputObservationIds: [outputId],
+      adaptiveInteractionCount: 0,
+    })
+  }
+  return {
+    operational: {
+      nativeChildren,
+      strategyHandle: 'strategy:thread.crash',
+      strategyEventOrdinal: 12,
+      checkpointIntent: null,
+      checkpointHandle: `ctxh1/evidence/checkpoint.thread.crash/2/${'c'.repeat(64)}`,
+      checkpointDisposition: 'continue',
+      checkpointEventOrdinal: 13,
+    },
+    delegations,
+    observations,
+  }
+}
+
+class CheckpointRecoveryBoundary implements CodexEpochBoundary {
+  private stopped = false
+
+  constructor(
+    private readonly events: string[],
+    private readonly callbacks: CodexEpochBoundaryCallbacks,
+    private readonly fixture: ReturnType<typeof completedNativeFixture>,
+  ) {}
+
+  async start(): Promise<void> {
+    this.events.push('boundary:recovery-start')
+  }
+
+  async stop(): Promise<void> {
+    this.events.push('boundary:recovery-boundary-stop')
+  }
+
+  async startBoundedGoalEpoch(): Promise<BoundedGoalEpochHandle> {
+    throw new Error('recovery boundary must not start a fresh Goal')
+  }
+
+  async readGoalEpochState(threadId: string): Promise<GoalEpochState> {
+    return {
+      goal: this.stopped
+        ? null
+        : {
+            threadId,
+            objective: 'Advance one exact RH research frontier.',
+            status: 'active',
+            tokenBudget: 10_000,
+            tokensUsed: 1,
+            timeUsedSeconds: 1,
+            createdAt: 1,
+            updatedAt: 2,
+          },
+      threadStatus: this.stopped ? 'idle' : 'active',
+      activeTurnId: this.stopped ? null : 'turn.crash',
+      descendants: [],
+      nativeDelegations: this.fixture.delegations,
+      nativeMaterialObservations: this.fixture.observations,
+      modelAttestation: {
+        protocolContract: 'codex-app-server-0.144.1-rh-cognitive-execution-v1',
+        cognitivePolicyId: PINNED_COGNITIVE_POLICY_ID,
+        policyCanonicalSha256: PINNED_COGNITIVE_POLICY_SHA256,
+        expected: {
+          provider: 'openai',
+          model: 'gpt-5.6-sol',
+          sessionReasoningEffort: 'ultra',
+          providerWireReasoningEffort: 'max',
+          providerWireReasoningEffortSource: 'cognitive_policy_derived_not_wire_observed',
+          codexAppServerVersion: '0.144.1',
+          nativeMultiAgentVersion: 'v2',
+          nativeSpawnOverridePolicy: 'forbidden',
+          maxConcurrentSubagents: 2,
+          maxConcurrentSessions: 3,
+        },
+        rootThreadId: threadId,
+        inventoryScope: 'root_and_recursive_descendants',
+        inventorySnapshotKind: 'active_observation',
+        inventoryCompleteAtEventOrdinal: 20,
+        discoveredDescendantCount: 2,
+        attestedDescendantCount: 2,
+        accountedThreadCount: 3,
+        attestations: [],
+      },
+    }
+  }
+
+  async stopBoundedGoalEpoch(threadId: string, reason: GoalEpochStopReason): Promise<GoalEpochStopResult> {
+    this.events.push(`boundary:recovery-stop:${reason}`)
+    await this.callbacks.onGoalTermination({
+      threadId,
+      turnId: 'turn.crash',
+      reason,
+      containmentScope: 'goal_local',
+    })
+    this.stopped = true
+    return { threadId, goal: null, interruptedTurnId: 'turn.crash', goalCleared: true }
+  }
+
+  async finalizeCompletedGoalEpoch(): Promise<GoalEpochState> {
+    throw new Error('dead-runner conservation uses the recovery stop boundary')
+  }
+}
+
+class RecoveryThenSuccessorFactory implements CodexEpochBoundaryFactory {
+  private count = 0
+  readonly requests: BoundedGoalEpochRequest[] = []
+
+  constructor(
+    private readonly events: string[],
+    private readonly fixture: ReturnType<typeof completedNativeFixture>,
+  ) {}
+
+  create(workspaceRoot: string, callbacks: CodexEpochBoundaryCallbacks): CodexEpochBoundary {
+    const index = this.count++
+    return index === 0
+      ? new CheckpointRecoveryBoundary(this.events, callbacks, this.fixture)
+      : new FakeBoundary(this.events, workspaceRoot, callbacks, index, this.requests, 'valid')
+  }
+}
+
+test('Host preserves native material, finalizes, reconstructs, and lets the fresh successor stop', async () => {
+  const events: string[] = []
+  const bridge = new FakeBridge(events)
+  const hostConfig = config()
+  const boundaryFactory = new FakeBoundaryFactory(events)
+  const store = new MemoryStateStore(initialState())
+  const host = new MissionHost(hostConfig, bridge, boundaryFactory, store, async () => undefined)
+
+  const result = await host.run()
+
+  assert.deepEqual(result, {
+    status: 'stopped_by_successor',
+    completedEpochs: 2,
+    finalContinuity: {
+      kind: 'executive_epoch',
+      handle: `ctxh1/evidence/epoch.thread.1/1/${'e'.repeat(64)}`,
+      disposition: 'stop',
+      epochThreadId: 'thread.1',
+    },
+  })
+  assert.ok(
+    events.indexOf('capture:predecessor:observation.0.0.assignment') <
+      events.indexOf('semantic:predecessor:checkpoint'),
+  )
+  assert.ok(events.indexOf('boundary:finalize:thread.0') < events.indexOf('boundary:stop:0'))
+  assert.ok(events.indexOf('boundary:stop:0') < events.indexOf('reconstruct:predecessor:predecessor_complete'))
+  assert.ok(events.indexOf('reconstruct:predecessor:predecessor_complete') < events.indexOf('boundary:start:1'))
+  assert.ok(
+    events.indexOf('reconstruct:predecessor:predecessor_complete') <
+      events.indexOf(`open:fresh_successor:stop:ctxh1/evidence/checkpoint.thread.0/2/${'c'.repeat(64)}`),
+  )
+  assert.equal(events.some((event) => event.startsWith('semantic:fresh_successor:')), false)
+  assert.match(
+    boundaryFactory.requests[0]?.developerInstructions ?? '',
+    /exactly two independent direct native children and no others/,
+  )
+  assert.match(boundaryFactory.requests[0]?.developerInstructions ?? '', /\[RH_ROLE:constructive\]/)
+  assert.match(boundaryFactory.requests[0]?.developerInstructions ?? '', /\[RH_ROLE:hostile\]/)
+  assert.match(
+    boundaryFactory.requests[1]?.developerInstructions ?? '',
+    /independent adopt, revise, or stop choice/,
+  )
+  assert.equal(boundaryFactory.boundaries.length, 2)
+  assert.equal(store.state.completedEpochReceipts.length, 2)
+  assert.deepEqual(
+    store.saves.find((saved) => saved.activeEpoch?.operational.checkpointIntent?.callId === 'checkpoint.0')
+      ?.activeEpoch?.operational.checkpointIntent,
+    { callId: 'checkpoint.0', disposition: 'continue', eventOrdinal: 13 },
+  )
+  assert.notEqual(boundaryFactory.boundaries[0], boundaryFactory.boundaries[1])
+  assert.deepEqual(boundaryFactory.emptyAtCreation, [true, true])
+  assert.equal(fs.statSync(path.join(hostConfig.goalsRoot, 'temp')).isDirectory(), true)
+  assert.notEqual(boundaryFactory.boundaries[0]?.workspaceRoot, boundaryFactory.boundaries[1]?.workspaceRoot)
+  for (const boundary of boundaryFactory.boundaries) {
+    assert.equal(path.dirname(boundary.workspaceRoot), hostConfig.goalsRoot)
+    assert.notEqual(boundary.workspaceRoot, hostConfig.missionWorkspaceRoot)
+    assert.equal(boundary.writableRoots.includes(hostConfig.missionWorkspaceRoot), false)
+  }
+})
+
+for (const disposition of ['adopt', 'revise'] as const) {
+  test(`fresh successor ${disposition} is gated, replay-bound, and becomes the full research executive`, async () => {
+    const events: string[] = []
+    const bridge = new FakeBridge(events)
+    const hostConfig = config()
+    const boundaryFactory = new FakeBoundaryFactory(
+      events,
+      disposition === 'adopt' ? 'successor_adopt_then_stop' : 'successor_revise_then_stop',
+    )
+    const store = new MemoryStateStore(initialState())
+    const host = new MissionHost(hostConfig, bridge, boundaryFactory, store, async () => undefined)
+
+    const result = await host.run()
+
+    assert.equal(result.status, 'stopped_by_successor')
+    assert.equal(result.completedEpochs, 3)
+    assert.equal(events.includes(`assert:pre-authority-denied:${disposition}`), true)
+    assert.equal(events.includes(`assert:disposition-change-rejected:${disposition}`), true)
+    assert.equal(
+      events.filter((event) => event.startsWith(`open:fresh_successor:${disposition}:`)).length,
+      2,
+    )
+    assert.equal(
+      events.filter((event) => event === 'semantic:fresh_successor:interpret_material').length,
+      2,
+    )
+    assert.equal(events.includes('semantic:fresh_successor:record_strategy'), true)
+    assert.equal(events.includes('semantic:fresh_successor:checkpoint'), true)
+    const researchReceipt = store.state.completedEpochReceipts[1]
+    assert.equal(researchReceipt?.openingDisposition, disposition)
+    assert.equal(researchReceipt?.nativeChildren.length, 2)
+    assert.equal(researchReceipt?.disposition, disposition)
+    assert.equal(typeof researchReceipt?.strategyHandle, 'string')
+    assert.equal(typeof researchReceipt?.checkpointHandle, 'string')
+    assert.match(
+      boundaryFactory.requests[1]?.developerInstructions ?? '',
+      /Exact read-only Mission owner reconstruction JSON:/,
+    )
+    assert.equal(boundaryFactory.boundaries.length, 3)
+    assert.equal(new Set(boundaryFactory.boundaries.map((boundary) => boundary.workspaceRoot)).size, 3)
+  })
+}
+
+test('fresh successor stop has no semantic authority, no native child, and no checkpoint', async () => {
+  const events: string[] = []
+  const bridge = new FakeBridge(events)
+  const hostConfig = config()
+  const store = new MemoryStateStore(initialState())
+  const host = new MissionHost(hostConfig, bridge, new FakeBoundaryFactory(events), store, async () => undefined)
+
+  await host.run()
+
+  const receipt = store.state.completedEpochReceipts[1]
+  assert.equal(receipt?.openingDisposition, 'stop')
+  assert.equal(receipt?.nativeDelegationCount, 0)
+  assert.equal(receipt?.nativeMaterialObservationCount, 0)
+  assert.deepEqual(receipt?.nativeChildren, [])
+  assert.equal(receipt?.strategyHandle, null)
+  assert.equal(receipt?.checkpointHandle, null)
+  assert.equal(events.some((event) => event.startsWith('semantic:fresh_successor:')), false)
+})
+
+for (const [scenario, expected] of [
+  ['predecessor_missing_output', /incomplete or not one direct completed child/],
+  ['predecessor_unknown_marker', /exact RH role marker/],
+  ['predecessor_duplicate_role', /native role more than once/],
+  ['predecessor_misdepth', /one direct child/],
+  ['successor_nonzero_completion', /zero native delegations/],
+] as const) {
+  test(`Host rejects ${scenario} before accepting an epoch receipt`, async () => {
+    const events: string[] = []
+    const store = new MemoryStateStore(initialState())
+    const host = new MissionHost(
+      config(),
+      new FakeBridge(events),
+      new FakeBoundaryFactory(events, scenario),
+      store,
+      async () => undefined,
+    )
+
+    await assert.rejects(host.run(), expected)
+    assert.equal(
+      store.state.completedEpochReceipts.some((receipt) =>
+        scenario === 'successor_nonzero_completion'
+          ? receipt.role === 'fresh_successor'
+          : receipt.role === 'predecessor',
+      ),
+      false,
+    )
+  })
+}
+
+test('restart conserves an exact committed checkpoint after stopping its still-active dead Goal', async () => {
+  const events: string[] = []
+  const bridge = new FakeBridge(events)
+  const hostConfig = config()
+  const workspaceRoot = path.join(hostConfig.goalsRoot, 'epoch-crash')
+  fs.mkdirSync(path.join(hostConfig.goalsRoot, 'temp'), { recursive: true })
+  fs.mkdirSync(workspaceRoot, { recursive: true })
+  const fixture = completedNativeFixture('thread.crash')
+  const checkpointHandle = fixture.operational.checkpointHandle as string
+  bridge.continuityPresent = true
+  bridge.continuityHead = {
+    kind: 'continuation_checkpoint',
+    identity: 'checkpoint.thread.crash',
+    revision: 2,
+  }
+  const store = new MemoryStateStore(
+    initialState({
+      activeEpoch: {
+        role: 'predecessor',
+        phase: 'registered',
+        threadId: 'thread.crash',
+        rootTurnId: 'turn.crash',
+        sessionId: 'session.crash',
+        appServerPid: 999,
+        objective: 'Advance one exact RH research frontier.',
+        tokenBudget: 10_000,
+        wallClockMs: 60_000,
+        maxConcurrentSubagents: 2,
+        workspaceRoot,
+        predecessorCheckpointHandle: null,
+        openingDisposition: 'initial',
+        executiveEpochHandle: `ctxh1/evidence/epoch.thread.crash/1/${'e'.repeat(64)}`,
+        executiveEpochId: 'epoch.thread.crash',
+        operational: fixture.operational,
+      },
+    }),
+  )
+  const host = new MissionHost(
+    hostConfig,
+    bridge,
+    new RecoveryThenSuccessorFactory(events, fixture),
+    store,
+    async () => undefined,
+  )
+
+  const result = await host.run()
+
+  assert.equal(result.status, 'stopped_by_successor')
+  assert.equal(result.completedEpochs, 1)
+  assert.equal(events.includes('boundary:recovery-stop:dead_runner_recovery'), true)
+  assert.equal(events.includes('terminate:predecessor'), false)
+  assert.equal(events.includes('failed:predecessor'), false)
+  assert.equal(
+    events.some((event) => event.startsWith(`open:fresh_successor:stop:${checkpointHandle}`)),
+    true,
+  )
+  assert.equal(store.state.completedEpochReceipts.length, 2)
+  assert.equal(store.state.completedEpochReceipts[0]?.ownerContinuityHandle, checkpointHandle)
+  assert.equal(store.state.completedEpochReceipts[0]?.nativeChildren.length, 2)
+})
+
+test('restart recovers an owner-committed checkpoint missing from Host state and replay is idempotent', async () => {
+  const events: string[] = []
+  const bridge = new FakeBridge(events)
+  const hostConfig = config()
+  const workspaceRoot = path.join(hostConfig.goalsRoot, 'epoch-owner-commit-gap')
+  fs.mkdirSync(path.join(hostConfig.goalsRoot, 'temp'), { recursive: true })
+  fs.mkdirSync(workspaceRoot, { recursive: true })
+  const fixture = completedNativeFixture('thread.crash')
+  const checkpointHandle = fixture.operational.checkpointHandle as string
+  const operational = structuredClone(fixture.operational)
+  operational.checkpointIntent = {
+    callId: 'call.checkpoint.crash',
+    disposition: 'continue',
+    eventOrdinal: 13,
+  }
+  operational.checkpointHandle = null
+  operational.checkpointDisposition = null
+  operational.checkpointEventOrdinal = null
+  bridge.continuityPresent = true
+  bridge.continuityHead = {
+    kind: 'continuation_checkpoint',
+    identity: 'checkpoint.thread.crash',
+    revision: 2,
+  }
+  bridge.currentCheckpoint = {
+    record_handle: checkpointHandle,
+    reference: {
+      kind: 'continuation_checkpoint',
+      identity: 'checkpoint.thread.crash',
+      revision: 2,
+    },
+    document: {
+      kind: 'continuation_checkpoint',
+      continuity_evidence_id: 'checkpoint.thread.crash',
+      continuity_revision: 2,
+      executive_epoch_id: 'epoch.thread.crash',
+      terminal_fact: { disposition: 'continue' },
+    },
+  }
+  const store = new MemoryStateStore(
+    initialState({
+      activeEpoch: {
+        role: 'predecessor',
+        phase: 'registered',
+        threadId: 'thread.crash',
+        rootTurnId: 'turn.crash',
+        sessionId: 'session.crash',
+        appServerPid: 999,
+        objective: 'Advance one exact RH research frontier.',
+        tokenBudget: 10_000,
+        wallClockMs: 60_000,
+        maxConcurrentSubagents: 2,
+        workspaceRoot,
+        predecessorCheckpointHandle: null,
+        openingDisposition: 'initial',
+        executiveEpochHandle: `ctxh1/evidence/epoch.thread.crash/1/${'e'.repeat(64)}`,
+        executiveEpochId: 'epoch.thread.crash',
+        operational,
+      },
+    }),
+  )
+  const host = new MissionHost(
+    hostConfig,
+    bridge,
+    new RecoveryThenSuccessorFactory(events, fixture),
+    store,
+    async () => undefined,
+  )
+
+  const result = await host.run()
+
+  assert.equal(result.status, 'stopped_by_successor')
+  assert.equal(result.completedEpochs, 1)
+  const recoveredSave = store.saves.find(
+    (saved) =>
+      saved.activeEpoch?.threadId === 'thread.crash' &&
+      saved.activeEpoch.operational.checkpointHandle === checkpointHandle,
+  )
+  assert.equal(recoveredSave?.activeEpoch?.operational.checkpointIntent, null)
+  assert.equal(recoveredSave?.activeEpoch?.operational.checkpointDisposition, 'continue')
+  assert.equal(recoveredSave?.activeEpoch?.operational.checkpointEventOrdinal, 13)
+  assert.equal(events.includes('failed:predecessor'), false)
+  assert.equal(events.includes('terminate:predecessor'), false)
+  assert.equal(store.state.completedEpochReceipts[0]?.ownerContinuityHandle, checkpointHandle)
+
+  const ownerMutationCount = events.filter(
+    (event) => event.startsWith('open:') || event.startsWith('semantic:') || event.startsWith('failed:'),
+  ).length
+  const receiptCount = store.state.completedEpochReceipts.length
+  const replay = await new MissionHost(
+    hostConfig,
+    bridge,
+    new FakeBoundaryFactory(events),
+    store,
+    async () => undefined,
+  ).run()
+
+  assert.equal(replay.status, 'stopped_by_successor')
+  assert.equal(replay.completedEpochs, 0)
+  assert.equal(store.state.completedEpochReceipts.length, receiptCount)
+  assert.equal(
+    events.filter(
+      (event) => event.startsWith('open:') || event.startsWith('semantic:') || event.startsWith('failed:'),
+    ).length,
+    ownerMutationCount,
+  )
+})
+
+test('restart records a failed epoch when native capture exists without a checkpoint', async () => {
+  const events: string[] = []
+  const bridge = new FakeBridge(events)
+  bridge.continuityPresent = true
+  bridge.continuityHead = { kind: 'executive_epoch', identity: 'epoch.thread.dead', revision: 1 }
+  const hostConfig = config()
+  const deadWorkspace = path.join(hostConfig.goalsRoot, 'epoch-dead')
+  fs.mkdirSync(deadWorkspace, { recursive: true })
+  const boundaryFactory = new FakeBoundaryFactory(events)
+  const capturedOperational = structuredClone(completedNativeFixture('thread.dead').operational)
+  for (const child of capturedOperational.nativeChildren) {
+    child.interpretationHandle = null
+    child.interpretationEventOrdinal = null
+  }
+  capturedOperational.strategyHandle = null
+  capturedOperational.strategyEventOrdinal = null
+  capturedOperational.checkpointHandle = null
+  capturedOperational.checkpointDisposition = null
+  capturedOperational.checkpointEventOrdinal = null
+  const active = {
+    role: 'predecessor' as const,
+    phase: 'registered' as const,
+    threadId: 'thread.dead',
+    rootTurnId: 'turn.dead',
+    sessionId: 'session.dead',
+    appServerPid: 999,
+    objective: 'Advance one exact RH research frontier.',
+    tokenBudget: 10_000,
+    wallClockMs: 60_000,
+    maxConcurrentSubagents: 2,
+    workspaceRoot: deadWorkspace,
+    predecessorCheckpointHandle: null,
+    openingDisposition: 'initial' as const,
+    executiveEpochHandle: `ctxh1/evidence/epoch.thread.dead/1/${'e'.repeat(64)}`,
+    executiveEpochId: 'epoch.thread.dead',
+    operational: capturedOperational,
+  }
+  const store = new MemoryStateStore(initialState({ activeEpoch: active }))
+  const host = new MissionHost(hostConfig, bridge, boundaryFactory, store, async () => undefined)
+  const controller = new AbortController()
+  controller.abort()
+
+  const result = await host.run(controller.signal)
+
+  assert.equal(result.status, 'operator_stopped')
+  assert.equal(boundaryFactory.startEpochCalls, 0)
+  assert.deepEqual(events.slice(0, 5), [
+    'reconstruct:host:none',
+    'boundary:start:0',
+    'boundary:stop-epoch:thread.dead:dead_runner_recovery',
+    'terminate:predecessor',
+    'failed:predecessor',
+  ])
+  assert.equal(store.state.activeEpoch, null)
+  assert.deepEqual(store.state.continuity, {
+    kind: 'failed_epoch',
+    handle: 'failed:thread.dead',
+    disposition: null,
+    epochThreadId: 'thread.dead',
+  })
+})

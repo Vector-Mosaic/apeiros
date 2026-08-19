@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -39,11 +41,13 @@ from research_core.mission_operation_contract import (  # noqa: E402
 from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.workspace_paths import (  # noqa: E402
     WorkspacePaths,
+    _issue_principal_attestation,
     attest_current_principal,
     stable_principal_owner_binding,
 )
 from research_core.workspace_store import (  # noqa: E402
     StaleCommandError,
+    StaleWriterError,
     WorkspaceIntegrityError,
     WorkspaceStore,
 )
@@ -125,6 +129,29 @@ class MissionInterfaceTests(unittest.TestCase):
             _clock=lambda: value,
         )
 
+    def _owner_genesis_bundle(self, document: dict | None = None):
+        source = mission_runtime_bootstrap_document() if document is None else document
+        source["contexts"] = []
+        source["sessions"] = []
+        source["reservations"] = []
+        validated = validate_mission_bundle(source)
+        self.assertTrue(validated.ok, validated.failure)
+        assert validated.value is not None
+        return validated.value
+
+    @staticmethod
+    def _linux_principal(*, uid: int = 1000):
+        return _issue_principal_attestation(
+            {
+                "host_name": "rh-remote-host-worker",
+                "principal_name": "rh-runtime",
+                "principal_sid": f"linux-uid:{uid}:effective-uid:{uid}",
+                "session_id": 41,
+                "process_id": os.getpid(),
+            },
+            platform_family="linux",
+        )
+
     @staticmethod
     def _semantic_context_request() -> dict[str, object]:
         return {
@@ -183,6 +210,65 @@ class MissionInterfaceTests(unittest.TestCase):
             command_id="mission-interface.epoch-direct",
             actor="mission-interface-test",
         )
+
+    def _host_predecessor_binding(self) -> dict[str, object]:
+        return {
+            "qualificationId": "rh-autonomous-successor-choice-test",
+            "role": "predecessor",
+            "openingDisposition": "initial",
+            "rootThreadId": "thread.successor-choice.predecessor",
+            "rootTurnId": None,
+            "objective": "Produce one exact predecessor frontier.",
+            "tokenBudget": 10_000,
+            "wallClockMs": 3_600_000,
+            "maxConcurrentSubagents": 2,
+            "workspaceRoot": str(self.store.paths.root),
+            "predecessorCheckpointHandle": None,
+            "predecessorTranscriptSupplied": False,
+            "predecessorWorkspaceSupplied": False,
+        }
+
+    def _checkpoint_host_predecessor(self) -> str:
+        self.interface.open_executive_epoch_from_owner(
+            self._host_predecessor_binding()
+        )
+        checkpoint = self._execute_semantic(
+            CHECKPOINT,
+            {
+                "disposition": "continue",
+                "frontier": "The predecessor frontier is ready for independent review.",
+                "strategy_and_rationale": "Preserve the current bounded Strategy for successor judgment.",
+                "rejected_alternatives": [],
+                "live_and_dormant_branches": ["The current Branch remains live."],
+                "strongest_evidence": [],
+                "objections": [],
+                "failed_mechanisms": [],
+                "open_questions": ["Should the successor adopt, revise, or stop?"],
+                "material_context": [],
+                "resource_posture": "Within the bounded test allocation.",
+                "next_reassessment": "At fresh-successor reconstruction.",
+            },
+        )
+        return str(checkpoint["record_handle"])
+
+    def _host_successor_binding(
+        self, disposition: str, predecessor_checkpoint_handle: str
+    ) -> dict[str, object]:
+        return {
+            "qualificationId": "rh-autonomous-successor-choice-test",
+            "role": "fresh_successor",
+            "openingDisposition": disposition,
+            "rootThreadId": "thread.successor-choice.fresh",
+            "rootTurnId": None,
+            "objective": "Independently disposition the exact predecessor frontier.",
+            "tokenBudget": 5_000,
+            "wallClockMs": 1_800_000,
+            "maxConcurrentSubagents": 1,
+            "workspaceRoot": str(self.store.paths.root),
+            "predecessorCheckpointHandle": predecessor_checkpoint_handle,
+            "predecessorTranscriptSupplied": False,
+            "predecessorWorkspaceSupplied": False,
+        }
 
     def test_open_authenticates_exact_project_and_mission(self) -> None:
         self.assertEqual(self.interface.project_id, "project.rh")
@@ -439,6 +525,94 @@ class MissionInterfaceTests(unittest.TestCase):
                 {**binding, "objective": "A changed objective must not replay."}
             )
 
+    def test_host_predecessor_still_requires_initial_disposition(self) -> None:
+        binding = self._host_predecessor_binding()
+        metadata_before = dict(self.store.read_metadata())
+        with self.assertRaisesRegex(
+            MissionInterfaceError,
+            "predecessor openingDisposition must be initial",
+        ):
+            self.interface.open_executive_epoch_from_owner(
+                {**binding, "openingDisposition": "adopt"}
+            )
+        self.assertEqual(metadata_before, dict(self.store.read_metadata()))
+
+        opened = self.interface.open_executive_epoch_from_owner(binding)
+        self.assertEqual(opened["opening_disposition"], "initial")
+        self.assertEqual(self.interface.current_epoch()["state"], "open")
+
+    def test_host_successor_adopt_opens_exact_research_authority(self) -> None:
+        checkpoint_handle = self._checkpoint_host_predecessor()
+        opened = self.interface.open_executive_epoch_from_owner(
+            self._host_successor_binding("adopt", checkpoint_handle)
+        )
+
+        current = self.interface.current_epoch()
+        self.assertEqual(opened["opening_disposition"], "adopt")
+        self.assertEqual(current["state"], "open")
+        self.assertEqual(
+            current["entry"]["document"]["opening_disposition"], "adopt"
+        )
+        self.assertIsNotNone(current["authority_sha256"])
+
+    def test_host_successor_revise_opens_exact_research_authority(self) -> None:
+        checkpoint_handle = self._checkpoint_host_predecessor()
+        opened = self.interface.open_executive_epoch_from_owner(
+            self._host_successor_binding("revise", checkpoint_handle)
+        )
+
+        current = self.interface.current_epoch()
+        self.assertEqual(opened["opening_disposition"], "revise")
+        self.assertEqual(current["state"], "open")
+        self.assertEqual(
+            current["entry"]["document"]["opening_disposition"], "revise"
+        )
+        self.assertIsNotNone(current["authority_sha256"])
+
+    def test_host_successor_stop_is_durable_without_research_authority(self) -> None:
+        checkpoint_handle = self._checkpoint_host_predecessor()
+        opened = self.interface.open_executive_epoch_from_owner(
+            self._host_successor_binding("stop", checkpoint_handle)
+        )
+
+        current = self.interface.current_epoch()
+        self.assertEqual(opened["opening_disposition"], "stop")
+        self.assertEqual(current["state"], "closed")
+        self.assertEqual(
+            current["entry"]["document"]["opening_disposition"], "stop"
+        )
+        self.assertIsNone(current["authority_sha256"])
+        rejected = self.interface.execute_semantic_operation(
+            self._semantic_request(ORIENT, {"focus_question": None})
+        )
+        self.assertEqual(rejected["error"]["code"], "executive_epoch_unavailable")
+
+    def test_host_successor_replay_binds_exact_durable_choice(self) -> None:
+        checkpoint_handle = self._checkpoint_host_predecessor()
+        binding = self._host_successor_binding("adopt", checkpoint_handle)
+        first = self.interface.open_executive_epoch_from_owner(binding)
+        commit_after_first = self.store.read_metadata()["current_project_commit"]
+        replay = self.interface.open_executive_epoch_from_owner(binding)
+
+        self.assertFalse(first["replayed"])
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(
+            replay["executive_epoch_handle"], first["executive_epoch_handle"]
+        )
+        self.assertEqual(replay["opening_disposition"], "adopt")
+        self.assertEqual(
+            self.store.read_metadata()["current_project_commit"],
+            commit_after_first,
+        )
+        with self.assertRaisesRegex(StaleCommandError, "replay differs"):
+            self.interface.open_executive_epoch_from_owner(
+                {**binding, "openingDisposition": "revise"}
+            )
+        self.assertEqual(
+            self.store.read_metadata()["current_project_commit"],
+            commit_after_first,
+        )
+
     def test_checkpoint_reference_and_reconstruction_are_owner_reads(self) -> None:
         reference = self.interface.checkpoint_reference(
             kind="strategy",
@@ -448,6 +622,38 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertEqual(reference["reference"]["head_role"], "current")
         reconstruction = self.interface.reconstruct()
         self.assertEqual(reconstruction["mission"]["payload"]["mission_id"], "mission.1")
+
+    def test_reconstruction_round_trips_exact_checkpoint_handle_without_writing(self) -> None:
+        checkpoint_handle = self._checkpoint_host_predecessor()
+        metadata_before = dict(self.store.read_metadata())
+
+        first = self.interface.reconstruct()
+        reopened = MissionInterface.open(
+            self.store.paths.root,
+            expected_project_id="project.rh",
+            expected_mission_id="mission.1",
+        )
+        second = reopened.reconstruct()
+
+        self.assertEqual(
+            first["current_checkpoint"]["record_handle"],
+            checkpoint_handle,
+        )
+        self.assertEqual(
+            second["current_checkpoint"]["record_handle"],
+            checkpoint_handle,
+        )
+        self.assertEqual(canonical_json_bytes(first), canonical_json_bytes(second))
+        body = {
+            key: value
+            for key, value in first.items()
+            if key != "projection_sha256"
+        }
+        self.assertEqual(
+            first["projection_sha256"],
+            hashlib.sha256(canonical_json_bytes(body)).hexdigest(),
+        )
+        self.assertEqual(dict(self.store.read_metadata()), metadata_before)
 
     def test_owner_builds_semantic_review_manifest_from_exact_live_lineages(self) -> None:
         qualification_id = "rh-gate-a-interface-manifest-test"
@@ -634,7 +840,7 @@ class MissionInterfaceTests(unittest.TestCase):
         successor_binding = {
             "qualificationId": qualification_id,
             "role": "fresh_successor",
-            "openingDisposition": "undecided",
+            "openingDisposition": "adopt",
             "rootThreadId": successor_thread,
             "rootTurnId": None,
             "objective": "Independently reconstruct and disposition the predecessor frontier.",
@@ -835,6 +1041,246 @@ class MissionInterfaceTests(unittest.TestCase):
                     canonical_snapshot=self.canonical,
                     mission_bundle=validated.value,
                     command_id="qualification.expired-bootstrap.1",
+                )
+        self.assertEqual(raised.exception.code, "mission_authorization_expired")
+        self.assertFalse(root.exists())
+
+    def test_owner_initializer_creates_one_linux_compatible_writer_and_can_mutate(self) -> None:
+        bundle = self._owner_genesis_bundle()
+        root = Path(self.temporary.name) / "linux-state" / "missions" / "rh"
+        principal = self._linux_principal()
+        foreign_principal = self._linux_principal(uid=2000)
+        with patch(
+            "research_core.mission_interface.attest_current_principal",
+            return_value=principal,
+        ):
+            initialized = MissionInterface.initialize_from_owner(
+                root,
+                project_id="project.rh",
+                mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+                mission_bundle=bundle,
+                authority_source_ref="owner.authorization.research.1",
+                owner_command_id="owner.mission.genesis.1",
+            )
+
+        self.assertEqual(initialized.workspace_root, root.resolve())
+        self.assertEqual(initialized.mission_id, "mission.1")
+        self.assertEqual(initialized.mission_projection()["canonical_effect"], "none")
+        with initialized._store.snapshot_connection() as connection:
+            writers = tuple(
+                connection.execute(
+                    "SELECT owner, creation_basis FROM writer_epoch ORDER BY epoch"
+                )
+            )
+            commands = tuple(
+                connection.execute(
+                    "SELECT command_id FROM command_result ORDER BY command_id"
+                )
+            )
+        self.assertEqual(len(writers), 1)
+        self.assertEqual(writers[0]["owner"], stable_principal_owner_binding(principal))
+        self.assertEqual(
+            writers[0]["creation_basis"],
+            "owner-authorized-rh-mission-genesis:owner.mission.genesis.1",
+        )
+        self.assertIn("owner.mission.genesis.1", {row["command_id"] for row in commands})
+        metadata = initialized._store.read_metadata()
+        with self.assertRaisesRegex(
+            StaleWriterError,
+            "active writer can be replaced only",
+        ):
+            initialized._store.claim_writer(
+                owner=stable_principal_owner_binding(principal),
+                creation_basis="concurrent-writer-must-fail",
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+                expected_current_epoch=int(metadata["current_writer_epoch"]),
+            )
+
+        binding = {
+            "qualificationId": "owner-linux-epoch-open-test",
+            "role": "predecessor",
+            "openingDisposition": "initial",
+            "rootThreadId": "thread.owner.linux",
+            "rootTurnId": None,
+            "objective": "Exercise one owner-authorized Mission mutation.",
+            "tokenBudget": 1_000,
+            "wallClockMs": 60_000,
+            "maxConcurrentSubagents": 1,
+            "workspaceRoot": str(root.resolve()),
+            "predecessorCheckpointHandle": None,
+            "predecessorTranscriptSupplied": False,
+            "predecessorWorkspaceSupplied": False,
+        }
+        with patch(
+            "research_core.mission_interface.attest_current_principal",
+            return_value=foreign_principal,
+        ):
+            with self.assertRaisesRegex(
+                StaleWriterError,
+                "another stable OS principal",
+            ):
+                initialized.open_executive_epoch_from_owner(binding)
+        with patch(
+            "research_core.mission_interface.attest_current_principal",
+            return_value=principal,
+        ):
+            opened = initialized.open_executive_epoch_from_owner(binding)
+        self.assertFalse(opened["replayed"])
+        self.assertEqual(initialized.current_epoch()["state"], "open")
+
+    def test_owner_initializer_refuses_existing_or_duplicate_workspace_root(self) -> None:
+        bundle = self._owner_genesis_bundle()
+        root = Path(self.temporary.name) / "owner-root-collision"
+        root.mkdir()
+        sentinel = root / "unrelated.txt"
+        sentinel.write_text("preserve", encoding="utf-8")
+        with self.assertRaises(MissionInterfaceError) as raised:
+            MissionInterface.initialize_from_owner(
+                root,
+                project_id="project.rh",
+                mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+                mission_bundle=bundle,
+                authority_source_ref="owner.authorization.research.1",
+                owner_command_id="owner.mission.collision.1",
+            )
+        self.assertEqual(
+            raised.exception.code,
+            "mission_interface_workspace_collision",
+        )
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve")
+
+        duplicate_root = Path(self.temporary.name) / "owner-root-duplicate"
+        principal = self._linux_principal()
+        with patch(
+            "research_core.mission_interface.attest_current_principal",
+            return_value=principal,
+        ):
+            MissionInterface.initialize_from_owner(
+                duplicate_root,
+                project_id="project.rh",
+                mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+                mission_bundle=bundle,
+                authority_source_ref="owner.authorization.research.1",
+                owner_command_id="owner.mission.duplicate.1",
+            )
+            with self.assertRaises(MissionInterfaceError) as duplicate:
+                MissionInterface.initialize_from_owner(
+                    duplicate_root,
+                    project_id="project.rh",
+                    mission_id="mission.1",
+                    canonical_snapshot=self.canonical,
+                    mission_bundle=bundle,
+                    authority_source_ref="owner.authorization.research.1",
+                    owner_command_id="owner.mission.duplicate.1",
+                )
+        self.assertEqual(
+            duplicate.exception.code,
+            "mission_interface_workspace_collision",
+        )
+
+    def test_owner_initializer_rejects_mission_and_authority_mismatches_pre_root(self) -> None:
+        bundle = self._owner_genesis_bundle()
+        cases = (
+            (
+                "mission",
+                {"mission_id": "mission.other"},
+                "mission_interface_seed_invalid",
+            ),
+            (
+                "authority-source",
+                {"authority_source_ref": "owner.authorization.other"},
+                "mission_authorization_invalid",
+            ),
+            (
+                "empty-authority-source",
+                {"authority_source_ref": ""},
+                "mission_interface_request_invalid",
+            ),
+            (
+                "empty-owner-command",
+                {"owner_command_id": ""},
+                "mission_interface_request_invalid",
+            ),
+        )
+        for label, overrides, expected_code in cases:
+            with self.subTest(case=label):
+                root = Path(self.temporary.name) / f"owner-invalid-{label}"
+                arguments = {
+                    "project_id": "project.rh",
+                    "mission_id": "mission.1",
+                    "canonical_snapshot": self.canonical,
+                    "mission_bundle": bundle,
+                    "authority_source_ref": "owner.authorization.research.1",
+                    "owner_command_id": f"owner.mission.invalid.{label}",
+                    **overrides,
+                }
+                with self.assertRaises(MissionInterfaceError) as raised:
+                    MissionInterface.initialize_from_owner(root, **arguments)
+                self.assertEqual(raised.exception.code, expected_code)
+                self.assertFalse(root.exists())
+
+        nonautonomous_document = mission_runtime_bootstrap_document()
+        nonautonomous_document["missions"][0]["autonomous"] = False
+        nonautonomous_bundle = self._owner_genesis_bundle(nonautonomous_document)
+        nonautonomous_root = (
+            Path(self.temporary.name) / "owner-invalid-nonautonomous"
+        )
+        with self.assertRaises(MissionInterfaceError) as raised:
+            MissionInterface.initialize_from_owner(
+                nonautonomous_root,
+                project_id="project.rh",
+                mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+                mission_bundle=nonautonomous_bundle,
+                authority_source_ref="owner.authorization.research.1",
+                owner_command_id="owner.mission.invalid.nonautonomous",
+            )
+        self.assertEqual(raised.exception.code, "mission_interface_seed_invalid")
+        self.assertFalse(nonautonomous_root.exists())
+
+        system_document = mission_runtime_bootstrap_document()
+        system_document["authorizations"][0]["mode"] = "system_root"
+        system_document["authorizations"][0]["authority_source_ref"] = (
+            "system.policy.research.1"
+        )
+        system_bundle = self._owner_genesis_bundle(system_document)
+        system_root = Path(self.temporary.name) / "owner-invalid-system-root"
+        with self.assertRaises(MissionInterfaceError) as raised:
+            MissionInterface.initialize_from_owner(
+                system_root,
+                project_id="project.rh",
+                mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+                mission_bundle=system_bundle,
+                authority_source_ref="system.policy.research.1",
+                owner_command_id="owner.mission.invalid.system-root",
+            )
+        self.assertEqual(raised.exception.code, "mission_authorization_invalid")
+        self.assertFalse(system_root.exists())
+
+    def test_owner_initializer_rejects_expired_chain_before_writing_root(self) -> None:
+        bundle = self._owner_genesis_bundle()
+        root = Path(self.temporary.name) / "expired-owner-genesis"
+        with patch(
+            "research_core.mission_interface._host_utc_now",
+            return_value=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        ):
+            with self.assertRaises(MissionInterfaceError) as raised:
+                MissionInterface.initialize_from_owner(
+                    root,
+                    project_id="project.rh",
+                    mission_id="mission.1",
+                    canonical_snapshot=self.canonical,
+                    mission_bundle=bundle,
+                    authority_source_ref="owner.authorization.research.1",
+                    owner_command_id="owner.mission.expired.1",
                 )
         self.assertEqual(raised.exception.code, "mission_authorization_expired")
         self.assertFalse(root.exists())

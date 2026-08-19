@@ -128,7 +128,11 @@ resource posture, stopping conditions, and the next reassessment. A fresh
 successor reconstructs from that ledger without requiring the predecessor
 transcript and explicitly adopts, revises, or stops the prior Strategy.
 
-[Private operational or separate-project material omitted.]
+The Mission Host may detect operational no-progress and enforce a hard stop.
+Only Codex can judge semantic stagnation, mathematical promise, or the next
+research question. systemd restart may reconcile operational state but may
+never fabricate a checkpoint, replay a model turn blindly, import a predecessor
+transcript, or inherit predecessor authority.
 
 ### Adaptive workforce and conditional Attempts
 
@@ -795,7 +799,7 @@ epoch.
 
 ### Gates and rollback
 
-The three gates are independent:
+The two activation boundaries are independent:
 
 [Private operational or separate-project material omitted.]
 

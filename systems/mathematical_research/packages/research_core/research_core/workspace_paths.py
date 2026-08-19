@@ -232,7 +232,7 @@ def _attestation_payload(values: Mapping[str, Any]) -> bytes:
 
 @dataclass(frozen=True, slots=True, init=False)
 class PrincipalAttestation:
-    """Process-local, OS-derived identity evidence for a Windows session.
+    """Process-local, OS-derived identity evidence for one supported host.
 
     This is deliberately distinct from caller-authored command principals.  It
     contains safe identity strings only and never retains a token handle.
@@ -301,7 +301,10 @@ def verify_principal_attestation(attestation: PrincipalAttestation) -> None:
     ).hexdigest()
     if not hmac.compare_digest(attestation._seal, expected):
         raise WorkspacePathError("principal attestation seal is invalid")
-    if attestation.platform_family != "windows" or attestation.process_id != os.getpid():
+    if (
+        attestation.platform_family not in {"windows", "linux"}
+        or attestation.process_id != os.getpid()
+    ):
         raise WorkspacePathError("principal attestation is not bound to this process")
 
 
@@ -311,9 +314,10 @@ def stable_principal_owner_binding(attestation: PrincipalAttestation) -> str:
     The attestation remains fresh, issuer-sealed evidence from the current
     process.  Only the stable OS identity fields enter the durable binding;
     process ID, session ID, issuance time, and the mutable display name are
-    deliberately excluded.  The host remains part of the identity so writer
-    custody cannot silently move to another workstation that happens to
-    observe the same principal SID.
+    deliberately excluded.  ``principal_sid`` carries the Windows SID or the
+    Linux numeric-user identity.  The host remains part of the identity so
+    writer custody cannot silently move to another host that happens to
+    observe the same OS principal identifier.
     """
 
     verify_principal_attestation(attestation)
@@ -485,9 +489,42 @@ def _windows_principal_material() -> dict[str, str | int]:
     }
 
 
+def _linux_principal_material() -> dict[str, str | int]:
+    """Read the stable local user and process-session identity from Linux."""
+
+    if _platform_family(None) != "linux" or os.name != "posix":
+        raise WorkspacePathError("Linux principal attestation requires Linux")
+    import pwd
+    import socket
+
+    real_uid = os.getuid()
+    effective_uid = os.geteuid()
+    try:
+        principal_name = pwd.getpwuid(effective_uid).pw_name
+    except KeyError:
+        principal_name = f"uid-{effective_uid}"
+    try:
+        session_id = os.getsid(0)
+    except OSError as exc:
+        raise WorkspacePathError(
+            "Linux process-session identity lookup failed"
+        ) from exc
+    return {
+        "host_name": socket.gethostname(),
+        "principal_name": principal_name,
+        "principal_sid": f"linux-uid:{real_uid}:effective-uid:{effective_uid}",
+        "session_id": session_id,
+        "process_id": os.getpid(),
+    }
+
+
 def _issue_principal_attestation(
     material: Mapping[str, str | int],
+    *,
+    platform_family: str = "windows",
 ) -> PrincipalAttestation:
+    if platform_family not in {"windows", "linux"}:
+        raise WorkspacePathError("principal platform family is unsupported")
     required = {
         "host_name",
         "principal_name",
@@ -508,7 +545,7 @@ def _issue_principal_attestation(
     if int(material["process_id"]) != os.getpid():
         raise WorkspacePathError("principal material is not bound to this process")
     values: dict[str, str | int] = {
-        "platform_family": "windows",
+        "platform_family": platform_family,
         **material,
         "issued_at": _utc_now(),
     }
@@ -518,7 +555,7 @@ def _issue_principal_attestation(
         hashlib.sha256,
     ).hexdigest()
     return PrincipalAttestation(
-        platform_family="windows",
+        platform_family=platform_family,
         host_name=str(values["host_name"]),
         principal_name=str(values["principal_name"]),
         principal_sid=str(values["principal_sid"]),
@@ -531,11 +568,19 @@ def _issue_principal_attestation(
 
 
 def attest_current_principal() -> PrincipalAttestation:
-    """Issue OS-derived identity evidence for the current Windows process."""
+    """Issue OS-derived identity evidence for the current supported process."""
 
-    if _platform_family(None) != "windows" or os.name != "nt":
-        raise WorkspacePathError("principal attestation requires Windows")
-    return _issue_principal_attestation(_windows_principal_material())
+    family = _platform_family(None)
+    if family == "windows" and os.name == "nt":
+        return _issue_principal_attestation(_windows_principal_material())
+    if family == "linux" and os.name == "posix":
+        return _issue_principal_attestation(
+            _linux_principal_material(),
+            platform_family="linux",
+        )
+    raise WorkspacePathError(
+        f"principal attestation requires a native {family} process"
+    )
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Experimental preactivation CLI for the sole RH Mission application facade."""
+"""Experimental CLI for the sole noncanonical RH Mission application facade."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -17,7 +19,11 @@ PACKAGE_ROOT = (
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-from research_core.json_support import loads_strict_json_object  # noqa: E402
+from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.json_support import (  # noqa: E402
+    canonical_json_bytes,
+    loads_strict_json_object,
+)
 from research_core.context_catalog import render_native_context_handle  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
     MISSION_OPERATION_CONTRACT_SHA256,
@@ -35,6 +41,7 @@ from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
     MissionInterfaceError,
 )
+from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.validator import _schema_violations  # noqa: E402
 from research_core.workspace_store import WorkspaceStoreError  # noqa: E402
@@ -46,6 +53,16 @@ MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION = (
     "mathematical_research.mission_host_bridge_request.v1"
 )
+MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.mission_owner_genesis_request.v1"
+)
+MISSION_OWNER_GENESIS_RESULT_SCHEMA_VERSION = (
+    "mathematical_research.mission_owner_genesis_result.v1"
+)
+MISSION_RELEASE_RECORD_SCHEMA_VERSION = "wc.rh_mission_host_release.v1"
+MISSION_RELEASE_RECORD_PATH = REPO_ROOT / ".vector-mosaic-rh-mission-release.json"
+_FULL_GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 _CLI_PROJECTION = deep_thaw(project_cli_operations())
 _CLI_ITEMS_BY_VERB = {
@@ -149,7 +166,7 @@ def _usage_contract() -> dict[str, Any]:
         ),
         "entrypoint": ENTRYPOINT,
         "stability": "experimental",
-        "lifecycle": "preactivation",
+        "lifecycle": "noncanonical_runtime",
         "safe_first_calls": [
             {"label": "usage", "cmd": f"{ENTRYPOINT} usage --format json"},
             {
@@ -160,6 +177,13 @@ def _usage_contract() -> dict[str, Any]:
         "verbs": [
             {"name": "usage", "side_effects": "none"},
             {"name": "capabilities", "side_effects": "none"},
+            {
+                "name": "owner-genesis",
+                "side_effects": (
+                    "create one absent noncanonical Mission workspace from one "
+                    "exact owner request"
+                ),
+            },
             {
                 "name": "host-bridge",
                 "side_effects": (
@@ -182,7 +206,10 @@ def _usage_contract() -> dict[str, Any]:
             {
                 "name": "--workspace-root",
                 "required": "all domain commands",
-                "summary": "Exact existing disposable workspace root.",
+                "summary": (
+                    "Exact existing Mission root; owner-genesis instead requires "
+                    "the selected root to be absent."
+                ),
             },
             {
                 "name": "--project-id",
@@ -211,7 +238,7 @@ def _usage_contract() -> dict[str, Any]:
         "output_formats": ["text", "json"],
         "side_effects": {
             "writes_repo": False,
-            "writes_paths": ["caller-selected admitted disposable workspace only"],
+            "writes_paths": ["caller-selected owner-authorized Mission workspace only"],
             "network_access": "none",
             "canonical_effect": "none",
             "public_effect": "none",
@@ -219,7 +246,8 @@ def _usage_contract() -> dict[str, Any]:
             "supports_dry_run": True,
         },
         "restrictions": {
-            "real_mission_activation": False,
+            "real_mission_activation": True,
+            "real_mission_genesis_route": "owner-genesis",
             "disposable_initialization": False,
             "caller_supplied_actor_lease_seal_or_cas_path": False,
             "caller_supplied_identity_state_clock_hash_or_custody_fact": False,
@@ -338,7 +366,7 @@ class _ArgumentParser(argparse.ArgumentParser):
 def _parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(
         prog=ENTRYPOINT,
-        description="Experimental disposable RH Mission facade.",
+        description="Experimental noncanonical RH Mission facade.",
     )
     subparsers = parser.add_subparsers(
         dest="verb",
@@ -347,6 +375,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     subparsers.add_parser("usage")
     subparsers.add_parser("capabilities")
+    genesis = subparsers.add_parser("owner-genesis")
+    genesis.add_argument("--request", required=True)
     bridge = subparsers.add_parser("host-bridge")
     bridge.add_argument("--request", required=True)
     for item in _CLI_PROJECTION["verbs"]:
@@ -413,7 +443,7 @@ def _emit(payload: Mapping[str, Any], output_format: str) -> None:
         return
     if payload.get("schema_version") == "tool_usage.v1":
         print(f"{TOOL_ID}: {payload['purpose']}")
-        print("stability: experimental; lifecycle: preactivation")
+        print("stability: experimental; lifecycle: noncanonical_runtime")
         print("verbs: " + ", ".join(item["name"] for item in payload["verbs"]))
         print(f"safe first call: {ENTRYPOINT} usage --format json")
         return
@@ -449,6 +479,160 @@ def _require_closed_mapping(
             f"{location} has the wrong closed shape.",
         )
     return value
+
+
+def _require_exact_text(value: Any, *, location: str) -> str:
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise ValueError(f"{location} must be exact non-empty text")
+    return value
+
+
+def _read_owner_release_commit() -> str:
+    raw = _read_bounded_file(
+        str(MISSION_RELEASE_RECORD_PATH),
+        max_bytes=256 * 1024,
+        label="RH Mission release record",
+    )
+    try:
+        record = loads_strict_json_object(raw)
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise ValueError(f"RH Mission release record is invalid: {exc}") from exc
+    if record.get("schema_version") != MISSION_RELEASE_RECORD_SCHEMA_VERSION:
+        raise ValueError("RH Mission release record schema is not current")
+    release_sha = _require_exact_text(
+        record.get("release_sha"), location="release_record.release_sha"
+    )
+    if _FULL_GIT_COMMIT.fullmatch(release_sha) is None:
+        raise ValueError("release_record.release_sha must be one lowercase Git commit")
+    return release_sha
+
+
+def _run_owner_genesis(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    request = _read_request(arguments.request)
+    if set(request) != {"schema_version", "binding", "mission_bundle"}:
+        raise ValueError("owner genesis request has the wrong closed shape")
+    if request["schema_version"] != MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION:
+        raise ValueError("owner genesis request schema is not current")
+    binding = request["binding"]
+    binding_keys = {
+        "project_id",
+        "mission_id",
+        "workspace_root",
+        "source_commit",
+        "canonical_state_sha256",
+        "mission_bundle_sha256",
+        "authority_source_ref",
+        "owner_command_id",
+    }
+    if not isinstance(binding, Mapping) or set(binding) != binding_keys:
+        raise ValueError("owner genesis binding has the wrong closed shape")
+    exact_binding = {
+        key: _require_exact_text(binding[key], location=f"binding.{key}")
+        for key in sorted(binding_keys)
+    }
+    if exact_binding["project_id"] != project_id or exact_binding["mission_id"] != mission_id:
+        raise ValueError("owner genesis binding differs from project/Mission selectors")
+    requested_root = Path(exact_binding["workspace_root"])
+    selected_root = Path(workspace_root)
+    if not requested_root.is_absolute() or not selected_root.is_absolute():
+        raise ValueError("owner genesis workspace root must be absolute")
+    if requested_root.resolve() != selected_root.resolve():
+        raise ValueError("owner genesis binding differs from the workspace selector")
+    if _FULL_GIT_COMMIT.fullmatch(exact_binding["source_commit"]) is None:
+        raise ValueError("binding.source_commit must be one lowercase Git commit")
+    for key in ("canonical_state_sha256", "mission_bundle_sha256"):
+        if _SHA256.fullmatch(exact_binding[key]) is None:
+            raise ValueError(f"binding.{key} must be one lowercase SHA-256")
+    if _read_owner_release_commit() != exact_binding["source_commit"]:
+        raise ValueError("owner genesis source commit differs from the installed release")
+
+    canonical = load_canonical_snapshot(REPO_ROOT)
+    if not canonical.ok or canonical.value is None:
+        message = canonical.failure.message if canonical.failure is not None else "unknown failure"
+        raise ValueError(f"canonical RH state could not be loaded: {message}")
+    snapshot = canonical.value
+    if snapshot.raw_sha256 != exact_binding["canonical_state_sha256"]:
+        raise ValueError("owner genesis canonical state digest differs from the release")
+
+    validated = validate_mission_bundle(request["mission_bundle"])
+    if not validated.ok or validated.value is None:
+        message = validated.failure.message if validated.failure is not None else "unknown failure"
+        raise ValueError(f"owner Mission bundle is invalid: {message}")
+    mission_bundle = validated.value
+    if mission_bundle.digest_sha256 != exact_binding["mission_bundle_sha256"]:
+        raise ValueError("owner genesis Mission bundle digest is invalid")
+    if mission_bundle.document["project_id"] != project_id:
+        raise ValueError("owner Mission bundle project differs from the selector")
+    missions = [
+        item for item in mission_bundle.document["missions"] if item["mission_id"] == mission_id
+    ]
+    if len(missions) != 1:
+        raise ValueError("owner Mission bundle does not contain the selected Mission exactly once")
+    authority_sources = [
+        item["authority_source_ref"]
+        for item in mission_bundle.document["authorizations"]
+        if item["mode"] == "owner_root"
+    ]
+    if authority_sources != [exact_binding["authority_source_ref"]]:
+        raise ValueError("owner genesis authority source differs from the Mission bundle")
+    current_strategies = [
+        item
+        for item in mission_bundle.document["strategies"]
+        if item["mission_id"] == mission_id and item["is_current"] is True
+    ]
+    if (
+        len(current_strategies) != 1
+        or current_strategies[0]["decision_capsule"]["branch_fingerprint_sha256"]
+        != snapshot.normalized_digest
+    ):
+        raise ValueError("owner Mission Strategy is not bound to the current canonical RH state")
+
+    expected_command_id = "owner-genesis:" + hashlib.sha256(
+        canonical_json_bytes(
+            {
+                "project_id": project_id,
+                "mission_id": mission_id,
+                "workspace_root": str(selected_root.resolve()),
+                "source_commit": exact_binding["source_commit"],
+                "canonical_state_sha256": snapshot.raw_sha256,
+                "mission_bundle_sha256": mission_bundle.digest_sha256,
+                "authority_source_ref": exact_binding["authority_source_ref"],
+            }
+        )
+    ).hexdigest()
+    if exact_binding["owner_command_id"] != expected_command_id:
+        raise ValueError("owner genesis command identity is not the deterministic owner binding")
+
+    interface = MissionInterface.initialize_from_owner(
+        selected_root,
+        project_id=project_id,
+        mission_id=mission_id,
+        canonical_snapshot=snapshot,
+        mission_bundle=mission_bundle,
+        authority_source_ref=exact_binding["authority_source_ref"],
+        owner_command_id=expected_command_id,
+    )
+    return {
+        "schema_version": MISSION_OWNER_GENESIS_RESULT_SCHEMA_VERSION,
+        "status": "initialized",
+        "project_id": project_id,
+        "mission_id": mission_id,
+        "workspace_root": str(interface.workspace_root),
+        "source_commit": exact_binding["source_commit"],
+        "canonical_state_sha256": snapshot.raw_sha256,
+        "canonical_state_normalized_sha256": snapshot.normalized_digest,
+        "mission_bundle_sha256": mission_bundle.digest_sha256,
+        "owner_command_id": expected_command_id,
+        "expected_state": dict(interface.expected_state()),
+        "provider_effect": "none",
+        "canonical_effect": "none",
+        "public_effect": "none",
+        "mathematical_effect": "none",
+    }
 
 
 def _require_host_text(value: Any, *, location: str) -> str:
@@ -570,12 +754,12 @@ def _current_epoch_binding(interface: Any) -> Mapping[str, Any]:
     disposition = document.get("opening_disposition")
     if disposition == "initial":
         role = "predecessor"
-    elif disposition == "undecided":
+    elif disposition in {"adopt", "revise"}:
         role = "fresh_successor"
     else:
         raise MissionInterfaceError(
             "mission_host_bridge_binding_mismatch",
-            "The open executive epoch has an unsupported opening disposition.",
+            "The open executive epoch has no supported semantic authority.",
         )
     return {
         "role": role,
@@ -940,11 +1124,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             _emit(payload, output_format)
             return 0
-        data = (
-            _run_host_bridge(arguments, options)
-            if verb == "host-bridge"
-            else _run_domain_command(arguments, options)
-        )
+        if verb == "owner-genesis":
+            data = _run_owner_genesis(arguments, options)
+        elif verb == "host-bridge":
+            data = _run_host_bridge(arguments, options)
+        else:
+            data = _run_domain_command(arguments, options)
         payload = _result(
             status="ok",
             verb=verb,
@@ -957,10 +1142,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = _result(
             status="error",
             verb=verb,
-            summary="Mission interface command is blocked before activation.",
+            summary="Mission interface command is blocked by its owner contract.",
             data={
                 "stability": "experimental",
-                "activation_state": "preactivation_only",
+                "activation_state": "owner_genesis_and_noncanonical_runtime",
                 "canonical_effect": "none",
                 "mathematical_effect": "none",
             },
