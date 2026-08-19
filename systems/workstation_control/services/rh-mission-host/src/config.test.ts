@@ -9,22 +9,25 @@ import { fileURLToPath } from 'node:url'
 
 import {
   PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA,
+  PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA,
   acquireRuntimeLock,
   qualificationIdForRelease,
   readMissionHostConfig,
   readMissionHostConfigFromEnvironment,
   sha256CanonicalJson,
   verifyCompatiblePredecessorRelease,
+  verifyCompatibleReleaseTransition,
   verifyPinnedRelease,
   type MissionHostPathOverrides,
 } from './config.js'
 import {
+  HOST_STATE_SCHEMA_VERSION,
   JsonMissionHostStateStore,
-  LEGACY_HOST_STATE_SCHEMA_VERSION,
 } from './mission-host.js'
 
 const RELEASE_SHA = 'a'.repeat(40)
-const PREDECESSOR_RELEASE_SHA = PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA
+const PREDECESSOR_RELEASE_SHA = PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA
+const HISTORICAL_PREDECESSOR_RELEASE_SHA = PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA
 const CONTRACT_SHA = 'b'.repeat(64)
 const OBJECTIVE =
   'Advance the current Riemann Hypothesis frontier by selecting the highest-value mathematically credible route, obtaining exactly one constructive and one hostile independent native analysis, preserving and interpreting both, synthesizing the resulting Strategy, and committing a truthful Continuation Checkpoint.'
@@ -382,6 +385,7 @@ test('compatible predecessor verification accepts only an exact immutable semant
   const built = fixture()
   const config = readMissionHostConfig('mission.rh', built.overrides)
   predecessorSibling(built, PREDECESSOR_RELEASE_SHA)
+  predecessorSibling(built, HISTORICAL_PREDECESSOR_RELEASE_SHA)
 
   const verified = verifyCompatiblePredecessorRelease(config, PREDECESSOR_RELEASE_SHA)
   assert.deepEqual(verified, {
@@ -394,6 +398,16 @@ test('compatible predecessor verification accepts only an exact immutable semant
     verifyCompatiblePredecessorRelease(config, PREDECESSOR_RELEASE_SHA).compatibilityDigest,
     verified.compatibilityDigest,
   )
+  const retained = verifyCompatibleReleaseTransition(
+    config,
+    HISTORICAL_PREDECESSOR_RELEASE_SHA,
+    PREDECESSOR_RELEASE_SHA,
+  )
+  assert.deepEqual(retained, {
+    fromReleaseSha: HISTORICAL_PREDECESSOR_RELEASE_SHA,
+    toReleaseSha: PREDECESSOR_RELEASE_SHA,
+    compatibilityDigest: retained.compatibilityDigest,
+  })
 
   const codexFixture = fixture()
   const codexConfig = readMissionHostConfig('mission.rh', codexFixture.overrides)
@@ -443,57 +457,250 @@ test('compatible predecessor verification accepts only an exact immutable semant
     /cognitive execution policy differs/,
   )
 
-  assert.throws(() => verifyCompatiblePredecessorRelease(config, RELEASE_SHA), /distinct immutable release sibling/)
-  assert.throws(() => verifyCompatiblePredecessorRelease(config, 'not-a-sha'), /distinct immutable release sibling/)
+  assert.throws(() => verifyCompatiblePredecessorRelease(config, RELEASE_SHA), /supported immutable recovery edge/)
+  assert.throws(() => verifyCompatiblePredecessorRelease(config, 'not-a-sha'), /supported immutable recovery edge/)
+  assert.throws(
+    () => verifyCompatiblePredecessorRelease(config, HISTORICAL_PREDECESSOR_RELEASE_SHA),
+    /not one supported immutable recovery edge/,
+  )
   const missingFixture = fixture()
   const missingConfig = readMissionHostConfig('mission.rh', missingFixture.overrides)
   assert.throws(
     () => verifyCompatiblePredecessorRelease(missingConfig, PREDECESSOR_RELEASE_SHA),
-    /predecessor release root does not exist/,
+    /compatible release root does not exist/,
   )
 })
 
-test('JSON state store accepts only the compatible attributable v1 predecessor source', async () => {
+test('JSON state store accepts only the exact attributable c11 predecessor lineage', async () => {
   const built = fixture()
   const config = readMissionHostConfig('mission.rh', built.overrides)
   predecessorSibling(built, PREDECESSOR_RELEASE_SHA)
+  predecessorSibling(built, HISTORICAL_PREDECESSOR_RELEASE_SHA)
+  const retained = verifyCompatibleReleaseTransition(
+    config,
+    HISTORICAL_PREDECESSOR_RELEASE_SHA,
+    PREDECESSOR_RELEASE_SHA,
+  )
   fs.mkdirSync(path.dirname(config.statePath), { recursive: true })
-  const v1 = {
-    schemaVersion: LEGACY_HOST_STATE_SCHEMA_VERSION,
+  const v2 = {
+    schemaVersion: HOST_STATE_SCHEMA_VERSION,
     releaseSha: PREDECESSOR_RELEASE_SHA,
     projectId: config.projectId,
     missionId: config.missionId,
-    qualificationId: qualificationIdForRelease(config.missionId, PREDECESSOR_RELEASE_SHA),
+    qualificationId: qualificationIdForRelease(config.missionId, HISTORICAL_PREDECESSOR_RELEASE_SHA),
     activeEpoch: null,
-    continuity: null,
+    continuity: {
+      kind: 'failed_epoch',
+      handle: 'failed:thread.c11-successor',
+      disposition: null,
+      epochThreadId: 'thread.c11-successor',
+    },
     completedEpochReceipts: [],
+    releaseTransitions: [
+      {
+        fromReleaseSha: HISTORICAL_PREDECESSOR_RELEASE_SHA,
+        toReleaseSha: PREDECESSOR_RELEASE_SHA,
+        sourceActiveEpochThreadId: 'thread.d51',
+        reconciledContinuity: { kind: 'failed_epoch', handle: 'failed:thread.d51' },
+        compatibilityDigest: retained.compatibilityDigest,
+        transitionedAt: '2026-08-19T00:00:00Z',
+      },
+    ],
     updatedAt: '2026-08-19T00:00:00Z',
   }
-  fs.writeFileSync(config.statePath, JSON.stringify(v1))
+  fs.writeFileSync(config.statePath, JSON.stringify(v2))
   const loaded = await new JsonMissionHostStateStore(config).load()
-  assert.equal(loaded.schemaVersion, LEGACY_HOST_STATE_SCHEMA_VERSION)
+  assert.equal(loaded.schemaVersion, HOST_STATE_SCHEMA_VERSION)
   assert.equal(loaded.releaseSha, PREDECESSOR_RELEASE_SHA)
 
+  const directActive = {
+    role: 'fresh_successor',
+    phase: 'registered',
+    threadId: 'thread.c11-successor',
+    rootTurnId: 'turn.c11-successor',
+    sessionId: 'thread.c11-successor',
+    appServerPid: 1001,
+    objective: `${config.objective}\nFresh-successor duty: reconstruct the durable frontier and independently adopt, revise, or stop.`,
+    tokenBudget: config.tokenBudget,
+    wallClockMs: config.wallClockMs,
+    maxConcurrentSubagents: config.maxConcurrentSubagents,
+    workspaceRoot: path.join(config.goalsRoot, 'epoch-c11-successor'),
+    predecessorCheckpointHandle: 'failed:thread.d51',
+    openingDisposition: 'adopt',
+    executiveEpochHandle: `ctxh1/evidence/epoch.thread.c11-successor/1/${'e'.repeat(64)}`,
+    executiveEpochId: 'epoch.thread.c11-successor',
+    operational: {
+      nativeChildren: [],
+      strategyHandle: null,
+      strategyEventOrdinal: null,
+      checkpointIntent: null,
+      checkpointHandle: null,
+      checkpointDisposition: null,
+      checkpointEventOrdinal: null,
+    },
+  }
+  const activeV2 = {
+    ...v2,
+    activeEpoch: directActive,
+    continuity: {
+      kind: 'failed_epoch',
+      handle: 'failed:thread.d51',
+      disposition: null,
+      epochThreadId: 'thread.d51',
+    },
+  }
+  fs.writeFileSync(config.statePath, JSON.stringify(activeV2))
+  await new JsonMissionHostStateStore(config).load()
   fs.writeFileSync(
     config.statePath,
-    JSON.stringify({ ...v1, qualificationId: 'qualification.rh-mission.unrelated' }),
+    JSON.stringify({
+      ...activeV2,
+      activeEpoch: {
+        ...directActive,
+        role: 'predecessor',
+        objective: config.objective,
+        predecessorCheckpointHandle: null,
+        openingDisposition: 'initial',
+      },
+    }),
   )
   await assert.rejects(
     () => new JsonMissionHostStateStore(config).load(),
-    /not one attributable provisional predecessor/,
+    /not the direct recovery successor/,
+  )
+  fs.writeFileSync(
+    config.statePath,
+    JSON.stringify({
+      ...activeV2,
+      activeEpoch: { ...directActive, predecessorCheckpointHandle: 'failed:wrong' },
+    }),
+  )
+  await assert.rejects(
+    () => new JsonMissionHostStateStore(config).load(),
+    /not the direct recovery successor/,
+  )
+
+  fs.writeFileSync(
+    config.statePath,
+    JSON.stringify({ ...v2, qualificationId: 'qualification.rh-mission.unrelated' }),
+  )
+  await assert.rejects(
+    () => new JsonMissionHostStateStore(config).load(),
+    /preserved release lineage/,
   )
 
   fs.writeFileSync(
     config.statePath,
     JSON.stringify({
-      ...v1,
+      ...v2,
       releaseSha: RELEASE_SHA,
       qualificationId: config.qualificationId,
     }),
   )
   await assert.rejects(
     () => new JsonMissionHostStateStore(config).load(),
-    /not one attributable provisional predecessor/,
+    /preserved release lineage/,
+  )
+
+  for (const invalidTransitions of [
+    [{ ...v2.releaseTransitions[0], compatibilityDigest: '0'.repeat(64) }],
+    [
+      { ...v2.releaseTransitions[0], fromReleaseSha: PREDECESSOR_RELEASE_SHA },
+    ],
+    [...v2.releaseTransitions, v2.releaseTransitions[0], v2.releaseTransitions[0]],
+  ]) {
+    fs.writeFileSync(
+      config.statePath,
+      JSON.stringify({ ...v2, releaseTransitions: invalidTransitions }),
+    )
+    await assert.rejects(() => new JsonMissionHostStateStore(config).load())
+  }
+
+  const latest = verifyCompatiblePredecessorRelease(config, PREDECESSOR_RELEASE_SHA)
+  const twoEdge = {
+    ...v2,
+    releaseSha: RELEASE_SHA,
+    continuity: {
+      kind: 'failed_epoch',
+      handle: 'failed:thread.c11-successor',
+      disposition: null,
+      epochThreadId: 'thread.c11-successor',
+    },
+    releaseTransitions: [
+      v2.releaseTransitions[0],
+      {
+        fromReleaseSha: PREDECESSOR_RELEASE_SHA,
+        toReleaseSha: RELEASE_SHA,
+        sourceActiveEpochThreadId: 'thread.c11-successor',
+        reconciledContinuity: {
+          kind: 'failed_epoch',
+          handle: 'failed:thread.c11-successor',
+        },
+        compatibilityDigest: latest.compatibilityDigest,
+        transitionedAt: '2026-08-19T01:00:00Z',
+      },
+    ],
+  }
+  fs.writeFileSync(config.statePath, JSON.stringify(twoEdge))
+  await new JsonMissionHostStateStore(config).load()
+  for (const invalidTransitions of [
+    [...twoEdge.releaseTransitions].reverse(),
+    [
+      twoEdge.releaseTransitions[0],
+      { ...twoEdge.releaseTransitions[1], compatibilityDigest: '0'.repeat(64) },
+    ],
+    [...twoEdge.releaseTransitions, twoEdge.releaseTransitions[1]],
+  ]) {
+    fs.writeFileSync(
+      config.statePath,
+      JSON.stringify({ ...twoEdge, releaseTransitions: invalidTransitions }),
+    )
+    await assert.rejects(() => new JsonMissionHostStateStore(config).load())
+  }
+
+  const wrongReceipt = {
+    role: 'fresh_successor',
+    threadId: 'thread.replacement',
+    rootTurnId: 'turn.replacement',
+    sessionId: 'thread.replacement',
+    appServerPid: 1002,
+    openingDisposition: 'stop',
+    predecessorCheckpointHandle: 'failed:wrong',
+    executiveEpochHandle: 'executive:thread.replacement',
+    workspaceRoot: path.join(config.goalsRoot, 'epoch-replacement'),
+    workspaceRealPath: path.join(config.goalsRoot, 'epoch-replacement'),
+    goalsRootRealPath: config.goalsRoot,
+    modelAttestation: {
+      rootThreadId: 'thread.replacement',
+      cognitivePolicyId: config.cognitivePolicyId,
+      policyCanonicalSha256: config.policyCanonicalSha256,
+    },
+    nativeDelegationCount: 0,
+    nativeMaterialObservationCount: 0,
+    nativeChildren: [],
+    strategyHandle: null,
+    strategyEventOrdinal: null,
+    checkpointHandle: null,
+    checkpointEventOrdinal: null,
+    ownerContinuityHandle: 'executive:thread.replacement',
+    disposition: 'stop',
+  }
+  fs.writeFileSync(
+    config.statePath,
+    JSON.stringify({
+      ...twoEdge,
+      continuity: {
+        kind: 'executive_epoch',
+        handle: wrongReceipt.ownerContinuityHandle,
+        disposition: 'stop',
+        epochThreadId: wrongReceipt.threadId,
+      },
+      completedEpochReceipts: [wrongReceipt],
+    }),
+  )
+  await assert.rejects(
+    () => new JsonMissionHostStateStore(config).load(),
+    /not the one replacement/,
   )
 })
 

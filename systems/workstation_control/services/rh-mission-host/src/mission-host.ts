@@ -18,8 +18,10 @@ import type {
 
 import {
   PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA,
+  PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA,
   qualificationIdForRelease,
   verifyCompatiblePredecessorRelease,
+  verifyCompatibleReleaseTransition,
   type CompatiblePredecessorRelease,
   type MissionHostConfig,
 } from './config.js'
@@ -598,6 +600,8 @@ function assertReleaseTransition(
   value: unknown,
   config: MissionHostConfig,
   verifyFilesystemCompatibility: boolean,
+  expectedFromReleaseSha: string,
+  expectedToReleaseSha: string,
 ): asserts value is ReleaseTransition {
   if (
     !isRecord(value) ||
@@ -612,7 +616,8 @@ function assertReleaseTransition(
     typeof value.fromReleaseSha !== 'string' ||
     !/^[0-9a-f]{40}$/.test(value.fromReleaseSha) ||
     value.fromReleaseSha === value.toReleaseSha ||
-    value.toReleaseSha !== config.releaseSha ||
+    value.fromReleaseSha !== expectedFromReleaseSha ||
+    value.toReleaseSha !== expectedToReleaseSha ||
     (value.sourceActiveEpochThreadId !== null &&
       (typeof value.sourceActiveEpochThreadId !== 'string' || !value.sourceActiveEpochThreadId)) ||
     typeof value.compatibilityDigest !== 'string' ||
@@ -633,11 +638,12 @@ function assertReleaseTransition(
       throw new Error('RH Mission Host release transition continuity provenance is invalid')
     }
   }
-  if (value.fromReleaseSha !== PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA) {
-    throw new Error('RH Mission Host release transition does not name the one supported v1 predecessor')
-  }
   if (verifyFilesystemCompatibility) {
-    const verified = verifyCompatiblePredecessorRelease(config, value.fromReleaseSha)
+    const verified = verifyCompatibleReleaseTransition(
+      config,
+      value.fromReleaseSha,
+      value.toReleaseSha,
+    )
     if (
       verified.toReleaseSha !== value.toReleaseSha ||
       verified.compatibilityDigest !== value.compatibilityDigest
@@ -699,7 +705,7 @@ function assertMissionHostState(
     if (
       typeof value.releaseSha !== 'string' ||
       value.releaseSha !== PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA ||
-      value.releaseSha === config.releaseSha ||
+      config.releaseSha !== PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA ||
       value.qualificationId !== qualificationIdForRelease(config.missionId, value.releaseSha)
     ) {
       throw new Error('RH Mission Host v1 state is not one attributable provisional predecessor')
@@ -708,21 +714,53 @@ function assertMissionHostState(
       verifyCompatiblePredecessorRelease(config, value.releaseSha)
     }
   } else {
-    if (value.releaseSha !== config.releaseSha || !Array.isArray(value.releaseTransitions)) {
+    if (
+      ![config.releaseSha, PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA].includes(String(value.releaseSha)) ||
+      !Array.isArray(value.releaseTransitions)
+    ) {
       throw new Error('RH Mission Host v2 state differs from the active release identity')
     }
-    if (value.releaseTransitions.length > 1) {
+    if (value.releaseTransitions.length > 2) {
       throw new Error('RH Mission Host v2 state contains an unsupported release-transition chain')
     }
     if (value.releaseTransitions.length === 0) {
-      if (value.qualificationId !== config.qualificationId) {
+      if (value.releaseSha !== config.releaseSha || value.qualificationId !== config.qualificationId) {
         throw new Error('RH Mission Host v2 state qualification differs from its active release')
       }
     } else {
-      const transition = value.releaseTransitions[0]
-      assertReleaseTransition(transition, config, verifyFilesystemCompatibility)
-      if (value.qualificationId !== qualificationIdForRelease(config.missionId, transition.fromReleaseSha)) {
+      const firstTransition = value.releaseTransitions[0]
+      assertReleaseTransition(
+        firstTransition,
+        config,
+        verifyFilesystemCompatibility,
+        PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA,
+        PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA,
+      )
+      if (
+        value.qualificationId !==
+        qualificationIdForRelease(config.missionId, PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA)
+      ) {
         throw new Error('RH Mission Host v2 state qualification differs from its preserved release lineage')
+      }
+      if (value.releaseTransitions.length === 1) {
+        if (value.releaseSha !== PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA) {
+          throw new Error('RH Mission Host v2 one-edge lineage does not end at the pinned c11 release')
+        }
+      } else {
+        const secondTransition = value.releaseTransitions[1]
+        assertReleaseTransition(
+          secondTransition,
+          config,
+          verifyFilesystemCompatibility,
+          PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA,
+          config.releaseSha,
+        )
+        if (
+          config.releaseSha === PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA ||
+          value.releaseSha !== config.releaseSha
+        ) {
+          throw new Error('RH Mission Host v2 two-edge lineage does not end at the active repair release')
+        }
       }
     }
   }
@@ -741,6 +779,73 @@ function assertMissionHostState(
     value.completedEpochReceipts.length
   ) {
     throw new Error('RH Mission Host completed epoch receipt identities are duplicated')
+  }
+  const validatedTransitions = current
+    ? (value.releaseTransitions as unknown as ReleaseTransition[])
+    : []
+
+  if (
+    current &&
+    value.releaseSha === PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA &&
+    config.releaseSha !== PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA
+  ) {
+    const firstFailed = validatedTransitions[0]?.reconciledContinuity
+    if (
+      validatedTransitions.length !== 1 ||
+      firstFailed?.kind !== 'failed_epoch' ||
+      value.completedEpochReceipts.length !== 0 ||
+      value.continuity?.kind !== 'failed_epoch'
+    ) {
+      throw new Error('RH Mission Host provisional c11 state is not the one direct failed-successor lineage')
+    }
+    if (value.activeEpoch !== null) {
+      if (
+        value.activeEpoch.role !== 'fresh_successor' ||
+        value.activeEpoch.predecessorCheckpointHandle !== firstFailed.handle ||
+        value.continuity.handle !== firstFailed.handle
+      ) {
+        throw new Error('RH Mission Host provisional c11 active epoch is not the direct recovery successor')
+      }
+    } else if (value.continuity.handle === firstFailed.handle) {
+      throw new Error('RH Mission Host provisional c11 state has no reconciled failed successor')
+    }
+  }
+
+  if (current && validatedTransitions.length === 2) {
+    const latestFailed = validatedTransitions[1]?.reconciledContinuity
+    if (
+      latestFailed?.kind !== 'failed_epoch' ||
+      validatedTransitions[0]?.reconciledContinuity?.kind !== 'failed_epoch' ||
+      value.completedEpochReceipts.length > 1 ||
+      value.continuity === null
+    ) {
+      throw new Error('RH Mission Host two-edge recovery lineage is not one failed direct successor')
+    }
+    if (value.activeEpoch !== null) {
+      if (
+        value.completedEpochReceipts.length !== 0 ||
+        value.activeEpoch.role !== 'fresh_successor' ||
+        value.activeEpoch.predecessorCheckpointHandle !== latestFailed.handle ||
+        value.continuity.kind !== 'failed_epoch' ||
+        value.continuity.handle !== latestFailed.handle
+      ) {
+        throw new Error('RH Mission Host replacement active epoch is not bound to the latest failed transition')
+      }
+    } else if (value.completedEpochReceipts.length === 0) {
+      if (value.continuity.kind !== 'failed_epoch' || value.continuity.handle !== latestFailed.handle) {
+        throw new Error('RH Mission Host replacement entitlement lost the latest failed continuity')
+      }
+    } else {
+      const replacement = value.completedEpochReceipts[0]
+      if (
+        replacement?.role !== 'fresh_successor' ||
+        replacement.predecessorCheckpointHandle !== latestFailed.handle ||
+        value.continuity.handle !== replacement.ownerContinuityHandle ||
+        value.continuity.epochThreadId !== replacement.threadId
+      ) {
+        throw new Error('RH Mission Host latest recovery successor receipt is not the one replacement')
+      }
+    }
   }
 }
 
@@ -1034,8 +1139,16 @@ export class MissionHost {
     reconstruction: JsonObject,
   ): Promise<void> {
     const state = this.requireState()
+    const priorTransitions = state.releaseTransitions ?? []
+    const supportedProvisionalState =
+      (state.schemaVersion === LEGACY_HOST_STATE_SCHEMA_VERSION &&
+        state.releaseSha === PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA &&
+        priorTransitions.length === 0) ||
+      (state.schemaVersion === HOST_STATE_SCHEMA_VERSION &&
+        state.releaseSha === PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA &&
+        priorTransitions.length === 1)
     if (
-      state.schemaVersion !== LEGACY_HOST_STATE_SCHEMA_VERSION ||
+      !supportedProvisionalState ||
       state.releaseSha !== compatibility.fromReleaseSha ||
       compatibility.toReleaseSha !== this.config.releaseSha ||
       state.activeEpoch !== null
@@ -1059,6 +1172,7 @@ export class MissionHost {
       schemaVersion: HOST_STATE_SCHEMA_VERSION,
       releaseSha: compatibility.toReleaseSha,
       releaseTransitions: [
+        ...priorTransitions,
         {
           fromReleaseSha: compatibility.fromReleaseSha,
           toReleaseSha: compatibility.toReleaseSha,
@@ -1076,7 +1190,7 @@ export class MissionHost {
 
   private recoverySuccessorReceipt(): CompletedEpochReceipt | null {
     const state = this.requireState()
-    const transition = state.releaseTransitions?.[0]
+    const transition = state.releaseTransitions?.at(-1)
     const failed = transition?.reconciledContinuity
     if (!failed || failed.kind !== 'failed_epoch') {
       return null
@@ -2185,7 +2299,7 @@ export class MissionHost {
   async run(signal?: AbortSignal): Promise<MissionHostRunResult> {
     this.state = await this.stateStore.load()
     const provisionalCompatibility =
-      this.state.schemaVersion === LEGACY_HOST_STATE_SCHEMA_VERSION
+      this.state.releaseSha !== this.config.releaseSha
         ? this.verifyReleaseCompatibility(this.config, this.state.releaseSha)
         : null
     const sourceActiveEpochThreadId = provisionalCompatibility
@@ -2208,6 +2322,14 @@ export class MissionHost {
       return completedReceiptCount === this.config.maxCompletedEpochs
     }
     const atLimitAtStart = atCompletedEpochLimit()
+    const recoveryReceiptAtStart = this.recoverySuccessorReceipt()
+    if (this.requireState().releaseTransitions?.length === 2 && recoveryReceiptAtStart) {
+      return {
+        status: 'recovery_successor_boundary',
+        completedEpochs,
+        finalContinuity: this.requireState().continuity,
+      }
+    }
     if (
       this.requireState().continuity?.kind === 'executive_epoch' &&
       this.requireState().continuity?.disposition === 'stop'
@@ -2218,7 +2340,7 @@ export class MissionHost {
         finalContinuity: this.requireState().continuity,
       }
     }
-    if (this.recoverySuccessorReceipt()) {
+    if (recoveryReceiptAtStart) {
       return {
         status: 'recovery_successor_boundary',
         completedEpochs,
@@ -2255,10 +2377,14 @@ export class MissionHost {
       )
       this.assertReconstructionConsistent(reconstruction)
       const atLimitAfterEpoch = atCompletedEpochLimit()
+      const recoveryReceiptAfterEpoch = this.recoverySuccessorReceipt()
+      if (this.requireState().releaseTransitions?.length === 2 && recoveryReceiptAfterEpoch) {
+        return { status: 'recovery_successor_boundary', completedEpochs, finalContinuity: continuity }
+      }
       if (role === 'fresh_successor' && continuity.disposition === 'stop') {
         return { status: 'stopped_by_successor', completedEpochs, finalContinuity: continuity }
       }
-      if (this.recoverySuccessorReceipt()) {
+      if (recoveryReceiptAfterEpoch) {
         return { status: 'recovery_successor_boundary', completedEpochs, finalContinuity: continuity }
       }
       if (atLimitAfterEpoch) {

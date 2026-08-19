@@ -71,6 +71,7 @@ type FakeBehavior = {
     { model?: string; modelProvider?: string; reasoningEffort?: string }
   >
   resumeThreadOverridesByThreadId?: Record<string, Record<string, unknown>>
+  rejectArchivedResume?: boolean
   readOnlyRoots?: readonly string[]
   readOnlyRootReadProbeExitCode?: number
   readOnlyRootReadProbeError?: Error
@@ -107,6 +108,7 @@ type FakeDescendant = {
   turnStatus: 'inProgress' | 'completed' | 'interrupted' | 'failed' | null
   archived: boolean
   persisted: boolean
+  stateDbVisible: boolean
   loaded: boolean
 }
 
@@ -998,6 +1000,8 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
       cwd: this.fakeWorkspaceRoot,
       threadSource: 'subagent',
       ephemeral: false,
+      modelProvider: 'openai',
+      cliVersion: '0.144.1',
       source: {
         subAgent: {
           thread_spawn: {
@@ -1058,8 +1062,30 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
       turnStatus: 'inProgress',
       archived: false,
       persisted: true,
+      stateDbVisible: true,
       loaded: true,
     })
+  }
+
+  loadNativeDescendantBeforeStateDbRelation(thread: any, turnId: string, persisted = false): void {
+    this.descendants.set(thread.id, {
+      thread,
+      turnId,
+      turnStatus: 'inProgress',
+      archived: false,
+      persisted,
+      stateDbVisible: false,
+      loaded: true,
+    })
+  }
+
+  exposeNativeDescendantStateDbRelation(threadId: string): void {
+    const descendant = this.descendants.get(threadId)
+    if (!descendant) {
+      throw new Error('fake native descendant is unavailable for state-DB relation materialization')
+    }
+    descendant.persisted = true
+    descendant.stateDbVisible = true
   }
 
   persistArchivedNativeDescendant(thread: any): void {
@@ -1069,6 +1095,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
       turnStatus: 'completed',
       archived: true,
       persisted: true,
+      stateDbVisible: true,
       loaded: false,
     })
   }
@@ -1180,7 +1207,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
             result: {
               data: [...this.descendants.values()]
                 .filter(
-                  (descendant) => descendant.persisted && descendant.archived === params.archived,
+                  (descendant) => descendant.stateDbVisible && descendant.archived === params.archived,
                 )
                 // Pinned app-server v0.144.1 reconstructs stored Threads with
                 // sessionId equal to that stored thread's own id and omits the
@@ -1307,13 +1334,19 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
       case 'thread/resume': {
         assert.deepEqual(Object.keys(params).sort(), ['excludeTurns', 'threadId'])
         assert.equal(params.excludeTurns, true)
+        const descendant = this.descendants.get(params.threadId)
+        if (
+          this.behavior.rejectArchivedResume &&
+          ((params.threadId === 'thread.gate-a' && this.rootArchived) || descendant?.archived)
+        ) {
+          throw new Error(`session ${params.threadId} is archived`)
+        }
         const resumeOverride = this.behavior.resumeOverridesByThreadId?.[params.threadId]
         const resumedModelProvider =
           resumeOverride?.modelProvider ?? this.behavior.resumedModelProvider ?? 'openai'
         const resumedModel = resumeOverride?.model ?? this.behavior.resumedModel ?? 'gpt-5.6-sol'
         const resumedReasoningEffort =
           resumeOverride?.reasoningEffort ?? this.behavior.resumedReasoningEffort ?? 'ultra'
-        const descendant = this.descendants.get(params.threadId)
         const resumeThreadOverride = this.behavior.resumeThreadOverridesByThreadId?.[params.threadId]
         const thread = descendant
           ? {
@@ -1456,6 +1489,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
           }
           descendant.archived = true
           descendant.persisted = true
+          descendant.stateDbVisible = true
           descendant.loaded = false
         } else {
           if (params.threadId !== 'thread.gate-a') {
@@ -1475,13 +1509,19 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
           return {
             result: {
               thread: {
-                id: params.threadId,
+                ...descendant.thread,
+                sessionId: descendant.persisted ? params.threadId : descendant.thread.sessionId,
+                threadSource: 'subagent',
+                modelProvider: 'openai',
+                cliVersion: '0.144.1',
                 status:
-                  descendant.turnStatus === 'inProgress'
+                  descendant.archived
+                    ? { type: 'notLoaded' }
+                    : descendant.turnStatus === 'inProgress'
                     ? { type: 'active', activeFlags: [] }
                     : { type: 'idle' },
                 turns:
-                  descendant.turnStatus === null
+                  !params.includeTurns || descendant.turnStatus === null
                     ? []
                     : [
                         {
@@ -1517,6 +1557,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
               source: 'vscode',
               threadSource: null,
               modelProvider: 'openai',
+              cliVersion: '0.144.1',
               status: this.turnStatus === 'inProgress' ? { type: 'active', activeFlags: [] } : { type: 'idle' },
               turns: [
                 {
@@ -3171,7 +3212,7 @@ test('a descendant rh_mission request is rejected before the handler and termina
   await boundary.stop()
 })
 
-test('native descendant identity survives state-DB status reconciliation before live start and resume', async () => {
+test('native descendant identity accepts persisted own-session thread read before live start', async () => {
   const boundary = new FakeGoalBoundary(
     path.resolve('artifacts', 'disposable', 'goal-boundary-descendant-status-before-start-test'),
   )
@@ -3221,11 +3262,140 @@ test('native descendant identity survives state-DB status reconciliation before 
   assert.deepEqual(violations, [])
   assert.equal(
     boundary.calls.filter(
+      (call) =>
+        call.method === 'thread/read' &&
+        call.params.threadId === child.id &&
+        call.params.includeTurns === false,
+    ).length,
+    1,
+  )
+  assert.equal(
+    boundary.calls.filter(
       (call) => call.method === 'thread/resume' && call.params.threadId === child.id,
     ).length,
     2,
   )
   await boundary.completeNativeDescendant(child.id)
+  await boundary.stop()
+})
+
+test('native descendant binds from exact live read before state-DB relation and without thread started', async () => {
+  const boundary = new FakeGoalBoundary(
+    path.resolve('artifacts', 'disposable', 'goal-boundary-descendant-live-read-before-state-db-test'),
+  )
+  const violations: any[] = []
+  boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+  const handle = await boundary.startBoundedGoalEpoch(request())
+  const prompt = '[RH_ROLE:constructive] exact live-read assignment'
+  await boundary.dispatchCollabItem('item/started', handle.threadId, handle.turnId, {
+    id: 'spawn.live-read-child',
+    tool: 'spawnAgent',
+    status: 'inProgress',
+    senderThreadId: handle.threadId,
+    receiverThreadIds: [],
+    prompt,
+    model: null,
+    reasoningEffort: null,
+    agentsStates: {},
+  })
+  const child = boundary.nativeDescendantThread('thread.live-read-child', handle.threadId, 1)
+  boundary.loadNativeDescendantBeforeStateDbRelation(child, 'turn.live-read-child')
+
+  for (const status of ['idle', 'active']) {
+    assert.equal(
+      await boundary.dispatchNotification({
+        jsonrpc: '2.0',
+        method: 'thread/status/changed',
+        params: { threadId: child.id, status },
+      }),
+      true,
+    )
+  }
+  assert.equal(
+    await boundary.dispatchNotification({
+      jsonrpc: '2.0',
+      method: 'turn/started',
+      params: {
+        threadId: child.id,
+        turn: {
+          id: 'turn.live-read-child',
+          items: [],
+          itemsView: 'notLoaded',
+          status: 'inProgress',
+          error: null,
+          startedAt: 1_723_500_101,
+          completedAt: null,
+          durationMs: null,
+        },
+      },
+    }),
+    true,
+  )
+  boundary.exposeNativeDescendantStateDbRelation(child.id)
+  await boundary.dispatchCollabItem('item/completed', handle.threadId, handle.turnId, {
+    id: 'spawn.live-read-child',
+    tool: 'spawnAgent',
+    status: 'completed',
+    senderThreadId: handle.threadId,
+    receiverThreadIds: [child.id],
+    prompt,
+    model: null,
+    reasoningEffort: null,
+    agentsStates: { [child.id]: { status: 'running', message: null } },
+  })
+
+  assert.deepEqual(violations, [])
+  assert.equal(
+    boundary.calls.filter(
+      (call) =>
+        call.method === 'thread/read' &&
+        call.params.threadId === child.id &&
+        call.params.includeTurns === false,
+    ).length,
+    1,
+  )
+  assert.equal(
+    boundary.calls.filter(
+      (call) => call.method === 'thread/resume' && call.params.threadId === child.id,
+    ).length,
+    2,
+  )
+  await boundary.completeNativeDescendant(child.id)
+  await boundary.stop()
+})
+
+test('native descendant lifecycle rejects an unrelated exact thread-read envelope', async () => {
+  const boundary = new FakeGoalBoundary(
+    path.resolve('artifacts', 'disposable', 'goal-boundary-descendant-unrelated-read-test'),
+  )
+  const violations: any[] = []
+  boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+  const handle = await boundary.startBoundedGoalEpoch(request())
+  const child = boundary.nativeDescendantThread('thread.unrelated-read', handle.threadId, 1, {
+    cwd: path.resolve(
+      'artifacts',
+      'disposable',
+      'goal-boundary-descendant-unrelated-read-outside',
+    ),
+  })
+  boundary.loadNativeDescendantBeforeStateDbRelation(child, 'turn.unrelated-read')
+
+  assert.equal(
+    await boundary.dispatchNotification({
+      jsonrpc: '2.0',
+      method: 'thread/status/changed',
+      params: { threadId: child.id, status: 'idle' },
+    }),
+    true,
+  )
+  await boundary.waitForFatalBoundaryFence()
+  assert.equal(violations.at(-1)?.category, 'descendant_identity_reconciliation_failed')
+  assert.equal(
+    boundary.calls.some(
+      (call) => call.method === 'thread/resume' && call.params.threadId === child.id,
+    ),
+    false,
+  )
   await boundary.stop()
 })
 
@@ -3666,6 +3836,27 @@ test('a descendant archive failure is fatal and boundary.stop surfaces it', asyn
   assert.match(boundary.getReadyReason() ?? '', /bounded Goal stop failed after admission closed/)
 })
 
+test('normal Goal stop replays the exact same reason after runtime deletion and rejects changed reason', async () => {
+  const boundary = new FakeGoalBoundary(
+    path.resolve('artifacts', 'disposable', 'goal-boundary-normal-stop-replay-test'),
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { useScopedStopCallbacks: true },
+  )
+  const handle = await boundary.startBoundedGoalEpoch(request())
+  const first = await boundary.stopBoundedGoalEpoch(handle.threadId, 'boundary_failure')
+  const replay = await boundary.stopBoundedGoalEpoch(handle.threadId, 'boundary_failure')
+
+  assert.deepEqual(replay, first)
+  assert.equal(boundary.lifecycleEvents.filter((event) => event === 'goal:boundary_failure').length, 1)
+  assert.equal(boundary.lifecycleEvents.filter((event) => event === `archive:${handle.threadId}`).length, 1)
+  await assert.rejects(
+    boundary.stopBoundedGoalEpoch(handle.threadId, 'operator_stop'),
+    /bounded Goal stop identity was replayed with a different reason/,
+  )
+  await boundary.stop()
+})
+
 test('dead-runner recovery adopts one exact active root and cleans nested active turns once', async () => {
   const boundary = new FakeGoalBoundary(
     path.resolve('artifacts', 'disposable', 'goal-boundary-dead-runner-recovery-test'),
@@ -3808,6 +3999,7 @@ test('dead-runner recovery verifies an already archived subtree without duplicat
       initialRootArchived: true,
       initialGoal: null,
       initialTurnStatus: 'interrupted',
+      rejectArchivedResume: true,
     },
   )
   boundary.persistArchivedNativeDescendant(
@@ -3829,6 +4021,15 @@ test('dead-runner recovery verifies an already archived subtree without duplicat
   assert.equal(boundary.lifecycleEvents.some((event) => event.startsWith('fence:')), false)
   assert.equal(boundary.lifecycleEvents.some((event) => event.startsWith('interrupt:')), false)
   assert.equal(boundary.lifecycleEvents.some((event) => event.startsWith('archive:')), false)
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/resume'), false)
+  assert.equal(boundary.calls.some((call) => call.method === 'thread/unsubscribe'), false)
+  assert.deepEqual(
+    boundary.calls
+      .filter((call) => call.method === 'thread/read' && call.params.includeTurns === false)
+      .map((call) => call.params.threadId)
+      .sort(),
+    ['thread.archived-child', 'thread.archived-grandchild'],
+  )
   await boundary.stop()
 })
 

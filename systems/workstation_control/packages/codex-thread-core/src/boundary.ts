@@ -1540,6 +1540,10 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
   private restartTimer: NodeJS.Timeout | null = null
   private readonly resumedThreadIds = new Set<string>()
   private readonly boundedGoalEpochs = new Map<string, BoundedGoalEpochRuntime>()
+  private readonly boundedGoalStopReplays = new Map<
+    string,
+    { reason: GoalEpochStopReason; result: Promise<GoalEpochStopResult> }
+  >()
   private readonly deadRunnerRecoveryStops = new Map<
     string,
     { fingerprint: string; result: Promise<GoalEpochStopResult> }
@@ -1644,6 +1648,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     this.resumedThreadIds.clear()
     this.qualificationEventQueue = Promise.resolve()
     this.nextQualificationEventOrdinal = 1
+    this.boundedGoalStopReplays.clear()
     this.deadRunnerRecoveryStops.clear()
     const invocation = codexCliInvocation(this.cliPath)
     const qualificationArgs = qualificationConfigArgs(this.options.goalQualification, this.workspaceRoot)
@@ -1962,7 +1967,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     rootThreadId: string,
     runtime: BoundedGoalEpochRuntime,
     thread: any,
-    representation: 'live' | 'stateDb',
+    representation: 'live' | 'stateDb' | 'read',
     archived = false,
   ): QualificationDescendantRuntime {
     const threadId = typeof thread?.id === 'string' && thread.id.trim() ? thread.id : null
@@ -1986,14 +1991,21 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     // The nested SessionSource remains the canonical subagent discriminator.
     // Keep the logical binding canonical while validating each public
     // representation exactly.
-    const expectedEnvelopeSessionId = representation === 'live' ? runtime.sessionId : threadId
-    const expectedThreadSource = representation === 'live' ? 'subagent' : null
+    const validEnvelopeSessionId =
+      representation === 'live'
+        ? thread?.sessionId === runtime.sessionId
+        : representation === 'stateDb'
+          ? thread?.sessionId === threadId
+          : thread?.sessionId === runtime.sessionId || thread?.sessionId === threadId
+    const expectedThreadSource = representation === 'stateDb' ? null : 'subagent'
     if (
       typeof thread?.sessionId !== 'string' ||
-      thread.sessionId !== expectedEnvelopeSessionId ||
+      !validEnvelopeSessionId ||
       path.resolve(String(thread?.cwd)) !== runtime.workspaceRoot ||
       thread?.threadSource !== expectedThreadSource ||
       thread?.ephemeral !== false ||
+      (representation === 'read' &&
+        (thread?.modelProvider !== RH_EXPECTED_MODEL_PROVIDER || thread?.cliVersion !== CODEX_APP_SERVER_VERSION)) ||
       source.parent_thread_id !== parentThreadId ||
       !Number.isSafeInteger(source.depth) ||
       source.depth !== expectedDepth ||
@@ -2116,13 +2128,6 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     return attestation
   }
 
-  private async unsubscribeQualificationThreadAfterArchivedAttestation(threadId: string): Promise<void> {
-    const unsubscribe = extractThreadResult(await this.request('thread/unsubscribe', { threadId }))
-    if (!['unsubscribed', 'notSubscribed', 'notLoaded'].includes(String(unsubscribe.status))) {
-      throw new Error('archived model attestation did not restore an unloaded runtime boundary')
-    }
-  }
-
   private async listQualificationDescendantThreads(rootThreadId: string, archived = false): Promise<any[]> {
     const descendants: any[] = []
     const seenThreadIds = new Set<string>()
@@ -2234,7 +2239,11 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
           'stateDb',
           candidate.archived,
         )
-        await this.attestQualificationThreadByResume(rootThreadId, runtime, descendant)
+        if (candidate.archived) {
+          await this.resolveQualificationLifecycleThreadBindingByRead(descendant.threadId, true)
+        } else {
+          await this.attestQualificationThreadByResume(rootThreadId, runtime, descendant)
+        }
         pending.delete(threadId)
         progressed = true
       }
@@ -2428,6 +2437,41 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       }
     }
     return null
+  }
+
+  private async resolveQualificationLifecycleThreadBindingByRead(
+    threadId: string,
+    archived = false,
+  ): Promise<QualificationThreadBinding> {
+    const response = await this.request('thread/read', { threadId, includeTurns: false })
+    const thread = extractThreadResult(response).thread
+    if (!thread || thread.id !== threadId) {
+      throw new Error('thread/read returned the wrong qualification lifecycle thread')
+    }
+    const parentThreadId = typeof thread.parentThreadId === 'string' ? thread.parentThreadId : null
+    const parentBinding = parentThreadId ? this.findQualificationThreadBinding(parentThreadId) : null
+    if (!parentBinding) {
+      throw new Error('thread/read returned a qualification lifecycle thread with an unbound parent')
+    }
+    const descendant = this.validateAndRegisterQualificationDescendant(
+      parentBinding.rootThreadId,
+      parentBinding.runtime,
+      thread,
+      'read',
+      archived,
+    )
+    if (!archived) {
+      await this.attestQualificationThreadByResume(
+        parentBinding.rootThreadId,
+        parentBinding.runtime,
+        descendant,
+      )
+    }
+    return {
+      rootThreadId: parentBinding.rootThreadId,
+      runtime: parentBinding.runtime,
+      descendant,
+    }
   }
 
   private qualificationTurnStartedEnvelopeValid(message: any): boolean {
@@ -3115,7 +3159,12 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       }
       let binding: QualificationThreadBinding | null
       try {
-        binding = await this.resolveQualificationThreadBinding(threadId)
+        binding =
+          this.findQualificationThreadBinding(threadId) ??
+          (await this.resolveQualificationLifecycleThreadBindingByRead(
+            threadId,
+            message.method === 'thread/archived',
+          ))
       } catch {
         this.initiateQualificationProtocolViolation('descendant_identity_reconciliation_failed', message)
         return true
@@ -4560,6 +4609,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       thread.source !== 'vscode' ||
       thread.threadSource !== null ||
       thread.modelProvider !== 'openai' ||
+      thread.cliVersion !== CODEX_APP_SERVER_VERSION ||
       !Array.isArray(thread.turns)
     ) {
       throw new Error('dead-runner recovery root does not match the exact qualification thread envelope')
@@ -4648,17 +4698,11 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     }
     this.boundedGoalEpochs.set(threadId, runtime)
     try {
-      await this.attestQualificationThreadByResume(threadId, runtime, null)
+      if (!runtime.rootArchived) {
+        await this.attestQualificationThreadByResume(threadId, runtime, null)
+      }
       await this.reconcileDeadRunnerQualificationDescendants(threadId, runtime)
       await this.captureDeadRunnerQualificationNativeMaterial(threadId, runtime)
-      for (const descendant of runtime.descendants.values()) {
-        if (descendant.archived) {
-          await this.unsubscribeQualificationThreadAfterArchivedAttestation(descendant.threadId)
-        }
-      }
-      if (runtime.rootArchived) {
-        await this.unsubscribeQualificationThreadAfterArchivedAttestation(threadId)
-      }
       const expectedActiveThreadIds = new Set([
         ...(runtime.rootArchived ? [] : [threadId]),
         ...[...runtime.descendants.values()]
@@ -4964,11 +5008,20 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     if (recoveryInput !== undefined) {
       throw new Error('a dead-runner recovery request is forbidden for normal Goal stops')
     }
+    const existingStop = this.boundedGoalStopReplays.get(threadId)
+    if (existingStop) {
+      if (existingStop.reason !== reason) {
+        throw new Error('bounded Goal stop identity was replayed with a different reason')
+      }
+      return existingStop.result
+    }
     const runtime = this.boundedGoalEpochs.get(threadId)
     if (!runtime) {
       throw new Error('bounded Goal epoch is not active in this boundary')
     }
-    return this.stopRegisteredBoundedGoalEpoch(threadId, runtime, reason)
+    const result = this.stopRegisteredBoundedGoalEpoch(threadId, runtime, reason)
+    this.boundedGoalStopReplays.set(threadId, { reason, result })
+    return result
   }
 
   private async stopRegisteredBoundedGoalEpoch(
