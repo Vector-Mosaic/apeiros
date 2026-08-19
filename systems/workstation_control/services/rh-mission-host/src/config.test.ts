@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import {
   acquireRuntimeLock,
@@ -18,6 +20,7 @@ const RELEASE_SHA = 'a'.repeat(40)
 const CONTRACT_SHA = 'b'.repeat(64)
 const OBJECTIVE =
   'Advance the current Riemann Hypothesis frontier by selecting the highest-value mathematically credible route, obtaining exactly one constructive and one hostile independent native analysis, preserving and interpreting both, synthesizing the resulting Strategy, and committing a truthful Continuation Checkpoint.'
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', '..')
 
 function sha256File(pathValue: string): string {
   return createHash('sha256').update(fs.readFileSync(pathValue)).digest('hex')
@@ -33,6 +36,7 @@ function runtimeContract(): Record<string, unknown> {
       token_budget: 200000,
       wall_clock_ms: 21600000,
       max_concurrent_subagents: 2,
+      max_completed_epochs: 2,
       poll_interval_ms: 2000,
       bridge_timeout_ms: 120000,
     },
@@ -120,8 +124,19 @@ function fixture(): Fixture {
   fs.writeFileSync(missionSeedPath, '{"schema_version":6,"kind":"research_mission_bundle"}\n')
 
   const inputSchema = { type: 'object', additionalProperties: false }
+  const resultSchemas = Object.fromEntries(
+    [
+      'orient',
+      'retrieve',
+      'record_strategy',
+      'record_context',
+      'interpret_material',
+      'checkpoint',
+    ].map((operation) => [operation, { type: 'object', title: `${operation} result` }]),
+  )
   const projection = {
     schema_version: 'mathematical_research.mission_model_projection.v1',
+    contract_schema_version: 'mathematical_research.mission_operation_contract.v1',
     contract_sha256: CONTRACT_SHA,
     input_schema_sha256: sha256CanonicalJson(inputSchema),
     allowed_operations: [
@@ -133,6 +148,7 @@ function fixture(): Fixture {
       'checkpoint',
     ],
     input_schema: inputSchema,
+    result_schemas: resultSchemas,
   }
   fs.writeFileSync(projectionPath, JSON.stringify(projection))
   fs.writeFileSync(
@@ -190,9 +206,22 @@ test('config consumes the closed owner runtime contract and root-owned release r
   assert.equal(config.tokenBudget, 200000)
   assert.equal(config.wallClockMs, 21600000)
   assert.equal(config.maxConcurrentSubagents, 2)
+  assert.equal(config.maxCompletedEpochs, 2)
   assert.equal(config.expectedModelProvider, 'openai')
   assert.equal(config.expectedModel, 'gpt-5.6-sol')
   assert.equal(config.reasoningEffort, 'ultra')
+  assert.equal(
+    config.missionModelProjection.contractSchemaVersion,
+    'mathematical_research.mission_operation_contract.v1',
+  )
+  assert.deepEqual(Object.keys(config.missionModelProjection.resultSchemas), [
+    'orient',
+    'retrieve',
+    'record_strategy',
+    'record_context',
+    'interpret_material',
+    'checkpoint',
+  ])
   assert.match(config.qualificationId, /^qualification\.rh-mission\.[0-9a-f]{32}$/)
   assert.equal(config.permissionProfileId.startsWith(`rh-mission-linux-${RELEASE_SHA}-`), true)
   assert.doesNotThrow(() => verifyPinnedRelease(config))
@@ -248,6 +277,52 @@ test('config rejects runtime semantic drift even when the release record digest 
     () => readMissionHostConfig('mission.rh', built.overrides),
     /closed v1 shape or values/,
   )
+})
+
+test('config consumes the exact Python owner model projection emitted during install', () => {
+  const built = fixture()
+  const python = process.platform === 'win32' ? 'python' : 'python3'
+  const source = [
+    'import json,sys',
+    'from pathlib import Path',
+    'root=Path(sys.argv[1]).resolve()',
+    'sys.path.insert(0,str(root/"systems"/"mathematical_research"/"packages"/"research_core"))',
+    'from research_core.mission_operation_contract import project_model_operations',
+    'from research_core.research_model import deep_thaw',
+    'print(json.dumps(deep_thaw(project_model_operations()),sort_keys=True,separators=(",",":")))',
+  ].join('\n')
+  const generated = spawnSync(python, ['-I', '-c', source, REPO_ROOT], { encoding: 'utf8' })
+  assert.equal(generated.status, 0, generated.stderr)
+  const projection = JSON.parse(generated.stdout) as Record<string, unknown>
+  fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
+  const record = JSON.parse(fs.readFileSync(built.releaseRecordPath, 'utf8')) as Record<string, unknown>
+  record.operation_contract_sha256 = projection.contract_sha256
+  record.model_projection_sha256 = sha256File(built.projectionPath)
+  fs.writeFileSync(built.releaseRecordPath, JSON.stringify(record))
+
+  const config = readMissionHostConfig('mission.rh', built.overrides)
+  assert.equal(config.missionModelProjection.contractSha256, projection.contract_sha256)
+  assert.deepEqual(Object.keys(config.missionModelProjection.resultSchemas), [
+    'orient',
+    'retrieve',
+    'record_strategy',
+    'record_context',
+    'interpret_material',
+    'checkpoint',
+  ])
+  assert.doesNotThrow(() => verifyPinnedRelease(config))
+})
+
+test('config rejects the obsolete projection that omits owner result schemas', () => {
+  const built = fixture()
+  const projection = JSON.parse(fs.readFileSync(built.projectionPath, 'utf8')) as Record<string, unknown>
+  delete projection.result_schemas
+  fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
+  const record = JSON.parse(fs.readFileSync(built.releaseRecordPath, 'utf8')) as Record<string, unknown>
+  record.model_projection_sha256 = sha256File(built.projectionPath)
+  fs.writeFileSync(built.releaseRecordPath, JSON.stringify(record))
+
+  assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /wrong closed shape/)
 })
 
 test('runtime lock rejects a second live owner and releases by token', async () => {

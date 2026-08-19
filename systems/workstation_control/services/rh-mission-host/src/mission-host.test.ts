@@ -87,6 +87,7 @@ function config(): MissionHostConfig {
     missionModelProjectionPath: '/release/mission-model-projection.json',
     missionModelProjection: {
       schemaVersion: 'mathematical_research.mission_model_projection.v1',
+      contractSchemaVersion: 'mathematical_research.mission_operation_contract.v1',
       contractSha256: 'b'.repeat(64),
       inputSchemaSha256: 'c'.repeat(64),
       allowedOperations: [
@@ -98,6 +99,14 @@ function config(): MissionHostConfig {
         'checkpoint',
       ],
       inputSchema: { type: 'object' },
+      resultSchemas: {
+        orient: { type: 'object' },
+        retrieve: { type: 'object' },
+        record_strategy: { type: 'object' },
+        record_context: { type: 'object' },
+        interpret_material: { type: 'object' },
+        checkpoint: { type: 'object' },
+      },
     },
     projectId: 'project.rh',
     missionId: 'mission.rh',
@@ -106,6 +115,7 @@ function config(): MissionHostConfig {
     tokenBudget: 10_000,
     wallClockMs: 60_000,
     maxConcurrentSubagents: 2,
+    maxCompletedEpochs: 2,
     pollIntervalMs: 1,
     bridgeTimeoutMs: 1_000,
     permissionProfileId: `rh-mission-linux-${'d'.repeat(32)}`,
@@ -966,8 +976,8 @@ for (const disposition of ['adopt', 'revise'] as const) {
 
     const result = await host.run()
 
-    assert.equal(result.status, 'stopped_by_successor')
-    assert.equal(result.completedEpochs, 3)
+    assert.equal(result.status, 'completed_epoch_limit')
+    assert.equal(result.completedEpochs, 2)
     assert.equal(events.includes(`assert:pre-authority-denied:${disposition}`), true)
     assert.equal(events.includes(`assert:disposition-change-rejected:${disposition}`), true)
     assert.equal(
@@ -990,10 +1000,59 @@ for (const disposition of ['adopt', 'revise'] as const) {
       boundaryFactory.requests[1]?.developerInstructions ?? '',
       /Exact read-only Mission owner reconstruction JSON:/,
     )
-    assert.equal(boundaryFactory.boundaries.length, 3)
-    assert.equal(new Set(boundaryFactory.boundaries.map((boundary) => boundary.workspaceRoot)).size, 3)
+    assert.equal(boundaryFactory.boundaries.length, 2)
+    assert.equal(new Set(boundaryFactory.boundaries.map((boundary) => boundary.workspaceRoot)).size, 2)
+    assert.equal(events.includes('boundary:start:2'), false)
   })
 }
+
+test('restart at the completed epoch limit launches no new Goal boundary', async () => {
+  const events: string[] = []
+  const bridge = new FakeBridge(events)
+  const hostConfig = config()
+  const store = new MemoryStateStore(initialState())
+  const initialFactory = new FakeBoundaryFactory(events, 'successor_revise_then_stop')
+
+  const initial = await new MissionHost(
+    hostConfig,
+    bridge,
+    initialFactory,
+    store,
+    async () => undefined,
+  ).run()
+  assert.equal(initial.status, 'completed_epoch_limit')
+  assert.equal(store.state.completedEpochReceipts.length, 2)
+
+  const restartFactory = new FakeBoundaryFactory(events)
+  const boundaryStartsBeforeRestart = events.filter((event) => event.startsWith('boundary:start:')).length
+  const restarted = await new MissionHost(
+    hostConfig,
+    bridge,
+    restartFactory,
+    store,
+    async () => undefined,
+  ).run()
+
+  assert.equal(restarted.status, 'completed_epoch_limit')
+  assert.equal(restarted.completedEpochs, 0)
+  assert.equal(restartFactory.boundaries.length, 0)
+  assert.equal(
+    events.filter((event) => event.startsWith('boundary:start:')).length,
+    boundaryStartsBeforeRestart,
+  )
+  assert.equal(store.state.completedEpochReceipts.length, 2)
+
+  store.state.completedEpochReceipts.push({
+    ...structuredClone(store.state.completedEpochReceipts[1]!),
+    threadId: 'thread.overshoot',
+  })
+  const overshootFactory = new FakeBoundaryFactory(events)
+  await assert.rejects(
+    new MissionHost(hostConfig, bridge, overshootFactory, store, async () => undefined).run(),
+    /completed epoch receipts exceed the configured acceptance limit/,
+  )
+  assert.equal(overshootFactory.boundaries.length, 0)
+})
 
 test('fresh successor stop has no semantic authority, no native child, and no checkpoint', async () => {
   const events: string[] = []

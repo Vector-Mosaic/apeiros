@@ -37,6 +37,7 @@ class RhAutonomousMissionRuntimeContractTests(unittest.TestCase):
         )
         self.assertEqual(runtime["delegation"]["required_count"], 2)
         self.assertEqual(runtime["resource_limits"]["max_concurrent_subagents"], 2)
+        self.assertEqual(runtime["resource_limits"]["max_completed_epochs"], 2)
         self.assertEqual(runtime["successor"]["acceptance_disposition"], "revise")
         self.assertEqual(runtime["effects"]["canonical_rh"], "none")
         self.assertEqual(runtime["effects"]["public"], "none")

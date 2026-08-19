@@ -11,6 +11,7 @@ export const PINNED_COGNITIVE_POLICY_SHA256 =
   'a61babe65d78a4bd136c6e446756cd00e8bc7d029b6cb4928a8e4901ff88898e'
 
 const MODEL_PROJECTION_SCHEMA_VERSION = 'mathematical_research.mission_model_projection.v1'
+const OPERATION_CONTRACT_SCHEMA_VERSION = 'mathematical_research.mission_operation_contract.v1'
 const RUNTIME_CONTRACT_SCHEMA_VERSION = 'mathematical_research.rh_autonomous_mission_runtime.v1'
 const RELEASE_RECORD_SCHEMA_VERSION = 'wc.rh_mission_host_release.v1'
 const RELEASE_RECORD_NAME = '.vector-mosaic-rh-mission-release.json'
@@ -57,6 +58,7 @@ const EXPECTED_RUNTIME_CONTRACT = {
     token_budget: 200000,
     wall_clock_ms: 21600000,
     max_concurrent_subagents: 2,
+    max_completed_epochs: 2,
     poll_interval_ms: 2000,
     bridge_timeout_ms: 120000,
   },
@@ -85,10 +87,12 @@ const EXPECTED_RUNTIME_CONTRACT = {
 
 export interface MissionModelProjection {
   schemaVersion: typeof MODEL_PROJECTION_SCHEMA_VERSION
+  contractSchemaVersion: typeof OPERATION_CONTRACT_SCHEMA_VERSION
   contractSha256: string
   inputSchemaSha256: string
   allowedOperations: readonly string[]
   inputSchema: Record<string, unknown>
+  resultSchemas: Readonly<Record<string, Record<string, unknown>>>
 }
 
 export interface MissionReleaseRecord {
@@ -135,6 +139,7 @@ export interface MissionHostConfig {
   tokenBudget: number
   wallClockMs: number
   maxConcurrentSubagents: number
+  maxCompletedEpochs: number
   pollIntervalMs: number
   bridgeTimeoutMs: number
   permissionProfileId: string
@@ -374,32 +379,51 @@ function loadMissionModelProjection(projectionPath: string, expectedContractSha2
   }
   requireExactKeys(
     value,
-    ['schema_version', 'contract_sha256', 'input_schema_sha256', 'allowed_operations', 'input_schema'],
+    [
+      'schema_version',
+      'contract_schema_version',
+      'contract_sha256',
+      'input_schema_sha256',
+      'allowed_operations',
+      'input_schema',
+      'result_schemas',
+    ],
     'RH Mission model projection',
   )
   const allowedOperations = value.allowed_operations
   const inputSchema = value.input_schema
   const inputSchemaSha256 = value.input_schema_sha256
+  const resultSchemas = value.result_schemas
   if (
     value.schema_version !== MODEL_PROJECTION_SCHEMA_VERSION ||
+    value.contract_schema_version !== OPERATION_CONTRACT_SCHEMA_VERSION ||
     value.contract_sha256 !== expectedContractSha256 ||
     !SHA256.test(expectedContractSha256) ||
     !SHA256.test(String(inputSchemaSha256)) ||
     !Array.isArray(allowedOperations) ||
     canonicalJson(allowedOperations) !== canonicalJson(REQUIRED_OPERATIONS) ||
-    !isRecord(inputSchema)
+    !isRecord(inputSchema) ||
+    !isRecord(resultSchemas)
   ) {
     throw new Error('RH Mission model projection differs from the pinned owner contract')
+  }
+  requireExactKeys(resultSchemas, REQUIRED_OPERATIONS, 'RH Mission model result schemas')
+  if (Object.values(resultSchemas).some((schema) => !isRecord(schema))) {
+    throw new Error('RH Mission model result schemas differ from the pinned owner contract')
   }
   if (sha256CanonicalJson(inputSchema) !== inputSchemaSha256) {
     throw new Error('RH Mission model projection input schema digest is invalid')
   }
   return {
     schemaVersion: MODEL_PROJECTION_SCHEMA_VERSION,
+    contractSchemaVersion: OPERATION_CONTRACT_SCHEMA_VERSION,
     contractSha256: expectedContractSha256,
     inputSchemaSha256,
     allowedOperations: [...allowedOperations] as string[],
     inputSchema,
+    resultSchemas: Object.fromEntries(
+      REQUIRED_OPERATIONS.map((operation) => [operation, resultSchemas[operation] as Record<string, unknown>]),
+    ),
   }
 }
 
@@ -502,6 +526,7 @@ export function readMissionHostConfig(
     tokenBudget: runtimeContract.resource_limits.token_budget,
     wallClockMs: runtimeContract.resource_limits.wall_clock_ms,
     maxConcurrentSubagents: runtimeContract.resource_limits.max_concurrent_subagents,
+    maxCompletedEpochs: runtimeContract.resource_limits.max_completed_epochs,
     pollIntervalMs: runtimeContract.resource_limits.poll_interval_ms,
     bridgeTimeoutMs: runtimeContract.resource_limits.bridge_timeout_ms,
     permissionProfileId: `rh-mission-linux-${releaseRecord.releaseSha}-${identityDigest.slice(0, 16)}`,

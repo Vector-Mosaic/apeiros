@@ -167,7 +167,7 @@ export interface MissionHostStateStore {
 }
 
 export interface MissionHostRunResult {
-  status: 'stopped_by_successor' | 'operator_stopped'
+  status: 'completed_epoch_limit' | 'stopped_by_successor' | 'operator_stopped'
   completedEpochs: number
   finalContinuity: ContinuityState | null
 }
@@ -1955,12 +1955,27 @@ export class MissionHost {
     this.assertReconstructionConsistent(reconstruction)
 
     let completedEpochs = 0
+    const atCompletedEpochLimit = (): boolean => {
+      const completedReceiptCount = this.requireState().completedEpochReceipts.length
+      if (completedReceiptCount > this.config.maxCompletedEpochs) {
+        throw new Error('RH Mission Host completed epoch receipts exceed the configured acceptance limit')
+      }
+      return completedReceiptCount === this.config.maxCompletedEpochs
+    }
+    const atLimitAtStart = atCompletedEpochLimit()
     if (
       this.requireState().continuity?.kind === 'executive_epoch' &&
       this.requireState().continuity?.disposition === 'stop'
     ) {
       return {
         status: 'stopped_by_successor',
+        completedEpochs,
+        finalContinuity: this.requireState().continuity,
+      }
+    }
+    if (atLimitAtStart) {
+      return {
+        status: 'completed_epoch_limit',
         completedEpochs,
         finalContinuity: this.requireState().continuity,
       }
@@ -1984,8 +1999,12 @@ export class MissionHost {
       completedEpochs += 1
       reconstruction = await this.bridge.reconstruct(role, role === 'predecessor' ? 'predecessor_complete' : undefined)
       this.assertReconstructionConsistent(reconstruction)
+      const atLimitAfterEpoch = atCompletedEpochLimit()
       if (role === 'fresh_successor' && continuity.disposition === 'stop') {
         return { status: 'stopped_by_successor', completedEpochs, finalContinuity: continuity }
+      }
+      if (atLimitAfterEpoch) {
+        return { status: 'completed_epoch_limit', completedEpochs, finalContinuity: continuity }
       }
       role = 'fresh_successor'
     }
