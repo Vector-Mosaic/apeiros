@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import {
   PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA,
   PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA,
+  PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA,
   acquireRuntimeLock,
   qualificationIdForRelease,
   readMissionHostConfig,
@@ -26,12 +27,17 @@ import {
 } from './mission-host.js'
 
 const RELEASE_SHA = 'a'.repeat(40)
-const PREDECESSOR_RELEASE_SHA = PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA
-const HISTORICAL_PREDECESSOR_RELEASE_SHA = PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA
+const PREDECESSOR_RELEASE_SHA = PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA
+const HISTORICAL_PREDECESSOR_RELEASE_SHA = PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA
+const ORIGINAL_PREDECESSOR_RELEASE_SHA = PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA
 const CONTRACT_SHA = 'b'.repeat(64)
 const OBJECTIVE =
   'Advance the current Riemann Hypothesis frontier by selecting the highest-value mathematically credible route, obtaining exactly one constructive and one hostile independent native analysis, preserving and interpreting both, synthesizing the resulting Strategy, and committing a truthful Continuation Checkpoint.'
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..', '..')
+
+function continuityHandle(revision: number, digestDigit: string): string {
+  return `ctxh1/evidence/mission-continuity%3Amission.rh/${revision}/${digestDigit.repeat(64)}`
+}
 
 function sha256File(pathValue: string): string {
   return createHash('sha256').update(fs.readFileSync(pathValue)).digest('hex')
@@ -471,64 +477,46 @@ test('compatible predecessor verification accepts only an exact immutable semant
   )
 })
 
-test('JSON state store accepts only the exact attributable c11 predecessor lineage', async () => {
+test('JSON state store accepts only the exact 2ce9 incident and three-edge terminal states', async () => {
   const built = fixture()
   const config = readMissionHostConfig('mission.rh', built.overrides)
   predecessorSibling(built, PREDECESSOR_RELEASE_SHA)
   predecessorSibling(built, HISTORICAL_PREDECESSOR_RELEASE_SHA)
-  const retained = verifyCompatibleReleaseTransition(
+  predecessorSibling(built, ORIGINAL_PREDECESSOR_RELEASE_SHA)
+  const first = verifyCompatibleReleaseTransition(
+    config,
+    ORIGINAL_PREDECESSOR_RELEASE_SHA,
+    HISTORICAL_PREDECESSOR_RELEASE_SHA,
+  )
+  const second = verifyCompatibleReleaseTransition(
     config,
     HISTORICAL_PREDECESSOR_RELEASE_SHA,
     PREDECESSOR_RELEASE_SHA,
   )
+  const third = verifyCompatiblePredecessorRelease(config, PREDECESSOR_RELEASE_SHA)
   fs.mkdirSync(path.dirname(config.statePath), { recursive: true })
-  const v2 = {
-    schemaVersion: HOST_STATE_SCHEMA_VERSION,
-    releaseSha: PREDECESSOR_RELEASE_SHA,
-    projectId: config.projectId,
-    missionId: config.missionId,
-    qualificationId: qualificationIdForRelease(config.missionId, HISTORICAL_PREDECESSOR_RELEASE_SHA),
-    activeEpoch: null,
-    continuity: {
-      kind: 'failed_epoch',
-      handle: 'failed:thread.c11-successor',
-      disposition: null,
-      epochThreadId: 'thread.c11-successor',
-    },
-    completedEpochReceipts: [],
-    releaseTransitions: [
-      {
-        fromReleaseSha: HISTORICAL_PREDECESSOR_RELEASE_SHA,
-        toReleaseSha: PREDECESSOR_RELEASE_SHA,
-        sourceActiveEpochThreadId: 'thread.d51',
-        reconciledContinuity: { kind: 'failed_epoch', handle: 'failed:thread.d51' },
-        compatibilityDigest: retained.compatibilityDigest,
-        transitionedAt: '2026-08-19T00:00:00Z',
-      },
-    ],
-    updatedAt: '2026-08-19T00:00:00Z',
-  }
-  fs.writeFileSync(config.statePath, JSON.stringify(v2))
-  const loaded = await new JsonMissionHostStateStore(config).load()
-  assert.equal(loaded.schemaVersion, HOST_STATE_SCHEMA_VERSION)
-  assert.equal(loaded.releaseSha, PREDECESSOR_RELEASE_SHA)
 
-  const directActive = {
+  const rev2 = continuityHandle(2, '2')
+  const rev4 = continuityHandle(4, '4')
+  const rev5 = continuityHandle(5, '5')
+  const rev6 = continuityHandle(6, '6')
+  const rev8 = continuityHandle(8, '8')
+  const sourceActive = {
     role: 'fresh_successor',
     phase: 'registered',
-    threadId: 'thread.c11-successor',
-    rootTurnId: 'turn.c11-successor',
-    sessionId: 'thread.c11-successor',
+    threadId: 'thread.2ce9-active',
+    rootTurnId: 'turn.2ce9-active',
+    sessionId: 'thread.2ce9-active',
     appServerPid: 1001,
     objective: `${config.objective}\nFresh-successor duty: reconstruct the durable frontier and independently adopt, revise, or stop.`,
     tokenBudget: config.tokenBudget,
     wallClockMs: config.wallClockMs,
     maxConcurrentSubagents: config.maxConcurrentSubagents,
-    workspaceRoot: path.join(config.goalsRoot, 'epoch-c11-successor'),
-    predecessorCheckpointHandle: 'failed:thread.d51',
+    workspaceRoot: path.join(config.goalsRoot, 'epoch-2ce9-active'),
+    predecessorCheckpointHandle: rev4,
     openingDisposition: 'adopt',
-    executiveEpochHandle: `ctxh1/evidence/epoch.thread.c11-successor/1/${'e'.repeat(64)}`,
-    executiveEpochId: 'epoch.thread.c11-successor',
+    executiveEpochHandle: rev5,
+    executiveEpochId: 'epoch.2ce9-active',
     operational: {
       nativeChildren: [],
       strategyHandle: null,
@@ -539,169 +527,158 @@ test('JSON state store accepts only the exact attributable c11 predecessor linea
       checkpointEventOrdinal: null,
     },
   }
-  const activeV2 = {
-    ...v2,
-    activeEpoch: directActive,
+  const source = {
+    schemaVersion: HOST_STATE_SCHEMA_VERSION,
+    releaseSha: PREDECESSOR_RELEASE_SHA,
+    projectId: config.projectId,
+    missionId: config.missionId,
+    qualificationId: qualificationIdForRelease(config.missionId, ORIGINAL_PREDECESSOR_RELEASE_SHA),
+    activeEpoch: sourceActive,
     continuity: {
       kind: 'failed_epoch',
-      handle: 'failed:thread.d51',
+      handle: rev4,
       disposition: null,
-      epochThreadId: 'thread.d51',
+      epochThreadId: 'thread.c11-active',
     },
-  }
-  fs.writeFileSync(config.statePath, JSON.stringify(activeV2))
-  await new JsonMissionHostStateStore(config).load()
-  fs.writeFileSync(
-    config.statePath,
-    JSON.stringify({
-      ...activeV2,
-      activeEpoch: {
-        ...directActive,
-        role: 'predecessor',
-        objective: config.objective,
-        predecessorCheckpointHandle: null,
-        openingDisposition: 'initial',
-      },
-    }),
-  )
-  await assert.rejects(
-    () => new JsonMissionHostStateStore(config).load(),
-    /not the direct recovery successor/,
-  )
-  fs.writeFileSync(
-    config.statePath,
-    JSON.stringify({
-      ...activeV2,
-      activeEpoch: { ...directActive, predecessorCheckpointHandle: 'failed:wrong' },
-    }),
-  )
-  await assert.rejects(
-    () => new JsonMissionHostStateStore(config).load(),
-    /not the direct recovery successor/,
-  )
-
-  fs.writeFileSync(
-    config.statePath,
-    JSON.stringify({ ...v2, qualificationId: 'qualification.rh-mission.unrelated' }),
-  )
-  await assert.rejects(
-    () => new JsonMissionHostStateStore(config).load(),
-    /preserved release lineage/,
-  )
-
-  fs.writeFileSync(
-    config.statePath,
-    JSON.stringify({
-      ...v2,
-      releaseSha: RELEASE_SHA,
-      qualificationId: config.qualificationId,
-    }),
-  )
-  await assert.rejects(
-    () => new JsonMissionHostStateStore(config).load(),
-    /preserved release lineage/,
-  )
-
-  for (const invalidTransitions of [
-    [{ ...v2.releaseTransitions[0], compatibilityDigest: '0'.repeat(64) }],
-    [
-      { ...v2.releaseTransitions[0], fromReleaseSha: PREDECESSOR_RELEASE_SHA },
-    ],
-    [...v2.releaseTransitions, v2.releaseTransitions[0], v2.releaseTransitions[0]],
-  ]) {
-    fs.writeFileSync(
-      config.statePath,
-      JSON.stringify({ ...v2, releaseTransitions: invalidTransitions }),
-    )
-    await assert.rejects(() => new JsonMissionHostStateStore(config).load())
-  }
-
-  const latest = verifyCompatiblePredecessorRelease(config, PREDECESSOR_RELEASE_SHA)
-  const twoEdge = {
-    ...v2,
-    releaseSha: RELEASE_SHA,
-    continuity: {
-      kind: 'failed_epoch',
-      handle: 'failed:thread.c11-successor',
-      disposition: null,
-      epochThreadId: 'thread.c11-successor',
-    },
+    completedEpochReceipts: [],
     releaseTransitions: [
-      v2.releaseTransitions[0],
       {
-        fromReleaseSha: PREDECESSOR_RELEASE_SHA,
-        toReleaseSha: RELEASE_SHA,
-        sourceActiveEpochThreadId: 'thread.c11-successor',
-        reconciledContinuity: {
-          kind: 'failed_epoch',
-          handle: 'failed:thread.c11-successor',
-        },
-        compatibilityDigest: latest.compatibilityDigest,
+        fromReleaseSha: ORIGINAL_PREDECESSOR_RELEASE_SHA,
+        toReleaseSha: HISTORICAL_PREDECESSOR_RELEASE_SHA,
+        sourceActiveEpochThreadId: 'thread.d51-active',
+        reconciledContinuity: { kind: 'failed_epoch', handle: rev2 },
+        compatibilityDigest: first.compatibilityDigest,
+        transitionedAt: '2026-08-19T00:00:00Z',
+      },
+      {
+        fromReleaseSha: HISTORICAL_PREDECESSOR_RELEASE_SHA,
+        toReleaseSha: PREDECESSOR_RELEASE_SHA,
+        sourceActiveEpochThreadId: 'thread.c11-active',
+        reconciledContinuity: { kind: 'failed_epoch', handle: rev4 },
+        compatibilityDigest: second.compatibilityDigest,
         transitionedAt: '2026-08-19T01:00:00Z',
       },
     ],
+    updatedAt: '2026-08-19T02:00:00Z',
   }
-  fs.writeFileSync(config.statePath, JSON.stringify(twoEdge))
-  await new JsonMissionHostStateStore(config).load()
-  for (const invalidTransitions of [
-    [...twoEdge.releaseTransitions].reverse(),
-    [
-      twoEdge.releaseTransitions[0],
-      { ...twoEdge.releaseTransitions[1], compatibilityDigest: '0'.repeat(64) },
-    ],
-    [...twoEdge.releaseTransitions, twoEdge.releaseTransitions[1]],
-  ]) {
-    fs.writeFileSync(
-      config.statePath,
-      JSON.stringify({ ...twoEdge, releaseTransitions: invalidTransitions }),
-    )
-    await assert.rejects(() => new JsonMissionHostStateStore(config).load())
-  }
+  fs.writeFileSync(config.statePath, JSON.stringify(source))
+  const loadedSource = await new JsonMissionHostStateStore(config).load()
+  assert.equal(loadedSource.releaseSha, PREDECESSOR_RELEASE_SHA)
+  assert.equal(loadedSource.activeEpoch?.executiveEpochHandle, rev5)
 
-  const wrongReceipt = {
-    role: 'fresh_successor',
-    threadId: 'thread.replacement',
-    rootTurnId: 'turn.replacement',
-    sessionId: 'thread.replacement',
-    appServerPid: 1002,
-    openingDisposition: 'stop',
-    predecessorCheckpointHandle: 'failed:wrong',
-    executiveEpochHandle: 'executive:thread.replacement',
-    workspaceRoot: path.join(config.goalsRoot, 'epoch-replacement'),
-    workspaceRealPath: path.join(config.goalsRoot, 'epoch-replacement'),
-    goalsRootRealPath: config.goalsRoot,
-    modelAttestation: {
-      rootThreadId: 'thread.replacement',
-      cognitivePolicyId: config.cognitivePolicyId,
-      policyCanonicalSha256: config.policyCanonicalSha256,
+  const invalidReconciledSource = {
+    ...source,
+    activeEpoch: null,
+    continuity: {
+      kind: 'failed_epoch',
+      handle: rev6,
+      disposition: null,
+      epochThreadId: sourceActive.threadId,
     },
-    nativeDelegationCount: 0,
-    nativeMaterialObservationCount: 0,
-    nativeChildren: [],
-    strategyHandle: null,
-    strategyEventOrdinal: null,
-    checkpointHandle: null,
-    checkpointEventOrdinal: null,
-    ownerContinuityHandle: 'executive:thread.replacement',
-    disposition: 'stop',
   }
-  fs.writeFileSync(
-    config.statePath,
-    JSON.stringify({
-      ...twoEdge,
-      continuity: {
-        kind: 'executive_epoch',
-        handle: wrongReceipt.ownerContinuityHandle,
-        disposition: 'stop',
-        epochThreadId: wrongReceipt.threadId,
-      },
-      completedEpochReceipts: [wrongReceipt],
-    }),
-  )
+  fs.writeFileSync(config.statePath, JSON.stringify(invalidReconciledSource))
   await assert.rejects(
     () => new JsonMissionHostStateStore(config).load(),
-    /not the one replacement/,
+    /exact active zero-receipt replacement/,
   )
+
+  const target = {
+    ...source,
+    releaseSha: RELEASE_SHA,
+    activeEpoch: null,
+    continuity: {
+      kind: 'failed_epoch',
+      handle: rev6,
+      disposition: null,
+      epochThreadId: sourceActive.threadId,
+    },
+    releaseTransitions: [
+      ...source.releaseTransitions,
+      {
+        fromReleaseSha: PREDECESSOR_RELEASE_SHA,
+        toReleaseSha: RELEASE_SHA,
+        sourceActiveEpochThreadId: sourceActive.threadId,
+        reconciledContinuity: { kind: 'failed_epoch', handle: rev6 },
+        compatibilityDigest: third.compatibilityDigest,
+        transitionedAt: '2026-08-19T03:00:00Z',
+      },
+    ],
+    recoveryTerminalFailure: null,
+  }
+  fs.writeFileSync(config.statePath, JSON.stringify(target))
+  const loadedTarget = await new JsonMissionHostStateStore(config).load()
+  assert.equal(loadedTarget.releaseTransitions?.length, 3)
+  assert.equal(loadedTarget.recoveryTerminalFailure, null)
+
+  const finalActive = {
+    ...sourceActive,
+    phase: 'pending',
+    threadId: 'thread.contextual',
+    rootTurnId: null,
+    sessionId: 'thread.contextual',
+    workspaceRoot: path.join(config.goalsRoot, 'epoch-contextual'),
+    predecessorCheckpointHandle: rev6,
+    openingDisposition: null,
+    executiveEpochHandle: null,
+    executiveEpochId: null,
+  }
+  fs.writeFileSync(config.statePath, JSON.stringify({ ...target, activeEpoch: finalActive }))
+  await new JsonMissionHostStateStore(config).load()
+
+  for (const terminal of [
+    {
+      sourceContinuityHandle: rev6,
+      replacementThreadId: finalActive.threadId,
+      reason: 'turn_start_failure',
+      ownerFailedContinuityHandle: null,
+    },
+    {
+      sourceContinuityHandle: rev6,
+      replacementThreadId: finalActive.threadId,
+      reason: 'boundary_failure',
+      ownerFailedContinuityHandle: rev8,
+    },
+  ]) {
+    const continuity = terminal.ownerFailedContinuityHandle
+      ? { kind: 'failed_epoch', handle: rev8, disposition: null, epochThreadId: finalActive.threadId }
+      : target.continuity
+    fs.writeFileSync(
+      config.statePath,
+      JSON.stringify({
+        ...target,
+        continuity,
+        recoveryTerminalFailure: terminal,
+      }),
+    )
+    await new JsonMissionHostStateStore(config).load()
+  }
+
+  const invalidStates = [
+    { ...source, qualificationId: 'qualification.rh-mission.unrelated' },
+    {
+      ...source,
+      releaseTransitions: [
+        { ...source.releaseTransitions[0], reconciledContinuity: { kind: 'failed_epoch', handle: continuityHandle(1, '1') } },
+        source.releaseTransitions[1],
+      ],
+    },
+    { ...source, activeEpoch: { ...sourceActive, predecessorCheckpointHandle: rev2 } },
+    { ...source, completedEpochReceipts: [{}] },
+    { ...target, releaseTransitions: [...target.releaseTransitions, target.releaseTransitions[2]] },
+    {
+      ...target,
+      recoveryTerminalFailure: {
+        sourceContinuityHandle: rev4,
+        replacementThreadId: 'thread.contextual',
+        reason: 'boundary_failure',
+        ownerFailedContinuityHandle: null,
+      },
+    },
+  ]
+  for (const invalid of invalidStates) {
+    fs.writeFileSync(config.statePath, JSON.stringify(invalid))
+    await assert.rejects(() => new JsonMissionHostStateStore(config).load())
+  }
 })
 
 test('runtime lock rejects a second live owner and releases by token', async () => {

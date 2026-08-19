@@ -12,6 +12,7 @@ export const PINNED_COGNITIVE_POLICY_SHA256 =
   'a61babe65d78a4bd136c6e446756cd00e8bc7d029b6cb4928a8e4901ff88898e'
 export const PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA = '0000000000000000000000000000000000000000'
 export const PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA = '0000000000000000000000000000000000000000'
+export const PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA = '0000000000000000000000000000000000000000'
 
 const MODEL_PROJECTION_SCHEMA_VERSION = 'mathematical_research.mission_model_projection.v1'
 const OPERATION_CONTRACT_SCHEMA_VERSION = 'mathematical_research.mission_operation_contract.v1'
@@ -717,6 +718,8 @@ export function verifyCompatibleReleaseTransition(
     (fromReleaseSha === PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA &&
       toReleaseSha === PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA) ||
     (fromReleaseSha === PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA &&
+      toReleaseSha === PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA) ||
+    (fromReleaseSha === PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA &&
       toReleaseSha === config.releaseSha)
   if (
     !supportedEdge ||

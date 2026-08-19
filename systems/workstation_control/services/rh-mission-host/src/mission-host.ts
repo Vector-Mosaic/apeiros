@@ -19,6 +19,7 @@ import type {
 import {
   PROVISIONAL_V1_PREDECESSOR_RELEASE_SHA,
   PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA,
+  PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA,
   qualificationIdForRelease,
   verifyCompatiblePredecessorRelease,
   verifyCompatibleReleaseTransition,
@@ -41,6 +42,22 @@ export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_st
 const MISSION_TOOL_NAME = 'rh_mission'
 const SUCCESSOR_DISPOSITION_TOOL_NAME = 'rh_successor_disposition'
 const SUCCESSOR_DISPOSITIONS = new Set<SuccessorDisposition>(['adopt', 'revise', 'stop'])
+const GOAL_STOP_REASONS = new Set<GoalEpochStopReason>([
+  'wall_clock_deadline',
+  'operator_stop',
+  'boundary_shutdown',
+  'turn_start_failure',
+  'boundary_failure',
+  'shared_authority_loss',
+  'unknown_effect',
+  'mission_consistency_failure',
+  'dead_runner_recovery',
+])
+const DEAD_RUNNER_RECOVERY_DISPOSITIONS = new Set([
+  'active_root_stopped_and_archived',
+  'already_archived_verified',
+  'pending_root_absent_verified',
+])
 const NATIVE_ROLE_MARKERS = {
   constructive: '[RH_ROLE:constructive]',
   hostile: '[RH_ROLE:hostile]',
@@ -167,6 +184,13 @@ export interface ReleaseTransition {
   transitionedAt: string
 }
 
+export interface RecoveryTerminalFailureState {
+  sourceContinuityHandle: string
+  replacementThreadId: string
+  reason: GoalEpochStopReason
+  ownerFailedContinuityHandle: string | null
+}
+
 export interface MissionHostState {
   schemaVersion: typeof HOST_STATE_SCHEMA_VERSION | typeof LEGACY_HOST_STATE_SCHEMA_VERSION
   releaseSha: string
@@ -177,6 +201,7 @@ export interface MissionHostState {
   continuity: ContinuityState | null
   completedEpochReceipts: CompletedEpochReceipt[]
   releaseTransitions?: ReleaseTransition[]
+  recoveryTerminalFailure?: RecoveryTerminalFailureState | null
   updatedAt: string
 }
 
@@ -190,6 +215,7 @@ export interface MissionHostRunResult {
     | 'completed_epoch_limit'
     | 'stopped_by_successor'
     | 'recovery_successor_boundary'
+    | 'recovery_successor_failed'
     | 'operator_stopped'
   completedEpochs: number
   finalContinuity: ContinuityState | null
@@ -261,6 +287,77 @@ function hasContinuityHead(reconstruction: JsonObject): boolean {
   return head !== null
 }
 
+type ParsedContinuityHandle = Readonly<{
+  identity: string
+  revision: number
+  digestSha256: string
+}>
+
+function parseContinuityHandle(handle: string): ParsedContinuityHandle | null {
+  const match = /^ctxh1\/evidence\/([^/]+)\/([1-9][0-9]*)\/([0-9a-f]{64})$/.exec(handle)
+  if (!match) {
+    return null
+  }
+  let identity: string
+  try {
+    identity = decodeURIComponent(match[1]!)
+  } catch {
+    return null
+  }
+  if (encodeURIComponent(identity) !== match[1]) {
+    return null
+  }
+  return {
+    identity,
+    revision: Number(match[2]),
+    digestSha256: match[3]!,
+  }
+}
+
+function continuityHandleFromReference(reference: Record<string, unknown>): string | null {
+  if (
+    typeof reference.identity !== 'string' ||
+    !reference.identity ||
+    !Number.isSafeInteger(reference.revision) ||
+    (reference.revision as number) <= 0 ||
+    typeof reference.digest_sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(reference.digest_sha256)
+  ) {
+    return null
+  }
+  return `ctxh1/evidence/${encodeURIComponent(reference.identity)}/${String(reference.revision)}/${reference.digest_sha256}`
+}
+
+function handlesFormExactContinuitySequence(handles: readonly string[]): boolean {
+  const parsed = handles.map(parseContinuityHandle)
+  if (parsed.some((item) => item === null)) {
+    return false
+  }
+  const rows = parsed as ParsedContinuityHandle[]
+  return rows.every(
+    (row, index) =>
+      row.identity === rows[0]!.identity && (index === 0 || row.revision === rows[index - 1]!.revision + 1),
+  )
+}
+
+function assertVerifiedDeadRunnerCleanup(
+  result: GoalEpochStopResult,
+  active: ActiveEpochState,
+): void {
+  if (
+    result.threadId !== active.threadId ||
+    result.subtreeVerifiedAbsent !== true ||
+    !result.recoveryDisposition ||
+    !DEAD_RUNNER_RECOVERY_DISPOSITIONS.has(result.recoveryDisposition) ||
+    (result.recoveryDisposition === 'active_root_stopped_and_archived' && result.goalCleared !== true) ||
+    (result.recoveryDisposition !== 'active_root_stopped_and_archived' && result.goalCleared !== false) ||
+    (active.phase === 'registered' && result.recoveryDisposition === 'pending_root_absent_verified') ||
+    (active.phase === 'pending' && result.recoveryDisposition !== 'pending_root_absent_verified')
+  ) {
+    throw new Error('RH Mission dead-runner cleanup did not verify the exact archived Goal subtree')
+  }
+}
+
 function defaultState(config: MissionHostConfig): MissionHostState {
   return {
     schemaVersion: HOST_STATE_SCHEMA_VERSION,
@@ -272,6 +369,7 @@ function defaultState(config: MissionHostConfig): MissionHostState {
     continuity: null,
     completedEpochReceipts: [],
     releaseTransitions: [],
+    recoveryTerminalFailure: null,
     updatedAt: new Date().toISOString(),
   }
 }
@@ -494,6 +592,31 @@ function assertContinuity(value: unknown): asserts value is ContinuityState {
   }
 }
 
+function assertRecoveryTerminalFailure(
+  value: unknown,
+): asserts value is RecoveryTerminalFailureState {
+  if (
+    !isRecord(value) ||
+    !exactKeys(value, [
+      'sourceContinuityHandle',
+      'replacementThreadId',
+      'reason',
+      'ownerFailedContinuityHandle',
+    ]) ||
+    typeof value.sourceContinuityHandle !== 'string' ||
+    parseContinuityHandle(value.sourceContinuityHandle) === null ||
+    typeof value.replacementThreadId !== 'string' ||
+    !value.replacementThreadId ||
+    typeof value.reason !== 'string' ||
+    !GOAL_STOP_REASONS.has(value.reason as GoalEpochStopReason) ||
+    (value.ownerFailedContinuityHandle !== null &&
+      (typeof value.ownerFailedContinuityHandle !== 'string' ||
+        parseContinuityHandle(value.ownerFailedContinuityHandle) === null))
+  ) {
+    throw new Error('RH Mission Host terminal recovery failure state is invalid')
+  }
+}
+
 function assertCompletedEpochReceipt(
   value: unknown,
   config: MissionHostConfig,
@@ -653,6 +776,37 @@ function assertReleaseTransition(
   }
 }
 
+function activeEpochHasNoResearchMaterial(active: ActiveEpochState): boolean {
+  return (
+    active.operational.nativeChildren.length === 0 &&
+    active.operational.strategyHandle === null &&
+    active.operational.strategyEventOrdinal === null &&
+    active.operational.checkpointIntent === null &&
+    active.operational.checkpointHandle === null &&
+    active.operational.checkpointDisposition === null &&
+    active.operational.checkpointEventOrdinal === null
+  )
+}
+
+function handlesShareIdentityWithRevisionDelta(
+  earlierHandle: string,
+  laterHandle: string,
+  delta: number,
+): boolean {
+  const earlier = parseContinuityHandle(earlierHandle)
+  const later = parseContinuityHandle(laterHandle)
+  return (
+    earlier !== null &&
+    later !== null &&
+    earlier.identity === later.identity &&
+    later.revision === earlier.revision + delta
+  )
+}
+
+function handleHasRevision(handle: string, revision: number): boolean {
+  return parseContinuityHandle(handle)?.revision === revision
+}
+
 function assertMissionHostState(
   value: unknown,
   config: MissionHostConfig,
@@ -663,6 +817,11 @@ function assertMissionHostState(
   }
   const legacy = value.schemaVersion === LEGACY_HOST_STATE_SCHEMA_VERSION
   const current = value.schemaVersion === HOST_STATE_SCHEMA_VERSION
+  const repairOwned =
+    current &&
+    value.releaseSha === config.releaseSha &&
+    config.releaseSha !== PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA &&
+    config.releaseSha !== PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA
   if (
     (!legacy && !current) ||
     !exactKeys(
@@ -689,6 +848,7 @@ function assertMissionHostState(
             'continuity',
             'completedEpochReceipts',
             'releaseTransitions',
+            ...(repairOwned ? ['recoveryTerminalFailure'] : []),
             'updatedAt',
           ],
     ) ||
@@ -715,16 +875,24 @@ function assertMissionHostState(
     }
   } else {
     if (
-      ![config.releaseSha, PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA].includes(String(value.releaseSha)) ||
+      ![
+        config.releaseSha,
+        PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA,
+        PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA,
+      ].includes(String(value.releaseSha)) ||
       !Array.isArray(value.releaseTransitions)
     ) {
       throw new Error('RH Mission Host v2 state differs from the active release identity')
     }
-    if (value.releaseTransitions.length > 2) {
+    if (value.releaseTransitions.length > 3) {
       throw new Error('RH Mission Host v2 state contains an unsupported release-transition chain')
     }
     if (value.releaseTransitions.length === 0) {
-      if (value.releaseSha !== config.releaseSha || value.qualificationId !== config.qualificationId) {
+      if (
+        value.releaseSha !== config.releaseSha ||
+        value.qualificationId !== config.qualificationId ||
+        value.recoveryTerminalFailure !== null
+      ) {
         throw new Error('RH Mission Host v2 state qualification differs from its active release')
       }
     } else {
@@ -753,13 +921,28 @@ function assertMissionHostState(
           config,
           verifyFilesystemCompatibility,
           PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA,
-          config.releaseSha,
+          PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA,
         )
-        if (
-          config.releaseSha === PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA ||
-          value.releaseSha !== config.releaseSha
-        ) {
-          throw new Error('RH Mission Host v2 two-edge lineage does not end at the active repair release')
+        if (value.releaseTransitions.length === 2) {
+          if (value.releaseSha !== PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA) {
+            throw new Error('RH Mission Host v2 two-edge lineage does not end at the pinned 2ce9 release')
+          }
+        } else {
+          const thirdTransition = value.releaseTransitions[2]
+          assertReleaseTransition(
+            thirdTransition,
+            config,
+            verifyFilesystemCompatibility,
+            PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA,
+            config.releaseSha,
+          )
+          if (
+            config.releaseSha === PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA ||
+            config.releaseSha === PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA ||
+            value.releaseSha !== config.releaseSha
+          ) {
+            throw new Error('RH Mission Host v2 three-edge lineage does not end at the active repair release')
+          }
         }
       }
     }
@@ -783,6 +966,10 @@ function assertMissionHostState(
   const validatedTransitions = current
     ? (value.releaseTransitions as unknown as ReleaseTransition[])
     : []
+
+  if (repairOwned && value.recoveryTerminalFailure !== null) {
+    assertRecoveryTerminalFailure(value.recoveryTerminalFailure)
+  }
 
   if (
     current &&
@@ -811,31 +998,118 @@ function assertMissionHostState(
     }
   }
 
-  if (current && validatedTransitions.length === 2) {
-    const latestFailed = validatedTransitions[1]?.reconciledContinuity
+  if (current && validatedTransitions.length >= 2) {
+    const firstFailed = validatedTransitions[0]?.reconciledContinuity
+    const secondFailed = validatedTransitions[1]?.reconciledContinuity
     if (
-      latestFailed?.kind !== 'failed_epoch' ||
-      validatedTransitions[0]?.reconciledContinuity?.kind !== 'failed_epoch' ||
-      value.completedEpochReceipts.length > 1 ||
-      value.continuity === null
+      firstFailed?.kind !== 'failed_epoch' ||
+      secondFailed?.kind !== 'failed_epoch' ||
+      !handleHasRevision(firstFailed.handle, 2) ||
+      !handleHasRevision(secondFailed.handle, 4) ||
+      !handlesShareIdentityWithRevisionDelta(firstFailed.handle, secondFailed.handle, 2)
     ) {
       throw new Error('RH Mission Host two-edge recovery lineage is not one failed direct successor')
     }
-    if (value.activeEpoch !== null) {
+  }
+
+  if (current && validatedTransitions.length === 2) {
+    const latestFailed = validatedTransitions[1]!.reconciledContinuity!
+    if (
+      value.completedEpochReceipts.length !== 0 ||
+      value.continuity?.kind !== 'failed_epoch' ||
+      value.continuity.handle !== latestFailed.handle ||
+      value.continuity.epochThreadId !== validatedTransitions[1]?.sourceActiveEpochThreadId ||
+      value.activeEpoch === null ||
+      value.recoveryTerminalFailure !== undefined
+    ) {
+      throw new Error('RH Mission Host pinned 2ce9 source is not the exact active zero-receipt replacement')
+    }
+    if (
+      value.activeEpoch.role !== 'fresh_successor' ||
+      value.activeEpoch.predecessorCheckpointHandle !== latestFailed.handle ||
+      value.activeEpoch.openingDisposition !== 'adopt' ||
+      !value.activeEpoch.executiveEpochHandle ||
+      !value.activeEpoch.executiveEpochId ||
+      value.activeEpoch.phase !== 'registered' ||
+      value.activeEpoch.threadId === validatedTransitions[1]?.sourceActiveEpochThreadId ||
+      !handlesFormExactContinuitySequence([
+        latestFailed.handle,
+        value.activeEpoch.executiveEpochHandle,
+      ]) ||
+      !handleHasRevision(value.activeEpoch.executiveEpochHandle, 5) ||
+      !activeEpochHasNoResearchMaterial(value.activeEpoch)
+    ) {
+      throw new Error('RH Mission Host pinned 2ce9 active replacement differs from the retained incident')
+    }
+  }
+
+  if (current && validatedTransitions.length === 3) {
+    const priorFailed = validatedTransitions[1]!.reconciledContinuity!
+    const latestFailed = validatedTransitions[2]?.reconciledContinuity
+    if (
+      latestFailed?.kind !== 'failed_epoch' ||
+      !handleHasRevision(latestFailed.handle, 6) ||
+      !handlesShareIdentityWithRevisionDelta(priorFailed.handle, latestFailed.handle, 2) ||
+      validatedTransitions[2]?.sourceActiveEpochThreadId === null ||
+      validatedTransitions[2]?.sourceActiveEpochThreadId ===
+        validatedTransitions[1]?.sourceActiveEpochThreadId ||
+      value.completedEpochReceipts.length > 1 ||
+      value.continuity === null
+    ) {
+      throw new Error('RH Mission Host three-edge recovery lineage is not the exact failed 2ce9 replacement')
+    }
+    const terminalFailure = value.recoveryTerminalFailure
+    if (terminalFailure !== null) {
+      if (terminalFailure !== undefined) {
+        assertRecoveryTerminalFailure(terminalFailure)
+      }
+      if (
+        terminalFailure === undefined ||
+        value.activeEpoch !== null ||
+        value.completedEpochReceipts.length !== 0 ||
+        terminalFailure.sourceContinuityHandle !== latestFailed.handle ||
+        terminalFailure.replacementThreadId === validatedTransitions[2]?.sourceActiveEpochThreadId
+      ) {
+        throw new Error('RH Mission Host contextual replacement terminal failure is not attributable')
+      }
+      if (terminalFailure.ownerFailedContinuityHandle === null) {
+        if (value.continuity.kind !== 'failed_epoch' || value.continuity.handle !== latestFailed.handle) {
+          throw new Error('RH Mission Host pre-open contextual failure changed owner continuity')
+        }
+      } else if (
+        value.continuity.kind !== 'failed_epoch' ||
+        value.continuity.handle !== terminalFailure.ownerFailedContinuityHandle ||
+        value.continuity.epochThreadId !== terminalFailure.replacementThreadId ||
+        !handleHasRevision(value.continuity.handle, 8) ||
+        !handlesShareIdentityWithRevisionDelta(latestFailed.handle, value.continuity.handle, 2)
+      ) {
+        throw new Error('RH Mission Host contextual replacement failed continuity is not exact')
+      }
+    } else if (value.activeEpoch !== null) {
+      const committedStop =
+        value.activeEpoch.openingDisposition === 'stop' &&
+        value.activeEpoch.executiveEpochHandle !== null
       if (
         value.completedEpochReceipts.length !== 0 ||
         value.activeEpoch.role !== 'fresh_successor' ||
         value.activeEpoch.predecessorCheckpointHandle !== latestFailed.handle ||
-        value.continuity.kind !== 'failed_epoch' ||
-        value.continuity.handle !== latestFailed.handle
+        (committedStop
+          ? value.continuity.kind !== 'executive_epoch' ||
+            value.continuity.handle !== value.activeEpoch.executiveEpochHandle ||
+            value.continuity.disposition !== 'stop' ||
+            value.continuity.epochThreadId !== value.activeEpoch.threadId
+          : value.continuity.kind !== 'failed_epoch' || value.continuity.handle !== latestFailed.handle) ||
+        (value.activeEpoch.executiveEpochHandle !== null &&
+          !handlesFormExactContinuitySequence([
+            latestFailed.handle,
+            value.activeEpoch.executiveEpochHandle,
+          ])) ||
+        (value.activeEpoch.executiveEpochHandle !== null &&
+          !handleHasRevision(value.activeEpoch.executiveEpochHandle, 7))
       ) {
-        throw new Error('RH Mission Host replacement active epoch is not bound to the latest failed transition')
+        throw new Error('RH Mission Host contextual replacement is not bound to the latest failed transition')
       }
-    } else if (value.completedEpochReceipts.length === 0) {
-      if (value.continuity.kind !== 'failed_epoch' || value.continuity.handle !== latestFailed.handle) {
-        throw new Error('RH Mission Host replacement entitlement lost the latest failed continuity')
-      }
-    } else {
+    } else if (value.completedEpochReceipts.length === 1) {
       const replacement = value.completedEpochReceipts[0]
       if (
         replacement?.role !== 'fresh_successor' ||
@@ -843,8 +1117,10 @@ function assertMissionHostState(
         value.continuity.handle !== replacement.ownerContinuityHandle ||
         value.continuity.epochThreadId !== replacement.threadId
       ) {
-        throw new Error('RH Mission Host latest recovery successor receipt is not the one replacement')
+        throw new Error('RH Mission Host latest recovery successor receipt is not the contextual replacement')
       }
+    } else if (value.continuity.kind !== 'failed_epoch' || value.continuity.handle !== latestFailed.handle) {
+      throw new Error('RH Mission Host contextual replacement entitlement lost the latest failed continuity')
     }
   }
 }
@@ -1083,6 +1359,136 @@ function ownerCommittedCheckpointFromIntent(
   }
 }
 
+type OwnerCommittedFailedEpoch = Readonly<{
+  continuity: ContinuityState
+  reason: GoalEpochStopReason
+}>
+
+function ownerCommittedFailedEpochFromActive(
+  reconstruction: JsonObject,
+  active: ActiveEpochState,
+  config: MissionHostConfig,
+  requireExactEmptyIncident: boolean,
+): OwnerCommittedFailedEpoch | null {
+  const head = reconstruction.continuity_head
+  if (!isRecord(head) || head.kind !== 'failed_executive_epoch') {
+    return null
+  }
+  const interval = reconstruction.failed_epoch_interval
+  if (!isRecord(interval) || !exactKeys(interval, ['document', 'reference'])) {
+    throw new Error('Mission reconstruction omitted the exact failed Executive Epoch interval')
+  }
+  const reference = interval.reference
+  const document = interval.document
+  if (
+    !isRecord(reference) ||
+    !isRecord(document) ||
+    !exactKeys(reference, [
+      'digest_sha256',
+      'head_role',
+      'identity',
+      'kind',
+      'owner',
+      'project_id',
+      'revision',
+      'root_identity',
+    ]) ||
+    !exactKeys(document, [
+      'canonical_effect',
+      'committed_material_references',
+      'continuity_evidence_id',
+      'continuity_revision',
+      'correction_eligible',
+      'executive_epoch_id',
+      'executive_epoch_record_sha256',
+      'failed_at',
+      'failure_reason',
+      'failure_stage',
+      'interval_opened_at',
+      'kind',
+      'last_valid_checkpoint',
+      'mathematical_effect',
+      'mission_bundle_sha256',
+      'mission_id',
+      'mission_revision',
+      'project_id',
+      'qualification_consequence',
+      'schema_version',
+      'store_preconditions',
+      'terminal_scope',
+    ])
+  ) {
+    throw new Error('Mission reconstruction failed Executive Epoch has the wrong closed owner shape')
+  }
+  const handle = continuityHandleFromReference(reference)
+  const reason = document.failure_reason
+  if (
+    handle === null ||
+    !exactKeys(head, [
+      'digest_sha256',
+      'head_role',
+      'identity',
+      'kind',
+      'owner',
+      'project_id',
+      'revision',
+      'root_identity',
+    ]) ||
+    Object.keys(reference).some((key) => reference[key] !== head[key]) ||
+    reference.kind !== 'failed_executive_epoch' ||
+    reference.owner !== 'executive_continuity' ||
+    reference.head_role !== 'current' ||
+    reference.project_id !== config.projectId ||
+    typeof reason !== 'string' ||
+    !GOAL_STOP_REASONS.has(reason as GoalEpochStopReason) ||
+    document.schema_version !== 1 ||
+    document.kind !== 'failed_executive_epoch' ||
+    document.continuity_evidence_id !== reference.identity ||
+    document.continuity_revision !== reference.revision ||
+    document.executive_epoch_id !== active.executiveEpochId ||
+    document.mission_id !== config.missionId ||
+    document.project_id !== config.projectId ||
+    document.failure_stage !== 'goal_runtime' ||
+    document.terminal_scope !== 'executive_epoch_local' ||
+    document.qualification_consequence !== 'epoch_not_checkpointed' ||
+    document.canonical_effect !== 'none' ||
+    document.mathematical_effect !== 'none' ||
+    reconstruction.canonical_effect !== 'none' ||
+    reconstruction.mathematical_effect !== 'none' ||
+    reconstruction.current_checkpoint !== null ||
+    !active.executiveEpochHandle ||
+    !handlesFormExactContinuitySequence([
+      active.predecessorCheckpointHandle ?? '',
+      active.executiveEpochHandle,
+      handle,
+    ])
+  ) {
+    throw new Error('Mission owner failed continuity differs from the persisted active Executive Epoch')
+  }
+  if (
+    requireExactEmptyIncident &&
+    (reason !== 'dead_runner_recovery' ||
+      !handleHasRevision(handle, 6) ||
+      document.correction_eligible !== true ||
+      document.last_valid_checkpoint !== null ||
+      !Array.isArray(document.committed_material_references) ||
+      document.committed_material_references.length !== 0 ||
+      reconstruction.strategy_effect !== 'none' ||
+      !activeEpochHasNoResearchMaterial(active))
+  ) {
+    throw new Error('Mission owner failed 2ce9 interval contains an unsupported semantic or material effect')
+  }
+  return {
+    continuity: {
+      kind: 'failed_epoch',
+      handle,
+      disposition: null,
+      epochThreadId: active.threadId,
+    },
+    reason: reason as GoalEpochStopReason,
+  }
+}
+
 export class MissionHost {
   private state: MissionHostState | null = null
   private bridge: MissionOwnerBridge | null
@@ -1182,10 +1588,152 @@ export class MissionHost {
           transitionedAt,
         },
       ],
+      ...([PROVISIONAL_V2_PREDECESSOR_RELEASE_SHA, PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA].includes(
+        compatibility.toReleaseSha,
+      )
+        ? {}
+        : { recoveryTerminalFailure: null }),
       updatedAt: transitionedAt,
     }
     await this.stateStore.save(adopted)
     this.state = adopted
+  }
+
+  private isContextualRecoveryReplacement(active: ActiveEpochState | null): active is ActiveEpochState {
+    if (!active) {
+      return false
+    }
+    const state = this.requireState()
+    const transitions = state.releaseTransitions ?? []
+    const latestFailed = transitions.at(-1)?.reconciledContinuity
+    return (
+      transitions.length === 3 &&
+      state.recoveryTerminalFailure === null &&
+      state.completedEpochReceipts.length === 0 &&
+      latestFailed?.kind === 'failed_epoch' &&
+      active.role === 'fresh_successor' &&
+      active.predecessorCheckpointHandle === latestFailed.handle
+    )
+  }
+
+  private markContextualRecoveryFailure(
+    active: ActiveEpochState,
+    reason: GoalEpochStopReason,
+  ): void {
+    if (!this.isContextualRecoveryReplacement(active)) {
+      return
+    }
+    const state = this.requireState()
+    const sourceContinuityHandle = state.releaseTransitions!.at(-1)!.reconciledContinuity!.handle
+    let ownerFailedContinuityHandle: string | null = null
+    if (state.continuity?.epochThreadId === active.threadId) {
+      if (state.continuity.kind !== 'failed_epoch') {
+        throw new Error('contextual recovery replacement failed without one owner failed continuity')
+      }
+      ownerFailedContinuityHandle = state.continuity.handle
+    } else if (active.executiveEpochHandle !== null) {
+      throw new Error('contextual recovery replacement owner interval remained unterminated')
+    }
+    state.recoveryTerminalFailure = {
+      sourceContinuityHandle,
+      replacementThreadId: active.threadId,
+      reason,
+      ownerFailedContinuityHandle,
+    }
+  }
+
+  private async reconcileAndAdoptPinnedV3Incident(
+    compatibility: CompatiblePredecessorRelease,
+    reconstruction: JsonObject,
+  ): Promise<JsonObject> {
+    const state = this.requireState()
+    assertMissionHostState(state, this.config, false)
+    const active = state.activeEpoch
+    if (
+      state.releaseSha !== PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA ||
+      state.releaseTransitions?.length !== 2 ||
+      !active ||
+      compatibility.fromReleaseSha !== PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA ||
+      compatibility.toReleaseSha !== this.config.releaseSha
+    ) {
+      throw new Error('RH Mission Host repair release requires the exact active 2ce9 incident')
+    }
+    const ownerFailure = ownerCommittedFailedEpochFromActive(
+      reconstruction,
+      active,
+      this.config,
+      true,
+    )
+    if (!ownerFailure) {
+      throw new Error('RH Mission Host 2ce9 incident lacks the exact owner revision-6 failed interval')
+    }
+
+    this.activeEpoch = active
+    await this.withBoundaryInstance(active.workspaceRoot, async (boundary) => {
+      this.recoveringCommittedContinuity = true
+      try {
+        const stopped = await boundary.stopBoundedGoalEpoch(active.threadId, 'dead_runner_recovery', {
+          phase: active.phase,
+          expectedObjective: active.objective,
+          expectedTokenBudget: active.tokenBudget,
+        })
+        assertVerifiedDeadRunnerCleanup(stopped, active)
+      } finally {
+        this.recoveringCommittedContinuity = false
+      }
+    })
+
+    const verifiedReconstruction = await this.requireBridge().reconstruct('host')
+    const verifiedOwnerFailure = ownerCommittedFailedEpochFromActive(
+      verifiedReconstruction,
+      active,
+      this.config,
+      true,
+    )
+    if (
+      !verifiedOwnerFailure ||
+      verifiedOwnerFailure.continuity.handle !== ownerFailure.continuity.handle ||
+      verifiedOwnerFailure.reason !== ownerFailure.reason
+    ) {
+      throw new Error('Mission owner failed continuity changed during exact 2ce9 Goal cleanup')
+    }
+    const adoptionCompatibility = this.verifyReleaseCompatibility(this.config, state.releaseSha)
+    if (
+      adoptionCompatibility.fromReleaseSha !== compatibility.fromReleaseSha ||
+      adoptionCompatibility.toReleaseSha !== compatibility.toReleaseSha ||
+      adoptionCompatibility.compatibilityDigest !== compatibility.compatibilityDigest
+    ) {
+      throw new Error('RH Mission Host release compatibility changed during exact 2ce9 reconciliation')
+    }
+
+    const transitionedAt = new Date().toISOString()
+    const adopted: MissionHostState = {
+      ...state,
+      releaseSha: compatibility.toReleaseSha,
+      activeEpoch: null,
+      continuity: verifiedOwnerFailure.continuity,
+      releaseTransitions: [
+        ...state.releaseTransitions,
+        {
+          fromReleaseSha: compatibility.fromReleaseSha,
+          toReleaseSha: compatibility.toReleaseSha,
+          sourceActiveEpochThreadId: active.threadId,
+          reconciledContinuity: {
+            kind: verifiedOwnerFailure.continuity.kind,
+            handle: verifiedOwnerFailure.continuity.handle,
+          },
+          compatibilityDigest: compatibility.compatibilityDigest,
+          transitionedAt,
+        },
+      ],
+      recoveryTerminalFailure: null,
+      updatedAt: transitionedAt,
+    }
+    await this.stateStore.save(adopted)
+    this.state = adopted
+    this.activeEpoch = null
+    this.pendingCheckpoint = null
+    return verifiedReconstruction
   }
 
   private recoverySuccessorReceipt(): CompletedEpochReceipt | null {
@@ -1943,7 +2491,10 @@ export class MissionHost {
       throw new Error('Goal-local containment callback differs from the active Executive Epoch')
     }
     const state = this.requireState()
-    if (state.continuity?.epochThreadId === active.threadId) {
+    if (
+      state.continuity?.epochThreadId === active.threadId &&
+      state.continuity.kind !== 'executive_epoch'
+    ) {
       return
     }
     if (this.recoveringCommittedContinuity) {
@@ -1965,7 +2516,10 @@ export class MissionHost {
 
   private async recordFailedEpoch(active: ActiveEpochState, context: GoalStopContext): Promise<void> {
     const state = this.requireState()
-    if (state.continuity?.epochThreadId === active.threadId) {
+    if (
+      state.continuity?.epochThreadId === active.threadId &&
+      state.continuity.kind !== 'executive_epoch'
+    ) {
       return
     }
     const failed = await this.requireBridge().recordFailedExecutiveEpoch(context, this.activeBinding())
@@ -1986,6 +2540,47 @@ export class MissionHost {
     }
 
     this.activeEpoch = active
+    const contextualOwnerFailure =
+      this.isContextualRecoveryReplacement(active) && active.executiveEpochHandle !== null
+      ? ownerCommittedFailedEpochFromActive(reconstruction, active, this.config, false)
+      : null
+    if (contextualOwnerFailure) {
+      await this.withBoundaryInstance(active.workspaceRoot, async (boundary) => {
+        this.recoveringCommittedContinuity = true
+        try {
+          const stopped = await boundary.stopBoundedGoalEpoch(active.threadId, 'dead_runner_recovery', {
+            phase: active.phase,
+            expectedObjective: active.objective,
+            expectedTokenBudget: active.tokenBudget,
+          })
+          assertVerifiedDeadRunnerCleanup(stopped, active)
+        } finally {
+          this.recoveringCommittedContinuity = false
+        }
+      })
+      const verifiedReconstruction = await this.requireBridge().reconstruct('host')
+      const verifiedOwnerFailure = ownerCommittedFailedEpochFromActive(
+        verifiedReconstruction,
+        active,
+        this.config,
+        false,
+      )
+      if (
+        !verifiedOwnerFailure ||
+        verifiedOwnerFailure.continuity.handle !== contextualOwnerFailure.continuity.handle ||
+        verifiedOwnerFailure.reason !== contextualOwnerFailure.reason
+      ) {
+        throw new Error('Mission owner contextual failed continuity changed during Goal cleanup')
+      }
+      state.continuity = verifiedOwnerFailure.continuity
+      this.markContextualRecoveryFailure(active, verifiedOwnerFailure.reason)
+      state.activeEpoch = null
+      this.activeEpoch = null
+      this.pendingCheckpoint = null
+      await this.saveState()
+      return verifiedReconstruction
+    }
+
     const persistedContinuity = operationalContinuity(active)
     let committedContinuity =
       persistedContinuity && reconstructionHasExactContinuity(reconstruction, persistedContinuity)
@@ -2049,7 +2644,9 @@ export class MissionHost {
         return
       }
 
-      const alreadyTerminal = state.continuity?.epochThreadId === active.threadId
+      const alreadyTerminal =
+        state.continuity?.epochThreadId === active.threadId &&
+        state.continuity.kind !== 'executive_epoch'
       if (!alreadyTerminal && active.executiveEpochHandle) {
         await this.recordFailedEpoch(active, {
           threadId: active.threadId,
@@ -2058,6 +2655,7 @@ export class MissionHost {
           containmentScope: 'goal_local',
         })
       }
+      this.markContextualRecoveryFailure(active, 'dead_runner_recovery')
       state.activeEpoch = null
       this.activeEpoch = null
       this.pendingCheckpoint = null
@@ -2154,7 +2752,10 @@ export class MissionHost {
       return
     }
     await boundary.stopBoundedGoalEpoch(active.threadId, reason)
-    if (state.continuity?.epochThreadId !== active.threadId && active.executiveEpochHandle) {
+    if (
+      active.executiveEpochHandle &&
+      (state.continuity?.epochThreadId !== active.threadId || state.continuity.kind === 'executive_epoch')
+    ) {
       await this.recordFailedEpoch(active, {
         threadId: active.threadId,
         turnId: active.rootTurnId,
@@ -2164,6 +2765,7 @@ export class MissionHost {
           : 'goal_local',
       })
     }
+    this.markContextualRecoveryFailure(active, reason)
     state.activeEpoch = null
     this.activeEpoch = null
     this.pendingCheckpoint = null
@@ -2252,7 +2854,10 @@ export class MissionHost {
           this.goalRequest(role, objective, successorReconstruction),
         )
       } catch (error) {
-        if (this.activeEpoch?.executiveEpochHandle) {
+        if (
+          this.activeEpoch?.executiveEpochHandle ||
+          this.isContextualRecoveryReplacement(this.activeEpoch)
+        ) {
           try {
             await this.containActive('boundary_failure', boundary)
           } catch (containmentError) {
@@ -2307,11 +2912,25 @@ export class MissionHost {
       : null
     this.bindBridge(this.state.qualificationId)
     let reconstruction = await this.requireBridge().reconstruct('host')
-    reconstruction = await this.reconcilePersistedEpoch(reconstruction)
-    this.assertReconstructionConsistent(reconstruction)
-    if (provisionalCompatibility) {
-      await this.adoptCompatibleRelease(provisionalCompatibility, sourceActiveEpochThreadId, reconstruction)
+    if (
+      provisionalCompatibility &&
+      this.state.releaseSha === PROVISIONAL_V3_PREDECESSOR_RELEASE_SHA
+    ) {
+      reconstruction = await this.reconcileAndAdoptPinnedV3Incident(
+        provisionalCompatibility,
+        reconstruction,
+      )
+    } else {
+      reconstruction = await this.reconcilePersistedEpoch(reconstruction)
+      if (provisionalCompatibility) {
+        await this.adoptCompatibleRelease(
+          provisionalCompatibility,
+          sourceActiveEpochThreadId,
+          reconstruction,
+        )
+      }
     }
+    this.assertReconstructionConsistent(reconstruction)
 
     let completedEpochs = 0
     const atCompletedEpochLimit = (): boolean => {
@@ -2322,8 +2941,18 @@ export class MissionHost {
       return completedReceiptCount === this.config.maxCompletedEpochs
     }
     const atLimitAtStart = atCompletedEpochLimit()
+    if (this.requireState().recoveryTerminalFailure) {
+      return {
+        status: 'recovery_successor_failed',
+        completedEpochs,
+        finalContinuity: this.requireState().continuity,
+      }
+    }
     const recoveryReceiptAtStart = this.recoverySuccessorReceipt()
-    if (this.requireState().releaseTransitions?.length === 2 && recoveryReceiptAtStart) {
+    if (
+      [2, 3].includes(this.requireState().releaseTransitions?.length ?? 0) &&
+      recoveryReceiptAtStart
+    ) {
       return {
         status: 'recovery_successor_boundary',
         completedEpochs,
@@ -2357,13 +2986,32 @@ export class MissionHost {
     let role: ExecutiveRole = this.requireState().continuity ? 'fresh_successor' : 'predecessor'
     while (!signal?.aborted) {
       const predecessorHandle = this.requireState().continuity?.handle ?? null
-      const continuity = await this.runEpoch(
-        role,
-        predecessorHandle,
-        role === 'fresh_successor' ? reconstruction : null,
-        signal,
-      )
+      let continuity: ContinuityState | null
+      try {
+        continuity = await this.runEpoch(
+          role,
+          predecessorHandle,
+          role === 'fresh_successor' ? reconstruction : null,
+          signal,
+        )
+      } catch (error) {
+        if (this.requireState().recoveryTerminalFailure) {
+          return {
+            status: 'recovery_successor_failed',
+            completedEpochs,
+            finalContinuity: this.requireState().continuity,
+          }
+        }
+        throw error
+      }
       if (!continuity) {
+        if (this.requireState().recoveryTerminalFailure) {
+          return {
+            status: 'recovery_successor_failed',
+            completedEpochs,
+            finalContinuity: this.requireState().continuity,
+          }
+        }
         return {
           status: 'operator_stopped',
           completedEpochs,
@@ -2378,7 +3026,10 @@ export class MissionHost {
       this.assertReconstructionConsistent(reconstruction)
       const atLimitAfterEpoch = atCompletedEpochLimit()
       const recoveryReceiptAfterEpoch = this.recoverySuccessorReceipt()
-      if (this.requireState().releaseTransitions?.length === 2 && recoveryReceiptAfterEpoch) {
+      if (
+        [2, 3].includes(this.requireState().releaseTransitions?.length ?? 0) &&
+        recoveryReceiptAfterEpoch
+      ) {
         return { status: 'recovery_successor_boundary', completedEpochs, finalContinuity: continuity }
       }
       if (role === 'fresh_successor' && continuity.disposition === 'stop') {

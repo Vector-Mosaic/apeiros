@@ -1088,6 +1088,19 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
     descendant.stateDbVisible = true
   }
 
+  setNativeDescendantTurnForTest(
+    threadId: string,
+    turnId: string | null,
+    turnStatus: FakeDescendant['turnStatus'],
+  ): void {
+    const descendant = this.descendants.get(threadId)
+    if (!descendant) {
+      throw new Error('fake native descendant is unavailable for turn mutation')
+    }
+    descendant.turnId = turnId
+    descendant.turnStatus = turnStatus
+  }
+
   persistArchivedNativeDescendant(thread: any): void {
     this.descendants.set(thread.id, {
       thread,
@@ -3212,7 +3225,7 @@ test('a descendant rh_mission request is rejected before the handler and termina
   await boundary.stop()
 })
 
-test('native descendant identity accepts persisted own-session thread read before live start', async () => {
+test('native descendant active status binds its exact persisted turn before live start', async () => {
   const boundary = new FakeGoalBoundary(
     path.resolve('artifacts', 'disposable', 'goal-boundary-descendant-status-before-start-test'),
   )
@@ -3265,7 +3278,7 @@ test('native descendant identity accepts persisted own-session thread read befor
       (call) =>
         call.method === 'thread/read' &&
         call.params.threadId === child.id &&
-        call.params.includeTurns === false,
+        call.params.includeTurns === true,
     ).length,
     1,
   )
@@ -3279,7 +3292,7 @@ test('native descendant identity accepts persisted own-session thread read befor
   await boundary.stop()
 })
 
-test('native descendant binds from exact live read before state-DB relation and without thread started', async () => {
+test('native descendant active read before state-DB relation makes a later same-id turn start idempotent', async () => {
   const boundary = new FakeGoalBoundary(
     path.resolve('artifacts', 'disposable', 'goal-boundary-descendant-live-read-before-state-db-test'),
   )
@@ -3345,14 +3358,11 @@ test('native descendant binds from exact live read before state-DB relation and 
   })
 
   assert.deepEqual(violations, [])
-  assert.equal(
-    boundary.calls.filter(
-      (call) =>
-        call.method === 'thread/read' &&
-        call.params.threadId === child.id &&
-        call.params.includeTurns === false,
-    ).length,
-    1,
+  assert.deepEqual(
+    boundary.calls
+      .filter((call) => call.method === 'thread/read' && call.params.threadId === child.id)
+      .map((call) => call.params.includeTurns),
+    [false, true],
   )
   assert.equal(
     boundary.calls.filter(
@@ -3360,7 +3370,130 @@ test('native descendant binds from exact live read before state-DB relation and 
     ).length,
     2,
   )
+  const state = await boundary.readGoalEpochState(handle.threadId)
+  assert.equal(state.nativeDelegations[0]?.turnCount, 1)
+  assert.equal(state.descendants[0]?.activeTurnId, 'turn.live-read-child')
   await boundary.completeNativeDescendant(child.id)
+  await boundary.stop()
+})
+
+test('native descendant active status recovers a missed start before interrupted completion', async () => {
+  const boundary = new FakeGoalBoundary(
+    path.resolve('artifacts', 'disposable', 'goal-boundary-descendant-missed-start-interrupted-test'),
+  )
+  const violations: any[] = []
+  boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+  const handle = await boundary.startBoundedGoalEpoch(request())
+  const child = boundary.nativeDescendantThread('thread.missed-interrupted', handle.threadId, 1)
+  boundary.persistNativeDescendant(child, 'turn.missed-interrupted')
+
+  assert.equal(
+    await boundary.dispatchNotification({
+      jsonrpc: '2.0',
+      method: 'thread/status/changed',
+      params: { threadId: child.id, status: { type: 'active', activeFlags: [] } },
+    }),
+    true,
+  )
+  await boundary.completeNativeDescendant(child.id, 'interrupted')
+
+  assert.deepEqual(violations, [])
+  const state = await boundary.readGoalEpochState(handle.threadId)
+  assert.equal(state.descendants[0]?.activeTurnId, null)
+  assert.deepEqual(state.descendants[0]?.lastCompletedTurn, {
+    turnId: 'turn.missed-interrupted',
+    status: 'interrupted',
+  })
+  await boundary.stop()
+})
+
+test('native descendant active status recovers a missed start before completed completion', async () => {
+  const boundary = new FakeGoalBoundary(
+    path.resolve('artifacts', 'disposable', 'goal-boundary-descendant-missed-start-completed-test'),
+  )
+  const violations: any[] = []
+  boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+  const handle = await boundary.startBoundedGoalEpoch(request())
+  const child = boundary.nativeDescendantThread('thread.missed-completed', handle.threadId, 1)
+  boundary.persistNativeDescendant(child, 'turn.missed-completed')
+
+  assert.equal(
+    await boundary.dispatchNotification({
+      jsonrpc: '2.0',
+      method: 'thread/status/changed',
+      params: { threadId: child.id, status: 'active' },
+    }),
+    true,
+  )
+  await boundary.completeNativeDescendant(child.id)
+
+  assert.deepEqual(violations, [])
+  const state = await boundary.readGoalEpochState(handle.threadId)
+  assert.equal(state.descendants[0]?.activeTurnId, null)
+  assert.deepEqual(state.descendants[0]?.lastCompletedTurn, {
+    turnId: 'turn.missed-completed',
+    status: 'completed',
+  })
+  await boundary.stop()
+})
+
+test('native descendant active status rejects an absent or conflicting current turn', async () => {
+  for (const variant of ['absent', 'conflicting'] as const) {
+    const boundary = new FakeGoalBoundary(
+      path.resolve('artifacts', 'disposable', `goal-boundary-descendant-active-${variant}-test`),
+    )
+    const violations: any[] = []
+    boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+    const handle = await boundary.startBoundedGoalEpoch(request())
+    const child = boundary.nativeDescendantThread(`thread.active-${variant}`, handle.threadId, 1)
+    if (variant === 'absent') {
+      boundary.persistNativeDescendant(child, `turn.active-${variant}`)
+      boundary.setNativeDescendantTurnForTest(child.id, null, null)
+    } else {
+      await boundary.startNativeDescendant(child.id, handle.threadId, 1, 'turn.active-original')
+      boundary.setNativeDescendantTurnForTest(child.id, 'turn.active-conflicting', 'inProgress')
+    }
+
+    assert.equal(
+      await boundary.dispatchNotification({
+        jsonrpc: '2.0',
+        method: 'thread/status/changed',
+        params: { threadId: child.id, status: 'active' },
+      }),
+      true,
+    )
+    await boundary.waitForFatalBoundaryFence()
+    assert.equal(violations.at(-1)?.category, 'descendant_active_turn_reconciliation_failed')
+    await boundary.stop()
+  }
+})
+
+test('native descendant normal ordered start and completion path is unchanged', async () => {
+  const boundary = new FakeGoalBoundary(
+    path.resolve('artifacts', 'disposable', 'goal-boundary-descendant-normal-ordered-test'),
+  )
+  const violations: any[] = []
+  boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+  const handle = await boundary.startBoundedGoalEpoch(request())
+
+  await boundary.startNativeDescendant('thread.normal-ordered', handle.threadId, 1, 'turn.normal-ordered')
+  assert.equal(
+    boundary.calls.some(
+      (call) =>
+        call.method === 'thread/read' &&
+        call.params.threadId === 'thread.normal-ordered' &&
+        call.params.includeTurns === true,
+    ),
+    false,
+  )
+  await boundary.completeNativeDescendant('thread.normal-ordered')
+
+  assert.deepEqual(violations, [])
+  const state = await boundary.readGoalEpochState(handle.threadId)
+  assert.deepEqual(state.descendants[0]?.lastCompletedTurn, {
+    turnId: 'turn.normal-ordered',
+    status: 'completed',
+  })
   await boundary.stop()
 })
 
@@ -3384,12 +3517,21 @@ test('native descendant lifecycle rejects an unrelated exact thread-read envelop
     await boundary.dispatchNotification({
       jsonrpc: '2.0',
       method: 'thread/status/changed',
-      params: { threadId: child.id, status: 'idle' },
+      params: { threadId: child.id, status: 'active' },
     }),
     true,
   )
   await boundary.waitForFatalBoundaryFence()
   assert.equal(violations.at(-1)?.category, 'descendant_identity_reconciliation_failed')
+  assert.equal(
+    boundary.calls.some(
+      (call) =>
+        call.method === 'thread/read' &&
+        call.params.threadId === child.id &&
+        call.params.includeTurns === true,
+    ),
+    true,
+  )
   assert.equal(
     boundary.calls.some(
       (call) => call.method === 'thread/resume' && call.params.threadId === child.id,

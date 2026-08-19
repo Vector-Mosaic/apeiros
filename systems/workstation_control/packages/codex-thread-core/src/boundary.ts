@@ -1452,6 +1452,13 @@ class AppServerRequestTimeoutError extends Error {
   }
 }
 
+class QualificationActiveTurnReconciliationError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'QualificationActiveTurnReconciliationError'
+  }
+}
+
 class QualificationBoundaryStageError extends Error {
   readonly qualificationStage: string
   readonly cleanupError: string | null
@@ -1969,6 +1976,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     thread: any,
     representation: 'live' | 'stateDb' | 'read',
     archived = false,
+    allowTurns = false,
   ): QualificationDescendantRuntime {
     const threadId = typeof thread?.id === 'string' && thread.id.trim() ? thread.id : null
     const parentThreadId =
@@ -2010,7 +2018,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       !Number.isSafeInteger(source.depth) ||
       source.depth !== expectedDepth ||
       !Array.isArray(thread?.turns) ||
-      thread.turns.length !== 0
+      (!allowTurns && thread.turns.length !== 0)
     ) {
       throw new Error('qualification descendant does not match the pinned native-subagent envelope')
     }
@@ -2442,8 +2450,9 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
   private async resolveQualificationLifecycleThreadBindingByRead(
     threadId: string,
     archived = false,
+    reconcileActiveTurn = false,
   ): Promise<QualificationThreadBinding> {
-    const response = await this.request('thread/read', { threadId, includeTurns: false })
+    const response = await this.request('thread/read', { threadId, includeTurns: reconcileActiveTurn })
     const thread = extractThreadResult(response).thread
     if (!thread || thread.id !== threadId) {
       throw new Error('thread/read returned the wrong qualification lifecycle thread')
@@ -2459,6 +2468,7 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       thread,
       'read',
       archived,
+      reconcileActiveTurn,
     )
     if (!archived) {
       await this.attestQualificationThreadByResume(
@@ -2467,10 +2477,43 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
         descendant,
       )
     }
+    if (reconcileActiveTurn) {
+      this.bindQualificationDescendantActiveTurn(descendant, thread)
+    }
     return {
       rootThreadId: parentBinding.rootThreadId,
       runtime: parentBinding.runtime,
       descendant,
+    }
+  }
+
+  private bindQualificationDescendantActiveTurn(
+    descendant: QualificationDescendantRuntime,
+    thread: any,
+  ): void {
+    const activeTurns = Array.isArray(thread?.turns)
+      ? thread.turns.filter((turn: any) => turn?.status === 'inProgress')
+      : []
+    const activeTurnId = activeTurns.length === 1 ? activeTurns[0]?.id : null
+    if (
+      thread?.status?.type !== 'active' ||
+      activeTurns.length !== 1 ||
+      typeof activeTurnId !== 'string' ||
+      !activeTurnId.trim()
+    ) {
+      throw new QualificationActiveTurnReconciliationError(
+        'thread/read did not return exactly one current active descendant turn',
+      )
+    }
+    if (descendant.turnId !== null && descendant.turnId !== activeTurnId) {
+      throw new QualificationActiveTurnReconciliationError(
+        'thread/read returned an active descendant turn that conflicts with the bound turn',
+      )
+    }
+    if (descendant.turnId === null) {
+      descendant.turnId = activeTurnId
+      descendant.turnCount += 1
+      descendant.terminalStatus = null
     }
   }
 
@@ -2985,9 +3028,11 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
           this.initiateQualificationProtocolViolation('descendant_turn_started_while_another_turn_is_active', message)
           return true
         }
-        binding.descendant.turnId = turnId
-        binding.descendant.turnCount += 1
-        binding.descendant.terminalStatus = null
+        if (binding.descendant.turnId === null) {
+          binding.descendant.turnId = turnId
+          binding.descendant.turnCount += 1
+          binding.descendant.terminalStatus = null
+        }
         return true
       }
       if (binding.runtime.stopping) {
@@ -3158,14 +3203,25 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
         return true
       }
       let binding: QualificationThreadBinding | null
+      const activeDescendantStatus =
+        message.method === 'thread/status/changed' &&
+        (message?.params?.status === 'active' || message?.params?.status?.type === 'active')
       try {
+        const existing = this.findQualificationThreadBinding(threadId)
         binding =
-          this.findQualificationThreadBinding(threadId) ??
-          (await this.resolveQualificationLifecycleThreadBindingByRead(
-            threadId,
-            message.method === 'thread/archived',
-          ))
-      } catch {
+          activeDescendantStatus && existing?.descendant
+            ? await this.resolveQualificationLifecycleThreadBindingByRead(threadId, false, true)
+            : existing ??
+              (await this.resolveQualificationLifecycleThreadBindingByRead(
+                threadId,
+                message.method === 'thread/archived',
+                activeDescendantStatus,
+              ))
+      } catch (error) {
+        if (activeDescendantStatus && error instanceof QualificationActiveTurnReconciliationError) {
+          this.initiateQualificationProtocolViolation('descendant_active_turn_reconciliation_failed', message)
+          return true
+        }
         this.initiateQualificationProtocolViolation('descendant_identity_reconciliation_failed', message)
         return true
       }
