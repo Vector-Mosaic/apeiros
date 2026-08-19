@@ -1167,6 +1167,7 @@ export function qualificationConfigArgs(
   ].join(', ')
   const overrides = [
     `permissions.${permissionProfileId}=${profile}`,
+    `default_permissions=${JSON.stringify(permissionProfileId)}`,
     `agents.max_depth=${maxConcurrentSubagents}`,
     `model=${JSON.stringify(expectedModel)}`,
     'model_provider="openai"',

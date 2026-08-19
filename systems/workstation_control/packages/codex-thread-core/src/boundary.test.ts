@@ -275,7 +275,7 @@ async function readCapturedAppServerEnvironment(capturePath: string): Promise<an
   throw new Error('capturing App Server fixture did not write its child environment')
 }
 
-test('qualification config defines no-environment defenses without relying on a process default profile', () => {
+test('qualification config defines no-environment defenses with the dynamic profile as the exact process default', () => {
   const base = path.resolve('artifacts', 'disposable', 'goal-boundary-profile-test')
   const workspaceRoot = path.join(base, 'goal')
   const args = qualificationConfigArgs(
@@ -292,9 +292,14 @@ test('qualification config defines no-environment defenses without relying on a 
     workspaceRoot,
   )
   const overrides = args.filter((value, index) => args[index - 1] === '-c')
-  assert.equal(overrides.some((value) => value.startsWith('default_permissions=')), false)
   const profile = overrides.find((value) => value.startsWith(`permissions.${PERMISSION_PROFILE_ID}=`))
   assert.ok(profile)
+  const defaultProfile = `default_permissions=${JSON.stringify(PERMISSION_PROFILE_ID)}`
+  assert.deepEqual(
+    overrides.filter((value) => value.startsWith('default_permissions=')),
+    [defaultProfile],
+  )
+  assert.equal(overrides.indexOf(defaultProfile), overrides.indexOf(profile) + 1)
   const normalizedWorkspaceRoot = path.resolve(workspaceRoot).replaceAll('\\', '/')
   const normalizedWorkspaceParent = path.dirname(path.resolve(workspaceRoot)).replaceAll('\\', '/')
   const normalizedWorkspaceTemporaryRoot = path.join(path.dirname(path.resolve(workspaceRoot)), 'temp').replaceAll('\\', '/')
@@ -362,6 +367,12 @@ test('Linux RH Mission config preserves the closed process policy without a Wind
   )
 
   assert.ok(profile)
+  const defaultProfile = `default_permissions=${JSON.stringify(LINUX_PERMISSION_PROFILE_ID)}`
+  assert.deepEqual(
+    overrides.filter((value) => value.startsWith('default_permissions=')),
+    [defaultProfile],
+  )
+  assert.equal(overrides.indexOf(defaultProfile), overrides.indexOf(profile) + 1)
   assert.ok(profile.includes('description = "RH Mission Linux workspace confinement"'))
   assert.ok(profile.includes('network = { enabled = false }'))
   assert.equal(overrides.some((value) => value.startsWith('windows.sandbox=')), false)
@@ -633,6 +644,22 @@ test('qualification App Server child receives only the pinned sibling temp envir
 
   await boundary.start()
   const captured = await readCapturedAppServerEnvironment(fixture.capturePath)
+  const capturedOverrides = captured.argv.filter(
+    (value: string, index: number) => captured.argv[index - 1] === '-c',
+  )
+  const capturedProfile = capturedOverrides.find((value: string) =>
+    value.startsWith(`permissions.${PERMISSION_PROFILE_ID}=`),
+  )
+  const capturedDefaultProfile = `default_permissions=${JSON.stringify(PERMISSION_PROFILE_ID)}`
+  assert.ok(capturedProfile)
+  assert.deepEqual(
+    capturedOverrides.filter((value: string) => value.startsWith('default_permissions=')),
+    [capturedDefaultProfile],
+  )
+  assert.equal(
+    capturedOverrides.indexOf(capturedDefaultProfile),
+    capturedOverrides.indexOf(capturedProfile) + 1,
+  )
   assert.deepEqual(
     { dev: fs.statSync(captured.cwd).dev, ino: fs.statSync(captured.cwd).ino },
     { dev: fs.statSync(workspaceRoot).dev, ino: fs.statSync(workspaceRoot).ino },
