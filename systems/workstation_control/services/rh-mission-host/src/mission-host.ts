@@ -53,6 +53,7 @@ const GOAL_STOP_REASONS = new Set<GoalEpochStopReason>([
   'mission_consistency_failure',
   'dead_runner_recovery',
 ])
+const USAGE_LIMITED_REASON = 'usageLimited' as const
 const DEAD_RUNNER_RECOVERY_DISPOSITIONS = new Set([
   'active_root_stopped_and_archived',
   'already_archived_verified',
@@ -216,6 +217,7 @@ export interface MissionHostRunResult {
     | 'stopped_by_successor'
     | 'recovery_successor_boundary'
     | 'recovery_successor_failed'
+    | 'usage_limited'
     | 'operator_stopped'
   completedEpochs: number
   finalContinuity: ContinuityState | null
@@ -245,6 +247,7 @@ type SuccessorOwnerOpenDiagnostic = Readonly<{
 type HostDiagnosticSink = (diagnostic: SuccessorOwnerOpenDiagnostic) => void
 type EpochMonitorResult =
   | Readonly<{ status: 'completed'; continuity: ContinuityState }>
+  | Readonly<{ status: 'usage_limited' }>
   | Readonly<{ status: 'operator_stop' }>
 type OwnerOpenHeadAfterFailure =
   | Readonly<{ status: 'unchanged' }>
@@ -1503,8 +1506,12 @@ function ownerCommittedCheckpointFromIntent(
 
 type OwnerCommittedFailedEpoch = Readonly<{
   continuity: ContinuityState
-  reason: GoalEpochStopReason
+  reason: GoalEpochStopReason | typeof USAGE_LIMITED_REASON
 }>
+
+type PersistedEpochReconciliationResult =
+  | Readonly<{ status: 'ready'; reconstruction: JsonObject }>
+  | Readonly<{ status: 'usage_limited'; reconstruction: JsonObject }>
 
 function ownerCommittedFailedEpochFromActive(
   reconstruction: JsonObject,
@@ -1566,6 +1573,12 @@ function ownerCommittedFailedEpochFromActive(
     throw new Error('Mission reconstruction failed Executive Epoch has the wrong closed owner shape')
   }
   const reason = document.failure_reason
+  const continuityHandles =
+    typeof active.executiveEpochHandle === 'string'
+      ? active.predecessorCheckpointHandle === null
+        ? [active.executiveEpochHandle, handle]
+        : [active.predecessorCheckpointHandle, active.executiveEpochHandle, handle]
+      : []
   if (
     !exactKeys(head, [
       'digest_sha256',
@@ -1591,7 +1604,7 @@ function ownerCommittedFailedEpochFromActive(
     parsedHandle.identity !== reference.identity ||
     parsedHandle.revision !== reference.revision ||
     typeof reason !== 'string' ||
-    !GOAL_STOP_REASONS.has(reason as GoalEpochStopReason) ||
+    (reason !== USAGE_LIMITED_REASON && !GOAL_STOP_REASONS.has(reason as GoalEpochStopReason)) ||
     document.schema_version !== 1 ||
     document.kind !== 'failed_executive_epoch' ||
     document.continuity_evidence_id !== reference.identity ||
@@ -1608,13 +1621,20 @@ function ownerCommittedFailedEpochFromActive(
     reconstruction.mathematical_effect !== 'none' ||
     reconstruction.current_checkpoint !== null ||
     !active.executiveEpochHandle ||
-    !handlesFormExactContinuitySequence([
-      active.predecessorCheckpointHandle ?? '',
-      active.executiveEpochHandle,
-      handle,
-    ])
+    !handlesFormExactContinuitySequence(continuityHandles)
   ) {
     throw new Error('Mission owner failed continuity differs from the persisted active Executive Epoch')
+  }
+  if (
+    reason === USAGE_LIMITED_REASON &&
+    (document.correction_eligible !== true ||
+      document.last_valid_checkpoint !== null ||
+      !Array.isArray(document.committed_material_references) ||
+      document.committed_material_references.length !== 0 ||
+      reconstruction.strategy_effect !== 'none' ||
+      !activeEpochHasNoResearchMaterial(active))
+  ) {
+    throw new Error('Mission owner usage-limited interval contains an unsupported semantic or material effect')
   }
   if (
     requireExactEmptyIncident &&
@@ -1636,7 +1656,7 @@ function ownerCommittedFailedEpochFromActive(
       disposition: null,
       epochThreadId: active.threadId,
     },
-    reason: reason as GoalEpochStopReason,
+    reason: reason as GoalEpochStopReason | typeof USAGE_LIMITED_REASON,
   }
 }
 
@@ -2774,46 +2794,84 @@ export class MissionHost {
     }
   }
 
-  private async reconcilePersistedEpoch(reconstruction: JsonObject): Promise<JsonObject> {
+  private async stopAndVerifyOwnerCommittedFailedEpoch(
+    active: ActiveEpochState,
+    expected: OwnerCommittedFailedEpoch,
+  ): Promise<Readonly<{ reconstruction: JsonObject; ownerFailure: OwnerCommittedFailedEpoch }>> {
+    await this.withBoundaryInstance(active.workspaceRoot, async (boundary) => {
+      this.recoveringCommittedContinuity = true
+      try {
+        const stopped = await boundary.stopBoundedGoalEpoch(active.threadId, 'dead_runner_recovery', {
+          phase: active.phase,
+          expectedObjective: active.objective,
+          expectedTokenBudget: active.tokenBudget,
+        })
+        assertVerifiedDeadRunnerCleanup(stopped, active)
+      } finally {
+        this.recoveringCommittedContinuity = false
+      }
+    })
+    const verifiedReconstruction = await this.requireBridge().reconstruct('host')
+    const verifiedOwnerFailure = ownerCommittedFailedEpochFromActive(
+      verifiedReconstruction,
+      active,
+      this.config,
+      false,
+    )
+    if (
+      !verifiedOwnerFailure ||
+      verifiedOwnerFailure.continuity.handle !== expected.continuity.handle ||
+      verifiedOwnerFailure.reason !== expected.reason
+    ) {
+      throw new Error('Mission owner failed continuity changed during Goal cleanup')
+    }
+    return { reconstruction: verifiedReconstruction, ownerFailure: verifiedOwnerFailure }
+  }
+
+  private async reconcilePersistedEpoch(
+    reconstruction: JsonObject,
+  ): Promise<PersistedEpochReconciliationResult> {
     const state = this.requireState()
     const active = state.activeEpoch
     if (!active) {
       this.assertReconstructionConsistent(reconstruction)
-      return reconstruction
+      return { status: 'ready', reconstruction }
     }
 
     this.activeEpoch = active
-    const contextualOwnerFailure =
-      this.isContextualRecoveryReplacement(active) && active.executiveEpochHandle !== null
+    const ownerFailure =
+      active.executiveEpochHandle !== null
       ? ownerCommittedFailedEpochFromActive(reconstruction, active, this.config, false)
       : null
+    if (ownerFailure?.reason === USAGE_LIMITED_REASON) {
+      const verified = await this.stopAndVerifyOwnerCommittedFailedEpoch(active, ownerFailure)
+      const candidate = structuredClone(state)
+      candidate.continuity = verified.ownerFailure.continuity
+      const terminalFailure = this.contextualRecoveryFailure(candidate, active, 'boundary_failure')
+      if (terminalFailure !== null) {
+        candidate.recoveryTerminalFailure = terminalFailure
+      }
+      candidate.activeEpoch = null
+      candidate.updatedAt = new Date().toISOString()
+      await this.stateStore.save(candidate)
+      this.state = candidate
+      this.activeEpoch = null
+      this.pendingCheckpoint = null
+      this.assertReconstructionConsistent(verified.reconstruction)
+      return { status: 'usage_limited', reconstruction: verified.reconstruction }
+    }
+
+    const contextualOwnerFailure = this.isContextualRecoveryReplacement(active)
+      ? ownerFailure
+      : null
+    if (ownerFailure && !contextualOwnerFailure) {
+      throw new Error('Mission owner committed a non-usage-limited failure outside contextual recovery')
+    }
     if (contextualOwnerFailure) {
-      await this.withBoundaryInstance(active.workspaceRoot, async (boundary) => {
-        this.recoveringCommittedContinuity = true
-        try {
-          const stopped = await boundary.stopBoundedGoalEpoch(active.threadId, 'dead_runner_recovery', {
-            phase: active.phase,
-            expectedObjective: active.objective,
-            expectedTokenBudget: active.tokenBudget,
-          })
-          assertVerifiedDeadRunnerCleanup(stopped, active)
-        } finally {
-          this.recoveringCommittedContinuity = false
-        }
-      })
-      const verifiedReconstruction = await this.requireBridge().reconstruct('host')
-      const verifiedOwnerFailure = ownerCommittedFailedEpochFromActive(
-        verifiedReconstruction,
-        active,
-        this.config,
-        false,
-      )
-      if (
-        !verifiedOwnerFailure ||
-        verifiedOwnerFailure.continuity.handle !== contextualOwnerFailure.continuity.handle ||
-        verifiedOwnerFailure.reason !== contextualOwnerFailure.reason
-      ) {
-        throw new Error('Mission owner contextual failed continuity changed during Goal cleanup')
+      const verified = await this.stopAndVerifyOwnerCommittedFailedEpoch(active, contextualOwnerFailure)
+      const verifiedOwnerFailure = verified.ownerFailure
+      if (verifiedOwnerFailure.reason === USAGE_LIMITED_REASON) {
+        throw new Error('Mission owner contextual failure changed to usageLimited during Goal cleanup')
       }
       state.continuity = verifiedOwnerFailure.continuity
       state.recoveryTerminalFailure = this.contextualRecoveryFailure(
@@ -2825,7 +2883,7 @@ export class MissionHost {
       this.activeEpoch = null
       this.pendingCheckpoint = null
       await this.saveState()
-      return verifiedReconstruction
+      return { status: 'ready', reconstruction: verified.reconstruction }
     }
 
     let contextualPreHandleOwnerHead: OwnerOpenHeadAfterFailure | null = null
@@ -2933,7 +2991,7 @@ export class MissionHost {
       this.pendingCheckpoint = null
       await this.saveState()
     })
-    return this.requireBridge().reconstruct('host')
+    return { status: 'ready', reconstruction: await this.requireBridge().reconstruct('host') }
   }
 
   private goalRequest(
@@ -3017,7 +3075,11 @@ export class MissionHost {
     return objectiveForRole(this.config, role)
   }
 
-  private async containActive(reason: GoalEpochStopReason, boundary = this.requireBoundary()): Promise<void> {
+  private async containActive(
+    reason: GoalEpochStopReason,
+    boundary = this.requireBoundary(),
+    failedEpochReason: string = reason,
+  ): Promise<void> {
     const state = this.requireState()
     const active = this.activeEpoch
     if (!active) {
@@ -3032,7 +3094,7 @@ export class MissionHost {
       nextContinuity = await this.recordFailedEpoch(active, {
         threadId: active.threadId,
         turnId: active.rootTurnId,
-        reason,
+        reason: failedEpochReason,
         containmentScope: ['shared_authority_loss', 'unknown_effect', 'mission_consistency_failure'].includes(reason)
           ? 'mission_fence'
           : 'goal_local',
@@ -3115,7 +3177,10 @@ export class MissionHost {
         await this.saveState()
         return { status: 'completed', continuity }
       }
-      if (!observed.goal || ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(observed.goal.status)) {
+      if (observed.goal?.status === 'usageLimited') {
+        return { status: 'usage_limited' }
+      }
+      if (!observed.goal || ['paused', 'blocked', 'budgetLimited'].includes(observed.goal.status)) {
         throw new Error(`Executive Epoch reached a non-success terminal: ${observed.goal?.status ?? 'goal_absent'}`)
       }
       await this.sleep(this.config.pollIntervalMs)
@@ -3127,7 +3192,7 @@ export class MissionHost {
     predecessorCheckpointHandle: string | null,
     successorReconstruction: JsonObject | null,
     signal?: AbortSignal,
-  ): Promise<ContinuityState | null> {
+  ): Promise<EpochMonitorResult> {
     const objective = this.roleObjective(role)
     this.pendingCheckpoint = null
     const workspaceRoot = await this.allocateGoalWorkspace()
@@ -3174,9 +3239,14 @@ export class MissionHost {
         if (monitored.status === 'operator_stop') {
           containmentAttempted = true
           await this.containActive('operator_stop', boundary)
-          return null
+          return monitored
         }
-        return monitored.continuity
+        if (monitored.status === 'usage_limited') {
+          containmentAttempted = true
+          await this.containActive('boundary_failure', boundary, 'usageLimited')
+          return monitored
+        }
+        return monitored
       } catch (error) {
         if (this.successorOwnerOpenFatal !== null) {
           throw error
@@ -3214,7 +3284,15 @@ export class MissionHost {
         reconstruction,
       )
     } else {
-      reconstruction = await this.reconcilePersistedEpoch(reconstruction)
+      const reconciliation = await this.reconcilePersistedEpoch(reconstruction)
+      reconstruction = reconciliation.reconstruction
+      if (reconciliation.status === 'usage_limited') {
+        return {
+          status: 'usage_limited',
+          completedEpochs: 0,
+          finalContinuity: this.requireState().continuity,
+        }
+      }
       if (provisionalCompatibility) {
         await this.adoptCompatibleRelease(
           provisionalCompatibility,
@@ -3279,9 +3357,9 @@ export class MissionHost {
     let role: ExecutiveRole = this.requireState().continuity ? 'fresh_successor' : 'predecessor'
     while (!signal?.aborted) {
       const predecessorHandle = this.requireState().continuity?.handle ?? null
-      let continuity: ContinuityState | null
+      let epochResult: EpochMonitorResult
       try {
-        continuity = await this.runEpoch(
+        epochResult = await this.runEpoch(
           role,
           predecessorHandle,
           role === 'fresh_successor' ? reconstruction : null,
@@ -3297,7 +3375,7 @@ export class MissionHost {
         }
         throw error
       }
-      if (!continuity) {
+      if (epochResult.status === 'operator_stop') {
         if (this.requireState().recoveryTerminalFailure) {
           return {
             status: 'recovery_successor_failed',
@@ -3311,6 +3389,14 @@ export class MissionHost {
           finalContinuity: this.requireState().continuity,
         }
       }
+      if (epochResult.status === 'usage_limited') {
+        return {
+          status: 'usage_limited',
+          completedEpochs,
+          finalContinuity: this.requireState().continuity,
+        }
+      }
+      const continuity = epochResult.continuity
       completedEpochs += 1
       reconstruction = await this.requireBridge().reconstruct(
         role,

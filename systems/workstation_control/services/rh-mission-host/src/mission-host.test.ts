@@ -217,6 +217,15 @@ class FakeBridge implements MissionOwnerBridge {
   continuityPresent = false
   continuityHead: JsonObject | null = null
   currentCheckpoint: JsonObject | null = null
+  readonly terminatedGoalContexts: GoalStopContext[] = []
+  readonly failedEpochContexts: GoalStopContext[] = []
+  private committedFailure: {
+    reason: string
+    executiveEpochId: string
+    continuityIdentity: string
+    recordHandleIdentity: string
+    revision: number
+  } | null = null
 
   constructor(
     private readonly events: string[],
@@ -225,6 +234,54 @@ class FakeBridge implements MissionOwnerBridge {
 
   async reconstruct(role: MissionHostRole, phase?: 'predecessor_complete'): Promise<JsonObject> {
     this.events.push(`reconstruct:${role}:${phase ?? 'none'}`)
+    if (this.committedFailure !== null) {
+      const failure = this.committedFailure
+      const reference = {
+        digest_sha256: 'f'.repeat(64),
+        head_role: 'current',
+        identity: failure.continuityIdentity,
+        kind: 'failed_executive_epoch',
+        owner: 'executive_continuity',
+        project_id: 'project.rh',
+        revision: failure.revision,
+        root_identity: 'a'.repeat(64),
+      }
+      return {
+        continuity_head: reference,
+        current_checkpoint: null,
+        failed_epoch_interval: {
+          reference,
+          record_handle: `ctxh1/evidence/${encodeURIComponent(failure.recordHandleIdentity)}/${failure.revision}/${'f'.repeat(64)}`,
+          document: {
+            canonical_effect: 'none',
+            committed_material_references: [],
+            continuity_evidence_id: failure.continuityIdentity,
+            continuity_revision: failure.revision,
+            correction_eligible: true,
+            executive_epoch_id: failure.executiveEpochId,
+            executive_epoch_record_sha256: 'b'.repeat(64),
+            failed_at: '2026-08-19T00:00:02Z',
+            failure_reason: failure.reason,
+            failure_stage: 'goal_runtime',
+            interval_opened_at: '2026-08-19T00:00:01Z',
+            kind: 'failed_executive_epoch',
+            last_valid_checkpoint: null,
+            mathematical_effect: 'none',
+            mission_bundle_sha256: 'c'.repeat(64),
+            mission_id: 'mission.rh',
+            mission_revision: 1,
+            project_id: 'project.rh',
+            qualification_consequence: 'epoch_not_checkpointed',
+            schema_version: 1,
+            store_preconditions: {},
+            terminal_scope: 'executive_epoch_local',
+          },
+        },
+        strategy_effect: 'none',
+        canonical_effect: 'none',
+        mathematical_effect: 'none',
+      }
+    }
     return {
       continuity_head: this.continuityHead ?? (this.continuityPresent ? { kind: 'terminal' } : null),
       current_checkpoint: this.currentCheckpoint,
@@ -236,6 +293,7 @@ class FakeBridge implements MissionOwnerBridge {
       `open:${input.role}:${input.openingDisposition}:${input.predecessorCheckpointHandle ?? 'none'}`,
     )
     this.continuityPresent = true
+    this.committedFailure = null
     this.continuityHead = {
       kind: 'executive_epoch',
       identity: `epoch.${input.rootThreadId}`,
@@ -333,7 +391,8 @@ class FakeBridge implements MissionOwnerBridge {
     }
   }
 
-  async terminateGoal(_context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+  async terminateGoal(context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+    this.terminatedGoalContexts.push(structuredClone(context))
     this.events.push(`terminate:${binding.role}`)
     return { status: 'contained' }
   }
@@ -343,10 +402,34 @@ class FakeBridge implements MissionOwnerBridge {
     return { status: 'fenced' }
   }
 
-  async recordFailedExecutiveEpoch(_context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+  async recordFailedExecutiveEpoch(context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+    this.failedEpochContexts.push(structuredClone(context))
     this.events.push(`failed:${binding.role}`)
     this.continuityPresent = true
-    return { failed_epoch_handle: `failed:${binding.rootThreadId}` }
+    if (context.reason !== 'usageLimited') {
+      return { failed_epoch_handle: `failed:${binding.rootThreadId}` }
+    }
+    const continuityIdentity = `epoch.${binding.rootThreadId}`
+    this.committedFailure = {
+      reason: context.reason,
+      executiveEpochId: continuityIdentity,
+      continuityIdentity,
+      recordHandleIdentity: continuityIdentity,
+      revision: 2,
+    }
+    return {
+      failed_epoch_handle: `ctxh1/evidence/${encodeURIComponent(continuityIdentity)}/2/${'f'.repeat(64)}`,
+    }
+  }
+
+  corruptCommittedFailureReason(reason: string): void {
+    assert.ok(this.committedFailure)
+    this.committedFailure.reason = reason
+  }
+
+  corruptCommittedFailureRecordIdentity(identity: string): void {
+    assert.ok(this.committedFailure)
+    this.committedFailure.recordHandleIdentity = identity
   }
 }
 
@@ -358,6 +441,8 @@ type BoundaryScenario =
   | 'predecessor_unknown_marker'
   | 'predecessor_duplicate_role'
   | 'predecessor_misdepth'
+  | 'predecessor_usage_limited'
+  | 'predecessor_boundary_failure'
   | 'successor_nonzero_completion'
 
 class FakeBoundary implements CodexEpochBoundary {
@@ -435,6 +520,31 @@ class FakeBoundary implements CodexEpochBoundary {
   }
 
   async readGoalEpochState(threadId: string): Promise<GoalEpochState> {
+    if (!this.completed.has(threadId) && threadId === 'thread.0') {
+      if (this.scenario === 'predecessor_boundary_failure') {
+        throw new Error('injected ordinary boundary failure')
+      }
+      if (this.scenario === 'predecessor_usage_limited') {
+        return {
+          goal: {
+            threadId,
+            objective: 'objective',
+            status: 'usageLimited',
+            tokenBudget: 10_000,
+            tokensUsed: 0,
+            timeUsedSeconds: 0,
+            createdAt: 1,
+            updatedAt: 2,
+          },
+          threadStatus: 'idle',
+          activeTurnId: null,
+          descendants: [],
+          nativeDelegations: [],
+          nativeMaterialObservations: [],
+          modelAttestation: null,
+        }
+      }
+    }
     if (!this.completed.has(threadId)) {
       const index = Number(threadId.split('.')[1])
       const nativeDelegations: GoalEpochNativeDelegationState[] = []
@@ -697,7 +807,7 @@ class FakeBoundary implements CodexEpochBoundary {
   async stopBoundedGoalEpoch(
     threadId: string,
     reason: GoalEpochStopReason,
-    _recovery?: Readonly<{
+    recovery?: Readonly<{
       phase: 'pending' | 'registered'
       expectedObjective: string
       expectedTokenBudget: number
@@ -710,7 +820,18 @@ class FakeBoundary implements CodexEpochBoundary {
       reason,
       containmentScope: 'goal_local',
     } as GoalEpochStopContext)
-    return { threadId, goal: null, interruptedTurnId: null, goalCleared: true }
+    return {
+      threadId,
+      goal: null,
+      interruptedTurnId: null,
+      goalCleared: true,
+      ...(recovery
+        ? {
+            recoveryDisposition: 'active_root_stopped_and_archived' as const,
+            subtreeVerifiedAbsent: true,
+          }
+        : {}),
+    }
   }
 
   async finalizeCompletedGoalEpoch(threadId: string): Promise<GoalEpochState> {
@@ -1696,6 +1817,23 @@ class FailOnceTerminalContainmentStore extends MemoryStateStore {
   }
 }
 
+class FailOnceUsageLimitedContainmentStore extends MemoryStateStore {
+  private failed = false
+
+  override async save(state: MissionHostState): Promise<void> {
+    if (
+      !this.failed &&
+      state.activeEpoch === null &&
+      state.continuity?.kind === 'failed_epoch' &&
+      state.continuity.epochThreadId === 'thread.0'
+    ) {
+      this.failed = true
+      throw new Error('injected post-owner usage-limited Host save failure')
+    }
+    await super.save(state)
+  }
+}
+
 class CheckpointRecoveryBoundary implements CodexEpochBoundary {
   private stopped = false
 
@@ -1904,6 +2042,155 @@ test('Host preserves native material, finalizes, reconstructs, and lets the fres
     assert.notEqual(boundary.workspaceRoot, hostConfig.missionWorkspaceRoot)
     assert.equal(boundary.writableRoots.includes(hostConfig.missionWorkspaceRoot), false)
   }
+})
+
+test('usageLimited returns an exit-zero resource halt without an automatic successor and permits explicit restart', async () => {
+  const events: string[] = []
+  const bridge = new FakeBridge(events)
+  const boundaryFactory = new FakeBoundaryFactory(events, 'predecessor_usage_limited')
+  const store = new MemoryStateStore(initialState())
+  const host = new MissionHost(config(), bridge, boundaryFactory, store, async () => undefined)
+
+  const result = await host.run()
+
+  assert.deepEqual(result, {
+    status: 'usage_limited',
+    completedEpochs: 0,
+    finalContinuity: {
+      kind: 'failed_epoch',
+      handle: `ctxh1/evidence/epoch.thread.0/2/${'f'.repeat(64)}`,
+      disposition: null,
+      epochThreadId: 'thread.0',
+    },
+  })
+  assert.equal(boundaryFactory.startEpochCalls, 1)
+  assert.equal(boundaryFactory.boundaries.length, 1)
+  assert.equal(events.filter((event) => event === 'boundary:stop-epoch:thread.0:boundary_failure').length, 1)
+  assert.equal(events.filter((event) => event === 'terminate:predecessor').length, 1)
+  assert.equal(events.filter((event) => event === 'failed:predecessor').length, 1)
+  assert.deepEqual(bridge.terminatedGoalContexts.map((context) => context.reason), ['boundary_failure'])
+  assert.deepEqual(bridge.failedEpochContexts.map((context) => context.reason), ['usageLimited'])
+  assert.equal(store.state.activeEpoch, null)
+  assert.equal(store.state.completedEpochReceipts.length, 0)
+
+  const explicitRestart = await host.run()
+  assert.equal(explicitRestart.status, 'stopped_by_successor')
+  assert.equal(explicitRestart.completedEpochs, 1)
+  assert.equal(boundaryFactory.startEpochCalls, 2)
+  assert.equal(store.state.completedEpochReceipts.length, 1)
+})
+
+async function usageLimitedPostOwnerCommitCrash(): Promise<{
+  events: string[]
+  hostConfig: MissionHostConfig
+  bridge: FakeBridge
+  store: FailOnceUsageLimitedContainmentStore
+}> {
+  const events: string[] = []
+  const hostConfig = config()
+  const bridge = new FakeBridge(events)
+  const store = new FailOnceUsageLimitedContainmentStore(initialState(), events)
+  const boundaryFactory = new FakeBoundaryFactory(events, 'predecessor_usage_limited')
+
+  await assert.rejects(
+    new MissionHost(hostConfig, bridge, boundaryFactory, store, async () => undefined).run(),
+    /injected post-owner usage-limited Host save failure/,
+  )
+
+  assert.equal(boundaryFactory.startEpochCalls, 1)
+  assert.equal(store.state.activeEpoch?.threadId, 'thread.0')
+  assert.equal(store.state.activeEpoch?.executiveEpochHandle, `ctxh1/evidence/epoch.thread.0/1/${'e'.repeat(64)}`)
+  assert.equal(store.state.continuity, null)
+  assert.equal(store.state.completedEpochReceipts.length, 0)
+  assert.equal(events.filter((event) => event === 'terminate:predecessor').length, 1)
+  assert.equal(events.filter((event) => event === 'failed:predecessor').length, 1)
+
+  return { events, hostConfig, bridge, store }
+}
+
+test('restart adopts an owner-committed usageLimited interval without duplicate owner mutation or Goal allocation', async () => {
+  const { events, hostConfig, bridge, store } = await usageLimitedPostOwnerCommitCrash()
+  const recoveryFactory = new FakeBoundaryFactory(events, 'predecessor_usage_limited')
+
+  const result = await new MissionHost(
+    hostConfig,
+    bridge,
+    recoveryFactory,
+    store,
+    async () => undefined,
+  ).run()
+
+  assert.deepEqual(result, {
+    status: 'usage_limited',
+    completedEpochs: 0,
+    finalContinuity: {
+      kind: 'failed_epoch',
+      handle: `ctxh1/evidence/epoch.thread.0/2/${'f'.repeat(64)}`,
+      disposition: null,
+      epochThreadId: 'thread.0',
+    },
+  })
+  assert.equal(recoveryFactory.startEpochCalls, 0)
+  assert.equal(recoveryFactory.boundaries.length, 1)
+  assert.equal(events.filter((event) => event === 'terminate:predecessor').length, 1)
+  assert.equal(events.filter((event) => event === 'failed:predecessor').length, 1)
+  assert.equal(
+    events.filter((event) => event === 'boundary:stop-epoch:thread.0:dead_runner_recovery').length,
+    1,
+  )
+  assert.equal(store.state.activeEpoch, null)
+  assert.equal(store.state.continuity?.handle, `ctxh1/evidence/epoch.thread.0/2/${'f'.repeat(64)}`)
+  assert.equal(store.state.completedEpochReceipts.length, 0)
+})
+
+for (const invalidOwnerFailure of [
+  {
+    name: 'wrong reason',
+    corrupt: (bridge: FakeBridge) => bridge.corruptCommittedFailureReason('boundary_failure'),
+    error: /non-usage-limited failure outside contextual recovery/,
+  },
+  {
+    name: 'wrong identity',
+    corrupt: (bridge: FakeBridge) => bridge.corruptCommittedFailureRecordIdentity('epoch.wrong'),
+    error: /failed continuity differs from the persisted active Executive Epoch/,
+  },
+] as const) {
+  test(`restart rejects owner-committed usageLimited recovery with ${invalidOwnerFailure.name}`, async () => {
+    const { events, hostConfig, bridge, store } = await usageLimitedPostOwnerCommitCrash()
+    invalidOwnerFailure.corrupt(bridge)
+    const recoveryFactory = new FakeBoundaryFactory(events, 'predecessor_usage_limited')
+
+    await assert.rejects(
+      new MissionHost(hostConfig, bridge, recoveryFactory, store, async () => undefined).run(),
+      invalidOwnerFailure.error,
+    )
+
+    assert.equal(recoveryFactory.startEpochCalls, 0)
+    assert.equal(recoveryFactory.boundaries.length, 0)
+    assert.equal(events.filter((event) => event === 'terminate:predecessor').length, 1)
+    assert.equal(events.filter((event) => event === 'failed:predecessor').length, 1)
+    assert.equal(store.state.activeEpoch?.threadId, 'thread.0')
+    assert.equal(store.state.continuity, null)
+    assert.equal(store.state.completedEpochReceipts.length, 0)
+  })
+}
+
+test('ordinary boundary failure remains a rejected run that the process reports with exit one', async () => {
+  const events: string[] = []
+  const bridge = new FakeBridge(events)
+  const boundaryFactory = new FakeBoundaryFactory(events, 'predecessor_boundary_failure')
+  const store = new MemoryStateStore(initialState())
+  const host = new MissionHost(config(), bridge, boundaryFactory, store, async () => undefined)
+
+  await assert.rejects(host.run(), /injected ordinary boundary failure/)
+
+  assert.equal(boundaryFactory.startEpochCalls, 1)
+  assert.equal(boundaryFactory.boundaries.length, 1)
+  assert.equal(events.filter((event) => event === 'boundary:stop-epoch:thread.0:boundary_failure').length, 1)
+  assert.deepEqual(bridge.terminatedGoalContexts.map((context) => context.reason), ['boundary_failure'])
+  assert.deepEqual(bridge.failedEpochContexts.map((context) => context.reason), ['boundary_failure'])
+  assert.equal(store.state.activeEpoch, null)
+  assert.equal(store.state.completedEpochReceipts.length, 0)
 })
 
 for (const disposition of ['adopt', 'revise'] as const) {
