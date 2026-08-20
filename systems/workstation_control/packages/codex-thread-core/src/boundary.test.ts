@@ -34,6 +34,7 @@ type FakeBehavior = {
   remoteControlStatus?: string
   relationProbeError?: Error
   workspaceInventoryErrorAfter?: number
+  materializeHiddenDescendantRelationOnWorkspaceInventory?: boolean
   threadStartError?: Error
   threadStartCreatesThread?: boolean
   threadStartPersistsThread?: boolean
@@ -100,6 +101,7 @@ type FakeBehavior = {
   useScopedStopCallbacks?: boolean
   nativeMaterialObservedCallback?: (observation: GoalEpochNativeMaterialObservation) => Promise<void>
   persistedCollabItemsByThreadId?: Record<string, readonly any[]>
+  deferDescendantInterruptCompletionUntilRootInterrupt?: boolean
 }
 
 type FakeDescendant = {
@@ -822,6 +824,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
   private outsideProbeTargetPath: string | null = null
   private commandExecOrdinal = 0
   private timeoutChild: (EventEmitter & Record<string, any>) | null = null
+  private pendingDescendantInterruptCompletion: { threadId: string; turnId: string } | null = null
   private readonly fakeWorkspaceRoot: string
   private readonly descendants = new Map<string, FakeDescendant>()
 
@@ -1201,7 +1204,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
       }
     }
     switch (method) {
-      case 'thread/list':
+      case 'thread/list': {
         if (typeof params.parentThreadId === 'string') {
           if (this.behavior.relationProbeError) {
             throw this.behavior.relationProbeError
@@ -1258,14 +1261,12 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
           'subAgentOther',
           'unknown',
         ])
-        return {
-          result: {
-            data: [
-              ...(this.threadPersisted &&
-              !this.behavior.rootExcludedFromWorkspaceInventory &&
-              this.rootArchived === params.archived
-                ? [{ id: 'thread.gate-a', cwd: params.cwd?.[0] }]
-                : []),
+        const workspaceData = [
+          ...(this.threadPersisted &&
+          !this.behavior.rootExcludedFromWorkspaceInventory &&
+          this.rootArchived === params.archived
+            ? [{ id: 'thread.gate-a', cwd: params.cwd?.[0] }]
+            : []),
               ...(this.extraThreadExists && params.archived === false
                 ? [{ id: 'thread.gate-a.extra', cwd: params.cwd?.[0] }]
                 : []),
@@ -1292,10 +1293,16 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
                     path.resolve(descendant.thread.cwd) === this.fakeWorkspaceRoot,
                 )
                 .map((descendant) => ({ id: descendant.thread.id, cwd: descendant.thread.cwd })),
-            ],
-            nextCursor: null,
-          },
+        ]
+        if (this.behavior.materializeHiddenDescendantRelationOnWorkspaceInventory) {
+          for (const descendant of this.descendants.values()) {
+            if (descendant.persisted && !descendant.stateDbVisible) {
+              descendant.stateDbVisible = true
+            }
+          }
         }
+        return { result: { data: workspaceData, nextCursor: null } }
+      }
       case 'thread/loaded/list':
         return {
           result: {
@@ -1589,8 +1596,30 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
         if (this.descendants.has(params.threadId)) {
           const descendant = this.descendants.get(params.threadId)!
           descendant.turnStatus = 'interrupted'
-          descendant.turnId = null
+          if (this.behavior.deferDescendantInterruptCompletionUntilRootInterrupt) {
+            assert.equal(typeof descendant.turnId, 'string')
+            this.pendingDescendantInterruptCompletion = {
+              threadId: params.threadId,
+              turnId: descendant.turnId as string,
+            }
+          } else {
+            descendant.turnId = null
+          }
         } else {
+          if (this.pendingDescendantInterruptCompletion) {
+            const pending = this.pendingDescendantInterruptCompletion
+            this.pendingDescendantInterruptCompletion = null
+            const descendant = this.descendants.get(pending.threadId)!
+            descendant.turnId = null
+            await this.dispatchNotification({
+              jsonrpc: '2.0',
+              method: 'turn/completed',
+              params: {
+                threadId: pending.threadId,
+                turn: { id: pending.turnId, status: 'interrupted' },
+              },
+            })
+          }
           this.turnStatus = 'interrupted'
         }
         return { result: {} }
@@ -3374,6 +3403,82 @@ test('native descendant active read before state-DB relation makes a later same-
   assert.equal(state.nativeDelegations[0]?.turnCount, 1)
   assert.equal(state.descendants[0]?.activeTurnId, 'turn.live-read-child')
   await boundary.completeNativeDescendant(child.id)
+  await boundary.stop()
+})
+
+test('active model attestation waits for a transient descendant relation projection lag', async () => {
+  const boundary = new FakeGoalBoundary(
+    path.resolve('artifacts', 'disposable', 'goal-boundary-transient-attestation-inventory-test'),
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { materializeHiddenDescendantRelationOnWorkspaceInventory: true },
+  )
+  const handle = await boundary.startBoundedGoalEpoch(request())
+  const child = boundary.nativeDescendantThread('thread.transient-attestation-child', handle.threadId, 1)
+  boundary.loadNativeDescendantBeforeStateDbRelation(child, 'turn.transient-attestation-child', true)
+  await boundary.dispatchNotification({
+    jsonrpc: '2.0',
+    method: 'thread/status/changed',
+    params: { threadId: child.id, status: { type: 'active', activeFlags: [] } },
+  })
+
+  const state = await boundary.readGoalEpochState(handle.threadId)
+
+  assert.deepEqual(state.descendants.map((descendant) => descendant.threadId), [child.id])
+  assert.equal(state.modelAttestation?.discoveredDescendantCount, 1)
+  assert.equal(state.modelAttestation?.attestedDescendantCount, 1)
+  assert.ok(
+    boundary.calls.filter(
+      (call) => call.method === 'thread/list' && call.params.ancestorThreadId === handle.threadId,
+    ).length >= 5,
+  )
+  await boundary.completeNativeDescendant(child.id)
+  await boundary.stop()
+})
+
+test('active model attestation still rejects a persistent descendant relation projection mismatch', async () => {
+  const boundary = new FakeGoalBoundary(
+    path.resolve('artifacts', 'disposable', 'goal-boundary-persistent-attestation-inventory-test'),
+  )
+  const handle = await boundary.startBoundedGoalEpoch(request())
+  const child = boundary.nativeDescendantThread('thread.persistent-attestation-child', handle.threadId, 1)
+  boundary.loadNativeDescendantBeforeStateDbRelation(child, 'turn.persistent-attestation-child', true)
+  await boundary.dispatchNotification({
+    jsonrpc: '2.0',
+    method: 'thread/status/changed',
+    params: { threadId: child.id, status: 'active' },
+  })
+
+  await assert.rejects(
+    boundary.readGoalEpochState(handle.threadId),
+    /RH cognitive execution attestation does not account for the exact bounded Goal subtree/,
+  )
+
+  boundary.exposeNativeDescendantStateDbRelation(child.id)
+  await boundary.completeNativeDescendant(child.id)
+  await boundary.stop()
+})
+
+test('Goal containment keeps an interrupted descendant turn bound through its exact completion', async () => {
+  const boundary = new FakeGoalBoundary(
+    path.resolve('artifacts', 'disposable', 'goal-boundary-descendant-interrupt-completion-test'),
+    DISABLED_MCP_INVENTORY,
+    async () => ({ success: true, contentItems: [] }),
+    { deferDescendantInterruptCompletionUntilRootInterrupt: true },
+  )
+  const violations: any[] = []
+  boundary.on('qualification-protocol-violation', (event) => violations.push(event))
+  const handle = await boundary.startBoundedGoalEpoch(request())
+  const child = boundary.nativeDescendantThread('thread.interrupted-during-containment', handle.threadId, 1)
+  await boundary.startNativeDescendant(child.id, handle.threadId, 1, 'turn.interrupted-during-containment')
+
+  const stopped = await boundary.stopBoundedGoalEpoch(handle.threadId, 'operator_stop')
+
+  assert.deepEqual(violations, [])
+  assert.equal(stopped.goalCleared, true)
+  const childInterrupt = boundary.lifecycleEvents.indexOf(`interrupt:${child.id}`)
+  const rootInterrupt = boundary.lifecycleEvents.indexOf(`interrupt:${handle.threadId}`)
+  assert.ok(childInterrupt >= 0 && rootInterrupt > childInterrupt)
   await boundary.stop()
 })
 

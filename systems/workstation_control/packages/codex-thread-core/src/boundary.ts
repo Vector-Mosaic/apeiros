@@ -4346,69 +4346,78 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     runtime: BoundedGoalEpochRuntime,
     inventorySnapshotKind: 'active_observation' | 'terminal_finalization',
   ): Promise<GoalEpochModelAttestationSnapshot> {
-    const [activeDescendants, archivedDescendants, activeWorkspace, archivedWorkspace] = await Promise.all([
-      this.listQualificationDescendantThreads(rootThreadId, false),
-      this.listQualificationDescendantThreads(rootThreadId, true),
-      this.listExactWorkspaceThreadInventory(runtime.workspaceRoot, false),
-      this.listExactWorkspaceThreadInventory(runtime.workspaceRoot, true),
-    ])
-    const descendantIds = new Set(
-      [...activeDescendants, ...archivedDescendants].map((thread) => thread.id as string),
-    )
-    const runtimeDescendantIds = new Set(runtime.descendants.keys())
-    const workspaceIds = new Set([...activeWorkspace.threadIds, ...archivedWorkspace.threadIds])
-    const expectedThreadIds = new Set([rootThreadId, ...descendantIds])
-    const attestedThreadIds = new Set(runtime.modelAttestations.keys())
     const sameSet = (left: ReadonlySet<string>, right: ReadonlySet<string>): boolean =>
       left.size === right.size && [...left].every((candidate) => right.has(candidate))
-    if (
-      !sameSet(descendantIds, runtimeDescendantIds) ||
-      !sameSet(workspaceIds, expectedThreadIds) ||
-      !sameSet(attestedThreadIds, expectedThreadIds)
-    ) {
-      throw new Error('RH cognitive execution attestation does not account for the exact bounded Goal subtree')
-    }
-    const attestations = [...runtime.modelAttestations.values()].sort(
-      (left, right) => left.depth - right.depth || left.threadId.localeCompare(right.threadId),
-    )
-    if (
-      attestations.some(
-        (row) =>
-          !Number.isSafeInteger(row.attestedAtEventOrdinal) ||
-          row.attestedAtEventOrdinal <= 0 ||
-          row.provider !== RH_EXPECTED_MODEL_PROVIDER ||
-          row.model !== RH_EXPECTED_MODEL ||
-          row.sessionReasoningEffort !== RH_EXPECTED_SESSION_REASONING_EFFORT,
+    // The App Server persists a child thread and its ancestor edge separately.
+    // Active indexes can therefore expose adjacent generations briefly; retry
+    // the closed composite rather than weakening any of its exact-set checks.
+    const attempts = inventorySnapshotKind === 'active_observation' ? DESCENDANT_RECONCILIATION_ATTEMPTS : 1
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const [activeDescendants, archivedDescendants, activeWorkspace, archivedWorkspace] = await Promise.all([
+        this.listQualificationDescendantThreads(rootThreadId, false),
+        this.listQualificationDescendantThreads(rootThreadId, true),
+        this.listExactWorkspaceThreadInventory(runtime.workspaceRoot, false),
+        this.listExactWorkspaceThreadInventory(runtime.workspaceRoot, true),
+      ])
+      const descendantIds = new Set(
+        [...activeDescendants, ...archivedDescendants].map((thread) => thread.id as string),
       )
-    ) {
-      throw new Error('RH cognitive execution attestation contains an invalid or noncompliant session row')
+      const runtimeDescendantIds = new Set(runtime.descendants.keys())
+      const workspaceIds = new Set([...activeWorkspace.threadIds, ...archivedWorkspace.threadIds])
+      const expectedThreadIds = new Set([rootThreadId, ...descendantIds])
+      const attestedThreadIds = new Set(runtime.modelAttestations.keys())
+      if (
+        sameSet(descendantIds, runtimeDescendantIds) &&
+        sameSet(workspaceIds, expectedThreadIds) &&
+        sameSet(attestedThreadIds, expectedThreadIds)
+      ) {
+        const attestations = [...runtime.modelAttestations.values()].sort(
+          (left, right) => left.depth - right.depth || left.threadId.localeCompare(right.threadId),
+        )
+        if (
+          attestations.some(
+            (row) =>
+              !Number.isSafeInteger(row.attestedAtEventOrdinal) ||
+              row.attestedAtEventOrdinal <= 0 ||
+              row.provider !== RH_EXPECTED_MODEL_PROVIDER ||
+              row.model !== RH_EXPECTED_MODEL ||
+              row.sessionReasoningEffort !== RH_EXPECTED_SESSION_REASONING_EFFORT,
+          )
+        ) {
+          throw new Error('RH cognitive execution attestation contains an invalid or noncompliant session row')
+        }
+        const inventoryCompleteAtEventOrdinal = this.nextQualificationEventOrdinal++
+        return {
+          protocolContract: 'codex-app-server-0.144.1-rh-cognitive-execution-v1',
+          cognitivePolicyId: runtime.cognitivePolicyId,
+          policyCanonicalSha256: runtime.policyCanonicalSha256,
+          expected: {
+            provider: RH_EXPECTED_MODEL_PROVIDER,
+            model: RH_EXPECTED_MODEL,
+            sessionReasoningEffort: RH_EXPECTED_SESSION_REASONING_EFFORT,
+            providerWireReasoningEffort: RH_PROVIDER_WIRE_REASONING_EFFORT,
+            providerWireReasoningEffortSource: 'cognitive_policy_derived_not_wire_observed',
+            codexAppServerVersion: CODEX_APP_SERVER_VERSION,
+            nativeMultiAgentVersion: 'v2',
+            nativeSpawnOverridePolicy: 'forbidden',
+            maxConcurrentSubagents: runtime.maxConcurrentSubagents,
+            maxConcurrentSessions: runtime.maxConcurrentSubagents + 1,
+          },
+          rootThreadId,
+          inventoryScope: 'root_and_recursive_descendants',
+          inventorySnapshotKind,
+          inventoryCompleteAtEventOrdinal,
+          discoveredDescendantCount: descendantIds.size,
+          attestedDescendantCount: attestations.length - 1,
+          accountedThreadCount: attestations.length,
+          attestations: attestations.map((row) => ({ ...row })),
+        }
+      }
+      if (attempt !== attempts - 1) {
+        await new Promise((resolve) => setTimeout(resolve, DESCENDANT_RECONCILIATION_DELAY_MS))
+      }
     }
-    const inventoryCompleteAtEventOrdinal = this.nextQualificationEventOrdinal++
-    return {
-      protocolContract: 'codex-app-server-0.144.1-rh-cognitive-execution-v1',
-      cognitivePolicyId: runtime.cognitivePolicyId,
-      policyCanonicalSha256: runtime.policyCanonicalSha256,
-      expected: {
-        provider: RH_EXPECTED_MODEL_PROVIDER,
-        model: RH_EXPECTED_MODEL,
-        sessionReasoningEffort: RH_EXPECTED_SESSION_REASONING_EFFORT,
-        providerWireReasoningEffort: RH_PROVIDER_WIRE_REASONING_EFFORT,
-        providerWireReasoningEffortSource: 'cognitive_policy_derived_not_wire_observed',
-        codexAppServerVersion: CODEX_APP_SERVER_VERSION,
-        nativeMultiAgentVersion: 'v2',
-        nativeSpawnOverridePolicy: 'forbidden',
-        maxConcurrentSubagents: runtime.maxConcurrentSubagents,
-        maxConcurrentSessions: runtime.maxConcurrentSubagents + 1,
-      },
-      rootThreadId,
-      inventoryScope: 'root_and_recursive_descendants',
-      inventorySnapshotKind,
-      inventoryCompleteAtEventOrdinal,
-      discoveredDescendantCount: descendantIds.size,
-      attestedDescendantCount: attestations.length - 1,
-      accountedThreadCount: attestations.length,
-      attestations: attestations.map((row) => ({ ...row })),
-    }
+    throw new Error('RH cognitive execution attestation does not account for the exact bounded Goal subtree')
   }
 
   private assertQualificationNativeDelegationsComplete(runtime: BoundedGoalEpochRuntime): void {
@@ -4444,11 +4453,13 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       }
       const activeTurnId = await this.readQualificationActiveTurnId(descendant.threadId)
       if (activeTurnId) {
+        // The interrupt response acknowledges cancellation. The matching
+        // turn/completed notification is the authoritative terminal event and
+        // exclusively clears the descendant turn binding.
         await this.request('turn/interrupt', {
           threadId: descendant.threadId,
           turnId: activeTurnId,
         })
-        descendant.turnId = null
       }
     }
     const rootActiveTurnId = runtime.rootArchived
