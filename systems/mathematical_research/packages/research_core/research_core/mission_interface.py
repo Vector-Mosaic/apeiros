@@ -18,6 +18,7 @@ from typing import Any, Callable, Mapping
 from .canonical_snapshot import load_canonical_snapshot
 from .context_catalog import (
     commit_native_context_judgment,
+    issue_context_catalog,
     issue_executive_context_source,
     issue_native_context_judgment,
     issue_native_context_panorama,
@@ -236,6 +237,8 @@ _READABLE_INTERNAL_KEYS = frozenset(
     {
         "authorization",
         "authorization_runtime",
+        "blob_roles",
+        "canonical_authority",
         "canonical_effect",
         "canonical_pre_state",
         "closure",
@@ -251,9 +254,12 @@ _READABLE_INTERNAL_KEYS = frozenset(
         "project_commit",
         "project_id",
         "provenance",
+        "reachability",
+        "relations",
         "root_identity",
         "schema_version",
         "store_binding",
+        "store_preconditions",
         "strategy_effect",
         "writer",
     }
@@ -286,7 +292,13 @@ def _readable_research_value(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_readable_research_value(item) for item in value]
     if isinstance(value, str):
-        return _RAW_CONTEXT_HANDLE_RE.sub("[internal-reference]", value)
+        projected = _RAW_CONTEXT_HANDLE_RE.sub("[internal-reference]", value)
+        if projected.lstrip().startswith(("{", "[")):
+            try:
+                return _readable_research_value(loads_strict_json(projected))
+            except (TypeError, ValueError):
+                pass
+        return projected
     return value
 
 
@@ -1252,9 +1264,49 @@ class MissionInterface:
     def _parse_record_id(value: Any) -> tuple[str, str]:
         text = _require_text(value, "record id")
         kind, separator, identity = text.partition(":")
-        if not separator or kind not in {"branch", "context", "evidence", "strategy"}:
-            raise ValueError("record id must name one owner record kind and identity")
-        return kind, _require_text(identity, "record identity")
+        if not separator:
+            raise ValueError("record id must have the form <kind>:<identity>")
+        return (
+            _require_text(kind, "record kind"),
+            _require_text(identity, "record identity"),
+        )
+
+    @classmethod
+    def _native_references_for_record_ids(
+        cls,
+        source: Any,
+        values: list[Any],
+    ) -> list[Mapping[str, Any]]:
+        """Resolve simple outward ids only through the current owner catalog."""
+
+        requested = [cls._parse_record_id(value) for value in values]
+        catalog_result = issue_context_catalog(source)
+        if not catalog_result.ok or catalog_result.value is None:
+            failure = catalog_result.failure
+            detail = failure.message if failure is not None else "unknown owner failure"
+            raise WorkspaceIntegrityError(
+                f"Current owner Context catalog is unavailable: {detail}"
+            )
+
+        matches: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+        for entry in catalog_result.value.document["entries"]:
+            reference = deep_thaw(entry["reference"])
+            key = (str(reference["kind"]), str(reference["identity"]))
+            matches.setdefault(key, []).append(reference)
+
+        resolved: list[Mapping[str, Any]] = []
+        for kind, identity in requested:
+            candidates = matches.get((kind, identity), [])
+            if not candidates:
+                raise ValueError(
+                    f"record id {kind}:{identity} is absent or stale in the current owner Context catalog"
+                )
+            if len(candidates) != 1:
+                raise ValueError(
+                    f"record id {kind}:{identity} is ambiguous in the current owner Context catalog"
+                )
+            resolved.append(candidates[0])
+        return resolved
 
     def _reference_for_record_id(self, value: Any) -> Mapping[str, Any]:
         kind, identity = self._parse_record_id(value)
@@ -1267,20 +1319,6 @@ class MissionInterface:
                 identity=identity,
             )
         )
-
-    def _internal_handle_for_record_id(self, value: Any) -> str:
-        return render_native_context_handle(
-            self._native_reference_for_record_id(value)
-        )
-
-    def _native_reference_for_record_id(self, value: Any) -> Mapping[str, Any]:
-        reference = self._reference_for_record_id(value)
-        return {
-            "kind": reference["kind"],
-            "identity": reference["identity"],
-            "revision": reference["revision"],
-            "payload_sha256": reference["digest_sha256"],
-        }
 
     def preview_semantic_operation(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         parsed = deep_thaw(validate_semantic_request(request))
@@ -1376,12 +1414,15 @@ class MissionInterface:
                         for item in searched["matches"]
                     ]
                 else:
+                    references = self._native_references_for_record_ids(
+                        source, list(semantic_input["ids"])
+                    )
                     retrieved = _require_operation_value(
                         retrieve_native_context(
                             source,
                             references=[
-                                self._internal_handle_for_record_id(item)
-                                for item in semantic_input["ids"]
+                                render_native_context_handle(reference)
+                                for reference in references
                             ],
                         ),
                         operation,
@@ -1405,6 +1446,18 @@ class MissionInterface:
                     operation, result={"purpose": purpose, "items": items}
                 )
             if operation == RECORD_CONTEXT:
+                material = list(semantic_input.get("material", ()))
+                dependencies = list(semantic_input.get("dependencies", ()))
+                record_ids = [item["id"] for item in material] + [
+                    item["id"] for item in dependencies
+                ]
+                resolved = (
+                    self._native_references_for_record_ids(source, record_ids)
+                    if record_ids
+                    else []
+                )
+                material_references = resolved[: len(material)]
+                dependency_references = resolved[len(material) :]
                 context_id = "native-context:" + hashlib.sha256(
                     canonical_json_bytes(
                         {
@@ -1422,22 +1475,22 @@ class MissionInterface:
                         subject=semantic_input["subject"],
                         active_material_references=[
                             {
-                                "reference": self._native_reference_for_record_id(
-                                    item["id"]
-                                ),
+                                "reference": reference,
                                 "why": item["why"],
                             }
-                            for item in semantic_input.get("material", ())
+                            for item, reference in zip(
+                                material, material_references
+                            )
                         ],
                         invalidation_dependencies=[
                             {
-                                "reference": self._native_reference_for_record_id(
-                                    item["id"]
-                                ),
+                                "reference": reference,
                                 "change_that_matters": item["change_that_matters"],
                                 "dependent_judgment": item["dependent_judgment"],
                             }
-                            for item in semantic_input.get("dependencies", ())
+                            for item, reference in zip(
+                                dependencies, dependency_references
+                            )
                         ],
                         known_omissions=semantic_input.get(
                             "known_material_omissions", ()

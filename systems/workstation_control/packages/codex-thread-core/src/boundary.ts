@@ -1907,8 +1907,11 @@ export class CodexAppServerBoundary
       throw new Error('bounded Goal entered containment during successful finalization')
     }
     const goal = await this.getThreadGoal(threadId).catch(() => runtime.goal)
-    if (goal?.status !== 'complete') {
-      throw new Error('bounded Goal is not complete')
+    if (
+      goal?.status !== 'complete' &&
+      !(goal?.status === 'blocked' && runtime.activeTurnId === null)
+    ) {
+      throw new Error('bounded Goal has not reached an inert terminal state')
     }
     runtime.goal = goal
     const containment = await this.containThreads(runtime)

@@ -33,8 +33,10 @@ type EpochScenario =
       workerCount: number
       successorDisposition?: Exclude<SuccessorDisposition, 'stop'>
       checkpointDisposition: string
+      terminalGoalStatus?: 'complete' | 'blocked'
     }>
-  | Readonly<{ kind: 'successor_stop' }>
+  | Readonly<{ kind: 'successor_stop'; terminalGoalStatus?: 'complete' | 'blocked' }>
+  | Readonly<{ kind: 'blocked_without_checkpoint' }>
   | Readonly<{ kind: 'usage_limited' }>
   | Readonly<{ kind: 'budget_limited' }>
   | Readonly<{ kind: 'recovery'; stoppedStatus?: 'complete' | 'usageLimited' | 'budgetLimited' }>
@@ -255,7 +257,11 @@ class ScriptedBoundary {
       return
     }
     this.acted = true
-    if (this.scenario.kind === 'usage_limited' || this.scenario.kind === 'budget_limited') {
+    if (
+      this.scenario.kind === 'usage_limited' ||
+      this.scenario.kind === 'budget_limited' ||
+      this.scenario.kind === 'blocked_without_checkpoint'
+    ) {
       return
     }
     const isSuccessor = Array.isArray(this.request?.dynamicTools) &&
@@ -317,6 +323,7 @@ class ScriptedBoundary {
   }
 
   private state(status: string): any {
+    const hasActiveTurn = status !== 'complete' && status !== 'blocked'
     return {
       goal: {
         objective: String(this.request?.objective ?? 'recovery'),
@@ -324,21 +331,32 @@ class ScriptedBoundary {
         tokenBudget: Number(this.request?.tokenBudget ?? 200_000),
         workspaceRoot: this.workspaceRoot,
       },
-      threadStatus: status === 'complete' ? 'idle' : 'active',
-      activeTurnId: status === 'complete' ? null : `turn.${this.threadId}`,
+      threadStatus: hasActiveTurn ? 'active' : 'idle',
+      activeTurnId: hasActiveTurn ? `turn.${this.threadId}` : null,
       descendants: [],
       nativeMaterialObservations: [],
     }
   }
 
+  private observedGoalStatus(): string {
+    if (this.scenario.kind === 'usage_limited') {
+      return 'usageLimited'
+    }
+    if (this.scenario.kind === 'budget_limited') {
+      return 'budgetLimited'
+    }
+    if (this.scenario.kind === 'blocked_without_checkpoint') {
+      return 'blocked'
+    }
+    if (this.scenario.kind === 'checkpoint' || this.scenario.kind === 'successor_stop') {
+      return this.scenario.terminalGoalStatus ?? 'complete'
+    }
+    return 'complete'
+  }
+
   async readGoalEpochState(): Promise<any> {
     await this.act()
-    const status = this.scenario.kind === 'usage_limited'
-      ? 'usageLimited'
-      : this.scenario.kind === 'budget_limited'
-        ? 'budgetLimited'
-        : 'complete'
-    return this.state(status)
+    return this.state(this.observedGoalStatus())
   }
 
   async stopBoundedGoalEpoch(): Promise<any> {
@@ -354,7 +372,7 @@ class ScriptedBoundary {
   }
 
   async finalizeCompletedGoalEpoch(): Promise<any> {
-    return this.state('complete')
+    return this.state(this.observedGoalStatus())
   }
 }
 
@@ -523,6 +541,48 @@ test('one rejected material capture does not discard the rest of a productive ep
       harness.bridge.semantics.map(({ request }) => (request as Record<string, unknown>).operation),
       ['interpret_material', 'record_strategy', 'checkpoint'],
     )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('checkpoint redirect to a blocked idle Goal completes from owner continuity and starts a fresh successor', async () => {
+  const harness = await createHarness([
+    {
+      kind: 'checkpoint',
+      workerCount: 0,
+      checkpointDisposition: 'redirect',
+      terminalGoalStatus: 'blocked',
+    },
+    { kind: 'successor_stop', terminalGoalStatus: 'blocked' },
+  ])
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_by_successor')
+    assert.equal(result.completedEpochs, 2)
+    assert.deepEqual(harness.bridge.opens.map(({ role }) => role), ['predecessor', 'fresh_successor'])
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    assert.equal(harness.bridge.failures.length, 0)
+    assert.equal(result.finalContinuity?.kind, 'executive_epoch')
+    assert.equal(result.finalContinuity?.disposition, 'stop')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('blocked idle Goal without owner continuity remains fatal', async () => {
+  const harness = await createHarness([{ kind: 'blocked_without_checkpoint' }])
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      /Executive Epoch reached non-success terminal blocked/,
+    )
+
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.store.state.continuity?.kind, 'failed_epoch')
+    assert.equal(harness.store.state.continuity?.failureReason, 'boundary_failure')
+    assert.deepEqual(harness.bridge.failures.map(({ reason }) => reason), ['boundary_failure'])
   } finally {
     await cleanup(harness)
   }

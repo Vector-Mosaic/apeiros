@@ -907,11 +907,14 @@ export class MissionHost {
       }
       const observed = await boundary.readGoalEpochState(identity.threadId)
       const active = this.requireActive()
-      if (observed.goal?.status === 'complete' && observed.activeTurnId === null) {
-        const continuity = this.requireState().continuity
-        if (!continuity || continuity.epochThreadId !== active.threadId || continuity.kind === 'failed_epoch') {
-          throw new Error('Executive Epoch completed without truthful terminal owner continuity')
-        }
+      const continuity = this.requireState().continuity
+      const hasTerminalOwnerContinuity =
+        continuity?.epochThreadId === active.threadId && continuity.kind !== 'failed_epoch'
+      if (
+        hasTerminalOwnerContinuity &&
+        observed.activeTurnId === null &&
+        (observed.goal?.status === 'complete' || observed.goal?.status === 'blocked')
+      ) {
         await boundary.finalizeCompletedGoalEpoch(identity.threadId)
         const reconstruction = await this.requireBridge().reconstruct(
           role,
@@ -927,6 +930,9 @@ export class MissionHost {
         this.activeGoal = null
         await this.saveState()
         return { status: 'completed', continuity, reconstruction }
+      }
+      if (observed.goal?.status === 'complete' && observed.activeTurnId === null) {
+        throw new Error('Executive Epoch completed without truthful terminal owner continuity')
       }
       if (observed.goal?.status === 'usageLimited' || active.failureReason === USAGE_LIMITED_REASON) {
         active.failureReason = USAGE_LIMITED_REASON

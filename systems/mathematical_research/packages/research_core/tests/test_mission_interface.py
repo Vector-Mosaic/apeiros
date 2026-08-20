@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -510,6 +511,141 @@ class MissionInterfaceTests(unittest.TestCase):
         content = str(retrieved["items"][0]["readable_content"]).casefold()
         for token in forbidden:
             self.assertNotIn(token, content)
+
+    def test_retrieve_resolves_catalog_native_kinds_without_checkpoint_conversion(self) -> None:
+        self._open_epoch_directly()
+        epoch = self.interface.current_epoch()["entry"]
+        snapshot = self.interface._snapshot()
+        current_branch = next(
+            item
+            for item in snapshot.mission_bundle.document["branches"]
+            if item["lifecycle"] == "active"
+        )
+        current_strategy = next(
+            item
+            for item in snapshot.mission_bundle.document["strategies"]
+            if item["is_current"] is True
+        )
+        ids = [
+            f"canonical_claim:{self.canonical.state['claims'][0]['id']}",
+            "canonical_projection:canonical_current_view",
+            f"canonical_receipt:{self.canonical.state['audit_receipts'][0]['id']}",
+            f"canonical_project:{self.canonical.state['project']['id']}",
+            f"branch:{current_branch['branch_id']}",
+            f"strategy:{current_strategy['strategy_id']}",
+            f"evidence:{epoch['evidence_id']}",
+        ]
+
+        retrieved = self._execute_semantic(
+            RETRIEVE,
+            {
+                "mode": "read",
+                "purpose": "Read exact current owner-catalog material.",
+                "ids": ids,
+            },
+        )
+
+        self.assertEqual([item["id"] for item in retrieved["items"]], ids)
+        for item in retrieved["items"]:
+            self.assertEqual(item["completeness"], "complete")
+            content = str(item["readable_content"]).casefold()
+            self.assertTrue(content)
+            for token in ("ctxh1", "_sha256", "_digest", '"provenance"'):
+                self.assertNotIn(token, content)
+
+    def test_native_record_id_resolution_is_catalog_defined_and_rejects_ambiguity(self) -> None:
+        kinds = (
+            "branch",
+            "context",
+            "evidence",
+            "strategy",
+            "canonical_claim",
+            "canonical_projection",
+            "canonical_receipt",
+            "future_owner_kind",
+        )
+        references = [
+            {
+                "kind": kind,
+                "identity": f"{kind}.1",
+                "revision": 1,
+                "payload_sha256": f"{index + 1:064x}",
+            }
+            for index, kind in enumerate(kinds)
+        ]
+        catalog = SimpleNamespace(
+            document={
+                "entries": [{"reference": reference} for reference in references]
+            }
+        )
+        result = SimpleNamespace(ok=True, value=catalog, failure=None)
+
+        with patch(
+            "research_core.mission_interface.issue_context_catalog",
+            return_value=result,
+        ):
+            resolved = self.interface._native_references_for_record_ids(
+                object(),
+                [f"{kind}:{kind}.1" for kind in kinds],
+            )
+        self.assertEqual(resolved, references)
+
+        ambiguous = SimpleNamespace(
+            document={
+                "entries": [
+                    {
+                        "reference": {
+                            "kind": "evidence",
+                            "identity": "evidence.ambiguous",
+                            "revision": revision,
+                            "payload_sha256": f"{revision:064x}",
+                        }
+                    }
+                    for revision in (1, 2)
+                ]
+            }
+        )
+        with patch(
+            "research_core.mission_interface.issue_context_catalog",
+            return_value=SimpleNamespace(
+                ok=True, value=ambiguous, failure=None
+            ),
+        ), self.assertRaisesRegex(ValueError, "ambiguous"):
+            self.interface._native_references_for_record_ids(
+                object(), ["evidence:evidence.ambiguous"]
+            )
+
+    def test_record_context_accepts_catalog_native_material_and_dependency_ids(self) -> None:
+        self._open_epoch_directly()
+        claim_id = f"canonical_claim:{self.canonical.state['claims'][0]['id']}"
+        projection_id = "canonical_projection:canonical_current_view"
+        receipt_id = (
+            f"canonical_receipt:{self.canonical.state['audit_receipts'][0]['id']}"
+        )
+        recorded = self._execute_semantic(
+            RECORD_CONTEXT,
+            {
+                "subject": "The canonical claim is constrained by the current projection.",
+                "material": [
+                    {
+                        "id": claim_id,
+                        "why": "It is the exact mathematical claim under consideration.",
+                    },
+                    {
+                        "id": receipt_id,
+                        "why": "It records the exact prior canonical audit disposition.",
+                    },
+                ],
+                "dependencies": [
+                    {
+                        "id": projection_id,
+                        "change_that_matters": "The current projection changes materially.",
+                        "dependent_judgment": "Reassess the claim's active frontier placement.",
+                    }
+                ],
+            },
+        )
+        self.assertTrue(str(recorded["record_id"]).startswith("evidence:"))
 
     def test_record_context_defaults_optional_assurance_fields(self) -> None:
         self._open_epoch_directly()

@@ -500,6 +500,31 @@ test('completion keeps available child output despite irrelevant thread projecti
   )
 })
 
+test('successful finalization accepts a blocked Goal after its root turn is inactive', async () => {
+  const boundary = new FakeGoalBoundary()
+  await boundary.startBoundedGoalEpoch(request())
+  const blockedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'blocked')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, goal: blockedGoal },
+  })
+  await boundary.deliver({
+    method: 'turn/completed',
+    params: {
+      threadId: ROOT_THREAD_ID,
+      turn: { id: ROOT_TURN_ID, status: 'completed' },
+    },
+  })
+
+  const observed = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+  assert.equal(observed.goal?.status, 'blocked')
+  assert.equal(observed.activeTurnId, null)
+
+  const finalized = await boundary.finalizeCompletedGoalEpoch(ROOT_THREAD_ID)
+  assert.equal(finalized.goal?.status, 'blocked')
+  assert.equal(finalized.activeTurnId, null)
+})
+
 test('dynamic root effects are executed once and replayed from the internal dedup cache', async () => {
   const calls: string[] = []
   const boundary = new FakeGoalBoundary({
