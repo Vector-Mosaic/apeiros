@@ -3221,17 +3221,32 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
       const activeDescendantStatus =
         message.method === 'thread/status/changed' &&
         (message?.params?.status === 'active' || message?.params?.status?.type === 'active')
+      const existing = this.findQualificationThreadBinding(threadId)
+      // A pre-turn non-active status is not an identity-creation signal. In
+      // particular, it can arrive before the spawn completion whose durable
+      // state-DB relation identifies the exact child. Do not hold the serialized
+      // notification queue on a volatile public read while that later event is
+      // waiting behind this one.
+      if (message.method === 'thread/status/changed' && !activeDescendantStatus && !existing) {
+        return false
+      }
       try {
-        const existing = this.findQualificationThreadBinding(threadId)
-        binding =
-          activeDescendantStatus && existing?.descendant
+        if (activeDescendantStatus) {
+          const exactBinding = existing ?? (await this.resolveQualificationThreadBinding(threadId))
+          if (!exactBinding) {
+            throw new Error('active qualification lifecycle thread has no durable identity binding')
+          }
+          binding = exactBinding.descendant
             ? await this.resolveQualificationLifecycleThreadBindingByRead(threadId, false, true)
-            : existing ??
-              (await this.resolveQualificationLifecycleThreadBindingByRead(
-                threadId,
-                message.method === 'thread/archived',
-                activeDescendantStatus,
-              ))
+            : exactBinding
+        } else {
+          binding =
+            existing ??
+            (await this.resolveQualificationLifecycleThreadBindingByRead(
+              threadId,
+              message.method === 'thread/archived',
+            ))
+        }
       } catch (error) {
         if (activeDescendantStatus && error instanceof QualificationActiveTurnReconciliationError) {
           this.initiateQualificationProtocolViolation('descendant_active_turn_reconciliation_failed', message)

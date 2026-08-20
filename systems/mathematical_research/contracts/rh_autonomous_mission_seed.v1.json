@@ -4,14 +4,14 @@
   "authority_class": "non_authoritative",
   "coordination_mode": "bounded_autonomous_control",
   "project_id": "project.riemann_hypothesis",
-  "coordination_epoch": "epoch.rh.autonomous.4",
-  "evaluated_at": "2026-08-20T01:32:56Z",
-  "effective_authorization_id": "authorization.rh.runtime.4",
+  "coordination_epoch": "epoch.rh.autonomous.5",
+  "evaluated_at": "2026-08-20T02:28:36Z",
+  "effective_authorization_id": "authorization.rh.runtime.5",
   "authorizations": [
     {
-      "authorization_id": "authorization.rh.owner.4",
+      "authorization_id": "authorization.rh.owner.5",
       "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.4",
+      "coordination_epoch": "epoch.rh.autonomous.5",
       "authorization_revision": 1,
       "control_revision": 1,
       "mode": "owner_root",
@@ -19,7 +19,7 @@
       "authority_source_ref": "owner.authorization.research operator.rh.autonomous.20260819",
       "allowed_program_ids": [],
       "allowed_branch_ids": [
-        "branch.rh.primary.4"
+        "branch.rh.primary.5"
       ],
       "allowed_actions": [
         "execute_session",
@@ -65,17 +65,17 @@
       "expires_at": "2036-08-18T00:00:00Z"
     },
     {
-      "authorization_id": "authorization.rh.runtime.4",
+      "authorization_id": "authorization.rh.runtime.5",
       "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.4",
+      "coordination_epoch": "epoch.rh.autonomous.5",
       "authorization_revision": 2,
       "control_revision": 2,
       "mode": "restrictive_descendant",
-      "parent_authorization_id": "authorization.rh.owner.4",
+      "parent_authorization_id": "authorization.rh.owner.5",
       "authority_source_ref": null,
       "allowed_program_ids": [],
       "allowed_branch_ids": [
-        "branch.rh.primary.4"
+        "branch.rh.primary.5"
       ],
       "allowed_actions": [
         "execute_session",
@@ -122,11 +122,11 @@
   ],
   "missions": [
     {
-      "mission_id": "mission.example.rh.fixture4",
+      "mission_id": "mission.example.rh.fixture5",
       "revision": 1,
       "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.4",
-      "authorization_id": "authorization.rh.runtime.4",
+      "coordination_epoch": "epoch.rh.autonomous.5",
+      "authorization_id": "authorization.rh.runtime.5",
       "control_revision": 2,
       "lifecycle": "active",
       "fence_reason": null,
@@ -134,18 +134,18 @@
       "autonomous": true,
       "effective": true,
       "strategy_ids": [
-        "strategy.rh.primary.4"
+        "strategy.rh.primary.5"
       ],
       "unresolved_decision_bundle_ceiling": 16
     }
   ],
   "branches": [
     {
-      "branch_id": "branch.rh.primary.4",
+      "branch_id": "branch.rh.primary.5",
       "revision": 1,
       "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.4",
-      "current_strategy_id": "strategy.rh.primary.4",
+      "coordination_epoch": "epoch.rh.autonomous.5",
+      "current_strategy_id": "strategy.rh.primary.5",
       "current_disposition": "continue",
       "disposition_actor_kind": "autonomous_strategy_controller",
       "lifecycle": "active"
@@ -153,10 +153,10 @@
   ],
   "strategies": [
     {
-      "strategy_id": "strategy.rh.primary.4",
+      "strategy_id": "strategy.rh.primary.5",
       "revision": 1,
-      "mission_id": "mission.example.rh.fixture4",
-      "branch_id": "branch.rh.primary.4",
+      "mission_id": "mission.example.rh.fixture5",
+      "branch_id": "branch.rh.primary.5",
       "is_current": true,
       "lifecycle": "active",
       "branch_revision": 1,
