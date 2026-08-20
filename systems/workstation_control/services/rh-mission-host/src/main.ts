@@ -39,7 +39,6 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
         goalPolicy: {
           permissionProfileId: config.permissionProfileId,
           maxConcurrentSubagents: config.maxConcurrentSubagents,
-          disabledMcpServerNames: ['repo_reader'],
           expectedModelProvider: config.expectedModelProvider,
           expectedModel: config.expectedModel,
           reasoningEffort: config.reasoningEffort,

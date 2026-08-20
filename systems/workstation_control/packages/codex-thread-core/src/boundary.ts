@@ -57,7 +57,6 @@ export type ThreadGoal = {
 export type GoalProcessConfig = {
   permissionProfileId: string
   maxConcurrentSubagents: number
-  disabledMcpServerNames: readonly string[]
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
@@ -213,7 +212,6 @@ type ValidatedBoundedGoalEpochRequest = {
   tokenBudget: number
   wallClockMs: number
   maxConcurrentSubagents: number
-  disabledMcpServerNames: readonly string[]
   permissionProfileId: string
   expectedModelProvider: 'openai'
   expectedModel: string
@@ -279,7 +277,6 @@ const MAX_DYNAMIC_TOOLS = 8
 const MAX_DYNAMIC_TOOL_RESULT_UTF8_BYTES = 4 * 1024 * 1024
 const CALLBACK_TIMEOUT_MS = 20_000
 const FIRST_TURN_TIMEOUT_MS = 20_000
-const MCP_SERVER_NAME = /^[A-Za-z0-9_.-]+$/
 const DYNAMIC_TOOL_NAME = /^[A-Za-z0-9_-]+$/
 const PERMISSION_PROFILE_ID = /^[A-Za-z0-9_.-]+$/
 const DISABLED_FEATURES = [
@@ -324,24 +321,6 @@ function requireInteger(value: unknown, field: string, minimum: number, maximum:
     throw new Error(field + ' must be an integer from ' + minimum + ' through ' + maximum)
   }
   return value as number
-}
-
-function normalizeStringSet(
-  values: readonly string[] | undefined,
-  field: string,
-  pattern?: RegExp,
-): string[] {
-  if (!Array.isArray(values)) {
-    throw new Error(field + ' must be an array')
-  }
-  const normalized = values.map((value) => requireNonEmpty(value, field))
-  if (pattern && normalized.some((value) => !pattern.test(value))) {
-    throw new Error(field + ' contains an invalid value')
-  }
-  if (new Set(normalized).size !== normalized.length) {
-    throw new Error(field + ' must not contain duplicates')
-  }
-  return [...normalized].sort()
 }
 
 function normalizeRoots(values: readonly string[] | undefined, field: string): string[] {
@@ -474,14 +453,6 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
     1,
     MAX_CONCURRENT_SUBAGENTS,
   )
-  const disabledMcpServerNames = normalizeStringSet(
-    config.disabledMcpServerNames,
-    'goalPolicy.disabledMcpServerNames',
-    MCP_SERVER_NAME,
-  )
-  if (disabledMcpServerNames.length === 0) {
-    throw new Error('goalPolicy.disabledMcpServerNames must not be empty')
-  }
   if (config.expectedModelProvider !== 'openai') {
     throw new Error('goalPolicy.expectedModelProvider must be openai')
   }
@@ -495,7 +466,6 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   return {
     permissionProfileId,
     maxConcurrentSubagents,
-    disabledMcpServerNames,
     expectedModelProvider: 'openai',
     expectedModel,
     reasoningEffort,
@@ -532,9 +502,6 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'filesystem = { ' + filesystem + ' }',
     'network = { enabled = false } }',
   ].join(', ')
-  const disabledServers = policy.disabledMcpServerNames.map(
-    (name) => 'mcp_servers.' + name + '.enabled=false',
-  )
   const overrides = [
     'permissions.' + policy.permissionProfileId + '=' + profile,
     'default_permissions=' + JSON.stringify(policy.permissionProfileId),
@@ -546,7 +513,6 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'apps._default.enabled=false',
     'apps._default.destructive_enabled=false',
     'apps._default.open_world_enabled=false',
-    ...disabledServers,
     'shell_environment_policy.inherit="none"',
     'shell_environment_policy.ignore_default_excludes=false',
     'orchestrator.skills.enabled=false',
@@ -1446,7 +1412,6 @@ export class CodexAppServerBoundary
       tokenBudget,
       wallClockMs,
       maxConcurrentSubagents: normalizedPolicy.maxConcurrentSubagents,
-      disabledMcpServerNames: normalizedPolicy.disabledMcpServerNames,
       permissionProfileId: normalizedPolicy.permissionProfileId,
       expectedModelProvider: normalizedPolicy.expectedModelProvider,
       expectedModel: normalizedPolicy.expectedModel,
@@ -1464,9 +1429,6 @@ export class CodexAppServerBoundary
       throw new Error('this dedicated boundary already owns an active bounded Goal')
     }
     await this.ensureReady()
-    const disabledServers = Object.fromEntries(
-      request.disabledMcpServerNames.map((name) => ['mcp_servers.' + name + '.enabled', false]),
-    )
     const started = await this.request('thread/start', {
       cwd: request.workspaceRoot,
       approvalPolicy: 'never',
@@ -1492,7 +1454,6 @@ export class CodexAppServerBoundary
         'apps._default.enabled': false,
         'apps._default.destructive_enabled': false,
         'apps._default.open_world_enabled': false,
-        ...disabledServers,
       },
       dynamicTools: request.dynamicTools,
       environments: [],

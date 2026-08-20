@@ -23,7 +23,6 @@ const ROOT_TURN_ID = 'root-turn'
 const GOAL_POLICY: GoalProcessConfig = {
   permissionProfileId: 'rh-mission-test',
   maxConcurrentSubagents: 2,
-  disabledMcpServerNames: ['repo_reader'],
   expectedModelProvider: 'openai',
   expectedModel: 'gpt-5.6-sol',
   reasoningEffort: 'ultra',
@@ -325,15 +324,11 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /network = \{ enabled = false \}/)
   assert.match(joined, /shell_environment_policy\.inherit="none"/)
   assert.match(joined, /features\.multi_agent_v2\.max_concurrent_threads_per_session=3/)
-  assert.match(joined, /mcp_servers\.repo_reader\.enabled=false/)
+  assert.doesNotMatch(joined, /mcp_servers\./)
   assert.match(joined, /features\.goals=true/)
   assert.match(joined, /features\.multi_agent_v2=true/)
   assert.doesNotMatch(joined, /windows\.sandbox/)
   assert.doesNotMatch(joined, /attestation|sessionId|nickname/)
-  assert.throws(
-    () => goalConfigArgs({ ...GOAL_POLICY, disabledMcpServerNames: [] }, WORKSPACE),
-    /disabledMcpServerNames must not be empty/,
-  )
 })
 
 test('start launches one bounded Goal with pinned root policy and simple state', async () => {
@@ -357,6 +352,12 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   assert.equal(startCall.params.permissions, 'rh-mission-test')
   assert.equal(startCall.params.allowProviderModelFallback, false)
   assert.deepEqual(startCall.params.runtimeWorkspaceRoots, [WORKSPACE])
+  assert.equal(
+    Object.keys(startCall.params.config as Record<string, unknown>).some((key) =>
+      key.startsWith('mcp_servers.'),
+    ),
+    false,
+  )
   assert.equal('nickname' in startCall.params, false)
   assert.equal('threadSource' in startCall.params, false)
   assert.equal('sessionId' in startCall.params, false)
