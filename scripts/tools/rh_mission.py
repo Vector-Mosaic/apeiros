@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Experimental CLI for the sole noncanonical RH Mission application facade."""
+"""CLI for the noncanonical RH Mission application facade."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import sys
@@ -21,12 +20,9 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.json_support import (  # noqa: E402
-    canonical_json_bytes,
     loads_strict_json_object,
 )
-from research_core.context_catalog import render_native_context_handle  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
-    MISSION_OPERATION_CONTRACT_SHA256,
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
     MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
     MissionOperationContractError,
@@ -44,7 +40,12 @@ from research_core.mission_interface import (  # noqa: E402
 from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.validator import _schema_violations  # noqa: E402
-from research_core.workspace_store import WorkspaceStoreError  # noqa: E402
+from research_core.workspace_store import (  # noqa: E402
+    CommandConflictError,
+    StaleCommandError,
+    WorkspaceIntegrityError,
+    WorkspaceStoreError,
+)
 
 
 TOOL_ID = "tool.mathematical_research.rh_mission"
@@ -56,13 +57,12 @@ MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION = (
 MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION = (
     "mathematical_research.mission_owner_genesis_request.v1"
 )
-MISSION_OWNER_GENESIS_RESULT_SCHEMA_VERSION = (
-    "mathematical_research.mission_owner_genesis_result.v1"
-)
 MISSION_RELEASE_RECORD_SCHEMA_VERSION = "wc.rh_mission_host_release.v1"
 MISSION_RELEASE_RECORD_PATH = REPO_ROOT / ".vector-mosaic-rh-mission-release.json"
+MISSION_SEED_RELATIVE_PATH = Path(
+    "systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json"
+)
 _FULL_GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
-_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 _CLI_PROJECTION = deep_thaw(project_cli_operations())
 _CLI_ITEMS_BY_VERB = {
@@ -77,81 +77,62 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "open_executive_epoch": {
         "owner_method": "open_executive_epoch_from_owner",
         "payload_keys": {
-            "qualificationId",
             "role",
             "openingDisposition",
             "rootThreadId",
-            "rootTurnId",
             "objective",
             "tokenBudget",
             "wallClockMs",
             "maxConcurrentSubagents",
             "workspaceRoot",
-            "predecessorCheckpointHandle",
-            "predecessorTranscriptSupplied",
-            "predecessorWorkspaceSupplied",
         },
     },
     "execute_semantic_operation": {
         "owner_method": "execute_semantic_operation",
         "payload_keys": {"request", "binding"},
         "binding_keys": {
-            "qualificationId",
             "role",
             "rootThreadId",
-            "rootTurnId",
-            "callId",
-            "boundaryEventOrdinal",
         },
-    },
-    "mission_projection": {
-        "owner_method": "mission_projection",
-        "payload_keys": {"qualificationId", "role"},
     },
     "reconstruct": {
         "owner_method": "reconstruct",
-        "payload_keys": {"qualificationId", "role"},
+        "payload_keys": {"role"},
         "optional_payload_keys": {"phase"},
     },
     "capture_native_material_observation": {
         "owner_method": "capture_native_material_observation",
         "payload_keys": {"observation", "binding"},
         "binding_keys": {
-            "qualificationId",
             "role",
             "rootThreadId",
-            "executiveEpochHandle",
+            "executiveEpochId",
         },
     },
     "terminate_goal": {
         "owner_method": "terminate_goal_from_owner",
         "payload_keys": {"context", "binding"},
-        "binding_keys": {"qualificationId", "role", "executiveEpochHandle"},
+        "binding_keys": {"role", "executiveEpochId"},
     },
     "fence_mission": {
         "owner_method": "fence_mission_from_owner",
         "payload_keys": {"context", "binding"},
-        "binding_keys": {"qualificationId", "role", "executiveEpochHandle"},
+        "binding_keys": {"role", "executiveEpochId"},
     },
     "record_failed_executive_epoch": {
         "owner_method": "record_failed_executive_epoch_from_owner",
         "payload_keys": {"context", "binding"},
-        "binding_keys": {"qualificationId", "role", "executiveEpochHandle"},
-    },
-    "build_semantic_review_manifest": {
-        "owner_method": "build_semantic_review_manifest_from_owner",
-        "payload_keys": {"qualificationId", "candidateCausalGraph"},
+        "binding_keys": {"role", "executiveEpochId"},
     },
 }
 
 _HOST_BRIDGE_KEYS = {"schema_version", "action", "binding", "payload"}
 _HOST_BRIDGE_OUTER_BINDING_KEYS = {
-    "qualification_id",
     "project_id",
     "mission_id",
 }
 _HOST_EXECUTIVE_ROLES = {"predecessor", "fresh_successor"}
-_HOST_NONEXECUTIVE_ROLES = {"host", "preflight", "semantic_reviewer"}
+_HOST_NONEXECUTIVE_ROLES = {"host"}
 _HOST_ROLES = _HOST_EXECUTIVE_ROLES | _HOST_NONEXECUTIVE_ROLES
 
 
@@ -187,7 +168,7 @@ def _usage_contract() -> dict[str, Any]:
             {
                 "name": "host-bridge",
                 "side_effects": (
-                    "trusted qualification Host actions through existing Mission owners only"
+                    "Mission Host actions through the current Mission owner only"
                 ),
             },
             *[
@@ -283,18 +264,14 @@ def _usage_contract() -> dict[str, Any]:
                 "meaning": "Required selectors or strict input are missing or malformed.",
             },
             {
-                "code": "preactivation_blocked",
-                "meaning": "A required owning primitive is not yet implemented or qualified.",
-            },
-            {
                 "code": "workspace_error",
                 "meaning": "The workspace identity, integrity, or current-state check failed.",
             },
             {
                 "code": "mission_host_bridge_required",
                 "meaning": (
-                    "Actual semantic mutation requires the trusted Host bridge "
-                    "and its root/turn/call causal binding."
+                    "Actual semantic mutation requires the Mission Host bridge "
+                    "and its current Goal binding."
                 ),
             },
             {
@@ -306,7 +283,6 @@ def _usage_contract() -> dict[str, Any]:
             "docs/systems/mathematical_research/Architecture.md",
             "docs/systems/mathematical_research/Subsystems/research_workspace/Architecture.md",
         ],
-        "mission_operation_contract_sha256": MISSION_OPERATION_CONTRACT_SHA256,
         "semantic_request_schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
         "semantic_result_schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
         "model_projection": deep_thaw(project_model_operations()),
@@ -513,41 +489,31 @@ def _run_owner_genesis(
 ) -> Mapping[str, Any]:
     workspace_root, project_id, mission_id = _require_workspace_options(options)
     request = _read_request(arguments.request)
-    if set(request) != {"schema_version", "binding", "mission_bundle"}:
+    request_keys = {"schema_version", "mission_id", "workspace_root", "source_commit"}
+    if set(request) != request_keys:
         raise ValueError("owner genesis request has the wrong closed shape")
     if request["schema_version"] != MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION:
         raise ValueError("owner genesis request schema is not current")
-    binding = request["binding"]
-    binding_keys = {
-        "project_id",
-        "mission_id",
-        "workspace_root",
-        "source_commit",
-        "canonical_state_sha256",
-        "mission_bundle_sha256",
-        "authority_source_ref",
-        "owner_command_id",
-    }
-    if not isinstance(binding, Mapping) or set(binding) != binding_keys:
-        raise ValueError("owner genesis binding has the wrong closed shape")
-    exact_binding = {
-        key: _require_exact_text(binding[key], location=f"binding.{key}")
-        for key in sorted(binding_keys)
-    }
-    if exact_binding["project_id"] != project_id or exact_binding["mission_id"] != mission_id:
-        raise ValueError("owner genesis binding differs from project/Mission selectors")
-    requested_root = Path(exact_binding["workspace_root"])
+    requested_mission_id = _require_exact_text(
+        request["mission_id"], location="request.mission_id"
+    )
+    requested_workspace_root = _require_exact_text(
+        request["workspace_root"], location="request.workspace_root"
+    )
+    source_commit = _require_exact_text(
+        request["source_commit"], location="request.source_commit"
+    )
+    if requested_mission_id != mission_id:
+        raise ValueError("owner genesis request differs from the Mission selector")
+    requested_root = Path(requested_workspace_root)
     selected_root = Path(workspace_root)
     if not requested_root.is_absolute() or not selected_root.is_absolute():
         raise ValueError("owner genesis workspace root must be absolute")
     if requested_root.resolve() != selected_root.resolve():
-        raise ValueError("owner genesis binding differs from the workspace selector")
-    if _FULL_GIT_COMMIT.fullmatch(exact_binding["source_commit"]) is None:
-        raise ValueError("binding.source_commit must be one lowercase Git commit")
-    for key in ("canonical_state_sha256", "mission_bundle_sha256"):
-        if _SHA256.fullmatch(exact_binding[key]) is None:
-            raise ValueError(f"binding.{key} must be one lowercase SHA-256")
-    if _read_owner_release_commit() != exact_binding["source_commit"]:
+        raise ValueError("owner genesis request differs from the workspace selector")
+    if _FULL_GIT_COMMIT.fullmatch(source_commit) is None:
+        raise ValueError("request.source_commit must be one lowercase Git commit")
+    if _read_owner_release_commit() != source_commit:
         raise ValueError("owner genesis source commit differs from the installed release")
 
     canonical = load_canonical_snapshot(REPO_ROOT)
@@ -555,16 +521,21 @@ def _run_owner_genesis(
         message = canonical.failure.message if canonical.failure is not None else "unknown failure"
         raise ValueError(f"canonical RH state could not be loaded: {message}")
     snapshot = canonical.value
-    if snapshot.raw_sha256 != exact_binding["canonical_state_sha256"]:
-        raise ValueError("owner genesis canonical state digest differs from the release")
 
-    validated = validate_mission_bundle(request["mission_bundle"])
+    seed_raw = _read_bounded_file(
+        str(REPO_ROOT / MISSION_SEED_RELATIVE_PATH),
+        max_bytes=MAX_REQUEST_BYTES,
+        label="owner Mission seed",
+    )
+    try:
+        seed = loads_strict_json_object(seed_raw)
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise ValueError(f"owner Mission seed is not strict UTF-8 JSON: {exc}") from exc
+    validated = validate_mission_bundle(seed)
     if not validated.ok or validated.value is None:
         message = validated.failure.message if validated.failure is not None else "unknown failure"
         raise ValueError(f"owner Mission bundle is invalid: {message}")
     mission_bundle = validated.value
-    if mission_bundle.digest_sha256 != exact_binding["mission_bundle_sha256"]:
-        raise ValueError("owner genesis Mission bundle digest is invalid")
     if mission_bundle.document["project_id"] != project_id:
         raise ValueError("owner Mission bundle project differs from the selector")
     missions = [
@@ -577,61 +548,36 @@ def _run_owner_genesis(
         for item in mission_bundle.document["authorizations"]
         if item["mode"] == "owner_root"
     ]
-    if authority_sources != [exact_binding["authority_source_ref"]]:
-        raise ValueError("owner genesis authority source differs from the Mission bundle")
+    if (
+        len(authority_sources) != 1
+        or not isinstance(authority_sources[0], str)
+        or not authority_sources[0]
+    ):
+        raise ValueError("owner Mission bundle has no unique owner authority source")
     current_strategies = [
         item
         for item in mission_bundle.document["strategies"]
         if item["mission_id"] == mission_id and item["is_current"] is True
     ]
-    if (
-        len(current_strategies) != 1
-        or current_strategies[0]["decision_capsule"]["branch_fingerprint_sha256"]
-        != snapshot.normalized_digest
-    ):
-        raise ValueError("owner Mission Strategy is not bound to the current canonical RH state")
+    if len(current_strategies) != 1:
+        raise ValueError("owner Mission bundle does not contain one current Strategy")
 
-    expected_command_id = "owner-genesis:" + hashlib.sha256(
-        canonical_json_bytes(
-            {
-                "project_id": project_id,
-                "mission_id": mission_id,
-                "workspace_root": str(selected_root.resolve()),
-                "source_commit": exact_binding["source_commit"],
-                "canonical_state_sha256": snapshot.raw_sha256,
-                "mission_bundle_sha256": mission_bundle.digest_sha256,
-                "authority_source_ref": exact_binding["authority_source_ref"],
-            }
-        )
-    ).hexdigest()
-    if exact_binding["owner_command_id"] != expected_command_id:
-        raise ValueError("owner genesis command identity is not the deterministic owner binding")
-
+    owner_command_id = f"owner-genesis:{source_commit}:{mission_id}"
     interface = MissionInterface.initialize_from_owner(
         selected_root,
         project_id=project_id,
         mission_id=mission_id,
         canonical_snapshot=snapshot,
         mission_bundle=mission_bundle,
-        authority_source_ref=exact_binding["authority_source_ref"],
-        owner_command_id=expected_command_id,
+        authority_source_ref=authority_sources[0],
+        owner_command_id=owner_command_id,
     )
     return {
-        "schema_version": MISSION_OWNER_GENESIS_RESULT_SCHEMA_VERSION,
         "status": "initialized",
         "project_id": project_id,
         "mission_id": mission_id,
         "workspace_root": str(interface.workspace_root),
-        "source_commit": exact_binding["source_commit"],
-        "canonical_state_sha256": snapshot.raw_sha256,
-        "canonical_state_normalized_sha256": snapshot.normalized_digest,
-        "mission_bundle_sha256": mission_bundle.digest_sha256,
-        "owner_command_id": expected_command_id,
-        "expected_state": dict(interface.expected_state()),
-        "provider_effect": "none",
-        "canonical_effect": "none",
-        "public_effect": "none",
-        "mathematical_effect": "none",
+        "source_commit": source_commit,
     }
 
 
@@ -658,7 +604,6 @@ def _require_host_role(value: Any, *, location: str, executive: bool = False) ->
 def _validate_host_binding(
     binding: Any,
     *,
-    qualification_id: str,
     action: str,
 ) -> Mapping[str, Any]:
     item = _HOST_BRIDGE_ACTIONS[action]
@@ -669,11 +614,6 @@ def _validate_host_binding(
             f"{action} does not accept a nested causal binding.",
         )
     value = _require_closed_mapping(binding, keys, location=f"payload.{action}.binding")
-    if value["qualificationId"] != qualification_id:
-        raise MissionInterfaceError(
-            "mission_host_bridge_binding_mismatch",
-            "inner qualification identity differs from the outer Host binding.",
-        )
     role = _require_host_role(
         value["role"],
         location="payload.binding.role",
@@ -686,28 +626,17 @@ def _validate_host_binding(
         },
     )
     if action == "execute_semantic_operation":
-        for key in ("rootThreadId", "rootTurnId", "callId"):
-            _require_host_text(value[key], location=f"payload.binding.{key}")
-        ordinal = value["boundaryEventOrdinal"]
-        if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 1:
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "payload.binding.boundaryEventOrdinal must be a positive integer.",
-            )
+        _require_host_text(
+            value["rootThreadId"], location="payload.binding.rootThreadId"
+        )
     elif action == "capture_native_material_observation":
-        for key in ("rootThreadId", "executiveEpochHandle"):
+        for key in ("rootThreadId", "executiveEpochId"):
             _require_host_text(value[key], location=f"payload.binding.{key}")
     else:
-        if action != "terminate_goal" or role != "semantic_reviewer":
-            _require_host_text(
-                value["executiveEpochHandle"],
-                location="payload.binding.executiveEpochHandle",
-            )
-        elif value["executiveEpochHandle"] is not None:
-            _require_host_text(
-                value["executiveEpochHandle"],
-                location="payload.binding.executiveEpochHandle",
-            )
+        _require_host_text(
+            value["executiveEpochId"],
+            location="payload.binding.executiveEpochId",
+        )
     return value
 
 
@@ -737,20 +666,12 @@ def _current_epoch_binding(interface: Any) -> Mapping[str, Any]:
             "mission_host_bridge_binding_mismatch",
             "The open executive epoch has no owner document projection.",
         )
-    try:
-        handle = render_native_context_handle(
-            {
-                "kind": "evidence",
-                "identity": entry["evidence_id"],
-                "revision": entry["evidence_revision"],
-                "payload_sha256": entry["evidence_payload_digest"],
-            }
-        )
-    except (KeyError, TypeError, ValueError) as exc:
+    executive_epoch_id = document.get("executive_epoch_id")
+    if not isinstance(executive_epoch_id, str) or not executive_epoch_id:
         raise MissionInterfaceError(
             "mission_host_bridge_binding_mismatch",
-            "The open executive epoch cannot project its canonical owner handle.",
-        ) from exc
+            "The open executive epoch has no owner identity.",
+        )
     disposition = document.get("opening_disposition")
     if disposition == "initial":
         role = "predecessor"
@@ -764,7 +685,7 @@ def _current_epoch_binding(interface: Any) -> Mapping[str, Any]:
     return {
         "role": role,
         "rootThreadId": document.get("goal_thread_id"),
-        "executiveEpochHandle": handle,
+        "executiveEpochId": executive_epoch_id,
     }
 
 
@@ -774,8 +695,6 @@ def _validate_current_epoch_causality(
     action: str,
     binding: Mapping[str, Any],
 ) -> None:
-    if action == "terminate_goal" and binding["role"] == "semantic_reviewer":
-        return
     current = _current_epoch_binding(interface)
     if binding["role"] != current["role"]:
         raise MissionInterfaceError(
@@ -788,12 +707,12 @@ def _validate_current_epoch_causality(
             "Host root thread differs from the current owner epoch.",
         )
     if (
-        "executiveEpochHandle" in binding
-        and binding["executiveEpochHandle"] != current["executiveEpochHandle"]
+        "executiveEpochId" in binding
+        and binding["executiveEpochId"] != current["executiveEpochId"]
     ):
         raise MissionInterfaceError(
             "mission_host_bridge_binding_mismatch",
-            "Host epoch handle differs from the current owner epoch.",
+            "Host epoch identity differs from the current owner epoch.",
         )
 
 
@@ -840,75 +759,12 @@ def _validate_preview_result(
     return normalized
 
 
-def _owner_operation_available(
-    action: str, payload: Mapping[str, Any]
-) -> str:
-    method_name = str(_HOST_BRIDGE_ACTIONS[action]["owner_method"])
-    capabilities = MissionInterface.capabilities()
-    owner_operations = capabilities.get("owner_operations")
-    if action == "execute_semantic_operation":
-        operations = capabilities.get("operations")
-        operation = payload["request"]["operation"]
-        item = operations.get(operation) if isinstance(operations, Mapping) else None
-        available = (
-            isinstance(item, Mapping) and item.get("execute_method") == method_name
-        )
-    else:
-        available = (
-            isinstance(owner_operations, Mapping)
-            and isinstance(owner_operations.get(method_name), Mapping)
-            and owner_operations[method_name].get("available") is True
-        )
-    if not available:
-        qualifier = (
-            f" for {payload['request']['operation']}"
-            if action == "execute_semantic_operation"
-            else ""
-        )
-        raise MissionInterfaceError(
-            "mission_operation_unavailable",
-            f"MissionInterface.{method_name} is not advertised{qualifier}.",
-            missing_owner_primitives=(method_name,),
-        )
-    binding = payload.get("binding")
-    needs_current_epoch = isinstance(binding, Mapping) and not (
-        action == "terminate_goal" and binding.get("role") == "semantic_reviewer"
-    )
-    if needs_current_epoch and (
-        not isinstance(owner_operations, Mapping)
-        or not isinstance(owner_operations.get("current_epoch"), Mapping)
-        or owner_operations["current_epoch"].get("available") is not True
-    ):
-        raise MissionInterfaceError(
-            "mission_operation_unavailable",
-            "MissionInterface.current_epoch is not advertised for Host binding validation.",
-            missing_owner_primitives=("current_epoch",),
-        )
-    return method_name
-
-
-def _validate_candidate_causal_graph(
-    value: Any, *, qualification_id: str
-) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        raise MissionInterfaceError(
-            "mission_host_bridge_request_invalid",
-            "candidateCausalGraph must be an object.",
-        )
-    if value.get("qualification_id") != qualification_id:
-        raise MissionInterfaceError(
-            "mission_host_bridge_binding_mismatch",
-            "The candidate causal graph differs from the Host qualification.",
-        )
-    return value
-
-
 def _parse_host_bridge_request(
     value: Mapping[str, Any],
     *,
     project_id: str,
     mission_id: str,
-) -> tuple[str, Mapping[str, Any], str]:
+) -> tuple[str, Mapping[str, Any]]:
     request = _require_closed_mapping(value, _HOST_BRIDGE_KEYS, location="request")
     if request["schema_version"] != MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION:
         raise MissionInterfaceError(
@@ -925,9 +781,6 @@ def _parse_host_bridge_request(
         request["binding"],
         _HOST_BRIDGE_OUTER_BINDING_KEYS,
         location="request.binding",
-    )
-    qualification_id = _require_host_text(
-        binding["qualification_id"], location="request.binding.qualification_id"
     )
     if binding["project_id"] != project_id or binding["mission_id"] != mission_id:
         raise MissionInterfaceError(
@@ -948,24 +801,13 @@ def _parse_host_bridge_request(
             f"payload for {action} has the wrong closed shape.",
         )
     payload = deep_thaw(raw_payload)
-    if action == "open_executive_epoch":
-        if payload["qualificationId"] != qualification_id:
-            raise MissionInterfaceError(
-                "mission_host_bridge_binding_mismatch",
-                "epoch qualification identity differs from the outer Host binding.",
-            )
-    elif action == "execute_semantic_operation":
+    if action == "execute_semantic_operation":
         causal = _validate_host_binding(
-            payload["binding"], qualification_id=qualification_id, action=action
+            payload["binding"], action=action
         )
         payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
         payload["binding"] = deep_thaw(causal)
-    elif action in {"mission_projection", "reconstruct"}:
-        if payload["qualificationId"] != qualification_id:
-            raise MissionInterfaceError(
-                "mission_host_bridge_binding_mismatch",
-                f"{action} qualification differs from the outer Host binding.",
-            )
+    elif action == "reconstruct":
         _require_host_role(payload["role"], location="payload.role")
         if (
             action == "reconstruct"
@@ -978,7 +820,7 @@ def _parse_host_bridge_request(
             )
     elif action == "capture_native_material_observation":
         causal = _validate_host_binding(
-            payload["binding"], qualification_id=qualification_id, action=action
+            payload["binding"], action=action
         )
         payload["observation"] = deep_thaw(
             _validate_host_observation(payload["observation"], binding=causal)
@@ -990,7 +832,7 @@ def _parse_host_bridge_request(
         "record_failed_executive_epoch",
     }:
         causal = _validate_host_binding(
-            payload["binding"], qualification_id=qualification_id, action=action
+            payload["binding"], action=action
         )
         if not isinstance(payload["context"], Mapping):
             raise MissionInterfaceError(
@@ -998,18 +840,7 @@ def _parse_host_bridge_request(
                 f"payload.{action}.context must be an object.",
             )
         payload["binding"] = deep_thaw(causal)
-    else:
-        if payload["qualificationId"] != qualification_id:
-            raise MissionInterfaceError(
-                "mission_host_bridge_binding_mismatch",
-                "semantic manifest qualification differs from the outer Host binding.",
-            )
-        payload["candidateCausalGraph"] = deep_thaw(
-            _validate_candidate_causal_graph(
-                payload["candidateCausalGraph"], qualification_id=qualification_id
-            )
-        )
-    return action, payload, qualification_id
+    return action, payload
 
 
 def _run_host_bridge(
@@ -1018,10 +849,10 @@ def _run_host_bridge(
 ) -> Mapping[str, Any]:
     workspace_root, project_id, mission_id = _require_workspace_options(options)
     raw = _read_request(arguments.request)
-    action, payload, _qualification_id = _parse_host_bridge_request(
+    action, payload = _parse_host_bridge_request(
         raw, project_id=project_id, mission_id=mission_id
     )
-    method_name = _owner_operation_available(action, payload)
+    method_name = str(_HOST_BRIDGE_ACTIONS[action]["owner_method"])
     interface = MissionInterface.open(workspace_root, project_id, mission_id)
     method = getattr(interface, method_name, None)
     if not callable(method):
@@ -1041,7 +872,7 @@ def _run_host_bridge(
         result = method(payload["observation"])
     elif action in {"terminate_goal", "fence_mission", "record_failed_executive_epoch"}:
         result = method(payload["context"])
-    elif action in {"mission_projection", "reconstruct"}:
+    elif action == "reconstruct":
         result = method()
     else:
         result = method(payload)
@@ -1119,7 +950,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             payload = _result(
                 status="ok",
                 verb=verb,
-                summary="Reported experimental preactivation capability state.",
+                summary="Reported current noncanonical Mission capabilities.",
                 data=deep_thaw(project_operation_capabilities()),
             )
             _emit(payload, output_format)
@@ -1161,7 +992,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         _emit(payload, output_format)
         return 1
-    except (OSError, TypeError, ValueError, WorkspaceStoreError) as exc:
+    except (TypeError, ValueError, StaleCommandError, CommandConflictError) as exc:
         payload = _result(
             status="error",
             verb=verb,
@@ -1172,6 +1003,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "code": "invalid_invocation",
                     "message": str(exc),
                     "retry_hint": f"Run `{ENTRYPOINT} usage --format json`.",
+                }
+            ],
+        )
+        _emit(payload, output_format)
+        return 2
+    except (OSError, WorkspaceStoreError) as exc:
+        payload = _result(
+            status="error",
+            verb=verb,
+            summary="Mission workspace integrity failed.",
+            data={"canonical_effect": "none", "mathematical_effect": "none"},
+            errors=[
+                {
+                    "code": "workspace_error",
+                    "message": str(exc),
                 }
             ],
         )

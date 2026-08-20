@@ -4,14 +4,14 @@
   "authority_class": "non_authoritative",
   "coordination_mode": "bounded_autonomous_control",
   "project_id": "project.riemann_hypothesis",
-  "coordination_epoch": "epoch.rh.autonomous.5",
-  "evaluated_at": "2026-08-20T02:28:36Z",
-  "effective_authorization_id": "authorization.rh.runtime.5",
+  "coordination_epoch": "epoch.rh.autonomous.6",
+  "evaluated_at": "2026-08-20T13:12:56Z",
+  "effective_authorization_id": "authorization.rh.runtime.6",
   "authorizations": [
     {
-      "authorization_id": "authorization.rh.owner.5",
+      "authorization_id": "authorization.rh.owner.6",
       "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.5",
+      "coordination_epoch": "epoch.rh.autonomous.6",
       "authorization_revision": 1,
       "control_revision": 1,
       "mode": "owner_root",
@@ -19,7 +19,7 @@
       "authority_source_ref": "owner.authorization.research operator.rh.autonomous.20260819",
       "allowed_program_ids": [],
       "allowed_branch_ids": [
-        "branch.rh.primary.5"
+        "branch.rh.primary.6"
       ],
       "allowed_actions": [
         "execute_session",
@@ -65,17 +65,17 @@
       "expires_at": "2036-08-18T00:00:00Z"
     },
     {
-      "authorization_id": "authorization.rh.runtime.5",
+      "authorization_id": "authorization.rh.runtime.6",
       "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.5",
+      "coordination_epoch": "epoch.rh.autonomous.6",
       "authorization_revision": 2,
       "control_revision": 2,
       "mode": "restrictive_descendant",
-      "parent_authorization_id": "authorization.rh.owner.5",
+      "parent_authorization_id": "authorization.rh.owner.6",
       "authority_source_ref": null,
       "allowed_program_ids": [],
       "allowed_branch_ids": [
-        "branch.rh.primary.5"
+        "branch.rh.primary.6"
       ],
       "allowed_actions": [
         "execute_session",
@@ -122,11 +122,11 @@
   ],
   "missions": [
     {
-      "mission_id": "mission.example.rh.fixture5",
+      "mission_id": "mission.example.rh.fixture6",
       "revision": 1,
       "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.5",
-      "authorization_id": "authorization.rh.runtime.5",
+      "coordination_epoch": "epoch.rh.autonomous.6",
+      "authorization_id": "authorization.rh.runtime.6",
       "control_revision": 2,
       "lifecycle": "active",
       "fence_reason": null,
@@ -134,18 +134,18 @@
       "autonomous": true,
       "effective": true,
       "strategy_ids": [
-        "strategy.rh.primary.5"
+        "strategy.rh.primary.6"
       ],
       "unresolved_decision_bundle_ceiling": 16
     }
   ],
   "branches": [
     {
-      "branch_id": "branch.rh.primary.5",
+      "branch_id": "branch.rh.primary.6",
       "revision": 1,
       "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.5",
-      "current_strategy_id": "strategy.rh.primary.5",
+      "coordination_epoch": "epoch.rh.autonomous.6",
+      "current_strategy_id": "strategy.rh.primary.6",
       "current_disposition": "continue",
       "disposition_actor_kind": "autonomous_strategy_controller",
       "lifecycle": "active"
@@ -153,10 +153,10 @@
   ],
   "strategies": [
     {
-      "strategy_id": "strategy.rh.primary.5",
+      "strategy_id": "strategy.rh.primary.6",
       "revision": 1,
-      "mission_id": "mission.example.rh.fixture5",
-      "branch_id": "branch.rh.primary.5",
+      "mission_id": "mission.example.rh.fixture6",
+      "branch_id": "branch.rh.primary.6",
       "is_current": true,
       "lifecycle": "active",
       "branch_revision": 1,
@@ -164,25 +164,24 @@
       "decision_capsule": {
         "decision_class": "ordinary_continuation",
         "attention_transition": "continue",
-        "selected_action": "Run the first autonomous executive epoch against the current canonical RH frontier.",
+        "selected_action": "Run a productive autonomous executive epoch against the current RH frontier.",
         "selected_ready_unit": {
           "unit_kind": "source_work",
           "exact_reference": "systems/mathematical_research/projects/riemann_hypothesis/research_state.json#project.active_target",
-          "question": "Which mathematically credible route offers the highest expected progress from the current RH frontier, and what survives independent hostile analysis?",
-          "decisive_discriminator": "A constructive route and an independent hostile analysis either identify a stronger justified continuation or expose a precise obstruction that changes Strategy.",
-          "expected_decision_consequence": "Continue, revise, or stop the selected route using the preserved analyses and their explicit limitations.",
-          "stop_or_reconsideration_condition": "Reconsider as soon as the selected route depends on an unjustified implication, hidden hypothesis, invalid asymptotic interchange, or evidence contradicted by the hostile analysis.",
+          "question": "What is the highest-leverage unresolved mathematical question on the current RH frontier, and which investigation would most change the next decision?",
+          "decisive_discriminator": "The work produces a candidate lemma or derivation, resolves an open obligation, weakens or closes a route, or identifies a precise blocker and next experiment.",
+          "expected_decision_consequence": "Advance, redirect, or retire the route according to the mathematical result and its limitations.",
+          "stop_or_reconsideration_condition": "Change method or stop when the work only repackages known material or cannot identify a credible next mathematical experiment.",
           "output_contract_sha256": "ef9147fa94a9bb8c3c4cc77ae8752301407059c1c67b99a5743b283acc3a0b0a",
           "resolution_requirement_ref": null
         },
         "exact_no_unit_reason": null,
-        "concise_rationale": "The current canonical frontier should be attacked directly by a constructive executive and an independent hostile critic before the next Strategy decision.",
+        "concise_rationale": "Prioritize mathematical frontier change and use independent workers only when their distinct work can answer the current question.",
         "evidence_basis": [],
-        "branch_fingerprint_sha256": "7e13fb8ebb4ed4b44cdb80d783a3d6b918fad5e2ad8b9e5909d758dbf7144fc4",
         "eligibility_frontier": [],
         "successor_mapping": null
       },
-      "decision_capsule_sha256": "cc6eb24cb4471d7387a2f7019be757155f71d7e75baa712f96d7da40728269c1"
+      "decision_capsule_sha256": "72909255e00ced971c061510e789820edbf4868ab9faf5ad1e5a93dd33107db3"
     }
   ],
   "contexts": [],

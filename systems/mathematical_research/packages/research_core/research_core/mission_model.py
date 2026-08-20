@@ -226,7 +226,6 @@ _DECISION_CAPSULE_KEYS = {
     "exact_no_unit_reason",
     "concise_rationale",
     "evidence_basis",
-    "branch_fingerprint_sha256",
     "eligibility_frontier",
     "successor_mapping",
 }
@@ -1487,10 +1486,6 @@ def _validate_strategy_v3(strategy: Mapping[str, Any], location: str) -> None:
     _string(capsule["selected_action"], f"{location}.decision_capsule.selected_action")
     _string(capsule["concise_rationale"], f"{location}.decision_capsule.concise_rationale")
     _unique_strings(capsule["evidence_basis"], f"{location}.decision_capsule.evidence_basis")
-    _sha(
-        capsule["branch_fingerprint_sha256"],
-        f"{location}.decision_capsule.branch_fingerprint_sha256",
-    )
     selected = capsule["selected_ready_unit"]
     no_unit_reason = capsule["exact_no_unit_reason"]
     if selected is None:

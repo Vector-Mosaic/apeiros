@@ -167,14 +167,12 @@ Mathematical Research owns the closed versioned
 Control owns concrete Attempt identity, transport, provider lifecycle, raw
 telemetry, cancellation, timeout, retry, reconciliation, and output sealing.
 
-The canonical `rh_cognitive_execution_policy.v1` contract is the sole model
-policy for RH cognition. Its closed current projection binds provider
-`openai`, model `gpt-5.6-sol`, Codex session reasoning effort `ultra`, pinned
-App Server and native multi-agent versions, and a forbidden native spawn
-override policy. Mission authorization profiles, Session intents, Attempt
-bindings, provider-safe specs, process receipts, and Goal model attestations
-must bind the same policy. Provider-wire effort `max` is derived from the
-pinned Codex policy and is recorded as not runtime-observed.
+The concrete Codex launch configuration selects OpenAI `gpt-5.6-sol` with
+reasoning effort `ultra` for the current RH routes. That selection is applied
+at launch; it is not a separate durable cognitive-policy contract, a recursive
+descendant attestation, or post-launch proof obligation. A formal Attempt still
+binds its requested launch configuration and rejects an explicit reroute or
+runtime error, but it does not claim an unexposed backend identity.
 
 Before provider effect, one Attempt must bind:
 
@@ -222,78 +220,33 @@ successful canonical transaction may change mathematical truth.
 
 ### Current Mission operation contract boundary
 
-`research_core.mission_operation_contract` is the single Mathematical
-Research-owned machine-readable Mission operation contract at the application
-boundary. Its current schema identity is
-`mathematical_research.mission_operation_contract.v1`, with experimental
-preactivation stability. It composes existing
-Mission, Executive Epoch, Strategy, Context, Evidence, Candidate, transition,
-and writer invariants rather than cloning their internal schemas. The
-model-facing and CLI surfaces are authorized projections of this one contract;
-filtering may remove capabilities but cannot redefine operation meaning,
-preconditions, effect class, owner-fact injection, or property-strength error
-meaning.
+`MissionInterface` is the sole semantic writer. The Host may ask it to:
 
-The corresponding semantic console exposes six distinct executive judgments:
-orient, retrieve, record Strategy, record Context judgment, interpret already
-preserved material, and checkpoint with a continuation disposition. Opening and
-binding an epoch, exact native-material capture, identities, current revisions,
-clocks, hashes, encodings, custody handles, observed model facts, resource
-measurements, emergency fencing, and concrete stopping remain owner-derived
-mechanics rather than model-authored semantic input.
+- open or close an Executive Epoch;
+- preserve readable native worker material;
+- record the executive's interpretation of that material;
+- record a Strategy decision and concise Continuation Checkpoint; and
+- reconstruct the current frontier for a fresh successor.
 
-Every explicit native assignment and output crossing the controlled boundary
-is preserved before executive classification through one Evidence-owned
-lineage. Capture establishes exact observed material and mechanically known
-provenance only. Append-only executive interpretation establishes scoped
-subject, strength, limitations, omissions, dependencies, objections,
-non-inferences, and Mission use without overwriting the material or creating a
-second ledger.
+The active RH runtime contract contains only the project identity, research
+objective, and resource limits. Model/provider selection is Host launch
+configuration, and the semantic operation projection comes from the owner;
+neither is copied into the runtime contract as an attestation schema.
 
-No-effect request rejection is call-local. A materially changed correction may
-proceed when it addresses the cause and authority and limits remain valid;
-unchanged cause remains blocked. Systemic interface defects stop the affected
-operation, Goal-local failure terminates that Goal while preserving committed
-and captured state, and Mission fencing is reserved for shared or uncertain
-effect, authority, identity, writer, credential, security, or containment risk.
-Recovery never interprets, fabricates a checkpoint, inherits authority, or
-dispatches.
+The owner derives database identities and record references internally and
+returns simple owner ids. Callers provide meaningful content and ordinary
+operation identity, not payload-digest handles, event ordinals,
+semantic-review manifests, or predecessor-workspace attestations. Readable
+assignments and outputs cross the boundary directly. No separate Gate-A
+software qualifier, bootstrap receipt, or qualification-specific launch
+profile sits between a valid Mission and its bounded noncanonical research.
 
-This is the current source contract. `MissionInterface` owns
-`execute_semantic_operation` and `preview_semantic_operation`; the CLI,
-bootstrap qualifier, runner, and Host consume exact owner projections. The
-internal Host bridge exposes `mission_projection` and `reconstruct` as distinct
-closed owner reads. `mission_projection` supplies launch-significant Mission,
-authorization-runtime, bundle, and expected-state facts; `reconstruct` retains
-its canonical nested frontier shape without flat aliases. Runner readiness must
-cross-bind both reads to the exact bootstrap root and current Strategy/Branch
-references before provider-free probes. Cross-domain predecessor handoff maps
-the successful semantic Evidence handle to the current Continuation Checkpoint
-by kind, identity, and revision, passes that handle unchanged, and leaves the
-authoritative Evidence payload-digest comparison to successor epoch-open.
-`contracts/rh_gate_a_pristine_launch_seed_profile.v1.json` is the one
-qualification-specific owner of the pristine launch-seed meaning shared by the
-software qualifier, bootstrap, and terminal runner check. It requires the
-fresh active Mission, restrictive Sol/Ultra authorization ancestry, one dormant
-no-unit Strategy and Branch, an empty Strategy Evidence basis, and empty
-pre-research collections. The general Mission bundle contract remains broader;
-a generally valid dormant Strategy may carry Evidence in ordinary Mission
-state. A Gate-A seed outside this narrower profile fails provider-free software
-qualification and direct bootstrap before a receipt or Mission root is created.
-The software receipt's `source_sha256` object is an open, additive inventory of
-named qualification sources rather than a closed public vocabulary. Its
-`gate_a_launch_profile` entry records the SHA-256 of the exact raw profile bytes
-validated by Phase1; adding a named source preserves the v2 receipt schema and
-all existing source entries. Bootstrap carries that same validated profile
-document and raw-byte identity through initialization and its projection
-postcondition, while the terminal runner loads the same canonical profile path.
-No existing digest field is redefined and the closed bootstrap and runner
-schemas remain unchanged.
-The contract is exercised by the focused provider-free Gate-A source target, but
-that target does not establish an exact pushed-building full-system `SYS-CI`
-qualification. The contract remains `preactivation_only`: it does not establish
-a fresh v12 source-bound Host bundle or protected preflight, pass Gate A,
-authorize a real Mission, or enable canonical/public effects.
+At most two successfully completed epochs run in one explicit Host process
+invocation. That count is process-local and does not permanently exhaust the
+Mission. A local invalid or stale material capture is reported without
+discarding unrelated work; a shared Store/CAS integrity failure remains fatal.
+
+This route has no canonical or public effect.
 
 ### Card 11 assurance boundary
 
@@ -301,16 +254,12 @@ authorize a real Mission, or enable canonical/public effects.
 
 ### Current implementation boundary
 
-Schema and package presence do not prove the complete autonomous loop. Current
-implementation and verification are reported in [Status](Status.md) and
-[Testing](Testing.md). The Mission operation contract, semantic console,
-role-optimal Context route, automatic preserve-first native Evidence, and
-property-local failure and salvage semantics are current preactivation source
-behavior covered by the focused provider-free Gate-A source target.
-Provider-backed executive
-judgment, a real Mission, broad multi-Session scheduling, role-separated
-Admission, canonical mutation, and public effect remain unavailable.
-
+The current noncanonical loop is intentionally small: a bounded executive may
+select workers adaptively, preserve their readable outputs, interpret what
+matters, choose a Strategy, write a concise checkpoint, and hand that frontier
+to a fresh successor. Structural tests establish only that these operations and
+the safety limits work. They do not establish mathematical truth, Admission,
+canonical mutation, or public effect.
 ## Claim contract
 
 Every claim records:

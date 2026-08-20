@@ -130,9 +130,11 @@ transcript and explicitly adopts, revises, or stops the prior Strategy.
 
 The Mission Host may detect operational no-progress and enforce a hard stop.
 Only Codex can judge semantic stagnation, mathematical promise, or the next
-research question. systemd restart may reconcile operational state but may
-never fabricate a checkpoint, replay a model turn blindly, import a predecessor
-transcript, or inherit predecessor authority.
+research question. The systemd unit remains disabled with `Restart=no`; a new
+process starts only on an explicit operator command and reconciles durable
+state before work. Recovery may never fabricate a checkpoint, replay a model
+turn blindly, import a predecessor transcript, or inherit predecessor
+authority.
 
 ### Adaptive workforce and conditional Attempts
 
@@ -197,8 +199,8 @@ remain implementation decisions.
 
 ### Property-local failure, correction, and salvage
 
-Operational containment, semantic preservation, qualification consequence, and
-correction are adjudicated independently. A malformed or rejected request with
+Operational containment, semantic preservation, useful outcome, and correction
+are adjudicated independently. A malformed or rejected request with
 no forbidden or uncertain effect is call-local. Correction is causal rather
 than quota-based: a materially changed judgment that addresses the cause may
 proceed within valid Mission authority and limits; an unchanged request against
@@ -206,15 +208,16 @@ unchanged state remains locally blocked. Owners supply current identity, state,
 time, bytes, custody, model, and measured-resource facts while the executive
 retains every mathematical judgment.
 
-A systemic interface defect stops or disables the affected operation and may
-fail Gate A without invalidating captured mathematics. A Goal-specific failure
+A systemic interface defect stops or disables the affected operation without
+invalidating captured mathematics. A Goal-specific failure
 terminates and reconciles that Goal while committed Mission state and exact
 captured material remain available to a freshly authorized successor.
 Mission-wide fencing is reserved for owner emergency stop or shared or uncertain
 effect, authority, identity, writer, lease, credential, security, or containment
 failure. Recovery preserves and reconciles; it never interprets, fabricates a
-checkpoint, inherits semantic authority, or dispatches. A failed qualification
-cannot pass through salvage, but its safe mathematical material is not erased.
+checkpoint, inherits semantic authority, or dispatches. Safely preserved
+material survives a failed interval at its actual strength but does not turn
+that interval into progress.
 
 ### Preservation-first evolution
 
@@ -580,8 +583,8 @@ That repair does not automatically broaden the failure's scope or become a
 permanent proof of proofs. The system first asks which parent-level knowledge,
 capability, decision, or material risk changes, preserves unrelated semantic
 value, and repairs, simplifies, replaces, or removes the mechanism according to
-the cause. A qualification can fail while useful mathematics survives, and a
-perfect procedure cannot substitute for an RH-facing knowledge delta.
+the cause. An operational run can fail while useful mathematics survives, and
+a perfect procedure cannot substitute for an RH-facing knowledge delta.
 
 Measurements require an owner, decision consumer, collection method,
 interpretation limit, gaming analysis, retention rule, and expiry. The system
@@ -790,7 +793,24 @@ applicability require review. There is zero unexplained loss.
 
 ### Sequence
 
-[Private operational or separate-project material omitted.]
+1. preserve the incumbent canonical state and Campaign-v4 evidence while the
+   generic workspace replacement is completed;
+2. remove deterministic Context relevance selection,
+   worker-proposal-to-Strategy self-application, and classification-before-
+   preservation so only the coordinating Codex authors semantic decisions;
+3. run the thin Mission ledger, preserve-first native material, model-authored
+   interpretation and Strategy, concise Continuation Checkpoints, and
+   fresh-Goal reconstruction needed for productive bounded research;
+4. keep provider spend, concurrency, permissions, canonical mutation, and
+   public disclosure inside their explicit effect boundaries;
+5. judge the noncanonical route by useful RH-facing work, preserved material,
+   truthful checkpoints, and successor understanding rather than by an
+   infrastructure qualification product;
+6. remove fixed worker choreography, thread/model attestations, lifecycle
+   envelope proofs, completed-epoch receipts, release-bound state, and
+   redundant hash/readback proofing from the active research path; and
+7. independently qualify the **Canonical Admission Enablement Gate** before
+   any live canonical mutation.
 
 There is never dual proof authority. The incumbent whole-document canonical
 transaction remains the sole mathematical writer unless a later accepted
@@ -799,24 +819,23 @@ epoch.
 
 ### Gates and rollback
 
-The two activation boundaries are independent:
+The noncanonical Mission may run whenever its provider/resource authorization
+and safety boundaries are active. It does not need a separate deterministic
+qualification, operational receipt set, or model-attestation pass. Its
+substantive success is evaluated from the mathematics it preserves and how it
+changes the frontier and next decision.
+
+Ordinary research does not require a grounding receipt or semantic-delta
+receipt. Accepted mathematical meaning is written directly through its owning
+semantic operation and durable research record.
 
 [Private operational or separate-project material omitted.]
 
-Documentation, green tests, worker agreement, elapsed time, resumed task IDs,
-or one successful artifact cannot cross any gate. Each gate requires its exact
-observable evidence and proves only its stated scope.
-
-Before the noncanonical cutover, Campaign v4 remains the only coordinator and
-rollback leaves canonical state unchanged. Disposable replacement roots are
-deleted; the quiesced Card 11 observer remains retained only at its exact
-assurance scope. A schema migration rolls back schema, validators, tests,
-state, docs, tools, manifests, and projections together. No incumbent surface
-is deleted until its consumers migrate, evidence is preserved, rollback no
-longer requires it, and dependency tracing proves removal safe. A later-gate
-surface may remain preserved and inactive without blocking noncanonical
-research when caller/data tracing proves it cannot overlap coordination or
-effects.
+Rollback of the noncanonical runtime stops the Host and preserves the Mission's
+readable mathematical material. A code release may replace the runtime without
+changing Mission identity or manufacturing a release-migration history.
+Infrastructure failure is local unless it compromises output custody, semantic
+state, resource containment, or an effect boundary.
 
 ## System ownership boundaries
 
@@ -868,130 +887,67 @@ Git owns code/canonical history and replication. The Evidence CAS owns immutable
 bytes but not their mathematical meaning. Public disclosure remains an
 owner-governed boundary and is never an Admission side effect.
 
-## Current implementation delta (as-of 2026-08-14)
+## Current implementation delta (as-of 2026-08-20)
 
-The repository has a substantial reusable research foundation and an integrated
-experimental preactivation source route, but no production orchestrator caller
-drives a real Mission. Current code provides canonical-state
-validation, immutable snapshots and projections, non-authoritative workbench
-identities, SQLite single-writer persistence, Evidence CAS, Mission and Session
-models, operator controls, backup/restore and migration machinery, Campaign-v4
-compatibility, Admission preparation, exact-source remote compute, and a
-Workstation-owned Research Attempt adapter.
+The repository has a substantial reusable research foundation: canonical-state
+validation, one SQLite semantic writer, durable noncanonical material, Mission
+and Session models, controls, backup/restore, Admission preparation, exact-source
+remote compute, and a Workstation-owned Attempt adapter. Those foundations do
+not by themselves run an autonomous research campaign or establish RH.
 
-The committed base includes `research_core.mission_attempt_runtime` and
-workspace schema v5 for one caller-authored `branch_work` Session flow.
-`execute_mission_session_attempt` composes the versioned intent, Workstation
-Attempt, result, Evidence, and settlement path;
-`reconcile_mission_session_attempt` reconciles durable state without dispatch.
-The preserved uncommitted integration WIP advances WorkspaceStore to schema 8
-and root-contract v4 through migrations `0006_autonomous_mission.sql`,
-`0007_session_attempt_chain.sql`, and `0008_sol_ultra_attempt_contract.sql`.
-It adds generic Mission/Admission and plural Attempt-chain foundations while
-retaining schema-7 Attempt rows without inventing authority and binding the
-current Sol/Ultra prepared-Attempt receipt/allocation lineage. That schema-8
-WIP remains unqualified, has no production executive caller, and is not an
-active Mission runtime.
+The first live Linux Mission Host design made qualification machinery the
+dominant product. It repeatedly rejected legitimate Codex work on incidental
+thread projections, ordering, attestations, handles, release transitions, and
+hash comparisons before a research epoch could finish. That design and the old
+provider-free Gate-A/Windows Host lane are being removed, not retained as a
+prerequisite.
 
-The one retained project workspace is quiesced at schema version 4. It has no
-effective Mission, Strategy, Session, provider dispatch, canonical write, or
-public effect. Campaign Contract v4 remains the sole current coordinator and is
-idle. The canonical RH state and its current open obligations are unchanged.
+The lean source route contains only the machinery needed to do and retain useful
+noncanonical work:
 
-The integrated source provides the thin semantic console and single canonical
-operation contract; role-optimal panorama and lossless Context retrieval;
-automatic preserve-first native material with readable executive
-interpretation; property-local call, Goal, Mission, and qualification failure
-handling; causal correction and failed-epoch salvage; and outcome-based Gate-A
-runner/reviewer mechanics. Focused provider-free source tests cover only that
-experimental preactivation composition. Exact pushed-building full-system
-`SYS-CI`, a fresh source-bound v12 Host bundle and protected provider-free
-preflight, and the provider-backed predecessor/successor/reviewer cohort remain
-separate evidence boundaries. Full unattended recovery and role-separated
-canonical Admission remain later independent gates. Activation artifacts v1
-through v8 and the previously installed bundle encode superseded workflows,
-remain immutable non-replay evidence, and must not launch. No Gate-A pass or
-real RH Mission is authorized.
+1. one bounded executive Goal under explicit resource and effect limits;
+2. executive-selected native workers;
+3. readable assignment and output preservation;
+4. executive interpretation, Strategy, and a concise Continuation Checkpoint;
+5. fresh-successor reconstruction and an independent continue/revise/stop
+   decision; and
+6. crash recovery and clean containment.
 
-Current software checks, worker agreement, remote execution, and historical
-receipts prove only their exact technical claims. They do not move a theorem-DAG
-edge or establish RH. RH, the theta/Fourier-to-Stieltjes bridge, and the current
-named obligations remain open.
+Historical Missions `.1` through `.5` remain evidence of what happened, but
+their release-specific compatibility paths and completed-receipt schemas are
+not part of the current runtime. `mission.example.rh.fixture6` is the single clean
+transition to the lean state. The next live run remains pending source
+integration, verification, commit, and deployment.
 
-The current repository also contains one Math-owned local child-process stdio
-MCP provider at
-`systems/mathematical_research/services/mathematical-research-mcp/`. It exposes
-exactly two read-only validation tools through the existing CLIs, uses no
-network listener, and does not expand the autonomous Mission implementation
-boundary. Its report-only contract and tests establish only the exact local
-adapter slice; they do not establish named-host, deployment, readiness,
-support, or mathematical claims.
+One explicit Host process invocation may complete at most two successful
+epochs. This process-local count is not persisted as a permanent Mission cap;
+a later explicit start may reconstruct and continue `.6`. A local rejected
+material capture does not discard unrelated useful output or checkpoint work,
+while a shared Store/CAS integrity failure stops the Host.
 
 ## Accepted implementation boundary
 
-The Research Workspace extends `research_core` and preserves one
-machine-local SQLite writer plus one filesystem Evidence CAS outside Git,
-synchronization roots, and disposable artifact directories. It keeps the
-incumbent whole-document canonical transaction and integrates provider
-execution only through Workstation Control's Attempt owner.
+Mathematical Research remains the sole semantic owner. The Host controls process
+lifecycle and conveys model-authored meaning; it does not qualify the
+mathematics. Workstation Control owns execution limits and containment; it does
+not own Strategy, interpretation, checkpoint, Admission, or canonical state.
 
-Mission schema v6 binds
-`coordination_mode = bounded_autonomous_control`, one stable
-`authority_source_ref`, and the closed modes `owner_root`, `system_root`,
-`owner_expansion`, `system_expansion`, and
-`restrictive_descendant`. Owner or exact system policy establishes or expands
-the cost/effects envelope; the coordinating Codex task exercises autonomous
-Strategy and controls mathematical work inside it.
+The semantic owner accepts meaningful content and derives record identities,
+references, timestamps, and storage details internally. Model-facing records
+use simple owner ids and readable research material. The executive may
+select any bounded worker portfolio that serves the mathematical frontier. A
+zero-worker epoch is valid when the executive itself produces a meaningful
+decision; a many-worker epoch is valid when the configured concurrency and
+resource limits permit it.
 
-The generic execution boundary uses versioned
-`research_session_execution_intent` and
-`research_attempt_result_envelope` contracts. Every Attempt is
-persisted before effect and bound to exact Mission, Session, source,
-provider/model, tool, network, filesystem, resource, path, input, output, and
-provider-fence identities. Recovery reconciles durable state and never launches.
+Success means changing the research frontier: producing or refuting a candidate
+lemma, isolating a precise obstruction, resolving an obligation, selecting a
+better route, or defining a concrete next experiment. A process receipt, hash,
+attestation, release record, or well-formed checkpoint with no substantive
+change is not progress.
 
-The accepted Mission-facing boundary has one Mathematical Research-owned
-machine contract whose authorized model and CLI surfaces are exact projections.
-Its semantic console orients, retrieves, records Strategy and Context judgment,
-interprets already preserved material, and checkpoints; owner-derived identity,
-state, time, digest, encoding, custody, and effect facts remain outside
-model-authored meaning. This contract, console, automatic capture path, and
-property-local failure behavior are implemented in the experimental
-preactivation source and covered at focused provider-free scope. That evidence
-is not an exact pushed-building full-system `SYS-CI`, a fresh v12 Host preflight,
-a Gate-A pass, or production activation.
-
-The Noncanonical Research Activation route is not accepted as qualified or active
-until current testing proves that the coordinating Codex executive, rather than
-deterministic state/effect code, originates Strategy, Context, delegation
-meaning, interpretation, synthesis, and continuation; invalid typed requests
-remain rejectable; controller rejection cannot be overridden by model
-confidence; an Attempt provider cannot substitute for the executive; worker
-Strategy output cannot apply itself; exact native material is preserved before
-interpretation through the single Evidence owner; at least one result causally
-changes a later research decision; one finite epoch writes a sufficient
-semantic checkpoint; and a fresh Sol/Ultra epoch reconstructs without the
-predecessor transcript and explicitly adopts, revises, or stops with
-mathematical reasons. Deterministic and fresh Sol/Ultra semantic adjudication
-must both pass. The route must also prove hard resource/effect limits,
-immediate owner stop, actual RH-facing value, and zero canonical or public
-effect on disposable state.
-
-Candidate-author/admitter separation and atomic Admission remain mandatory for
-the later Canonical Admission Enablement Gate, not the noncanonical research
-gate. No real Mission, unattended-service claim, public-release workflow, or
-canonical change follows from this architecture alone.
-
-The local stdio MCP provider is not a daemon and creates no new semantic
-handler. It launches only fixed repository-owned Python validation commands in
-isolated mode, with closed inputs, bounded time/output, one in-flight call,
-pre/post input consistency, and minimized proof-neutral results. It cannot be
-used to qualify a worker, write qualification artifacts, fetch Evidence,
-operate a provider, select an arbitrary path or command, or mutate canonical
-state.
-
-Physical separation of canonical state, distributed persistence, numerical
-ceilings, notification transports, and owner-governed public-release machinery
-remain separate decisions triggered only by demonstrated need. Protocol Runner
-is not a parallel research executor and acquires no Strategy, Session,
-Attempt, Admission, or proof authority.
+The noncanonical runtime may not perform Admission, canonical mutation, public
+disclosure, or proof promotion. Candidate-author/admitter separation and atomic
+Admission remain mandatory if later work reaches that boundary. The local stdio
+MCP provider and Protocol Runner gain no Strategy or proof authority from this
+architecture.

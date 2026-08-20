@@ -20,17 +20,14 @@ from typing import Any, Mapping, Sequence
 
 from .evidence_store import (
     BlobRecord,
-    ClosureMember,
-    ClosureReference,
     EvidenceCAS,
     EvidenceItemRevision,
-    build_closure_manifest,
 )
-from .context_catalog import PersistedAuthoredContextReference
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .mission_executive import (
     ExecutiveEpochAuthority,
     assert_executive_epoch_authority_current,
+    read_current_executive_epoch_authority,
 )
 from .research_model import deep_freeze, deep_thaw
 from .workspace_store import (
@@ -42,25 +39,12 @@ from .workspace_store import (
 )
 
 
-NATIVE_MATERIAL_EVIDENCE_SCHEMA_VERSION = 1
 NATIVE_MATERIAL_LINEAGE_SCHEMA_VERSION = 2
 NATIVE_MATERIAL_EVIDENCE_SUBTYPE = "native_material"
 
 _TOKEN = object()
 _SECRET = os.urandom(32)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-_MATERIAL_KINDS = frozenset(
-    {
-        "derivation",
-        "objection",
-        "source_note",
-        "computation",
-        "counterexample_search",
-        "critique",
-        "no_result",
-        "research_conclusion",
-    }
-)
 _INTERPRETATION_STRENGTHS = frozenset(
     {
         "heuristic",
@@ -78,113 +62,35 @@ _INTERPRETATION_STRENGTHS = frozenset(
     }
 )
 _REFERENCE_KEYS = {"kind", "identity", "revision", "payload_sha256"}
-_DOCUMENT_KEYS = {
-    "schema_version",
-    "kind",
-    "project_id",
-    "mission_id",
-    "mission_revision",
-    "mission_bundle_sha256",
-    "executive_epoch_id",
-    "executive_epoch_authority_sha256",
-    "continuity_evidence_id",
-    "continuity_revision",
-    "continuity_payload_digest",
-    "evidence_id",
-    "evidence_revision",
-    "material_kind",
-    "subject",
-    "exact_scope",
-    "rigor",
-    "limitations",
-    "non_inferences",
-    "security_classification",
-    "retention",
-    "delegate",
-    "authored_context",
-    "assignment",
-    "material_output",
-    "independence",
-    "observed_at",
-    "canonical_effect",
-    "mathematical_effect",
-    "strategy_effect",
-}
-_AUTHORED_CONTEXT_KEYS = {
-    "assignment_kind",
-    "assignment_id",
-    "assignment_revision",
-    "assignment_sha256",
-    "executive_epoch_id",
-    "executive_epoch_authority_sha256",
-    "context_evidence_id",
-    "context_evidence_revision",
-    "context_evidence_payload_digest",
-    "context_selection_sha256",
-    "context_manifest_sha256",
-}
-_DELEGATE_KEYS = {
-    "kind",
-    "agent_id",
-    "task_id",
-    "model",
-    "context_exposure",
-}
 _BLOB_DESCRIPTOR_KEYS = {
     "sha256",
     "byte_length",
     "media_type",
     "encoding",
 }
-_INDEPENDENCE_KEYS = {
-    "method",
-    "sources",
-    "implementation",
-    "environment",
-    "correlation",
-}
 _CAPTURE_DOCUMENT_KEYS = {
     "schema_version",
     "kind",
     "project_id",
     "mission_id",
-    "mission_revision",
-    "mission_bundle_sha256",
     "executive_epoch_id",
-    "executive_epoch_authority_sha256",
-    "continuity_evidence_id",
-    "continuity_revision",
-    "continuity_payload_digest",
     "evidence_id",
     "evidence_revision",
     "observation_id",
     "observed_material_kind",
-    "capture_identity_sha256",
-    "capture_store_preconditions",
-    "observation_provenance",
+    "root_thread_id",
+    "child_thread_id",
     "content",
     "observed_at",
     "canonical_effect",
     "mathematical_effect",
     "strategy_effect",
 }
-_OBSERVATION_PROVENANCE_KEYS = {
+_CAPTURE_OBSERVATION_KEYS = {
     "observation_id",
     "material_kind",
     "root_thread_id",
-    "parent_thread_id",
     "child_thread_id",
-    "delegation_depth",
-    "root_turn_id",
-    "source_thread_id",
-    "source_turn_id",
-    "source_call_id",
-    "source_tool",
-    "observed_at_event_ordinal",
-    "completed_at",
-    "provider",
-    "model",
-    "reasoning_effort",
 }
 _INTERPRETATION_DOCUMENT_KEYS = {
     "schema_version",
@@ -276,8 +182,7 @@ def _validate_blob_descriptor(
 
 
 def _validate_document(
-    document: Mapping[str, Any], *, assignment_bytes: bytes, output_bytes: bytes,
-    content_bytes: bytes = b"",
+    document: Mapping[str, Any], *, content_bytes: bytes,
 ) -> None:
     if document.get("kind") == "captured_native_material":
         _validate_capture_document(
@@ -291,105 +196,7 @@ def _validate_document(
             content_bytes=content_bytes,
         )
         return
-    if set(document) != _DOCUMENT_KEYS:
-        raise ValueError("Native material Evidence has the wrong closed shape")
-    if (
-        document["schema_version"] != NATIVE_MATERIAL_EVIDENCE_SCHEMA_VERSION
-        or document["kind"] != "native_material_evidence"
-        or document["canonical_effect"] != "none"
-        or document["mathematical_effect"] != "none"
-        or document["strategy_effect"] != "none"
-    ):
-        raise ValueError("Native material Evidence identity/effect boundary is invalid")
-    for key in (
-        "project_id",
-        "mission_id",
-        "executive_epoch_id",
-        "continuity_evidence_id",
-        "evidence_id",
-        "exact_scope",
-        "rigor",
-        "security_classification",
-        "retention",
-        "observed_at",
-    ):
-        _require_text(document[key], key)
-    for key in ("mission_revision", "continuity_revision", "evidence_revision"):
-        _require_positive_int(document[key], key)
-    for key in (
-        "mission_bundle_sha256",
-        "executive_epoch_authority_sha256",
-        "continuity_payload_digest",
-    ):
-        _require_digest(document[key], key)
-    if document["material_kind"] not in _MATERIAL_KINDS:
-        raise ValueError("Native material kind is unsupported")
-    subject = document["subject"]
-    if (
-        not isinstance(subject, Mapping)
-        or not subject
-        or any(
-            not isinstance(key, str)
-            or not key
-            or not isinstance(value, str)
-            or not value
-            for key, value in subject.items()
-        )
-    ):
-        raise ValueError("Native material subject must be a non-empty string map")
-    _require_strings(document["limitations"], "limitations", nonempty=False)
-    _require_strings(document["non_inferences"], "non_inferences")
-    delegate = document["delegate"]
-    if not isinstance(delegate, Mapping) or set(delegate) != _DELEGATE_KEYS:
-        raise ValueError("Native material delegate has the wrong closed shape")
-    if delegate["kind"] != "native_codex_subagent":
-        raise ValueError("Native material delegate kind is invalid")
-    _require_text(delegate["agent_id"], "delegate.agent_id")
-    _require_text(delegate["task_id"], "delegate.task_id")
-    if delegate["model"] is not None:
-        _require_text(delegate["model"], "delegate.model")
-    _require_strings(
-        delegate["context_exposure"],
-        "delegate.context_exposure",
-        nonempty=False,
-    )
-    authored_context = document["authored_context"]
-    if (
-        not isinstance(authored_context, Mapping)
-        or set(authored_context) != _AUTHORED_CONTEXT_KEYS
-        or authored_context["assignment_kind"] != "native_delegation"
-    ):
-        raise ValueError("Native material authored Context has the wrong closed shape")
-    for key in (
-        "assignment_id",
-        "executive_epoch_id",
-        "context_evidence_id",
-    ):
-        _require_text(authored_context[key], f"authored_context.{key}")
-    for key in ("assignment_revision", "context_evidence_revision"):
-        _require_positive_int(authored_context[key], f"authored_context.{key}")
-    for key in (
-        "assignment_sha256",
-        "executive_epoch_authority_sha256",
-        "context_evidence_payload_digest",
-        "context_selection_sha256",
-        "context_manifest_sha256",
-    ):
-        _require_digest(authored_context[key], f"authored_context.{key}")
-    _validate_blob_descriptor(
-        document["assignment"], raw=assignment_bytes, label="assignment"
-    )
-    _validate_blob_descriptor(
-        document["material_output"], raw=output_bytes, label="material_output"
-    )
-    independence = document["independence"]
-    if not isinstance(independence, Mapping) or set(independence) != _INDEPENDENCE_KEYS:
-        raise ValueError("Native material independence has the wrong closed shape")
-    for key in _INDEPENDENCE_KEYS:
-        if key == "sources":
-            _require_strings(independence[key], f"independence.{key}", nonempty=False)
-        elif not isinstance(independence[key], Mapping):
-            raise ValueError(f"independence.{key} must be an object")
+    raise ValueError("native material record kind is unsupported")
 
 
 def _validate_common_lineage_document(document: Mapping[str, Any]) -> None:
@@ -418,76 +225,33 @@ def _validate_common_lineage_document(document: Mapping[str, Any]) -> None:
         _require_digest(document[key], key)
 
 
-def _validate_delegate(value: Any) -> None:
-    if not isinstance(value, Mapping) or set(value) != _DELEGATE_KEYS:
-        raise ValueError("native material delegate has the wrong closed shape")
-    if value["kind"] != "native_codex_subagent":
-        raise ValueError("native material delegate kind is invalid")
-    _require_text(value["agent_id"], "delegate.agent_id")
-    _require_text(value["task_id"], "delegate.task_id")
-    if value["model"] is not None:
-        _require_text(value["model"], "delegate.model")
-    _require_strings(value["context_exposure"], "delegate.context_exposure", nonempty=False)
-
-
 def _validate_capture_document(
     document: Mapping[str, Any], *, content_bytes: bytes
 ) -> None:
     if set(document) != _CAPTURE_DOCUMENT_KEYS or document["kind"] != "captured_native_material":
         raise ValueError("captured native material has the wrong closed shape")
-    _validate_common_lineage_document(document)
+    if (
+        document["schema_version"] != NATIVE_MATERIAL_LINEAGE_SCHEMA_VERSION
+        or document["canonical_effect"] != "none"
+        or document["mathematical_effect"] != "none"
+        or document["strategy_effect"] != "none"
+    ):
+        raise ValueError("captured native material effect boundary is invalid")
+    for key in (
+        "project_id",
+        "mission_id",
+        "executive_epoch_id",
+        "evidence_id",
+        "observation_id",
+        "root_thread_id",
+        "child_thread_id",
+        "observed_at",
+    ):
+        _require_text(document[key], key)
     if document["evidence_revision"] != 1:
         raise ValueError("captured native material must be lineage revision one")
-    _require_text(document["observation_id"], "observation_id")
     if document["observed_material_kind"] not in {"assignment", "output"}:
         raise ValueError("observed_material_kind must be assignment or output")
-    _require_digest(document["capture_identity_sha256"], "capture_identity_sha256")
-    preconditions = document["capture_store_preconditions"]
-    if not isinstance(preconditions, Mapping) or set(preconditions) != {
-        "project_commit",
-        "root_digest",
-        "canonical_authority_digest",
-    }:
-        raise ValueError("capture_store_preconditions has the wrong closed shape")
-    _require_positive_int(preconditions["project_commit"], "project_commit")
-    _require_digest(preconditions["root_digest"], "root_digest")
-    _require_digest(
-        preconditions["canonical_authority_digest"],
-        "canonical_authority_digest",
-    )
-    _require_text(document["observed_at"], "observed_at")
-    provenance = document["observation_provenance"]
-    if not isinstance(provenance, Mapping) or set(provenance) != _OBSERVATION_PROVENANCE_KEYS:
-        raise ValueError("observation_provenance has the wrong closed shape")
-    for key in _OBSERVATION_PROVENANCE_KEYS - {
-        "delegation_depth",
-        "observed_at_event_ordinal",
-        "completed_at",
-    }:
-        _require_text(provenance[key], f"observation_provenance.{key}")
-    if provenance["completed_at"] is not None:
-        _require_text(
-            provenance["completed_at"], "observation_provenance.completed_at"
-        )
-    if provenance["source_tool"] not in {"spawnAgent", "sendInput", "wait"}:
-        raise ValueError("observation_provenance.source_tool is unsupported")
-    if (
-        provenance["provider"] != "openai"
-        or provenance["model"] != "gpt-5.6-sol"
-        or provenance["reasoning_effort"] != "ultra"
-    ):
-        raise ValueError(
-            "observation provenance must bind OpenAI gpt-5.6-sol at ultra"
-        )
-    for key in ("delegation_depth", "observed_at_event_ordinal"):
-        value = provenance[key]
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"observation_provenance.{key} must be nonnegative")
-    if (
-        provenance["observation_id"] != document["observation_id"]
-        or provenance["material_kind"] != document["observed_material_kind"]
-    ):
-        raise ValueError("observation_provenance identity binding is stale")
     _validate_blob_descriptor(document["content"], raw=content_bytes, label="content")
     content_bytes.decode("utf-8")
 
@@ -507,9 +271,6 @@ def _validate_interpretation_document(
     if not isinstance(capture, Mapping) or set(capture) != {
         "evidence_revision",
         "evidence_payload_digest",
-        "record_sha256",
-        "capture_identity_sha256",
-        "captured_executive_epoch_id",
         "captured_at",
         "observed_material_kind",
         "content_sha256",
@@ -519,12 +280,9 @@ def _validate_interpretation_document(
         raise ValueError("interpretation must bind lineage revision-one capture")
     for key in (
         "evidence_payload_digest",
-        "record_sha256",
-        "capture_identity_sha256",
         "content_sha256",
     ):
         _require_digest(capture[key], f"capture.{key}")
-    _require_text(capture["captured_executive_epoch_id"], "capture.captured_executive_epoch_id")
     _require_text(capture["captured_at"], "capture.captured_at")
     if capture["observed_material_kind"] not in {"assignment", "output"}:
         raise ValueError("capture observed material kind is unsupported")
@@ -584,8 +342,6 @@ def _seal_material(value: "NativeMaterialEvidence") -> Mapping[str, Any]:
     return {
         "document": value.document,
         "digest_sha256": value.digest_sha256,
-        "assignment_sha256": _sha256(value.assignment_bytes),
-        "material_output_sha256": _sha256(value.output_bytes),
         "content_sha256": _sha256(value.content_bytes),
     }
 
@@ -600,18 +356,11 @@ def _seal(value: "NativeMaterialEvidence") -> str:
 
 @dataclass(frozen=True, slots=True)
 class NativeMaterialEvidence:
-    """Process-issued native-material capture or interpretation record.
-
-    Schema-v1 values retain the original combined record for compatibility.
-    Schema-v2 values use revision one for mechanical capture and later
-    revisions for append-only interpretation in the same Evidence lineage.
-    """
+    """Process-issued capture or append-only interpretation record."""
 
     document: Mapping[str, Any]
-    assignment_bytes: bytes = field(repr=False)
-    output_bytes: bytes = field(repr=False)
     digest_sha256: str
-    content_bytes: bytes = field(default=b"", repr=False)
+    content_bytes: bytes = field(repr=False)
     _issuer_token: object | None = field(default=None, repr=False, compare=False)
     _issuer_seal: str = field(default="", repr=False, compare=False)
 
@@ -619,21 +368,12 @@ class NativeMaterialEvidence:
         object.__setattr__(self, "document", deep_freeze(self.document))
         if self._issuer_token is not _TOKEN:
             raise ValueError("Native material Evidence requires executive issuance")
-        if (
-            type(self.assignment_bytes) is not bytes
-            or type(self.output_bytes) is not bytes
-            or type(self.content_bytes) is not bytes
-        ):
+        if type(self.content_bytes) is not bytes:
             raise TypeError("Native material Evidence requires exact bytes")
-        if self.document.get("kind") == "native_material_evidence":
-            if not self.assignment_bytes or not self.output_bytes or self.content_bytes:
-                raise ValueError("legacy native material requires exact paired bytes")
-        elif not self.content_bytes or self.assignment_bytes or self.output_bytes:
+        if not self.content_bytes:
             raise ValueError("native material lineage requires one exact observed content")
         _validate_document(
             self.document,
-            assignment_bytes=self.assignment_bytes,
-            output_bytes=self.output_bytes,
             content_bytes=self.content_bytes,
         )
         if self.digest_sha256 != _sha256(self.document):
@@ -660,8 +400,6 @@ class NativeMaterialEvidenceCommit:
     evidence_id: str
     evidence_revision: int
     evidence_payload_digest: str
-    closure_id: str
-    closure_digest: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -686,170 +424,12 @@ class NativeMaterialLineage:
             raise ValueError("native material lineage content bytes are stale")
 
 
-def prepare_native_material_evidence(
-    store: WorkspaceStore,
-    *,
-    cas: EvidenceCAS,
-    authority: ExecutiveEpochAuthority,
-    evidence_id: str,
-    evidence_revision: int,
-    material_kind: str,
-    subject: Mapping[str, str],
-    exact_scope: str,
-    rigor: str,
-    limitations: Sequence[str],
-    non_inferences: Sequence[str],
-    security_classification: str,
-    retention: str,
-    delegate_agent_id: str,
-    delegate_task_id: str,
-    delegate_model: str | None,
-    context_exposure: Sequence[str],
-    authored_context: PersistedAuthoredContextReference,
-    assignment_bytes: bytes,
-    output_bytes: bytes,
-    independence_method: Mapping[str, Any],
-    independence_sources: Sequence[str],
-    independence_implementation: Mapping[str, Any],
-    independence_environment: Mapping[str, Any],
-    independence_correlation: Mapping[str, Any],
-    observed_at: str,
-) -> NativeMaterialEvidence:
-    """Issue an exact proposal/Evidence record under current epoch authority."""
-
-    snapshot = assert_executive_epoch_authority_current(
-        store, cas=cas, authority=authority
-    )
-    if type(authored_context) is not PersistedAuthoredContextReference:
-        raise TypeError(
-            "native Evidence requires one exact persisted authored Context reference"
-        )
-    authored_context.verify_issued()
-    if (
-        authored_context.project_id != snapshot.project_id
-        or authored_context.mission_id != authority.mission_id
-        or authored_context.assignment_kind != "native_delegation"
-        or authored_context.executive_epoch_id != authority.executive_epoch_id
-        or not authored_context.is_current_head
-    ):
-        raise ValueError(
-            "native Evidence authored Context is stale, foreign, or not native delegation"
-        )
-    if type(assignment_bytes) is not bytes or type(output_bytes) is not bytes:
-        raise TypeError("native assignment and output must be exact bytes")
-    mission = [
-        item
-        for item in snapshot.mission_bundle.document["missions"]
-        if item["mission_id"] == authority.mission_id
-    ]
-    if len(mission) != 1:
-        raise ValueError("Executive Mission is absent or ambiguous")
-    document = {
-        "schema_version": NATIVE_MATERIAL_EVIDENCE_SCHEMA_VERSION,
-        "kind": "native_material_evidence",
-        "project_id": snapshot.project_id,
-        "mission_id": authority.mission_id,
-        "mission_revision": int(mission[0]["revision"]),
-        "mission_bundle_sha256": snapshot.mission_bundle.digest_sha256,
-        "executive_epoch_id": authority.executive_epoch_id,
-        "executive_epoch_authority_sha256": authority.authority_sha256,
-        "continuity_evidence_id": authority.entry.evidence_id,
-        "continuity_revision": authority.entry.evidence_revision,
-        "continuity_payload_digest": authority.entry.evidence_payload_digest,
-        "evidence_id": _require_text(evidence_id, "evidence_id"),
-        "evidence_revision": _require_positive_int(
-            evidence_revision, "evidence_revision"
-        ),
-        "material_kind": material_kind,
-        "subject": dict(subject),
-        "exact_scope": _require_text(exact_scope, "exact_scope"),
-        "rigor": _require_text(rigor, "rigor"),
-        "limitations": list(_require_strings(limitations, "limitations", nonempty=False)),
-        "non_inferences": list(_require_strings(non_inferences, "non_inferences")),
-        "security_classification": _require_text(
-            security_classification, "security_classification"
-        ),
-        "retention": _require_text(retention, "retention"),
-        "delegate": {
-            "kind": "native_codex_subagent",
-            "agent_id": _require_text(delegate_agent_id, "delegate_agent_id"),
-            "task_id": _require_text(delegate_task_id, "delegate_task_id"),
-            "model": delegate_model,
-            "context_exposure": list(
-                _require_strings(
-                    context_exposure, "context_exposure", nonempty=False
-                )
-            ),
-        },
-        "authored_context": {
-            "assignment_kind": authored_context.assignment_kind,
-            "assignment_id": authored_context.assignment_id,
-            "assignment_revision": authored_context.assignment_revision,
-            "assignment_sha256": authored_context.assignment_sha256,
-            "executive_epoch_id": authored_context.executive_epoch_id,
-            "executive_epoch_authority_sha256": (
-                authored_context.executive_epoch_authority_sha256
-            ),
-            "context_evidence_id": authored_context.evidence_id,
-            "context_evidence_revision": authored_context.evidence_revision,
-            "context_evidence_payload_digest": (
-                authored_context.evidence_payload_digest
-            ),
-            "context_selection_sha256": authored_context.context_selection_sha256,
-            "context_manifest_sha256": authored_context.context_manifest_sha256,
-        },
-        "assignment": {
-            "sha256": _sha256(assignment_bytes),
-            "byte_length": len(assignment_bytes),
-            "media_type": "text/plain",
-            "encoding": "utf-8",
-        },
-        "material_output": {
-            "sha256": _sha256(output_bytes),
-            "byte_length": len(output_bytes),
-            "media_type": "text/plain",
-            "encoding": "utf-8",
-        },
-        "independence": {
-            "method": deep_thaw(independence_method),
-            "sources": list(
-                _require_strings(
-                    independence_sources,
-                    "independence_sources",
-                    nonempty=False,
-                )
-            ),
-            "implementation": deep_thaw(independence_implementation),
-            "environment": deep_thaw(independence_environment),
-            "correlation": deep_thaw(independence_correlation),
-        },
-        "observed_at": _require_text(observed_at, "observed_at"),
-        "canonical_effect": "none",
-        "mathematical_effect": "none",
-        "strategy_effect": "none",
-    }
-    digest = _sha256(document)
-    draft = object.__new__(NativeMaterialEvidence)
-    object.__setattr__(draft, "document", deep_freeze(document))
-    object.__setattr__(draft, "assignment_bytes", assignment_bytes)
-    object.__setattr__(draft, "output_bytes", output_bytes)
-    object.__setattr__(draft, "content_bytes", b"")
-    object.__setattr__(draft, "digest_sha256", digest)
-    object.__setattr__(draft, "_issuer_token", _TOKEN)
-    object.__setattr__(draft, "_issuer_seal", "")
-    object.__setattr__(draft, "_issuer_seal", _seal(draft))
-    draft.__post_init__()
-    return draft
-
-
 def _issue_native_material_record(
     document: Mapping[str, Any], *, content_bytes: bytes
 ) -> NativeMaterialEvidence:
     digest = _sha256(document)
     draft = object.__new__(NativeMaterialEvidence)
     object.__setattr__(draft, "document", deep_freeze(deep_thaw(document)))
-    object.__setattr__(draft, "assignment_bytes", b"")
-    object.__setattr__(draft, "output_bytes", b"")
     object.__setattr__(draft, "content_bytes", content_bytes)
     object.__setattr__(draft, "digest_sha256", digest)
     object.__setattr__(draft, "_issuer_token", _TOKEN)
@@ -864,49 +444,37 @@ def prepare_captured_native_material(
     *,
     cas: EvidenceCAS,
     authority: ExecutiveEpochAuthority,
-    observation_provenance: Mapping[str, Any],
+    observation: Mapping[str, Any],
     content_bytes: bytes,
 ) -> CapturedNativeMaterial:
-    """Mechanically capture one assignment or output observation immediately."""
+    """Preserve one readable assignment or output under the active Goal."""
 
     snapshot = assert_executive_epoch_authority_current(store, cas=cas, authority=authority)
     if type(content_bytes) is not bytes or not content_bytes:
         raise TypeError("native capture requires one exact nonempty content byte string")
     content_bytes.decode("utf-8")
-    if not isinstance(observation_provenance, Mapping):
-        raise TypeError("observation_provenance must be an exact mapping")
-    provenance = deep_thaw(observation_provenance)
-    if set(provenance) != _OBSERVATION_PROVENANCE_KEYS:
-        raise ValueError("observation_provenance has the wrong closed shape")
-    observation_id = _require_text(provenance["observation_id"], "observation_id")
-    observed_material_kind = provenance["material_kind"]
-    if provenance["completed_at"] is not None:
-        _require_text(provenance["completed_at"], "completed_at")
+    if not isinstance(observation, Mapping):
+        raise TypeError("observation must be an exact mapping")
+    observed = deep_thaw(observation)
+    if set(observed) != _CAPTURE_OBSERVATION_KEYS:
+        raise ValueError("observation has the wrong closed shape")
+    observation_id = _require_text(observed["observation_id"], "observation_id")
+    observed_material_kind = observed["material_kind"]
+    root_thread_id = _require_text(observed["root_thread_id"], "root_thread_id")
+    child_thread_id = _require_text(observed["child_thread_id"], "child_thread_id")
     observed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     if observed_material_kind not in {"assignment", "output"}:
         raise ValueError("observed_material_kind must be assignment or output")
-    missions = [
-        item
-        for item in snapshot.mission_bundle.document["missions"]
-        if item["mission_id"] == authority.mission_id
-    ]
-    if len(missions) != 1:
-        raise ValueError("Executive Mission is absent or ambiguous")
+    if root_thread_id != authority.entry.record.document["goal_thread_id"]:
+        raise ValueError("native capture root differs from the active Executive Epoch")
     identity = {
         "kind": "native_material_observation",
         "project_id": snapshot.project_id,
         "mission_id": authority.mission_id,
         "executive_epoch_id": authority.executive_epoch_id,
-        "observation_id": _require_text(observation_id, "observation_id"),
-        "child_thread_id": _require_text(
-            provenance["child_thread_id"], "child_thread_id"
-        ),
-        "source_call_id": _require_text(provenance["source_call_id"], "source_call_id"),
-        "observed_at_event_ordinal": provenance["observed_at_event_ordinal"],
-        "observed_material_kind": observed_material_kind,
+        "observation_id": observation_id,
     }
-    capture_identity = _sha256(identity)
-    evidence_id = f"native-material:{capture_identity[:48]}"
+    evidence_id = f"native-material:{_sha256(identity)[:48]}"
     try:
         existing = store.read_verified_evidence_revision(
             cas=cas,
@@ -925,8 +493,10 @@ def prepare_captured_native_material(
         existing_document = loads_strict_json_object(roles["native_capture_record"])
         if (
             existing_document.get("kind") == "captured_native_material"
-            and existing_document.get("capture_identity_sha256") == capture_identity
-            and existing_document.get("observation_provenance") == provenance
+            and existing_document.get("observation_id") == observation_id
+            and existing_document.get("observed_material_kind") == observed_material_kind
+            and existing_document.get("root_thread_id") == root_thread_id
+            and existing_document.get("child_thread_id") == child_thread_id
             and roles["observed_material"] == content_bytes
         ):
             return _issue_native_material_record(
@@ -938,24 +508,13 @@ def prepare_captured_native_material(
         "kind": "captured_native_material",
         "project_id": snapshot.project_id,
         "mission_id": authority.mission_id,
-        "mission_revision": int(missions[0]["revision"]),
-        "mission_bundle_sha256": snapshot.mission_bundle.digest_sha256,
         "executive_epoch_id": authority.executive_epoch_id,
-        "executive_epoch_authority_sha256": authority.authority_sha256,
-        "continuity_evidence_id": authority.entry.evidence_id,
-        "continuity_revision": authority.entry.evidence_revision,
-        "continuity_payload_digest": authority.entry.evidence_payload_digest,
         "evidence_id": evidence_id,
         "evidence_revision": 1,
-        "observation_id": identity["observation_id"],
+        "observation_id": observation_id,
         "observed_material_kind": observed_material_kind,
-        "capture_identity_sha256": capture_identity,
-        "capture_store_preconditions": {
-            "project_commit": authority.entry.observed_project_commit,
-            "root_digest": authority.entry.observed_root_digest,
-            "canonical_authority_digest": authority.entry.canonical_authority_digest,
-        },
-        "observation_provenance": provenance,
+        "root_thread_id": root_thread_id,
+        "child_thread_id": child_thread_id,
         "content": {
             "sha256": _sha256(content_bytes),
             "byte_length": len(content_bytes),
@@ -1055,9 +614,6 @@ def prepare_native_material_interpretation(
         "capture": {
             "evidence_revision": 1,
             "evidence_payload_digest": capture_verified.payload_digest,
-            "record_sha256": _sha256(capture),
-            "capture_identity_sha256": capture["capture_identity_sha256"],
-            "captured_executive_epoch_id": capture["executive_epoch_id"],
             "captured_at": capture["observed_at"],
             "observed_material_kind": capture["observed_material_kind"],
             "content_sha256": capture["content"]["sha256"],
@@ -1091,214 +647,30 @@ def prepare_native_material_interpretation(
     )
 
 
-def _evidence_bundle(
+def _native_material_revision(
     *,
     cas: EvidenceCAS,
     record: NativeMaterialEvidence,
-    canonical_authority: Mapping[str, Any],
-    actor: str,
-) -> tuple[
-    EvidenceItemRevision,
-    tuple[BlobRecord, ...],
-    Mapping[str, Any],
-    Mapping[str, Any],
-    Any,
-]:
-    record.verify_issued()
-    document = record.document
-    if document["kind"] in {
-        "captured_native_material",
-        "native_material_interpretation",
-    }:
-        return _lineage_evidence_bundle(
-            cas=cas,
-            record=record,
-            canonical_authority=canonical_authority,
-            actor=actor,
-        )
-    record_bytes = canonical_json_bytes(document)
-    installed = (
-        (
-            "native_evidence_record",
-            cas.ingest_bytes(
-                record_bytes,
-                original_name=f"{document['evidence_id']}.native-evidence.json",
-                media_type="application/json",
-                encoding="utf-8",
-            ),
-        ),
-        (
-            "delegation_assignment",
-            cas.ingest_bytes(
-                record.assignment_bytes,
-                original_name=f"{document['delegate']['task_id']}.assignment.txt",
-                media_type=str(document["assignment"]["media_type"]),
-                encoding=document["assignment"]["encoding"],
-            ),
-        ),
-        (
-            "material_output",
-            cas.ingest_bytes(
-                record.output_bytes,
-                original_name=f"{document['delegate']['task_id']}.output.txt",
-                media_type=str(document["material_output"]["media_type"]),
-                encoding=document["material_output"]["encoding"],
-            ),
-        ),
-    )
-    blob_roles = tuple((role, item.record.sha256) for role, item in installed)
-    unique_records = {
-        item.record.sha256: replace(
-            item.record,
-            availability_state="verified_available",
-            first_verified_at=str(document["observed_at"]),
-            last_verified_at=str(document["observed_at"]),
-        )
-        for _role, item in installed
-    }
-    evidence = EvidenceItemRevision(
-        evidence_id=str(document["evidence_id"]),
-        revision=int(document["evidence_revision"]),
-        subtype=NATIVE_MATERIAL_EVIDENCE_SUBTYPE,
-        subject=deep_thaw(document["subject"]),
-        exact_scope=str(document["exact_scope"]),
-        rigor=str(document["rigor"]),
-        limitations=tuple(document["limitations"]),
-        non_inferences=tuple(document["non_inferences"]),
-        security_classification=str(document["security_classification"]),
-        retention=str(document["retention"]),
-        blob_roles=blob_roles,
-        availability_state="verified_available",
-    )
-    evidence_digest = _sha256(evidence.to_payload())
-    suffix = f"{document['evidence_id']}:{document['evidence_revision']}:{record.digest_sha256}"
-    provenance_id = f"provenance:native-material:{_sha256(suffix.encode())[:32]}"
-    disclosure_id = f"independence:native-material:{_sha256(('i:' + suffix).encode())[:32]}"
-    dependency_id = f"dependency:native-material:{_sha256(('d:' + suffix).encode())}"
-    provenance = {
-        "provenance_id": provenance_id,
-        "evidence_id": evidence.evidence_id,
-        "evidence_revision": evidence.revision,
-        "origin": {"source": "native_codex_subagent"},
-        "activity": {"kind": "material_evidence_ingestion"},
-        "agent": {
-            "id": document["delegate"]["agent_id"],
-            "task_id": document["delegate"]["task_id"],
-        },
-        "tool": {"id": "codex-native-subagent"},
-        "input": {
-            "assignment_sha256": document["assignment"]["sha256"],
-            "authored_context": deep_thaw(document["authored_context"]),
-        },
-        "transformation": {
-            "kind": "verbatim_output_with_executive_scope_annotation"
-        },
-        "custody": {"state": "store_cas_verified", "ingested_by": actor},
-    }
-    independence = {
-        "disclosure_id": disclosure_id,
-        "evidence_id": evidence.evidence_id,
-        "evidence_revision": evidence.revision,
-        "model": {"id": document["delegate"]["model"]},
-        "exposure": {"items": list(document["delegate"]["context_exposure"])},
-        "method": deep_thaw(document["independence"]["method"]),
-        "sources": list(document["independence"]["sources"]),
-        "implementation": deep_thaw(document["independence"]["implementation"]),
-        "environment": deep_thaw(document["independence"]["environment"]),
-        "correlation": deep_thaw(document["independence"]["correlation"]),
-    }
-    dependency = {
-        "kind": "executive_epoch_native_delegation",
-        "mission_id": document["mission_id"],
-        "executive_epoch_id": document["executive_epoch_id"],
-        "executive_epoch_authority_sha256": document[
-            "executive_epoch_authority_sha256"
-        ],
-        "continuity_evidence_id": document["continuity_evidence_id"],
-        "continuity_revision": document["continuity_revision"],
-        "continuity_payload_digest": document["continuity_payload_digest"],
-        "authored_context": deep_thaw(document["authored_context"]),
-        "native_material_record_sha256": record.digest_sha256,
-    }
-    blob_references = tuple(
-        ClosureReference("blob", "blob", digest)
-        for digest in sorted(unique_records)
-    )
-    members = (
-        ClosureMember(
-            "evidence",
-            evidence.evidence_id,
-            evidence.revision,
-            evidence_digest,
-            references=(
-                *blob_references,
-                ClosureReference("provenance", "provenance", provenance_id, 1),
-                ClosureReference(
-                    "independence_disclosure",
-                    "independence_disclosure",
-                    disclosure_id,
-                    1,
-                ),
-                ClosureReference("dependency", "dependency", dependency_id, 1),
-            ),
-        ),
-        ClosureMember(
-            "provenance",
-            provenance_id,
-            1,
-            _sha256(provenance),
-        ),
-        ClosureMember(
-            "independence_disclosure",
-            disclosure_id,
-            1,
-            _sha256(independence),
-        ),
-        ClosureMember("dependency", dependency_id, 1, _sha256(dependency)),
-        *tuple(
-            ClosureMember("blob", digest, None, digest)
-            for digest in sorted(unique_records)
-        ),
-    )
-    closure = build_closure_manifest(
-        closure_id=f"closure:native-material:{_sha256(suffix.encode())}",
-        root=ClosureReference(
-            "evidence", "evidence", evidence.evidence_id, evidence.revision
-        ),
-        members=members,
-        blobs=unique_records,
-        cas=cas,
-        canonical_pre_state=deep_thaw(canonical_authority),
-    )
-    return evidence, tuple(unique_records.values()), provenance, independence, closure
+) -> tuple[EvidenceItemRevision, tuple[BlobRecord, ...]]:
+    """Install exact record/content bytes and describe one lean Evidence revision."""
 
-
-def _lineage_evidence_bundle(
-    *,
-    cas: EvidenceCAS,
-    record: NativeMaterialEvidence,
-    canonical_authority: Mapping[str, Any],
-    actor: str,
-) -> tuple[
-    EvidenceItemRevision,
-    tuple[BlobRecord, ...],
-    Mapping[str, Any],
-    Mapping[str, Any],
-    Any,
-]:
     record.verify_issued()
     document = record.document
     is_capture = document["kind"] == "captured_native_material"
     if not is_capture and document["kind"] != "native_material_interpretation":
         raise ValueError("native material lineage record kind is unsupported")
-    record_role = "native_capture_record" if is_capture else "native_interpretation_record"
+    record_role = (
+        "native_capture_record" if is_capture else "native_interpretation_record"
+    )
     timestamp = document["observed_at"] if is_capture else document["interpreted_at"]
     installed = (
         (
             record_role,
             cas.ingest_bytes(
                 canonical_json_bytes(document),
-                original_name=f"{document['evidence_id']}.r{document['evidence_revision']}.json",
+                original_name=(
+                    f"{document['evidence_id']}.r{document['evidence_revision']}.json"
+                ),
                 media_type="application/json",
                 encoding="utf-8",
             ),
@@ -1336,40 +708,17 @@ def _lineage_evidence_bundle(
             "mission_id": str(document["mission_id"]),
             "observation_id": str(document["observation_id"]),
             "executive_epoch_id": str(document["executive_epoch_id"]),
-            "capture_identity_sha256": str(document["capture_identity_sha256"]),
+            "root_thread_id": str(document["root_thread_id"]),
+            "child_thread_id": str(document["child_thread_id"]),
         }
-        exact_scope = f"exact native {document['observed_material_kind']} observation capture"
-        rigor = "mechanical_exact_bytes_capture"
+        exact_scope = (
+            f"readable native {document['observed_material_kind']} preservation"
+        )
+        rigor = "verbatim_material_capture"
         limitations = ("not_yet_semantically_interpreted",)
         non_inferences = (
             "capture does not establish mathematical correctness, relevance, or completeness",
         )
-        observation = document["observation_provenance"]
-        origin = {
-            "source": "native_goal_boundary",
-            "provider_id": observation["provider"],
-            "root_thread_id": observation["root_thread_id"],
-            "child_thread_id": observation["child_thread_id"],
-        }
-        activity = {"kind": "capture_native_material"}
-        agent = {
-            "id": observation["child_thread_id"],
-            "task_id": observation["source_call_id"],
-        }
-        model = {
-            "id": observation["model"],
-            "provider_id": observation["provider"],
-            "session_reasoning_effort": observation["reasoning_effort"],
-        }
-        exposure = {"items": []}
-        method = {"kind": "mechanical_capture_only"}
-        input_binding = {
-            "observation_id": document["observation_id"],
-            "observed_material_kind": document["observed_material_kind"],
-            "content_sha256": document["content"]["sha256"],
-            "observation_provenance": deep_thaw(observation),
-        }
-        transformation = {"kind": "verbatim_capture_without_interpretation"}
     else:
         subject = {
             "mission_id": str(document["mission_id"]),
@@ -1379,27 +728,6 @@ def _lineage_evidence_bundle(
         rigor = str(document["strength"])
         limitations = tuple(document["limitations"])
         non_inferences = tuple(document["non_inferences"])
-        origin = {"source": "coordinating_codex_executive"}
-        activity = {"kind": "interpret_captured_native_material"}
-        agent = {"id": "coordinating_codex_executive", "task_id": "interpret_material"}
-        model = {"id": None}
-        exposure = {"items": [f"capture:{document['evidence_id']}@1"]}
-        method = {"kind": "owner_derived_from_captured_observation_lineage"}
-        input_binding = {
-            "capture_evidence_id": document["evidence_id"],
-            "capture_revision": 1,
-            "capture_payload_digest": document["capture"]["evidence_payload_digest"],
-            "predecessor_revision": document["predecessor"]["evidence_revision"],
-            "predecessor_payload_digest": document["predecessor"]["evidence_payload_digest"],
-            "invalidation_dependencies": deep_thaw(
-                document["invalidation_dependencies"]
-            ),
-        }
-        transformation = {
-            "kind": "append_only_executive_interpretation",
-            "mission_significance": document["mission_significance"],
-            "resulting_decision": document["resulting_decision"],
-        }
     evidence = EvidenceItemRevision(
         evidence_id=str(document["evidence_id"]),
         revision=int(document["evidence_revision"]),
@@ -1414,101 +742,9 @@ def _lineage_evidence_bundle(
         blob_roles=tuple((role, item.record.sha256) for role, item in installed),
         availability_state="verified_available",
     )
-    evidence_digest = _sha256(evidence.to_payload())
-    suffix = f"{document['evidence_id']}:{document['evidence_revision']}:{record.digest_sha256}"
-    provenance_id = f"provenance:native-lineage:{_sha256(suffix.encode())[:32]}"
-    disclosure_id = f"independence:native-lineage:{_sha256(('i:' + suffix).encode())[:32]}"
-    dependency_id = f"dependency:native-lineage:{_sha256(('d:' + suffix).encode())}"
-    provenance = {
-        "provenance_id": provenance_id,
-        "evidence_id": evidence.evidence_id,
-        "evidence_revision": evidence.revision,
-        "origin": origin,
-        "activity": activity,
-        "agent": agent,
-        "tool": {"id": "research-core-native-material"},
-        "input": input_binding,
-        "transformation": transformation,
-        "custody": {"state": "store_cas_verified", "ingested_by": actor},
-    }
-    independence = {
-        "disclosure_id": disclosure_id,
-        "evidence_id": evidence.evidence_id,
-        "evidence_revision": evidence.revision,
-        "model": model,
-        "exposure": exposure,
-        "method": method,
-        "sources": [],
-        "implementation": {},
-        "environment": {},
-        "correlation": {},
-    }
-    dependency = {
-        "kind": (
-            "executive_epoch_native_capture"
-            if is_capture
-            else "captured_native_material_interpretation"
-        ),
-        "mission_id": document["mission_id"],
-        "executive_epoch_id": document["executive_epoch_id"],
-        "executive_epoch_authority_sha256": document["executive_epoch_authority_sha256"],
-        "continuity_evidence_id": document["continuity_evidence_id"],
-        "continuity_revision": document["continuity_revision"],
-        "continuity_payload_digest": document["continuity_payload_digest"],
-        "native_material_record_sha256": record.digest_sha256,
-        "capture": None if is_capture else deep_thaw(document["capture"]),
-        "invalidation_dependencies": (
-            []
-            if is_capture
-            else deep_thaw(document["invalidation_dependencies"])
-        ),
-        "mission_significance": (
-            None if is_capture else document["mission_significance"]
-        ),
-        "resulting_decision": (
-            None if is_capture else document["resulting_decision"]
-        ),
-    }
-    members = (
-        ClosureMember(
-            "evidence",
-            evidence.evidence_id,
-            evidence.revision,
-            evidence_digest,
-            references=(
-                *tuple(
-                    ClosureReference("blob", "blob", digest)
-                    for digest in sorted(unique_records)
-                ),
-                ClosureReference("provenance", "provenance", provenance_id, 1),
-                ClosureReference(
-                    "independence_disclosure",
-                    "independence_disclosure",
-                    disclosure_id,
-                    1,
-                ),
-                ClosureReference("dependency", "dependency", dependency_id, 1),
-            ),
-        ),
-        ClosureMember("provenance", provenance_id, 1, _sha256(provenance)),
-        ClosureMember("independence_disclosure", disclosure_id, 1, _sha256(independence)),
-        ClosureMember("dependency", dependency_id, 1, _sha256(dependency)),
-        *tuple(
-            ClosureMember("blob", digest, None, digest)
-            for digest in sorted(unique_records)
-        ),
+    return evidence, tuple(
+        unique_records[digest] for digest in sorted(unique_records)
     )
-    closure = build_closure_manifest(
-        closure_id=f"closure:native-lineage:{_sha256(suffix.encode())}",
-        root=ClosureReference(
-            "evidence", "evidence", evidence.evidence_id, evidence.revision
-        ),
-        members=members,
-        blobs=unique_records,
-        cas=cas,
-        canonical_pre_state=deep_thaw(canonical_authority),
-    )
-    return evidence, tuple(unique_records.values()), provenance, independence, closure
 
 
 def commit_native_material_evidence(
@@ -1529,71 +765,66 @@ def commit_native_material_evidence(
     authority.verify_issued()
     document = record.document
     is_capture = document["kind"] == "captured_native_material"
-    if (
+    capture_binding_invalid = is_capture and (
+        document["project_id"] != authority.entry.project_id
+        or document["mission_id"] != authority.mission_id
+        or document["executive_epoch_id"] != authority.executive_epoch_id
+    )
+    interpretation_binding_invalid = not is_capture and (
         document["project_id"] != authority.entry.project_id
         or document["mission_id"] != authority.mission_id
         or document["mission_bundle_sha256"] != authority.mission_bundle_sha256
         or document["executive_epoch_id"] != authority.executive_epoch_id
-        or (
-            not is_capture
-            and document["executive_epoch_authority_sha256"]
-            != authority.authority_sha256
-        )
+        or document["executive_epoch_authority_sha256"] != authority.authority_sha256
         or document["continuity_evidence_id"] != authority.entry.evidence_id
         or document["continuity_revision"] != authority.entry.evidence_revision
         or document["continuity_payload_digest"]
         != authority.entry.evidence_payload_digest
-    ):
+    )
+    if capture_binding_invalid or interpretation_binding_invalid:
         raise ValueError("Native material Evidence authority binding is stale")
-    current = True
     try:
         assert_executive_epoch_authority_current(
             store, cas=cas, authority=authority
         )
-    except StaleCommandError:
-        # Exact command replay is intentionally allowed to reach the Store's
-        # historical envelope.  A fresh stale command still fails its original
-        # project-commit/root CAS inside the sole-writer transaction.
-        current = False
-    evidence, blobs, provenance, independence, closure = _evidence_bundle(
-        cas=cas,
-        record=record,
-        canonical_authority=authority.entry.record.document[
-            "store_preconditions"
-        ]["canonical_authority"],
-        actor=actor,
-    )
-    expected_store = (
-        document["capture_store_preconditions"]
-        if is_capture
-        else {
-            "project_commit": authority.entry.observed_project_commit,
-            "root_digest": authority.entry.observed_root_digest,
-            "canonical_authority_digest": authority.entry.canonical_authority_digest,
-        }
-    )
+    except StaleCommandError as stale:
+        current_authority = read_current_executive_epoch_authority(
+            store,
+            cas=cas,
+            mission_id=authority.mission_id,
+        )
+        if current_authority.executive_epoch_id != authority.executive_epoch_id:
+            raise stale
+        try:
+            existing = store.read_verified_evidence_revision(
+                cas=cas,
+                evidence_id=str(document["evidence_id"]),
+                revision=int(document["evidence_revision"]),
+            )
+        except WorkspaceIntegrityError:
+            raise stale
+        record_role = (
+            "native_capture_record"
+            if is_capture
+            else "native_interpretation_record"
+        )
+        roles = {role: raw for role, _digest, raw in existing.blob_bytes}
+        if (
+            roles.get(record_role) != canonical_json_bytes(document)
+            or roles.get("observed_material") != record.content_bytes
+        ):
+            raise stale
+    evidence, blobs = _native_material_revision(cas=cas, record=record)
     outcome = store.commit_native_material_evidence_revision(
-        closure=closure,
         evidence=evidence,
         blobs=blobs,
-        provenance=provenance,
-        independence=independence,
         record=record,
         expected_head_revision=expected_head_revision,
         expected_head_payload_digest=expected_head_payload_digest,
         lease=lease,
         command_id=command_id,
         actor=actor,
-        expected_project_commit=int(expected_store["project_commit"]),
-        expected_root_digest=str(expected_store["root_digest"]),
-        expected_canonical_authority_digest=str(
-            expected_store["canonical_authority_digest"]
-        ),
     )
-    if not current and not outcome.replayed:
-        raise StaleCommandError(
-            "stale Executive Epoch authority cannot commit new native Evidence"
-        )
     verified = store.read_verified_evidence_revision(
         evidence_id=evidence.evidence_id,
         revision=evidence.revision,
@@ -1605,8 +836,6 @@ def commit_native_material_evidence(
         evidence_id=evidence.evidence_id,
         evidence_revision=evidence.revision,
         evidence_payload_digest=verified.payload_digest,
-        closure_id=closure.closure_id,
-        closure_digest=closure.manifest_sha256,
     )
 
 
@@ -1725,7 +954,6 @@ def read_native_material_lineage(
 
 
 __all__ = [
-    "NATIVE_MATERIAL_EVIDENCE_SCHEMA_VERSION",
     "NATIVE_MATERIAL_EVIDENCE_SUBTYPE",
     "NATIVE_MATERIAL_LINEAGE_SCHEMA_VERSION",
     "CapturedNativeMaterial",
@@ -1737,7 +965,6 @@ __all__ = [
     "commit_native_material_evidence",
     "commit_native_material_interpretation",
     "prepare_captured_native_material",
-    "prepare_native_material_evidence",
     "prepare_native_material_interpretation",
     "read_native_material_lineage",
 ]

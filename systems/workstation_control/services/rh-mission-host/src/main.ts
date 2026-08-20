@@ -3,7 +3,6 @@ import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist
 import {
   acquireRuntimeLock,
   readMissionHostConfigFromEnvironment,
-  verifyPinnedRelease,
 } from './config.js'
 import { PythonMissionBridge } from './mission-bridge.js'
 import {
@@ -28,27 +27,22 @@ function safeError(error: unknown): Record<string, unknown> {
 
 export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   if (process.argv.length !== 2) {
-    throw new Error('RH Mission Host accepts no free-form argv; dispatcher binds only mission_id in mission.env')
+    throw new Error('RH Mission Host accepts no free-form argv; the dispatcher supplies constrained environment bindings')
   }
   const config = readMissionHostConfigFromEnvironment(env)
-  verifyPinnedRelease(config)
   const lock = await acquireRuntimeLock(config.lockPath, config.releaseSha)
-  const bridgeFactory: MissionOwnerBridgeFactory = (qualificationId) =>
-    new PythonMissionBridge({ ...config, qualificationId })
+  const bridgeFactory: MissionOwnerBridgeFactory = () => new PythonMissionBridge(config)
   const boundaryFactory: CodexEpochBoundaryFactory = {
     create(goalWorkspaceRoot, callbacks) {
       return new CodexAppServerBoundary(config.codexCliPath, goalWorkspaceRoot, {
         restartOnUnexpectedExit: false,
-        goalQualification: {
-          runtimeProfile: 'linux_rh_mission',
+        goalPolicy: {
           permissionProfileId: config.permissionProfileId,
           maxConcurrentSubagents: config.maxConcurrentSubagents,
-          disabledMcpServerNames: config.disabledMcpServerNames,
-          syntheticDisabledMcpServerNames: config.syntheticDisabledMcpServerNames,
+          disabledMcpServerNames: ['repo_reader'],
+          expectedModelProvider: config.expectedModelProvider,
           expectedModel: config.expectedModel,
           reasoningEffort: config.reasoningEffort,
-          cognitivePolicyId: config.cognitivePolicyId,
-          policyCanonicalSha256: config.policyCanonicalSha256,
           readOnlyRoots: [config.repoRoot],
         },
         dynamicToolHandler: callbacks.onDynamicToolCall,

@@ -83,21 +83,14 @@ Mathematical Research owns:
 
 [Private operational or separate-project material omitted.]
 
-Every model-bearing RH role is governed by the single canonical
-`rh_cognitive_execution_policy.v1` contract. Its current closed policy is
-OpenAI `gpt-5.6-sol` with Codex session reasoning effort `ultra`. Under the
-pinned Codex App Server, `ultra` derives provider-wire effort `max`; the latter
-is policy evidence, not a claim that the provider exposes an `ultra` wire
-value. A Goal epoch must attest the root and every recursively discovered
-native descendant against that exact provider, model, session effort, and
-policy before its result can be accepted. Native spawn-time model or effort
-overrides are forbidden. The conditional formal-Attempt lane uses the same
-provider/model/session-effort policy but disables native multi-agent execution,
-leaving Goal-mode Codex as the one delegation owner. Future Candidate-author,
-Admission-review, or Admission-decision model lanes cannot run until they
-satisfy this same contract. Deterministic controllers, recovery code, and
-numerical compute workers are not model-bearing agents and record reasoning
-effort as not applicable.
+The current Host selects OpenAI `gpt-5.6-sol` with Codex reasoning effort
+`ultra` when it launches the root executive. This is a preferred launch
+configuration, not a durable cognitive-policy contract or a post-launch
+attestation of the root and every descendant. Native delegation remains owned
+by the Goal-mode executive. The conditional formal-Attempt lane binds its own
+requested launch configuration and disables native multi-agent execution.
+Deterministic controllers, recovery code, and numerical compute workers do not
+receive a model designation.
 
 The deterministic Mission Controller is subordinate. It validates a
 Codex-authored request against durable state and the effective envelope and
@@ -119,7 +112,7 @@ material losslessly, record Strategy, record a material Context judgment,
 interpret preserved material, and write a Continuation Checkpoint. The model
 authors the mathematical meaning. Owning deterministic boundaries derive
 command identity, current-state bindings, authority and epoch identity,
-timestamps, exact bytes, digests, custody, model observations, and other
+timestamps, exact bytes, custody, and other
 mechanical facts. No mechanical projection may silently become a second source
 of Mission-operation meaning.
 
@@ -216,6 +209,9 @@ An Executive Epoch binds at least:
 - one final Continuation Checkpoint or an explicit failed-before-checkpoint
   terminal fact.
 
+These are owner/runtime bindings, not model-facing identity choreography. The
+semantic console exposes simple owner ids and readable research material.
+
 A Continuation Checkpoint binds at least:
 
 - the Mission and authoring Executive Epoch;
@@ -224,7 +220,7 @@ A Continuation Checkpoint binds at least:
 - strongest Evidence, objections, proof obligations, Candidates, and holds;
 - material Context/provenance references and resource posture;
 - stopping conditions and the next independent reassessment;
-- a content digest and predecessor checkpoint when any.
+- the predecessor checkpoint when any.
 
 The checkpoint contains semantic state, not a transcript dump. A successor
 must record `adopt`, `revise`, or `stop` against it before becoming the
@@ -265,10 +261,7 @@ meaning or sufficiency.
    Epoch authorization, and hard-disabled canonical/public/expansion/
    credential/destructive effect posture atomically.
 6. Start or bind one finite Goal-mode Codex epoch through the canonical
-   Workstation Codex runtime boundary or the operator-started Goal facility
-   qualified for the current gate.
-7. Activate only after durable readback reproduces the effective envelope,
-   epoch identity, limits, stop path, and effect denials.
+   Workstation Codex runtime boundary.
 
 Activation grants operational capacity only. It changes no canonical
 mathematics.
@@ -315,9 +308,8 @@ or later Admission decision whose claim requires it.
 
 1. For a formal Attempt, verify the result envelope, Attempt identity, source,
    fences, termination fact, and sealed artifacts. For native cognition, the
-   Workstation boundary observes the explicit assignment and returned material
-   and hands those exact readable bytes, identities, and custody facts to the
-   Mathematical Research Evidence owner before semantic classification.
+   Workstation boundary hands the readable assignment and returned material to
+   the Mathematical Research owner before semantic classification.
 2. Preserve that material in the existing Evidence/CAS lineage. The executive
    then interprets it as support, objection, source, Candidate proposal,
    No-Result, or presently uninterpreted material with the actual scope,
@@ -352,8 +344,8 @@ provider ambiguity, unknown effect, security faults, or invariant violations
 pause only the work whose authority or effect safety they invalidate. Recovery
 is readback-first and never launches work.
 
-Failure has separate operational-containment, semantic-preservation,
-qualification, and correction consequences. A pre-effect call rejection is
+Failure has separate operational-containment, semantic-preservation, and
+correction consequences. A pre-effect call rejection is
 correctable when the executive materially addresses its reported cause inside
 the existing Mission limits; unrelated correctable failures do not accumulate
 into a shared quota. Repeating an identical request against unchanged state is
@@ -361,8 +353,8 @@ not reinvoked. A Goal-local failure terminalizes that epoch, preserves its
 captured interval, and allows a fresh authorized successor to reconstruct.
 Mission-wide fencing is reserved for actual shared authority loss, a forbidden
 or uncertain effect, or a consistency failure whose scope is Mission-wide. A
-systemic interface defect can fail Gate A without becoming evidence against the
-mathematics or deleting preserved research.
+systemic interface defect is not evidence against the mathematics and does not
+delete preserved research.
 
 Restart reconciliation derives state from durable Mission, Session, Attempt,
 Evidence, and journal records. It must not infer success from process exit,
@@ -465,54 +457,41 @@ No optional, disabled, or compatibility copy remains. A temporary migration
 reader is permitted only for a demonstrated retained database, with an exact
 migration-and-delete trigger.
 
-## Verification and activation gates
+## Verification and operation boundary
 
-### Noncanonical Research Activation Gate
+The noncanonical runtime may run when its bounded execution, semantic-owner,
+material-delivery, checkpoint, reconstruction, and containment paths pass their
+focused source tests and the selected deployment is operationally available.
+There is no separate activation qualifier, semantic-review cohort, receipt
+threshold, or fixed worker choreography.
 
-This is the only gate that blocks the first bounded real RH research Mission.
-On disposable state it must prove:
-
-[Private operational or separate-project material omitted.]
-
-These observations form a causal partial order, not a mandatory total call
-sequence. At least one material result must visibly change a later executive
-decision. Provider-free tests own schema, authority, effect, stop, recovery,
-model-policy, and negative-path enforcement. A separate fresh Sol/Ultra
-semantic adjudicator reviews the preserved causal trace and actual RH-facing
-value without turning field counts, artifact presence, or choreography into a
-mathematical score. Both the mechanical and semantic judgments must pass.
-
-Green infrastructure, a completed Goal, worker agreement, remote-compute
-success, task-id resumption, or unattended uptime does not pass this gate.
-
-[Private operational or separate-project material omitted.]
-
-[Private operational or separate-project material omitted.]
-
-### Canonical Admission Enablement Gate
-
-[Private operational or separate-project material omitted.]
+A live epoch is valuable only when it changes the mathematical frontier or
+produces decision-relevant knowledge. A clean process exit or well-formed
+checkpoint is not enough. Provider capacity, resource exhaustion, unsafe
+effects, or unrecoverable process failure halt the affected Goal without
+turning operational failure into a mathematical judgment.
 
 [Private operational or separate-project material omitted.]
 
 ## Current implementation boundary
 
-The intended generic contract names are
-`research_session_execution_intent`,
-`research_attempt_result_envelope`,
-`mission_attempt_runtime`, and `mission_runtime`. Their actual implemented
-status is reported only in [workspace Status](Status.md) and
-[workspace Testing](Testing.md).
+The lean source route retains one semantic owner, one bounded Codex Goal tree,
+adaptive native delegation, readable output preservation, interpretation,
+Strategy, checkpoint, successor reconstruction, resource limits, and
+containment. It removes the Gate-A runner and profile, Windows Host-v4 route,
+semantic-review manifest, model-attestation inventory, exact descendant
+projection checks, completed-epoch receipts, and release-transition recovery
+graph.
 
-The working tree contains preactivation implementations of Executive Epoch
-identity, Mission Host mechanics, Continuation Checkpoints, fresh-Goal
-reconstruction, a storage-shaped Codex-facing interface, native-delegation
-witnesses, Sol/Ultra attestation, and operator stop. Those bytes and prior
-provider-free receipts do not implement or qualify the semantic console,
-single owner-derived operation contract, role-optimal Context path,
-preserve-before-interpret custody, property-local failure model, or
-outcome-based Gate A defined above. The installed qualification bundle encodes
-the rejected exhaustive/fixed-choreography path and is not launch-authoritative.
-Current implementation truth remains in [workspace Status](Status.md).
-Unattended service, autonomous Admission, canonical mutation, and public effect
-remain later-gated.
+The active runtime contract contains only the project identity, objective, and
+resource limits. The Host may complete at most two successful epochs in one
+explicit process invocation; that process-local count does not permanently
+exhaust the Mission. A local invalid or stale material-capture rejection is
+isolated from unrelated work, while a shared Store/CAS integrity failure stops
+the Host. The service remains disabled with `Restart=no` and requires an
+explicit operator start.
+
+The next selected live identity is `mission.example.rh.fixture6`. The simplified
+source must be integrated, tested, committed, and deployed before that Goal is
+started. Unattended canonical Admission, canonical mutation, and public effect
+remain unavailable.

@@ -1,15 +1,15 @@
-# ADR-20260811-mathematical_research_goal_epoch_activation_architecture: Goal-Epoch Mission Hosting And Independent Activation Gates
+# ADR-20260811-mathematical_research_goal_epoch_activation_architecture: Goal-Epoch Mission Hosting And Activation Boundaries
 
 [Private operational or separate-project material omitted.]
 
 ## Scope
 
-This decision extends
+This decision extended
 [ADR-20260809-mathematical_research_autonomous_mission_architecture](20260809_mathematical_research_autonomous_mission_architecture.md).
 That ADR remains the authority for Codex-led semantic ownership, subordinate
 Mission and Workstation control, exact Evidence, and role-separated Admission.
-This ADR resolves the previously deferred executive-host, lifetime,
-state-handoff, workforce, and activation-gate decisions.
+This ADR originally resolved the deferred executive-host, lifetime,
+state-handoff, workforce, and activation-boundary decisions.
 
 [Private operational or separate-project material omitted.]
 
@@ -42,10 +42,10 @@ judgment remains with Codex.
 
 Current Codex product capabilities make a coherent split possible: Goal-mode
 Codex can supply the semantic executive, and the existing Workstation Control
-Codex runtime boundary can later supervise the same persisted Goal behavior
-after exact compatibility qualification. Native subagents supply adaptive
-parallel cognition without forcing every thought through a heavyweight
-recoverable Attempt.
+Codex runtime boundary can supervise the same bounded Goal behavior without
+becoming a second semantic owner. Native subagents supply adaptive parallel
+cognition without forcing every thought through a heavyweight recoverable
+Attempt.
 
 ## Decision
 
@@ -158,23 +158,16 @@ A rejected no-effect request is call-local. Correction is causal rather than
 count-based: a changed judgment that addresses the cause may proceed within
 valid authority and resources, while an unchanged request against unchanged
 state remains blocked. Systemic interface failure stops the affected operation
-and may fail qualification without invalidating captured mathematics. A Goal
-failure terminates and reconciles that Goal while preserving committed Mission
+without invalidating captured mathematics. A Goal failure terminates and
+reconciles that Goal while preserving committed Mission
 state; Mission-wide fencing is reserved for shared or uncertain effect,
 authority, identity, writer, credential, security, or containment failure.
 
-### Independent activation gates
-
-Three independently qualified gates replace the former all-or-nothing
-activation boundary. Their full names are used because theorem-project material
-already contains unrelated gates named A, B, and C.
+### Historical activation-boundary decision (superseded)
 
 [Private operational or separate-project material omitted.]
 
-Campaign Contract v4 remains incumbent until the Noncanonical Research
-Activation route passes disposable qualification and an exclusive cutover is
-performed. The cutover cannot create overlapping Campaign and Mission
-coordination and cannot enable canonical or public effects.
+[Private operational or separate-project material omitted.]
 
 ## Alternatives Considered
 
@@ -186,33 +179,24 @@ coordination and cannot enable canonical or public effects.
   supplies continuity, integrity, budgets, and safe effects.
 - Mission continuity survives finite task and transcript replacement through
   semantic checkpoints rather than an immortal conversation.
-- Exact research material survives operational or qualification failure at its
+- Exact research material survives operational failure at its
   actual strength; failure scope follows demonstrated dependency rather than
   expanding automatically.
 - The executive spends model attention on mathematical judgment while trusted
   owners supply mechanical facts and custody through one semantic operation
   contract.
-- Research activation can be qualified before unattended-service and
-  canonical-Admission promotion without weakening either later gate.
+- Bounded noncanonical research does not wait on unattended-service work or
+  canonical-Admission enablement.
 - Existing persistence, Attempt, recovery, and Admission work is retained at
   its actual scope and deliberately classified as required-now, conditional,
   or later rather than completed from sunk-cost momentum.
-- The existing `codex-thread-core` ownership boundary must be extended or have
-  its internals replaced after qualification; no parallel App Server owner,
+- The existing `codex-thread-core` ownership boundary may be extended or have
+  its internals replaced; no parallel App Server owner,
   task registry, scheduler, state store, or phone dashboard may be created.
-- A Goal/App Server/SDK compatibility failure falls back to operator-started
-  Goal epochs for noncanonical research rather than authorizing a deterministic
-  strategic controller.
-- Passing any gate is technical evidence only and does not establish RH.
+- A Goal/App Server/SDK failure remains operationally local and cannot authorize
+  a deterministic strategic controller.
+- Operational success does not establish RH.
 
 ## Links
 
-- [Autonomous Mission architecture ADR](20260809_mathematical_research_autonomous_mission_architecture.md)
-- [Mathematical Research charter](../north_star/Project_Charter_Mathematical_Research.md)
-- [Mathematical Research Architecture](../systems/mathematical_research/Architecture.md)
-- [Mathematical Research Vocabulary](../systems/mathematical_research/Vocabulary.md)
-- [Research Workspace Architecture](../systems/mathematical_research/Subsystems/research_workspace/Architecture.md)
-- [Research Protocol](../systems/mathematical_research/Operations/Research_Protocol.md)
-- [Workstation Control Architecture](../systems/workstation_control/Architecture.md)
-- [Codex Remote Control](../systems/workstation_control/Subsystems/codex_remote_control/INDEX.md)
-- [ADR Standard](../instructions/repo_organization/adr_standard_v1.md)
+[Private operational or separate-project material omitted.]

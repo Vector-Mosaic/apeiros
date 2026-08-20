@@ -24,7 +24,6 @@ export interface MissionBridgeConfig {
   missionScriptPath: string
   projectId: string
   missionId: string
-  qualificationId: string
   bridgeTimeoutMs: number
 }
 
@@ -59,26 +58,21 @@ export interface OpenExecutiveEpochInput {
   wallClockMs: number
   maxConcurrentSubagents: number
   workspaceRoot: string
-  predecessorCheckpointHandle: string | null
 }
 
 export interface ExecutiveEpochBinding {
   role: ExecutiveRole
   rootThreadId: string
-  executiveEpochHandle: string
+  executiveEpochId: string
 }
 
 export interface SemanticOperationBinding {
   role: ExecutiveRole
   rootThreadId: string
-  rootTurnId: string
-  callId: string
-  boundaryEventOrdinal: number
 }
 
 export interface GoalStopContext {
   threadId: string
-  turnId: string | null
   reason: string
   containmentScope: 'goal_local' | 'mission_fence'
 }
@@ -150,7 +144,6 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       missionScriptPath: config.missionScriptPath,
       projectId: config.projectId,
       missionId: config.missionId,
-      qualificationId: config.qualificationId,
       bridgeTimeoutMs: config.bridgeTimeoutMs,
     }
   }
@@ -160,7 +153,6 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       schema_version: BRIDGE_REQUEST_SCHEMA_VERSION,
       action,
       binding: {
-        qualification_id: this.config.qualificationId,
         project_id: this.config.projectId,
         mission_id: this.config.missionId,
       },
@@ -222,7 +214,6 @@ export class PythonMissionBridge implements MissionOwnerBridge {
 
   reconstruct(role: MissionHostRole, phase?: 'predecessor_complete'): Promise<JsonObject> {
     return this.invoke('reconstruct', {
-      qualificationId: this.config.qualificationId,
       role,
       ...(phase === undefined ? {} : { phase }),
     })
@@ -230,19 +221,14 @@ export class PythonMissionBridge implements MissionOwnerBridge {
 
   openExecutiveEpoch(input: OpenExecutiveEpochInput): Promise<JsonObject> {
     return this.invoke('open_executive_epoch', {
-      qualificationId: this.config.qualificationId,
       role: input.role,
       openingDisposition: input.openingDisposition,
       rootThreadId: input.rootThreadId,
-      rootTurnId: null,
       objective: input.objective,
       tokenBudget: input.tokenBudget,
       wallClockMs: input.wallClockMs,
       maxConcurrentSubagents: input.maxConcurrentSubagents,
       workspaceRoot: input.workspaceRoot,
-      predecessorCheckpointHandle: input.predecessorCheckpointHandle,
-      predecessorTranscriptSupplied: false,
-      predecessorWorkspaceSupplied: false,
     })
   }
 
@@ -250,12 +236,8 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     return this.invoke('execute_semantic_operation', {
       request,
       binding: {
-        qualificationId: this.config.qualificationId,
         role: binding.role,
         rootThreadId: binding.rootThreadId,
-        rootTurnId: binding.rootTurnId,
-        callId: binding.callId,
-        boundaryEventOrdinal: binding.boundaryEventOrdinal,
       },
     })
   }
@@ -264,10 +246,9 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     return this.invoke('capture_native_material_observation', {
       observation,
       binding: {
-        qualificationId: this.config.qualificationId,
         role: binding.role,
         rootThreadId: binding.rootThreadId,
-        executiveEpochHandle: binding.executiveEpochHandle,
+        executiveEpochId: binding.executiveEpochId,
       },
     })
   }
@@ -276,9 +257,8 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     return this.invoke('terminate_goal', {
       context,
       binding: {
-        qualificationId: this.config.qualificationId,
         role: binding.role,
-        executiveEpochHandle: binding.executiveEpochHandle,
+        executiveEpochId: binding.executiveEpochId,
       },
     })
   }
@@ -287,9 +267,8 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     return this.invoke('fence_mission', {
       context,
       binding: {
-        qualificationId: this.config.qualificationId,
         role: binding.role,
-        executiveEpochHandle: binding.executiveEpochHandle,
+        executiveEpochId: binding.executiveEpochId,
       },
     })
   }
@@ -298,9 +277,8 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     return this.invoke('record_failed_executive_epoch', {
       context,
       binding: {
-        qualificationId: this.config.qualificationId,
         role: binding.role,
-        executiveEpochHandle: binding.executiveEpochHandle,
+        executiveEpochId: binding.executiveEpochId,
       },
     })
   }

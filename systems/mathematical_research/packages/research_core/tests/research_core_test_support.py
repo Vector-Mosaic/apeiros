@@ -460,7 +460,6 @@ def branch_work_decision_capsule():
             "one exact derivation is the smallest current discriminator"
         ),
         "evidence_basis": ["evidence.baseline@1"],
-        "branch_fingerprint_sha256": "e" * 64,
         "eligibility_frontier": [],
         "successor_mapping": None,
     }
@@ -1641,7 +1640,6 @@ def multi_scope_mission_bundle_document():
             "question": "attack the spectral candidate with its smallest falsifier",
         }
     )
-    spectral_strategy["decision_capsule"]["branch_fingerprint_sha256"] = "9" * 64
     spectral_strategy["decision_capsule_sha256"] = hashlib.sha256(
         canonical_json_bytes(spectral_strategy["decision_capsule"])
     ).hexdigest()

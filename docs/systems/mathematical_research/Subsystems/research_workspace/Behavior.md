@@ -58,9 +58,9 @@ effective envelope.
 
 ## Context and Session behavior
 
-The preactivation native Context path distinguishes material available to
+The native Context path distinguishes material available to
 retrieve, actively supplied, actually inspected, and depended on. It provides
-an organized Mission panorama and exact lossless retrieval by stable handle;
+an organized Mission panorama and exact lossless retrieval by simple record id;
 only consequential Context judgments, known omissions, independence treatment,
 and dependency-local invalidation are persisted. It does not require an
 exhaustive included/omitted partition. The separate frozen formal-Attempt
@@ -110,19 +110,25 @@ Evidence retains actual strength, provenance, independence disclosures,
 limitations, and non-inferences. Process success, repetition, scale, or worker
 agreement cannot upgrade that strength.
 
-The generic Goal boundary observes exact native assignment and output bytes,
-identity, order, model, and custody facts and invokes the configured
-Mathematical Research observer before cleanup. The Evidence owner installs one
-captured-material identity and CAS lineage. Replayed identical observations are
-idempotent; divergent bytes fail closed. The executive later appends one-lineage
-interpretations at their actual strength without replacing the captured
-material or fabricating a formal Session/Attempt chain.
+The Goal boundary preserves readable native assignments and outputs before
+cleanup and gives them to the Mathematical Research owner. The owner prevents
+duplicate ingestion and retains the material at its actual strength. Incidental
+Codex projection metadata, notification order, nicknames, and task paths are not
+semantic admission criteria.
 
-The current Gate-A console can record a resulting Strategy decision,
-interpretation, and Continuation Checkpoint. It does not expose a second
-automatic synthesis owner or direct Candidate/Admission/canonical mutation
-path. Any Candidate, Exact Refutation, or canonical effect remains subject to
-its existing role-separated owner.
+A local invalid or stale material-capture rejection is logged and isolated; it
+does not discard unrelated output or prevent a valid checkpoint. A shared
+Store/CAS integrity failure stops the Host because it invalidates the common
+persistence boundary.
+
+The executive records interpretations, a Strategy decision, and a concise
+Continuation Checkpoint. It does not expose a second synthesis owner or a direct
+Candidate, Admission, or canonical-mutation path.
+
+The active runtime contract supplies the project identity, objective, and
+resource limits. Sol/Ultra is selected when Codex is launched, not attested
+after launch. One explicit Host process run completes at most two successful
+epochs; a later explicit start may continue the same Mission.
 
 ## Admission behavior
 
@@ -161,13 +167,8 @@ artifacts, caches, and generated routing. No fallback selects it.
 
 ## Current limitation
 
-The integrated source route remains experimental and preactivation-only. Its
-single owner contract, role-optimal Context, automatic native material custody,
-causal correction, scoped failure, runner, reviewer manifest, and Host v4
-closure are covered by the focused provider-free Gate-A source target; they do
-not establish full Mathematical Research `SYS-CI` or useful provider-backed
-executive judgment. Activation artifacts v1 through v8 and the
-previously installed bundle are immutable non-replay evidence. No fresh
-redesigned bundle or protected preflight exists, and no provider-backed Gate-A
-cohort, real RH Mission, role-separated Admission, canonical mutation, or
-public effect is active.
+The lean autonomous source route is under integration and has not yet completed
+a live research epoch. Its source tests can prove bounded execution, material
+delivery, checkpoint continuity, and containment; they cannot prove useful
+mathematics. Role-separated Admission, canonical mutation, and public effect
+remain outside this noncanonical runtime.

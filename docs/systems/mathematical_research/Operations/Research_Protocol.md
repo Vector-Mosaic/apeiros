@@ -4,16 +4,7 @@
 
 ## Navigation
 
-- `docs/systems/mathematical_research/Operations/INDEX.md` — Routes this operating doctrine through system operations.
-- `docs/systems/mathematical_research/Vocabulary.md` — Owns the canonical
-  meanings and proof/non-claim boundaries applied by this current procedure.
-- `docs/north_star/Project_Charter_Mathematical_Research.md` — The charter defines the enduring epistemic invariants.
-- `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — State records the protocol's current claim, DAG, and counterexample decisions.
-- `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — The stable slot freezes one run-specific campaign or records an explicit no-campaign boundary under this doctrine.
-- `systems/mathematical_research/packages/research_core/research_core/validator.py` — The validator hard-gates deterministic parts of this protocol.
-- `docs/systems/mathematical_research/Status.md` — Status names the first gap and sole immediate target.
-- `docs/systems/mathematical_research/Operations/Receipts/RH_Audit_2026-07-10.md` — The initial audit demonstrates this protocol's required output shape.
-- `docs/systems/mathematical_research/Architecture.md`; `docs/systems/mathematical_research/Subsystems/research_workspace/Architecture.md` — Define the accepted nine-identity target and inactive Mission-workspace blueprint. They do not replace this current Campaign-v4 procedure before cutover.
+[Private operational or separate-project material omitted.]
 
 ## Read order
 
@@ -31,21 +22,29 @@ Raw artifact working notes are evidence to inspect, never starting authority.
 
 ## Accepted coordination transition boundary
 
-Campaign Contract v4 remains the sole current research coordinator and its
-stable slot is idle. The accepted autonomous Mission architecture is target
-authority, but no effective real Mission exists. Campaign and Mission
-coordination may not overlap.
+[Private operational or separate-project material omitted.]
+
+[Private operational or separate-project material omitted.]
 
 [Private operational or separate-project material omitted.]
 
 The executive uses the authorized projection of one Mathematical
 Research-owned Mission operation contract to orient, retrieve, record Strategy
 and Context judgment, interpret already preserved material, and checkpoint.
-Gate A observes the causal semantic loop; it does not author a separate
-operation catalog, require one total call order, or turn owner-derived identity,
-state, time, digest, encoding, or custody facts into model work.
+Owner-derived identity, state, time, digest, encoding, and custody facts remain
+mechanical support rather than model work or research evidence.
 
-[Private operational or separate-project material omitted.]
+The active runtime contract supplies the research objective and resource
+limits. The Host selects the preferred Sol/Ultra launch configuration; the
+epoch does not prove or attest that configuration after launch. Owner-facing
+research records use simple ids and readable material.
+
+Unattended recovery is later operational work, not a noncanonical activation
+gate. Live canonical mutation remains separately disabled and continues only
+through the incumbent independently audited, whole-document canonical
+transaction under explicit owner authority. A schema, documentation lock,
+software test, provider run, worker agreement, resumed task ID, or completed
+Goal establishes neither mathematical value nor canonical authority by itself.
 
 ## Executive epoch procedure
 
@@ -84,12 +83,21 @@ Context/provenance references, resource posture, stopping conditions, and the
 next reassessment. A transcript dump or unsupported summary does not satisfy
 the checkpoint.
 
+One explicit Host process invocation may complete at most two successful
+epochs. That is a per-run resource stop, not permanent Mission completion; a
+later explicit start may reconstruct and continue the same Mission.
+
 The Mission Host may observe, transport, or persist that checkpoint
 mechanically, but only the executive authors its semantic content. If a Goal
 dies before checkpointing, the last valid checkpoint and the subsequent
 committed or exactly captured interval remain available to a freshly authorized
 successor; recovery never fabricates a checkpoint or reuses the dead Goal's
 authority.
+
+A local invalid or stale material-capture rejection is recorded and isolated;
+it does not discard unrelated worker material or prevent a valid checkpoint.
+A shared Store/CAS integrity failure stops the Host because its scope is not
+local.
 
 ## Claim admission
 
@@ -170,15 +178,15 @@ axes. Claim verdicts and exact exclusions live on the truth axis. `active` and
 `paused` control attention. Campaign outcomes record what a bounded research
 attempt produced. No value on one axis may be silently inferred from another.
 
-Operational containment, semantic preservation, qualification consequence, and
-correction are also separate. A malformed or rejected no-effect request is
+Operational containment, semantic preservation, useful outcome, and correction
+are also separate. A malformed or rejected no-effect request is
 call-local and may be corrected when the cause changes and authority and limits
 remain valid. A Goal-local failure terminates that Goal while preserving
 committed Mission state and safely captured material. Mission-wide fencing is
 reserved for shared or uncertain effect, authority, identity, writer,
-credential, security, or containment failure. Qualification failure prevents a
-pass but does not make safely preserved mathematics false; salvage never
-substitutes for a fresh successful qualification.
+credential, security, or containment failure. An operational failure does not
+make safely preserved mathematics false, and preserved material does not turn a
+failed interval into research progress.
 
 ## Dependency propagation gate
 
@@ -268,10 +276,10 @@ Frozen, running, and synthesis revisions are immutable inputs. Baseline drift
 makes affected outputs stale; it is not repaired silently during a wave.
 Native Codex subagents are the default adaptive workers. Protocol Runner is not
 an ordinary campaign lane dispatcher and is outside the required Mission path.
-Only after core Mission orchestration qualifies may a separate approved
-comparative qualification project a frozen set of Mission-authorized Sessions
-one way into Runner items. Runner may then own procedural cursor and leases
-only; it may not create Sessions, change Strategy, choose successors,
+Only after the lean Mission route demonstrates useful, stable work may a
+separately approved comparison project a frozen set of Mission-authorized
+Sessions one way into Runner items. Runner may then own procedural cursor and
+leases only; it may not create Sessions, change Strategy, choose successors,
 synthesize, interpret truth, or admit claims.
 
 Ordinary native-subagent cognition need not become a persisted Research

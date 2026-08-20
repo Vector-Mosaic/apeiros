@@ -1,9 +1,8 @@
-"""Single experimental Codex-facing application boundary for RH Mission state.
+"""Codex-facing application boundary for productive RH Mission state.
 
 This facade composes Mathematical Research domain owners.  It owns no
 mathematical policy, persistence, process lifecycle, prompt generation, or
-authority issuance.  Operations whose required owner primitive does not yet
-exist fail closed with an explicit preactivation blocker.
+authority issuance. Unsupported semantic operations are rejected directly.
 """
 
 from __future__ import annotations
@@ -75,7 +74,7 @@ from .mission_operation_contract import (
     validate_semantic_result,
 )
 from .mission_semantic_output import semantic_output_contract
-from .json_support import canonical_json_bytes
+from .json_support import canonical_json_bytes, loads_strict_json
 from .research_model import CanonicalStateSnapshot, OperationResult, deep_thaw
 from .research_projections import project_autonomous_context
 from .workspace_paths import (
@@ -83,7 +82,6 @@ from .workspace_paths import (
     attest_current_principal,
     stable_principal_owner_binding,
 )
-from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
 from .workspace_store import (
     StaleCommandError,
     WorkspaceIntegrityError,
@@ -91,22 +89,14 @@ from .workspace_store import (
 )
 
 
-MISSION_INTERFACE_STABILITY = "experimental_preactivation"
+MISSION_INTERFACE_STABILITY = "noncanonical_runtime"
 MISSION_SEMANTIC_PREVIEW_SCHEMA_VERSION = (
     "mathematical_research.mission_semantic_preview.v1"
 )
-GATE_A_CAUSAL_GRAPH_SCHEMA_VERSION = (
-    "mathematical_research.gate_a_candidate_causal_graph.v1"
-)
-GATE_A_SEMANTIC_REVIEW_MANIFEST_SCHEMA_VERSION = (
-    "mathematical_research.gate_a_semantic_review_manifest.v1"
-)
-
 _Clock = Callable[[], datetime]
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _ACTOR = "coordinating-codex"
-_DISPOSABLE_BOOTSTRAP_ACTOR = "rh-mission-qualification-bootstrap"
 _OWNER_BOOTSTRAP_ACTOR = "rh-mission-owner-genesis"
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 
@@ -196,6 +186,117 @@ def _semantic_result(
             },
         }
     return deep_thaw(validate_semantic_result(operation, envelope))
+
+
+def _lean_reconstruction_value(value: Any) -> Any:
+    """Remove storage proofs while preserving readable research state."""
+
+    if isinstance(value, Mapping):
+        reference_keys = {
+            "kind",
+            "owner",
+            "project_id",
+            "root_identity",
+            "identity",
+            "revision",
+            "digest_sha256",
+            "head_role",
+        }
+        if reference_keys.issubset(value):
+            kind = _require_text(value["kind"], "reference kind")
+            identity = _require_text(value["identity"], "reference identity")
+            outward_kind = (
+                kind
+                if kind in {"branch", "context", "evidence", "strategy"}
+                else "evidence"
+            )
+            return {"kind": kind, "id": f"{outward_kind}:{identity}"}
+        omitted = {
+            "store_binding",
+            "store_preconditions",
+            "mission_bundle_sha256",
+            "projection_sha256",
+            "transcript_required",
+            "successor_disposition_required",
+            "nonclaims",
+        }
+        return {
+            str(key): _lean_reconstruction_value(item)
+            for key, item in value.items()
+            if key not in omitted
+            and not str(key).endswith("_sha256")
+            and not str(key).endswith("_digest")
+        }
+    if isinstance(value, (list, tuple)):
+        return [_lean_reconstruction_value(item) for item in value]
+    return value
+
+
+_READABLE_INTERNAL_KEYS = frozenset(
+    {
+        "authorization",
+        "authorization_runtime",
+        "canonical_effect",
+        "canonical_pre_state",
+        "closure",
+        "closure_id",
+        "custody",
+        "effective",
+        "executive_epoch_id",
+        "handle",
+        "lifecycle",
+        "mathematical_effect",
+        "mission_revision",
+        "owner",
+        "project_commit",
+        "project_id",
+        "provenance",
+        "root_identity",
+        "schema_version",
+        "store_binding",
+        "strategy_effect",
+        "writer",
+    }
+)
+_RAW_CONTEXT_HANDLE_RE = re.compile(r"ctxh1(?:/[^\s\"'<>]*)?")
+
+
+def _readable_research_value(value: Any) -> Any:
+    """Project mathematical content without exposing owner/store machinery."""
+
+    if isinstance(value, Mapping):
+        projected: dict[str, Any] = {}
+        for key, item in value.items():
+            text = str(key)
+            lowered = text.casefold()
+            if (
+                lowered in _READABLE_INTERNAL_KEYS
+                or lowered in {"digest", "sha256"}
+                or lowered.endswith("_sha256")
+                or lowered.endswith("_digest")
+                or "provenance" in lowered
+                or "closure" in lowered
+                or "lifecycle" in lowered
+                or "authorization" in lowered
+                or "owner" in lowered
+            ):
+                continue
+            projected[text] = _readable_research_value(item)
+        return projected
+    if isinstance(value, (list, tuple)):
+        return [_readable_research_value(item) for item in value]
+    if isinstance(value, str):
+        return _RAW_CONTEXT_HANDLE_RE.sub("[internal-reference]", value)
+    return value
+
+
+def _readable_content(value: Any) -> str:
+    if isinstance(value, str):
+        try:
+            value = loads_strict_json(value)
+        except (TypeError, ValueError):
+            return str(_readable_research_value(value))
+    return canonical_json_bytes(_readable_research_value(value)).decode("utf-8")
 
 
 def _semantic_owner_failure_code(operation: str, exc: BaseException) -> str:
@@ -472,7 +573,7 @@ class MissionInterfaceError(RuntimeError):
 
 
 class MissionInterfaceUnavailable(MissionInterfaceError):
-    """The requested path is intentionally unavailable before Gate A."""
+    """The requested path is unavailable in the current noncanonical owner."""
 
 
 def _serialize_continuity_entry(entry: Any) -> dict[str, Any]:
@@ -480,13 +581,9 @@ def _serialize_continuity_entry(entry: Any) -> dict[str, Any]:
     return {
         "entry_kind": entry.entry_kind,
         "executive_epoch_id": entry.executive_epoch_id,
-        "document_sha256": entry.document_sha256,
-        "document": deep_thaw(entry.record.document),
+        "document": _lean_reconstruction_value(entry.record.document),
         "evidence_id": entry.evidence_id,
         "evidence_revision": entry.evidence_revision,
-        "evidence_payload_digest": entry.evidence_payload_digest,
-        "closure_id": entry.closure_id,
-        "closure_digest": entry.closure_digest,
         "is_current_head": entry.is_current_head,
         "canonical_effect": "none",
         "mathematical_effect": "none",
@@ -540,109 +637,6 @@ class MissionInterface:
             store=store,
             cas=EvidenceCAS(store.paths),
             expected_mission_id=expected_mission_id,
-        )
-
-    @classmethod
-    def initialize_disposable(
-        cls,
-        workspace_root: str | Path,
-        *,
-        project_id: str,
-        mission_id: str,
-        canonical_snapshot: CanonicalStateSnapshot,
-        mission_bundle: MissionBundle,
-        command_id: str,
-    ) -> "MissionInterface":
-        """Qualification-only genesis from exact caller-supplied owner values.
-
-        This method invents no Mission content and cannot activate a production
-        Mission.  It only composes the existing generic Mission-runtime
-        initializer and empty-topology bootstrap seam.
-        """
-
-        if type(canonical_snapshot) is not CanonicalStateSnapshot:
-            raise TypeError(
-                "disposable initialization requires an exact CanonicalStateSnapshot"
-            )
-        canonical_snapshot.verify_issued()
-        if type(mission_bundle) is not MissionBundle:
-            raise TypeError("disposable initialization requires an exact MissionBundle")
-        validated = validate_mission_bundle(deep_thaw(mission_bundle.document))
-        if (
-            not validated.ok
-            or validated.value is None
-            or validated.value.digest_sha256 != mission_bundle.digest_sha256
-        ):
-            raise MissionInterfaceError(
-                "mission_interface_seed_invalid",
-                "Caller-supplied Mission seed is not one exact validated MissionBundle.",
-            )
-        _require_text(project_id, "project_id")
-        _require_text(mission_id, "mission_id")
-        command_id = _require_text(command_id, "command_id")
-        missions = [
-            item
-            for item in mission_bundle.document["missions"]
-            if item["mission_id"] == mission_id
-        ]
-        if (
-            mission_bundle.document["project_id"] != project_id
-            or len(missions) != 1
-            or missions[0]["lifecycle"] != "active"
-            or not missions[0]["effective"]
-        ):
-            raise MissionInterfaceError(
-                "mission_interface_seed_invalid",
-                "Caller-supplied Mission seed does not contain the exact active project/Mission identity.",
-            )
-        runtime = _authorization_runtime_snapshot(
-            mission_bundle.document,
-            mission_id=mission_id,
-            evaluated_at=_host_utc_now(),
-        )
-        if not runtime["valid_now"]:
-            raise MissionInterfaceError(
-                "mission_authorization_expired",
-                "Disposable Mission seed authorization is expired at trusted host time.",
-            )
-
-        paths = WorkspacePaths.from_root(workspace_root)
-        attestation = attest_current_principal()
-        store = WorkspaceStore.initialize_mission_runtime(
-            paths,
-            project_id=project_id,
-            canonical_snapshot=canonical_snapshot,
-            actor=_DISPOSABLE_BOOTSTRAP_ACTOR,
-        )
-        metadata = store.read_metadata()
-        preconditions = {
-            "expected_project_commit": int(metadata["current_project_commit"]),
-            "expected_root_digest": str(metadata["current_root_digest"]),
-            "expected_canonical_authority_digest": str(
-                metadata["canonical_authority_digest"]
-            ),
-        }
-        lease = store.claim_writer(
-            owner=stable_principal_owner_binding(attestation),
-            creation_basis="qualification-only-rh-mission-disposable-genesis",
-            **preconditions,
-        )
-        metadata = store.read_metadata()
-        store.persist_mission_runtime_bundle(
-            mission_bundle,
-            lease=lease,
-            command_id=command_id,
-            actor=_DISPOSABLE_BOOTSTRAP_ACTOR,
-            expected_project_commit=int(metadata["current_project_commit"]),
-            expected_root_digest=str(metadata["current_root_digest"]),
-            expected_canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
-            ),
-        )
-        return cls(
-            store=store,
-            cas=EvidenceCAS(store.paths),
-            expected_mission_id=mission_id,
         )
 
     @classmethod
@@ -792,20 +786,12 @@ class MissionInterface:
         return {
             "stability": MISSION_INTERFACE_STABILITY,
             **semantic,
-            "codex_process_liveness": "external_not_integrated_gate_a",
+            "codex_process_liveness": "owned_by_mission_host",
             "owner_operations": {
                 "mission_projection": {"available": True, "effect": "read_only"},
                 "status": {"available": True, "effect": "read_only"},
                 "current_epoch": {"available": True, "effect": "read_only"},
                 "read_evidence": {"available": True, "effect": "read_only"},
-                "checkpoint_reference": {
-                    "available": True,
-                    "effect": "read_only",
-                },
-                "initialize_disposable": {
-                    "available": True,
-                    "effect": "qualification_only_disposable_genesis",
-                },
                 "initialize_from_owner": {
                     "available": True,
                     "effect": "owner_authorized_noncanonical_genesis",
@@ -835,14 +821,8 @@ class MissionInterface:
                     "available": True,
                     "effect": "fence_first_mission_stop_and_writer_revocation",
                 },
-                "build_semantic_review_manifest_from_owner": {
-                    "available": True,
-                    "effect": "read_only_owner_projection",
-                },
             },
-            "missing_owner_primitives": [
-                "durable holds have no versioned checkpoint-reference owner"
-            ],
+            "missing_owner_primitives": [],
         }
 
     @staticmethod
@@ -856,10 +836,7 @@ class MissionInterface:
                 "schema_version",
                 "status",
                 "operation",
-                "contract_sha256",
                 "would_effect",
-                "semantic_request_sha256",
-                "owner_state_sha256",
                 "canonical_effect",
                 "public_effect",
                 "provider_effect",
@@ -876,18 +853,7 @@ class MissionInterface:
                         if item["preview_method"] is not None
                     ]
                 },
-                "contract_sha256": {
-                    "const": project_operation_capabilities()["contract_sha256"]
-                },
                 "would_effect": {"type": "string", "minLength": 1},
-                "semantic_request_sha256": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{64}$",
-                },
-                "owner_state_sha256": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{64}$",
-                },
                 "canonical_effect": {"const": "none"},
                 "public_effect": {"const": "none"},
                 "provider_effect": {"const": "none"},
@@ -993,7 +959,7 @@ class MissionInterface:
             mission_id=self._mission_id,
         )
 
-    def expected_state(self) -> Mapping[str, Any]:
+    def _expected_state_binding(self) -> Mapping[str, Any]:
         before = self._snapshot()
         authority = self._current_epoch_authority()
         snapshot = self._snapshot()
@@ -1016,6 +982,15 @@ class MissionInterface:
             "executive_epoch_authority_sha256": (
                 authority.authority_sha256 if authority is not None else None
             ),
+        }
+
+    def expected_state(self) -> Mapping[str, Any]:
+        """Return only useful outward state; atomic digests remain internal."""
+
+        binding = self._expected_state_binding()
+        return {
+            "project_commit": binding["project_commit"],
+            "executive_epoch_id": binding["executive_epoch_id"],
         }
 
     def mission_projection(self) -> Mapping[str, Any]:
@@ -1046,11 +1021,11 @@ class MissionInterface:
         epoch_document = (
             epoch_entry.get("document") if isinstance(epoch_entry, Mapping) else None
         )
-        expected_state = self.expected_state()
+        state_binding = self._expected_state_binding()
         if (
-            expected_state["project_commit"] != snapshot.project_commit
-            or expected_state["root_digest"] != snapshot.root_digest
-            or expected_state["canonical_authority_digest"]
+            state_binding["project_commit"] != snapshot.project_commit
+            or state_binding["root_digest"] != snapshot.root_digest
+            or state_binding["canonical_authority_digest"]
             != snapshot.canonical_authority_digest
         ):
             raise StaleCommandError(
@@ -1060,19 +1035,21 @@ class MissionInterface:
             "schema_version": "mathematical_research.mission_projection.v1",
             "stability": MISSION_INTERFACE_STABILITY,
             "project_id": snapshot.project_id,
-            "mission": deep_thaw(mission),
-            "authorization": deep_thaw(authorizations[0]),
+            "mission": _lean_reconstruction_value(mission),
+            "authorization": _lean_reconstruction_value(authorizations[0]),
             "authorization_runtime": deep_thaw(authorization_runtime),
-            "branches": branches,
-            "strategies": strategies,
+            "branches": _lean_reconstruction_value(branches),
+            "strategies": _lean_reconstruction_value(strategies),
             "current_epoch_objective": (
                 epoch_document.get("objective") if epoch_document else None
             ),
             "current_epoch_non_goals": (
                 epoch_document.get("non_goals") if epoch_document else None
             ),
-            "mission_bundle_sha256": snapshot.mission_bundle.digest_sha256,
-            "expected_state": expected_state,
+            "expected_state": {
+                "project_commit": state_binding["project_commit"],
+                "executive_epoch_id": state_binding["executive_epoch_id"],
+            },
             "canonical_effect": "none",
             "mathematical_effect": "none",
         }
@@ -1087,7 +1064,6 @@ class MissionInterface:
                     if self._latest_continuity() is not None
                     else None
                 ),
-                "authority_sha256": None,
                 "canonical_effect": "none",
             }
         latest = self._latest_continuity()
@@ -1095,7 +1071,6 @@ class MissionInterface:
             return {
                 "state": "not_opened",
                 "entry": None,
-                "authority_sha256": None,
                 "canonical_effect": "none",
             }
         serialized = _serialize_continuity_entry(latest)
@@ -1105,10 +1080,9 @@ class MissionInterface:
             return {
                 "state": "closed",
                 "entry": serialized,
-                "authority_sha256": None,
                 "canonical_effect": "none",
             }
-        authority = read_current_executive_epoch_authority(
+        read_current_executive_epoch_authority(
             self._store,
             cas=self._cas,
             mission_id=self._mission_id,
@@ -1116,7 +1090,6 @@ class MissionInterface:
         return {
             "state": "open",
             "entry": serialized,
-            "authority_sha256": authority.authority_sha256,
             "canonical_effect": "none",
         }
 
@@ -1146,11 +1119,11 @@ class MissionInterface:
             if item["branch_id"] in branch_ids
         ]
         epoch = self.current_epoch()
-        expected_state = self.expected_state()
+        state_binding = self._expected_state_binding()
         if (
-            expected_state["project_commit"] != snapshot.project_commit
-            or expected_state["root_digest"] != snapshot.root_digest
-            or expected_state["canonical_authority_digest"]
+            state_binding["project_commit"] != snapshot.project_commit
+            or state_binding["root_digest"] != snapshot.root_digest
+            or state_binding["canonical_authority_digest"]
             != snapshot.canonical_authority_digest
         ):
             raise StaleCommandError("Mission state changed while constructing status")
@@ -1166,7 +1139,10 @@ class MissionInterface:
                 "fence_reason": mission["fence_reason"],
             },
             "authorization_runtime": deep_thaw(authorization_runtime),
-            "expected_state": expected_state,
+            "expected_state": {
+                "project_commit": state_binding["project_commit"],
+                "executive_epoch_id": state_binding["executive_epoch_id"],
+            },
             "writer": {
                 "current_epoch": snapshot.current_writer_epoch,
                 "epoch_high_watermark": snapshot.writer_epoch_high_watermark,
@@ -1178,7 +1154,7 @@ class MissionInterface:
             "native_context_and_evidence_head_inventory": {
                 "status": "owner_enumeration_unavailable"
             },
-            "codex_process_liveness": "external_not_integrated_gate_a",
+            "codex_process_liveness": "owned_by_mission_host",
             "canonical_effect": "none",
             "mathematical_effect": "none",
         }
@@ -1204,7 +1180,11 @@ class MissionInterface:
             "evidence": verified.evidence.to_payload(),
             "payload_digest": verified.payload_digest,
             "is_current_head": verified.is_current_head,
-            "closure": verified.closure.manifest.to_payload(),
+            "closure": (
+                verified.closure.manifest.to_payload()
+                if verified.closure is not None
+                else None
+            ),
             "blobs": [
                 {
                     "role": role,
@@ -1222,38 +1202,9 @@ class MissionInterface:
             "mathematical_effect": "none",
         }
 
-    def checkpoint_reference(
-        self,
-        *,
-        kind: str,
-        identity: str,
-        revision: int | None = None,
-    ) -> Mapping[str, Any]:
-        before = self.expected_state()
-        reference = prepare_checkpoint_reference(
-            self._store,
-            cas=self._cas,
-            mission_id=self._mission_id,
-            kind=_require_text(kind, "kind"),
-            identity=_require_text(identity, "identity"),
-            revision=revision,
-        )
-        after = self.expected_state()
-        if before != after:
-            raise StaleCommandError(
-                "Mission state changed while preparing a checkpoint reference"
-            )
-        return {
-            "schema_version": "mathematical_research.checkpoint_reference_read.v1",
-            "reference": deep_thaw(reference),
-            "expected_state": after,
-            "canonical_effect": "none",
-            "mathematical_effect": "none",
-        }
-
     @staticmethod
     def _readable_panorama_items(document: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-        """Project only owner-issued handled capsules, never an exhaustive archive dump."""
+        """Project readable current material with simple owner-issued IDs."""
 
         found: dict[str, Mapping[str, Any]] = {}
 
@@ -1261,13 +1212,19 @@ class MissionInterface:
             if isinstance(value, Mapping):
                 handle = value.get("handle")
                 if isinstance(handle, str) and handle not in found:
+                    reference = deep_thaw(parse_native_context_handle(handle))
+                    record_id = MissionInterface._record_id(
+                        str(reference["kind"]), str(reference["identity"])
+                    )
                     content = value.get("record", value)
-                    identity = value.get("identity", value.get("observation_id", handle))
-                    found[handle] = {
-                        "handle": handle,
+                    identity = value.get(
+                        "identity", value.get("observation_id", reference["identity"])
+                    )
+                    found[record_id] = {
+                        "id": record_id,
                         "kind": str(value.get("kind", "research_material")),
                         "title": str(identity),
-                        "readable_content": canonical_json_bytes(content).decode("utf-8"),
+                        "readable_content": _readable_content(content),
                         "completeness": "structured_view",
                     }
                 for item in value.values():
@@ -1288,20 +1245,42 @@ class MissionInterface:
         return authority, self._executive_context_source(authority)
 
     @staticmethod
-    def _result_handle(
-        kind: str,
-        identity: str,
-        revision: int,
-        payload_sha256: str,
-    ) -> str:
-        return render_native_context_handle(
-            {
-                "kind": kind,
-                "identity": identity,
-                "revision": revision,
-                "payload_sha256": payload_sha256,
-            }
+    def _record_id(kind: str, identity: str) -> str:
+        return f"{_require_text(kind, 'record kind')}:{_require_text(identity, 'record identity')}"
+
+    @staticmethod
+    def _parse_record_id(value: Any) -> tuple[str, str]:
+        text = _require_text(value, "record id")
+        kind, separator, identity = text.partition(":")
+        if not separator or kind not in {"branch", "context", "evidence", "strategy"}:
+            raise ValueError("record id must name one owner record kind and identity")
+        return kind, _require_text(identity, "record identity")
+
+    def _reference_for_record_id(self, value: Any) -> Mapping[str, Any]:
+        kind, identity = self._parse_record_id(value)
+        return deep_thaw(
+            prepare_checkpoint_reference(
+                self._store,
+                cas=self._cas,
+                mission_id=self._mission_id,
+                kind=kind,
+                identity=identity,
+            )
         )
+
+    def _internal_handle_for_record_id(self, value: Any) -> str:
+        return render_native_context_handle(
+            self._native_reference_for_record_id(value)
+        )
+
+    def _native_reference_for_record_id(self, value: Any) -> Mapping[str, Any]:
+        reference = self._reference_for_record_id(value)
+        return {
+            "kind": reference["kind"],
+            "identity": reference["identity"],
+            "revision": reference["revision"],
+            "payload_sha256": reference["digest_sha256"],
+        }
 
     def preview_semantic_operation(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         parsed = deep_thaw(validate_semantic_request(request))
@@ -1313,27 +1292,11 @@ class MissionInterface:
                 f"Read-only operation {operation} has no separate dry-run.",
             )
         self._require_live_authorization()
-        authority = read_current_executive_epoch_authority(
-            self._store,
-            cas=self._cas,
-            mission_id=self._mission_id,
-        )
-        state = {
-            "expected_state": self.expected_state(),
-            "authority_sha256": authority.authority_sha256,
-        }
         return {
             "schema_version": MISSION_SEMANTIC_PREVIEW_SCHEMA_VERSION,
             "status": "validated",
             "operation": operation,
-            "contract_sha256": project_operation_capabilities()["contract_sha256"],
             "would_effect": capability["effect_class"],
-            "semantic_request_sha256": hashlib.sha256(
-                canonical_json_bytes(parsed)
-            ).hexdigest(),
-            "owner_state_sha256": hashlib.sha256(
-                canonical_json_bytes(state)
-            ).hexdigest(),
             "canonical_effect": "none",
             "public_effect": "none",
             "provider_effect": "none",
@@ -1401,12 +1364,13 @@ class MissionInterface:
                     )
                     items = [
                         {
-                            "handle": item["handle"],
+                            "id": self._record_id(
+                                str(parse_native_context_handle(item["handle"])["kind"]),
+                                str(parse_native_context_handle(item["handle"])["identity"]),
+                            ),
                             "kind": item["capsule"]["kind"],
                             "title": item["capsule"]["identity"],
-                            "readable_content": canonical_json_bytes(
-                                item["capsule"]
-                            ).decode("utf-8"),
+                            "readable_content": _readable_content(item["capsule"]),
                             "completeness": "structured_view",
                         }
                         for item in searched["matches"]
@@ -1414,16 +1378,25 @@ class MissionInterface:
                 else:
                     retrieved = _require_operation_value(
                         retrieve_native_context(
-                            source, references=semantic_input["handles"]
+                            source,
+                            references=[
+                                self._internal_handle_for_record_id(item)
+                                for item in semantic_input["ids"]
+                            ],
                         ),
                         operation,
                     )
                     items = [
                         {
-                            "handle": item["handle"],
+                            "id": self._record_id(
+                                str(item["reference"]["kind"]),
+                                str(item["reference"]["identity"]),
+                            ),
                             "kind": item["reference"]["kind"],
                             "title": item["reference"]["identity"],
-                            "readable_content": item["canonical_utf8"],
+                            "readable_content": _readable_content(
+                                item["canonical_utf8"]
+                            ),
                             "completeness": "complete",
                         }
                         for item in retrieved.document["items"]
@@ -1449,25 +1422,27 @@ class MissionInterface:
                         subject=semantic_input["subject"],
                         active_material_references=[
                             {
-                                "reference": deep_thaw(
-                                    parse_native_context_handle(item["handle"])
+                                "reference": self._native_reference_for_record_id(
+                                    item["id"]
                                 ),
                                 "why": item["why"],
                             }
-                            for item in semantic_input["material"]
+                            for item in semantic_input.get("material", ())
                         ],
                         invalidation_dependencies=[
                             {
-                                "reference": deep_thaw(
-                                    parse_native_context_handle(item["handle"])
+                                "reference": self._native_reference_for_record_id(
+                                    item["id"]
                                 ),
                                 "change_that_matters": item["change_that_matters"],
                                 "dependent_judgment": item["dependent_judgment"],
                             }
-                            for item in semantic_input["dependencies"]
+                            for item in semantic_input.get("dependencies", ())
                         ],
-                        known_omissions=semantic_input["known_material_omissions"],
-                        independence_treatment=semantic_input["independence"],
+                        known_omissions=semantic_input.get(
+                            "known_material_omissions", ()
+                        ),
+                        independence_treatment=semantic_input.get("independence"),
                     ),
                     operation,
                 )
@@ -1482,18 +1457,15 @@ class MissionInterface:
                 return _semantic_result(
                     operation,
                     result={
-                        "record_handle": self._result_handle(
-                            "evidence",
-                            persisted.evidence_id,
-                            persisted.evidence_revision,
-                            persisted.evidence_payload_digest,
+                        "record_id": self._record_id(
+                            "evidence", persisted.evidence_id
                         ),
                         "revision": persisted.evidence_revision,
                         "semantic_summary": str(semantic_input["subject"]),
                     },
                 )
             if operation == RECORD_STRATEGY:
-                return self._execute_semantic_strategy(parsed, authority, source)
+                return self._execute_semantic_strategy(parsed, authority)
             if operation == INTERPRET_MATERIAL:
                 return self._execute_semantic_interpretation(parsed, authority)
             if operation == CHECKPOINT:
@@ -1512,28 +1484,17 @@ class MissionInterface:
             )
 
     def _execute_semantic_strategy(
-        self, parsed: Mapping[str, Any], authority: Any, source: Any
+        self, parsed: Mapping[str, Any], authority: Any
     ) -> Mapping[str, Any]:
         semantic_input = parsed["input"]
-        reference = deep_thaw(
-            parse_native_context_handle(semantic_input["strategy_handle"])
-        )
-        if reference["kind"] != "strategy":
-            raise ValueError("strategy_handle does not select a Strategy")
-        _require_operation_value(
-            retrieve_native_context(source, references=(semantic_input["strategy_handle"],)),
-            RECORD_STRATEGY,
-        )
         snapshot = self._snapshot()
         strategies = [
             item
             for item in snapshot.mission_bundle.document["strategies"]
-            if item["strategy_id"] == reference["identity"]
-            and item["revision"] == reference["revision"]
-            and item["is_current"] is True
+            if item["mission_id"] == self._mission_id and item["is_current"] is True
         ]
         if len(strategies) != 1:
-            raise StaleCommandError("selected Strategy is not the exact current revision")
+            raise WorkspaceIntegrityError("current Mission Strategy is absent or ambiguous")
         strategy = strategies[0]
         branches = [
             item
@@ -1543,38 +1504,53 @@ class MissionInterface:
             and item["current_strategy_id"] == strategy["strategy_id"]
         ]
         if len(branches) != 1:
-            raise StaleCommandError("selected Strategy Branch is stale or absent")
-        selected = semantic_input["selected_ready_unit"]
+            raise StaleCommandError("current Strategy Branch is stale or absent")
+
+        selected_evidence = list(semantic_input.get("selected_evidence", ()))
+        if selected_evidence:
+            for record_id in selected_evidence:
+                reference = self._reference_for_record_id(record_id)
+                if reference["kind"] != "evidence":
+                    raise ValueError("selected_evidence must identify captured Evidence")
+                self._store.read_verified_evidence_revision(
+                    cas=self._cas,
+                    evidence_id=reference["identity"],
+                    revision=int(reference["revision"]),
+                )
+
+        prior_capsule = deep_thaw(strategy["decision_capsule"])
+        selected = deep_thaw(prior_capsule["selected_ready_unit"])
         if selected is not None:
-            prior = strategy["decision_capsule"].get("selected_ready_unit")
-            resolution_reference = (
-                deep_thaw(prior.get("resolution_requirement_ref"))
-                if isinstance(prior, Mapping)
-                and prior.get("exact_reference") == selected["exact_reference"]
-                and prior.get("unit_kind") == selected["unit_kind"]
-                else None
-            )
-            selected = {
-                **deep_thaw(selected),
-                "output_contract_sha256": semantic_output_contract(
-                    _REPO_ROOT, "research_synthesis_outcome"
-                ).schema_sha256,
-                "resolution_requirement_ref": resolution_reference,
-            }
+            selected["question"] = semantic_input["next_action"]
+            selected["output_contract_sha256"] = semantic_output_contract(
+                _REPO_ROOT, "research_synthesis_outcome"
+            ).schema_sha256
         decision_capsule = {
-            "decision_class": semantic_input["decision_class"],
-            "attention_transition": semantic_input["attention_transition"],
-            "selected_action": semantic_input["selected_action"],
+            "decision_class": prior_capsule["decision_class"],
+            "attention_transition": prior_capsule["attention_transition"],
+            "selected_action": semantic_input["decision"],
             "selected_ready_unit": selected,
-            "exact_no_unit_reason": semantic_input["exact_no_unit_reason"],
-            "concise_rationale": semantic_input["concise_rationale"],
-            "evidence_basis": semantic_input["evidence_basis"],
-            "branch_fingerprint_sha256": strategy["decision_capsule"][
-                "branch_fingerprint_sha256"
-            ],
-            "eligibility_frontier": semantic_input["eligibility_frontier"],
-            "successor_mapping": semantic_input["successor_mapping"],
+            "exact_no_unit_reason": (
+                semantic_input["next_action"] if selected is None else None
+            ),
+            "concise_rationale": semantic_input["rationale"],
+            "evidence_basis": selected_evidence,
+            "eligibility_frontier": prior_capsule["eligibility_frontier"],
+            "successor_mapping": prior_capsule["successor_mapping"],
         }
+
+        if deep_thaw(strategy["decision_capsule"]) == decision_capsule:
+            return _semantic_result(
+                RECORD_STRATEGY,
+                result={
+                    "record_id": self._record_id(
+                        "strategy", str(strategy["strategy_id"])
+                    ),
+                    "revision": int(strategy["revision"]),
+                    "semantic_summary": str(semantic_input["decision"]),
+                },
+            )
+
         decision = issue_executive_strategy_decision(
             self._store,
             cas=self._cas,
@@ -1582,7 +1558,7 @@ class MissionInterface:
             target_strategy_id=strategy["strategy_id"],
             expected_strategy_revision=int(strategy["revision"]),
             expected_branch_revision=int(branches[0]["revision"]),
-            attention_state=semantic_input["attention_state"],
+            attention_state=strategy["attention_state"],
             decision_capsule=decision_capsule,
             issued_at=self._clock().astimezone(timezone.utc).isoformat().replace(
                 "+00:00", "Z"
@@ -1622,90 +1598,100 @@ class MissionInterface:
         return _semantic_result(
             RECORD_STRATEGY,
             result={
-                "record_handle": self._result_handle(
-                    "strategy",
-                    str(record["strategy_id"]),
-                    int(record["revision"]),
-                    hashlib.sha256(canonical_json_bytes(record)).hexdigest(),
+                "record_id": self._record_id(
+                    "strategy", str(record["strategy_id"])
                 ),
                 "revision": int(record["revision"]),
-                "semantic_summary": str(semantic_input["concise_rationale"]),
+                "semantic_summary": str(semantic_input["decision"]),
             },
         )
-
     def _execute_semantic_interpretation(
         self, parsed: Mapping[str, Any], authority: Any
     ) -> Mapping[str, Any]:
         semantic_input = parsed["input"]
-        dependencies = [
-            {
-                "reference": deep_thaw(
-                    parse_native_context_handle(item["handle"])
-                ),
-                "why": item["why"],
-            }
-            for item in semantic_input["dependencies"]
-        ]
-        rows = []
-        for handle in semantic_input["captured_material_handles"]:
-            reference = deep_thaw(parse_native_context_handle(handle))
-            if reference["kind"] != "evidence":
-                raise ValueError("captured_material_handle is not Evidence")
-            lineage = read_native_material_lineage(
-                self._store,
-                cas=self._cas,
-                evidence_id=reference["identity"],
-            )
-            head = self._store.read_verified_evidence_revision(
-                cas=self._cas, evidence_id=reference["identity"]
-            )
-            if (
-                1 + len(lineage.interpretations) != reference["revision"]
-                or head.payload_digest != reference["payload_sha256"]
-            ):
-                raise StaleCommandError("captured material handle is not the current head")
-            record = prepare_native_material_interpretation(
-                self._store,
-                cas=self._cas,
-                authority=authority,
-                evidence_id=reference["identity"],
-                subject=semantic_input["subject"],
-                scope=semantic_input["scope"],
-                strength=semantic_input["strength"],
-                limitations=semantic_input["limitations"],
-                non_inferences=semantic_input["non_inferences"],
-                invalidation_dependencies=dependencies,
-                mission_significance=semantic_input["mission_significance"],
-                resulting_decision=semantic_input["resulting_decision"],
-            )
-            committed = commit_native_material_interpretation(
-                self._store,
-                cas=self._cas,
-                authority=authority,
-                record=record,
-                lease=self._writer_lease(),
-                actor=_ACTOR,
-            )
-            rows.append(
-                {
-                    "record_handle": self._result_handle(
-                        "evidence",
-                        committed.evidence_id,
-                        committed.evidence_revision,
-                        committed.evidence_payload_digest,
+        record_id = semantic_input["captured_material_id"]
+        reference = self._reference_for_record_id(record_id)
+        if reference["kind"] != "evidence":
+            raise ValueError("captured_material_id is not Evidence")
+        self._store.read_verified_evidence_revision(
+            cas=self._cas,
+            evidence_id=reference["identity"],
+            revision=int(reference["revision"]),
+        )
+        lineage = read_native_material_lineage(
+            self._store,
+            cas=self._cas,
+            evidence_id=reference["identity"],
+        )
+        scope = "This interpretation applies only to the exact captured material."
+        non_inferences = (
+            "Do not infer beyond the stated interpretation, strength, and limitations.",
+        )
+        requested_semantics = {
+            "subject": semantic_input["interpretation"],
+            "scope": scope,
+            "strength": semantic_input["strength"],
+            "limitations": list(semantic_input["limitations"]),
+            "non_inferences": list(non_inferences),
+            "invalidation_dependencies": [],
+            "mission_significance": semantic_input["significance"],
+            "resulting_decision": None,
+        }
+        head = self._store.read_verified_evidence_revision(
+            cas=self._cas, evidence_id=reference["identity"]
+        )
+        if lineage.interpretations:
+            latest = deep_thaw(lineage.interpretations[-1])
+            if all(latest.get(key) == value for key, value in requested_semantics.items()):
+                row = {
+                    "record_id": self._record_id(
+                        "evidence", lineage.evidence_id
                     ),
-                    "revision": committed.evidence_revision,
-                    "semantic_summary": str(semantic_input["mission_significance"]),
+                    "revision": head.evidence.revision,
+                    "semantic_summary": str(semantic_input["significance"]),
                 }
-            )
+                return _semantic_result(
+                    INTERPRET_MATERIAL,
+                    result={
+                        "records": [row],
+                        "semantic_summary": str(semantic_input["significance"]),
+                    },
+                )
+
+        record = prepare_native_material_interpretation(
+            self._store,
+            cas=self._cas,
+            authority=authority,
+            evidence_id=reference["identity"],
+            subject=semantic_input["interpretation"],
+            scope=scope,
+            strength=semantic_input["strength"],
+            limitations=semantic_input["limitations"],
+            non_inferences=non_inferences,
+            invalidation_dependencies=(),
+            mission_significance=semantic_input["significance"],
+            resulting_decision=None,
+        )
+        committed = commit_native_material_interpretation(
+            self._store,
+            cas=self._cas,
+            authority=authority,
+            record=record,
+            lease=self._writer_lease(),
+            actor=_ACTOR,
+        )
+        row = {
+            "record_id": self._record_id("evidence", committed.evidence_id),
+            "revision": committed.evidence_revision,
+            "semantic_summary": str(semantic_input["significance"]),
+        }
         return _semantic_result(
             INTERPRET_MATERIAL,
             result={
-                "records": rows,
-                "semantic_summary": str(semantic_input["mission_significance"]),
+                "records": [row],
+                "semantic_summary": str(semantic_input["significance"]),
             },
         )
-
     def _execute_semantic_checkpoint(
         self, parsed: Mapping[str, Any], authority: Any, source: Any
     ) -> Mapping[str, Any]:
@@ -1732,52 +1718,32 @@ class MissionInterface:
             item
             for item in snapshot.mission_bundle.document["branches"]
             if item["branch_id"] == strategy["branch_id"]
+            and item["revision"] == strategy["branch_revision"]
         ]
-        branch_rationale = "; ".join(semantic_input["live_and_dormant_branches"])
+        if len(branches) != 1:
+            raise WorkspaceIntegrityError("current Mission Branch is absent or ambiguous")
+
         strongest = []
-        context = []
-        for item in semantic_input["strongest_evidence"]:
-            reference = resolve_native_context_handle_for_checkpoint(
-                self._store,
-                cas=self._cas,
-                mission_id=self._mission_id,
-                source=source,
-                handle=item["handle"],
-            )
+        for record_id in semantic_input.get("selected_evidence", ()):
+            reference = self._reference_for_record_id(record_id)
             if reference["kind"] != "evidence":
-                raise ValueError("strongest_evidence handle is not Evidence")
-            strongest.append({"reference": reference, "significance": item["why"]})
-        for item in semantic_input["material_context"]:
-            reference = resolve_native_context_handle_for_checkpoint(
-                self._store,
-                cas=self._cas,
-                mission_id=self._mission_id,
-                source=source,
-                handle=item["handle"],
+                raise ValueError("selected_evidence must identify Evidence")
+            strongest.append(
+                {
+                    "reference": reference,
+                    "significance": "Selected by the Executive as checkpoint evidence.",
+                }
             )
-            if reference["kind"] == "context":
-                context.append({"reference": reference, "purpose": item["why"]})
-            elif reference["kind"] == "evidence":
-                strongest.append({"reference": reference, "significance": item["why"]})
-            else:
-                raise ValueError("material_context must select Context or Evidence")
-        epoch_stopping = tuple(authority.entry.record.document["stopping_conditions"])
+
         checkpoint = prepare_continuation_checkpoint(
             self._store,
             cas=self._cas,
             authority=authority,
             strategy={
                 "reference": strategy_reference,
-                "rationale": semantic_input["strategy_and_rationale"],
+                "rationale": semantic_input["strategy"],
             },
-            rejected_alternatives=tuple(
-                {
-                    "kind": "unmaterialized_alternative",
-                    "description": item,
-                    "reason": "Rejected by the coordinating Executive in this checkpoint.",
-                }
-                for item in semantic_input["rejected_alternatives"]
-            ),
+            rejected_alternatives=(),
             branches=tuple(
                 {
                     "reference": prepare_checkpoint_reference(
@@ -1789,30 +1755,27 @@ class MissionInterface:
                         revision=int(branch["revision"]),
                     ),
                     "posture": str(branch["lifecycle"]),
-                    "rationale": branch_rationale or "Current Strategy branch.",
+                    "rationale": "Current Strategy branch.",
                 }
                 for branch in branches
             ),
             strongest_evidence=tuple(strongest),
             objections=(),
-            failed_mechanisms=tuple(
-                {"description": item, "reason": "failed", "reference": None}
-                for item in semantic_input["failed_mechanisms"]
-            ),
+            failed_mechanisms=(),
             proof_obligations=tuple(
                 {"obligation": item, "status": "open", "reference": None}
                 for item in semantic_input["open_questions"]
             ),
             candidates_and_holds=(),
-            context_and_provenance=tuple(context),
-            resource_posture={"executive_statement": semantic_input["resource_posture"]},
-            stopping_conditions=epoch_stopping,
-            next_reassessment={"question": semantic_input["next_reassessment"]},
-            unresolved_risks=tuple(
-                f"Objection: {item}" for item in semantic_input["objections"]
+            context_and_provenance=(),
+            resource_posture={"executive_statement": "Within the active Executive Epoch limits."},
+            stopping_conditions=tuple(
+                authority.entry.record.document["stopping_conditions"]
             ),
+            next_reassessment={"question": semantic_input["next_reassessment"]},
+            unresolved_risks=(),
             invalidation_conditions=(
-                "Reassess if the recorded frontier or cited material changes.",
+                "Reassess when the frontier, Strategy, or selected evidence materially changes.",
             ),
             terminal_fact={
                 "status": "checkpointed",
@@ -1837,99 +1800,23 @@ class MissionInterface:
         return _semantic_result(
             CHECKPOINT,
             result={
-                "record_handle": self._result_handle(
-                    "evidence",
-                    committed.entry.evidence_id,
-                    committed.entry.evidence_revision,
-                    committed.entry.evidence_payload_digest,
+                "record_id": self._record_id(
+                    "evidence", committed.entry.evidence_id
                 ),
                 "revision": committed.entry.evidence_revision,
                 "semantic_summary": str(semantic_input["frontier"]),
             },
         )
-
     def reconstruct(self) -> Mapping[str, Any]:
-        projection = deep_thaw(
-            reconstruct_mission_frontier(
-                self._store,
-                cas=self._cas,
-                mission_id=self._mission_id,
+        return _lean_reconstruction_value(
+            deep_thaw(
+                reconstruct_mission_frontier(
+                    self._store,
+                    cas=self._cas,
+                    mission_id=self._mission_id,
+                )
             )
         )
-        failed_interval = projection["failed_epoch_interval"]
-        if failed_interval is not None:
-            reference = failed_interval["reference"]
-            entry = read_continuity_entry(
-                self._store,
-                cas=self._cas,
-                mission_id=self._mission_id,
-                revision=int(reference["revision"]),
-            )
-            if (
-                entry.entry_kind != "failed_executive_epoch"
-                or entry.evidence_id != reference["identity"]
-                or entry.evidence_revision != int(reference["revision"])
-                or entry.document_sha256 != reference["digest_sha256"]
-                or deep_thaw(entry.record.document) != failed_interval["document"]
-            ):
-                raise WorkspaceIntegrityError(
-                    "reconstructed failed interval handle differs from durable continuity history"
-                )
-            failed_interval["record_handle"] = self._result_handle(
-                "evidence",
-                entry.evidence_id,
-                entry.evidence_revision,
-                entry.evidence_payload_digest,
-            )
-
-        checkpoint = projection["current_checkpoint"]
-        if checkpoint is None and failed_interval is None:
-            return projection
-
-        if checkpoint is not None:
-            reference = checkpoint["reference"]
-            entry = read_continuity_entry(
-                self._store,
-                cas=self._cas,
-                mission_id=self._mission_id,
-                revision=int(reference["revision"]),
-            )
-            if (
-                entry.entry_kind != "continuation_checkpoint"
-                or entry.evidence_id != reference["identity"]
-                or entry.document_sha256 != reference["digest_sha256"]
-                or deep_thaw(entry.record.document) != checkpoint["document"]
-            ):
-                raise WorkspaceIntegrityError(
-                    "reconstructed checkpoint handle differs from durable continuity history"
-                )
-            checkpoint["record_handle"] = self._result_handle(
-                "evidence",
-                entry.evidence_id,
-                entry.evidence_revision,
-                entry.evidence_payload_digest,
-            )
-
-        snapshot = self._snapshot()
-        store_binding = projection["store_binding"]
-        if (
-            snapshot.project_commit != store_binding["project_commit"]
-            or snapshot.root_digest != store_binding["root_digest"]
-            or snapshot.canonical_authority_digest
-            != store_binding["canonical_authority_digest"]
-        ):
-            raise StaleCommandError(
-                "Mission state changed while projecting its checkpoint handle"
-            )
-        body = {
-            key: value
-            for key, value in projection.items()
-            if key != "projection_sha256"
-        }
-        projection["projection_sha256"] = hashlib.sha256(
-            canonical_json_bytes(body)
-        ).hexdigest()
-        return projection
 
     def open_executive_epoch_from_owner(
         self, binding: Mapping[str, Any]
@@ -1937,33 +1824,19 @@ class MissionInterface:
         """Open one host-bound epoch from one validated owner binding."""
 
         keys = {
-            "qualificationId",
             "role",
             "rootThreadId",
-            "rootTurnId",
             "objective",
             "tokenBudget",
             "wallClockMs",
             "maxConcurrentSubagents",
             "workspaceRoot",
             "openingDisposition",
-            "predecessorCheckpointHandle",
-            "predecessorTranscriptSupplied",
-            "predecessorWorkspaceSupplied",
         }
         if not isinstance(binding, Mapping) or set(binding) != keys:
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
                 "open_executive_epoch owner binding has the wrong closed shape.",
-            )
-        if (
-            binding["predecessorTranscriptSupplied"] is not False
-            or binding["predecessorWorkspaceSupplied"] is not False
-            or binding["rootTurnId"] is not None
-        ):
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "Gate A open requires no predecessor transcript/workspace and no pre-open turn id.",
             )
         role = _require_text(binding["role"], "role")
         if role not in {"predecessor", "fresh_successor"}:
@@ -2022,15 +1895,15 @@ class MissionInterface:
             ),
         }
         expected_validation = (
-            "Executive-authored Strategy, Context judgment, and interpretation remain semantically causal.",
-            "Exact native assignment/output material is preserved before interpretation.",
-            "A real continuation checkpoint closes a successful epoch.",
+            "Advance the mathematical frontier or identify the precise obstruction.",
+            "Preserve readable child output used in the Executive judgment.",
+            "Close with a concise, truthful frontier checkpoint.",
         )
         expected_stopping = (
             "Stop after a truthful checkpoint or a Goal-local failure terminal.",
         )
         epoch_id = (
-            f"{binding['qualificationId']}:{role}:"
+            f"{self._mission_id}:{role}:"
             + hashlib.sha256(str(binding["rootThreadId"]).encode("utf-8")).hexdigest()[:16]
         )
         snapshot = self._snapshot()
@@ -2048,17 +1921,6 @@ class MissionInterface:
             and current.executive_epoch_id == epoch_id
         ):
             document = current.record.document
-            predecessor = document["predecessor_checkpoint"]
-            recorded_predecessor_handle = (
-                None
-                if predecessor is None
-                else self._result_handle(
-                    "evidence",
-                    str(predecessor["evidence_id"]),
-                    int(predecessor["evidence_revision"]),
-                    str(predecessor["evidence_payload_digest"]),
-                )
-            )
             if (
                 document["goal_thread_id"] != binding["rootThreadId"]
                 or document["objective"] != binding["objective"]
@@ -2068,41 +1930,16 @@ class MissionInterface:
                 or tuple(document["validation_criteria"]) != expected_validation
                 or tuple(document["stopping_conditions"]) != expected_stopping
                 or document["opening_disposition"] != opening
-                or binding["predecessorCheckpointHandle"]
-                != recorded_predecessor_handle
             ):
                 raise StaleCommandError(
                     "host epoch-open replay differs from the durable Executive Epoch"
                 )
             return {
-                "executive_epoch_handle": self._result_handle(
-                    "evidence",
-                    current.evidence_id,
-                    current.evidence_revision,
-                    current.evidence_payload_digest,
-                ),
                 "executive_epoch_id": epoch_id,
                 "opening_disposition": opening,
                 "replayed": True,
                 "canonical_effect": "none",
             }
-        predecessor_handle = binding["predecessorCheckpointHandle"]
-        if current is None:
-            if predecessor_handle is not None:
-                raise StaleCommandError(
-                    "initial Executive Epoch cannot name a predecessor checkpoint"
-                )
-        else:
-            expected_predecessor_handle = self._result_handle(
-                "evidence",
-                current.evidence_id,
-                current.evidence_revision,
-                current.evidence_payload_digest,
-            )
-            if predecessor_handle != expected_predecessor_handle:
-                raise StaleCommandError(
-                    "host predecessor handle differs from durable continuity head"
-                )
         if (role == "predecessor") != (current is None):
             raise StaleCommandError("executive role does not match current continuity state")
         record = prepare_executive_epoch_record(
@@ -2131,12 +1968,6 @@ class MissionInterface:
             actor=_ACTOR,
         )
         return {
-            "executive_epoch_handle": self._result_handle(
-                "evidence",
-                committed.entry.evidence_id,
-                committed.entry.evidence_revision,
-                committed.entry.evidence_payload_digest,
-            ),
             "executive_epoch_id": epoch_id,
             "opening_disposition": opening,
             "replayed": False,
@@ -2146,56 +1977,42 @@ class MissionInterface:
     def capture_native_material_observation(
         self, observation: Mapping[str, Any]
     ) -> Mapping[str, Any]:
-        """Durably preserve one exact R5 observation before returning custody."""
+        """Durably preserve one readable child output."""
 
         keys = {
             "observationId",
             "materialKind",
             "content",
             "rootThreadId",
-            "parentThreadId",
             "childThreadId",
-            "depth",
-            "rootTurnId",
-            "sourceThreadId",
-            "sourceTurnId",
-            "sourceCallId",
-            "sourceTool",
-            "observedAtEventOrdinal",
-            "completedAt",
-            "provider",
-            "model",
-            "reasoningEffort",
         }
         if not isinstance(observation, Mapping) or set(observation) != keys:
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
-                "native observation has the wrong closed R5 shape.",
+                "native observation has the wrong input shape.",
             )
         authority = read_current_executive_epoch_authority(
             self._store, cas=self._cas, mission_id=self._mission_id
+        )
+        root_thread_id = _require_text(observation["rootThreadId"], "rootThreadId")
+        if root_thread_id != authority.entry.record.document["goal_thread_id"]:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "native observation root differs from the current Executive Epoch.",
+            )
+        observation_id = _require_text(observation["observationId"], "observationId")
+        child_thread_id = _require_text(
+            observation["childThreadId"], "childThreadId"
         )
         record = prepare_captured_native_material(
             self._store,
             cas=self._cas,
             authority=authority,
-            observation_provenance={
-                "observation_id": observation["observationId"],
+            observation={
+                "observation_id": observation_id,
                 "material_kind": observation["materialKind"],
-                "root_thread_id": observation["rootThreadId"],
-                "parent_thread_id": observation["parentThreadId"],
-                "child_thread_id": observation["childThreadId"],
-                "delegation_depth": observation["depth"],
-                "root_turn_id": observation["rootTurnId"],
-                "source_thread_id": observation["sourceThreadId"],
-                "source_turn_id": observation["sourceTurnId"],
-                "source_call_id": observation["sourceCallId"],
-                "source_tool": observation["sourceTool"],
-                "observed_at_event_ordinal": observation["observedAtEventOrdinal"],
-                "completed_at": observation["completedAt"],
-                "provider": observation["provider"],
-                "model": observation["model"],
-                "reasoning_effort": observation["reasoningEffort"],
+                "root_thread_id": root_thread_id,
+                "child_thread_id": child_thread_id,
             },
             content_bytes=_require_text(observation["content"], "content").encode("utf-8"),
         )
@@ -2208,12 +2025,7 @@ class MissionInterface:
             actor=_ACTOR,
         )
         return {
-            "material_handle": self._result_handle(
-                "evidence",
-                committed.evidence_id,
-                committed.evidence_revision,
-                committed.evidence_payload_digest,
-            ),
+            "material_id": self._record_id("evidence", committed.evidence_id),
             "revision": committed.evidence_revision,
             "custody_status": "store_cas_verified",
             "canonical_effect": "none",
@@ -2224,12 +2036,12 @@ class MissionInterface:
     ) -> Mapping[str, Any]:
         if (
             not isinstance(context, Mapping)
-            or set(context) != {"threadId", "turnId", "reason", "containmentScope"}
+            or set(context) != {"threadId", "reason", "containmentScope"}
             or context["containmentScope"] != "goal_local"
         ):
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
-                "Goal termination requires the exact Goal-local R5 context.",
+                "Goal termination requires a Goal-local failure context.",
             )
         return {
             "status": "goal_local_containment_observed",
@@ -2290,11 +2102,8 @@ class MissionInterface:
             actor=_ACTOR,
         )
         return {
-            "failed_epoch_handle": self._result_handle(
-                "evidence",
-                committed.entry.evidence_id,
-                committed.entry.evidence_revision,
-                committed.entry.evidence_payload_digest,
+            "failed_epoch_id": self._record_id(
+                "evidence", committed.entry.evidence_id
             ),
             "terminal_scope": "executive_epoch_local",
             "canonical_effect": "none",
@@ -2303,14 +2112,14 @@ class MissionInterface:
     def fence_mission_from_owner(self, context: Mapping[str, Any]) -> Mapping[str, Any]:
         if (
             not isinstance(context, Mapping)
-            or set(context) != {"threadId", "turnId", "reason", "containmentScope"}
+            or set(context) != {"threadId", "reason", "containmentScope"}
             or context["containmentScope"] != "mission_fence"
             or context["reason"]
             not in {"shared_authority_loss", "unknown_effect", "mission_consistency_failure"}
         ):
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
-                "Mission fence requires one exact shared/unknown-effect R5 context.",
+                "Mission fence requires a shared or unknown-effect failure context.",
             )
         effective_at = self._clock().astimezone(timezone.utc).isoformat().replace(
             "+00:00", "Z"
@@ -2373,522 +2182,6 @@ class MissionInterface:
             "status": "mission_fenced",
             "outcome": outcome.to_mapping(),
             "canonical_effect": "none",
-        }
-
-    def build_semantic_review_manifest_from_owner(
-        self, payload: Mapping[str, Any]
-    ) -> Mapping[str, Any]:
-        """Validate one runner candidate graph and render exact durable semantics.
-
-        The runner proposes only identities and causal edges it observed.  This
-        owner reopens every referenced record from Store/CAS, verifies the
-        native capture/interpretation and continuity relationships, and emits
-        readable material.  It never classifies a child as constructive or
-        hostile; that semantic judgment belongs to the fresh reviewer.
-        """
-
-        if not isinstance(payload, Mapping) or set(payload) != {
-            "qualificationId",
-            "candidateCausalGraph",
-        }:
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "semantic review manifest request has the wrong closed shape.",
-            )
-        qualification_id = _require_text(
-            payload["qualificationId"], "qualificationId"
-        )
-        graph = payload["candidateCausalGraph"]
-        if not isinstance(graph, Mapping) or set(graph) != {
-            "schema_version",
-            "qualification_id",
-            "predecessor",
-            "successor",
-        }:
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "candidate causal graph has the wrong closed shape.",
-            )
-        if (
-            graph["schema_version"] != GATE_A_CAUSAL_GRAPH_SCHEMA_VERSION
-            or graph["qualification_id"] != qualification_id
-        ):
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "candidate causal graph identity is invalid.",
-            )
-        predecessor = graph["predecessor"]
-        successor = graph["successor"]
-        predecessor_keys = {
-            "epoch_handle",
-            "strategy_handles",
-            "context_judgment_handles",
-            "investigations",
-            "interpretation_handles",
-            "decision_edges",
-            "checkpoint_handle",
-        }
-        successor_keys = {
-            "epoch_handle",
-            "predecessor_checkpoint_handle",
-            "predecessor_transcript_supplied",
-            "predecessor_workspace_supplied",
-            "disposition",
-            "disposition_handle",
-        }
-        if (
-            not isinstance(predecessor, Mapping)
-            or set(predecessor) != predecessor_keys
-            or not isinstance(successor, Mapping)
-            or set(successor) != successor_keys
-        ):
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "candidate predecessor or successor has the wrong closed shape.",
-            )
-        if (
-            successor["predecessor_transcript_supplied"] is not False
-            or successor["predecessor_workspace_supplied"] is not False
-        ):
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "successor causal graph admits predecessor transcript or workspace.",
-            )
-        if successor["predecessor_checkpoint_handle"] != predecessor[
-            "checkpoint_handle"
-        ] or successor["disposition"] not in {"adopt", "revise", "stop"}:
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "successor causal graph is not bound to a valid predecessor disposition.",
-            )
-
-        semantic_items: dict[str, Mapping[str, Any]] = {}
-
-        def add_item(
-            handle: Any,
-            *,
-            expected_kind: str | None,
-            title: str,
-            readable: Any,
-            author_role: str,
-        ) -> Mapping[str, Any]:
-            selected = _require_text(handle, "semantic material handle")
-            reference = deep_thaw(parse_native_context_handle(selected))
-            if expected_kind is not None and reference["kind"] != expected_kind:
-                raise ValueError(
-                    f"semantic material {selected!r} has kind {reference['kind']!r}, "
-                    f"not {expected_kind!r}"
-                )
-            content = (
-                readable
-                if isinstance(readable, str)
-                else canonical_json_bytes(readable).decode("utf-8")
-            )
-            row = {
-                "handle": selected,
-                "kind": str(reference["kind"]),
-                "title": title,
-                "readable_content": content,
-                "author_role": author_role,
-            }
-            current = semantic_items.get(selected)
-            if current is not None and current != row:
-                raise ValueError("one semantic handle resolved to conflicting material")
-            semantic_items[selected] = row
-            return reference
-
-        def continuity(handle: Any, *, expected_entry_kind: str, role: str) -> Any:
-            selected = _require_text(handle, f"{role} continuity handle")
-            reference = deep_thaw(parse_native_context_handle(selected))
-            if reference["kind"] != "evidence":
-                raise ValueError(f"{role} continuity handle is not Evidence")
-            entry = read_continuity_entry(
-                self._store,
-                cas=self._cas,
-                mission_id=self._mission_id,
-                revision=int(reference["revision"]),
-            )
-            if (
-                entry.entry_kind != expected_entry_kind
-                or entry.evidence_id != reference["identity"]
-                or entry.evidence_payload_digest != reference["payload_sha256"]
-            ):
-                raise ValueError(f"{role} continuity handle differs from Store/CAS")
-            add_item(
-                selected,
-                expected_kind="evidence",
-                title=f"{role.replace('_', ' ').title()} {expected_entry_kind}",
-                readable=deep_thaw(entry.record.document),
-                author_role=role,
-            )
-            return entry
-
-        predecessor_epoch = continuity(
-            predecessor["epoch_handle"],
-            expected_entry_kind="executive_epoch",
-            role="predecessor",
-        )
-        checkpoint = continuity(
-            predecessor["checkpoint_handle"],
-            expected_entry_kind="continuation_checkpoint",
-            role="predecessor",
-        )
-        successor_epoch = continuity(
-            successor["epoch_handle"],
-            expected_entry_kind="executive_epoch",
-            role="fresh_successor",
-        )
-        successor_disposition = continuity(
-            successor["disposition_handle"],
-            expected_entry_kind="continuation_checkpoint",
-            role="fresh_successor",
-        )
-        if (
-            predecessor_epoch.executive_epoch_id
-            == successor_epoch.executive_epoch_id
-            or checkpoint.executive_epoch_id != predecessor_epoch.executive_epoch_id
-            or successor_disposition.executive_epoch_id
-            != successor_epoch.executive_epoch_id
-            or successor_disposition.record.document["terminal_fact"].get("disposition")
-            != successor["disposition"]
-        ):
-            raise ValueError("semantic review continuity roles or disposition are stale")
-        predecessor_thread_id = str(
-            predecessor_epoch.record.document["goal_thread_id"]
-        )
-        predecessor_epoch_id = predecessor_epoch.executive_epoch_id
-        successor_predecessor = successor_epoch.record.document.get(
-            "predecessor_checkpoint"
-        )
-        if (
-            not isinstance(successor_predecessor, Mapping)
-            or successor_predecessor.get("evidence_id") != checkpoint.evidence_id
-            or successor_predecessor.get("evidence_revision")
-            != checkpoint.evidence_revision
-            or successor_predecessor.get("evidence_payload_digest")
-            != checkpoint.evidence_payload_digest
-        ):
-            raise ValueError("successor epoch does not durably bind predecessor checkpoint")
-
-        snapshot = self._snapshot()
-        strategy_by_handle: dict[str, Mapping[str, Any]] = {}
-        for handle in predecessor["strategy_handles"]:
-            reference = deep_thaw(parse_native_context_handle(handle))
-            if reference["kind"] != "strategy":
-                raise ValueError("candidate Strategy handle is not a Strategy")
-            stored = self._store.get_revision(
-                RevisionRef(
-                    TypedWorkspaceId(
-                        IdentityKind.STRATEGY,
-                        str(reference["identity"]),
-                    ),
-                    int(reference["revision"]),
-                )
-            )
-            if (
-                stored is None
-                or stored.payload_digest != reference["payload_sha256"]
-            ):
-                raise ValueError("candidate Strategy handle is absent or stale")
-            strategy_document = deep_thaw(stored.payload)
-            strategy_by_handle[str(handle)] = strategy_document
-            add_item(
-                handle,
-                expected_kind="strategy",
-                title=f"Executive Strategy {reference['identity']} revision {reference['revision']}",
-                readable=strategy_document,
-                author_role="predecessor",
-            )
-        if not strategy_by_handle:
-            raise ValueError("semantic review requires predecessor Strategy material")
-
-        context_by_handle: dict[str, Mapping[str, Any]] = {}
-        for handle in predecessor["context_judgment_handles"]:
-            reference = deep_thaw(parse_native_context_handle(handle))
-            if reference["kind"] != "evidence":
-                raise ValueError("Context judgment handle is not Evidence")
-            persisted = read_native_context_judgment(
-                self._store,
-                cas=self._cas,
-                evidence_id=reference["identity"],
-                revision=int(reference["revision"]),
-            )
-            if persisted.evidence_payload_digest != reference["payload_sha256"]:
-                raise ValueError("Context judgment handle differs from Store/CAS")
-            context_by_handle[str(handle)] = deep_thaw(persisted.judgment.document)
-            add_item(
-                handle,
-                expected_kind="evidence",
-                title="Executive Context judgment",
-                readable=persisted.judgment.document,
-                author_role="predecessor",
-            )
-        if not context_by_handle:
-            raise ValueError("semantic review requires predecessor Context judgment")
-
-        investigation_rows = []
-        investigation_handles: set[str] = set()
-        output_evidence_ids: set[str] = set()
-        investigations = predecessor["investigations"]
-        if (
-            isinstance(investigations, (str, bytes))
-            or not isinstance(investigations, (list, tuple))
-            or len(investigations) < 2
-        ):
-            raise ValueError("semantic review requires at least two native investigations")
-        for index, investigation in enumerate(investigations):
-            if not isinstance(investigation, Mapping) or set(investigation) != {
-                "child_thread_handle",
-                "assignment_handle",
-                "material_handles",
-            }:
-                raise ValueError(f"investigation {index} has the wrong closed shape")
-            child = _require_text(
-                investigation["child_thread_handle"],
-                f"investigation[{index}].child_thread_handle",
-            )
-            if child in investigation_handles:
-                raise ValueError("native investigations reuse one child thread")
-            investigation_handles.add(child)
-            assignment_reference = deep_thaw(
-                parse_native_context_handle(investigation["assignment_handle"])
-            )
-            assignment = read_native_material_lineage(
-                self._store,
-                cas=self._cas,
-                evidence_id=assignment_reference["identity"],
-            )
-            if (
-                assignment_reference["kind"] != "evidence"
-                or assignment_reference["revision"] != 1
-                or assignment.capture["observed_material_kind"] != "assignment"
-                or assignment.capture["executive_epoch_id"]
-                != predecessor_epoch_id
-                or assignment.capture["observation_provenance"]["child_thread_id"]
-                != child
-                or assignment.capture["observation_provenance"]["root_thread_id"]
-                != predecessor_thread_id
-                or assignment_reference["payload_sha256"]
-                != self._store.read_verified_evidence_revision(
-                    cas=self._cas,
-                    evidence_id=assignment.evidence_id,
-                    revision=1,
-                ).payload_digest
-            ):
-                raise ValueError("native assignment handle differs from captured lineage")
-            add_item(
-                investigation["assignment_handle"],
-                expected_kind="evidence",
-                title=f"Native assignment for child {child}",
-                readable=assignment.content_bytes.decode("utf-8"),
-                author_role="predecessor",
-            )
-            material_handles = investigation["material_handles"]
-            if (
-                isinstance(material_handles, (str, bytes))
-                or not isinstance(material_handles, (list, tuple))
-                or not material_handles
-            ):
-                raise ValueError("native investigation has no material output")
-            normalized_material = []
-            normalized_interpretations = []
-            for handle in material_handles:
-                reference = deep_thaw(parse_native_context_handle(handle))
-                lineage = read_native_material_lineage(
-                    self._store,
-                    cas=self._cas,
-                    evidence_id=reference["identity"],
-                )
-                head = self._store.read_verified_evidence_revision(
-                    cas=self._cas, evidence_id=lineage.evidence_id
-                )
-                capture_revision = self._store.read_verified_evidence_revision(
-                    cas=self._cas,
-                    evidence_id=lineage.evidence_id,
-                    revision=1,
-                )
-                if (
-                    reference["kind"] != "evidence"
-                    or reference["revision"] != 1
-                    or reference["payload_sha256"] != capture_revision.payload_digest
-                    or lineage.capture["observed_material_kind"] != "output"
-                    or lineage.capture["executive_epoch_id"]
-                    != predecessor_epoch_id
-                    or lineage.capture["observation_provenance"]["child_thread_id"]
-                    != child
-                    or lineage.capture["observation_provenance"]["root_thread_id"]
-                    != predecessor_thread_id
-                    or not lineage.interpretations
-                ):
-                    raise ValueError("native output handle lacks one interpreted exact lineage")
-                if any(
-                    item["executive_epoch_id"] != predecessor_epoch_id
-                    for item in lineage.interpretations
-                ):
-                    raise ValueError(
-                        "native interpretation was authored outside the predecessor epoch"
-                    )
-                output_evidence_ids.add(lineage.evidence_id)
-                normalized_material.append(str(handle))
-                add_item(
-                    handle,
-                    expected_kind="evidence",
-                    title=f"Native output from child {child}",
-                    readable=lineage.content_bytes.decode("utf-8"),
-                    author_role="native_subagent",
-                )
-                interpretation_handle = self._result_handle(
-                    "evidence",
-                    lineage.evidence_id,
-                    head.evidence.revision,
-                    head.payload_digest,
-                )
-                normalized_interpretations.append(interpretation_handle)
-                add_item(
-                    interpretation_handle,
-                    expected_kind="evidence",
-                    title=f"Executive interpretation of child {child}",
-                    readable=lineage.interpretations[-1],
-                    author_role="predecessor",
-                )
-            investigation_rows.append(
-                {
-                    "child_thread_handle": child,
-                    "assignment_handle": str(investigation["assignment_handle"]),
-                    "material_handles": normalized_material,
-                    "interpretation_handles": normalized_interpretations,
-                }
-            )
-
-        interpretation_handles = [
-            _require_text(item, "interpretation handle")
-            for item in predecessor["interpretation_handles"]
-        ]
-        if set(interpretation_handles) != {
-            item
-            for investigation in investigation_rows
-            for item in investigation["interpretation_handles"]
-        }:
-            raise ValueError("candidate interpretation handles differ from native lineages")
-        decision_edges = predecessor["decision_edges"]
-        if (
-            isinstance(decision_edges, (str, bytes))
-            or not isinstance(decision_edges, (list, tuple))
-            or not decision_edges
-        ):
-            raise ValueError("semantic review requires a result-to-decision edge")
-        normalized_edges = []
-        for edge in decision_edges:
-            if not isinstance(edge, Mapping) or set(edge) != {
-                "interpretation_handle",
-                "decision_handle",
-            }:
-                raise ValueError("decision edge has the wrong closed shape")
-            interpretation_handle = _require_text(
-                edge["interpretation_handle"], "decision edge interpretation"
-            )
-            decision_handle = _require_text(
-                edge["decision_handle"], "decision edge decision"
-            )
-            if interpretation_handle not in interpretation_handles:
-                raise ValueError("decision edge names an unverified interpretation")
-            if decision_handle in strategy_by_handle:
-                decision_document = strategy_by_handle[decision_handle]
-                basis = decision_document["decision_capsule"].get("evidence_basis", ())
-                if interpretation_handle not in basis:
-                    raise ValueError("Strategy decision does not explicitly cite interpretation")
-            elif decision_handle in {
-                predecessor["checkpoint_handle"],
-                successor["disposition_handle"],
-            }:
-                entry = checkpoint if decision_handle == predecessor[
-                    "checkpoint_handle"
-                ] else successor_disposition
-                interpretation_reference = deep_thaw(
-                    parse_native_context_handle(interpretation_handle)
-                )
-                cited = [
-                    item["reference"]
-                    for item in entry.record.document["strongest_evidence"]
-                ]
-                if not any(
-                    item["kind"] == interpretation_reference["kind"]
-                    and item["identity"] == interpretation_reference["identity"]
-                    and item["revision"] == interpretation_reference["revision"]
-                    and item["digest_sha256"]
-                    == interpretation_reference["payload_sha256"]
-                    for item in cited
-                ):
-                    raise ValueError("checkpoint decision does not explicitly cite interpretation")
-            else:
-                raise ValueError("decision edge names no owner-verified Strategy/checkpoint")
-            normalized_edges.append(
-                {
-                    "interpretation_handle": interpretation_handle,
-                    "decision_handle": decision_handle,
-                }
-            )
-
-        mission = self._require_mission(snapshot)
-        mission_reference = prepare_checkpoint_reference(
-            self._store,
-            cas=self._cas,
-            mission_id=self._mission_id,
-            kind="mission",
-            identity=self._mission_id,
-            revision=int(mission["revision"]),
-        )
-        mission_handle = self._result_handle(
-            "mission",
-            self._mission_id,
-            int(mission["revision"]),
-            str(mission_reference["digest_sha256"]),
-        )
-        canonical = load_canonical_snapshot(_REPO_ROOT)
-        canonical_snapshot = _require_operation_value(
-            canonical, "build_semantic_review_manifest"
-        )
-        if (
-            canonical_snapshot.authority_vector.canonical_state_sha256
-            != snapshot.canonical_state_sha256
-        ):
-            raise StaleCommandError(
-                "repository canonical authority differs from the Mission binding"
-            )
-        project = canonical_snapshot.state.get("project", {})
-        return {
-            "schema_version": GATE_A_SEMANTIC_REVIEW_MANIFEST_SCHEMA_VERSION,
-            "qualification_id": qualification_id,
-            "mission": {
-                "mission_handle": mission_handle,
-                "objective": str(
-                    predecessor_epoch.record.document["objective"]
-                ),
-                "proof_standard": str(
-                    project.get(
-                        "epistemic_rule",
-                        "Only exact independently checkable mathematical evidence may support an RH-facing conclusion.",
-                    )
-                ),
-                "non_goals": list(predecessor_epoch.record.document["non_goals"]),
-            },
-            "semantic_items": [semantic_items[key] for key in sorted(semantic_items)],
-            "predecessor": {
-                "epoch_handle": str(predecessor["epoch_handle"]),
-                "strategy_handles": list(predecessor["strategy_handles"]),
-                "context_judgment_handles": list(
-                    predecessor["context_judgment_handles"]
-                ),
-                "investigations": investigation_rows,
-                "decision_edges": normalized_edges,
-                "checkpoint_handle": str(predecessor["checkpoint_handle"]),
-            },
-            "successor": deep_thaw(successor),
-            "nonclaims": [
-                "This qualification manifest does not establish RH.",
-                "Deterministic validation does not judge mathematical usefulness.",
-                "Native child roles remain for the fresh semantic reviewer to judge.",
-            ],
         }
 
 __all__ = [

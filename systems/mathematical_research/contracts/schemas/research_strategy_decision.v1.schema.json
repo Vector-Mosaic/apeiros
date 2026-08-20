@@ -108,7 +108,7 @@
     "decisionCapsule": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["decision_class", "attention_transition", "selected_action", "selected_ready_unit", "exact_no_unit_reason", "concise_rationale", "evidence_basis", "branch_fingerprint_sha256", "eligibility_frontier", "successor_mapping"],
+      "required": ["decision_class", "attention_transition", "selected_action", "selected_ready_unit", "exact_no_unit_reason", "concise_rationale", "evidence_basis", "eligibility_frontier", "successor_mapping"],
       "properties": {
         "decision_class": {"enum": ["ordinary_continuation", "no_unit", "validation", "rebalance", "contested", "cursor_change"]},
         "attention_transition": {"enum": ["continue", "pause", "revive", "supersede", "unchanged"]},
@@ -123,7 +123,6 @@
           "minItems": 1,
           "items": {"$ref": "#/$defs/nonEmptyString"}
         },
-        "branch_fingerprint_sha256": {"$ref": "#/$defs/sha256"},
         "eligibility_frontier": {
           "type": "array",
           "items": {"$ref": "#/$defs/eligibilityItem"}

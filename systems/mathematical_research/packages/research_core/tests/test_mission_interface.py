@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import base64
-import hashlib
-import json
 import os
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -20,13 +17,14 @@ for value in (PACKAGE_ROOT, Path(__file__).resolve().parent):
         sys.path.insert(0, str(value))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
-from research_core.context_catalog import parse_native_context_handle  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
-from research_core.json_support import canonical_json_bytes  # noqa: E402
+from research_core.json_support import (  # noqa: E402
+    canonical_json_bytes,
+    loads_strict_json_object,
+)
 from research_core.mission_executive import (  # noqa: E402
     commit_executive_epoch,
     prepare_executive_epoch_record,
-    read_continuity_entry,
 )
 from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
@@ -39,6 +37,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     ORIENT,
     RECORD_CONTEXT,
     RECORD_STRATEGY,
+    RETRIEVE,
 )
 from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.workspace_paths import (  # noqa: E402
@@ -161,10 +160,6 @@ class MissionInterfaceTests(unittest.TestCase):
             "operation": RECORD_CONTEXT,
             "input": {
                 "subject": "Test one exact RH-facing Context judgment.",
-                "material": [],
-                "known_material_omissions": [],
-                "dependencies": [],
-                "independence": None,
             },
         }
 
@@ -215,19 +210,14 @@ class MissionInterfaceTests(unittest.TestCase):
 
     def _host_predecessor_binding(self) -> dict[str, object]:
         return {
-            "qualificationId": "rh-autonomous-successor-choice-test",
             "role": "predecessor",
             "openingDisposition": "initial",
             "rootThreadId": "thread.successor-choice.predecessor",
-            "rootTurnId": None,
             "objective": "Produce one exact predecessor frontier.",
             "tokenBudget": 10_000,
             "wallClockMs": 3_600_000,
             "maxConcurrentSubagents": 2,
             "workspaceRoot": str(self.store.paths.root),
-            "predecessorCheckpointHandle": None,
-            "predecessorTranscriptSupplied": False,
-            "predecessorWorkspaceSupplied": False,
         }
 
     def _checkpoint_host_predecessor(self) -> str:
@@ -239,37 +229,24 @@ class MissionInterfaceTests(unittest.TestCase):
             {
                 "disposition": "continue",
                 "frontier": "The predecessor frontier is ready for independent review.",
-                "strategy_and_rationale": "Preserve the current bounded Strategy for successor judgment.",
-                "rejected_alternatives": [],
-                "live_and_dormant_branches": ["The current Branch remains live."],
-                "strongest_evidence": [],
-                "objections": [],
-                "failed_mechanisms": [],
+                "strategy": "Preserve the current bounded Strategy for successor judgment.",
+                "selected_evidence": [],
                 "open_questions": ["Should the successor adopt, revise, or stop?"],
-                "material_context": [],
-                "resource_posture": "Within the bounded test allocation.",
                 "next_reassessment": "At fresh-successor reconstruction.",
             },
         )
-        return str(checkpoint["record_handle"])
+        return str(checkpoint["record_id"])
 
-    def _host_successor_binding(
-        self, disposition: str, predecessor_checkpoint_handle: str
-    ) -> dict[str, object]:
+    def _host_successor_binding(self, disposition: str) -> dict[str, object]:
         return {
-            "qualificationId": "rh-autonomous-successor-choice-test",
             "role": "fresh_successor",
             "openingDisposition": disposition,
             "rootThreadId": "thread.successor-choice.fresh",
-            "rootTurnId": None,
             "objective": "Independently disposition the exact predecessor frontier.",
             "tokenBudget": 5_000,
             "wallClockMs": 1_800_000,
             "maxConcurrentSubagents": 1,
             "workspaceRoot": str(self.store.paths.root),
-            "predecessorCheckpointHandle": predecessor_checkpoint_handle,
-            "predecessorTranscriptSupplied": False,
-            "predecessorWorkspaceSupplied": False,
         }
 
     def test_open_authenticates_exact_project_and_mission(self) -> None:
@@ -305,9 +282,12 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertEqual(status["store_integrity"]["status"], "verified")
         self.assertEqual(
             status["codex_process_liveness"],
-            "external_not_integrated_gate_a",
+            "owned_by_mission_host",
         )
         self.assertEqual(epoch["state"], "not_opened")
+        projection_text = canonical_json_bytes(projection).decode("utf-8")
+        self.assertNotIn("_sha256", projection_text)
+        self.assertNotIn("_digest", projection_text)
 
     def test_live_authorization_boundary_is_host_clocked_and_reads_remain_available(self) -> None:
         expiry = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -333,12 +313,6 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertFalse(status["authorization_runtime"]["valid_now"])
         self.assertEqual(at_expiry.current_epoch()["state"], "not_opened")
         self.assertEqual(
-            at_expiry.checkpoint_reference(
-                kind="strategy", identity="strategy.theta.1"
-            )["reference"]["kind"],
-            "strategy",
-        )
-        self.assertEqual(
             at_expiry.reconstruct()["mission"]["payload"]["mission_id"],
             "mission.1",
         )
@@ -357,19 +331,14 @@ class MissionInterfaceTests(unittest.TestCase):
         with self.assertRaises(MissionInterfaceError) as raised:
             interface.open_executive_epoch_from_owner(
                 {
-                    "qualificationId": "rh-gate-a-expiry-race-test",
                     "role": "predecessor",
                     "openingDisposition": "initial",
                     "rootThreadId": "thread.expiry.race",
-                    "rootTurnId": None,
                     "objective": "Prove expiry cannot race epoch creation.",
                     "tokenBudget": 1_000,
                     "wallClockMs": 60_000,
                     "maxConcurrentSubagents": 1,
                     "workspaceRoot": str(self.store.paths.root),
-                    "predecessorCheckpointHandle": None,
-                    "predecessorTranscriptSupplied": False,
-                    "predecessorWorkspaceSupplied": False,
                 }
             )
         self.assertEqual(raised.exception.code, "mission_authorization_expired")
@@ -395,17 +364,20 @@ class MissionInterfaceTests(unittest.TestCase):
             epoch["entry"]["executive_epoch_id"],
             "epoch.interface.1",
         )
-        self.assertEqual(
-            self.interface.expected_state()["executive_epoch_authority_sha256"],
-            epoch["authority_sha256"],
-        )
+        self.assertNotIn("root_digest", self.interface.expected_state())
+        self.assertNotIn("canonical_authority_digest", self.interface.expected_state())
+        self.assertNotIn("executive_epoch_authority_sha256", self.interface.expected_state())
+        self.assertNotIn("authority_sha256", epoch)
 
         evidence = self.interface.read_evidence(
             epoch["entry"]["evidence_id"],
             epoch["entry"]["evidence_revision"],
         )
         raw = base64.b64decode(evidence["blobs"][0]["content_base64"])
-        self.assertEqual(raw, canonical_json_bytes(epoch["entry"]["document"]))
+        raw_document = loads_strict_json_object(raw)
+        self.assertEqual(raw_document["objective"], epoch["entry"]["document"]["objective"])
+        self.assertIn("store_preconditions", raw_document)
+        self.assertNotIn("store_preconditions", epoch["entry"]["document"])
         self.assertEqual(evidence["evidence"]["subtype"], "executive_continuity")
         self.assertEqual(evidence["canonical_effect"], "none")
 
@@ -418,9 +390,39 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertEqual(preview["canonical_effect"], "none")
         self.assertEqual(metadata_before, dict(self.store.read_metadata()))
 
+    def test_goal_stop_and_mission_fence_use_the_lean_thread_context(self) -> None:
+        stopped = self.interface.terminate_goal_from_owner(
+            {
+                "threadId": "thread.goal.1",
+                "reason": "boundary_failure",
+                "containmentScope": "goal_local",
+            }
+        )
+        self.assertEqual(stopped["status"], "goal_local_containment_observed")
+        self.assertEqual(stopped["thread_id"], "thread.goal.1")
+
+        fenced = self.interface.fence_mission_from_owner(
+            {
+                "threadId": "thread.goal.1",
+                "reason": "shared_authority_loss",
+                "containmentScope": "mission_fence",
+            }
+        )
+        self.assertEqual(fenced["status"], "mission_fenced")
+
+        with self.assertRaises(MissionInterfaceError):
+            self.interface.terminate_goal_from_owner(
+                {
+                    "threadId": "thread.goal.1",
+                    "turnId": "turn.obsolete",
+                    "reason": "boundary_failure",
+                    "containmentScope": "goal_local",
+                }
+            )
+
     def test_semantic_errors_preserve_exact_owner_property_and_scope(self) -> None:
         no_epoch = self.interface.execute_semantic_operation(
-            self._semantic_request(ORIENT, {"focus_question": None})
+            self._semantic_request(ORIENT, {})
         )
         self.assertEqual(no_epoch["error"]["code"], "executive_epoch_unavailable")
         self.assertEqual(no_epoch["error"]["failure_scope"], "goal")
@@ -432,10 +434,7 @@ class MissionInterfaceTests(unittest.TestCase):
                 {
                     "mode": "read",
                     "purpose": "Read one exact selected item.",
-                    "handles": [
-                        "ctxh1/evidence/evidence.missing/1/"
-                        + ("0" * 64)
-                    ],
+                    "ids": ["evidence:evidence.missing"],
                 },
             )
         )
@@ -447,18 +446,12 @@ class MissionInterfaceTests(unittest.TestCase):
             self._semantic_request(
                 INTERPRET_MATERIAL,
                 {
-                    "captured_material_handles": [
-                        "ctxh1/evidence/evidence.first/1/" + ("1" * 64),
-                        "ctxh1/evidence/evidence.second/1/" + ("2" * 64),
-                    ],
-                    "subject": "This request must fail before either lineage changes.",
-                    "scope": "Two unrelated Evidence lineages.",
+                    "captured_material_id": "evidence:evidence.first",
+                    "unexpected_second_material_id": "evidence:evidence.second",
+                    "interpretation": "This request must fail before either lineage changes.",
                     "strength": "heuristic",
                     "limitations": [],
-                    "non_inferences": [],
-                    "dependencies": [],
-                    "mission_significance": "No semantic effect is permitted.",
-                    "resulting_decision": None,
+                    "significance": "No semantic effect is permitted.",
                 },
             )
         )
@@ -471,12 +464,75 @@ class MissionInterfaceTests(unittest.TestCase):
 
         expired = self._interface_at(datetime(2026, 12, 1, tzinfo=timezone.utc))
         expired_result = expired.execute_semantic_operation(
-            self._semantic_request(ORIENT, {"focus_question": None})
+            self._semantic_request(ORIENT, {})
         )
         self.assertEqual(
             expired_result["error"]["code"], "mission_authorization_expired"
         )
         self.assertEqual(expired_result["error"]["failure_scope"], "operation")
+
+    def test_orient_and_retrieve_project_only_readable_research_content(self) -> None:
+        self._open_epoch_directly()
+        oriented = self._execute_semantic(ORIENT, {})
+        self.assertTrue(oriented["panorama"])
+        forbidden = (
+            "ctxh1",
+            "_sha256",
+            "provenance",
+            "closure",
+            '"owner"',
+            '"lifecycle"',
+            '"effective"',
+            '"authorization_runtime"',
+        )
+        for item in oriented["panorama"]:
+            content = str(item["readable_content"]).casefold()
+            self.assertTrue(content)
+            for token in forbidden:
+                self.assertNotIn(token, content)
+
+        readable_ids = [
+            item["id"]
+            for item in oriented["panorama"]
+            if str(item["id"]).partition(":")[0]
+            in {"branch", "context", "evidence", "strategy"}
+        ]
+        self.assertTrue(readable_ids)
+        retrieved = self._execute_semantic(
+            RETRIEVE,
+            {
+                "mode": "read",
+                "purpose": "Read one exact current research item.",
+                "ids": [readable_ids[0]],
+            },
+        )
+        self.assertEqual(len(retrieved["items"]), 1)
+        content = str(retrieved["items"][0]["readable_content"]).casefold()
+        for token in forbidden:
+            self.assertNotIn(token, content)
+
+    def test_record_context_defaults_optional_assurance_fields(self) -> None:
+        self._open_epoch_directly()
+        oriented = self._execute_semantic(ORIENT, {})
+        selected = next(
+            item["id"]
+            for item in oriented["panorama"]
+            if str(item["id"]).partition(":")[0]
+            in {"branch", "context", "evidence", "strategy"}
+        )
+        recorded = self._execute_semantic(
+            RECORD_CONTEXT,
+            {
+                "subject": "The selected material is relevant to the active branch.",
+                "material": [
+                    {
+                        "id": selected,
+                        "why": "It is the exact current material being judged.",
+                    }
+                ],
+            },
+        )
+        self.assertTrue(str(recorded["record_id"]).startswith("evidence:"))
 
     def test_systemic_owner_integrity_failure_is_operation_unavailable(self) -> None:
         self._open_epoch_directly()
@@ -486,7 +542,7 @@ class MissionInterfaceTests(unittest.TestCase):
             side_effect=WorkspaceIntegrityError("simulated systemic Store/CAS corruption"),
         ):
             result = self.interface.execute_semantic_operation(
-                self._semantic_request(ORIENT, {"focus_question": None})
+                self._semantic_request(ORIENT, {})
             )
         self.assertEqual(result["status"], "unavailable")
         self.assertEqual(result["error"]["code"], "mission_operation_unavailable")
@@ -497,19 +553,14 @@ class MissionInterfaceTests(unittest.TestCase):
 
     def test_host_epoch_open_replays_exactly_after_lost_response(self) -> None:
         binding = {
-            "qualificationId": "rh-gate-a-open-replay-test",
             "role": "predecessor",
             "openingDisposition": "initial",
             "rootThreadId": "thread.open.replay",
-            "rootTurnId": None,
             "objective": "Open one exact disposable Executive Epoch.",
             "tokenBudget": 10_000,
             "wallClockMs": 3_600_000,
             "maxConcurrentSubagents": 2,
             "workspaceRoot": str(self.store.paths.root),
-            "predecessorCheckpointHandle": None,
-            "predecessorTranscriptSupplied": False,
-            "predecessorWorkspaceSupplied": False,
         }
         first = self.interface.open_executive_epoch_from_owner(binding)
         commit_after_first = self.store.read_metadata()["current_project_commit"]
@@ -517,7 +568,7 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertFalse(first["replayed"])
         self.assertTrue(replay["replayed"])
         self.assertEqual(
-            replay["executive_epoch_handle"], first["executive_epoch_handle"]
+            replay["executive_epoch_id"], first["executive_epoch_id"]
         )
         self.assertEqual(
             self.store.read_metadata()["current_project_commit"], commit_after_first
@@ -544,9 +595,9 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertEqual(self.interface.current_epoch()["state"], "open")
 
     def test_host_successor_adopt_opens_exact_research_authority(self) -> None:
-        checkpoint_handle = self._checkpoint_host_predecessor()
+        self._checkpoint_host_predecessor()
         opened = self.interface.open_executive_epoch_from_owner(
-            self._host_successor_binding("adopt", checkpoint_handle)
+            self._host_successor_binding("adopt")
         )
 
         current = self.interface.current_epoch()
@@ -555,12 +606,12 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             current["entry"]["document"]["opening_disposition"], "adopt"
         )
-        self.assertIsNotNone(current["authority_sha256"])
+        self.assertNotIn("authority_sha256", current)
 
     def test_host_successor_revise_opens_exact_research_authority(self) -> None:
-        checkpoint_handle = self._checkpoint_host_predecessor()
+        self._checkpoint_host_predecessor()
         opened = self.interface.open_executive_epoch_from_owner(
-            self._host_successor_binding("revise", checkpoint_handle)
+            self._host_successor_binding("revise")
         )
 
         current = self.interface.current_epoch()
@@ -569,12 +620,12 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             current["entry"]["document"]["opening_disposition"], "revise"
         )
-        self.assertIsNotNone(current["authority_sha256"])
+        self.assertNotIn("authority_sha256", current)
 
     def test_host_successor_stop_is_durable_without_research_authority(self) -> None:
-        checkpoint_handle = self._checkpoint_host_predecessor()
+        self._checkpoint_host_predecessor()
         opened = self.interface.open_executive_epoch_from_owner(
-            self._host_successor_binding("stop", checkpoint_handle)
+            self._host_successor_binding("stop")
         )
 
         current = self.interface.current_epoch()
@@ -583,15 +634,15 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             current["entry"]["document"]["opening_disposition"], "stop"
         )
-        self.assertIsNone(current["authority_sha256"])
+        self.assertNotIn("authority_sha256", current)
         rejected = self.interface.execute_semantic_operation(
-            self._semantic_request(ORIENT, {"focus_question": None})
+            self._semantic_request(ORIENT, {})
         )
         self.assertEqual(rejected["error"]["code"], "executive_epoch_unavailable")
 
     def test_host_successor_replay_binds_exact_durable_choice(self) -> None:
-        checkpoint_handle = self._checkpoint_host_predecessor()
-        binding = self._host_successor_binding("adopt", checkpoint_handle)
+        self._checkpoint_host_predecessor()
+        binding = self._host_successor_binding("adopt")
         first = self.interface.open_executive_epoch_from_owner(binding)
         commit_after_first = self.store.read_metadata()["current_project_commit"]
         replay = self.interface.open_executive_epoch_from_owner(binding)
@@ -599,7 +650,7 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertFalse(first["replayed"])
         self.assertTrue(replay["replayed"])
         self.assertEqual(
-            replay["executive_epoch_handle"], first["executive_epoch_handle"]
+            replay["executive_epoch_id"], first["executive_epoch_id"]
         )
         self.assertEqual(replay["opening_disposition"], "adopt")
         self.assertEqual(
@@ -615,18 +666,12 @@ class MissionInterfaceTests(unittest.TestCase):
             commit_after_first,
         )
 
-    def test_checkpoint_reference_and_reconstruction_are_owner_reads(self) -> None:
-        reference = self.interface.checkpoint_reference(
-            kind="strategy",
-            identity="strategy.theta.1",
-        )
-        self.assertEqual(reference["reference"]["kind"], "strategy")
-        self.assertEqual(reference["reference"]["head_role"], "current")
+    def test_reconstruction_is_an_owner_read(self) -> None:
         reconstruction = self.interface.reconstruct()
         self.assertEqual(reconstruction["mission"]["payload"]["mission_id"], "mission.1")
 
-    def test_reconstruction_round_trips_exact_checkpoint_handle_without_writing(self) -> None:
-        checkpoint_handle = self._checkpoint_host_predecessor()
+    def test_reconstruction_round_trips_checkpoint_identity_without_writing(self) -> None:
+        checkpoint_id = self._checkpoint_host_predecessor()
         metadata_before = dict(self.store.read_metadata())
 
         first = self.interface.reconstruct()
@@ -637,36 +682,24 @@ class MissionInterfaceTests(unittest.TestCase):
         )
         second = reopened.reconstruct()
 
-        self.assertEqual(
-            first["current_checkpoint"]["record_handle"],
-            checkpoint_handle,
-        )
-        self.assertEqual(
-            second["current_checkpoint"]["record_handle"],
-            checkpoint_handle,
-        )
+        first_reference = first["current_checkpoint"]["reference"]
+        second_reference = second["current_checkpoint"]["reference"]
+        self.assertEqual(checkpoint_id, first_reference["id"])
+        self.assertEqual(checkpoint_id, second_reference["id"])
+        self.assertNotIn("record_handle", first["current_checkpoint"])
+        self.assertNotIn("projection_sha256", first)
         self.assertEqual(canonical_json_bytes(first), canonical_json_bytes(second))
-        body = {
-            key: value
-            for key, value in first.items()
-            if key != "projection_sha256"
-        }
-        self.assertEqual(
-            first["projection_sha256"],
-            hashlib.sha256(canonical_json_bytes(body)).hexdigest(),
-        )
         self.assertEqual(dict(self.store.read_metadata()), metadata_before)
 
-    def test_reconstruction_round_trips_exact_failed_epoch_handle_without_writing(
+    def test_reconstruction_reads_failed_epoch_without_projecting_recovery_handle(
         self,
     ) -> None:
         self.interface.open_executive_epoch_from_owner(
             self._host_predecessor_binding()
         )
-        failed = self.interface.record_failed_executive_epoch_from_owner(
+        self.interface.record_failed_executive_epoch_from_owner(
             {"reason": "boundary_failure"}
         )
-        failed_epoch_handle = failed["failed_epoch_handle"]
         metadata_before = dict(self.store.read_metadata())
 
         first = self.interface.reconstruct()
@@ -679,442 +712,127 @@ class MissionInterfaceTests(unittest.TestCase):
 
         self.assertIsNone(first["current_checkpoint"])
         failed_interval = first["failed_epoch_interval"]
-        self.assertEqual(failed_interval["record_handle"], failed_epoch_handle)
+        self.assertNotIn("record_handle", failed_interval)
+        self.assertNotIn("projection_sha256", first)
         self.assertEqual(
-            second["failed_epoch_interval"]["record_handle"],
-            failed_epoch_handle,
+            failed_interval["document"]["failure_reason"],
+            "boundary_failure",
         )
         self.assertEqual(canonical_json_bytes(first), canonical_json_bytes(second))
-        parsed_handle = parse_native_context_handle(failed_epoch_handle)
-        self.assertEqual(parsed_handle["kind"], "evidence")
-        self.assertEqual(
-            parsed_handle["identity"], failed_interval["reference"]["identity"]
-        )
-        self.assertEqual(
-            parsed_handle["revision"], failed_interval["reference"]["revision"]
-        )
-        persisted_entry = read_continuity_entry(
-            self.store,
-            cas=self.cas,
-            mission_id="mission.1",
-            revision=int(failed_interval["reference"]["revision"]),
-        )
-        self.assertEqual(
-            parsed_handle["payload_sha256"],
-            persisted_entry.evidence_payload_digest,
-        )
-        self.assertEqual(
-            failed_interval["reference"]["digest_sha256"],
-            hashlib.sha256(
-                canonical_json_bytes(failed_interval["document"])
-            ).hexdigest(),
-        )
-        self.assertNotEqual(
-            parsed_handle["payload_sha256"],
-            failed_interval["reference"]["digest_sha256"],
-        )
-        body = {
-            key: value
-            for key, value in first.items()
-            if key != "projection_sha256"
-        }
-        self.assertEqual(
-            first["projection_sha256"],
-            hashlib.sha256(canonical_json_bytes(body)).hexdigest(),
-        )
         self.assertEqual(dict(self.store.read_metadata()), metadata_before)
 
-    def test_owner_builds_semantic_review_manifest_from_exact_live_lineages(self) -> None:
-        qualification_id = "rh-gate-a-interface-manifest-test"
-        predecessor_thread = "thread.predecessor.manifest"
-        predecessor_binding = {
-            "qualificationId": qualification_id,
-            "role": "predecessor",
-            "openingDisposition": "initial",
+    def test_lean_model_inputs_preserve_research_state_and_owner_continuity(
+        self,
+    ) -> None:
+        predecessor_thread = "thread.predecessor.lean"
+        binding = {
+            **self._host_predecessor_binding(),
             "rootThreadId": predecessor_thread,
-            "rootTurnId": None,
-            "objective": "Test whether two independent RH-facing routes change the research decision.",
-            "tokenBudget": 10_000,
-            "wallClockMs": 3_600_000,
-            "maxConcurrentSubagents": 2,
-            "workspaceRoot": str(self.store.paths.root),
-            "predecessorCheckpointHandle": None,
-            "predecessorTranscriptSupplied": False,
-            "predecessorWorkspaceSupplied": False,
         }
-        predecessor = self.interface.open_executive_epoch_from_owner(
-            predecessor_binding
+        self.interface.open_executive_epoch_from_owner(binding)
+        captured = self.interface.capture_native_material_observation(
+            {
+                "observationId": "observation.lean.output",
+                "materialKind": "output",
+                "content": "The finite identity survives; the limit interchange remains open.",
+                "rootThreadId": predecessor_thread,
+                "childThreadId": "thread.child.constructive",
+            }
         )
-        predecessor_epoch_handle = predecessor["executive_epoch_handle"]
-        replayed_predecessor = self.interface.open_executive_epoch_from_owner(
-            predecessor_binding
+        interpretation_request = {
+            "captured_material_id": captured["material_id"],
+            "interpretation": (
+                "The child established one exact finite identity but did not justify "
+                "the limiting interchange."
+            ),
+            "strength": "exact_finite_identity",
+            "limitations": ["The limit interchange remains unproved."],
+            "significance": "The next useful step is to test the interchange directly.",
+        }
+        interpreted = self._execute_semantic(
+            INTERPRET_MATERIAL, interpretation_request
         )
-        self.assertTrue(replayed_predecessor["replayed"])
+        interpretation_id = interpreted["records"][0]["record_id"]
+        interpreted_replay = self._execute_semantic(
+            INTERPRET_MATERIAL, interpretation_request
+        )
         self.assertEqual(
-            replayed_predecessor["executive_epoch_handle"],
-            predecessor_epoch_handle,
+            interpreted_replay["records"][0]["record_id"],
+            interpretation_id,
         )
-        panorama = self._execute_semantic(ORIENT, {"focus_question": "RH"})
-        strategy_handle = next(
-            item["handle"]
-            for item in panorama["panorama"]
-            if item["kind"] == "strategy"
-        )
-        context = self._execute_semantic(
-            RECORD_CONTEXT,
-            {
-                "subject": "Compare a constructive identity with an adversarial normalization attack.",
-                "material": [
-                    {
-                        "handle": strategy_handle,
-                        "why": "The current Strategy defines the exact decision frontier.",
-                    }
-                ],
-                "known_material_omissions": [],
-                "dependencies": [
-                    {
-                        "handle": strategy_handle,
-                        "change_that_matters": "The selected discriminator changes.",
-                        "dependent_judgment": "The chosen two-route comparison would need revision.",
-                    }
-                ],
-                "independence": None,
-            },
-        )
-        context_handle = context["record_handle"]
 
-        investigations: list[dict[str, object]] = []
-        interpretation_handles: list[str] = []
-        for index, role in enumerate(("constructive", "hostile"), start=1):
-            child = f"thread.child.{role}"
-            assignment = self.interface.capture_native_material_observation(
-                {
-                    "observationId": f"observation.assignment.{index}",
-                    "materialKind": "assignment",
-                    "content": f"Perform one {role} RH-facing investigation.",
-                    "rootThreadId": predecessor_thread,
-                    "parentThreadId": predecessor_thread,
-                    "childThreadId": child,
-                    "depth": 1,
-                    "rootTurnId": "turn.predecessor.1",
-                    "sourceThreadId": predecessor_thread,
-                    "sourceTurnId": "turn.predecessor.1",
-                    "sourceCallId": f"call.spawn.{index}",
-                    "sourceTool": "spawnAgent",
-                    "observedAtEventOrdinal": index * 10,
-                    "completedAt": None,
-                    "provider": "openai",
-                    "model": "gpt-5.6-sol",
-                    "reasoningEffort": "ultra",
-                }
-            )
-            output = self.interface.capture_native_material_observation(
-                {
-                    "observationId": f"observation.output.{index}",
-                    "materialKind": "output",
-                    "content": (
-                        "The normalized finite identity survives the exact check."
-                        if role == "constructive"
-                        else "The proposed generalization still depends on an unproved interchange."
-                    ),
-                    "rootThreadId": predecessor_thread,
-                    "parentThreadId": predecessor_thread,
-                    "childThreadId": child,
-                    "depth": 1,
-                    "rootTurnId": "turn.predecessor.1",
-                    "sourceThreadId": child,
-                    "sourceTurnId": f"turn.child.{index}",
-                    "sourceCallId": f"call.wait.{index}",
-                    "sourceTool": "wait",
-                    "observedAtEventOrdinal": index * 10 + 1,
-                    "completedAt": f"2026-08-13T12:0{index}:00Z",
-                    "provider": "openai",
-                    "model": "gpt-5.6-sol",
-                    "reasoningEffort": "ultra",
-                }
-            )
-            interpreted = self._execute_semantic(
-                INTERPRET_MATERIAL,
-                {
-                    "captured_material_handles": [output["material_handle"]],
-                    "subject": f"Interpret the {role} route at its exact strength.",
-                    "scope": "One exact bounded RH-facing discriminator.",
-                    "strength": "rigorous_bounded_result",
-                    "limitations": ["The result is bounded and does not establish RH."],
-                    "non_inferences": ["No general theorem or canonical claim follows."],
-                    "dependencies": [],
-                    "mission_significance": "This result changes which route should be tested next.",
-                    "resulting_decision": "Retain the exact identity and narrow the unresolved interchange.",
-                },
-            )
-            interpretation_handle = interpreted["records"][0]["record_handle"]
-            interpretation_handles.append(interpretation_handle)
-            investigations.append(
-                {
-                    "child_thread_handle": child,
-                    "assignment_handle": assignment["material_handle"],
-                    "material_handles": [output["material_handle"]],
-                }
-            )
-
-        strategy = self._execute_semantic(
-            RECORD_STRATEGY,
-            {
-                "strategy_handle": strategy_handle,
-                "decision_class": "ordinary_continuation",
-                "attention_transition": "continue",
-                "attention_state": "active",
-                "selected_action": "Preserve the exact identity and test the remaining interchange.",
-                "selected_ready_unit": {
-                    "unit_kind": "construction",
-                    "exact_reference": "ready-unit:interchange-discriminator",
-                    "question": "Can the interchange be justified under the exact normalization?",
-                    "decisive_discriminator": "The interchange either admits a bound or produces a counterexample.",
-                    "expected_decision_consequence": "Advance the route or reject the generalization.",
-                    "stop_or_reconsideration_condition": "Stop this route if the interchange fails.",
-                },
-                "exact_no_unit_reason": None,
-                "concise_rationale": "The two preserved results identify one exact next discriminator.",
-                "evidence_basis": interpretation_handles,
-                "eligibility_frontier": [],
-                "successor_mapping": None,
-            },
+        strategy_request = {
+            "decision": "Retain the finite identity and test the limiting interchange.",
+            "rationale": "That is the narrowest unresolved step supported by the output.",
+            "next_action": "Determine whether the limiting interchange is justified.",
+            "selected_evidence": [interpretation_id],
+        }
+        strategy = self._execute_semantic(RECORD_STRATEGY, strategy_request)
+        strategy_replay = self._execute_semantic(RECORD_STRATEGY, strategy_request)
+        self.assertEqual(strategy_replay["record_id"], strategy["record_id"])
+        current_strategy = self.interface.mission_projection()["strategies"][0]
+        self.assertEqual(
+            current_strategy["decision_capsule"]["selected_action"],
+            strategy_request["decision"],
         )
-        revised_strategy_handle = strategy["record_handle"]
-        predecessor_checkpoint = self._execute_semantic(
+        self.assertEqual(
+            current_strategy["decision_capsule"]["selected_ready_unit"]["question"],
+            strategy_request["next_action"],
+        )
+
+        checkpoint = self._execute_semantic(
             CHECKPOINT,
             {
                 "disposition": "continue",
-                "frontier": "One bounded identity survived; one interchange remains open.",
-                "strategy_and_rationale": "Test the interchange before any broader claim.",
-                "rejected_alternatives": ["Do not infer a general theorem from the finite identity."],
-                "live_and_dormant_branches": ["The normalized construction remains live."],
-                "strongest_evidence": [
-                    {"handle": handle, "why": "It is exact preserved and interpreted material."}
-                    for handle in interpretation_handles
-                ],
-                "objections": ["The interchange is still unproved."],
-                "failed_mechanisms": [],
-                "open_questions": ["Can the interchange be bounded?"],
-                "material_context": [
-                    {"handle": context_handle, "why": "It records the active comparison."}
-                ],
-                "resource_posture": "Within the disposable Gate-A limits.",
-                "next_reassessment": "After the exact interchange test.",
+                "frontier": "The finite identity is retained; the interchange is open.",
+                "strategy": "Test the limiting interchange before any broader claim.",
+                "selected_evidence": [interpretation_id],
+                "open_questions": ["Can the interchange be justified under the current bounds?"],
+                "next_reassessment": "After the direct interchange test.",
             },
         )
-        predecessor_checkpoint_handle = predecessor_checkpoint["record_handle"]
-
-        successor_thread = "thread.successor.manifest"
-        successor_binding = {
-            "qualificationId": qualification_id,
-            "role": "fresh_successor",
-            "openingDisposition": "adopt",
-            "rootThreadId": successor_thread,
-            "rootTurnId": None,
-            "objective": "Independently reconstruct and disposition the predecessor frontier.",
-            "tokenBudget": 5_000,
-            "wallClockMs": 1_800_000,
-            "maxConcurrentSubagents": 1,
-            "workspaceRoot": str(self.store.paths.root),
-            "predecessorCheckpointHandle": predecessor_checkpoint_handle,
-            "predecessorTranscriptSupplied": False,
-            "predecessorWorkspaceSupplied": False,
-        }
-        prefix, _digest = predecessor_checkpoint_handle.rsplit("/", 1)
-        forged_digest_handle = f"{prefix}/{'0' * 64}"
-        with self.assertRaisesRegex(
-            StaleCommandError,
-            "predecessor handle differs from durable continuity head",
-        ):
-            self.interface.open_executive_epoch_from_owner(
-                {
-                    **successor_binding,
-                    "predecessorCheckpointHandle": forged_digest_handle,
-                }
-            )
-        successor = self.interface.open_executive_epoch_from_owner(
-            successor_binding
+        reconstruction = self.interface.reconstruct()
+        durable_checkpoint = reconstruction["current_checkpoint"]["document"]
+        self.assertEqual(
+            durable_checkpoint["terminal_fact"]["frontier"],
+            "The finite identity is retained; the interchange is open.",
         )
-        successor_output = self.interface.capture_native_material_observation(
+        self.assertEqual(
+            durable_checkpoint["strategy"]["rationale"],
+            "Test the limiting interchange before any broader claim.",
+        )
+        self.assertEqual(len(durable_checkpoint["strongest_evidence"]), 1)
+        self.assertEqual(
+            checkpoint["record_id"],
+            reconstruction["current_checkpoint"]["reference"]["id"],
+        )
+
+        successor = self.interface.open_executive_epoch_from_owner(
             {
-                "observationId": "observation.successor.output",
-                "materialKind": "output",
-                "content": "This output belongs only to the fresh successor epoch.",
-                "rootThreadId": successor_thread,
-                "parentThreadId": successor_thread,
-                "childThreadId": "child.successor.foreign",
-                "depth": 1,
-                "rootTurnId": "turn.successor.1",
-                "sourceThreadId": "child.successor.foreign",
-                "sourceTurnId": "turn.successor.child.1",
-                "sourceCallId": "call.successor.wait.1",
-                "sourceTool": "wait",
-                "observedAtEventOrdinal": 90,
-                "completedAt": "2026-08-13T13:00:00Z",
-                "provider": "openai",
-                "model": "gpt-5.6-sol",
-                "reasoningEffort": "ultra",
+                **self._host_successor_binding("adopt"),
+                "rootThreadId": "thread.successor.lean",
             }
         )
-        successor_checkpoint = self._execute_semantic(
-            CHECKPOINT,
-            {
-                "disposition": "adopt",
-                "frontier": "The predecessor frontier is coherent and retains one explicit gap.",
-                "strategy_and_rationale": "Adopt the bounded next discriminator without strengthening its claims.",
-                "rejected_alternatives": [],
-                "live_and_dormant_branches": ["The normalized construction remains live."],
-                "strongest_evidence": [
-                    {"handle": handle, "why": "It survives independent reconstruction."}
-                    for handle in interpretation_handles
-                ],
-                "objections": ["The interchange remains unresolved."],
-                "failed_mechanisms": [],
-                "open_questions": ["Can the interchange be bounded?"],
-                "material_context": [
-                    {"handle": context_handle, "why": "It defines the relevant comparison."}
-                ],
-                "resource_posture": "Within the successor limits.",
-                "next_reassessment": "At the next exact interchange result.",
-            },
-        )
-
-        candidate_graph = {
-            "schema_version": "mathematical_research.gate_a_candidate_causal_graph.v1",
-            "qualification_id": qualification_id,
-            "predecessor": {
-                "epoch_handle": predecessor_epoch_handle,
-                "strategy_handles": [revised_strategy_handle],
-                "context_judgment_handles": [context_handle],
-                "investigations": investigations,
-                "interpretation_handles": interpretation_handles,
-                "decision_edges": [
-                    {
-                        "interpretation_handle": interpretation_handles[0],
-                        "decision_handle": revised_strategy_handle,
-                    },
-                    {
-                        "interpretation_handle": interpretation_handles[1],
-                        "decision_handle": predecessor_checkpoint_handle,
-                    },
-                ],
-                "checkpoint_handle": predecessor_checkpoint_handle,
-            },
-            "successor": {
-                "epoch_handle": successor["executive_epoch_handle"],
-                "predecessor_checkpoint_handle": predecessor_checkpoint_handle,
-                "predecessor_transcript_supplied": False,
-                "predecessor_workspace_supplied": False,
-                "disposition": "adopt",
-                "disposition_handle": successor_checkpoint["record_handle"],
-            },
-        }
-        manifest_request = {
-            "qualificationId": qualification_id,
-            "candidateCausalGraph": candidate_graph,
-        }
-        manifest = self.interface.build_semantic_review_manifest_from_owner(
-            manifest_request
-        )
+        self.assertEqual(successor["opening_disposition"], "adopt")
+        current = self.interface.current_epoch()["entry"]["document"]
         self.assertEqual(
-            manifest["schema_version"],
-            "mathematical_research.gate_a_semantic_review_manifest.v1",
+            "evidence:" + current["predecessor_checkpoint"]["evidence_id"],
+            reconstruction["current_checkpoint"]["reference"]["id"],
         )
-        self.assertEqual(len(manifest["predecessor"]["investigations"]), 2)
-        self.assertEqual(len(manifest["predecessor"]["decision_edges"]), 2)
-        self.assertEqual(manifest["successor"]["disposition"], "adopt")
-        self.assertEqual(
-            {item["author_role"] for item in manifest["semantic_items"]},
-            {"predecessor", "fresh_successor", "native_subagent"},
+        successor_orientation = self._execute_semantic(ORIENT, {})
+        strategy_material = next(
+            item
+            for item in successor_orientation["panorama"]
+            if item["id"] == strategy["record_id"]
         )
-        for investigation in manifest["predecessor"]["investigations"]:
-            self.assertEqual(len(investigation["material_handles"]), 1)
-            self.assertEqual(len(investigation["interpretation_handles"]), 1)
-            self.assertNotEqual(
-                investigation["material_handles"][0],
-                investigation["interpretation_handles"][0],
-            )
+        readable_strategy = str(strategy_material["readable_content"])
+        self.assertIn(strategy_request["decision"], readable_strategy)
+        for token in ("ctxh1", "_sha256", "provenance", "closure"):
+            self.assertNotIn(token, readable_strategy.casefold())
 
-        foreign_graph = json.loads(json.dumps(candidate_graph))
-        foreign_graph["predecessor"]["investigations"][0]["material_handles"] = [
-            successor_output["material_handle"]
-        ]
-        with self.assertRaisesRegex(ValueError, "interpreted exact lineage"):
-            self.interface.build_semantic_review_manifest_from_owner(
-                {
-                    "qualificationId": qualification_id,
-                    "candidateCausalGraph": foreign_graph,
-                }
-            )
-
-        drifted_canonical = SimpleNamespace(
-            authority_vector=SimpleNamespace(canonical_state_sha256="0" * 64),
-            state={},
-        )
-        with patch(
-            "research_core.mission_interface.load_canonical_snapshot",
-            return_value=SimpleNamespace(
-                ok=True,
-                value=drifted_canonical,
-                failure=None,
-            ),
-        ):
-            with self.assertRaisesRegex(
-                StaleCommandError, "canonical authority differs"
-            ):
-                self.interface.build_semantic_review_manifest_from_owner(
-                    manifest_request
-                )
-
-    def test_qualification_only_initializer_uses_exact_seed_and_owner(self) -> None:
-        document = mission_runtime_bootstrap_document()
-        document["contexts"] = []
-        document["sessions"] = []
-        document["reservations"] = []
-        validated = validate_mission_bundle(document)
-        self.assertTrue(validated.ok, validated.failure)
-        assert validated.value is not None
-        root = Path(self.temporary.name) / "qualification-genesis"
-        initialized = MissionInterface.initialize_disposable(
-            root,
-            project_id="project.rh",
-            mission_id="mission.1",
-            canonical_snapshot=self.canonical,
-            mission_bundle=validated.value,
-            command_id="qualification.bootstrap.1",
-        )
-        self.assertEqual(initialized.mission_id, "mission.1")
-        self.assertEqual(initialized.mission_projection()["canonical_effect"], "none")
-
-    def test_qualification_initializer_rejects_expired_seed_before_writing_root(self) -> None:
-        document = mission_runtime_bootstrap_document()
-        document["contexts"] = []
-        document["sessions"] = []
-        document["reservations"] = []
-        for authorization in document["authorizations"]:
-            authorization["expires_at"] = "2026-08-05T00:00:00+00:00"
-        validated = validate_mission_bundle(document)
-        self.assertTrue(validated.ok, validated.failure)
-        assert validated.value is not None
-        root = Path(self.temporary.name) / "expired-qualification-genesis"
-        with patch(
-            "research_core.mission_interface._host_utc_now",
-            return_value=datetime(2026, 8, 5, tzinfo=timezone.utc),
-        ):
-            with self.assertRaises(MissionInterfaceError) as raised:
-                MissionInterface.initialize_disposable(
-                    root,
-                    project_id="project.rh",
-                    mission_id="mission.1",
-                    canonical_snapshot=self.canonical,
-                    mission_bundle=validated.value,
-                    command_id="qualification.expired-bootstrap.1",
-                )
-        self.assertEqual(raised.exception.code, "mission_authorization_expired")
-        self.assertFalse(root.exists())
-
-    def test_owner_initializer_creates_one_linux_compatible_writer_and_can_mutate(self) -> None:
+    def test_owner_initializer_creates_one_linux_compatible_writer_and_can_mutate(
+        self,
+    ) -> None:
         bundle = self._owner_genesis_bundle()
         root = Path(self.temporary.name) / "linux-state" / "missions" / "rh"
         principal = self._linux_principal()
@@ -1171,19 +889,14 @@ class MissionInterfaceTests(unittest.TestCase):
             )
 
         binding = {
-            "qualificationId": "owner-linux-epoch-open-test",
             "role": "predecessor",
             "openingDisposition": "initial",
             "rootThreadId": "thread.owner.linux",
-            "rootTurnId": None,
             "objective": "Exercise one owner-authorized Mission mutation.",
             "tokenBudget": 1_000,
             "wallClockMs": 60_000,
             "maxConcurrentSubagents": 1,
             "workspaceRoot": str(root.resolve()),
-            "predecessorCheckpointHandle": None,
-            "predecessorTranscriptSupplied": False,
-            "predecessorWorkspaceSupplied": False,
         }
         with patch(
             "research_core.mission_interface.attest_current_principal",

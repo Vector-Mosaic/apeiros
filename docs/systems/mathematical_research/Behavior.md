@@ -223,12 +223,7 @@ historical binding and cannot silently regenerate. Projection consumers also
 re-extract and revalidate the captured Campaign control against its exact
 Campaign, protocol, and canonical-state buffers before deriving a view.
 
-This behavior has no public CLI and creates no live workbench. The historical
-Migration Gate B is now named the Workbench Activation Gate; it, the Admission
-Pilot Gate, exclusive coordination cutover, canonical admission, and
-mathematical promotion remain separately unauthorized. Exclusive coordination
-cutover is an owner-authorized action after the Noncanonical Research
-Activation Gate passes, not another activation gate.
+[Private operational or separate-project material omitted.]
 
 ## Research Workspace behavior
 
@@ -272,43 +267,37 @@ Admission as accepted output. A retry requires a new Attempt identity linked to
 the same byte-identical Session; a changed semantic assignment requires a new
 Session.
 
-The experimental preactivation source now exposes one Mathematical
-Research-owned operation contract through a thin six-operation semantic
-console. It provides an organized Mission panorama, role-optimal lossless
-retrieval, consequential Context judgments, automatic preservation of explicit
-native assignment/output material before interpretation, append-only scoped
-interpretation, current-head causal correction, property-local call/Goal/
-Mission/qualification consequences, and fresh-successor disposition of a
-failed epoch's committed or captured interval. Owner facts and direct mutation
-remain behind the Host bridge; direct CLI mutation is preview-only.
+The active autonomous route exposes a small Mathematical Research-owned
+semantic console. The executive can orient, retrieve relevant material,
+interpret preserved worker output, record Strategy, checkpoint the frontier,
+and choose successor disposition. The owner derives storage identities and
+returns simple record ids; the model supplies mathematical meaning, strength,
+limitations, rationale, and next action. The active runtime contract contains
+the objective and resource limits, not model attestations or receipt fields.
+OpenAI `gpt-5.6-sol` with reasoning effort `ultra` is selected when the Host
+launches Codex.
 
-Provider-cohort launch readiness uses two separate closed Host reads from that
-same owner: `mission_projection` for the effective Mission, authorization
-runtime, expected Store state, and Mission-bundle identity; and `reconstruct`
-for the unchanged nested Mission frontier. The runner cross-binds those reads
-to the exact bootstrap receipt, root-bound current Strategy and Branch,
-pristine continuity, and dormant no-unit seed before any permission or thread
-probe. It does not flatten reconstruction or synthesize authorization facts.
-The provider-free software qualifier and direct bootstrap first apply the same
-Mathematical Research-owned pristine launch-seed profile that the runner
-rechecks against persisted owner projections. A future revival reference is
-therefore valid ordinary Strategy Evidence but invalid as the Evidence basis of
-the orientation-only Gate-A seed, and is rejected before either software
-receipt or disposable root creation. Bootstrap retains the already validated
-profile for its post-initialization projection check rather than restating
-launch semantics in a second predicate.
-After a predecessor checkpoint, the runner retains the one successful semantic
-Evidence handle and correlates its typed identity and revision to the current
-Continuation Checkpoint; the owner remains responsible for the authoritative
-Evidence-payload-digest check when opening the successor.
+Native assignments and outputs are preserved in readable form before
+interpretation. Missing nickname metadata, task-path projection, notification
+order, event ordinal, workspace hash, or a per-thread attestation inventory
+does not invalidate otherwise attributable material. Output-custody loss,
+duplicate semantic mutation, resource escape, or an unauthorized effect still
+fails the affected operation. One local invalid or stale material capture is
+reported and does not discard unrelated output or checkpoint work; a shared
+Store/CAS integrity failure stops the Host.
 
-This source behavior is covered by the focused provider-free Gate-A source
-target only; it is not an exact pushed-building full-system `SYS-CI`
-qualification. Gate-A activation artifacts v1 through v8 and the previously
-installed bundle are immutable non-replay evidence. No fresh v12 source-bound
-Host bundle or protected preflight exists, and no provider-backed Goal, real RH
-Mission, role-separated Admission, canonical mutation, or public effect is
-active.
+The Host asks the owner for a concise reconstruction containing the current
+frontier, Strategy, selected evidence, open questions, and next reassessment.
+A fresh successor receives that reconstruction without the predecessor
+transcript and independently chooses `adopt`, `revise`, or `stop`.
+One explicit Host process run completes at most two successful epochs; the
+counter is not durable Mission state, so a later explicit start may continue
+the same Mission.
+
+There is no separate provider-free Gate-A qualification prerequisite for
+ordinary noncanonical research. The retired Gate-A artifacts and Windows Host
+route are historical only. Canonical mutation and public effect remain
+separately disabled.
 
 ## Campaign behavior
 

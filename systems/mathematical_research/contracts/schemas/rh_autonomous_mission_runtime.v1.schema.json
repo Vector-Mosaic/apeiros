@@ -6,24 +6,13 @@
   "additionalProperties": false,
   "required": [
     "schema_version",
-    "profile_id",
     "project_id",
     "objective",
-    "resource_limits",
-    "delegation",
-    "successor",
-    "mission_tools",
-    "disabled_mcp_server_names",
-    "synthetic_disabled_mcp_server_names",
-    "cognitive_policy_ref",
-    "effects"
+    "resource_limits"
   ],
   "properties": {
     "schema_version": {
       "const": "mathematical_research.rh_autonomous_mission_runtime.v1"
-    },
-    "profile_id": {
-      "const": "rh.autonomous_mission.runtime.remote-host.v1"
     },
     "project_id": {
       "const": "project.riemann_hypothesis"
@@ -37,58 +26,9 @@
         "token_budget": 200000,
         "wall_clock_ms": 21600000,
         "max_concurrent_subagents": 2,
-        "max_completed_epochs": 2,
+        "max_epochs_per_run": 2,
         "poll_interval_ms": 2000,
         "bridge_timeout_ms": 120000
-      }
-    },
-    "delegation": {
-      "const": {
-        "required_native_roles": [
-          "constructive",
-          "hostile"
-        ],
-        "required_count": 2,
-        "capture_assignment_and_output_before_completion": true
-      }
-    },
-    "successor": {
-      "const": {
-        "fresh_workspace": true,
-        "predecessor_transcript_supplied": false,
-        "predecessor_workspace_supplied": false,
-        "allowed_dispositions": [
-          "adopt",
-          "revise",
-          "stop"
-        ],
-        "acceptance_disposition": "revise"
-      }
-    },
-    "mission_tools": {
-      "const": [
-        "orient",
-        "retrieve",
-        "record_strategy",
-        "record_context",
-        "interpret_material",
-        "checkpoint"
-      ]
-    },
-    "disabled_mcp_server_names": {
-      "const": []
-    },
-    "synthetic_disabled_mcp_server_names": {
-      "const": []
-    },
-    "cognitive_policy_ref": {
-      "const": "systems/mathematical_research/contracts/rh_cognitive_execution_policy.v1.json"
-    },
-    "effects": {
-      "const": {
-        "mission_state": "noncanonical",
-        "canonical_rh": "none",
-        "public": "none"
       }
     }
   }

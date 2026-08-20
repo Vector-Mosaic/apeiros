@@ -19,12 +19,6 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote, unquote
 
-from .cognitive_execution_policy import (
-    RH_MODEL,
-    RH_SESSION_REASONING_EFFORT,
-    load_rh_cognitive_execution_policy,
-)
-
 from .context_manifest import (
     ContextManifest,
     NativeContextJudgment,
@@ -500,9 +494,9 @@ class ContextAssignment:
 class ContextExecutionPolicy:
     """Issuer-sealed delivery/principal and information-eligibility boundary.
 
-    The v2 field names retain the original provider-oriented transport shape,
-    but the fixed ``codex_goal/native_subagent`` profile denotes executive-
-    internal Context delivery rather than a Workstation provider Attempt.
+    Provider-backed policies retain the provider capability fields.  The fixed
+    ``codex_goal/native_subagent`` variant records only executive-internal
+    delivery constraints because model selection has already occurred.
     """
 
     document: Mapping[str, Any]
@@ -514,14 +508,12 @@ class ContextExecutionPolicy:
         object.__setattr__(self, "document", deep_freeze(self.document))
         if self._issuer_token is not _EXECUTION_POLICY_ISSUER_TOKEN:
             raise ValueError("Context execution policies require exact issuer authority")
-        expected_keys = {
+        common_keys = {
             "schema_version",
             "kind",
             "source_kind",
             "provider_id",
             "provider_profile",
-            "model_profile",
-            "reasoning_effort",
             "principal_id",
             "allowed_security_classifications",
             "execution_policy_requirements",
@@ -533,11 +525,20 @@ class ContextExecutionPolicy:
             "prompt_measurement_profile",
             "max_prompt_bytes",
             "max_prompt_units",
-            "qualification_receipt_sha256",
-            "provider_input_capability_sha256",
             "mission_authorization_sha256",
             "mathematical_effect",
         }
+        is_native_codex = (
+            self.document.get("provider_id"),
+            self.document.get("provider_profile"),
+        ) == ("codex_goal", "native_subagent")
+        provider_keys = {
+            "model_profile",
+            "reasoning_effort",
+            "qualification_receipt_sha256",
+            "provider_input_capability_sha256",
+        }
+        expected_keys = common_keys if is_native_codex else common_keys | provider_keys
         if set(self.document) != expected_keys:
             raise ValueError("Context execution policy has the wrong closed shape")
         if (
@@ -557,13 +558,14 @@ class ContextExecutionPolicy:
         for field_name in (
             "provider_id",
             "provider_profile",
-            "model_profile",
-            "reasoning_effort",
             "principal_id",
             "prompt_transport",
             "prompt_measurement_profile",
         ):
             _require_text(self.document[field_name], field_name)
+        if not is_native_codex:
+            for field_name in ("model_profile", "reasoning_effort"):
+                _require_text(self.document[field_name], field_name)
         for field_name in (
             "allowed_security_classifications",
             "supported_media_types",
@@ -593,13 +595,14 @@ class ContextExecutionPolicy:
                 raise ValueError(f"{field_name} must be boolean")
         _require_nonnegative_int(self.document["max_prompt_bytes"], "max_prompt_bytes")
         _require_nonnegative_int(self.document["max_prompt_units"], "max_prompt_units")
-        qualification = self.document["qualification_receipt_sha256"]
-        if qualification is not None:
-            _require_sha256(qualification, "qualification_receipt_sha256")
-        _require_sha256(
-            self.document["provider_input_capability_sha256"],
-            "provider_input_capability_sha256",
-        )
+        if not is_native_codex:
+            qualification = self.document["qualification_receipt_sha256"]
+            if qualification is not None:
+                _require_sha256(qualification, "qualification_receipt_sha256")
+            _require_sha256(
+                self.document["provider_input_capability_sha256"],
+                "provider_input_capability_sha256",
+            )
         _require_sha256(
             self.document["mission_authorization_sha256"],
             "mission_authorization_sha256",
@@ -1543,7 +1546,7 @@ def _issue_store_native_context_execution_policy(
 ) -> ContextExecutionPolicy:
     """Issue the fixed native-Codex delivery boundary for one current epoch.
 
-    This is Context-delivery capability only.  It creates no provider,
+    This is a Context-delivery policy only.  It creates no provider,
     Session, Attempt, dispatch authority, or mathematical authority.
     """
 
@@ -1551,27 +1554,10 @@ def _issue_store_native_context_execution_policy(
         raise TypeError("native Context policy requires ExecutiveEpochAuthority")
     authority.verify_issued()
     ceilings = mission_authorization["resource_ceilings"]
-    cognitive_policy = load_rh_cognitive_execution_policy()
     max_prompt_bytes = min(
         8 * 1024 * 1024,
         int(ceilings["context_utf8_bytes"]),
     )
-    capability_document = {
-        "schema_version": 1,
-        "kind": "native_codex_context_delivery_capability",
-        "executive_epoch_id": authority.executive_epoch_id,
-        "executive_epoch_authority_sha256": authority.authority_sha256,
-        "cognitive_execution_policy_id": cognitive_policy["policy_id"],
-        "model": cognitive_policy["model"],
-        "reasoning_effort": cognitive_policy["session_reasoning_effort"],
-        "transport": "native_subagent_context",
-        "measurement": "utf8_bytes_v1",
-        "max_prompt_bytes": max_prompt_bytes,
-        "supported_media_types": ["application/json", "text/plain"],
-        "supported_encodings": ["utf-8"],
-        "staged_input_supported": True,
-        "mathematical_effect": "none",
-    }
     return _issue_execution_policy(
         {
             "schema_version": CONTEXT_EXECUTION_POLICY_SCHEMA_VERSION,
@@ -1579,8 +1565,6 @@ def _issue_store_native_context_execution_policy(
             "source_kind": "workspace_store_effective",
             "provider_id": "codex_goal",
             "provider_profile": "native_subagent",
-            "model_profile": RH_MODEL,
-            "reasoning_effort": RH_SESSION_REASONING_EFFORT,
             "principal_id": "coordinating_codex_executive",
             "allowed_security_classifications": deep_thaw(
                 mission_authorization["allowed_security_classifications"]
@@ -1596,10 +1580,6 @@ def _issue_store_native_context_execution_policy(
             "prompt_measurement_profile": "utf8_bytes_v1",
             "max_prompt_bytes": max_prompt_bytes,
             "max_prompt_units": max_prompt_bytes,
-            "qualification_receipt_sha256": None,
-            "provider_input_capability_sha256": _sha256(
-                capability_document
-            ),
             "mission_authorization_sha256": _sha256(mission_authorization),
             "mathematical_effect": "none",
         }
@@ -2051,29 +2031,33 @@ def _execution_policy_matches_authorization(
     authorization: Mapping[str, Any],
 ) -> bool:
     policy = execution_policy.document
-    profile = (
+    is_native_codex = (
         policy["provider_id"],
         policy["provider_profile"],
-        policy["model_profile"],
-        policy["reasoning_effort"],
-    )
-    allowed_profiles = {
-        (
-            item["provider_id"],
-            item["provider_profile"],
-            item["model_profile"],
-            item["reasoning_effort"],
+    ) == ("codex_goal", "native_subagent")
+    if is_native_codex:
+        # The current ExecutiveEpochAuthority supplied to native issuance and
+        # revalidated by assignment owns this already-selected delivery route.
+        authorized_profile = True
+    else:
+        profile = (
+            policy["provider_id"],
+            policy["provider_profile"],
+            policy["model_profile"],
+            policy["reasoning_effort"],
         )
-        for item in authorization["allowed_execution_profiles"]
-    }
-    is_native_codex = profile == (
-        "codex_goal",
-        "native_subagent",
-        RH_MODEL,
-        RH_SESSION_REASONING_EFFORT,
-    )
+        allowed_profiles = {
+            (
+                item["provider_id"],
+                item["provider_profile"],
+                item["model_profile"],
+                item["reasoning_effort"],
+            )
+            for item in authorization["allowed_execution_profiles"]
+        }
+        authorized_profile = profile in allowed_profiles
     return (
-        (profile in allowed_profiles or is_native_codex)
+        authorized_profile
         and policy["mission_authorization_sha256"] == _sha256(authorization)
         and tuple(policy["allowed_security_classifications"])
         == tuple(authorization["allowed_security_classifications"])

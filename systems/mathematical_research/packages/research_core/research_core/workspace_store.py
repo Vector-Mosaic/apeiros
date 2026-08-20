@@ -3162,7 +3162,7 @@ class VerifiedEvidenceRevision:
     evidence: EvidenceItemRevision
     payload_digest: str
     is_current_head: bool
-    closure: VerifiedEvidenceClosureBundle
+    closure: VerifiedEvidenceClosureBundle | None
     blob_bytes: tuple[tuple[str, str, bytes], ...]
     provenance: tuple[Mapping[str, Any], ...]
     independence_disclosures: tuple[Mapping[str, Any], ...]
@@ -3238,7 +3238,11 @@ def _verified_evidence_revision_tag(value: VerifiedEvidenceRevision) -> bytes:
                 "evidence": value.evidence.to_payload(),
                 "payload_digest": value.payload_digest,
                 "is_current_head": value.is_current_head,
-                "closure_digest": value.closure.manifest.manifest_sha256,
+                "closure_digest": (
+                    value.closure.manifest.manifest_sha256
+                    if value.closure is not None
+                    else None
+                ),
                 "blob_bytes": [
                     {
                         "role": role,
@@ -4445,6 +4449,10 @@ def _typed_command_source_binding(
         )
         from .mission_evidence import NativeMaterialEvidence
 
+        if type(source) is NativeMaterialEvidence:
+            source.verify_issued()
+            return "native_material_record", source.digest_sha256
+
         if (
             isinstance(source, tuple)
             and len(source) == 2
@@ -4479,23 +4487,6 @@ def _typed_command_source_binding(
                     {
                         "closure_digest": closure.manifest_sha256,
                         "record_kind": record.document["kind"],
-                        "record_digest": record.digest_sha256,
-                    }
-                )
-            )
-        if (
-            isinstance(source, tuple)
-            and len(source) == 2
-            and type(source[0]) is ClosureManifest
-            and type(source[1]) is NativeMaterialEvidence
-        ):
-            closure, record = source
-            closure.verify_issued(for_commit=True)
-            record.verify_issued()
-            return "native_material_closure_record", _digest(
-                canonical_json_bytes(
-                    {
-                        "closure_digest": closure.manifest_sha256,
                         "record_digest": record.digest_sha256,
                     }
                 )
@@ -5002,7 +4993,6 @@ def _validate_family_scope(
         not in {
             "evidence_closure_manifest",
             "executive_continuity_closure_record",
-            "native_material_closure_record",
             "authored_context_closure_record",
             "attempt_evidence_closure_binding",
         }
@@ -5033,11 +5023,9 @@ def _validate_family_scope(
     if (
         family is RevisionCommandFamily.EVIDENCE
         and command_kind == "commit_native_material_evidence"
-        and source_kind != "native_material_closure_record"
+        and source_kind != "native_material_record"
     ):
-        raise ValueError(
-            "native material commit requires its issued record and closure"
-        )
+        raise ValueError("native material commit requires its issued record")
     if (
         family is RevisionCommandFamily.EVIDENCE
         and command_kind == "commit_authored_context_evidence"
@@ -5288,32 +5276,14 @@ def _validate_typed_source_command_binding(
                 raise ValueError(
                     "Executive continuity command does not bind its record and closure"
                 )
-        elif (
-            isinstance(source, tuple)
-            and len(source) == 2
-            and type(source[0]) is ClosureManifest
-            and type(source[1]) is NativeMaterialEvidence
-        ):
-            closure, record = source
-            root_members = tuple(
-                member
-                for member in closure.members
-                if member.kind == "evidence"
-                and member.member_id == closure.root.target_id
-                and member.revision == closure.root.target_revision
-            )
-            if len(root_members) != 1 or request != {
-                "closure_id": closure.closure_id,
-                "closure_digest": closure.manifest_sha256,
-                "evidence_id": record.document["evidence_id"],
-                "evidence_revision": record.document["evidence_revision"],
-                "evidence_payload_digest": (
-                    root_members[0].payload_sha256 if root_members else None
-                ),
-                "native_material_record_sha256": record.digest_sha256,
+        elif type(source) is NativeMaterialEvidence:
+            if request != {
+                "evidence_id": source.document["evidence_id"],
+                "evidence_revision": source.document["evidence_revision"],
+                "native_material_record_sha256": source.digest_sha256,
             }:
                 raise ValueError(
-                    "native material command does not bind its record and closure"
+                    "native material command does not bind its issued record"
                 )
         elif (
             isinstance(source, tuple)
@@ -9429,12 +9399,11 @@ def _validate_executive_continuity_source_writes(
 
 def _validate_native_material_source_writes(
     *,
-    closure: ClosureManifest,
     record: object,
     auxiliary_writes: Sequence[AuxiliaryWrite],
     evidence_head_advances: Sequence[EvidenceHeadAdvance],
 ) -> None:
-    """Keep the native-material subtype exact and Executive-owned."""
+    """Keep the lean native-material capture exact and Executive-owned."""
 
     from .mission_evidence import (
         NATIVE_MATERIAL_EVIDENCE_SUBTYPE,
@@ -9445,8 +9414,15 @@ def _validate_native_material_source_writes(
         raise TypeError("native material Evidence requires its exact issued record")
     record.verify_issued()
     document = record.document
+    allowed_tables = {
+        AuxiliaryTable.BLOB,
+        AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+        AuxiliaryTable.EVIDENCE_BLOB,
+    }
+    if any(item.table not in allowed_tables for item in auxiliary_writes):
+        raise ValueError("native material persistence contains non-capture rows")
     evidence_rows = tuple(
-        item
+        item.values
         for item in auxiliary_writes
         if item.table is AuxiliaryTable.EVIDENCE_ITEM_REVISION
     )
@@ -9461,20 +9437,13 @@ def _validate_native_material_source_writes(
             if item.table is AuxiliaryTable.EVIDENCE_BLOB
         )
     )
-    provenance_rows = tuple(
-        item
+    blob_rows = {
+        str(item.values["sha256"]): item.values
         for item in auxiliary_writes
-        if item.table is AuxiliaryTable.PROVENANCE_EVENT
-    )
-    if (
-        len(evidence_rows) != 1
-        or len(provenance_rows) != 1
-        or len(evidence_head_advances) != 1
-    ):
-        raise ValueError(
-            "native material requires one Evidence, provenance, and head advance"
-        )
-    evidence = evidence_rows[0].values
+        if item.table is AuxiliaryTable.BLOB
+    }
+    if len(evidence_rows) != 1 or len(evidence_head_advances) != 1:
+        raise ValueError("native material requires one Evidence row and head advance")
     if document["kind"] == "captured_native_material":
         expected_links = (
             (0, "native_capture_record", record.digest_sha256),
@@ -9485,29 +9454,17 @@ def _validate_native_material_source_writes(
             "mission_id": str(document["mission_id"]),
             "observation_id": str(document["observation_id"]),
             "executive_epoch_id": str(document["executive_epoch_id"]),
-            "capture_identity_sha256": str(document["capture_identity_sha256"]),
+            "root_thread_id": str(document["root_thread_id"]),
+            "child_thread_id": str(document["child_thread_id"]),
         }
         expected_scope = (
-            f"exact native {document['observed_material_kind']} observation capture"
+            f"readable native {document['observed_material_kind']} preservation"
         )
-        expected_rigor = "mechanical_exact_bytes_capture"
-        observation = document["observation_provenance"]
-        expected_origin = {
-            "source": "native_goal_boundary",
-            "provider_id": observation["provider"],
-            "root_thread_id": observation["root_thread_id"],
-            "child_thread_id": observation["child_thread_id"],
-        }
-        expected_agent = {
-            "id": observation["child_thread_id"],
-            "task_id": observation["source_call_id"],
-        }
-        expected_input = {
-            "observation_id": document["observation_id"],
-            "observed_material_kind": document["observed_material_kind"],
-            "content_sha256": document["content"]["sha256"],
-            "observation_provenance": deep_thaw(observation),
-        }
+        expected_rigor = "verbatim_material_capture"
+        expected_limitations = ["not_yet_semantically_interpreted"]
+        expected_non_inferences = [
+            "capture does not establish mathematical correctness, relevance, or completeness"
+        ]
     elif document["kind"] == "native_material_interpretation":
         expected_links = (
             (0, "native_interpretation_record", record.digest_sha256),
@@ -9517,70 +9474,62 @@ def _validate_native_material_source_writes(
             "mission_id": str(document["mission_id"]),
             "subject": str(document["subject"]),
         }
-        expected_scope = document["scope"]
-        expected_rigor = document["strength"]
-        expected_origin = {"source": "coordinating_codex_executive"}
-        expected_agent = {
-            "id": "coordinating_codex_executive",
-            "task_id": "interpret_material",
-        }
-        expected_input = {
-            "capture_evidence_id": document["evidence_id"],
-            "capture_revision": 1,
-            "capture_payload_digest": document["capture"]["evidence_payload_digest"],
-            "predecessor_revision": document["predecessor"]["evidence_revision"],
-            "predecessor_payload_digest": document["predecessor"]["evidence_payload_digest"],
-            "invalidation_dependencies": deep_thaw(
-                document["invalidation_dependencies"]
-            ),
-        }
+        expected_scope = str(document["scope"])
+        expected_rigor = str(document["strength"])
+        expected_limitations = list(document["limitations"])
+        expected_non_inferences = list(document["non_inferences"])
     else:
-        expected_links = (
-            (0, "native_evidence_record", record.digest_sha256),
-            (1, "delegation_assignment", document["assignment"]["sha256"]),
-            (2, "material_output", document["material_output"]["sha256"]),
-        )
-        expected_subject = deep_thaw(document["subject"])
-        expected_scope = document["exact_scope"]
-        expected_rigor = document["rigor"]
-        expected_origin = {"source": "native_codex_subagent"}
-        expected_agent = {
-            "id": document["delegate"]["agent_id"],
-            "task_id": document["delegate"]["task_id"],
-        }
-        expected_input = {
-            "assignment_sha256": document["assignment"]["sha256"],
-            "authored_context": deep_thaw(document["authored_context"]),
-        }
+        raise ValueError("native material record kind is unsupported")
+    expected_evidence = EvidenceItemRevision(
+        evidence_id=str(document["evidence_id"]),
+        revision=int(document["evidence_revision"]),
+        subtype=NATIVE_MATERIAL_EVIDENCE_SUBTYPE,
+        subject=expected_subject,
+        exact_scope=expected_scope,
+        rigor=expected_rigor,
+        limitations=tuple(expected_limitations),
+        non_inferences=tuple(expected_non_inferences),
+        security_classification="workspace_internal",
+        retention="mission_evidence",
+        blob_roles=tuple((role, digest) for _ordinal, role, digest in expected_links),
+        availability_state="verified_available",
+    )
+    expected_payload_digest = _digest(
+        canonical_json_bytes(expected_evidence.to_payload())
+    )
+    expected_evidence_row = {
+        "evidence_id": expected_evidence.evidence_id,
+        "revision": expected_evidence.revision,
+        "subtype": expected_evidence.subtype,
+        "subject_json": deep_thaw(expected_evidence.subject),
+        "exact_scope_json": {"scope": expected_evidence.exact_scope},
+        "rigor": expected_evidence.rigor,
+        "limitations_json": list(expected_evidence.limitations),
+        "non_inferences_json": list(expected_evidence.non_inferences),
+        "security_json": {
+            "classification": expected_evidence.security_classification
+        },
+        "retention_json": {"policy": expected_evidence.retention},
+        "availability_state": expected_evidence.availability_state,
+        "payload_digest": expected_payload_digest,
+    }
     advance = evidence_head_advances[0]
-    provenance = provenance_rows[0].values
-    mismatches = [
-        name
-        for name, matches in (
-            ("evidence_id", evidence["evidence_id"] == document["evidence_id"]),
-            ("revision", evidence["revision"] == document["evidence_revision"]),
-            ("subtype", evidence["subtype"] == NATIVE_MATERIAL_EVIDENCE_SUBTYPE),
-            ("subject", evidence["subject_json"] == expected_subject),
-            ("scope", evidence["exact_scope_json"] == {"scope": expected_scope}),
-            ("rigor", evidence["rigor"] == expected_rigor),
-            ("links", links == expected_links),
-            ("advance_id", advance.evidence_id == document["evidence_id"]),
-            ("advance_revision", advance.target_revision == document["evidence_revision"]),
-            ("closure_id", closure.root.target_id == document["evidence_id"]),
-            ("closure_revision", closure.root.target_revision == document["evidence_revision"]),
-            ("provenance_origin", provenance["origin_json"] == expected_origin),
-            ("provenance_agent", provenance["agent_json"] == expected_agent),
-            (
-                "provenance_input",
-                deep_thaw(provenance["input_json"]) == expected_input,
-            ),
+    expected_blob_digests = {digest for _ordinal, _role, digest in expected_links}
+    if (
+        deep_thaw(evidence_rows[0]) != expected_evidence_row
+        or links != expected_links
+        or set(blob_rows) != expected_blob_digests
+        or any(
+            row["availability_state"] != "verified_available"
+            or row["integrity_state"] != "verified"
+            for row in blob_rows.values()
         )
-        if not matches
-    ]
-    if mismatches:
+        or advance.evidence_id != expected_evidence.evidence_id
+        or advance.target_revision != expected_evidence.revision
+        or advance.target_payload_digest != expected_payload_digest
+    ):
         raise ValueError(
-            "native material rows do not equal the issued Evidence record: "
-            + ", ".join(mismatches)
+            "native material rows do not equal the issued capture record"
         )
 
 
@@ -9824,6 +9773,7 @@ def _validate_native_material_persistence(
     """Recheck Mission and open Executive Epoch in the writer transaction."""
 
     from .mission_evidence import NativeMaterialEvidence
+    from .mission_executive import continuity_evidence_id
 
     if type(record) is not NativeMaterialEvidence:
         raise TypeError("native material persistence requires its issued record")
@@ -9847,6 +9797,38 @@ def _validate_native_material_persistence(
         for mission in mission_bundle.document["missions"]
         if mission["mission_id"] == document["mission_id"]
     )
+    if document["kind"] == "captured_native_material":
+        if (
+            len(missions) != 1
+            or missions[0]["lifecycle"] != "active"
+            or not missions[0]["effective"]
+            or int(document["evidence_revision"]) != 1
+        ):
+            raise StaleCommandError(
+                "native material Mission or capture revision changed before persistence"
+            )
+        head = connection.execute(
+            "SELECT r.subtype, r.subject_json "
+            "FROM evidence_item_head h JOIN evidence_item_revision r "
+            "ON r.evidence_id = h.evidence_id AND r.revision = h.revision "
+            "WHERE h.evidence_id = ?",
+            (continuity_evidence_id(document["mission_id"]),),
+        ).fetchone()
+        if head is None or str(head["subtype"]) != "executive_continuity":
+            raise StaleCommandError(
+                "native material Executive Epoch closed before persistence"
+            )
+        subject = loads_strict_json_object(str(head["subject_json"]))
+        if (
+            subject.get("project_id") != project_id
+            or subject.get("mission_id") != document["mission_id"]
+            or subject.get("entry_kind") != "executive_epoch"
+            or subject.get("executive_epoch_id") != document["executive_epoch_id"]
+        ):
+            raise StaleCommandError(
+                "native material is not bound to the current open Executive Epoch"
+            )
+        return
     if (
         mission_bundle_digest != document["mission_bundle_sha256"]
         or len(missions) != 1
@@ -9894,10 +9876,6 @@ def _validate_native_material_persistence(
         raise StaleCommandError(
             "native material is not bound to the current open Executive Epoch"
         )
-    if document["kind"] == "captured_native_material":
-        if int(document["evidence_revision"]) != 1:
-            raise StaleCommandError("native material capture is not revision one")
-        return
     if document["kind"] == "native_material_interpretation":
         lineage_head = connection.execute(
             "SELECT h.revision, h.payload_digest, r.subtype "
@@ -9927,8 +9905,6 @@ def _validate_native_material_persistence(
             != document["capture"]["evidence_payload_digest"]
             or str(capture["subtype"]) != "native_material"
             or str(capture["role"]) != "native_capture_record"
-            or str(capture["blob_sha256"])
-            != document["capture"]["record_sha256"]
         ):
             raise StaleCommandError(
                 "native material interpretation capture or predecessor changed"
@@ -10633,19 +10609,9 @@ def _validate_source_to_writes(
                 auxiliary_writes=auxiliary_writes,
                 evidence_head_advances=evidence_head_advances,
             )
-        elif (
-            isinstance(source, tuple)
-            and len(source) == 2
-            and type(source[0]) is ClosureManifest
-            and type(source[1]) is NativeMaterialEvidence
-        ):
-            closure, record = source
-            _validate_evidence_source_writes(
-                closure, auxiliary_writes, evidence_head_advances
-            )
+        elif type(source) is NativeMaterialEvidence:
             _validate_native_material_source_writes(
-                closure=closure,
-                record=record,
+                record=source,
                 auxiliary_writes=auxiliary_writes,
                 evidence_head_advances=evidence_head_advances,
             )
@@ -16801,7 +16767,6 @@ class WorkspaceStore:
         )
         from .mission_evidence import (
             NATIVE_MATERIAL_EVIDENCE_SUBTYPE,
-            NativeMaterialEvidence,
         )
         from .context_catalog import (
             AUTHORED_CONTEXT_EVIDENCE_SUBTYPE,
@@ -16825,7 +16790,6 @@ class WorkspaceStore:
                 ExecutiveEpochRecord,
                 ContinuationCheckpoint,
                 FailedExecutiveEpochRecord,
-                NativeMaterialEvidence,
                 ComposedContext,
             }:
                 raise TypeError(
@@ -16844,14 +16808,6 @@ class WorkspaceStore:
                 typed_source = (closure, _semantic_record)
                 typed_command_kind = "commit_executive_continuity_revision"
                 result_stage = "commit_executive_continuity_revision"
-            elif type(_semantic_record) is NativeMaterialEvidence:
-                if evidence.subtype != NATIVE_MATERIAL_EVIDENCE_SUBTYPE:
-                    raise ValueError(
-                        "native material source may write only its reserved subtype"
-                    )
-                typed_source = (closure, _semantic_record)
-                typed_command_kind = "commit_native_material_evidence"
-                result_stage = "commit_native_material_evidence"
             else:
                 if evidence.subtype != AUTHORED_CONTEXT_EVIDENCE_SUBTYPE:
                     raise ValueError(
@@ -17070,10 +17026,6 @@ class WorkspaceStore:
                     "executive_record_sha256": _semantic_record.digest_sha256,
                 }
             )
-        elif type(_semantic_record) is NativeMaterialEvidence:
-            request["native_material_record_sha256"] = (
-                _semantic_record.digest_sha256
-            )
         elif type(_semantic_record) is ComposedContext:
             request["authored_context_record_sha256"] = (
                 _semantic_record.digest_sha256
@@ -17186,48 +17138,199 @@ class WorkspaceStore:
     def commit_native_material_evidence_revision(
         self,
         *,
-        closure: ClosureManifest,
         record: object,
         evidence: EvidenceItemRevision,
         blobs: Sequence[BlobRecord],
-        provenance: Mapping[str, Any],
-        independence: Mapping[str, Any],
         expected_head_revision: int | None,
         expected_head_payload_digest: str | None,
         lease: WriterLease,
         command_id: str,
         actor: str,
-        expected_project_commit: int,
-        expected_root_digest: str,
-        expected_canonical_authority_digest: str,
     ) -> CommandOutcome:
-        """Commit native material from its exact Executive-issued record."""
+        """Atomically append one exact native capture/interpretation revision."""
 
-        from .mission_evidence import NativeMaterialEvidence
+        from .mission_evidence import (
+            NATIVE_MATERIAL_EVIDENCE_SUBTYPE,
+            NativeMaterialEvidence,
+        )
 
         if type(record) is not NativeMaterialEvidence:
-            raise TypeError(
-                "native material commit requires its exact issued record"
-            )
+            raise TypeError("native material commit requires its exact issued record")
         record.verify_issued()
-        return self.commit_verified_evidence_revision(
-            closure=closure,
-            evidence=evidence,
-            blobs=blobs,
-            provenance=provenance,
-            independence=independence,
-            expected_head_revision=expected_head_revision,
-            expected_head_payload_digest=expected_head_payload_digest,
-            lease=lease,
+        if type(evidence) is not EvidenceItemRevision:
+            raise TypeError("native material commit requires exact Evidence")
+        if (
+            evidence.subtype != NATIVE_MATERIAL_EVIDENCE_SUBTYPE
+            or evidence.availability_state != "verified_available"
+            or evidence.evidence_id != record.document["evidence_id"]
+            or evidence.revision != record.document["evidence_revision"]
+        ):
+            raise ValueError("native material Evidence does not bind its issued record")
+        records = tuple(blobs)
+        if not records or any(type(item) is not BlobRecord for item in records):
+            raise TypeError("native material requires exact Blob records")
+        record_digests = tuple(item.sha256 for item in records)
+        role_digests = tuple(digest for _role, digest in evidence.blob_roles)
+        if (
+            any(not item.ordinary_available for item in records)
+            or len(record_digests) != len(set(record_digests))
+            or set(record_digests) != set(role_digests)
+        ):
+            raise ValueError(
+                "native material Blob records must equal its exact capture inventory"
+            )
+        if (expected_head_revision is None) != (
+            expected_head_payload_digest is None
+        ):
+            raise ValueError(
+                "expected Evidence head revision and digest must be supplied together"
+            )
+        if evidence.revision != (
+            1 if expected_head_revision is None else expected_head_revision + 1
+        ):
+            raise ValueError("native material revision must contiguously advance its head")
+
+        evidence_digest = _digest(canonical_json_bytes(evidence.to_payload()))
+        auxiliary: list[AuxiliaryWrite] = []
+        for item in sorted(records, key=lambda value: value.sha256):
+            auxiliary.append(
+                AuxiliaryWrite(
+                    AuxiliaryTable.BLOB,
+                    {
+                        "sha256": item.sha256,
+                        "byte_length": item.length,
+                        "media_type": item.media_type,
+                        "encoding": item.encoding,
+                        "integrity_state": item.integrity_state,
+                        "availability_state": item.availability_state,
+                        "logical_cas_path": item.logical_path,
+                        "first_verified_at": item.first_verified_at,
+                        "last_verified_at": item.last_verified_at,
+                        "quarantine_state": item.quarantine_state,
+                    },
+                )
+            )
+        auxiliary.append(
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                {
+                    "evidence_id": evidence.evidence_id,
+                    "revision": evidence.revision,
+                    "subtype": evidence.subtype,
+                    "subject_json": deep_thaw(evidence.subject),
+                    "exact_scope_json": {"scope": evidence.exact_scope},
+                    "rigor": evidence.rigor,
+                    "limitations_json": list(evidence.limitations),
+                    "non_inferences_json": list(evidence.non_inferences),
+                    "security_json": {
+                        "classification": evidence.security_classification
+                    },
+                    "retention_json": {"policy": evidence.retention},
+                    "availability_state": evidence.availability_state,
+                    "payload_digest": evidence_digest,
+                },
+            )
+        )
+        auxiliary.extend(
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_BLOB,
+                {
+                    "evidence_id": evidence.evidence_id,
+                    "evidence_revision": evidence.revision,
+                    "ordinal": ordinal,
+                    "role": role,
+                    "blob_sha256": digest,
+                },
+            )
+            for ordinal, (role, digest) in enumerate(evidence.blob_roles)
+        )
+        head_advance = EvidenceHeadAdvance(
+            evidence.evidence_id,
+            evidence.revision,
+            evidence_digest,
+            expected_revision=expected_head_revision,
+            expected_payload_digest=expected_head_payload_digest,
+        )
+        request = {
+            "evidence_id": evidence.evidence_id,
+            "evidence_revision": evidence.revision,
+            "native_material_record_sha256": record.digest_sha256,
+        }
+        result = {
+            "accepted": True,
+            "stage": "commit_native_material_evidence",
+            "evidence_id": evidence.evidence_id,
+            "evidence_revision": evidence.revision,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+            "strategy_effect": "none",
+        }
+
+        with self._connection(read_only=True) as connection:
+            existing = connection.execute(
+                "SELECT actor, project_commit_no FROM command_result WHERE command_id = ?",
+                (command_id,),
+            ).fetchone()
+            if existing is None:
+                metadata = self._metadata(connection)
+                expected_project_commit = int(metadata["current_project_commit"])
+                expected_root_digest = str(metadata["current_root_digest"])
+                expected_canonical_authority_digest = str(
+                    metadata["canonical_authority_digest"]
+                )
+            else:
+                expected_project_commit = int(existing["project_commit_no"]) - 1
+                predecessor = connection.execute(
+                    "SELECT root_digest, canonical_authority_digest "
+                    "FROM project_commit WHERE commit_no = ?",
+                    (expected_project_commit,),
+                ).fetchone()
+                if predecessor is None:
+                    raise WorkspaceIntegrityError(
+                        "native material replay predecessor is absent"
+                    )
+                expected_root_digest = str(predecessor["root_digest"])
+                expected_canonical_authority_digest = str(
+                    predecessor["canonical_authority_digest"]
+                )
+
+        authority = _issue_revision_command_authority(
+            family=RevisionCommandFamily.EVIDENCE,
+            source=record,
+            project_id=self.project_id,
+            root_identity=self.paths.root_identity,
             command_id=command_id,
             actor=actor,
+            command_kind="commit_native_material_evidence",
+            request=request,
+            writes=(),
+            result=result,
+            auxiliary_writes=tuple(auxiliary),
+            evidence_head_advances=(head_advance,),
             expected_project_commit=expected_project_commit,
             expected_root_digest=expected_root_digest,
             expected_canonical_authority_digest=(
                 expected_canonical_authority_digest
             ),
-            _semantic_record=record,
         )
+        return self.apply_revision_command(
+            lease=lease,
+            command_authority=authority,
+            command_id=command_id,
+            actor=actor,
+            command_kind="commit_native_material_evidence",
+            request=request,
+            writes=(),
+            result=result,
+            auxiliary_writes=tuple(auxiliary),
+            evidence_head_advances=(head_advance,),
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
 
     def commit_authored_context_evidence_revision(
         self,
@@ -19551,13 +19654,12 @@ class WorkspaceStore:
                 if (
                     command_authority.family is RevisionCommandFamily.EVIDENCE
                     and command_authority.source_kind
-                    == "native_material_closure_record"
+                    == "native_material_record"
                 ):
-                    _closure, native_material_record = command_authority.source
                     _validate_native_material_persistence(
                         connection,
                         project_id=self.project_id,
-                        record=native_material_record,
+                        record=command_authority.source,
                     )
                 if (
                     command_authority.family is RevisionCommandFamily.EVIDENCE
@@ -20381,6 +20483,7 @@ class WorkspaceStore:
 
         cas = EvidenceCAS(self.paths)
         verified_evidence: set[tuple[str, int]] = set()
+        closureless_native_evidence: set[tuple[str, int]] = set()
         closure_ids: list[str] = []
         closure_evidence: set[tuple[str, int]] = set()
         for item in prepared_auxiliary:
@@ -20432,9 +20535,13 @@ class WorkspaceStore:
                     cas.verify_record(record)
             elif item.table is AuxiliaryTable.EVIDENCE_ITEM_REVISION:
                 if str(item.values["availability_state"]) == "verified_available":
-                    verified_evidence.add(
-                        (str(item.values["evidence_id"]), int(item.values["revision"]))
+                    identity = (
+                        str(item.values["evidence_id"]),
+                        int(item.values["revision"]),
                     )
+                    verified_evidence.add(identity)
+                    if str(item.values["subtype"]) == "native_material":
+                        closureless_native_evidence.add(identity)
             elif item.table is AuxiliaryTable.CLOSURE_MANIFEST:
                 closure_ids.append(str(item.values["closure_id"]))
                 contract = loads_strict_json_object(str(item.values["contract_json"]))
@@ -20445,7 +20552,9 @@ class WorkspaceStore:
                     if member.kind == "evidence" and member.revision is not None
                 )
 
-        if not verified_evidence.issubset(closure_evidence):
+        if not (verified_evidence - closureless_native_evidence).issubset(
+            closure_evidence
+        ):
             raise WorkspaceIntegrityError(
                 "verified-available Evidence requires an exact closure in the same command"
             )
@@ -21777,6 +21886,25 @@ class WorkspaceStore:
         if not is_current_head and head is not None and int(head["revision"]) == revision:
             raise WorkspaceIntegrityError("historical Evidence is also marked current")
 
+        blob_rows = list(
+            connection.execute(
+                "SELECT eb.ordinal, eb.role, eb.blob_sha256, b.byte_length, "
+                "b.media_type, b.encoding, b.integrity_state, "
+                "b.availability_state, b.logical_cas_path, b.first_verified_at, "
+                "b.last_verified_at, b.quarantine_state FROM evidence_blob eb "
+                "JOIN blob b ON b.sha256 = eb.blob_sha256 "
+                "WHERE eb.evidence_id = ? AND eb.evidence_revision = ? "
+                "ORDER BY eb.ordinal",
+                (evidence_id, revision),
+            )
+        )
+        if [int(item["ordinal"]) for item in blob_rows] != list(
+            range(len(blob_rows))
+        ):
+            raise WorkspaceIntegrityError(
+                "Context source Evidence Blob order is not complete and contiguous"
+            )
+
         own_closures: list[ClosureManifest] = []
         for closure_row in connection.execute(
             "SELECT contract_json FROM closure_manifest ORDER BY closure_id"
@@ -21792,61 +21920,88 @@ class WorkspaceStore:
                 and root.target_revision == revision
             ):
                 own_closures.append(manifest)
-        if len(own_closures) != 1:
-            raise WorkspaceIntegrityError(
-                "each cataloged Evidence revision requires exactly one own-root closure"
+        native_material = str(row["subtype"]) == "native_material"
+        closure: VerifiedEvidenceClosureBundle | None
+        records: dict[str, BlobRecord]
+        if native_material:
+            if own_closures:
+                raise WorkspaceIntegrityError(
+                    "cataloged native material must not carry a closure"
+                )
+            closure = None
+            records = {}
+            for item in blob_rows:
+                record = BlobRecord(
+                    sha256=str(item["blob_sha256"]),
+                    length=int(item["byte_length"]),
+                    media_type=str(item["media_type"]),
+                    encoding=(
+                        str(item["encoding"])
+                        if item["encoding"] is not None
+                        else None
+                    ),
+                    logical_path=str(item["logical_cas_path"]),
+                    integrity_state=str(item["integrity_state"]),
+                    availability_state=str(item["availability_state"]),
+                    quarantine_state=str(item["quarantine_state"]),
+                    quarantine_reason=None,
+                    first_verified_at=(
+                        str(item["first_verified_at"])
+                        if item["first_verified_at"] is not None
+                        else ""
+                    ),
+                    last_verified_at=(
+                        str(item["last_verified_at"])
+                        if item["last_verified_at"] is not None
+                        else ""
+                    ),
+                )
+                if not record.ordinary_available:
+                    raise WorkspaceIntegrityError(
+                        "Context source native Blob is not verified available"
+                    )
+                records[record.sha256] = record
+        else:
+            if len(own_closures) != 1:
+                raise WorkspaceIntegrityError(
+                    "each cataloged Evidence revision requires exactly one own-root closure"
+                )
+            closure = self._load_verified_closure_bundle_from_connection(
+                connection,
+                cas=cas,
+                closure_id=own_closures[0].closure_id,
+                metadata=metadata,
             )
-        closure = self._load_verified_closure_bundle_from_connection(
-            connection,
-            cas=cas,
-            closure_id=own_closures[0].closure_id,
-            metadata=metadata,
-        )
-        closure.verify_issued()
-        evidence_members = [
-            member
-            for member in closure.manifest.members
-            if member.kind == "evidence"
-            and member.member_id == evidence_id
-            and member.revision == revision
-        ]
-        if (
-            len(evidence_members) != 1
-            or evidence_members[0].payload_sha256 != payload_digest
-        ):
-            raise WorkspaceIntegrityError(
-                "own-root closure does not contain its exact Evidence head"
-            )
-
-        blob_rows = list(
-            connection.execute(
-                "SELECT eb.ordinal, eb.role, eb.blob_sha256, b.byte_length, "
-                "b.media_type, b.encoding FROM evidence_blob eb JOIN blob b "
-                "ON b.sha256 = eb.blob_sha256 WHERE eb.evidence_id = ? "
-                "AND eb.evidence_revision = ? ORDER BY eb.ordinal",
-                (evidence_id, revision),
-            )
-        )
-        if [int(item["ordinal"]) for item in blob_rows] != list(
-            range(len(blob_rows))
-        ):
-            raise WorkspaceIntegrityError(
-                "Context source Evidence Blob order is not complete and contiguous"
-            )
-        expected_blob_ids = {
-            reference.target_id
-            for reference in evidence_members[0].references
-            if reference.relation == "blob" and reference.target_kind == "blob"
-        }
-        if (
-            not blob_rows
-            or {str(item["blob_sha256"]) for item in blob_rows}
-            != expected_blob_ids
-            or not expected_blob_ids.issubset(closure.blob_records)
-        ):
-            raise WorkspaceIntegrityError(
-                "Context source Evidence Blob inventory differs from its closure"
-            )
+            closure.verify_issued()
+            evidence_members = [
+                member
+                for member in closure.manifest.members
+                if member.kind == "evidence"
+                and member.member_id == evidence_id
+                and member.revision == revision
+            ]
+            if (
+                len(evidence_members) != 1
+                or evidence_members[0].payload_sha256 != payload_digest
+            ):
+                raise WorkspaceIntegrityError(
+                    "own-root closure does not contain its exact Evidence head"
+                )
+            expected_blob_ids = {
+                reference.target_id
+                for reference in evidence_members[0].references
+                if reference.relation == "blob" and reference.target_kind == "blob"
+            }
+            if (
+                not blob_rows
+                or {str(item["blob_sha256"]) for item in blob_rows}
+                != expected_blob_ids
+                or not expected_blob_ids.issubset(closure.blob_records)
+            ):
+                raise WorkspaceIntegrityError(
+                    "Context source Evidence Blob inventory differs from its closure"
+                )
+            records = dict(closure.blob_records)
 
         def json_value(column: str) -> Any:
             return loads_strict_json(str(row[column]))
@@ -21943,6 +22098,10 @@ class WorkspaceStore:
                 (evidence_id, revision),
             )
         ]
+        if native_material and (provenance or disclosures):
+            raise WorkspaceIntegrityError(
+                "native material Context contains synthetic assurance rows"
+            )
         semantic_blob_digests = {
             str(item["blob_sha256"])
             for item in blob_rows
@@ -21962,7 +22121,7 @@ class WorkspaceStore:
         blobs: list[dict[str, Any]] = []
         for item in blob_rows:
             digest = str(item["blob_sha256"])
-            record = closure.blob_records[digest]
+            record = records[digest]
             encoding = str(item["encoding"]) if item["encoding"] is not None else None
             if (
                 record.length != int(item["byte_length"])
@@ -21970,7 +22129,7 @@ class WorkspaceStore:
                 or record.encoding != encoding
             ):
                 raise WorkspaceIntegrityError(
-                    "Context source Blob metadata differs from its verified closure"
+                    "Context source Blob metadata differs from durable Blob state"
                 )
             path = cas.path_for_digest(digest)
             try:
@@ -21981,7 +22140,7 @@ class WorkspaceStore:
                 ) from exc
             if len(raw) != record.length or hashlib.sha256(raw).hexdigest() != digest:
                 raise WorkspaceIntegrityError(
-                    "Context source CAS bytes changed after closure verification"
+                    "Context source CAS bytes changed after verification"
                 )
             media_type = record.media_type.casefold()
             inline_utf8: str | None = None
@@ -22054,8 +22213,12 @@ class WorkspaceStore:
             "revision": revision,
             "payload": payload,
             "payload_sha256": payload_digest,
-            "closure_id": closure.manifest.closure_id,
-            "closure_digest": closure.manifest.manifest_sha256,
+            "closure_id": (
+                closure.manifest.closure_id if closure is not None else None
+            ),
+            "closure_digest": (
+                closure.manifest.manifest_sha256 if closure is not None else None
+            ),
             "blobs": blobs,
             "relations": relations,
             "provenance": provenance,
@@ -22833,6 +22996,12 @@ class WorkspaceStore:
                                     is_required=required[key],
                                 )
                     closures = closure_by_evidence.get((identity, revision), [])
+                    if evidence_rows[(identity, revision)][1]["subtype"] == "native_material":
+                        if closures:
+                            raise WorkspaceIntegrityError(
+                                "reachable native material must not carry a closure"
+                            )
+                        continue
                     if len(closures) != 1:
                         raise WorkspaceIntegrityError(
                             "reachable Evidence requires exactly one own-root closure"
@@ -25524,23 +25693,78 @@ class WorkspaceStore:
                         and manifest.root.target_revision == selected_revision
                     ):
                         own_closures.append(str(closure_row["closure_id"]))
-                if len(own_closures) != 1:
-                    raise WorkspaceIntegrityError(
-                        "Evidence revision requires exactly one own-root closure"
+
+                from .mission_evidence import NATIVE_MATERIAL_EVIDENCE_SUBTYPE
+
+                closure: VerifiedEvidenceClosureBundle | None
+                if evidence.subtype == NATIVE_MATERIAL_EVIDENCE_SUBTYPE:
+                    if own_closures:
+                        raise WorkspaceIntegrityError(
+                            "native material Evidence must not carry a closure"
+                        )
+                    closure = None
+                    records: dict[str, BlobRecord] = {}
+                    for digest in {item[1] for item in evidence.blob_roles}:
+                        blob_row = connection.execute(
+                            "SELECT sha256, byte_length, media_type, encoding, "
+                            "integrity_state, availability_state, logical_cas_path, "
+                            "first_verified_at, last_verified_at, quarantine_state "
+                            "FROM blob WHERE sha256 = ?",
+                            (digest,),
+                        ).fetchone()
+                        if blob_row is None:
+                            raise WorkspaceIntegrityError(
+                                "native material Blob metadata is absent"
+                            )
+                        record = BlobRecord(
+                            sha256=str(blob_row["sha256"]),
+                            length=int(blob_row["byte_length"]),
+                            media_type=str(blob_row["media_type"]),
+                            encoding=(
+                                str(blob_row["encoding"])
+                                if blob_row["encoding"] is not None
+                                else None
+                            ),
+                            logical_path=str(blob_row["logical_cas_path"]),
+                            integrity_state=str(blob_row["integrity_state"]),
+                            availability_state=str(blob_row["availability_state"]),
+                            quarantine_state=str(blob_row["quarantine_state"]),
+                            quarantine_reason=None,
+                            first_verified_at=(
+                                str(blob_row["first_verified_at"])
+                                if blob_row["first_verified_at"] is not None
+                                else ""
+                            ),
+                            last_verified_at=(
+                                str(blob_row["last_verified_at"])
+                                if blob_row["last_verified_at"] is not None
+                                else ""
+                            ),
+                        )
+                        if not record.ordinary_available:
+                            raise WorkspaceIntegrityError(
+                                "native material Blob is not verified available"
+                            )
+                        records[digest] = record
+                else:
+                    if len(own_closures) != 1:
+                        raise WorkspaceIntegrityError(
+                            "Evidence revision requires exactly one own-root closure"
+                        )
+                    closure = self._load_verified_closure_bundle_from_connection(
+                        connection,
+                        cas=cas,
+                        closure_id=own_closures[0],
+                        metadata=metadata,
                     )
-                closure = self._load_verified_closure_bundle_from_connection(
-                    connection,
-                    cas=cas,
-                    closure_id=own_closures[0],
-                    metadata=metadata,
-                )
+                    records = dict(closure.blob_records)
+
                 blob_bytes: list[tuple[str, str, bytes]] = []
-                records = closure.blob_records
                 for role, digest in evidence.blob_roles:
                     record = records.get(digest)
                     if record is None:
                         raise WorkspaceIntegrityError(
-                            "Evidence Blob is absent from its verified closure"
+                            "Evidence Blob metadata is absent"
                         )
                     try:
                         raw = cas.path_for_digest(digest).read_bytes()
@@ -25553,7 +25777,7 @@ class WorkspaceStore:
                         or hashlib.sha256(raw).hexdigest() != digest
                     ):
                         raise WorkspaceIntegrityError(
-                            "Evidence CAS bytes changed after closure verification"
+                            "Evidence CAS bytes changed after persistence"
                         )
                     blob_bytes.append((role, digest, raw))
                 provenance = tuple(
@@ -25615,6 +25839,13 @@ class WorkspaceStore:
                         (evidence_id, selected_revision),
                     )
                 )
+                if (
+                    evidence.subtype == NATIVE_MATERIAL_EVIDENCE_SUBTYPE
+                    and (provenance or disclosures)
+                ):
+                    raise WorkspaceIntegrityError(
+                        "native material Evidence contains synthetic assurance rows"
+                    )
                 value = _issue_verified_evidence_revision(
                     project_id=self.project_id,
                     root_identity=self.paths.root_identity,

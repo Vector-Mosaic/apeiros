@@ -24,7 +24,6 @@ from research_core.mission_operation_contract import (  # noqa: E402
     RETRIEVE,
     mission_operation,
     mission_operation_contract,
-    mission_operation_contract_sha256,
     parse_semantic_request_bytes,
     project_cli_operations,
     project_model_operations,
@@ -33,12 +32,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     validate_semantic_request,
     validate_semantic_result,
 )
-from research_core.mission_model import STRATEGY_READY_SESSION_FUNCTIONS  # noqa: E402
 from research_core.research_model import deep_thaw  # noqa: E402
-from research_core.research_semantics import (  # noqa: E402
-    AttentionTransition,
-    StrategyDecisionClass,
-)
 
 
 def _request(operation: str, input_value: dict[str, object]) -> dict[str, object]:
@@ -70,14 +64,11 @@ class MissionOperationContractTests(unittest.TestCase):
             [item["operation"] for item in contract["operations"]],
             list(MISSION_OPERATION_ORDER),
         )
-        self.assertRegex(mission_operation_contract_sha256(), r"^[0-9a-f]{64}$")
 
     def test_model_cli_and_capability_projections_share_exact_branches(self) -> None:
         model = deep_thaw(project_model_operations())
         cli = deep_thaw(project_cli_operations())
         capabilities = deep_thaw(project_operation_capabilities())
-        self.assertEqual(model["contract_sha256"], cli["contract_sha256"])
-        self.assertEqual(model["contract_sha256"], capabilities["contract_sha256"])
         self.assertEqual(model["allowed_operations"], list(MISSION_OPERATION_ORDER))
         self.assertEqual(
             [item["operation"] for item in cli["verbs"]], list(MISSION_OPERATION_ORDER)
@@ -97,51 +88,19 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             set(strategy["properties"]),
             {
-                "strategy_handle",
-                "decision_class",
-                "attention_transition",
-                "attention_state",
-                "selected_action",
-                "selected_ready_unit",
-                "exact_no_unit_reason",
-                "concise_rationale",
-                "evidence_basis",
-                "eligibility_frontier",
-                "successor_mapping",
+                "decision",
+                "rationale",
+                "next_action",
+                "selected_evidence",
             },
         )
         self.assertEqual(
-            set(strategy["required"]), set(strategy["properties"])
-        )
-        self.assertEqual(
-            strategy["properties"]["decision_class"]["enum"],
-            [item.value for item in StrategyDecisionClass],
-        )
-        self.assertEqual(
-            strategy["properties"]["attention_transition"]["enum"],
-            [item.value for item in AttentionTransition],
-        )
-        selected = strategy["properties"]["selected_ready_unit"]["oneOf"][0]
-        self.assertEqual(
-            set(selected["properties"]),
-            {
-                "unit_kind",
-                "exact_reference",
-                "question",
-                "decisive_discriminator",
-                "expected_decision_consequence",
-                "stop_or_reconsideration_condition",
-            },
-        )
-        self.assertEqual(
-            set(selected["properties"]["unit_kind"]["enum"]),
-            {item.value for item in STRATEGY_READY_SESSION_FUNCTIONS},
+            set(strategy["required"]), {"decision", "rationale", "next_action"}
         )
         serialized = json.dumps(strategy, sort_keys=True)
         for owner_fact in (
             "strategy_id",
             "branch_revision",
-            "branch_fingerprint_sha256",
             "output_contract_sha256",
             "resolution_requirement_ref",
             "issued_at",
@@ -149,28 +108,14 @@ class MissionOperationContractTests(unittest.TestCase):
             self.assertNotIn(owner_fact, serialized)
 
         semantic_input = {
-            "strategy_handle": "strategy:main-line",
-            "decision_class": "ordinary_continuation",
-            "attention_transition": "continue",
-            "attention_state": "active",
-            "selected_action": "test the next discriminating implication",
-            "selected_ready_unit": {
-                "unit_kind": "branch_generation",
-                "exact_reference": "ready-unit:next-discriminator",
-                "question": "Does the implication survive the normalized case?",
-                "decisive_discriminator": "the normalized case either closes or fails",
-                "expected_decision_consequence": "continue or reject this line",
-                "stop_or_reconsideration_condition": "stop if normalization fails",
-            },
-            "exact_no_unit_reason": None,
-            "concise_rationale": "This is the current decision frontier.",
-            "evidence_basis": [],
-            "eligibility_frontier": [],
-            "successor_mapping": None,
+            "decision": "Test the next discriminating implication.",
+            "rationale": "It is the current mathematical frontier.",
+            "next_action": "Normalize the candidate implication and try to falsify it.",
+            "selected_evidence": ["evidence:current-obstruction"],
         }
         request = _request(RECORD_STRATEGY, semantic_input)
         self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
-        del semantic_input["strategy_handle"]
+        del semantic_input["decision"]
         with self.assertRaises(MissionOperationContractError) as missing:
             validate_semantic_request(_request(RECORD_STRATEGY, semantic_input))
         self.assertEqual(missing.exception.code, "mission_operation_request_invalid")
@@ -203,19 +148,19 @@ class MissionOperationContractTests(unittest.TestCase):
     def test_strict_json_rejects_duplicate_keys_and_nonfinite_values(self) -> None:
         duplicate = (
             '{"schema_version":"%s","operation":"orient",'
-            '"input":{"focus_question":null,"focus_question":"x"}}'
+            '"input":{"unexpected":null,"unexpected":"x"}}'
             % MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION
         ).encode()
         with self.assertRaisesRegex(MissionOperationContractError, "duplicate JSON key"):
             parse_semantic_request_bytes(duplicate)
         nonfinite = duplicate.replace(
-            b'{"focus_question":null,"focus_question":"x"}', b'{"focus_question":NaN}'
+            b'{"unexpected":null,"unexpected":"x"}', b'{"unexpected":NaN}'
         )
         with self.assertRaisesRegex(MissionOperationContractError, "non-finite"):
             parse_semantic_request_bytes(nonfinite)
 
     def test_closed_request_and_recursive_owner_fact_rejection_precede_effect(self) -> None:
-        valid = _request(ORIENT, {"focus_question": None})
+        valid = _request(ORIENT, {})
         self.assertEqual(deep_thaw(validate_semantic_request(valid)), valid)
         with self.assertRaises(MissionOperationContractError) as unknown:
             validate_semantic_request({**valid, "extra": "not allowed"})
@@ -230,8 +175,8 @@ class MissionOperationContractTests(unittest.TestCase):
         ]
         for forbidden in forbidden_values:
             with self.subTest(forbidden=forbidden):
-                request = _request(ORIENT, {"focus_question": None})
-                request["input"] = {"focus_question": None, **forbidden}
+                request = _request(ORIENT, {})
+                request["input"] = forbidden
                 with self.assertRaises(MissionOperationContractError) as caught:
                     validate_semantic_request(request)
                 self.assertEqual(
@@ -262,7 +207,7 @@ class MissionOperationContractTests(unittest.TestCase):
                 "purpose": "Read exact material.",
                 "items": [
                     {
-                        "handle": "evidence.1",
+                        "id": "evidence:evidence.1",
                         "kind": "worker_output",
                         "title": "Exact obstruction",
                         "readable_content": "The proposed inequality fails at n=3.",
@@ -289,23 +234,31 @@ class MissionOperationContractTests(unittest.TestCase):
 
     def test_interpretation_is_one_retryable_evidence_lineage_per_call(self) -> None:
         schema = deep_thaw(semantic_request_schema(INTERPRET_MATERIAL))
-        handles = schema["properties"]["input"]["properties"][
-            "captured_material_handles"
-        ]
-        self.assertEqual(handles["minItems"], 1)
-        self.assertEqual(handles["maxItems"], 1)
+        properties = schema["properties"]["input"]["properties"]
+        self.assertIn("captured_material_id", properties)
+        self.assertNotIn("captured_material_ids", properties)
+        request = _request(
+            INTERPRET_MATERIAL,
+            {
+                "captured_material_id": "evidence:capture.first",
+                "interpretation": "The worker isolated a usable obstruction.",
+                "strength": "heuristic",
+                "limitations": ["The general case remains open."],
+                "significance": "This changes the next experiment.",
+            },
+        )
+        self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
         plural = _request(
             INTERPRET_MATERIAL,
             {
-                "captured_material_handles": ["capture:first", "capture:second"],
-                "subject": "Reject a cross-lineage interpretation request.",
-                "scope": "Two unrelated captured outputs.",
+                "captured_material_ids": [
+                    "evidence:capture.first",
+                    "evidence:capture.second",
+                ],
+                "interpretation": "Reject a cross-lineage interpretation request.",
                 "strength": "heuristic",
                 "limitations": [],
-                "non_inferences": [],
-                "dependencies": [],
-                "mission_significance": "No partial semantic write is allowed.",
-                "resulting_decision": None,
+                "significance": "No partial semantic write is allowed.",
             },
         )
         with self.assertRaises(MissionOperationContractError) as caught:

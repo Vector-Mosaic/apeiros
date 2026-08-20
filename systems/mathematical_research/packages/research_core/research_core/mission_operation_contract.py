@@ -1,21 +1,18 @@
 """Canonical compact contract for the RH Mission semantic console.
 
 The six operations below are the only executive-facing Mission capabilities.
-Model, CLI, qualifier, and runner surfaces project this owner; they may omit
+Model and CLI surfaces project this owner; they may omit
 operations but cannot redefine a branch.  Requests carry mathematical meaning
 only.  MissionInterface injects all identity, authority, state, clock, byte,
-custody, model, lease, and resource facts before composing domain owners.
+storage, lease, and resource facts before composing domain owners.
 """
 
 from __future__ import annotations
 
-import hashlib
 from typing import Any, Iterable, Mapping, Sequence
 
-from .json_support import canonical_json_bytes, loads_strict_json_object
-from .mission_model import STRATEGY_READY_SESSION_FUNCTIONS
+from .json_support import loads_strict_json_object
 from .research_model import deep_freeze, deep_thaw
-from .research_semantics import AttentionTransition, StrategyDecisionClass
 from .validator import _schema_violations
 
 
@@ -104,42 +101,17 @@ def _nullable(schema: Mapping[str, Any]) -> dict[str, Any]:
 
 _TEXT = _text()
 _TEXTS = _array(_TEXT)
-_REF = _closed({"handle": _TEXT, "why": _TEXT})
+_REF = _closed({"id": _TEXT, "why": _TEXT})
 _REFS = _array(_REF)
 _KNOWN_OMISSION = _closed({"description": _TEXT, "possible_consequence": _TEXT})
 _DEPENDENCY = _closed(
-    {"handle": _TEXT, "change_that_matters": _TEXT, "dependent_judgment": _TEXT}
+    {"id": _TEXT, "change_that_matters": _TEXT, "dependent_judgment": _TEXT}
 )
 _INDEPENDENCE = _closed(
     {"purpose": _TEXT, "temporarily_withheld": _TEXTS, "collision_condition": _TEXT}
 )
-_STRATEGY_READY_UNIT_KIND = _enum(
-    *(item.value for item in sorted(STRATEGY_READY_SESSION_FUNCTIONS, key=lambda item: item.value))
-)
-_STRATEGY_READY_UNIT = _closed(
-    {
-        "unit_kind": _STRATEGY_READY_UNIT_KIND,
-        "exact_reference": _TEXT,
-        "question": _TEXT,
-        "decisive_discriminator": _TEXT,
-        "expected_decision_consequence": _TEXT,
-        "stop_or_reconsideration_condition": _TEXT,
-    }
-)
-_STRATEGY_ELIGIBILITY_ITEM = _closed(
-    {
-        "unit_kind": _STRATEGY_READY_UNIT_KIND,
-        "exact_reference": _TEXT,
-        "status": _enum("eligible", "rejected", "blocked"),
-        "basis": _TEXT,
-    }
-)
-_STRATEGY_SUCCESSOR = _closed(
-    {"successor_target": _TEXT, "changed_leverage": _TEXT}
-)
-
 _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
-    ORIENT: _closed({"focus_question": _nullable(_TEXT)}),
+    ORIENT: _closed({}),
     RETRIEVE: {
         "oneOf": [
             _closed(
@@ -149,29 +121,19 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
                 {
                     "mode": {"const": "read"},
                     "purpose": _TEXT,
-                    "handles": _array(_TEXT, nonempty=True),
+                    "ids": _array(_TEXT, nonempty=True),
                 }
             ),
         ]
     },
     RECORD_STRATEGY: _closed(
         {
-            "strategy_handle": _TEXT,
-            "decision_class": _enum(*(item.value for item in StrategyDecisionClass)),
-            "attention_transition": _enum(
-                *(item.value for item in AttentionTransition)
-            ),
-            "attention_state": _enum(
-                "active", "ready_unallocated", "dormant", "superseded"
-            ),
-            "selected_action": _TEXT,
-            "selected_ready_unit": _nullable(_STRATEGY_READY_UNIT),
-            "exact_no_unit_reason": _nullable(_TEXT),
-            "concise_rationale": _TEXT,
-            "evidence_basis": _TEXTS,
-            "eligibility_frontier": _array(_STRATEGY_ELIGIBILITY_ITEM),
-            "successor_mapping": _nullable(_STRATEGY_SUCCESSOR),
-        }
+            "decision": _TEXT,
+            "rationale": _TEXT,
+            "next_action": _TEXT,
+            "selected_evidence": _TEXTS,
+        },
+        required=("decision", "rationale", "next_action"),
     ),
     RECORD_CONTEXT: _closed(
         {
@@ -180,15 +142,13 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
             "known_material_omissions": _array(_KNOWN_OMISSION),
             "dependencies": _array(_DEPENDENCY),
             "independence": _nullable(_INDEPENDENCE),
-        }
+        },
+        required=("subject",),
     ),
     INTERPRET_MATERIAL: _closed(
         {
-            "captured_material_handles": _array(
-                _TEXT, nonempty=True, maximum=1
-            ),
-            "subject": _TEXT,
-            "scope": _TEXT,
+            "captured_material_id": _TEXT,
+            "interpretation": _TEXT,
             "strength": _enum(
                 "heuristic",
                 "numerical_diagnostic",
@@ -204,10 +164,7 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
                 "uninterpreted",
             ),
             "limitations": _TEXTS,
-            "non_inferences": _TEXTS,
-            "dependencies": _REFS,
-            "mission_significance": _TEXT,
-            "resulting_decision": _nullable(_TEXT),
+            "significance": _TEXT,
         }
     ),
     CHECKPOINT: _closed(
@@ -216,23 +173,24 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
                 "continue", "redirect", "pause", "close", "adopt", "revise", "stop"
             ),
             "frontier": _TEXT,
-            "strategy_and_rationale": _TEXT,
-            "rejected_alternatives": _TEXTS,
-            "live_and_dormant_branches": _TEXTS,
-            "strongest_evidence": _REFS,
-            "objections": _TEXTS,
-            "failed_mechanisms": _TEXTS,
+            "strategy": _TEXT,
+            "selected_evidence": _TEXTS,
             "open_questions": _TEXTS,
-            "material_context": _REFS,
-            "resource_posture": _TEXT,
             "next_reassessment": _TEXT,
-        }
+        },
+        required=(
+            "disposition",
+            "frontier",
+            "strategy",
+            "open_questions",
+            "next_reassessment",
+        ),
     ),
 }
 
 _READABLE_ITEM = _closed(
     {
-        "handle": _TEXT,
+        "id": _TEXT,
         "kind": _TEXT,
         "title": _TEXT,
         "readable_content": _TEXT,
@@ -253,7 +211,7 @@ _READ_RESULTS: Mapping[str, Mapping[str, Any]] = {
 }
 _WRITE_RESULT = _closed(
     {
-        "record_handle": _TEXT,
+        "record_id": _TEXT,
         "revision": {"type": "integer", "minimum": 1},
         "semantic_summary": _TEXT,
     }
@@ -477,25 +435,18 @@ if tuple(_BY_ID) != MISSION_OPERATION_ORDER or len(_BY_VERB) != len(_OPERATIONS)
 
 _CONTRACT = {
     "schema_version": MISSION_OPERATION_CONTRACT_SCHEMA_VERSION,
-    "stability": "experimental_preactivation",
-    "activation_state": "preactivation_only",
+    "stability": "noncanonical_runtime",
+    "activation_state": "active_source_contract",
     "authority_owner": "mathematical_research.research_core",
     "request_schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
     "result_schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
     "operations": list(_OPERATIONS),
 }
-MISSION_OPERATION_CONTRACT_SHA256 = hashlib.sha256(
-    canonical_json_bytes(_CONTRACT)
-).hexdigest()
 _FROZEN_CONTRACT = deep_freeze(_CONTRACT)
 
 
 def mission_operation_contract() -> Mapping[str, Any]:
     return _FROZEN_CONTRACT
-
-
-def mission_operation_contract_sha256() -> str:
-    return MISSION_OPERATION_CONTRACT_SHA256
 
 
 def mission_operation_ids() -> tuple[str, ...]:
@@ -612,17 +563,9 @@ def project_model_operations(
     }
     projection = {
         "schema_version": MISSION_MODEL_PROJECTION_SCHEMA_VERSION,
-        "contract_schema_version": MISSION_OPERATION_CONTRACT_SCHEMA_VERSION,
-        "contract_sha256": MISSION_OPERATION_CONTRACT_SHA256,
         "allowed_operations": list(allowed),
         "input_schema": input_schema,
-        "result_schemas": {
-            item: deep_thaw(semantic_result_schema(item)) for item in allowed
-        },
     }
-    projection["input_schema_sha256"] = hashlib.sha256(
-        canonical_json_bytes(input_schema)
-    ).hexdigest()
     return deep_freeze(projection)
 
 
@@ -632,8 +575,6 @@ def project_cli_operations(
     allowed = _subset(allowed_operations)
     projection = {
         "schema_version": MISSION_CLI_PROJECTION_SCHEMA_VERSION,
-        "contract_schema_version": MISSION_OPERATION_CONTRACT_SCHEMA_VERSION,
-        "contract_sha256": MISSION_OPERATION_CONTRACT_SHA256,
         "allowed_operations": list(allowed),
         "verbs": [
             {
@@ -652,9 +593,6 @@ def project_cli_operations(
             for operation in allowed
         ],
     }
-    projection["projection_sha256"] = hashlib.sha256(
-        canonical_json_bytes(projection)
-    ).hexdigest()
     return deep_freeze(projection)
 
 
@@ -664,9 +602,7 @@ def project_operation_capabilities(
     projection = project_cli_operations(allowed_operations)
     return deep_freeze(
         {
-            "contract_schema_version": MISSION_OPERATION_CONTRACT_SCHEMA_VERSION,
-            "contract_sha256": MISSION_OPERATION_CONTRACT_SHA256,
-            "activation_state": "preactivation_only",
+            "activation_state": "noncanonical_runtime",
             "canonical_effect": "none",
             "public_effect": "none",
             "provider_effect": "none",
@@ -839,7 +775,6 @@ __all__ = [
     "MISSION_INTERFACE_EXECUTE_METHOD",
     "MISSION_INTERFACE_PREVIEW_METHOD",
     "MISSION_OPERATION_CONTRACT_SCHEMA_VERSION",
-    "MISSION_OPERATION_CONTRACT_SHA256",
     "MISSION_OPERATION_ORDER",
     "MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION",
     "MISSION_SEMANTIC_RESULT_SCHEMA_VERSION",
@@ -850,7 +785,6 @@ __all__ = [
     "RETRIEVE",
     "mission_operation",
     "mission_operation_contract",
-    "mission_operation_contract_sha256",
     "mission_operation_ids",
     "operation_from_cli_verb",
     "parse_semantic_request_bytes",

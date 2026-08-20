@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib.util
-import hashlib
 import io
 import json
 import subprocess
@@ -35,24 +34,10 @@ def _strategy_request() -> dict[str, object]:
     return _request(
         "record_strategy",
         {
-            "strategy_handle": "strategy:sign-gap",
-            "decision_class": "ordinary_continuation",
-            "attention_transition": "continue",
-            "attention_state": "active",
-            "selected_action": "localize the sign gap",
-            "selected_ready_unit": {
-                "unit_kind": "falsification",
-                "exact_reference": "ready-unit:sign-gap-obstruction",
-                "question": "Does the sign bridge survive the exact obstruction?",
-                "decisive_discriminator": "the bridge closes or fails exactly",
-                "expected_decision_consequence": "continue or reject the bridge",
-                "stop_or_reconsideration_condition": "stop at an exact obstruction",
-            },
-            "exact_no_unit_reason": None,
-            "concise_rationale": "It controls the current RH connection.",
-            "evidence_basis": [],
-            "eligibility_frontier": [],
-            "successor_mapping": None,
+            "decision": "Localize the sign gap.",
+            "rationale": "It controls the current RH connection.",
+            "next_action": "Test the exact sign-gap obstruction.",
+            "selected_evidence": [],
         },
     )
 
@@ -61,7 +46,6 @@ def _bridge_request(
     action: str,
     payload: dict[str, object],
     *,
-    qualification_id: str = "qualification.ga-r6",
     project_id: str = "project.rh",
     mission_id: str = "mission.1",
 ) -> dict[str, object]:
@@ -69,7 +53,6 @@ def _bridge_request(
         "schema_version": TOOL.MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION,
         "action": action,
         "binding": {
-            "qualification_id": qualification_id,
             "project_id": project_id,
             "mission_id": mission_id,
         },
@@ -80,13 +63,7 @@ def _bridge_request(
 def _epoch_projection(
     *, root_thread_id: str = "thread.root", successor: bool = False
 ) -> tuple[dict[str, object], str]:
-    reference = {
-        "kind": "evidence",
-        "identity": "evidence.epoch",
-        "revision": 1,
-        "payload_sha256": "a" * 64,
-    }
-    handle = TOOL.render_native_context_handle(reference)
+    epoch_id = "epoch.1"
     return (
         {
             "state": "open",
@@ -94,54 +71,12 @@ def _epoch_projection(
                 "document": {
                     "opening_disposition": "revise" if successor else "initial",
                     "goal_thread_id": root_thread_id,
+                    "executive_epoch_id": epoch_id,
                 },
-                "evidence_id": reference["identity"],
-                "evidence_revision": reference["revision"],
-                "evidence_payload_digest": reference["payload_sha256"],
             },
         },
-        handle,
+        epoch_id,
     )
-
-
-def _candidate_causal_graph() -> dict[str, object]:
-    return {
-        "schema_version": "mathematical_research.gate_a_candidate_causal_graph.v1",
-        "qualification_id": "qualification.ga-r6",
-        "predecessor": {
-            "epoch_handle": "epoch.predecessor",
-            "strategy_handles": ["strategy.1"],
-            "context_judgment_handles": ["context.1"],
-            "investigations": [
-                {
-                    "child_thread_handle": "thread.investigator.1",
-                    "assignment_handle": "assignment.1",
-                    "material_handles": ["material.1"],
-                },
-                {
-                    "child_thread_handle": "thread.investigator.2",
-                    "assignment_handle": "assignment.2",
-                    "material_handles": ["material.2"],
-                },
-            ],
-            "interpretation_handles": ["interpretation.1"],
-            "decision_edges": [
-                {
-                    "interpretation_handle": "interpretation.1",
-                    "decision_handle": "strategy.1",
-                }
-            ],
-            "checkpoint_handle": "checkpoint.predecessor",
-        },
-        "successor": {
-            "epoch_handle": "epoch.successor",
-            "predecessor_checkpoint_handle": "checkpoint.predecessor",
-            "predecessor_transcript_supplied": False,
-            "predecessor_workspace_supplied": False,
-            "disposition": "revise",
-            "disposition_handle": "strategy.successor",
-        },
-    }
 
 
 class RhMissionCliTests(unittest.TestCase):
@@ -172,7 +107,7 @@ class RhMissionCliTests(unittest.TestCase):
                         [
                             "host-bridge",
                             "--workspace-root",
-                            "C:\\disposable\\gate-a",
+                            "C:\\rh-mission\\workspace",
                             "--project-id",
                             project_id,
                             "--mission-id",
@@ -211,14 +146,6 @@ class RhMissionCliTests(unittest.TestCase):
                 "checkpoint",
             ],
         )
-        self.assertEqual(
-            payload["mission_operation_contract_sha256"],
-            TOOL.MISSION_OPERATION_CONTRACT_SHA256,
-        )
-        self.assertEqual(
-            payload["model_projection"]["contract_sha256"],
-            payload["cli_projection"]["contract_sha256"],
-        )
         self.assertNotIn(
             "evidence-ingest-native",
             [item["name"] for item in payload["verbs"]],
@@ -254,7 +181,7 @@ class RhMissionCliTests(unittest.TestCase):
 
     def test_host_binding_maps_only_authorized_successor_dispositions(self) -> None:
         for disposition in ("adopt", "revise"):
-            epoch, handle = _epoch_projection(successor=True)
+            epoch, epoch_id = _epoch_projection(successor=True)
             epoch["entry"]["document"]["opening_disposition"] = disposition
             binding = TOOL._current_epoch_binding(
                 SimpleNamespace(current_epoch=lambda: epoch)
@@ -264,7 +191,7 @@ class RhMissionCliTests(unittest.TestCase):
                 {
                     "role": "fresh_successor",
                     "rootThreadId": "thread.root",
-                    "executiveEpochHandle": handle,
+                    "executiveEpochId": epoch_id,
                 },
             )
 
@@ -277,31 +204,19 @@ class RhMissionCliTests(unittest.TestCase):
         ):
             TOOL._current_epoch_binding(SimpleNamespace(current_epoch=lambda: stopped))
 
-    def test_owner_genesis_creates_one_real_noncanonical_mission_from_exact_owner_input(
-        self,
-    ) -> None:
-        seed_path = (
-            REPO_ROOT
-            / "systems"
-            / "mathematical_research"
-            / "contracts"
-            / "rh_autonomous_mission_seed.v1.json"
-        )
-        seed = json.loads(seed_path.read_text(encoding="utf-8"))
-        canonical_result = TOOL.load_canonical_snapshot(REPO_ROOT)
-        self.assertTrue(canonical_result.ok, canonical_result.failure)
-        canonical = canonical_result.value
-        assert canonical is not None
-        validated = TOOL.validate_mission_bundle(seed)
-        self.assertTrue(validated.ok, validated.failure)
-        bundle = validated.value
-        assert bundle is not None
+    def test_owner_genesis_accepts_one_valid_productive_seed(self) -> None:
         source_commit = "a" * 40
-        authority_source_ref = "owner.authorization.research operator.rh.autonomous.20260819"
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             workspace = (root / "mission").resolve()
+            seed = json.loads(
+                (REPO_ROOT / TOOL.MISSION_SEED_RELATIVE_PATH).read_text(
+                    encoding="utf-8"
+                )
+            )
+            seed_path = (root / "mission-seed.json").resolve()
+            seed_path.write_text(json.dumps(seed), encoding="utf-8")
             release_record = root / "release.json"
             release_record.write_text(
                 json.dumps(
@@ -312,35 +227,14 @@ class RhMissionCliTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            owner_command_id = "owner-genesis:" + hashlib.sha256(
-                TOOL.canonical_json_bytes(
-                    {
-                        "project_id": "project.riemann_hypothesis",
-                        "mission_id": "mission.example.rh.fixture5",
-                        "workspace_root": str(workspace),
-                        "source_commit": source_commit,
-                        "canonical_state_sha256": canonical.raw_sha256,
-                        "mission_bundle_sha256": bundle.digest_sha256,
-                        "authority_source_ref": authority_source_ref,
-                    }
-                )
-            ).hexdigest()
             request_path = root / "owner-genesis.json"
             request_path.write_text(
                 json.dumps(
                     {
                         "schema_version": TOOL.MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION,
-                        "binding": {
-                            "project_id": "project.riemann_hypothesis",
-                            "mission_id": "mission.example.rh.fixture5",
-                            "workspace_root": str(workspace),
-                            "source_commit": source_commit,
-                            "canonical_state_sha256": canonical.raw_sha256,
-                            "mission_bundle_sha256": bundle.digest_sha256,
-                            "authority_source_ref": authority_source_ref,
-                            "owner_command_id": owner_command_id,
-                        },
-                        "mission_bundle": seed,
+                        "mission_id": "mission.example.rh.fixture6",
+                        "workspace_root": str(workspace),
+                        "source_commit": source_commit,
                     }
                 ),
                 encoding="utf-8",
@@ -348,6 +242,7 @@ class RhMissionCliTests(unittest.TestCase):
             stream = io.StringIO()
             with (
                 patch.object(TOOL, "MISSION_RELEASE_RECORD_PATH", release_record),
+                patch.object(TOOL, "MISSION_SEED_RELATIVE_PATH", seed_path),
                 redirect_stdout(stream),
             ):
                 exit_code = TOOL.main(
@@ -358,7 +253,7 @@ class RhMissionCliTests(unittest.TestCase):
                         "--project-id",
                         "project.riemann_hypothesis",
                         "--mission-id",
-                        "mission.example.rh.fixture5",
+                        "mission.example.rh.fixture6",
                         "--request",
                         str(request_path.resolve()),
                         "--format",
@@ -368,17 +263,24 @@ class RhMissionCliTests(unittest.TestCase):
             payload = json.loads(stream.getvalue())
             self.assertEqual(exit_code, 0, payload)
             self.assertEqual(payload["data"]["status"], "initialized")
-            self.assertEqual(payload["data"]["owner_command_id"], owner_command_id)
-            self.assertEqual(payload["data"]["provider_effect"], "none")
-            self.assertEqual(payload["data"]["canonical_effect"], "none")
+            self.assertEqual(
+                payload["data"],
+                {
+                    "status": "initialized",
+                    "project_id": "project.riemann_hypothesis",
+                    "mission_id": "mission.example.rh.fixture6",
+                    "workspace_root": str(workspace),
+                    "source_commit": source_commit,
+                },
+            )
             reopened = TOOL.MissionInterface.open(
                 workspace,
                 "project.riemann_hypothesis",
-                "mission.example.rh.fixture5",
+                "mission.example.rh.fixture6",
             )
             self.assertEqual(
                 reopened.mission_projection()["mission"]["mission_id"],
-                "mission.example.rh.fixture5",
+                "mission.example.rh.fixture6",
             )
 
     def test_request_loader_rejects_duplicate_keys_and_relative_paths(self) -> None:
@@ -405,6 +307,18 @@ class RhMissionCliTests(unittest.TestCase):
             "invalid_invocation",
         )
 
+    def test_workspace_integrity_failure_is_not_a_local_input_rejection(self) -> None:
+        def fail_reconstruct() -> object:
+            raise TOOL.WorkspaceIntegrityError("shared Mission store is unavailable")
+
+        facade = SimpleNamespace(reconstruct=fail_reconstruct)
+        exit_code, payload = self._run_bridge(
+            _bridge_request("reconstruct", {"role": "host"}),
+            facade,
+        )
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(payload["errors"][0]["code"], "workspace_error")
+
     def test_direct_mutating_verbs_require_host_bridge_before_owner_or_file_access(
         self,
     ) -> None:
@@ -421,7 +335,7 @@ class RhMissionCliTests(unittest.TestCase):
                             [
                                 verb,
                                 "--workspace-root",
-                                "C:\\disposable\\gate-a",
+                                "C:\\rh-mission\\workspace",
                                 "--project-id",
                                 "project.rh",
                                 "--mission-id",
@@ -455,7 +369,7 @@ class RhMissionCliTests(unittest.TestCase):
                         [
                             "orient",
                             "--workspace-root",
-                            "C:\\disposable\\gate-a",
+                            "C:\\rh-mission\\workspace",
                             "--project-id",
                             "project.rh",
                             "--mission-id",
@@ -481,19 +395,19 @@ class RhMissionCliTests(unittest.TestCase):
             "result": {
                 "panorama": [
                     {
-                        "handle": "mission.frontier",
+                        "id": "context:mission.frontier",
                         "kind": "frontier",
                         "title": "RH frontier",
                         "readable_content": "One exact unresolved bridge remains.",
                         "completeness": "structured_view",
                     }
                 ],
-                "retrieval_routes": ["retrieve any exact Evidence by handle"],
+                "retrieval_routes": ["retrieve readable material by id"],
                 "material_uncertainties": [],
             },
             "error": None,
         }
-        request = _request("orient", {"focus_question": "Which route has leverage?"})
+        request = _request("orient", {})
         facade = SimpleNamespace(execute_semantic_operation=lambda _request: expected)
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "orient.json"
@@ -505,7 +419,7 @@ class RhMissionCliTests(unittest.TestCase):
                         [
                             "orient",
                             "--workspace-root",
-                            "C:\\disposable\\gate-a",
+                            "C:\\rh-mission\\workspace",
                             "--project-id",
                             "project.rh",
                             "--mission-id",
@@ -519,7 +433,7 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(json.loads(stream.getvalue())["data"], expected)
         opened.assert_called_once_with(
-            "C:\\disposable\\gate-a", "project.rh", "mission.1"
+            "C:\\rh-mission\\workspace", "project.rh", "mission.1"
         )
 
     def test_mutation_preview_uses_contract_projected_adapter(self) -> None:
@@ -527,10 +441,7 @@ class RhMissionCliTests(unittest.TestCase):
             "schema_version": "mathematical_research.mission_semantic_preview.v1",
             "operation": "record_strategy",
             "status": "validated",
-            "contract_sha256": TOOL.MISSION_OPERATION_CONTRACT_SHA256,
             "would_effect": "noncanonical_mission_state",
-            "semantic_request_sha256": "a" * 64,
-            "owner_state_sha256": "b" * 64,
             "canonical_effect": "none",
             "public_effect": "none",
             "provider_effect": "none",
@@ -550,7 +461,7 @@ class RhMissionCliTests(unittest.TestCase):
                         [
                             "record-strategy",
                             "--workspace-root",
-                            "C:\\disposable\\gate-a",
+                            "C:\\rh-mission\\workspace",
                             "--project-id",
                             "project.rh",
                             "--mission-id",
@@ -592,7 +503,7 @@ class RhMissionCliTests(unittest.TestCase):
                         [
                             "record-strategy",
                             "--workspace-root",
-                            "C:\\disposable\\gate-a",
+                            "C:\\rh-mission\\workspace",
                             "--project-id",
                             "project.rh",
                             "--mission-id",
@@ -620,14 +531,14 @@ class RhMissionCliTests(unittest.TestCase):
             "result": {
                 "panorama": [
                     {
-                        "handle": "mission.frontier",
+                        "id": "context:mission.frontier",
                         "kind": "frontier",
                         "title": "RH frontier",
                         "readable_content": "One exact unresolved bridge remains.",
                         "completeness": "structured_view",
                     }
                 ],
-                "retrieval_routes": ["retrieve the exact frontier by handle"],
+                "retrieval_routes": ["retrieve the readable frontier by id"],
                 "material_uncertainties": [],
             },
             "error": None,
@@ -647,11 +558,6 @@ class RhMissionCliTests(unittest.TestCase):
             def execute_semantic_operation(value: object) -> dict[str, object]:
                 calls.append(("execute", value))
                 return orient_result
-
-            @staticmethod
-            def mission_projection() -> dict[str, object]:
-                calls.append(("mission_projection", None))
-                return {"state": "projected"}
 
             @staticmethod
             def reconstruct() -> dict[str, object]:
@@ -680,80 +586,48 @@ class RhMissionCliTests(unittest.TestCase):
                 calls.append(("failed", value))
                 return {"status": "failed_recorded"}
 
-            @staticmethod
-            def build_semantic_review_manifest_from_owner(
-                value: object,
-            ) -> dict[str, object]:
-                calls.append(("manifest", value))
-                return {"status": "manifest_built"}
-
         facade = Facade()
         open_payload: dict[str, object] = {
-            "qualificationId": "qualification.ga-r6",
             "role": "predecessor",
             "openingDisposition": "initial",
             "rootThreadId": "thread.root",
-            "rootTurnId": None,
             "objective": "Investigate one exact RH obstruction.",
             "tokenBudget": 10_000,
             "wallClockMs": 60_000,
             "maxConcurrentSubagents": 2,
-            "workspaceRoot": "C:\\disposable\\gate-a",
-            "predecessorCheckpointHandle": None,
-            "predecessorTranscriptSupplied": False,
-            "predecessorWorkspaceSupplied": False,
+            "workspaceRoot": "C:\\rh-mission\\workspace",
         }
-        semantic_request = _request("orient", {"focus_question": None})
+        semantic_request = _request("orient", {})
         semantic_binding: dict[str, object] = {
-            "qualificationId": "qualification.ga-r6",
             "role": "predecessor",
             "rootThreadId": "thread.root",
-            "rootTurnId": "turn.root.1",
-            "callId": "call.1",
-            "boundaryEventOrdinal": 1,
         }
         observation: dict[str, object] = {
             "observationId": "observation.1",
             "materialKind": "output",
             "content": "Exact investigator output.",
             "rootThreadId": "thread.root",
-            "parentThreadId": "thread.root",
             "childThreadId": "thread.child.1",
-            "depth": 1,
-            "rootTurnId": "turn.root.1",
-            "sourceThreadId": "thread.child.1",
-            "sourceTurnId": "turn.child.1",
-            "sourceCallId": "call.child.1",
-            "sourceTool": "wait",
-            "observedAtEventOrdinal": 2,
-            "completedAt": "2026-08-13T12:00:00Z",
-            "provider": "openai",
-            "model": "gpt-5.6-sol",
-            "reasoningEffort": "ultra",
         }
         epoch_binding: dict[str, object] = {
-            "qualificationId": "qualification.ga-r6",
             "role": "predecessor",
             "rootThreadId": "thread.root",
-            "executiveEpochHandle": epoch_handle,
+            "executiveEpochId": epoch_handle,
         }
         context: dict[str, object] = {
             "threadId": "thread.child.1",
-            "turnId": "turn.child.1",
             "reason": "goal_failed",
             "containmentScope": "goal_local",
         }
         stop_binding: dict[str, object] = {
-            "qualificationId": "qualification.ga-r6",
             "role": "predecessor",
-            "executiveEpochHandle": epoch_handle,
+            "executiveEpochId": epoch_handle,
         }
         fence_context = {
             **context,
             "reason": "unknown_effect",
             "containmentScope": "mission_fence",
         }
-        graph = _candidate_causal_graph()
         cases = [
             ("open_executive_epoch", open_payload, {"status": "opened"}),
             (
@@ -762,13 +636,8 @@ class RhMissionCliTests(unittest.TestCase):
                 orient_result,
             ),
             (
-                "mission_projection",
-                {"qualificationId": "qualification.ga-r6", "role": "preflight"},
-                {"state": "projected"},
-            ),
-            (
                 "reconstruct",
-                {"qualificationId": "qualification.ga-r6", "role": "host"},
+                {"role": "host"},
                 {"state": "reconstructed"},
             ),
             (
@@ -791,14 +660,6 @@ class RhMissionCliTests(unittest.TestCase):
                 {"context": context, "binding": stop_binding},
                 {"status": "failed_recorded"},
             ),
-            (
-                "build_semantic_review_manifest",
-                {
-                    "qualificationId": "qualification.ga-r6",
-                    "candidateCausalGraph": graph,
-                },
-                {"status": "manifest_built"},
-            ),
         ]
         for action, action_payload, expected in cases:
             with self.subTest(action=action):
@@ -813,19 +674,11 @@ class RhMissionCliTests(unittest.TestCase):
             [
                 ("open", open_payload),
                 ("execute", semantic_request),
-                ("mission_projection", None),
                 ("reconstruct", None),
                 ("capture", observation),
                 ("terminate", context),
                 ("fence", fence_context),
                 ("failed", context),
-                (
-                    "manifest",
-                    {
-                        "qualificationId": "qualification.ga-r6",
-                        "candidateCausalGraph": graph,
-                    },
-                ),
             ],
         )
 
@@ -836,14 +689,10 @@ class RhMissionCliTests(unittest.TestCase):
             execute_semantic_operation=lambda _request: {},
         )
         valid_payload = {
-            "request": _request("orient", {"focus_question": None}),
+            "request": _request("orient", {}),
             "binding": {
-                "qualificationId": "qualification.ga-r6",
                 "role": "predecessor",
                 "rootThreadId": "thread.other",
-                "rootTurnId": "turn.1",
-                "callId": "call.1",
-                "boundaryEventOrdinal": 1,
             },
         }
         mismatched_epoch = _bridge_request(
@@ -891,11 +740,10 @@ class RhMissionCliTests(unittest.TestCase):
         )
 
         projected_with_phase = _bridge_request(
-            "mission_projection",
+            "reconstruct",
             {
-                "qualificationId": "qualification.ga-r6",
-                "role": "preflight",
-                "phase": "predecessor_complete",
+                "role": "host",
+                "phase": "unsupported",
             },
         )
         exit_code, result = self._run_bridge(projected_with_phase, facade)
@@ -911,19 +759,7 @@ class RhMissionCliTests(unittest.TestCase):
             "materialKind": "not-an-owner-kind",
             "content": "Exact observed material.",
             "rootThreadId": "thread.root",
-            "parentThreadId": "thread.root",
             "childThreadId": "thread.child.1",
-            "depth": 1,
-            "rootTurnId": "turn.root.1",
-            "sourceThreadId": "thread.child.1",
-            "sourceTurnId": "turn.child.1",
-            "sourceCallId": "call.child.1",
-            "sourceTool": "wait",
-            "observedAtEventOrdinal": 2,
-            "completedAt": "2026-08-13T12:00:00Z",
-            "provider": "openai",
-            "model": "gpt-5.6-sol",
-            "reasoningEffort": "ultra",
         }
 
         def reject_owner(_observation: object) -> dict[str, object]:
@@ -941,10 +777,9 @@ class RhMissionCliTests(unittest.TestCase):
             {
                 "observation": observation,
                 "binding": {
-                    "qualificationId": "qualification.ga-r6",
                     "role": "predecessor",
                     "rootThreadId": "thread.root",
-                    "executiveEpochHandle": epoch_handle,
+                    "executiveEpochId": epoch_handle,
                 },
             },
         )
@@ -955,43 +790,37 @@ class RhMissionCliTests(unittest.TestCase):
         )
         self.assertIn("owner material kind", result["errors"][0]["message"])
 
-    def test_host_bridge_honors_owner_capability_unavailability(self) -> None:
+    def test_host_bridge_dispatches_callable_without_capability_self_description(
+        self,
+    ) -> None:
         request = _bridge_request(
             "reconstruct",
-            {"qualificationId": "qualification.ga-r6", "role": "host"},
+            {"role": "host"},
         )
         with patch.object(
             TOOL.MissionInterface,
             "capabilities",
-            return_value={"operations": {}, "owner_operations": {}},
-        ):
-            exit_code, result = self._run_bridge(request, SimpleNamespace())
+            side_effect=AssertionError("bridge dispatch must not query self-description"),
+        ) as capabilities:
+            exit_code, result = self._run_bridge(
+                request,
+                SimpleNamespace(reconstruct=lambda: {"state": "reconstructed"}),
+            )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"], {"state": "reconstructed"})
+        capabilities.assert_not_called()
+
+    def test_host_bridge_requires_the_mapped_owner_method_to_be_callable(self) -> None:
+        request = _bridge_request("reconstruct", {"role": "host"})
+        exit_code, result = self._run_bridge(request, SimpleNamespace())
         self.assertEqual(exit_code, 1)
-        self.assertEqual(
-            result["errors"][0]["code"], "mission_operation_unavailable"
-        )
+        self.assertEqual(result["errors"][0]["code"], "mission_operation_unavailable")
         self.assertEqual(
             result["errors"][0]["missing_owner_primitives"], ["reconstruct"]
         )
 
-    def test_host_bridge_rejects_candidate_graph_qualification_mismatch(self) -> None:
-        graph = _candidate_causal_graph()
-        graph["qualification_id"] = "qualification.other"
-        request = _bridge_request(
-            "build_semantic_review_manifest",
-            {
-                "qualificationId": "qualification.ga-r6",
-                "candidateCausalGraph": graph,
-            },
-        )
-        exit_code, result = self._run_bridge(request, SimpleNamespace())
-        self.assertEqual(exit_code, 1)
-        self.assertEqual(
-            result["errors"][0]["code"], "mission_host_bridge_binding_mismatch"
-        )
-
     def test_unintegrated_interface_is_honestly_unavailable(self) -> None:
-        request = _request("orient", {"focus_question": None})
+        request = _request("orient", {})
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "orient.json"
             path.write_text(json.dumps(request), encoding="utf-8")
@@ -1004,7 +833,7 @@ class RhMissionCliTests(unittest.TestCase):
                         [
                             "orient",
                             "--workspace-root",
-                            "C:\\disposable\\gate-a",
+                            "C:\\rh-mission\\workspace",
                             "--project-id",
                             "project.rh",
                             "--mission-id",

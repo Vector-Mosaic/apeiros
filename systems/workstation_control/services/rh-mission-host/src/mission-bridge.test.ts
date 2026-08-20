@@ -53,7 +53,6 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
       missionScriptPath,
       projectId: 'project.rh',
       missionId: 'mission.rh',
-      qualificationId: 'qualification.rh',
       bridgeTimeoutMs: 1_000,
     },
     runner,
@@ -61,14 +60,11 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
   const request = {
     schema_version: 'mathematical_research.mission_semantic_request.v1',
     operation: 'orient',
-    input: { focus_question: null },
+    input: {},
   }
   const result = await bridge.executeSemanticOperation(request, {
     role: 'predecessor',
     rootThreadId: 'thread.root',
-    rootTurnId: 'turn.root',
-    callId: 'call.1',
-    boundaryEventOrdinal: 3,
   })
 
   assert.deepEqual(result, { accepted: true })
@@ -76,19 +72,14 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     schema_version: 'mathematical_research.mission_host_bridge_request.v1',
     action: 'execute_semantic_operation',
     binding: {
-      qualification_id: 'qualification.rh',
       project_id: 'project.rh',
       mission_id: 'mission.rh',
     },
     payload: {
       request,
       binding: {
-        qualificationId: 'qualification.rh',
         role: 'predecessor',
         rootThreadId: 'thread.root',
-        rootTurnId: 'turn.root',
-        callId: 'call.1',
-        boundaryEventOrdinal: 3,
       },
     },
   })
@@ -107,7 +98,6 @@ test('Python bridge rejects a successful process with a non-owner result envelop
       missionScriptPath: path.join(root, 'rh_mission.py'),
       projectId: 'project.rh',
       missionId: 'mission.rh',
-      qualificationId: 'qualification.rh',
       bridgeTimeoutMs: 1_000,
     },
     async () => ({ exitCode: 0, stdout: JSON.stringify({ status: 'ok' }), stderr: '' }),
