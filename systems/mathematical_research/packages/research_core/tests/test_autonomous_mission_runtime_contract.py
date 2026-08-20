@@ -58,7 +58,7 @@ class RhAutonomousMissionRuntimeContractTests(unittest.TestCase):
         self.assertEqual(bundle.document["project_id"], "project.riemann_hypothesis")
         self.assertEqual(len(bundle.document["missions"]), 1)
         mission = bundle.document["missions"][0]
-        self.assertEqual(mission["mission_id"], "mission.example.rh.fixture1")
+        self.assertEqual(mission["mission_id"], "mission.example.rh.fixture2")
         self.assertEqual(mission["lifecycle"], "active")
         self.assertTrue(mission["effective"])
         self.assertTrue(mission["autonomous"])
@@ -77,7 +77,7 @@ class RhAutonomousMissionRuntimeContractTests(unittest.TestCase):
         )
         self.assertEqual(
             bundle.document["authorizations"][0]["authority_source_ref"],
-            "owner.authorization.research operator.rh.autonomous.20260818",
+            "owner.authorization.research operator.rh.autonomous.20260819",
         )
 
 

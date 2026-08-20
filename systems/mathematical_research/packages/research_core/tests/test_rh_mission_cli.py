@@ -297,7 +297,7 @@ class RhMissionCliTests(unittest.TestCase):
         bundle = validated.value
         assert bundle is not None
         source_commit = "a" * 40
-        authority_source_ref = "owner.authorization.research operator.rh.autonomous.20260818"
+        authority_source_ref = "owner.authorization.research operator.rh.autonomous.20260819"
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -316,7 +316,7 @@ class RhMissionCliTests(unittest.TestCase):
                 TOOL.canonical_json_bytes(
                     {
                         "project_id": "project.riemann_hypothesis",
-                        "mission_id": "mission.example.rh.fixture1",
+                        "mission_id": "mission.example.rh.fixture2",
                         "workspace_root": str(workspace),
                         "source_commit": source_commit,
                         "canonical_state_sha256": canonical.raw_sha256,
@@ -332,7 +332,7 @@ class RhMissionCliTests(unittest.TestCase):
                         "schema_version": TOOL.MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION,
                         "binding": {
                             "project_id": "project.riemann_hypothesis",
-                            "mission_id": "mission.example.rh.fixture1",
+                            "mission_id": "mission.example.rh.fixture2",
                             "workspace_root": str(workspace),
                             "source_commit": source_commit,
                             "canonical_state_sha256": canonical.raw_sha256,
@@ -358,7 +358,7 @@ class RhMissionCliTests(unittest.TestCase):
                         "--project-id",
                         "project.riemann_hypothesis",
                         "--mission-id",
-                        "mission.example.rh.fixture1",
+                        "mission.example.rh.fixture2",
                         "--request",
                         str(request_path.resolve()),
                         "--format",
@@ -374,11 +374,11 @@ class RhMissionCliTests(unittest.TestCase):
             reopened = TOOL.MissionInterface.open(
                 workspace,
                 "project.riemann_hypothesis",
-                "mission.example.rh.fixture1",
+                "mission.example.rh.fixture2",
             )
             self.assertEqual(
                 reopened.mission_projection()["mission"]["mission_id"],
-                "mission.example.rh.fixture1",
+                "mission.example.rh.fixture2",
             )
 
     def test_request_loader_rejects_duplicate_keys_and_relative_paths(self) -> None:
