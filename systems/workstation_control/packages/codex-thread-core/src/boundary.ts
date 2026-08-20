@@ -2452,39 +2452,54 @@ export class CodexAppServerBoundary extends EventEmitter implements CodexBoundar
     archived = false,
     reconcileActiveTurn = false,
   ): Promise<QualificationThreadBinding> {
-    const response = await this.request('thread/read', { threadId, includeTurns: reconcileActiveTurn })
-    const thread = extractThreadResult(response).thread
-    if (!thread || thread.id !== threadId) {
-      throw new Error('thread/read returned the wrong qualification lifecycle thread')
+    // A live lifecycle notification can precede convergence of the public
+    // thread representation. Re-observe the whole exact envelope; an archived
+    // terminal representation remains a strict one-shot read.
+    const attempts = archived ? 1 : DESCENDANT_RECONCILIATION_ATTEMPTS
+    let lastError: unknown = new Error('qualification lifecycle thread did not converge')
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        const response = await this.request('thread/read', { threadId, includeTurns: reconcileActiveTurn })
+        const thread = extractThreadResult(response).thread
+        if (!thread || thread.id !== threadId) {
+          throw new Error('thread/read returned the wrong qualification lifecycle thread')
+        }
+        const parentThreadId = typeof thread.parentThreadId === 'string' ? thread.parentThreadId : null
+        const parentBinding = parentThreadId ? this.findQualificationThreadBinding(parentThreadId) : null
+        if (!parentBinding) {
+          throw new Error('thread/read returned a qualification lifecycle thread with an unbound parent')
+        }
+        const descendant = this.validateAndRegisterQualificationDescendant(
+          parentBinding.rootThreadId,
+          parentBinding.runtime,
+          thread,
+          'read',
+          archived,
+          reconcileActiveTurn,
+        )
+        if (!archived) {
+          await this.attestQualificationThreadByResume(
+            parentBinding.rootThreadId,
+            parentBinding.runtime,
+            descendant,
+          )
+        }
+        if (reconcileActiveTurn) {
+          this.bindQualificationDescendantActiveTurn(descendant, thread)
+        }
+        return {
+          rootThreadId: parentBinding.rootThreadId,
+          runtime: parentBinding.runtime,
+          descendant,
+        }
+      } catch (error) {
+        lastError = error
+        if (attempt !== attempts - 1) {
+          await new Promise((resolve) => setTimeout(resolve, DESCENDANT_RECONCILIATION_DELAY_MS))
+        }
+      }
     }
-    const parentThreadId = typeof thread.parentThreadId === 'string' ? thread.parentThreadId : null
-    const parentBinding = parentThreadId ? this.findQualificationThreadBinding(parentThreadId) : null
-    if (!parentBinding) {
-      throw new Error('thread/read returned a qualification lifecycle thread with an unbound parent')
-    }
-    const descendant = this.validateAndRegisterQualificationDescendant(
-      parentBinding.rootThreadId,
-      parentBinding.runtime,
-      thread,
-      'read',
-      archived,
-      reconcileActiveTurn,
-    )
-    if (!archived) {
-      await this.attestQualificationThreadByResume(
-        parentBinding.rootThreadId,
-        parentBinding.runtime,
-        descendant,
-      )
-    }
-    if (reconcileActiveTurn) {
-      this.bindQualificationDescendantActiveTurn(descendant, thread)
-    }
-    return {
-      rootThreadId: parentBinding.rootThreadId,
-      runtime: parentBinding.runtime,
-      descendant,
-    }
+    throw lastError
   }
 
   private bindQualificationDescendantActiveTurn(
