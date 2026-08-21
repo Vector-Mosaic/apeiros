@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import sqlite3
 import sys
+import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -43,14 +46,13 @@ from research_core.validator import _schema_violations  # noqa: E402
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
     StaleCommandError,
-    WorkspaceIntegrityError,
+    WorkspaceIntegrityError,  # noqa: F401 - exported through this loaded tool module in tests
     WorkspaceStoreError,
 )
 
 
 TOOL_ID = "tool.mathematical_research.rh_mission"
 ENTRYPOINT = "python scripts/tools/rh_mission.py"
-MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION = (
     "mathematical_research.mission_host_bridge_request.v1"
 )
@@ -95,7 +97,6 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "reconstruct": {
         "owner_method": "reconstruct",
         "payload_keys": {"role"},
-        "optional_payload_keys": {"phase"},
     },
     "capture_native_material_observation": {
         "owner_method": "capture_native_material_observation",
@@ -131,6 +132,7 @@ _HOST_BRIDGE_OUTER_BINDING_KEYS = {
 _HOST_EXECUTIVE_ROLES = {"predecessor", "fresh_successor"}
 _HOST_NONEXECUTIVE_ROLES = {"host"}
 _HOST_ROLES = _HOST_EXECUTIVE_ROLES | _HOST_NONEXECUTIVE_ROLES
+_SQLITE_BUSY_RETRY_CADENCE_SECONDS = 0.05
 
 
 def _usage_contract() -> dict[str, Any]:
@@ -206,6 +208,11 @@ def _usage_contract() -> dict[str, Any]:
                     "Strict JSON file using the semantic request or trusted "
                     "Host bridge schema for the selected verb."
                 ),
+            },
+            {
+                "name": "--response",
+                "required": "host-bridge",
+                "summary": "Private response file adjacent to the Host request file.",
             },
             {
                 "name": "--dry-run",
@@ -352,6 +359,7 @@ def _parser() -> argparse.ArgumentParser:
     genesis.add_argument("--request", required=True)
     bridge = subparsers.add_parser("host-bridge")
     bridge.add_argument("--request", required=True)
+    bridge.add_argument("--response", required=True)
     for item in _CLI_PROJECTION["verbs"]:
         command = subparsers.add_parser(item["verb"])
         command.add_argument("--request", required=True)
@@ -360,7 +368,7 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _read_bounded_file(path_value: str, *, max_bytes: int, label: str) -> bytes:
+def _read_file(path_value: str, *, label: str) -> bytes:
     path = Path(path_value)
     if not path.is_absolute():
         raise ValueError(f"{label} must be an absolute path")
@@ -372,16 +380,12 @@ def _read_bounded_file(path_value: str, *, max_bytes: int, label: str) -> bytes:
         raise ValueError(f"{label} cannot be resolved: {exc}") from exc
     if not resolved.is_file():
         raise ValueError(f"{label} must be one existing non-symlink file")
-    size = resolved.stat().st_size
-    if size > max_bytes:
-        raise ValueError(f"{label} exceeds the {max_bytes}-byte limit")
     return resolved.read_bytes()
 
 
 def _read_request(path_value: str) -> Mapping[str, Any]:
-    raw = _read_bounded_file(
+    raw = _read_file(
         path_value,
-        max_bytes=MAX_REQUEST_BYTES,
         label="--request",
     )
     try:
@@ -410,7 +414,38 @@ def _result(
     }
 
 
-def _emit(payload: Mapping[str, Any], output_format: str) -> None:
+def _bridge_response_path(request_value: str, response_value: str) -> Path:
+    request = Path(request_value)
+    response = Path(response_value)
+    if not response.is_absolute():
+        raise ValueError("--response must be an absolute path")
+    if response.exists() or response.is_symlink():
+        raise ValueError("--response must be one absent non-symlink file")
+    if response.parent.resolve(strict=True) != request.resolve(strict=True).parent:
+        raise ValueError("--response must be adjacent to the private Host request file")
+    return response
+
+
+def _emit(
+    payload: Mapping[str, Any],
+    output_format: str,
+    *,
+    response_path: Path | None = None,
+) -> None:
+    if response_path is not None:
+        if output_format != "json":
+            raise ValueError("host-bridge response transport requires JSON format")
+        descriptor = os.open(
+            response_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        return
     if output_format == "json":
         print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
         return
@@ -461,9 +496,8 @@ def _require_exact_text(value: Any, *, location: str) -> str:
 
 
 def _read_owner_release_commit() -> str:
-    raw = _read_bounded_file(
+    raw = _read_file(
         str(MISSION_RELEASE_RECORD_PATH),
-        max_bytes=256 * 1024,
         label="RH Mission release record",
     )
     try:
@@ -519,9 +553,8 @@ def _run_owner_genesis(
         raise ValueError(f"canonical RH state could not be loaded: {message}")
     snapshot = canonical.value
 
-    seed_raw = _read_bounded_file(
+    seed_raw = _read_file(
         str(REPO_ROOT / MISSION_SEED_RELATIVE_PATH),
-        max_bytes=MAX_REQUEST_BYTES,
         label="owner Mission seed",
     )
     try:
@@ -611,7 +644,7 @@ def _validate_host_binding(
             f"{action} does not accept a nested causal binding.",
         )
     value = _require_closed_mapping(binding, keys, location=f"payload.{action}.binding")
-    role = _require_host_role(
+    _require_host_role(
         value["role"],
         location="payload.binding.role",
         executive=action
@@ -806,15 +839,6 @@ def _parse_host_bridge_request(
         payload["binding"] = deep_thaw(causal)
     elif action == "reconstruct":
         _require_host_role(payload["role"], location="payload.role")
-        if (
-            action == "reconstruct"
-            and "phase" in payload
-            and payload["phase"] != "predecessor_complete"
-        ):
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "reconstruction phase is unsupported.",
-            )
     elif action == "capture_native_material_observation":
         causal = _validate_host_binding(
             payload["binding"], action=action
@@ -840,15 +864,17 @@ def _parse_host_bridge_request(
     return action, payload
 
 
-def _run_host_bridge(
-    arguments: argparse.Namespace,
-    options: Mapping[str, str | None],
+def _dispatch_host_bridge_attempt(
+    *,
+    workspace_root: str,
+    project_id: str,
+    mission_id: str,
+    action: str,
+    payload: Mapping[str, Any],
 ) -> Mapping[str, Any]:
-    workspace_root, project_id, mission_id = _require_workspace_options(options)
-    raw = _read_request(arguments.request)
-    action, payload = _parse_host_bridge_request(
-        raw, project_id=project_id, mission_id=mission_id
-    )
+    """Run one complete owner operation against a freshly opened facade."""
+
+    attempt_payload = deep_thaw(payload)
     method_name = str(_HOST_BRIDGE_ACTIONS[action]["owner_method"])
     interface = MissionInterface.open(workspace_root, project_id, mission_id)
     method = getattr(interface, method_name, None)
@@ -858,21 +884,21 @@ def _run_host_bridge(
             f"MissionInterface.{method_name} is unavailable.",
             missing_owner_primitives=(method_name,),
         )
-    binding = payload.get("binding")
+    binding = attempt_payload.get("binding")
     if isinstance(binding, Mapping):
         _validate_current_epoch_causality(
             interface, action=action, binding=binding
         )
     if action == "execute_semantic_operation":
-        result = method(payload["request"])
+        result = method(attempt_payload["request"])
     elif action == "capture_native_material_observation":
-        result = method(payload["observation"])
+        result = method(attempt_payload["observation"])
     elif action in {"terminate_goal", "fence_mission", "record_failed_executive_epoch"}:
-        result = method(payload["context"])
+        result = method(attempt_payload["context"])
     elif action == "reconstruct":
         result = method()
     else:
-        result = method(payload)
+        result = method(attempt_payload)
     if not isinstance(result, Mapping):
         raise MissionInterfaceError(
             "mission_host_bridge_result_invalid",
@@ -880,9 +906,43 @@ def _run_host_bridge(
         )
     if action == "execute_semantic_operation":
         return deep_thaw(
-            validate_semantic_result(payload["request"]["operation"], result)
+            validate_semantic_result(attempt_payload["request"]["operation"], result)
         )
     return deep_thaw(result)
+
+
+def _wait_before_sqlite_busy_replay() -> None:
+    """Yield between complete owner-operation attempts; cancellation stays external."""
+
+    time.sleep(_SQLITE_BUSY_RETRY_CADENCE_SECONDS)
+
+
+def _run_host_bridge(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    raw = _read_request(arguments.request)
+    action, payload = _parse_host_bridge_request(
+        raw, project_id=project_id, mission_id=mission_id
+    )
+    while True:
+        try:
+            return _dispatch_host_bridge_attempt(
+                workspace_root=workspace_root,
+                project_id=project_id,
+                mission_id=mission_id,
+                action=action,
+                payload=payload,
+            )
+        except sqlite3.OperationalError as exc:
+            error_code = getattr(exc, "sqlite_errorcode", None)
+            if (
+                not isinstance(error_code, int)
+                or error_code & 0xFF != sqlite3.SQLITE_BUSY
+            ):
+                raise
+            _wait_before_sqlite_busy_replay()
 
 
 def _run_domain_command(
@@ -935,13 +995,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         raw = ["usage"]
     verb = raw[0] if raw else "usage"
     output_format = "json" if "--json" in raw else "text"
+    response_path: Path | None = None
+
+    def emit(payload: Mapping[str, Any]) -> None:
+        _emit(payload, output_format, response_path=response_path)
+
     try:
         cleaned, options = _extract_global_options(raw)
         output_format = str(options["format"])
         arguments = _parser().parse_args(cleaned)
         verb = arguments.verb
+        if verb == "host-bridge":
+            response_path = _bridge_response_path(
+                arguments.request,
+                arguments.response,
+            )
         if verb == "usage":
-            _emit(_usage_contract(), output_format)
+            emit(_usage_contract())
             return 0
         if verb == "capabilities":
             payload = _result(
@@ -950,7 +1020,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 summary="Reported current noncanonical Mission capabilities.",
                 data=deep_thaw(project_operation_capabilities()),
             )
-            _emit(payload, output_format)
+            emit(payload)
             return 0
         if verb == "owner-genesis":
             data = _run_owner_genesis(arguments, options)
@@ -964,7 +1034,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary="Mission interface command completed.",
             data=data,
         )
-        _emit(payload, output_format)
+        emit(payload)
         return 0
     except (MissionInterfaceError, MissionOperationContractError) as exc:
         payload = _result(
@@ -987,7 +1057,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
             ],
         )
-        _emit(payload, output_format)
+        emit(payload)
         return 1
     except (TypeError, ValueError, StaleCommandError, CommandConflictError) as exc:
         payload = _result(
@@ -1003,7 +1073,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
             ],
         )
-        _emit(payload, output_format)
+        emit(payload)
         return 2
     except (OSError, WorkspaceStoreError) as exc:
         payload = _result(
@@ -1018,7 +1088,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
             ],
         )
-        _emit(payload, output_format)
+        emit(payload)
         return 2
 
 

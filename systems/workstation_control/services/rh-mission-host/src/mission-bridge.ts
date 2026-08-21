@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -8,7 +8,6 @@ import type { MissionHostConfig } from './config.js'
 const BRIDGE_REQUEST_SCHEMA_VERSION = 'mathematical_research.mission_host_bridge_request.v1'
 const TOOL_RESULT_SCHEMA_VERSION = 'tool_result.v1'
 const TOOL_ID = 'tool.mathematical_research.rh_mission'
-const MAX_JSON_BYTES = 4 * 1024 * 1024
 
 export type ExecutiveRole = 'predecessor' | 'fresh_successor'
 export type MissionHostRole = ExecutiveRole | 'host'
@@ -23,7 +22,6 @@ export interface MissionBridgeConfig {
   missionScriptPath: string
   projectId: string
   missionId: string
-  bridgeTimeoutMs: number
 }
 
 export interface BridgeCommandOptions {
@@ -32,8 +30,7 @@ export interface BridgeCommandOptions {
   env: NodeJS.ProcessEnv
   shell: false
   windowsHide: true
-  timeout: number
-  maxBuffer: number
+  signal: AbortSignal
 }
 
 export interface BridgeCommandResult {
@@ -84,14 +81,34 @@ export class MissionBridgeError extends Error {
   }
 }
 
+export class MissionBridgeCancelledError extends Error {
+  constructor(readonly reason: unknown) {
+    super('RH Mission owner operation was explicitly cancelled')
+    this.name = 'MissionBridgeCancelledError'
+  }
+}
+
 export interface MissionOwnerBridge {
-  reconstruct(role: MissionHostRole, phase?: 'predecessor_complete'): Promise<JsonObject>
-  openExecutiveEpoch(input: OpenExecutiveEpochInput): Promise<JsonObject>
-  executeSemanticOperation(request: unknown, binding: SemanticOperationBinding): Promise<JsonObject>
-  captureNativeMaterialObservation(observation: unknown, binding: ExecutiveEpochBinding): Promise<JsonObject>
-  terminateGoal(context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject>
-  fenceMission(context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject>
-  recordFailedExecutiveEpoch(context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject>
+  cancelOutstanding(reason?: unknown): Promise<void>
+  reconstruct(role: MissionHostRole, signal?: AbortSignal): Promise<JsonObject>
+  openExecutiveEpoch(input: OpenExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject>
+  executeSemanticOperation(
+    request: unknown,
+    binding: SemanticOperationBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  captureNativeMaterialObservation(
+    observation: unknown,
+    binding: ExecutiveEpochBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  terminateGoal(context: GoalStopContext, binding: ExecutiveEpochBinding, signal?: AbortSignal): Promise<JsonObject>
+  fenceMission(context: GoalStopContext, binding: ExecutiveEpochBinding, signal?: AbortSignal): Promise<JsonObject>
+  recordFailedExecutiveEpoch(
+    context: GoalStopContext,
+    binding: ExecutiveEpochBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
 }
 
 function isRecord(value: unknown): value is JsonObject {
@@ -100,9 +117,22 @@ function isRecord(value: unknown): value is JsonObject {
 
 const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
   new Promise((resolve) => {
-    execFile(executable, [...args], options, (error, stdout, stderr) => {
-      const exitCode = typeof error?.code === 'number' ? error.code : error ? 1 : 0
-      resolve({ exitCode, stdout, stderr })
+    const child = spawn(executable, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      shell: options.shell,
+      windowsHide: options.windowsHide,
+      signal: options.signal,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let spawnFailed = false
+    child.stdout.resume()
+    child.stderr.resume()
+    child.on('error', () => {
+      spawnFailed = true
+    })
+    child.on('close', (code) => {
+      resolve({ exitCode: code ?? (spawnFailed ? 1 : 0), stdout: '', stderr: '' })
     })
   })
 
@@ -130,6 +160,7 @@ function assertClosedToolResult(value: unknown): asserts value is JsonObject {
 
 export class PythonMissionBridge implements MissionOwnerBridge {
   private readonly config: MissionBridgeConfig
+  private readonly activeInvocations = new Map<AbortController, Promise<unknown>>()
 
   constructor(config: MissionBridgeConfig | MissionHostConfig, private readonly run: BridgeCommandRunner = defaultCommandRunner) {
     this.config = {
@@ -140,11 +171,34 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       missionScriptPath: config.missionScriptPath,
       projectId: config.projectId,
       missionId: config.missionId,
-      bridgeTimeoutMs: config.bridgeTimeoutMs,
     }
   }
 
-  private async invoke(action: string, payload: JsonObject): Promise<JsonObject> {
+  async cancelOutstanding(reason: unknown = 'operator_stop'): Promise<void> {
+    const active = [...this.activeInvocations.entries()]
+    for (const [controller] of active) {
+      controller.abort(reason)
+    }
+    await Promise.allSettled(active.map(([, pending]) => pending))
+  }
+
+  private invoke(action: string, payload: JsonObject, callerSignal?: AbortSignal): Promise<JsonObject> {
+    const controller = new AbortController()
+    const relayAbort = (): void => controller.abort(callerSignal?.reason)
+    if (callerSignal?.aborted) {
+      relayAbort()
+    } else {
+      callerSignal?.addEventListener('abort', relayAbort, { once: true })
+    }
+    const pending = this.invokeOnce(action, payload, controller.signal).finally(() => {
+      callerSignal?.removeEventListener('abort', relayAbort)
+      this.activeInvocations.delete(controller)
+    })
+    this.activeInvocations.set(controller, pending)
+    return pending
+  }
+
+  private async invokeOnce(action: string, payload: JsonObject, signal: AbortSignal): Promise<JsonObject> {
     const request = {
       schema_version: BRIDGE_REQUEST_SCHEMA_VERSION,
       action,
@@ -155,14 +209,13 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       payload,
     }
     const encoded = `${JSON.stringify(request)}\n`
-    if (Buffer.byteLength(encoded, 'utf8') > MAX_JSON_BYTES) {
-      throw new MissionBridgeError('RH Mission bridge request exceeds the owner byte limit', 1)
-    }
     await fs.promises.mkdir(this.config.runtimeDir, { recursive: true, mode: 0o700 })
+    const invocationId = `${process.pid}.${randomUUID()}`
     const requestPath = path.join(
       this.config.runtimeDir,
-      `mission-bridge-request.${process.pid}.${randomUUID()}.json`,
+      `mission-bridge-request.${invocationId}.json`,
     )
+    const responsePath = path.join(this.config.runtimeDir, `mission-bridge-response.${invocationId}.json`)
     await fs.promises.writeFile(requestPath, encoded, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
     try {
       const args = [
@@ -176,6 +229,8 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         this.config.missionId,
         '--request',
         requestPath,
+        '--response',
+        responsePath,
         '--format',
         'json',
       ] as const
@@ -185,17 +240,19 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         env: { PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
         shell: false,
         windowsHide: true,
-        timeout: this.config.bridgeTimeoutMs,
-        maxBuffer: MAX_JSON_BYTES,
+        signal,
       })
+      if (signal.aborted) {
+        throw new MissionBridgeCancelledError(signal.reason)
+      }
       let parsed: unknown
       try {
-        parsed = JSON.parse(result.stdout)
+        parsed = JSON.parse(await fs.promises.readFile(responsePath, 'utf8'))
       } catch (error) {
-        throw new MissionBridgeError('RH Mission bridge stdout was not one JSON object', result.exitCode, [error])
+        throw new MissionBridgeError('RH Mission bridge response file was not one JSON object', result.exitCode, [error])
       }
       assertClosedToolResult(parsed)
-      if (result.stderr.trim() || result.exitCode !== 0 || parsed.status !== 'ok') {
+      if (result.exitCode !== 0 || parsed.status !== 'ok') {
         throw new MissionBridgeError(
           `RH Mission owner rejected host action ${action}`,
           result.exitCode,
@@ -204,38 +261,53 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       }
       return parsed.data as JsonObject
     } finally {
-      await fs.promises.unlink(requestPath)
+      await Promise.all(
+        [requestPath, responsePath].map(async (filePath) => {
+          try {
+            await fs.promises.unlink(filePath)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+              throw error
+            }
+          }
+        }),
+      )
     }
   }
 
-  reconstruct(role: MissionHostRole, phase?: 'predecessor_complete'): Promise<JsonObject> {
-    return this.invoke('reconstruct', {
-      role,
-      ...(phase === undefined ? {} : { phase }),
-    })
+  reconstruct(role: MissionHostRole, signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('reconstruct', { role }, signal)
   }
 
-  openExecutiveEpoch(input: OpenExecutiveEpochInput): Promise<JsonObject> {
+  openExecutiveEpoch(input: OpenExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject> {
     return this.invoke('open_executive_epoch', {
       role: input.role,
       openingDisposition: input.openingDisposition,
       rootThreadId: input.rootThreadId,
       objective: input.objective,
       workspaceRoot: input.workspaceRoot,
-    })
+    }, signal)
   }
 
-  executeSemanticOperation(request: unknown, binding: SemanticOperationBinding): Promise<JsonObject> {
+  executeSemanticOperation(
+    request: unknown,
+    binding: SemanticOperationBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
     return this.invoke('execute_semantic_operation', {
       request,
       binding: {
         role: binding.role,
         rootThreadId: binding.rootThreadId,
       },
-    })
+    }, signal)
   }
 
-  captureNativeMaterialObservation(observation: unknown, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+  captureNativeMaterialObservation(
+    observation: unknown,
+    binding: ExecutiveEpochBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
     return this.invoke('capture_native_material_observation', {
       observation,
       binding: {
@@ -243,36 +315,48 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         rootThreadId: binding.rootThreadId,
         executiveEpochId: binding.executiveEpochId,
       },
-    })
+    }, signal)
   }
 
-  terminateGoal(context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+  terminateGoal(
+    context: GoalStopContext,
+    binding: ExecutiveEpochBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
     return this.invoke('terminate_goal', {
       context,
       binding: {
         role: binding.role,
         executiveEpochId: binding.executiveEpochId,
       },
-    })
+    }, signal)
   }
 
-  fenceMission(context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+  fenceMission(
+    context: GoalStopContext,
+    binding: ExecutiveEpochBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
     return this.invoke('fence_mission', {
       context,
       binding: {
         role: binding.role,
         executiveEpochId: binding.executiveEpochId,
       },
-    })
+    }, signal)
   }
 
-  recordFailedExecutiveEpoch(context: GoalStopContext, binding: ExecutiveEpochBinding): Promise<JsonObject> {
+  recordFailedExecutiveEpoch(
+    context: GoalStopContext,
+    binding: ExecutiveEpochBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
     return this.invoke('record_failed_executive_epoch', {
       context,
       binding: {
         role: binding.role,
         executiveEpochId: binding.executiveEpochId,
       },
-    })
+    }, signal)
   }
 }

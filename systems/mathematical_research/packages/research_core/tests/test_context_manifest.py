@@ -175,8 +175,6 @@ class ContextManifestTests(unittest.TestCase):
     @staticmethod
     def _resource_limits() -> dict[str, object]:
         return {
-            "formal_attempt_limit": 0,
-            "remote_compute_job_limit": 0,
             "allowed_network_scopes": [],
             "allowed_filesystem_scopes": ["disposable_workspace"],
             "allowed_effects": ["noncanonical_research_state"],

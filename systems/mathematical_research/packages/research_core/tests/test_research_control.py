@@ -140,7 +140,6 @@ def source_document() -> dict[str, object]:
             "mission_id": "mission:M1",
             "lifecycle": "active",
             "effective": True,
-            "unresolved_decision_bundle_ceiling": 2,
         },
         "strategies": [
             {
@@ -330,7 +329,6 @@ class ResearchControlTests(unittest.TestCase):
         self.assertEqual(payload["context_freshness"][0]["status"], "fresh")
         self.assertEqual(payload["context_freshness"][1]["status"], "fresh")
         self.assertEqual(payload["mission"]["unresolved_decision_bundle_occupancy"], 0)
-        self.assertTrue(payload["mission"]["broad_generation_allowed"])
         self.assertEqual(payload["reservations"]["open_totals"], {"worker_minutes": 12.0})
         self.assertEqual(
             payload["zero_launch_reasons"],
@@ -338,9 +336,8 @@ class ResearchControlTests(unittest.TestCase):
         )
         self.assertEqual(projection.mathematical_effect, "none")
 
-    def test_saturation_groups_once_per_settled_session_and_allows_exact_debt(self) -> None:
+    def test_unresolved_bundles_remain_visible_without_launch_backpressure(self) -> None:
         source = source_document()
-        source["mission"]["unresolved_decision_bundle_ceiling"] = 1
         old = support_session(
             "session:old",
             context_id="context:old",
@@ -394,21 +391,52 @@ class ResearchControlTests(unittest.TestCase):
             ),
         )
         self.assertEqual(payload["mission"]["unresolved_decision_bundle_occupancy"], 1)
-        self.assertTrue(payload["mission"]["ceiling_saturated"])
-        self.assertFalse(payload["mission"]["broad_generation_allowed"])
+        self.assertNotIn("unresolved_decision_bundle_ceiling", payload["mission"])
+        self.assertNotIn("ceiling_saturated", payload["mission"])
         eligibility = {item["session_id"]: item for item in payload["session_eligibility"]}
-        self.assertFalse(eligibility["session:branch"]["selection_eligible"])
+        self.assertTrue(eligibility["session:branch"]["selection_eligible"])
         self.assertTrue(eligibility["session:debt"]["debt_clearing_eligible"])
         self.assertTrue(eligibility["session:debt"]["activation_eligible"])
         self.assertFalse(eligibility["session:debt"]["launch_eligible"])
+        self.assertEqual(payload["zero_launch_reasons"], ("no_launch_eligible_session",))
+
+    def test_more_than_sixteen_unresolved_bundles_do_not_gate_new_work(self) -> None:
+        source = source_document()
+        for index in range(17):
+            session_id = f"session:old:{index}"
+            context_id = f"context:old:{index}"
+            requirement_id = f"requirement:old:{index}"
+            source["sessions"].append(
+                support_session(session_id, context_id=context_id, lifecycle="closed")
+            )
+            source["contexts"].append(
+                context(context_id, session_id, "mission_support")
+            )
+            source["settlements"].append(
+                {"settlement_id": f"settlement:old:{index}", "session_id": session_id}
+            )
+            source["resolution_requirements"].append(
+                requirement(requirement_id, session_id, "normalization")
+            )
+
+        result = derive_research_control(bind(source))
+        self.assertTrue(result.ok, result.failure)
+        payload = result.value.payload
         self.assertEqual(
-            payload["zero_launch_reasons"],
-            ("broad_generation_backpressure", "no_launch_eligible_session"),
+            payload["mission"]["unresolved_decision_bundle_occupancy"], 17
         )
+        branch = next(
+            item
+            for item in payload["session_eligibility"]
+            if item["session_id"] == "session:branch"
+        )
+        self.assertTrue(branch["selection_eligible"])
+        self.assertTrue(branch["activation_eligible"])
+        self.assertFalse(branch["launch_eligible"])
+        self.assertNotIn("broad_generation_backpressure", payload["zero_launch_reasons"])
 
     def test_frozen_debt_map_rejects_a_mismatched_function(self) -> None:
         source = source_document()
-        source["mission"]["unresolved_decision_bundle_ceiling"] = 1
         source["sessions"].append(
             support_session(
                 "session:old",
@@ -443,7 +471,7 @@ class ResearchControlTests(unittest.TestCase):
         self.assertFalse(mismatch["debt_clearing_eligible"])
         self.assertFalse(mismatch["selection_eligible"])
         self.assertIn("requirement_function_mismatch", mismatch["ineligibility_reasons"])
-        self.assertIn("broad_generation_backpressure", payload["zero_launch_reasons"])
+        self.assertNotIn("broad_generation_backpressure", payload["zero_launch_reasons"])
 
     def test_ready_unallocated_attention_is_never_launchable(self) -> None:
         source = source_document()
@@ -532,9 +560,9 @@ class ResearchControlTests(unittest.TestCase):
             payload["mission"]["unresolved_decision_bundle_occupancy"], 0
         )
 
-    def test_source_rejects_an_impossible_zero_bundle_ceiling(self) -> None:
+    def test_source_rejects_the_removed_bundle_ceiling_field(self) -> None:
         source = source_document()
-        source["mission"]["unresolved_decision_bundle_ceiling"] = 0
+        source["mission"]["unresolved_decision_bundle_ceiling"] = 1
         result = bind_research_control_source_snapshot(
             source, expected_digest_sha256=sha(source)
         )

@@ -19,9 +19,8 @@ function runtimeContract(): Record<string, unknown> {
     schema_version: 'mathematical_research.rh_autonomous_mission_runtime.v1',
     project_id: 'project.riemann_hypothesis',
     objective: OBJECTIVE,
-    resource_limits: {
+    runtime_settings: {
       poll_interval_ms: 2000,
-      bridge_timeout_ms: 120000,
     },
   }
 }
@@ -67,6 +66,7 @@ function fixture(): Fixture {
   const workspaceRoot = path.join(root, 'projects', 'mission.rh')
   const goalsRoot = path.join(root, 'goals')
   const runtimeDir = path.join(root, 'runtime', 'mission.rh')
+  const codexHome = path.join(root, 'codex-home')
   const lockPath = path.join(root, 'run', 'runtime.lock')
   const missionScriptPath = path.join(repoRoot, 'scripts', 'tools', 'rh_mission.py')
   const entrypointPath = path.join(
@@ -107,6 +107,7 @@ function fixture(): Fixture {
     fs.mkdirSync(path.dirname(filePath), { recursive: true })
   }
   fs.mkdirSync(workspaceRoot, { recursive: true })
+  fs.mkdirSync(codexHome, { recursive: true })
   fs.writeFileSync(missionScriptPath, '# owner bridge\n')
   fs.writeFileSync(entrypointPath, '// built host\n')
   fs.writeFileSync(runtimeContractPath, `${JSON.stringify(runtimeContract())}\n`)
@@ -124,6 +125,7 @@ function fixture(): Fixture {
       missionWorkspaceRoot: workspaceRoot,
       goalsRoot,
       runtimeDir,
+      codexHome,
       lockPath,
       pythonPath,
       codexCliPath,
@@ -137,11 +139,13 @@ test('config consumes the lean operational contract without a release proof grap
 
   assert.equal(config.releaseSha, RELEASE_SHA)
   assert.equal(config.objective, OBJECTIVE)
+  assert.equal('bridgeTimeoutMs' in config, false)
   assert.equal('wallClockMs' in config, false)
   assert.equal('maxConcurrentSubagents' in config, false)
   assert.equal(config.expectedModelProvider, 'openai')
   assert.equal(config.expectedModel, 'gpt-5.6-sol')
   assert.equal(config.reasoningEffort, 'ultra')
+  assert.equal(config.codexHome, built.overrides.codexHome)
   assert.equal(config.missionModelProjection.inputSchema.type, 'object')
 })
 
@@ -153,6 +157,7 @@ test('production launch derives internal contract paths from the immutable relea
     RH_MISSION_HOST_REPO_ROOT: built.repoRoot,
     RH_MISSION_HOST_WORKSPACE_ROOT: built.overrides.missionWorkspaceRoot,
     RH_MISSION_HOST_RUNTIME_DIR: built.overrides.runtimeDir,
+    CODEX_HOME: built.overrides.codexHome,
     RH_MISSION_RUNTIME_LOCK: built.overrides.lockPath,
     RH_MISSION_HOST_PYTHON_PATH: built.overrides.pythonPath,
     RH_MISSION_HOST_CODEX_CLI_PATH: built.overrides.codexCliPath,
@@ -160,21 +165,58 @@ test('production launch derives internal contract paths from the immutable relea
   const config = readMissionHostConfigFromEnvironment(env, {
     pythonPath: built.overrides.pythonPath,
     codexCliPath: built.overrides.codexCliPath,
+    codexHome: built.overrides.codexHome,
   })
   assert.equal(config.missionId, 'mission.rh')
   assert.equal(config.releaseSha, RELEASE_SHA)
+  assert.equal(config.codexHome, built.overrides.codexHome)
+})
+
+test('production launch rejects a CODEX_HOME outside the configured protected root', () => {
+  const built = fixture()
+  const env: NodeJS.ProcessEnv = {
+    RH_MISSION_HOST_MISSION_ID: 'mission.rh',
+    RH_MISSION_HOST_RELEASE_COMMIT: RELEASE_SHA,
+    RH_MISSION_HOST_REPO_ROOT: built.repoRoot,
+    RH_MISSION_HOST_WORKSPACE_ROOT: built.overrides.missionWorkspaceRoot,
+    RH_MISSION_HOST_RUNTIME_DIR: built.overrides.runtimeDir,
+    RH_MISSION_RUNTIME_LOCK: built.overrides.lockPath,
+    RH_MISSION_HOST_PYTHON_PATH: built.overrides.pythonPath,
+    RH_MISSION_HOST_CODEX_CLI_PATH: built.overrides.codexCliPath,
+    CODEX_HOME: path.join(built.root, 'different-codex-home'),
+  }
+  assert.throws(
+    () =>
+      readMissionHostConfigFromEnvironment(env, {
+        pythonPath: built.overrides.pythonPath,
+        codexCliPath: built.overrides.codexCliPath,
+        codexHome: built.overrides.codexHome,
+      }),
+    /CODEX_HOME differs from the path derived and verified/,
+  )
+})
+
+test('config rejects a Codex home that overlaps a Goal-readable or writable root', () => {
+  const built = fixture()
+  assert.throws(
+    () =>
+      readMissionHostConfig('mission.rh', {
+        ...built.overrides,
+        codexHome: built.overrides.repoRoot,
+      }),
+    /paths must not overlap/,
+  )
 })
 
 test('config rejects removed quota fields plus prior role choreography', () => {
   const built = fixture()
   const old = runtimeContract()
-  old.resource_limits = {
+  old.runtime_settings = {
     token_budget: 200000,
     wall_clock_ms: 21600000,
     max_concurrent_subagents: 2,
     max_epochs_per_run: 2,
     poll_interval_ms: 2000,
-    bridge_timeout_ms: 120000,
   }
   old.delegation = {
     required_native_roles: ['constructive', 'hostile'],

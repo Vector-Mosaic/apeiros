@@ -126,14 +126,18 @@ Continuation Checkpoint. It does not expose a second synthesis owner or a direct
 Candidate, Admission, or canonical-mutation path.
 
 The active runtime contract supplies the project identity, objective, and
-operational polling/owner-bridge transport settings. Sol/Ultra is selected when
+operational polling settings. Sol/Ultra is selected when
 Codex is launched, not attested after launch. One explicit Host process may
-continue through finite checkpointed successor epochs and whatever native
+continue through checkpointed successor epochs and whatever native
 worker portfolio is useful until semantic stop, operator stop, provider usage
-exhaustion, or fatal failure; no token, elapsed-time, epoch-count, or repository
-worker-count quota ends the research. Local shell/code computation is available
-inside the private Goal workspace without repository writes, network access, or
-inherited service credentials.
+exhaustion, or fatal failure; no repository token, elapsed-time, epoch-count,
+worker-count, Session/Attempt, compute-time, output-size, Context-size,
+objective-length, tool-count, owner-operation, or App Server request ceiling
+ends the research. Local shell/code computation and provider-hosted web search
+are available inside the private Goal workspace without repository writes or
+inherited service credentials. Public outbound traffic is allowed while
+inbound, private, link-local, and metadata access is denied. Graceful stop waits
+for cancellation/reconciliation; explicit force-stop is an operator choice.
 
 ## Admission behavior
 

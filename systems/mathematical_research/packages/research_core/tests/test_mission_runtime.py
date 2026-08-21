@@ -197,8 +197,6 @@ class MissionRuntimeTests(unittest.TestCase):
             objective="Exercise the bounded Mission runtime test path.",
             non_goals=("Do not revise Strategy or canonical mathematics.",),
             resource_limits={
-                "formal_attempt_limit": 100,
-                "remote_compute_job_limit": 0,
                 "allowed_network_scopes": [],
                 "allowed_filesystem_scopes": ["disposable_workspace"],
                 "allowed_effects": ["noncanonical_research_state"],

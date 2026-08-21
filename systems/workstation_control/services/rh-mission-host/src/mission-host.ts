@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { TextDecoder } from 'node:util'
 
 import type {
   BoundedGoalEpochIdentity,
@@ -9,14 +10,17 @@ import type {
   DynamicToolCallResult,
   GoalEpochMaterializedIdentity,
   GoalEpochNativeMaterialObservation,
+  GoalEpochOperationContext,
   GoalEpochState,
   GoalEpochStopContext as CodexGoalStopContext,
   GoalEpochStopReason,
   GoalEpochStopResult,
 } from '../../../packages/codex-thread-core/dist/index.js'
+import { GoalEpochCancelledError } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type { MissionHostConfig } from './config.js'
 import {
+  MissionBridgeCancelledError,
   MissionBridgeError,
   type ExecutiveEpochBinding,
   type ExecutiveRole,
@@ -27,14 +31,22 @@ import {
 
 export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v3'
 const MISSION_TOOL_NAME = 'rh_mission'
+const MISSION_PAGE_TOOL_NAME = 'rh_mission_page'
+const INLINE_TOOL_RESULT_BYTES = 512 * 1024
+const TOOL_RESULT_PAGE_BYTES = 512 * 1024
+const TOOL_RESULT_DIRECTORY = '.rh-mission-owner-results'
+const TOOL_RESULT_FILE = /^result\.[0-9a-f]{8}-[0-9a-f]{4}-[4-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/
 const USAGE_LIMITED_REASON = 'usageLimited'
 const USAGE_LIMITED_STOP = 'usage_limited' as GoalEpochStopReason
 
 export interface CodexEpochBoundary {
-  start(): Promise<void>
+  start(signal?: AbortSignal): Promise<void>
   stop(): Promise<void>
-  startBoundedGoalEpoch(request: BoundedGoalEpochRequest): Promise<BoundedGoalEpochIdentity>
-  readGoalEpochState(threadId: string): Promise<GoalEpochState>
+  startBoundedGoalEpoch(
+    request: BoundedGoalEpochRequest,
+    signal?: AbortSignal,
+  ): Promise<BoundedGoalEpochIdentity>
+  readGoalEpochState(threadId: string, signal?: AbortSignal): Promise<GoalEpochState>
   stopBoundedGoalEpoch(
     threadId: string,
     reason: GoalEpochStopReason,
@@ -47,8 +59,14 @@ export interface CodexEpochBoundary {
 }
 
 export interface CodexEpochBoundaryCallbacks {
-  onDynamicToolCall(call: DynamicToolCall): Promise<DynamicToolCallResult>
-  onNativeMaterialObserved(observation: GoalEpochNativeMaterialObservation): Promise<void>
+  onDynamicToolCall(
+    call: DynamicToolCall,
+    context: GoalEpochOperationContext,
+  ): Promise<DynamicToolCallResult>
+  onNativeMaterialObserved(
+    observation: GoalEpochNativeMaterialObservation,
+    context: GoalEpochOperationContext,
+  ): Promise<void>
   onGoalTermination(context: CodexGoalStopContext): Promise<void>
   onMissionFence(context: CodexGoalStopContext): Promise<void>
   onEpochIdentityMaterialized(identity: GoalEpochMaterializedIdentity): Promise<void>
@@ -112,6 +130,16 @@ type EpochMonitorResult =
   | Readonly<{ status: 'completed'; continuity: ContinuityState; reconstruction: JsonObject }>
   | Readonly<{ status: 'usage_limited' }>
   | Readonly<{ status: 'operator_stop' }>
+
+type PagedToolResult = Readonly<{
+  threadId: string
+  filePath: string
+  totalBytes: number
+  device: number
+  inode: number
+  modifiedMs: number
+  validOffsets: Set<number>
+}>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -339,15 +367,12 @@ async function requireFreshGoalWorkspace(config: MissionHostConfig, workspaceRoo
   }
 }
 
-function safeDynamicToolFailure(error: unknown): DynamicToolCallResult {
+function dynamicToolFailurePayload(error: unknown): JsonObject {
   const detail =
     error instanceof MissionBridgeError
       ? { type: error.name, message: error.message, owner_errors: error.ownerErrors }
       : { type: 'MissionHostError', message: error instanceof Error ? error.message : String(error) }
-  return {
-    success: false,
-    contentItems: [{ type: 'inputText', text: JSON.stringify({ status: 'error', error: detail }) }],
-  }
+  return { status: 'error', error: detail }
 }
 
 function isLocalMaterialCaptureRejection(error: unknown): boolean {
@@ -456,12 +481,24 @@ function objectiveForRole(config: MissionHostConfig, role: ExecutiveRole): strin
     : `${config.objective} Continue from the reconstructed durable frontier using independent mathematical judgment.`
 }
 
+function operationSignal(
+  operatorSignal: AbortSignal | undefined,
+  context: GoalEpochOperationContext,
+): AbortSignal {
+  if (!operatorSignal || operatorSignal === context.signal) {
+    return context.signal
+  }
+  return AbortSignal.any([operatorSignal, context.signal])
+}
+
 export class MissionHost {
   private state: MissionHostState | null = null
   private bridge: MissionOwnerBridge | null = null
   private pendingStart: PendingEpochStart | null = null
   private activeGoal: ActiveGoalState | null = null
   private activeBoundary: CodexEpochBoundary | null = null
+  private operatorSignal: AbortSignal | undefined
+  private readonly pagedToolResults = new Map<string, PagedToolResult>()
   private recovering = false
   private completedEpochsThisRun = 0
 
@@ -513,24 +550,264 @@ export class MissionHost {
     await this.stateStore.save(structuredClone(state))
   }
 
+  private async requirePrivateToolResultDirectory(): Promise<string> {
+    const runtimeStat = await fs.promises.lstat(this.config.runtimeDir)
+    const directory = path.join(this.config.runtimeDir, TOOL_RESULT_DIRECTORY)
+    const directoryStat = await fs.promises.lstat(directory)
+    const realRuntime = await fs.promises.realpath(this.config.runtimeDir)
+    const realDirectory = await fs.promises.realpath(directory)
+    const realGoalsRoot = await fs.promises.realpath(this.config.goalsRoot)
+    if (
+      !runtimeStat.isDirectory() ||
+      runtimeStat.isSymbolicLink() ||
+      !directoryStat.isDirectory() ||
+      directoryStat.isSymbolicLink() ||
+      !pathIsStrictlyWithin(realDirectory, realRuntime) ||
+      pathKey(realRuntime) === pathKey(realGoalsRoot) ||
+      pathIsStrictlyWithin(realRuntime, realGoalsRoot) ||
+      pathIsStrictlyWithin(realGoalsRoot, realRuntime) ||
+      (process.platform !== 'win32' && (directoryStat.mode & 0o022) !== 0)
+    ) {
+      throw new Error('RH Mission result transport requires one private Host runtime directory')
+    }
+    return directory
+  }
+
+  private async removePagedToolResult(handle: string, result: PagedToolResult): Promise<void> {
+    const directory = path.join(this.config.runtimeDir, TOOL_RESULT_DIRECTORY)
+    if (
+      !TOOL_RESULT_FILE.test(`${handle}.json`) ||
+      pathKey(path.dirname(result.filePath)) !== pathKey(directory) ||
+      path.basename(result.filePath) !== `${handle}.json`
+    ) {
+      throw new Error('RH Mission result transport file escaped its owned directory')
+    }
+    try {
+      const stat = await fs.promises.lstat(result.filePath)
+      if (stat.isDirectory()) {
+        throw new Error('RH Mission result transport path became a directory before cleanup')
+      }
+      await fs.promises.unlink(result.filePath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error
+      }
+    }
+    this.pagedToolResults.delete(handle)
+    try {
+      await fs.promises.rmdir(directory)
+    } catch (error) {
+      if (!['ENOENT', 'ENOTEMPTY'].includes(String((error as NodeJS.ErrnoException).code))) {
+        throw error
+      }
+    }
+  }
+
+  private async cleanupPagedToolResults(threadId: string): Promise<void> {
+    for (const [handle, result] of this.pagedToolResults) {
+      if (result.threadId === threadId) {
+        await this.removePagedToolResult(handle, result)
+      }
+    }
+  }
+
+  private async cleanupStalePagedToolResults(): Promise<void> {
+    let directoryStat: fs.Stats
+    const directory = path.join(this.config.runtimeDir, TOOL_RESULT_DIRECTORY)
+    try {
+      directoryStat = await fs.promises.lstat(directory)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return
+      }
+      throw error
+    }
+    if (
+      !directoryStat.isDirectory() ||
+      directoryStat.isSymbolicLink()
+    ) {
+      return
+    }
+    const realRuntime = await fs.promises.realpath(this.config.runtimeDir)
+    const realDirectory = await fs.promises.realpath(directory)
+    if (!pathIsStrictlyWithin(realDirectory, realRuntime)) {
+      throw new Error('RH Mission stale-result directory escaped its Host runtime')
+    }
+    for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
+      if (
+        (!entry.isFile() && !entry.isSymbolicLink()) ||
+        !TOOL_RESULT_FILE.test(entry.name)
+      ) {
+        continue
+      }
+      const filePath = path.join(directory, entry.name)
+      const stat = await fs.promises.lstat(filePath)
+      if (!stat.isDirectory()) {
+        await fs.promises.unlink(filePath)
+      }
+    }
+    try {
+      await fs.promises.rmdir(directory)
+    } catch (error) {
+      if (!['ENOENT', 'ENOTEMPTY'].includes(String((error as NodeJS.ErrnoException).code))) {
+        throw error
+      }
+    }
+  }
+
+  private async readToolResultPage(
+    active: ActiveGoalState,
+    argumentsValue: unknown,
+  ): Promise<JsonObject> {
+    if (!isRecord(argumentsValue) || !exactKeys(argumentsValue, ['handle', 'offset'])) {
+      throw new Error('RH Mission result page request has the wrong closed shape')
+    }
+    const handle = requiredText(argumentsValue.handle, 'result page handle')
+    const offset = argumentsValue.offset
+    if (!Number.isSafeInteger(offset) || (offset as number) < 0) {
+      throw new Error('result page offset must be one non-negative integer')
+    }
+    const result = this.pagedToolResults.get(handle)
+    if (!result || result.threadId !== active.threadId) {
+      throw new Error('result page handle is not owned by the active Goal')
+    }
+    if (!result.validOffsets.has(offset as number)) {
+      throw new Error('result page offset must continue from a previously returned page')
+    }
+    const expectedDirectory = path.join(this.config.runtimeDir, TOOL_RESULT_DIRECTORY)
+    if (
+      pathKey(path.dirname(result.filePath)) !== pathKey(expectedDirectory) ||
+      path.basename(result.filePath) !== `${handle}.json`
+    ) {
+      throw new Error('RH Mission result page escaped Host-private runtime storage')
+    }
+    const pathStat = await fs.promises.lstat(result.filePath)
+    if (
+      !pathStat.isFile() ||
+      pathStat.isSymbolicLink() ||
+      pathStat.dev !== result.device ||
+      pathStat.ino !== result.inode ||
+      pathStat.size !== result.totalBytes ||
+      pathStat.mtimeMs !== result.modifiedMs
+    ) {
+      throw new Error('RH Mission result page changed after Host storage')
+    }
+    const pageLength = Math.min(TOOL_RESULT_PAGE_BYTES, result.totalBytes - (offset as number))
+    const buffer = Buffer.alloc(pageLength)
+    const file = await fs.promises.open(
+      result.filePath,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+    )
+    let bytesRead = 0
+    try {
+      const openedStat = await file.stat()
+      if (
+        openedStat.dev !== result.device ||
+        openedStat.ino !== result.inode ||
+        openedStat.size !== result.totalBytes ||
+        openedStat.mtimeMs !== result.modifiedMs
+      ) {
+        throw new Error('RH Mission result page identity changed while opening')
+      }
+      if (pageLength > 0) {
+        const read = await file.read(buffer, 0, pageLength, offset as number)
+        bytesRead = read.bytesRead
+      }
+    } finally {
+      await file.close()
+    }
+    let safeLength = bytesRead
+    let content = ''
+    for (;;) {
+      try {
+        content = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, safeLength))
+        break
+      } catch (error) {
+        safeLength -= 1
+        if (safeLength < Math.max(0, bytesRead - 3)) {
+          throw new Error('stored RH Mission result is not valid UTF-8', { cause: error })
+        }
+      }
+    }
+    const nextOffset = (offset as number) + safeLength
+    result.validOffsets.add(nextOffset)
+    const page = {
+      transport: 'host_private_json_pages',
+      handle,
+      encoding: 'utf-8',
+      offset,
+      content,
+      next_offset: nextOffset,
+      total_bytes: result.totalBytes,
+      complete: nextOffset === result.totalBytes,
+    }
+    if (page.complete) {
+      await this.removePagedToolResult(handle, result)
+    }
+    return page
+  }
+
+  private async projectDynamicToolResult(
+    active: ActiveGoalState,
+    payload: JsonObject,
+    success: boolean,
+  ): Promise<DynamicToolCallResult> {
+    const encoded = JSON.stringify(payload)
+    if (Buffer.byteLength(encoded, 'utf8') <= INLINE_TOOL_RESULT_BYTES) {
+      return {
+        success,
+        contentItems: [{ type: 'inputText', text: encoded }],
+      }
+    }
+    const directory = path.join(this.config.runtimeDir, TOOL_RESULT_DIRECTORY)
+    await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 })
+    await this.requirePrivateToolResultDirectory()
+    const handle = `result.${randomUUID()}`
+    const filePath = path.join(directory, `${handle}.json`)
+    await fs.promises.writeFile(filePath, encoded, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+    const stored = await fs.promises.lstat(filePath)
+    if (!stored.isFile() || stored.isSymbolicLink()) {
+      throw new Error('RH Mission result transport did not create an ordinary private file')
+    }
+    this.pagedToolResults.set(handle, {
+      threadId: active.threadId,
+      filePath,
+      totalBytes: stored.size,
+      device: stored.dev,
+      inode: stored.ino,
+      modifiedMs: stored.mtimeMs,
+      validOffsets: new Set([0]),
+    })
+    const firstPage = await this.readToolResultPage(active, { handle, offset: 0 })
+    return {
+      success,
+      contentItems: [{ type: 'inputText', text: JSON.stringify(firstPage) }],
+    }
+  }
+
   private callbacks(): CodexEpochBoundaryCallbacks {
     return {
-      onDynamicToolCall: (call) => this.onDynamicToolCall(call),
-      onNativeMaterialObserved: (observation) => this.onNativeMaterialObserved(observation),
+      onDynamicToolCall: (call, context) => this.onDynamicToolCall(call, context),
+      onNativeMaterialObserved: (observation, context) =>
+        this.onNativeMaterialObserved(observation, context),
       onGoalTermination: (context) => this.onGoalTermination(context),
       onMissionFence: (context) => this.onMissionFence(context),
       onEpochIdentityMaterialized: (identity) => this.onEpochIdentityMaterialized(identity),
     }
   }
 
-  private async withBoundary<T>(workspaceRoot: string, run: (boundary: CodexEpochBoundary) => Promise<T>): Promise<T> {
+  private async withBoundary<T>(
+    workspaceRoot: string,
+    run: (boundary: CodexEpochBoundary) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
     if (this.activeBoundary) {
       throw new Error('RH Mission Host cannot own two Codex boundaries')
     }
     const boundary = this.boundaryFactory.create(workspaceRoot, this.callbacks())
     this.activeBoundary = boundary
-    await boundary.start()
     try {
+      await boundary.start(signal)
       return await run(boundary)
     } finally {
       this.activeBoundary = null
@@ -548,8 +825,8 @@ export class MissionHost {
     }
   }
 
-  private async openActiveEpoch(active: ActiveGoalState): Promise<JsonObject> {
-    const opened = await this.requireBridge().openExecutiveEpoch(this.openInput(active))
+  private async openActiveEpoch(active: ActiveGoalState, signal?: AbortSignal): Promise<JsonObject> {
+    const opened = await this.requireBridge().openExecutiveEpoch(this.openInput(active), signal)
     const id = requiredText(opened.executive_epoch_id, 'owner executive_epoch_id')
     if (opened.opening_disposition !== active.openingDisposition || opened.canonical_effect !== 'none') {
       throw new Error('Mission owner returned a different Executive Epoch opening or canonical effect')
@@ -590,14 +867,24 @@ export class MissionHost {
     state.activeGoal = active
     this.activeGoal = active
     await this.saveState()
-    await this.openActiveEpoch(active)
+    await this.openActiveEpoch(active, this.operatorSignal)
   }
 
-  async onDynamicToolCall(call: DynamicToolCall): Promise<DynamicToolCallResult> {
+  async onDynamicToolCall(
+    call: DynamicToolCall,
+    context: GoalEpochOperationContext,
+  ): Promise<DynamicToolCallResult> {
     try {
       const active = this.requireActive()
       if (active.phase !== 'registered' || call.threadId !== active.threadId) {
         throw new Error('dynamic tool call is outside the registered Executive Epoch')
+      }
+      if (call.tool === MISSION_PAGE_TOOL_NAME) {
+        const page = await this.readToolResultPage(active, call.arguments)
+        return {
+          success: true,
+          contentItems: [{ type: 'inputText', text: JSON.stringify(page) }],
+        }
       }
       if (call.tool !== MISSION_TOOL_NAME) {
         throw new Error('unknown RH Mission Host dynamic tool')
@@ -608,7 +895,7 @@ export class MissionHost {
       const result = await this.requireBridge().executeSemanticOperation(call.arguments, {
         role: active.role,
         rootThreadId: active.threadId,
-      })
+      }, operationSignal(this.operatorSignal, context))
       const checkpoint = checkpointFromCall(call.arguments, result, active.threadId)
       if (checkpoint) {
         const prior = this.requireState().continuity
@@ -618,16 +905,23 @@ export class MissionHost {
         this.requireState().continuity = checkpoint
         await this.saveState()
       }
-      return {
-        success: true,
-        contentItems: [{ type: 'inputText', text: JSON.stringify(result) }],
-      }
+      return this.projectDynamicToolResult(active, result, true)
     } catch (error) {
-      return safeDynamicToolFailure(error)
+      const active = this.activeGoal
+      if (!active) {
+        return {
+          success: false,
+          contentItems: [{ type: 'inputText', text: JSON.stringify(dynamicToolFailurePayload(error)) }],
+        }
+      }
+      return this.projectDynamicToolResult(active, dynamicToolFailurePayload(error), false)
     }
   }
 
-  async onNativeMaterialObserved(observation: GoalEpochNativeMaterialObservation): Promise<void> {
+  async onNativeMaterialObserved(
+    observation: GoalEpochNativeMaterialObservation,
+    context: GoalEpochOperationContext,
+  ): Promise<void> {
     const active = this.requireActive()
     if (observation.rootThreadId !== active.threadId || !active.executiveEpochId) {
       throw new Error('native material arrived outside an owner-open Executive Epoch')
@@ -642,6 +936,7 @@ export class MissionHost {
           childThreadId: observation.childThreadId,
         },
         this.activeBinding(active),
+        operationSignal(this.operatorSignal, context),
       )
     } catch (error) {
       if (!isLocalMaterialCaptureRejection(error)) {
@@ -662,6 +957,7 @@ export class MissionHost {
     if (context.threadId !== active.threadId || context.containmentScope !== 'goal_local') {
       throw new Error('Goal containment callback differs from the active Executive Epoch')
     }
+    await this.requireBridge().cancelOutstanding(context.reason)
     const resourceFailureReason =
       context.reason === 'usage_limited'
         ? USAGE_LIMITED_REASON
@@ -692,6 +988,7 @@ export class MissionHost {
     if (context.threadId !== active.threadId || context.containmentScope !== 'mission_fence') {
       throw new Error('Mission fence callback differs from the active Executive Epoch')
     }
+    await this.requireBridge().cancelOutstanding(context.reason)
     if (!this.recovering && active.executiveEpochId) {
       await this.requireBridge().fenceMission(
         {
@@ -704,7 +1001,11 @@ export class MissionHost {
     }
   }
 
-  private async recordFailedEpoch(active: ActiveGoalState, reason: string): Promise<ContinuityState> {
+  private async recordFailedEpoch(
+    active: ActiveGoalState,
+    reason: string,
+    signal?: AbortSignal,
+  ): Promise<ContinuityState> {
     await this.requireBridge().recordFailedExecutiveEpoch(
       {
         threadId: active.threadId,
@@ -712,8 +1013,9 @@ export class MissionHost {
         containmentScope: 'goal_local',
       },
       this.activeBinding(active),
+      signal,
     )
-    const reconstruction = await this.requireBridge().reconstruct('host')
+    const reconstruction = await this.requireBridge().reconstruct('host', signal)
     const continuity = continuityFromReconstruction(reconstruction, active.threadId, active)
     if (!continuity || continuity.kind !== 'failed_epoch' || continuity.failureReason !== reason) {
       throw new Error('Mission owner did not expose the recorded failed Executive Epoch')
@@ -727,13 +1029,30 @@ export class MissionHost {
     ownerFailureReason: string,
   ): Promise<void> {
     const active = this.requireActive()
+    await this.requireBridge().cancelOutstanding(stopReason)
     await boundary.stopBoundedGoalEpoch(active.threadId, stopReason)
     let continuity = this.requireState().continuity
-    if (continuity?.epochThreadId !== active.threadId && active.executiveEpochId) {
+    if (!active.executiveEpochId) {
+      await this.openActiveEpoch(active)
+    }
+    const reconstruction = await this.requireBridge().reconstruct('host')
+    const ownerContinuity = continuityFromReconstruction(reconstruction, active.threadId, active)
+    if (
+      continuity?.epochThreadId === active.threadId &&
+      ownerContinuity &&
+      !sameContinuity(continuity, ownerContinuity)
+    ) {
+      throw new Error('owner continuity changed while containing the active Goal')
+    }
+    if (ownerContinuity) {
+      continuity = ownerContinuity
+    }
+    if (continuity?.epochThreadId !== active.threadId) {
       continuity = await this.recordFailedEpoch(active, ownerFailureReason)
     }
     this.requireState().continuity = continuity
     this.requireState().activeGoal = null
+    await this.cleanupPagedToolResults(active.threadId)
     this.activeGoal = null
     await this.saveState()
   }
@@ -742,6 +1061,7 @@ export class MissionHost {
     role: ExecutiveRole,
     objective: string,
     successorReconstruction: JsonObject | null,
+    workspaceRoot: string,
   ): BoundedGoalEpochRequest {
     if (role === 'fresh_successor' && successorReconstruction === null) {
       throw new Error('fresh successor requires owner reconstruction')
@@ -752,6 +1072,20 @@ export class MissionHost {
         name: MISSION_TOOL_NAME,
         description: 'Owner-projected RH Mission semantic console.',
         inputSchema: this.config.missionModelProjection.inputSchema,
+      },
+      {
+        type: 'function' as const,
+        name: MISSION_PAGE_TOOL_NAME,
+        description: 'Continue reading a large RH Mission JSON result from Host-private transport storage.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            handle: { type: 'string', minLength: 1 },
+            offset: { type: 'integer', minimum: 0 },
+          },
+          required: ['handle', 'offset'],
+          additionalProperties: false,
+        },
       },
     ]
     const successorInstruction =
@@ -765,16 +1099,19 @@ export class MissionHost {
     return {
       objective,
       developerInstructions: [
-        'Act as the sole coordinating mathematical executive for this bounded epoch.',
+        'Act as the sole coordinating mathematical executive for this noncanonical research epoch.',
         'Prioritize useful RH progress: a credible lemma, a precise obstruction, a falsified route, a resolved dependency, or a concrete next experiment.',
         'Choose whether workers help, how many to use, and what roles or questions are productive.',
         'Worker assignments and readable outputs are preserved automatically. Interpret material you rely on through the owner before using it in Strategy.',
         'Use rh_mission as the only Mission semantic console. Retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
+        'When a large owner result uses host_private_json_pages, continue with rh_mission_page at each exact next_offset until complete; concatenate content in order as one JSON result.',
         'At a natural terminal point, commit a truthful Continuation Checkpoint that preserves the useful mathematical frontier.',
         'Do not claim that finite work, agreement, or this noncanonical Mission establishes RH.',
         ...successorInstruction,
       ].join('\n'),
       dynamicTools,
+      environments: [{ environmentId: 'local', cwd: workspaceRoot }],
+      selectedCapabilityRoots: [],
     } as BoundedGoalEpochRequest
   }
 
@@ -789,7 +1126,7 @@ export class MissionHost {
         await this.containActive(boundary, 'operator_stop', 'operator_stop')
         return { status: 'operator_stop' }
       }
-      const observed = await boundary.readGoalEpochState(identity.threadId)
+      const observed = await boundary.readGoalEpochState(identity.threadId, signal)
       const active = this.requireActive()
       const continuity = this.requireState().continuity
       const hasTerminalOwnerContinuity =
@@ -800,10 +1137,7 @@ export class MissionHost {
         (observed.goal?.status === 'complete' || observed.goal?.status === 'blocked')
       ) {
         await boundary.finalizeCompletedGoalEpoch(identity.threadId)
-        const reconstruction = await this.requireBridge().reconstruct(
-          role,
-          role === 'predecessor' ? 'predecessor_complete' : undefined,
-        )
+        const reconstruction = await this.requireBridge().reconstruct(role, this.operatorSignal)
         const ownerContinuity = continuityFromReconstruction(reconstruction, active.threadId, active)
         if (!ownerContinuity || !sameContinuity(ownerContinuity, continuity)) {
           throw new Error('Mission owner reconstruction differs from terminal Host continuity')
@@ -811,6 +1145,7 @@ export class MissionHost {
         const state = this.requireState()
         state.activeGoal = null
         this.completedEpochsThisRun += 1
+        await this.cleanupPagedToolResults(active.threadId)
         this.activeGoal = null
         await this.saveState()
         return { status: 'completed', continuity, reconstruction }
@@ -843,11 +1178,15 @@ export class MissionHost {
       this.pendingStart = { role, objective, workspaceRoot }
       let identity: BoundedGoalEpochIdentity
       try {
-        identity = await boundary.startBoundedGoalEpoch(this.goalRequest(role, objective, successorReconstruction))
+        identity = await boundary.startBoundedGoalEpoch(
+          this.goalRequest(role, objective, successorReconstruction, workspaceRoot),
+          signal,
+        )
       } catch (error) {
         if (this.activeGoal) {
           try {
-            await this.containActive(boundary, 'turn_start_failure', 'turn_start_failure')
+            const reason = signal?.aborted ? 'operator_stop' : 'turn_start_failure'
+            await this.containActive(boundary, reason, reason)
           } catch (containmentError) {
             throw new AggregateError([error, containmentError], 'Goal start failed and containment failed')
           }
@@ -867,6 +1206,10 @@ export class MissionHost {
       } catch (error) {
         if (this.activeGoal) {
           try {
+            if (signal?.aborted) {
+              await this.containActive(boundary, 'operator_stop', 'operator_stop')
+              return { status: 'operator_stop' }
+            }
             await this.containActive(boundary, 'boundary_failure', 'boundary_failure')
           } catch (containmentError) {
             throw new AggregateError([error, containmentError], 'Executive Epoch failed and containment failed')
@@ -874,7 +1217,7 @@ export class MissionHost {
         }
         throw error
       }
-    })
+    }, signal)
   }
 
   private reconstructionMatches(continuity: ContinuityState, reconstruction: JsonObject): boolean {
@@ -890,6 +1233,7 @@ export class MissionHost {
 
   private async recoverActiveGoal(
     reconstruction: JsonObject,
+    signal?: AbortSignal,
   ): Promise<'ready' | 'usage_limited'> {
     const active = this.requireState().activeGoal
     if (!active) {
@@ -897,8 +1241,8 @@ export class MissionHost {
     }
     this.activeGoal = active
     if (!active.executiveEpochId) {
-      await this.openActiveEpoch(active)
-      reconstruction = await this.requireBridge().reconstruct('host')
+      await this.openActiveEpoch(active, signal)
+      reconstruction = await this.requireBridge().reconstruct('host', signal)
     }
     let terminal =
       this.requireState().continuity?.epochThreadId === active.threadId
@@ -922,19 +1266,20 @@ export class MissionHost {
       } finally {
         this.recovering = false
       }
-    })
+    }, signal)
 
     if (terminal && !this.reconstructionMatches(terminal, reconstruction)) {
       throw new Error('recovered owner continuity differs from persisted Host continuity')
     }
     if (!terminal && active.executiveEpochId) {
-      terminal = await this.recordFailedEpoch(active, recoveredFailureReason ?? 'dead_runner_recovery')
+      terminal = await this.recordFailedEpoch(active, recoveredFailureReason ?? 'dead_runner_recovery', signal)
     }
     if (terminal && terminal.kind !== 'failed_epoch') {
       this.completedEpochsThisRun += 1
     }
     this.requireState().continuity = terminal ?? this.requireState().continuity
     this.requireState().activeGoal = null
+    await this.cleanupPagedToolResults(active.threadId)
     this.activeGoal = null
     await this.saveState()
     if (terminal?.failureReason === USAGE_LIMITED_REASON || recoveredFailureReason === USAGE_LIMITED_REASON) {
@@ -943,13 +1288,14 @@ export class MissionHost {
     return 'ready'
   }
 
-  async run(signal?: AbortSignal): Promise<MissionHostRunResult> {
+  private async runLoop(signal?: AbortSignal): Promise<MissionHostRunResult> {
     this.completedEpochsThisRun = 0
     this.state = await this.stateStore.load()
+    await this.cleanupStalePagedToolResults()
     this.bridge = this.bridgeFactory()
     const hadActiveGoal = this.requireState().activeGoal !== null
-    let reconstruction = await this.requireBridge().reconstruct('host')
-    const recovered = await this.recoverActiveGoal(reconstruction)
+    let reconstruction = await this.requireBridge().reconstruct('host', signal)
+    const recovered = await this.recoverActiveGoal(reconstruction, signal)
     if (recovered === 'usage_limited') {
       return {
         status: 'usage_limited',
@@ -958,7 +1304,7 @@ export class MissionHost {
       }
     }
     if (hadActiveGoal) {
-      reconstruction = await this.requireBridge().reconstruct('host')
+      reconstruction = await this.requireBridge().reconstruct('host', signal)
     }
     const state = this.requireState()
     if (state.continuity) {
@@ -1009,6 +1355,37 @@ export class MissionHost {
       status: 'operator_stopped',
       completedEpochs: this.completedEpochsThisRun,
       finalContinuity: this.requireState().continuity,
+    }
+  }
+
+  async run(signal?: AbortSignal): Promise<MissionHostRunResult> {
+    this.operatorSignal = signal
+    const cancelActiveOwnerOperation = (): void => {
+      if (this.bridge) {
+        void this.bridge.cancelOutstanding('operator_stop')
+      }
+    }
+    signal?.addEventListener('abort', cancelActiveOwnerOperation, { once: true })
+    try {
+      return await this.runLoop(signal)
+    } catch (error) {
+      if (
+        signal?.aborted &&
+        (error instanceof MissionBridgeCancelledError || error instanceof GoalEpochCancelledError)
+      ) {
+        return {
+          status: 'operator_stopped',
+          completedEpochs: this.completedEpochsThisRun,
+          finalContinuity: this.state?.continuity ?? null,
+        }
+      }
+      throw error
+    } finally {
+      signal?.removeEventListener('abort', cancelActiveOwnerOperation)
+      if (signal?.aborted && this.bridge) {
+        await this.bridge.cancelOutstanding('operator_stop')
+      }
+      this.operatorSignal = undefined
     }
   }
 }

@@ -499,17 +499,22 @@ by this entry.
 
 ### Mission
 
-**Purpose.** Bind a finite cross-Session research objective to exact
-owner-rooted or system-rooted operational authority, ceilings, and
+**Purpose.** Bind a durable cross-Session research objective to exact
+owner-rooted or system-rooted operational authority, effect boundaries, and
 interruption/closeout conditions without creating a second proof authority.
 
 **Definition and scope.** A Mission is a non-authoritative workbench identity
-with one finite objective, `coordination_mode = bounded_autonomous_control`,
-one effective `authority_source_ref`, providers, permissions, resource
-ceilings, expiry, delegation, interruption policy, and closeout conditions. It
-may span several authorized Proof Programs, Discovery Branches, and Research
-Sessions and several finite Executive Epochs. At most one effective autonomous
-Mission may be active for a project and coordination epoch. Authority modes are
+with one durable objective, `coordination_mode = bounded_autonomous_control`,
+one effective `authority_source_ref`, providers, permissions, effect
+boundaries, delegation, interruption policy, and closeout conditions. The
+generic Session/Attempt authorization contract may carry optional resource
+ceilings and expiry. Those fields do not impose a research quota or calendar
+expiry on the current native Goal route, whose current seed uses an empty
+ceiling map and no expiry. A Mission may span several authorized Proof
+Programs, Discovery Branches, and Research Sessions and any number of
+checkpointed, replaceable Executive Epochs useful to the objective. At most one
+effective autonomous Mission may be active for a project and coordination
+epoch. Authority modes are
 `owner_root`, `system_root`,
 `owner_expansion`, `system_expansion`, and `restrictive_descendant`.
 
@@ -517,17 +522,18 @@ Mission may be active for a project and coordination epoch. Authority modes are
 mathematical authority, Candidate-status owner, provider authority, or physical
 storage family. Completion, expiry, revocation, or supersession cannot by
 itself refute, archive, make dormant, delete, or supersede a Branch or
-Candidate. No live Mission exists merely because its model and inactive package
-semantics are accepted or qualified.
+Candidate. No live Mission exists merely because its model and source semantics
+are accepted or implemented.
 
 **Distinctions and relationships.** Mission binds aggregate operational
-authorization, ceilings, expiry, and delegation. Its authority source may
-establish or expand the cost/effects envelope, and a restrictive descendant
-may narrow but never restore removed rights. Strategy autonomously owns Branch
-attention inside the envelope; Session owns one bounded assignment;
-Workstation Control owns Attempts; Admission owns the promotion membrane.
-Campaign v4 remains the incumbent coordinator until an explicit exclusive
-cutover.
+authorization, effect boundaries, and delegation. Its authority source may
+establish or expand an effects envelope, and a restrictive descendant may
+narrow but never restore removed rights. Optional ceilings and expiry govern
+only a generic Session/Attempt authorization that actually selects them; they
+are not native-Goal research gates. Strategy autonomously owns Branch attention
+inside the envelope; Session owns one bounded assignment; Workstation Control
+owns Attempts; Admission owns the promotion membrane. Campaign v4 remains the
+incumbent coordinator until an explicit exclusive cutover.
 
 The coordinating Codex task exercises Strategy inside the Mission envelope.
 `Mission Controller` in applying architecture prose denotes the subordinate
@@ -538,18 +544,18 @@ an adaptive research executive, or a supervisor of Codex cognition.
 **Applying owners.** [Architecture](Architecture.md) owns the logical Mission
 identity and authority-source rule. The
 [Research Workspace subsystem](Subsystems/research_workspace/INDEX.md) and its
-[Architecture](Subsystems/research_workspace/Architecture.md) own inactive
-package and staged-activation application. [Status](Status.md) and the
+[Architecture](Subsystems/research_workspace/Architecture.md) own Mission
+application. [Status](Status.md) and the
 [workspace Status](Subsystems/research_workspace/Status.md) own current
-qualification and activation truth.
+implementation and activation truth.
 
 [Private operational or separate-project material omitted.]
 
 ### Executive Epoch
 
-**Purpose.** Preserve one logical coordinating Codex role across finite task
-and transcript boundaries without making a process, transcript, or summary the
-Mission's brain.
+**Purpose.** Preserve one logical coordinating Codex role across replaceable
+task and transcript boundaries without making a process, transcript, or
+summary the Mission's brain.
 
 [Private operational or separate-project material omitted.]
 
@@ -581,11 +587,13 @@ reconstructable frontier; Mission Host owns only lifecycle mechanics.
 
 **Applying owners.** [Architecture](Architecture.md) owns semantic authority
 and continuity. The [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-owns identity, ledger, checkpoint, and qualification application. [Status](Status.md)
+owns identity, ledger, checkpoint, and Host application. [Status](Status.md)
 owns implementation truth.
 
-**Intentionally deferred.** No live epoch host, programmatic Goal equivalence,
-automatic rollover, or real Mission is established by this term.
+**Intentionally deferred.** The current source implements the epoch Host,
+programmatic Goal boundary, and checkpointed successor rollover, but the
+disabled service has no live epoch. Source integration and runtime health do
+not themselves activate a Mission or establish mathematical progress.
 
 ### Mission Host
 
@@ -596,17 +604,19 @@ creating a deterministic mathematical strategist.
 supervisor for Executive Epochs. It may start, resume, wake, stop, or roll an
 already-authorized epoch; observe and mechanically persist an
 executive-authored checkpoint; bind the Mathematical Research-owned semantic
-epoch id to local Goal/thread/process, lease, and wake identities; enforce hard
-budgets, reconcile processes and effects; and expose factual health and
-progress state through the canonical Workstation boundary. It cannot author or
-repair checkpoint meaning.
+epoch id to local Goal/thread/process identity; enforce filesystem, network,
+process, and effect boundaries; reconcile explicit cancellation and process
+effects; and expose factual health and progress state through the canonical
+Workstation boundary. It cannot author or repair checkpoint meaning. It does
+not enforce repository research budgets or stop useful work on a hidden
+deadline.
 
 **Truth and non-claim boundary.** A Mission Host cannot select mathematical
 Context, originate or rank Strategy, construct semantic worker assignments,
 interpret Evidence, summarize a new research direction, choose continuation,
-or declare conclusions. A deterministic successor-prompt loop is not a Mission
-Host. Process health, token movement, or unattended uptime is not mathematical
-progress.
+or declare conclusions. Successor-rollover mechanics alone do not make the Host
+a strategist. Process health, token movement, or unattended uptime is not
+mathematical progress.
 
 **Distinctions and relationships.** The coordinating Codex is the executive;
 the Mission Host is its lifecycle substrate; Mission Controller validates
@@ -615,7 +625,11 @@ owns canonical promotion. These roles must not collapse into one controller.
 
 [Private operational or separate-project material omitted.]
 
-[Private operational or separate-project material omitted.]
+**Intentionally deferred.** The systemd service is deliberately disabled with
+`Restart=no`; deployment and each start remain explicit operator actions.
+Canonical mutation, public disclosure, provider expansion, credentials in the
+research shell, and destructive infrastructure effects remain outside the
+Mission Host.
 
 ### Native Research Campaign
 

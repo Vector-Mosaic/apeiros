@@ -1394,8 +1394,6 @@ def mission_bundle_document():
 
     document = copy.deepcopy(_base_mission_bundle_document())
     document["schema_version"] = 6
-    mission = document["missions"][0]
-    mission["unresolved_decision_bundle_ceiling"] = 2
     capsule = branch_work_decision_capsule()
     strategy = document["strategies"][0]
     strategy.update(
@@ -1558,9 +1556,6 @@ def successor_mission_control_document(fenced_document):
             "autonomous": True,
             "effective": True,
             "strategy_ids": ["strategy.theta.2"],
-            "unresolved_decision_bundle_ceiling": document["missions"][0][
-                "unresolved_decision_bundle_ceiling"
-            ],
         }
     )
     return document
@@ -2607,8 +2602,6 @@ class StoreBoundMissionSemanticOutputFixture:
                 "Do not let worker output revise Strategy or canonical mathematics.",
             ),
             resource_limits={
-                "formal_attempt_limit": session_count_ceiling,
-                "remote_compute_job_limit": 0,
                 "allowed_network_scopes": [],
                 "allowed_filesystem_scopes": ["disposable_workspace"],
                 "allowed_effects": ["noncanonical_research_state"],

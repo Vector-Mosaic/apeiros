@@ -29,6 +29,7 @@ const MISSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 const DEFAULT_WORKSPACE_ROOT = '/example/research-state/rh-mission/projects'
 const DEFAULT_GOALS_ROOT = '/example/research-state/rh-mission/goals'
 const DEFAULT_RUNTIME_ROOT = '/example/research-state/rh-mission/runtime'
+const DEFAULT_CODEX_HOME = '/example/research-state/rh-mission/codex-home'
 const DEFAULT_RUNTIME_LOCK_PATH = '/example/run-rh-mission/runtime.lock'
 const DEFAULT_PYTHON_PATH = '/usr/bin/python3'
 const DEFAULT_CODEX_CLI_PATH = '/usr/bin/codex'
@@ -41,16 +42,15 @@ const DEFAULT_REPO_ROOT = path.resolve(
   '..',
 )
 
-const EXPECTED_RESOURCE_LIMITS = {
+const EXPECTED_RUNTIME_SETTINGS = {
   poll_interval_ms: 2000,
-  bridge_timeout_ms: 120000,
 } as const
 
 interface RuntimeContract {
   schema_version: typeof RUNTIME_CONTRACT_SCHEMA_VERSION
   project_id: 'project.riemann_hypothesis'
   objective: string
-  resource_limits: typeof EXPECTED_RESOURCE_LIMITS
+  runtime_settings: typeof EXPECTED_RUNTIME_SETTINGS
 }
 
 export interface MissionModelProjection {
@@ -65,6 +65,7 @@ export interface MissionHostConfig {
   missionWorkspaceRoot: string
   goalsRoot: string
   runtimeDir: string
+  codexHome: string
   statePath: string
   lockPath: string
   pythonPath: string
@@ -76,7 +77,6 @@ export interface MissionHostConfig {
   missionId: string
   objective: string
   pollIntervalMs: number
-  bridgeTimeoutMs: number
   permissionProfileId: string
   expectedModelProvider: typeof PINNED_MODEL_PROVIDER
   expectedModel: typeof PINNED_MODEL
@@ -89,6 +89,7 @@ export interface MissionHostPathOverrides {
   missionWorkspaceRoot?: string
   goalsRoot?: string
   runtimeDir?: string
+  codexHome?: string
   lockPath?: string
   pythonPath?: string
   codexCliPath?: string
@@ -208,18 +209,18 @@ function loadRuntimeContract(contractPath: string): RuntimeContract {
   }
   requireExactKeys(
     value,
-    ['schema_version', 'project_id', 'objective', 'resource_limits'],
+    ['schema_version', 'project_id', 'objective', 'runtime_settings'],
     'RH autonomous Mission runtime contract',
   )
-  if (!isRecord(value.resource_limits)) {
+  if (!isRecord(value.runtime_settings)) {
     throw new Error('RH autonomous Mission runtime contract has invalid resource limits')
   }
-  requireExactKeys(value.resource_limits, Object.keys(EXPECTED_RESOURCE_LIMITS), 'runtime resource_limits')
+  requireExactKeys(value.runtime_settings, Object.keys(EXPECTED_RUNTIME_SETTINGS), 'runtime settings')
   if (
     value.schema_version !== RUNTIME_CONTRACT_SCHEMA_VERSION ||
     value.project_id !== 'project.riemann_hypothesis' ||
     requiredText(value.objective, 'runtime objective') !== value.objective ||
-    canonicalJson(value.resource_limits) !== canonicalJson(EXPECTED_RESOURCE_LIMITS)
+    canonicalJson(value.runtime_settings) !== canonicalJson(EXPECTED_RUNTIME_SETTINGS)
   ) {
     throw new Error('RH autonomous Mission runtime contract differs from the lean operational shape or values')
   }
@@ -267,6 +268,10 @@ export function readMissionHostConfig(
     overrides.runtimeDir ?? path.join(DEFAULT_RUNTIME_ROOT, missionId),
     'RH Mission runtime directory',
   )
+  const codexHome = requireAbsolutePath(
+    overrides.codexHome ?? DEFAULT_CODEX_HOME,
+    'RH Mission Codex home',
+  )
   const lockPath = requireAbsolutePath(
     overrides.lockPath ?? DEFAULT_RUNTIME_LOCK_PATH,
     'RH Mission global runtime lock',
@@ -288,6 +293,7 @@ export function readMissionHostConfig(
     throw new Error('RH Mission release root must be its exact non-symlinked release path')
   }
   requireExisting(missionWorkspaceRoot, 'directory', 'RH Mission workspace root')
+  requireExisting(codexHome, 'directory', 'RH Mission Codex home')
   requireExisting(pythonPath, 'file', 'Python executable')
   requireExisting(codexCliPath, 'file', 'Codex executable')
   requireRootOwnedImmutablePath(missionScriptPath, 'file', 'RH Mission bridge')
@@ -301,11 +307,15 @@ export function readMissionHostConfig(
     pathsOverlap(goalsRoot, missionWorkspaceRoot) ||
     pathsOverlap(goalsRoot, repoRoot) ||
     pathsOverlap(goalsRoot, runtimeDir) ||
+    pathsOverlap(goalsRoot, codexHome) ||
     pathsOverlap(missionWorkspaceRoot, repoRoot) ||
     pathsOverlap(missionWorkspaceRoot, runtimeDir) ||
-    pathsOverlap(runtimeDir, repoRoot)
+    pathsOverlap(missionWorkspaceRoot, codexHome) ||
+    pathsOverlap(runtimeDir, repoRoot) ||
+    pathsOverlap(runtimeDir, codexHome) ||
+    pathsOverlap(repoRoot, codexHome)
   ) {
-    throw new Error('RH Mission release, owner workspace, Goal workspaces, and runtime paths must not overlap')
+    throw new Error('RH Mission release, owner workspace, Goal workspaces, runtime, and Codex home paths must not overlap')
   }
 
   const identityDigest = deterministicIdentity(missionId, releaseSha)
@@ -317,6 +327,7 @@ export function readMissionHostConfig(
     missionWorkspaceRoot,
     goalsRoot,
     runtimeDir,
+    codexHome,
     statePath: path.join(runtimeDir, 'mission-host-state.json'),
     lockPath,
     pythonPath,
@@ -327,8 +338,7 @@ export function readMissionHostConfig(
     projectId: runtimeContract.project_id,
     missionId,
     objective: runtimeContract.objective,
-    pollIntervalMs: runtimeContract.resource_limits.poll_interval_ms,
-    bridgeTimeoutMs: runtimeContract.resource_limits.bridge_timeout_ms,
+    pollIntervalMs: runtimeContract.runtime_settings.poll_interval_ms,
     permissionProfileId: `rh-mission-linux-${releaseSha}-${identityDigest.slice(0, 16)}`,
     expectedModelProvider: PINNED_MODEL_PROVIDER,
     expectedModel: PINNED_MODEL,
@@ -353,20 +363,27 @@ function assertSamePath(actual: string, expected: string, label: string): void {
 /** Consume only the root-owned launch identity/path binding; all semantic values come from the owner contract. */
 export function readMissionHostConfigFromEnvironment(
   env: NodeJS.ProcessEnv = process.env,
-  executableOverrides: Pick<MissionHostPathOverrides, 'pythonPath' | 'codexCliPath'> = {},
+  launchPathOverrides: Pick<
+    MissionHostPathOverrides,
+    'pythonPath' | 'codexCliPath' | 'codexHome'
+  > = {},
 ): MissionHostConfig {
   const missionId = requiredEnvironmentValue(env, 'RH_MISSION_HOST_MISSION_ID')
-  const expectedPythonPath = executableOverrides.pythonPath ?? DEFAULT_PYTHON_PATH
-  const expectedCodexCliPath = executableOverrides.codexCliPath ?? DEFAULT_CODEX_CLI_PATH
+  const expectedPythonPath = launchPathOverrides.pythonPath ?? DEFAULT_PYTHON_PATH
+  const expectedCodexCliPath = launchPathOverrides.codexCliPath ?? DEFAULT_CODEX_CLI_PATH
+  const expectedCodexHome = launchPathOverrides.codexHome ?? DEFAULT_CODEX_HOME
   const suppliedPythonPath = requiredEnvironmentValue(env, 'RH_MISSION_HOST_PYTHON_PATH')
   const suppliedCodexCliPath = requiredEnvironmentValue(env, 'RH_MISSION_HOST_CODEX_CLI_PATH')
+  const suppliedCodexHome = requiredEnvironmentValue(env, 'CODEX_HOME')
   assertSamePath(suppliedPythonPath, expectedPythonPath, 'RH_MISSION_HOST_PYTHON_PATH')
   assertSamePath(suppliedCodexCliPath, expectedCodexCliPath, 'RH_MISSION_HOST_CODEX_CLI_PATH')
+  assertSamePath(suppliedCodexHome, expectedCodexHome, 'CODEX_HOME')
   const config = readMissionHostConfig(missionId, {
     repoRoot: requiredEnvironmentValue(env, 'RH_MISSION_HOST_REPO_ROOT'),
     missionWorkspaceRoot: requiredEnvironmentValue(env, 'RH_MISSION_HOST_WORKSPACE_ROOT'),
     runtimeDir: requiredEnvironmentValue(env, 'RH_MISSION_HOST_RUNTIME_DIR'),
     lockPath: requiredEnvironmentValue(env, 'RH_MISSION_RUNTIME_LOCK'),
+    codexHome: suppliedCodexHome,
     pythonPath: suppliedPythonPath,
     codexCliPath: suppliedCodexCliPath,
   })

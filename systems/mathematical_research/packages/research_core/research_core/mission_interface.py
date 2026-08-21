@@ -23,7 +23,6 @@ from .context_catalog import (
     issue_native_context_judgment,
     issue_native_context_panorama,
     parse_native_context_handle,
-    read_native_context_judgment,
     render_native_context_handle,
     resolve_native_context_handle_for_checkpoint,
     retrieve_native_context,
@@ -213,10 +212,15 @@ def _lean_reconstruction_value(value: Any) -> Any:
             )
             return {"kind": kind, "id": f"{outward_kind}:{identity}"}
         omitted = {
+            "allowed_network_scopes",
+            "allowed_tools",
+            "expires_at",
             "store_binding",
             "store_preconditions",
             "mission_bundle_sha256",
             "projection_sha256",
+            "resource_ceilings",
+            "unresolved_decision_bundle_ceiling",
             "transcript_required",
             "nonclaims",
         }
@@ -872,10 +876,7 @@ class MissionInterface:
         }
 
     def _writer_lease(self) -> Any:
-        self._require_live_authorization()
-        lease = self._store.reissue_writer_lease(attest_current_principal())
-        self._require_live_authorization()
-        return lease
+        return self._store.reissue_writer_lease(attest_current_principal())
 
     def _executive_context_source(self, authority: Any) -> Any:
         """Issue the owner-derived native Context source for semantic console reads."""
@@ -909,24 +910,6 @@ class MissionInterface:
         snapshot = self._store.read_mission_runtime_snapshot()
         snapshot.verify_issued()
         return snapshot
-
-    def _authorization_runtime(self, snapshot: Any | None = None) -> Mapping[str, Any]:
-        selected = self._snapshot() if snapshot is None else snapshot
-        return _authorization_runtime_snapshot(
-            selected.mission_bundle.document,
-            mission_id=self._mission_id,
-            evaluated_at=self._clock(),
-        )
-
-    def _require_live_authorization(self, snapshot: Any | None = None) -> Mapping[str, Any]:
-        runtime = self._authorization_runtime(snapshot)
-        if not runtime["valid_now"]:
-            expired = ", ".join(runtime["expired_authorization_ids"])
-            raise MissionInterfaceError(
-                "mission_authorization_expired",
-                f"Mission authorization is expired at trusted host time: {expired}.",
-            )
-        return runtime
 
     def _require_mission(self, snapshot: Any | None = None) -> Mapping[str, Any]:
         selected = self._snapshot() if snapshot is None else snapshot
@@ -1007,7 +990,6 @@ class MissionInterface:
     def mission_projection(self) -> Mapping[str, Any]:
         snapshot = self._snapshot()
         mission = self._require_mission(snapshot)
-        authorization_runtime = self._authorization_runtime(snapshot)
         authorizations = [
             item
             for item in snapshot.mission_bundle.document["authorizations"]
@@ -1048,7 +1030,6 @@ class MissionInterface:
             "project_id": snapshot.project_id,
             "mission": _lean_reconstruction_value(mission),
             "authorization": _lean_reconstruction_value(authorizations[0]),
-            "authorization_runtime": deep_thaw(authorization_runtime),
             "branches": _lean_reconstruction_value(branches),
             "strategies": _lean_reconstruction_value(strategies),
             "current_epoch_objective": (
@@ -1116,7 +1097,6 @@ class MissionInterface:
                 "Mission state changed after integrity verification"
             )
         mission = self._require_mission(snapshot)
-        authorization_runtime = self._authorization_runtime(snapshot)
         projection = snapshot.research_control.projection.to_mapping()
         current_strategies = [
             deep_thaw(item)
@@ -1149,7 +1129,6 @@ class MissionInterface:
                 "effective": mission["effective"],
                 "fence_reason": mission["fence_reason"],
             },
-            "authorization_runtime": deep_thaw(authorization_runtime),
             "expected_state": {
                 "project_commit": state_binding["project_commit"],
                 "executive_epoch_id": state_binding["executive_epoch_id"],
@@ -1328,7 +1307,6 @@ class MissionInterface:
                 "mission_operation_not_allowed",
                 f"Read-only operation {operation} has no separate dry-run.",
             )
-        self._require_live_authorization()
         return {
             "schema_version": MISSION_SEMANTIC_PREVIEW_SCHEMA_VERSION,
             "status": "validated",
@@ -1360,7 +1338,6 @@ class MissionInterface:
                     "mission_interface_mission_fenced",
                     "Mission is fenced or no longer effective.",
                 )
-            self._require_live_authorization()
             if self._current_epoch_authority() is None:
                 raise MissionInterfaceError(
                     "executive_epoch_unavailable",
@@ -1917,9 +1894,7 @@ class MissionInterface:
             "No fixed choreography may substitute for semantic research value.",
         )
         expected_resource_limits = {
-            "formal_attempt_limit": 0,
-            "remote_compute_job_limit": 0,
-            "allowed_network_scopes": (),
+            "allowed_network_scopes": ("public_internet",),
             "allowed_filesystem_scopes": (
                 _require_text(binding["workspaceRoot"], "workspaceRoot"),
             ),
@@ -1993,7 +1968,7 @@ class MissionInterface:
                 "+00:00", "Z"
             ),
         )
-        committed = commit_executive_epoch(
+        commit_executive_epoch(
             self._store,
             cas=self._cas,
             record=record,

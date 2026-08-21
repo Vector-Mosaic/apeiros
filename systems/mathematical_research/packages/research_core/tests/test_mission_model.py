@@ -1749,6 +1749,35 @@ class MissionModelTests(unittest.TestCase):
             "mission_authorization_expansion",
         )
 
+    def test_empty_resource_ceilings_mean_no_repository_quota(self) -> None:
+        document = mission_bundle_document()
+        for authorization in document["authorizations"]:
+            authorization["resource_ceilings"] = {}
+
+        accepted = validate_mission_bundle(document)
+
+        self.assertTrue(accepted.ok, accepted.failure)
+        self.assertTrue(
+            all(
+                not authorization["resource_ceilings"]
+                for authorization in accepted.value.document["authorizations"]
+            )
+        )
+
+        unlimited_parent = root_authorization()
+        unlimited_parent["resource_ceilings"] = {}
+        finite_child = child_authorization()
+        self.assertIsNone(
+            restrictive_subset_failure(unlimited_parent, finite_child)
+        )
+
+        finite_parent = root_authorization()
+        unlimited_child = child_authorization()
+        unlimited_child["resource_ceilings"] = {}
+        expansion = restrictive_subset_failure(finite_parent, unlimited_child)
+        self.assertIsNotNone(expansion)
+        self.assertEqual(expansion.code, "mission_authorization_expansion")
+
     def test_owner_expansion_requires_exact_matching_authority_source(self) -> None:
         document = mission_bundle_document()
         expansion = root_authorization()

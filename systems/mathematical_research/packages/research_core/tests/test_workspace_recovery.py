@@ -61,6 +61,7 @@ from research_core.workspace_recovery import (  # noqa: E402
     _protect_closed_tree,
     _remove_tree,
     _remove_windows_write_deny,
+    _sqlite_integrity,
     _store_mode_binding_from_metadata,
     _verify_recovery_snapshot_semantics,
     begin_recovery,
@@ -248,6 +249,29 @@ def build_retired_closure(
         cas=cas,
         canonical_pre_state=canonical_pre_state,
     )
+
+
+class SQLiteIntegrityConnectionTests(unittest.TestCase):
+    def test_backup_integrity_connection_has_no_busy_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "backup.sqlite3"
+            connection = sqlite3.connect(database)
+            try:
+                connection.execute("CREATE TABLE probe(value TEXT)")
+                connection.commit()
+            finally:
+                connection.close()
+            real_connect = sqlite3.connect
+            with patch(
+                "research_core.workspace_recovery.sqlite3.connect",
+                wraps=real_connect,
+            ) as opened:
+                _sqlite_integrity(database)
+        opened.assert_called_once_with(
+            f"file:{database.as_posix()}?mode=ro",
+            uri=True,
+            timeout=0,
+        )
 
 
 class WorkspaceRecoveryTests(unittest.TestCase):

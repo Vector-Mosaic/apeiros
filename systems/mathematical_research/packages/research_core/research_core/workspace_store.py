@@ -90,6 +90,7 @@ from .workspace_schema import (
     _connect_workspace,
     _expected_schema_object_digest_for_version,
     _genesis_migration_capability,
+    _has_sealed_compatible_busy_retry_profile,
     canonical_payload,
     connection_profile,
     load_migrations,
@@ -1631,23 +1632,30 @@ class ContextSourceStoreSnapshot:
         if not isinstance(self.document["policy_exclusions_present"], bool):
             raise ValueError("Context Store source exclusion aggregate is invalid")
         ceilings = self.document["context_budget_ceilings"]
-        if not isinstance(ceilings, Mapping) or set(ceilings) != {
+        bounded_ceiling_keys = {
             "max_utf8_bytes",
             "max_references",
             "max_attachment_count",
             "max_attachment_bytes",
-        }:
+        }
+        if not isinstance(ceilings, Mapping) or set(ceilings) not in (
+            set(),
+            bounded_ceiling_keys,
+        ):
             raise ValueError("Context Store source budget ceilings are invalid")
-        if any(
-            isinstance(ceilings[name], bool)
-            or not isinstance(ceilings[name], int)
-            or ceilings[name] < 1
-            for name in ("max_utf8_bytes", "max_references")
-        ) or any(
-            isinstance(ceilings[name], bool)
-            or not isinstance(ceilings[name], int)
-            or ceilings[name] < 0
-            for name in ("max_attachment_count", "max_attachment_bytes")
+        if ceilings and (
+            any(
+                isinstance(ceilings[name], bool)
+                or not isinstance(ceilings[name], int)
+                or ceilings[name] < 1
+                for name in ("max_utf8_bytes", "max_references")
+            )
+            or any(
+                isinstance(ceilings[name], bool)
+                or not isinstance(ceilings[name], int)
+                or ceilings[name] < 0
+                for name in ("max_attachment_count", "max_attachment_bytes")
+            )
         ):
             raise ValueError("Context Store source budget ceilings are invalid")
         visible = {
@@ -2826,12 +2834,6 @@ def validate_atomic_session_creation_against_research_control(
         )
     requirement = session.get("resolution_requirement_ref")
     requirement_id = _requirement_relation_id(requirement)
-    if projection["mission"]["ceiling_saturated"] and requirement_id is None:
-        return _research_control_failure(
-            "research_control_backpressure",
-            "atomic_session_creation.session.resolution_requirement_ref",
-            "the unresolved-bundle ceiling permits only exact debt-clearing work",
-        )
     if requirement_id is not None:
         eligible = next(
             (
@@ -6971,9 +6973,6 @@ def _research_control_source_document(
             "mission_id": mission_id,
             "lifecycle": str(mission["lifecycle"]),
             "effective": bool(mission["effective"]),
-            "unresolved_decision_bundle_ceiling": int(
-                mission["unresolved_decision_bundle_ceiling"]
-            ),
         },
         "strategies": [
             {
@@ -14492,7 +14491,7 @@ def _verify_historical_schema6_snapshot(
         not profile.foreign_keys
         or profile.journal_mode != "delete"
         or profile.synchronous != 2
-        or profile.busy_timeout_ms <= 0
+        or not _has_sealed_compatible_busy_retry_profile(profile)
         or profile.trusted_schema
     ):
         raise WorkspaceSchemaError(
@@ -14559,7 +14558,7 @@ def _verify_historical_schema7_snapshot(
         or not profile.foreign_keys
         or profile.journal_mode != "delete"
         or profile.synchronous != 2
-        or profile.busy_timeout_ms <= 0
+        or not _has_sealed_compatible_busy_retry_profile(profile)
         or profile.trusted_schema
     ):
         raise WorkspaceSchemaError(
@@ -20750,7 +20749,11 @@ class WorkspaceStore:
             os.close(descriptor)
             created = True
             with self._connection(read_only=True) as source:
-                destination = sqlite3.connect(target, isolation_level=None)
+                destination = sqlite3.connect(
+                    target,
+                    isolation_level=None,
+                    timeout=0,
+                )
                 try:
                     source.backup(destination)
                 finally:
@@ -22514,8 +22517,33 @@ class WorkspaceStore:
                     )
                 assignment = assigned.value
 
-                provider_delivery_caps = (
-                    {
+                effective_caps: dict[str, int] = {}
+                if assignment_kind != "native_delegation":
+                    provider_delivery_caps = {
+                        "max_references": int(
+                            selected_authorization["resource_ceilings"][
+                                "context_references"
+                            ]
+                        ),
+                        "max_attachment_count": int(
+                            provider_input_capability.max_attachment_count
+                        ),
+                        "max_attachment_bytes": int(
+                            provider_input_capability.max_attachment_bytes
+                        ),
+                    }
+                    system_caps = {
+                        "max_utf8_bytes": 8 * 1024 * 1024,
+                        "max_references": 50_000,
+                        "max_attachment_count": 128,
+                        "max_attachment_bytes": 128 * 1024 * 1024,
+                    }
+                    mission_context_caps = {
+                        "max_utf8_bytes": int(
+                            selected_authorization["resource_ceilings"][
+                                "context_utf8_bytes"
+                            ]
+                        ),
                         "max_references": int(
                             selected_authorization["resource_ceilings"][
                                 "context_references"
@@ -22532,87 +22560,44 @@ class WorkspaceStore:
                             ]
                         ),
                     }
-                    if assignment_kind == "native_delegation"
-                    else {
-                        "max_references": int(
-                            selected_authorization["resource_ceilings"][
-                                "context_references"
-                            ]
-                        ),
-                        "max_attachment_count": int(
-                            provider_input_capability.max_attachment_count
-                        ),
-                        "max_attachment_bytes": int(
-                            provider_input_capability.max_attachment_bytes
-                        ),
+                    requested_caps = {
+                        "max_utf8_bytes": requested_max_utf8_bytes,
+                        "max_references": requested_max_references,
+                        "max_attachment_count": requested_max_attachment_count,
+                        "max_attachment_bytes": requested_max_attachment_bytes,
                     }
-                )
-                system_caps = {
-                    "max_utf8_bytes": 8 * 1024 * 1024,
-                    "max_references": 50_000,
-                    "max_attachment_count": 128,
-                    "max_attachment_bytes": 128 * 1024 * 1024,
-                }
-                mission_context_caps = {
-                    "max_utf8_bytes": int(
-                        selected_authorization["resource_ceilings"][
-                            "context_utf8_bytes"
+                    for name in system_caps:
+                        ceiling_sources = [
+                            system_caps[name],
+                            mission_context_caps[name],
                         ]
-                    ),
-                    "max_references": int(
-                        selected_authorization["resource_ceilings"][
-                            "context_references"
-                        ]
-                    ),
-                    "max_attachment_count": int(
-                        selected_authorization["resource_ceilings"][
-                            "context_attachment_count"
-                        ]
-                    ),
-                    "max_attachment_bytes": int(
-                        selected_authorization["resource_ceilings"][
-                            "context_attachment_bytes"
-                        ]
-                    ),
-                }
-                requested_caps = {
-                    "max_utf8_bytes": requested_max_utf8_bytes,
-                    "max_references": requested_max_references,
-                    "max_attachment_count": requested_max_attachment_count,
-                    "max_attachment_bytes": requested_max_attachment_bytes,
-                }
-                effective_caps: dict[str, int] = {}
-                for name in system_caps:
-                    ceiling_sources = [
-                        system_caps[name],
-                        mission_context_caps[name],
-                    ]
-                    if name != "max_utf8_bytes":
-                        ceiling_sources.append(provider_delivery_caps[name])
-                    ceiling = min(ceiling_sources)
-                    minimum = (
-                        0
-                        if name in {"max_attachment_count", "max_attachment_bytes"}
-                        else 1
-                    )
-                    if ceiling < minimum:
-                        raise WorkspaceIntegrityError(
-                            f"effective Context {name} ceiling is invalid"
+                        if name != "max_utf8_bytes":
+                            ceiling_sources.append(provider_delivery_caps[name])
+                        ceiling = min(ceiling_sources)
+                        minimum = (
+                            0
+                            if name
+                            in {"max_attachment_count", "max_attachment_bytes"}
+                            else 1
                         )
-                    requested = requested_caps[name]
-                    if requested is None:
-                        effective_caps[name] = ceiling
-                    elif (
-                        isinstance(requested, bool)
-                        or not isinstance(requested, int)
-                        or requested < minimum
-                        or requested > ceiling
-                    ):
-                        raise ValueError(
-                            f"requested {name} must be a valid narrowing of the Store ceiling"
-                        )
-                    else:
-                        effective_caps[name] = requested
+                        if ceiling < minimum:
+                            raise WorkspaceIntegrityError(
+                                f"effective Context {name} ceiling is invalid"
+                            )
+                        requested = requested_caps[name]
+                        if requested is None:
+                            effective_caps[name] = ceiling
+                        elif (
+                            isinstance(requested, bool)
+                            or not isinstance(requested, int)
+                            or requested < minimum
+                            or requested > ceiling
+                        ):
+                            raise ValueError(
+                                f"requested {name} must be a valid narrowing of the Store ceiling"
+                            )
+                        else:
+                            effective_caps[name] = requested
 
                 candidate_rows: dict[
                     tuple[str, int], tuple[str, Mapping[str, Any]]

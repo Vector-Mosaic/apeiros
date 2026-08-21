@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[5]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-from research_core.mission_model import validate_mission_bundle
+from research_core.mission_model import validate_mission_bundle  # noqa: E402
 
 
 CONTRACT_ROOT = ROOT / "systems" / "mathematical_research" / "contracts"
@@ -30,9 +30,8 @@ class RhAutonomousMissionRuntimeContractTests(unittest.TestCase):
         Draft202012Validator(schema).validate(runtime)
 
         self.assertEqual(runtime["project_id"], "project.riemann_hypothesis")
-        self.assertNotIn("token_budget", runtime["resource_limits"])
-        self.assertNotIn("wall_clock_ms", runtime["resource_limits"])
-        self.assertNotIn("max_concurrent_subagents", runtime["resource_limits"])
+        self.assertEqual(runtime["runtime_settings"], {"poll_interval_ms": 2000})
+        self.assertNotIn("resource_limits", runtime)
         self.assertIn("Advance the Riemann Hypothesis frontier", runtime["objective"])
 
     def test_owner_seed_is_one_active_valid_mission_with_a_productive_frontier(self) -> None:
@@ -49,6 +48,7 @@ class RhAutonomousMissionRuntimeContractTests(unittest.TestCase):
         self.assertEqual(mission["lifecycle"], "active")
         self.assertTrue(mission["effective"])
         self.assertTrue(mission["autonomous"])
+        self.assertNotIn("unresolved_decision_bundle_ceiling", mission)
         self.assertEqual(bundle.document["contexts"], ())
         self.assertEqual(bundle.document["sessions"], ())
         self.assertEqual(bundle.document["candidates"], ())
@@ -62,6 +62,12 @@ class RhAutonomousMissionRuntimeContractTests(unittest.TestCase):
             bundle.document["authorizations"][0]["authority_source_ref"],
             "owner.authorization.research operator.rh.autonomous.20260819",
         )
+        for authorization in bundle.document["authorizations"]:
+            self.assertEqual(authorization["resource_ceilings"], {})
+            self.assertIsNone(authorization["expires_at"])
+            self.assertEqual(
+                authorization["allowed_network_scopes"], ("public_internet",)
+            )
 
 
 if __name__ == "__main__":

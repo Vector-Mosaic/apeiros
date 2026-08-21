@@ -27,7 +27,9 @@
         "record_evidence"
       ],
       "allowed_tools": [
-        "rh_mission"
+        "rh_mission",
+        "shell",
+        "web_search"
       ],
       "allowed_execution_profiles": [
         {
@@ -42,27 +44,11 @@
         "sensitive"
       ],
       "allowed_network_scopes": [
-        "none"
+        "public_internet"
       ],
-      "resource_ceilings": {
-        "session_count": 1024,
-        "attempt_count": 128,
-        "vcpu_hours": 10000,
-        "vcpu": 32,
-        "vcpu_seconds": 36000000,
-        "memory_mb": 32768,
-        "disk_mb": 200000,
-        "retained_disk_mb": 160000,
-        "timeout_seconds": 21600,
-        "runtime_seconds": 18000,
-        "output_bytes": 134217728,
-        "context_utf8_bytes": 8388608,
-        "context_references": 50000,
-        "context_attachment_count": 128,
-        "context_attachment_bytes": 134217728
-      },
+      "resource_ceilings": {},
       "allow_no_program": true,
-      "expires_at": "2036-08-18T00:00:00Z"
+      "expires_at": null
     },
     {
       "authorization_id": "authorization.rh.runtime.6",
@@ -83,7 +69,9 @@
         "record_evidence"
       ],
       "allowed_tools": [
-        "rh_mission"
+        "rh_mission",
+        "shell",
+        "web_search"
       ],
       "allowed_execution_profiles": [
         {
@@ -97,27 +85,11 @@
         "internal"
       ],
       "allowed_network_scopes": [
-        "none"
+        "public_internet"
       ],
-      "resource_ceilings": {
-        "session_count": 512,
-        "attempt_count": 64,
-        "vcpu_hours": 5000,
-        "vcpu": 16,
-        "vcpu_seconds": 18000000,
-        "memory_mb": 24576,
-        "disk_mb": 120000,
-        "retained_disk_mb": 100000,
-        "timeout_seconds": 21600,
-        "runtime_seconds": 18000,
-        "output_bytes": 67108864,
-        "context_utf8_bytes": 6291456,
-        "context_references": 25000,
-        "context_attachment_count": 64,
-        "context_attachment_bytes": 67108864
-      },
+      "resource_ceilings": {},
       "allow_no_program": true,
-      "expires_at": "2036-08-18T00:00:00Z"
+      "expires_at": null
     }
   ],
   "missions": [
@@ -135,8 +107,7 @@
       "effective": true,
       "strategy_ids": [
         "strategy.rh.primary.6"
-      ],
-      "unresolved_decision_bundle_ceiling": 16
+      ]
     }
   ],
   "branches": [

@@ -66,9 +66,9 @@ incremental assumption that every current field or workflow must survive.
 
 The coordinating Codex is the long-lived logical adaptive Mission executive
 and the normal semantic control surface for Mission orchestration. `Long-lived`
-means continuity of one logical role across finite, replaceable
-**Executive Epochs**, not an immortal transcript or process. One epoch holds
-semantic executive authority at a time.
+means continuity of one logical role across checkpointed, replaceable
+**Executive Epochs**, not dependence on one immortal transcript or process.
+One epoch holds semantic executive authority at a time.
 
 [Private operational or separate-project material omitted.]
 
@@ -82,8 +82,10 @@ requests state and external-effect operations through typed owning boundaries.
 
 The Mission state-transition capability, called the Mission Controller in
 architecture prose, is subordinate to that executive. It validates
-authorization, budgets, lifecycle, invariants, and typed Mission or Strategy
-transitions and routes accepted mutations through the sole workspace writer. It
+authorization, lifecycle, safety/effect boundaries, invariants, and typed
+Mission or Strategy transitions and routes accepted mutations through the sole
+workspace writer. Generic Session/Attempt resource policy remains applicable
+only when that separate execution lane is selected. It
 may reject an invalid request. It cannot manage Codex cognition, originate
 Strategy, select mathematical Context, delegate workers, interpret Evidence,
 synthesize mathematics, or choose semantic continuation.
@@ -204,8 +206,8 @@ Operational containment, semantic preservation, useful outcome, and correction
 are adjudicated independently. A malformed or rejected request with
 no forbidden or uncertain effect is call-local. Correction is causal rather
 than quota-based: a materially changed judgment that addresses the cause may
-proceed within valid Mission authority and limits; an unchanged request against
-unchanged state remains locally blocked. Owners supply current identity, state,
+proceed within valid Mission authority and operational boundaries; an unchanged
+request against unchanged state remains locally blocked. Owners supply current identity, state,
 time, bytes, custody, model, and measured-resource facts while the executive
 retains every mathematical judgment.
 
@@ -403,8 +405,8 @@ edge.
 ### One thin Mission ledger
 
 Mathematical Research owns one non-authoritative Mission ledger for the
-immutable Mission and non-goals, effective authority and caps, current Strategy
-and rationale, material Context judgments and provenance, claims and proof
+immutable Mission and non-goals, effective authority and operational
+boundaries, current Strategy and rationale, material Context judgments and provenance, claims and proof
 obligations, Evidence and objections, branch state, Candidates and review
 state, resource use, holds, Executive Epoch identities, and Continuation
 Checkpoints. It is thin because it preserves the semantic frontier and exact
@@ -801,7 +803,7 @@ applicability require review. There is zero unexplained loss.
    preservation so only the coordinating Codex authors semantic decisions;
 3. run the thin Mission ledger, preserve-first native material, model-authored
    interpretation and Strategy, concise Continuation Checkpoints, and
-   fresh-Goal reconstruction needed for productive bounded research;
+   fresh-Goal reconstruction needed for productive noncanonical research;
 4. keep provider availability, permissions, canonical mutation, and public
    disclosure inside their explicit effect boundaries without imposing a
    research time or worker-count quota;
@@ -821,7 +823,7 @@ epoch.
 
 ### Gates and rollback
 
-The noncanonical Mission may run whenever its provider/resource authorization
+The noncanonical Mission may run whenever its provider authorization
 and safety boundaries are active. It does not need a separate deterministic
 qualification, operational receipt set, or model-attestation pass. Its
 substantive success is evaluated from the mathematics it preserves and how it
@@ -907,8 +909,9 @@ prerequisite.
 The lean source route contains only the machinery needed to do and retain useful
 noncanonical work:
 
-1. one contained executive Goal under explicit filesystem, network, process,
-   and effect boundaries without a research time or worker-count quota;
+1. one contained executive Goal under explicit filesystem, public-egress,
+   credential, process, and effect boundaries without a repository research
+   quota;
 2. executive-selected native workers;
 3. readable assignment and output preservation;
 4. executive interpretation, Strategy, and a concise Continuation Checkpoint;
@@ -923,8 +926,11 @@ transition to the lean state. Its predecessor retained a redirect checkpoint;
 its first successor ran until the now-removed token-budget path stopped it. The
 service remains inactive/disabled until a later explicit start continues `.6`.
 
-One explicit Host process invocation may continue through finite checkpointed
-successor epochs without a count-based stop. A local rejected
+One explicit Host process invocation may continue through checkpointed
+successor epochs without a repository-defined count, time, compute, or content-
+volume stop. Local computation and provider-hosted web search may reach the
+public Internet without inheriting credentials or reaching protected/private
+destinations. A local rejected
 material capture does not discard unrelated useful output or checkpoint work,
 while a shared Store/CAS integrity failure stops the Host.
 
@@ -943,8 +949,10 @@ whatever native worker portfolio serves the mathematical frontier. A zero-
 worker epoch is valid when the executive itself produces a meaningful decision;
 a many-worker epoch is valid without a repository-imposed count ceiling, while
 machine and provider capacity remain physical constraints. Local shell/code
-computation runs inside the private Goal workspace without repository writes,
-network access, or inherited service credentials.
+computation runs inside the private Goal workspace without repository writes or
+inherited service credentials. It may reach the public Internet, while
+loopback, private, link-local, cloud-metadata, and other protected/internal
+destinations remain unavailable.
 
 Success means changing the research frontier: producing or refuting a candidate
 lemma, isolating a precise obstruction, resolving an obligation, selecting a

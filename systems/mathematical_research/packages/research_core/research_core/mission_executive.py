@@ -48,9 +48,11 @@ from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
 
 LEGACY_TOKEN_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION = 1
 LEGACY_TIME_AND_CONCURRENCY_EXECUTIVE_EPOCH_SCHEMA_VERSION = 2
-EXECUTIVE_EPOCH_SCHEMA_VERSION = 3
+LEGACY_AUXILIARY_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION = 3
+EXECUTIVE_EPOCH_SCHEMA_VERSION = 4
 CONTINUATION_CHECKPOINT_SCHEMA_VERSION = 1
-FAILED_EXECUTIVE_EPOCH_SCHEMA_VERSION = 1
+LEGACY_QUALIFICATION_FAILED_EXECUTIVE_EPOCH_SCHEMA_VERSION = 1
+FAILED_EXECUTIVE_EPOCH_SCHEMA_VERSION = 2
 EXECUTIVE_STRATEGY_DECISION_SCHEMA_VERSION = 1
 MISSION_FRONTIER_RECONSTRUCTION_SCHEMA_VERSION = 1
 EXECUTIVE_CONTINUITY_SUBTYPE = "executive_continuity"
@@ -111,8 +113,6 @@ _STORE_PRECONDITION_KEYS = {
     "canonical_authority_digest",
 }
 _RESOURCE_LIMIT_KEYS = {
-    "formal_attempt_limit",
-    "remote_compute_job_limit",
     "allowed_network_scopes",
     "allowed_filesystem_scopes",
     "allowed_effects",
@@ -202,7 +202,6 @@ _FAILED_EPOCH_DOCUMENT_KEYS = {
     "failure_stage",
     "failure_reason",
     "terminal_scope",
-    "qualification_consequence",
     "correction_eligible",
     "interval_opened_at",
     "committed_material_references",
@@ -338,7 +337,14 @@ def _validate_resource_limits(
         LEGACY_TOKEN_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION,
         LEGACY_TIME_AND_CONCURRENCY_EXECUTIVE_EPOCH_SCHEMA_VERSION,
     }
+    legacy_auxiliary_quotas = schema_version in {
+        LEGACY_TOKEN_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION,
+        LEGACY_TIME_AND_CONCURRENCY_EXECUTIVE_EPOCH_SCHEMA_VERSION,
+        LEGACY_AUXILIARY_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION,
+    }
     expected_keys = set(_RESOURCE_LIMIT_KEYS)
+    if legacy_auxiliary_quotas:
+        expected_keys.update({"formal_attempt_limit", "remote_compute_job_limit"})
     if legacy_time_and_concurrency:
         expected_keys.update(
             {"elapsed_time_seconds", "native_subagent_concurrency"}
@@ -354,10 +360,11 @@ def _validate_resource_limits(
         _require_positive_int(
             value["native_subagent_concurrency"], "native_subagent_concurrency"
         )
-    _require_nonnegative_int(value["formal_attempt_limit"], "formal_attempt_limit")
-    _require_nonnegative_int(
-        value["remote_compute_job_limit"], "remote_compute_job_limit"
-    )
+    if legacy_auxiliary_quotas:
+        _require_nonnegative_int(value["formal_attempt_limit"], "formal_attempt_limit")
+        _require_nonnegative_int(
+            value["remote_compute_job_limit"], "remote_compute_job_limit"
+        )
     _require_texts(
         value["allowed_network_scopes"], "allowed_network_scopes", nonempty=False
     )
@@ -378,7 +385,7 @@ def _validate_resource_limits(
         "destructive_infrastructure",
     }
     if forbidden.intersection(effects):
-        raise ValueError("Gate A resource limits cannot authorize prohibited effects")
+        raise ValueError("Executive Epoch scope cannot authorize prohibited effects")
     return deep_freeze(value)
 
 
@@ -665,6 +672,7 @@ def _validate_epoch_document(document: Mapping[str, Any]) -> None:
         not in {
             LEGACY_TOKEN_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION,
             LEGACY_TIME_AND_CONCURRENCY_EXECUTIVE_EPOCH_SCHEMA_VERSION,
+            LEGACY_AUXILIARY_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION,
             EXECUTIVE_EPOCH_SCHEMA_VERSION,
         }
         or document["kind"] != "executive_epoch"
@@ -869,10 +877,21 @@ def continuation_checkpoint_from_document(
 
 
 def _validate_failed_epoch_document(document: Mapping[str, Any]) -> None:
-    if set(document) != _FAILED_EPOCH_DOCUMENT_KEYS:
+    schema_version = document.get("schema_version")
+    legacy_qualification = (
+        schema_version == LEGACY_QUALIFICATION_FAILED_EXECUTIVE_EPOCH_SCHEMA_VERSION
+    )
+    expected_keys = set(_FAILED_EPOCH_DOCUMENT_KEYS)
+    if legacy_qualification:
+        expected_keys.add("qualification_consequence")
+    if set(document) != expected_keys:
         raise ValueError("failed Executive Epoch record has the wrong closed shape")
     if (
-        document["schema_version"] != FAILED_EXECUTIVE_EPOCH_SCHEMA_VERSION
+        schema_version
+        not in {
+            LEGACY_QUALIFICATION_FAILED_EXECUTIVE_EPOCH_SCHEMA_VERSION,
+            FAILED_EXECUTIVE_EPOCH_SCHEMA_VERSION,
+        }
         or document["kind"] != "failed_executive_epoch"
         or document["canonical_effect"] != "none"
         or document["mathematical_effect"] != "none"
@@ -886,7 +905,6 @@ def _validate_failed_epoch_document(document: Mapping[str, Any]) -> None:
         "failure_stage",
         "failure_reason",
         "terminal_scope",
-        "qualification_consequence",
         "interval_opened_at",
         "failed_at",
     ):
@@ -899,7 +917,7 @@ def _validate_failed_epoch_document(document: Mapping[str, Any]) -> None:
         raise ValueError("failed Executive Epoch terminal must occupy an even revision")
     if document["terminal_scope"] != "executive_epoch_local":
         raise ValueError("failed Executive Epoch terminal scope must remain local")
-    if document["qualification_consequence"] != "epoch_not_checkpointed":
+    if legacy_qualification and document["qualification_consequence"] != "epoch_not_checkpointed":
         raise ValueError("failed Executive Epoch cannot qualify as a checkpoint")
     if not isinstance(document["correction_eligible"], bool):
         raise ValueError("correction_eligible must be boolean")
@@ -2478,7 +2496,6 @@ def prepare_failed_executive_epoch_record(
         "failure_stage": _require_text(failure_stage, "failure_stage"),
         "failure_reason": _require_text(failure_reason, "failure_reason"),
         "terminal_scope": "executive_epoch_local",
-        "qualification_consequence": "epoch_not_checkpointed",
         "correction_eligible": correction_eligible,
         "interval_opened_at": epoch_document["opened_at"],
         "committed_material_references": material,

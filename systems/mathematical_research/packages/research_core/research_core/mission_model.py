@@ -182,8 +182,8 @@ _MISSION_KEYS = {
     "autonomous",
     "effective",
     "strategy_ids",
-    "unresolved_decision_bundle_ceiling",
 }
+_LEGACY_MISSION_KEYS = _MISSION_KEYS | {"unresolved_decision_bundle_ceiling"}
 _BRANCH_KEYS = {
     "branch_id",
     "revision",
@@ -782,6 +782,38 @@ def _unique_records(
     return tuple(records)
 
 
+def _unique_mission_records(
+    value: Any, *, location: str
+) -> tuple[Mapping[str, Any], ...]:
+    """Accept the quota-free Mission shape and inert legacy ceiling metadata."""
+
+    records: list[Mapping[str, Any]] = []
+    identities: set[str] = set()
+    for index, item in enumerate(_sequence(value, location)):
+        item_location = f"{location}[{index}]"
+        record = _mapping(item, item_location)
+        keys = set(record)
+        if keys != _MISSION_KEYS and keys != _LEGACY_MISSION_KEYS:
+            missing = sorted(_MISSION_KEYS - keys)
+            extra = sorted(keys - _LEGACY_MISSION_KEYS)
+            raise _error(
+                "mission_contract_invalid",
+                item_location,
+                "Mission is neither the quota-free nor inert legacy closed shape; "
+                f"missing={missing}, extra={extra}",
+            )
+        identity = _string(record.get("mission_id"), f"{item_location}.mission_id")
+        if identity in identities:
+            raise _error(
+                "mission_identity_collision",
+                location,
+                f"duplicate mission_id {identity!r}",
+            )
+        identities.add(identity)
+        records.append(record)
+    return tuple(records)
+
+
 def _session_contract_generation(
     session: Mapping[str, Any], location: str
 ) -> str:
@@ -1318,19 +1350,11 @@ def _authorization(record: Mapping[str, Any], location: str) -> None:
             "must be nonempty and sorted",
         )
     ceilings = _mapping(record["resource_ceilings"], f"{location}.resource_ceilings")
-    if not ceilings:
-        raise _error("mission_authorization_invalid", f"{location}.resource_ceilings", "must not be empty")
     for key, amount in ceilings.items():
         _string(key, f"{location}.resource_ceilings")
         if isinstance(amount, bool) or not isinstance(amount, (int, float)) or amount < 0:
             raise _error("mission_authorization_invalid", f"{location}.resource_ceilings.{key}", "must be a non-negative number")
-    if not _CONTEXT_RESOURCE_CEILINGS.issubset(ceilings):
-        raise _error(
-            "mission_authorization_invalid",
-            f"{location}.resource_ceilings",
-            "must include every Context composition ceiling",
-        )
-    for key in _CONTEXT_RESOURCE_CEILINGS:
+    for key in _CONTEXT_RESOURCE_CEILINGS.intersection(ceilings):
         if isinstance(ceilings[key], bool) or not isinstance(ceilings[key], int) or ceilings[key] < 1:
             raise _error(
                 "mission_authorization_invalid",
@@ -1399,9 +1423,15 @@ def restrictive_subset_failure(
             )
         parent_ceilings = parent["resource_ceilings"]
         child_ceilings = child["resource_ceilings"]
-        if not set(child_ceilings).issubset(set(parent_ceilings)):
-            raise _error("mission_authorization_expansion", "child_authorization.resource_ceilings", "introduces a new resource class")
-        if any(child_ceilings[key] > parent_ceilings[key] for key in child_ceilings):
+        if not set(parent_ceilings).issubset(set(child_ceilings)):
+            raise _error(
+                "mission_authorization_expansion",
+                "child_authorization.resource_ceilings",
+                "removes a parent resource ceiling",
+            )
+        if any(
+            child_ceilings[key] > parent_ceilings[key] for key in parent_ceilings
+        ):
             raise _error("mission_authorization_expansion", "child_authorization.resource_ceilings", "raises a resource ceiling")
         if child["allow_no_program"] and not parent["allow_no_program"]:
             raise _error("mission_authorization_expansion", "child_authorization.allow_no_program", "adds no-program authority")
@@ -2816,8 +2846,8 @@ def validate_atomic_session_creation(
                     )
                 )
                 if (
-                    ceiling is None
-                    or existing_total + reservation["amount"] > ceiling
+                    ceiling is not None
+                    and existing_total + reservation["amount"] > ceiling
                 ):
                     raise _error(
                         "mission_accounting_invalid",
@@ -2830,7 +2860,7 @@ def validate_atomic_session_creation(
                 for item in source["sessions"]
             )
             session_ceiling = authorization["resource_ceilings"].get("session_count")
-            if session_ceiling is None or active_sessions + 1 > session_ceiling:
+            if session_ceiling is not None and active_sessions + 1 > session_ceiling:
                 raise _error("mission_accounting_invalid", "atomic_session_creation.session", "exceeds the aggregate Session ceiling")
             if (
                 session["project_id"] != source["project_id"]
@@ -2981,7 +3011,9 @@ def _validate_mission_bundle_uncached(
             "mission_bundle.effective_authorization_id",
         )
         authorizations = _unique_records(root["authorizations"], location="mission_bundle.authorizations", keys=_AUTHORIZATION_KEYS, identity_key="authorization_id")
-        missions = _unique_records(root["missions"], location="mission_bundle.missions", keys=_MISSION_KEYS, identity_key="mission_id")
+        missions = _unique_mission_records(
+            root["missions"], location="mission_bundle.missions"
+        )
         branches = _unique_records(root["branches"], location="mission_bundle.branches", keys=_BRANCH_KEYS, identity_key="branch_id")
         strategies = _unique_records(root["strategies"], location="mission_bundle.strategies", keys=_STRATEGY_KEYS, identity_key="strategy_id")
         contexts = _unique_records(root["contexts"], location="mission_bundle.contexts", keys=_CONTEXT_KEYS, identity_key="context_id")
@@ -3123,13 +3155,13 @@ def _validate_mission_bundle_uncached(
                     raise _error("mission_topology_invalid", f"mission_bundle.missions[{index}]", "effective autonomous Mission must be active")
                 if mission["authorization_id"] != effective_authorization_id:
                     raise _error("mission_authorization_invalid", f"mission_bundle.missions[{index}].authorization_id", "effective Mission must bind the effective restrictive authorization head")
-            if schema_version == MISSION_MODEL_SCHEMA_VERSION:
+            if "unresolved_decision_bundle_ceiling" in mission:
                 ceiling = mission["unresolved_decision_bundle_ceiling"]
                 if isinstance(ceiling, bool) or not isinstance(ceiling, int) or ceiling < 1:
                     raise _error(
                         "mission_contract_invalid",
                         f"mission_bundle.missions[{index}].unresolved_decision_bundle_ceiling",
-                        "must be a positive integer",
+                        "legacy inert metadata must remain a positive integer",
                     )
         active_autonomous = [
             item for item in missions
@@ -3713,7 +3745,7 @@ def _validate_mission_bundle_uncached(
             )
         for (authorization_id, resource_kind), total in aggregate_reservations.items():
             ceiling = auth_by_id[authorization_id]["resource_ceilings"].get(resource_kind)
-            if ceiling is None or total > ceiling:
+            if ceiling is not None and total > ceiling:
                 raise _error("mission_accounting_invalid", "mission_bundle.reservations", f"aggregate {resource_kind} reservation {total} exceeds authorization {authorization_id!r}")
         for authorization_id, authorization in auth_by_id.items():
             session_ceiling = authorization["resource_ceilings"].get("session_count")
@@ -3722,7 +3754,7 @@ def _validate_mission_bundle_uncached(
                 and session["lifecycle"] != "closed"
                 for session in sessions
             )
-            if session_ceiling is None or active_session_count > session_ceiling:
+            if session_ceiling is not None and active_session_count > session_ceiling:
                 raise _error("mission_accounting_invalid", "mission_bundle.sessions", f"active Session count exceeds authorization {authorization_id!r}")
         for index, hold in enumerate(holds):
             if hold["session_id"] not in session_by_id or hold["status"] not in {"active", "released"}:

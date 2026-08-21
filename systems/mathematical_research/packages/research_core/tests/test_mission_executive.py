@@ -33,6 +33,7 @@ from research_core.mission_executive import (  # noqa: E402
     commit_executive_epoch,
     commit_failed_executive_epoch,
     executive_epoch_record_from_document,
+    failed_executive_epoch_record_from_document,
     issue_executive_strategy_decision,
     prepare_checkpoint_reference,
     prepare_continuation_checkpoint,
@@ -117,8 +118,6 @@ class MissionExecutiveTests(unittest.TestCase):
     @staticmethod
     def _limits():
         return {
-            "formal_attempt_limit": 0,
-            "remote_compute_job_limit": 0,
             "allowed_network_scopes": [],
             "allowed_filesystem_scopes": ["disposable_workspace"],
             "allowed_effects": ["noncanonical_research_state"],
@@ -389,24 +388,33 @@ class MissionExecutiveTests(unittest.TestCase):
             ),
         )
 
-    def test_new_epoch_has_no_time_or_delegation_quotas_and_legacy_history_is_readable(
+    def test_new_epoch_has_no_repository_quotas_and_legacy_history_is_readable(
         self,
     ) -> None:
         record = self._prepare_epoch()
-        self.assertEqual(record.document["schema_version"], 3)
+        self.assertEqual(record.document["schema_version"], 4)
         for field_name in (
             "token_budget",
             "elapsed_time_seconds",
             "native_subagent_concurrency",
+            "formal_attempt_limit",
+            "remote_compute_job_limit",
         ):
             self.assertNotIn(field_name, record.document["resource_limits"])
 
-        invalid_v3 = deep_thaw(record.document)
-        invalid_v3["resource_limits"]["elapsed_time_seconds"] = 7_200
+        invalid_v4 = deep_thaw(record.document)
+        invalid_v4["resource_limits"]["formal_attempt_limit"] = 0
         with self.assertRaisesRegex(ValueError, "wrong closed shape"):
-            executive_epoch_record_from_document(invalid_v3)
+            executive_epoch_record_from_document(invalid_v4)
 
-        legacy_v2 = deep_thaw(record.document)
+        legacy_v3 = deep_thaw(record.document)
+        legacy_v3["schema_version"] = 3
+        legacy_v3["resource_limits"]["formal_attempt_limit"] = 0
+        legacy_v3["resource_limits"]["remote_compute_job_limit"] = 0
+        restored_v3 = executive_epoch_record_from_document(legacy_v3)
+        self.assertEqual(restored_v3.document["schema_version"], 3)
+
+        legacy_v2 = deep_thaw(legacy_v3)
         legacy_v2["schema_version"] = 2
         legacy_v2["resource_limits"]["elapsed_time_seconds"] = 7_200
         legacy_v2["resource_limits"]["native_subagent_concurrency"] = 3
@@ -615,10 +623,16 @@ class MissionExecutiveTests(unittest.TestCase):
             self.store, cas=self.cas, mission_id="mission.1"
         )
         self.assertIsNone(frontier["current_checkpoint"])
-        self.assertEqual(
-            frontier["failed_epoch_interval"]["document"]["qualification_consequence"],
-            "epoch_not_checkpointed",
+        self.assertNotIn(
+            "qualification_consequence",
+            frontier["failed_epoch_interval"]["document"],
         )
+
+        legacy_document = deep_thaw(failed.document)
+        legacy_document["schema_version"] = 1
+        legacy_document["qualification_consequence"] = "epoch_not_checkpointed"
+        legacy = failed_executive_epoch_record_from_document(legacy_document)
+        self.assertEqual(legacy.document["schema_version"], 1)
 
         successor = self._prepare_epoch(
             epoch_id="epoch.after-failure",

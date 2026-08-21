@@ -21,7 +21,9 @@ from .json_support import canonical_json_bytes, loads_strict_json_object
 
 APPLICATION_VERSION = "research-workspace-mission-runtime-v1"
 SCHEMA_VERSION = 8
-DEFAULT_BUSY_TIMEOUT_MS = 5_000
+ACTIVE_BUSY_RETRY_POLICY = "surface_immediately_for_owner_operation_replay"
+LEGACY_BOUNDED_BUSY_RETRY_POLICY = "legacy_bounded_sqlite_busy_timeout"
+UNMANAGED_BUSY_RETRY_POLICY = "unmanaged"
 
 
 class WorkspaceSchemaError(RuntimeError):
@@ -109,6 +111,7 @@ class ConnectionProfile:
     journal_mode: str
     synchronous: int
     busy_timeout_ms: int
+    busy_retry_policy: str
     trusted_schema: bool
 
 
@@ -287,33 +290,36 @@ def migration_set_digest(migrations: Iterable[Migration] | None = None) -> str:
     ).hexdigest()
 
 
+class _WorkspaceConnection(sqlite3.Connection):
+    """Marker for connections that surface contention to the operation owner."""
+
+
 def _connect_workspace(
     database: Path,
     *,
     read_only: bool = False,
-    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
 ) -> sqlite3.Connection:
-    """Open one profiled connection without creating parent directories."""
+    """Open one profiled connection without a SQLite busy deadline."""
 
-    if busy_timeout_ms <= 0:
-        raise ValueError("busy_timeout_ms must be positive")
     if read_only:
         uri = f"{database.resolve(strict=False).as_uri()}?mode=ro"
         connection = sqlite3.connect(
             uri,
             uri=True,
-            timeout=busy_timeout_ms / 1000,
+            timeout=0,
             isolation_level=None,
+            factory=_WorkspaceConnection,
         )
     else:
         connection = sqlite3.connect(
             database,
-            timeout=busy_timeout_ms / 1000,
+            timeout=0,
             isolation_level=None,
+            factory=_WorkspaceConnection,
         )
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
+    connection.execute("PRAGMA busy_timeout = 0")
     connection.execute("PRAGMA trusted_schema = OFF")
     if not read_only:
         mode = str(connection.execute("PRAGMA journal_mode = WAL").fetchone()[0]).casefold()
@@ -324,23 +330,41 @@ def _connect_workspace(
     return connection
 
 
-def open_snapshot_connection(
-    database: Path,
-    *,
-    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
-) -> sqlite3.Connection:
+def open_snapshot_connection(database: Path) -> sqlite3.Connection:
     """Open a read-only SQLite snapshot; no public mutable connection exists."""
 
-    return _connect_workspace(database, read_only=True, busy_timeout_ms=busy_timeout_ms)
+    return _connect_workspace(database, read_only=True)
 
 
 def connection_profile(connection: sqlite3.Connection) -> ConnectionProfile:
+    busy_timeout_ms = int(connection.execute("PRAGMA busy_timeout").fetchone()[0])
+    if isinstance(connection, _WorkspaceConnection) and busy_timeout_ms == 0:
+        busy_retry_policy = ACTIVE_BUSY_RETRY_POLICY
+    elif busy_timeout_ms > 0:
+        busy_retry_policy = LEGACY_BOUNDED_BUSY_RETRY_POLICY
+    else:
+        busy_retry_policy = UNMANAGED_BUSY_RETRY_POLICY
     return ConnectionProfile(
         foreign_keys=bool(connection.execute("PRAGMA foreign_keys").fetchone()[0]),
         journal_mode=str(connection.execute("PRAGMA journal_mode").fetchone()[0]).casefold(),
         synchronous=int(connection.execute("PRAGMA synchronous").fetchone()[0]),
-        busy_timeout_ms=int(connection.execute("PRAGMA busy_timeout").fetchone()[0]),
+        busy_timeout_ms=busy_timeout_ms,
+        busy_retry_policy=busy_retry_policy,
         trusted_schema=bool(connection.execute("PRAGMA trusted_schema").fetchone()[0]),
+    )
+
+
+def _has_active_busy_retry_profile(profile: ConnectionProfile) -> bool:
+    return (
+        profile.busy_timeout_ms == 0
+        and profile.busy_retry_policy == ACTIVE_BUSY_RETRY_POLICY
+    )
+
+
+def _has_sealed_compatible_busy_retry_profile(profile: ConnectionProfile) -> bool:
+    return _has_active_busy_retry_profile(profile) or (
+        profile.busy_timeout_ms > 0
+        and profile.busy_retry_policy == LEGACY_BOUNDED_BUSY_RETRY_POLICY
     )
 
 
@@ -352,8 +376,10 @@ def verify_connection_profile(connection: sqlite3.Connection) -> ConnectionProfi
         raise WorkspaceSchemaError("workspace database is not in WAL mode")
     if profile.synchronous != 2:
         raise WorkspaceSchemaError("workspace connection is not synchronous=FULL")
-    if profile.busy_timeout_ms <= 0:
-        raise WorkspaceSchemaError("workspace connection has no bounded busy timeout")
+    if not _has_active_busy_retry_profile(profile):
+        raise WorkspaceSchemaError(
+            "workspace connection does not surface BUSY for owner-operation replay"
+        )
     if profile.trusted_schema:
         raise WorkspaceSchemaError("workspace connection must disable trusted_schema")
     return profile
@@ -710,7 +736,7 @@ def _expected_schema_object_digest_for_version(schema_version: int) -> str:
     )
     if not migrations or migrations[-1].version != schema_version:
         raise WorkspaceSchemaError("schema-object target is not registered")
-    connection = sqlite3.connect(":memory:", isolation_level=None)
+    connection = sqlite3.connect(":memory:", isolation_level=None, timeout=0)
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("PRAGMA foreign_keys = OFF")
@@ -737,7 +763,7 @@ def verify_schema(
             not profile.foreign_keys
             or profile.journal_mode != "delete"
             or profile.synchronous != 2
-            or profile.busy_timeout_ms <= 0
+            or not _has_sealed_compatible_busy_retry_profile(profile)
             or profile.trusted_schema
         ):
             raise WorkspaceSchemaError("sealed backup connection profile is invalid")

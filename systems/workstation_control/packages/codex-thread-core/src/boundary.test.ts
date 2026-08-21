@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
 import {
   CodexAppServerBoundary,
+  GoalEpochCancelledError,
+  GoalEpochStartEffectUnknownError,
   goalConfigArgs,
   type BoundedGoalEpochRequest,
   type CodexAppServerBoundaryOptions,
@@ -15,8 +19,11 @@ import {
   type ThreadGoalStatus,
 } from './boundary.js'
 
-const WORKSPACE = path.resolve('C:\\bounded-goal-workspace')
-const READ_ROOT = path.resolve('C:\\bounded-goal-authority')
+const WORKSPACE = path.resolve('..', 'bounded-goal-workspace')
+const READ_ROOT = path.resolve('.')
+const APP_SERVER_CWD = path.resolve('..', 'bounded-goal-app-server')
+const PROTECTED_ROOT = path.resolve('..', 'bounded-goal-codex-home')
+const SELECTED_CAPABILITY_ROOT = path.join(READ_ROOT, 'src')
 const ROOT_THREAD_ID = 'root-thread'
 const ROOT_TURN_ID = 'root-turn'
 
@@ -25,6 +32,8 @@ const GOAL_POLICY: GoalProcessConfig = {
   expectedModelProvider: 'openai',
   expectedModel: 'gpt-5.6-sol',
   reasoningEffort: 'ultra',
+  appServerCwd: APP_SERVER_CWD,
+  protectedRoot: PROTECTED_ROOT,
   readOnlyRoots: [READ_ROOT],
 }
 
@@ -48,6 +57,12 @@ type RpcRecord = Readonly<{
 type ServerResponse = Readonly<{
   id: string | number
   result: DynamicToolCallResult
+}>
+
+type RpcBlocker = Readonly<{
+  promise: Promise<void>
+  resolve: () => void
+  reject: (error: Error) => void
 }>
 
 function goal(
@@ -101,8 +116,10 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
   readonly childTree = new Map<string, string[]>()
   readonly activeTurns = new Map<string, string>()
   readonly failedMethods = new Set<string>()
+  private readonly blockedMethods = new Map<string, RpcBlocker>()
   startResultOverrides: Record<string, unknown> = {}
   threadListPageOverride: ((params: Record<string, unknown>) => unknown) | null = null
+  suppressAutomaticTurnStart = false
 
   constructor(options: CodexAppServerBoundaryOptions = {}) {
     super('codex', WORKSPACE, {
@@ -118,6 +135,54 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
     return
   }
 
+  blockMethod(method: string): Pick<RpcBlocker, 'resolve' | 'reject'> {
+    if (this.blockedMethods.has(method)) {
+      throw new Error(method + ' is already blocked')
+    }
+    let resolvePromise!: () => void
+    let rejectPromise!: (error: Error) => void
+    const promise = new Promise<void>((resolve, reject) => {
+      resolvePromise = resolve
+      rejectPromise = reject
+    })
+    const blocker: RpcBlocker = {
+      promise,
+      resolve: () => {
+        this.blockedMethods.delete(method)
+        resolvePromise()
+      },
+      reject: (error) => {
+        this.blockedMethods.delete(method)
+        rejectPromise(error)
+      },
+    }
+    this.blockedMethods.set(method, blocker)
+    return blocker
+  }
+
+  private async waitForMethod(method: string, signal?: AbortSignal): Promise<void> {
+    const blocker = this.blockedMethods.get(method)
+    if (!blocker) {
+      return
+    }
+    if (!signal) {
+      await blocker.promise
+      return
+    }
+    if (signal.aborted) {
+      throw new GoalEpochCancelledError('test App Server request', signal.reason)
+    }
+    await new Promise<void>((resolve, reject) => {
+      const abort = (): void => reject(
+        new GoalEpochCancelledError('test App Server request', signal.reason),
+      )
+      signal.addEventListener('abort', abort, { once: true })
+      void blocker.promise.then(resolve, reject).finally(() => {
+        signal.removeEventListener('abort', abort)
+      })
+    })
+  }
+
   protected override respondToServerRequest(
     requestId: string | number,
     result: DynamicToolCallResult,
@@ -125,12 +190,17 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
     this.responses.push({ id: requestId, result })
   }
 
-  protected override async request(method: string, input: unknown): Promise<any> {
+  protected override async request(
+    method: string,
+    input: unknown,
+    signal?: AbortSignal,
+  ): Promise<any> {
     const params = paramsOf(input)
     this.requests.push({ method, params })
     if (this.failedMethods.has(method)) {
       throw new Error(method + ' failed by test')
     }
+    await this.waitForMethod(method, signal)
     if (method === 'thread/start') {
       return {
         result: {
@@ -140,7 +210,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
           reasoningEffort: 'ultra',
           cwd: WORKSPACE,
           activePermissionProfile: { id: 'rh-mission-test' },
-          sandbox: { networkAccess: false },
+          sandbox: { networkAccess: true },
           ...this.startResultOverrides,
         },
       }
@@ -159,7 +229,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
               updatedAt: (existing?.updatedAt ?? 1) + 1,
             }
       this.goals.set(threadId, next)
-      if (typeof params.objective === 'string') {
+      if (typeof params.objective === 'string' && !this.suppressAutomaticTurnStart) {
         queueMicrotask(() => {
           void this.deliver({
             method: 'turn/started',
@@ -256,6 +326,62 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
   }
 }
 
+class FakeAppServerProcess extends EventEmitter {
+  readonly writes: string[] = []
+  readonly killSignals: (NodeJS.Signals | number | undefined)[] = []
+  exitCode: number | null = null
+  signalCode: NodeJS.Signals | null = null
+  killed = false
+  killResult = true
+  readonly stdin = {
+    write: (chunk: string): boolean => {
+      this.writes.push(String(chunk))
+      return true
+    },
+  }
+
+  kill(signal?: NodeJS.Signals | number): boolean {
+    this.killed = this.killResult
+    this.killSignals.push(signal)
+    return this.killResult
+  }
+
+  exit(code: number | null = 0): void {
+    this.exitCode = code
+    this.emit('exit', code)
+  }
+
+  close(code: number | null = this.exitCode): void {
+    this.emit('close', code)
+  }
+}
+
+class RpcLifecycleBoundary extends CodexAppServerBoundary {
+  constructor(readonly fakeProcess: FakeAppServerProcess) {
+    super('codex', WORKSPACE)
+    const internals = this as unknown as {
+      child: FakeAppServerProcess
+      childClosed: boolean
+      markProcessExited: (code: number | null) => void
+      onProcessClose: (code: number | null) => Promise<void>
+    }
+    internals.child = fakeProcess
+    internals.childClosed = false
+    fakeProcess.once('exit', (code: number | null) => internals.markProcessExited(code))
+    fakeProcess.once('close', (code: number | null) => {
+      void internals.onProcessClose(code)
+    })
+  }
+
+  rpc(method: string, params: unknown, signal?: AbortSignal): Promise<any> {
+    return this.request(method, params, signal, 'test lifecycle RPC')
+  }
+
+  deliverResponse(id: string, result: unknown): void {
+    this.dispatchDecodedMessage({ jsonrpc: '2.0', id, result })
+  }
+}
+
 function spawnItem(
   childThreadId: string,
   overrides: Record<string, unknown> = {},
@@ -329,20 +455,90 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /model="gpt-5\.6-sol"/)
   assert.match(joined, /model_provider="openai"/)
   assert.match(joined, /model_reasoning_effort="ultra"/)
-  assert.match(joined, /network = \{ enabled = false \}/)
+  assert.match(joined, /network = \{ enabled = true \}/)
+  const protectedDeny = JSON.stringify(PROTECTED_ROOT.replaceAll('\\', '/')) + ' = "deny"'
+  const workspaceWrite = JSON.stringify(WORKSPACE.replaceAll('\\', '/')) + ' = "write"'
+  const workspaceParentRead =
+    JSON.stringify(path.dirname(WORKSPACE).replaceAll('\\', '/')) + ' = "read"'
+  const authorizedRead = JSON.stringify(READ_ROOT.replaceAll('\\', '/')) + ' = "read"'
+  const workspaceConfigDeny =
+    JSON.stringify(path.join(WORKSPACE, '.codex').replaceAll('\\', '/')) + ' = "deny"'
+  const workspaceSkillDeny =
+    JSON.stringify(path.join(WORKSPACE, '.agents').replaceAll('\\', '/')) + ' = "deny"'
+  assert.equal(joined.includes(protectedDeny), true)
+  assert.equal(joined.includes(workspaceParentRead), false)
+  assert.equal(joined.includes(authorizedRead), true)
+  assert.equal(joined.indexOf(protectedDeny) > joined.indexOf(workspaceWrite), true)
+  assert.equal(joined.includes(workspaceConfigDeny), true)
+  assert.equal(joined.indexOf(workspaceConfigDeny) > joined.indexOf(workspaceWrite), true)
+  assert.equal(joined.includes(workspaceSkillDeny), true)
+  assert.equal(joined.indexOf(workspaceSkillDeny) > joined.indexOf(workspaceWrite), true)
+  assert.match(joined, /skills\.bundled\.enabled=false/)
+  assert.doesNotMatch(joined, /network_proxy|domains =|allow_local_binding|allow_upstream_proxy/)
   assert.match(joined, /shell_environment_policy\.inherit="none"/)
-  assert.doesNotMatch(joined, /agents\.max_depth|max_concurrent_threads_per_session/)
+  assert.match(joined, /shell_environment_policy\.ignore_default_excludes=false/)
+  assert.match(joined, /project_root_markers=\[\]/)
+  assert.match(joined, /web_search="live"/)
+  assert.match(joined, /orchestrator\.skills\.enabled=true/)
+  assert.doesNotMatch(joined, /agents\.max_depth/)
+  assert.match(joined, /features\.multi_agent_v2\.enabled=true/)
+  assert.match(joined, /features\.multi_agent_v2\.hide_spawn_agent_metadata=true/)
+  assert.match(
+    joined,
+    /features\.multi_agent_v2\.max_concurrent_threads_per_session=9223372036854775807/,
+  )
+  assert.doesNotMatch(joined, /features\.multi_agent_v2=true/)
+  assert.doesNotMatch(joined, /available concurrency slots/)
   assert.doesNotMatch(
     joined,
     /features\.(?:code_mode|code_mode_only|shell_tool|unified_exec)=false/,
   )
   assert.match(joined, /features\.shell_tool=true/)
+  assert.match(joined, /features\.apps=false/)
+  assert.match(joined, /features\.browser_use=false/)
+  assert.match(joined, /features\.browser_use_external=false/)
+  assert.match(joined, /features\.computer_use=false/)
+  assert.match(joined, /features\.enable_mcp_apps=false/)
+  assert.match(joined, /features\.in_app_browser=false/)
+  assert.match(joined, /features\.plugin_sharing=false/)
+  assert.match(joined, /features\.plugins=false/)
+  assert.match(joined, /features\.remote_plugin=false/)
+  assert.match(joined, /features\.rollout_budget=false/)
+  assert.match(joined, /features\.skill_mcp_dependency_install=false/)
+  assert.match(joined, /features\.token_budget=false/)
   assert.doesNotMatch(joined, /features\.(?:code_mode|code_mode_only|unified_exec)=/)
   assert.doesNotMatch(joined, /mcp_servers\./)
   assert.match(joined, /features\.goals=true/)
-  assert.match(joined, /features\.multi_agent_v2=true/)
   assert.doesNotMatch(joined, /windows\.sandbox/)
   assert.doesNotMatch(joined, /attestation|sessionId|nickname/)
+})
+
+test('goalConfigArgs rejects a protected root that overlaps any readable or writable root', () => {
+  const cases: GoalProcessConfig[] = [
+    { ...GOAL_POLICY, protectedRoot: path.join(WORKSPACE, 'auth') },
+    { ...GOAL_POLICY, protectedRoot: path.dirname(WORKSPACE) },
+    { ...GOAL_POLICY, protectedRoot: path.join(READ_ROOT, 'auth') },
+    {
+      ...GOAL_POLICY,
+      protectedRoot: PROTECTED_ROOT,
+      readOnlyRoots: [path.join(PROTECTED_ROOT, 'public')],
+    },
+  ]
+
+  for (const policy of cases) {
+    assert.throws(
+      () => goalConfigArgs(policy, WORKSPACE),
+      /protectedRoot must not overlap any readable or writable Goal root/,
+    )
+  }
+  assert.throws(
+    () => goalConfigArgs({ ...GOAL_POLICY, protectedRoot: 'relative/codex-home' }, WORKSPACE),
+    /protectedRoot must be an absolute path/,
+  )
+  assert.throws(
+    () => goalConfigArgs({ ...GOAL_POLICY, appServerCwd: WORKSPACE }, WORKSPACE),
+    /appServerCwd must be separate/,
+  )
 })
 
 test('start launches one bounded Goal with pinned root policy and simple state', async () => {
@@ -369,10 +565,64 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   const startConfig = startCall.params.config as Record<string, unknown>
   assert.equal('agents.max_depth' in startConfig, false)
   assert.equal('features.multi_agent_v2.max_concurrent_threads_per_session' in startConfig, false)
+  assert.equal(startConfig['features.multi_agent_v2.enabled'], true)
+  assert.equal(startConfig['features.multi_agent_v2.hide_spawn_agent_metadata'], true)
+  assert.match(
+    String(startConfig['features.multi_agent_v2.root_agent_usage_hint_text']),
+    /You are `\/root`, the primary agent/,
+  )
+  assert.match(
+    String(startConfig['features.multi_agent_v2.subagent_usage_hint_text']),
+    /You are an agent in a team of agents/,
+  )
+  assert.doesNotMatch(
+    String(startConfig['features.multi_agent_v2.root_agent_usage_hint_text']),
+    /available concurrency slots/,
+  )
   assert.equal('features.code_mode' in startConfig, false)
   assert.equal('features.code_mode_only' in startConfig, false)
   assert.equal(startConfig['features.shell_tool'], true)
+  assert.equal(startConfig['features.apps'], false)
+  assert.equal(startConfig['features.browser_use'], false)
+  assert.equal(startConfig['features.browser_use_external'], false)
+  assert.equal(startConfig['features.computer_use'], false)
+  assert.equal(startConfig['features.enable_mcp_apps'], false)
+  assert.equal(startConfig['features.in_app_browser'], false)
+  assert.equal(startConfig['features.plugin_sharing'], false)
+  assert.equal(startConfig['features.plugins'], false)
+  assert.equal(startConfig['features.remote_plugin'], false)
+  assert.equal(startConfig['features.rollout_budget'], false)
+  assert.equal(startConfig['features.skill_mcp_dependency_install'], false)
+  assert.equal(startConfig['features.token_budget'], false)
+  assert.equal('features.network_proxy' in startConfig, false)
   assert.equal('features.unified_exec' in startConfig, false)
+  assert.equal(startConfig.web_search, 'live')
+  assert.equal(startConfig['apps._default.enabled'], false)
+  assert.equal(startConfig['orchestrator.skills.enabled'], false)
+  assert.equal(startConfig['orchestrator.mcp.enabled'], false)
+  assert.deepEqual(startCall.params.environments, [
+    { environmentId: 'local', cwd: WORKSPACE },
+  ])
+  assert.deepEqual(startCall.params.selectedCapabilityRoots, [])
+  assert.deepEqual(
+    Object.fromEntries(
+      Object.entries(startConfig).filter(([key, value]) => key.startsWith('features.') && value === false),
+    ),
+    {
+      'features.apps': false,
+      'features.browser_use': false,
+      'features.browser_use_external': false,
+      'features.computer_use': false,
+      'features.enable_mcp_apps': false,
+      'features.in_app_browser': false,
+      'features.plugin_sharing': false,
+      'features.plugins': false,
+      'features.remote_plugin': false,
+      'features.rollout_budget': false,
+      'features.skill_mcp_dependency_install': false,
+      'features.token_budget': false,
+    },
+  )
   assert.equal(
     Object.keys(startConfig).some((key) =>
       key.startsWith('mcp_servers.'),
@@ -393,6 +643,294 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   assert.deepEqual(state.nativeMaterialObservations, [])
   assert.equal('modelAttestation' in state, false)
   assert.equal('nativeDelegations' in state, false)
+
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('cancellation before thread/start creates no root thread', async () => {
+  const boundary = new FakeGoalBoundary()
+  const controller = new AbortController()
+  controller.abort('operator_stop')
+
+  await assert.rejects(
+    boundary.startBoundedGoalEpoch(request(), controller.signal),
+    GoalEpochCancelledError,
+  )
+  assert.equal(boundary.requests.length, 0)
+})
+
+test('cancellation drains a late thread/start reply and archives its exact root', async () => {
+  const boundary = new FakeGoalBoundary()
+  const blocker = boundary.blockMethod('thread/start')
+  const controller = new AbortController()
+  let settled = false
+  const starting = boundary.startBoundedGoalEpoch(request(), controller.signal).finally(() => {
+    settled = true
+  })
+  await waitUntil(
+    () => boundary.requests.some(({ method }) => method === 'thread/start'),
+    'blocked thread/start request',
+  )
+
+  controller.abort('operator_stop')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(settled, false)
+  assert.equal(boundary.requests.some(({ method }) => method === 'thread/archive'), false)
+
+  blocker.resolve()
+  await assert.rejects(starting, GoalEpochCancelledError)
+  assert.deepEqual(
+    boundary.requests
+      .filter(({ method }) => method === 'thread/archive')
+      .map(({ params }) => params.threadId),
+    [ROOT_THREAD_ID],
+  )
+  assert.equal(boundary.requests.some(({ method }) => method === 'thread/goal/set'), false)
+})
+
+test('cancellation with no thread/start reply reports an unknown durable effect', async () => {
+  const boundary = new FakeGoalBoundary()
+  const blocker = boundary.blockMethod('thread/start')
+  const controller = new AbortController()
+  const starting = boundary.startBoundedGoalEpoch(request(), controller.signal)
+  await waitUntil(
+    () => boundary.requests.some(({ method }) => method === 'thread/start'),
+    'blocked thread/start request',
+  )
+
+  controller.abort('operator_stop')
+  blocker.reject(new Error('App Server closed before the reply'))
+
+  await assert.rejects(starting, GoalEpochStartEffectUnknownError)
+  assert.equal(boundary.requests.some(({ method }) => method === 'thread/archive'), false)
+})
+
+test('cancellation drains Goal activation before containing the known root', async () => {
+  const boundary = new FakeGoalBoundary()
+  const blocker = boundary.blockMethod('thread/goal/set')
+  const controller = new AbortController()
+  const starting = boundary.startBoundedGoalEpoch(request(), controller.signal)
+  await waitUntil(
+    () => boundary.requests.some(({ method }) => method === 'thread/goal/set'),
+    'blocked Goal activation',
+  )
+
+  controller.abort('operator_stop')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(boundary.requests.some(({ method }) => method === 'thread/archive'), false)
+
+  blocker.resolve()
+  await assert.rejects(starting, GoalEpochCancelledError)
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ),
+    true,
+  )
+})
+
+test('cancellation interrupts an unstarted first turn after Goal activation', async () => {
+  const boundary = new FakeGoalBoundary()
+  boundary.suppressAutomaticTurnStart = true
+  const controller = new AbortController()
+  const starting = boundary.startBoundedGoalEpoch(request(), controller.signal)
+  await waitUntil(
+    () => boundary.goals.get(ROOT_THREAD_ID)?.status === 'active',
+    'Goal activation before first turn',
+  )
+
+  controller.abort('operator_stop')
+
+  await assert.rejects(starting, GoalEpochCancelledError)
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ),
+    true,
+  )
+})
+
+test('Goal state reads propagate explicit cancellation instead of accepting stale fallback state', async () => {
+  const boundary = new FakeGoalBoundary()
+  await boundary.startBoundedGoalEpoch(request())
+  const blocker = boundary.blockMethod('thread/read')
+  const controller = new AbortController()
+  const reading = boundary.readGoalEpochState(ROOT_THREAD_ID, controller.signal)
+  await waitUntil(
+    () => boundary.requests.filter(({ method }) => method === 'thread/read').length >= 1,
+    'blocked Goal state read',
+  )
+
+  controller.abort('operator_stop')
+
+  await assert.rejects(reading, GoalEpochCancelledError)
+  blocker.resolve()
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('explicit environment capability roots are passed through without enabling ambient MCP', async () => {
+  const boundary = new FakeGoalBoundary()
+  const environments = [{ environmentId: 'local', cwd: WORKSPACE }]
+  const selectedCapabilityRoots = [
+    {
+      id: 'selected-skill-root',
+      location: {
+        type: 'environment' as const,
+        environmentId: 'local',
+        path: SELECTED_CAPABILITY_ROOT,
+      },
+    },
+  ]
+
+  await boundary.startBoundedGoalEpoch(request({ environments, selectedCapabilityRoots }))
+  const startCall = boundary.requests.find((entry) => entry.method === 'thread/start')
+  assert.ok(startCall)
+  assert.deepEqual(startCall.params.environments, environments)
+  assert.deepEqual(startCall.params.selectedCapabilityRoots, selectedCapabilityRoots)
+  const startConfig = startCall.params.config as Record<string, unknown>
+  assert.equal(startConfig['orchestrator.skills.enabled'], true)
+  assert.equal(startConfig['orchestrator.mcp.enabled'], false)
+
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('a capability root cannot silently bind an ambient environment', async () => {
+  const boundary = new FakeGoalBoundary()
+
+  await assert.rejects(
+    boundary.startBoundedGoalEpoch(
+      request({
+        selectedCapabilityRoots: [
+          {
+            id: 'unbound-root',
+            location: {
+              type: 'environment',
+              environmentId: 'ambient-environment',
+              path: '/opt/ambient',
+            },
+          },
+        ],
+      }),
+    ),
+    /must reference a supplied environment/,
+  )
+  assert.equal(boundary.requests.length, 0)
+})
+
+test('Goal environment stays local and selected roots stay absolute, read-only, and separate', async () => {
+  await assert.rejects(
+    new FakeGoalBoundary().startBoundedGoalEpoch(request({ environments: [] })),
+    /must select exactly one local environment/,
+  )
+
+  await assert.rejects(
+    new FakeGoalBoundary().startBoundedGoalEpoch(
+      request({
+        environments: [{ environmentId: 'local', cwd: 'relative/path' }],
+      }),
+    ),
+    /must be an absolute local path/,
+  )
+
+  await assert.rejects(
+    new FakeGoalBoundary().startBoundedGoalEpoch(
+      request({
+        environments: [{ environmentId: 'remote', cwd: WORKSPACE }],
+      }),
+    ),
+    /must use the local environment/,
+  )
+
+  await assert.rejects(
+    new FakeGoalBoundary().startBoundedGoalEpoch(
+      request({
+        environments: [{ environmentId: 'local', cwd: READ_ROOT }],
+      }),
+    ),
+    /cwd must equal its writable Goal workspace/,
+  )
+
+  await assert.rejects(
+    new FakeGoalBoundary().startBoundedGoalEpoch(
+      request({
+        selectedCapabilityRoots: [
+          {
+            id: 'outside-read-only-root',
+            location: {
+              type: 'environment',
+              environmentId: 'local',
+              path: os.tmpdir(),
+            },
+          },
+        ],
+      }),
+    ),
+    /must stay inside one authorized read-only Goal root/,
+  )
+
+  await assert.rejects(
+    new FakeGoalBoundary().startBoundedGoalEpoch(
+      request({
+        selectedCapabilityRoots: [
+          {
+            id: 'writable-root',
+            location: {
+              type: 'environment',
+              environmentId: 'local',
+              path: WORKSPACE,
+            },
+          },
+        ],
+      }),
+    ),
+    /must not overlap the writable Goal root/,
+  )
+
+  await assert.rejects(
+    new FakeGoalBoundary().startBoundedGoalEpoch(
+      request({
+        selectedCapabilityRoots: [
+          {
+            id: 'protected-root',
+            location: {
+              type: 'environment',
+              environmentId: 'local',
+              path: PROTECTED_ROOT,
+            },
+          },
+        ],
+      }),
+    ),
+    /must not overlap the protected Goal root/,
+  )
+})
+
+test('long research objectives are not rejected by a repository length ceiling', async () => {
+  const boundary = new FakeGoalBoundary()
+  const objective = 'Investigate the mathematical route in full.\n' + 'x'.repeat(20_000)
+
+  await boundary.startBoundedGoalEpoch(request({ objective }))
+  const goalSet = boundary.requests.find((entry) => entry.method === 'thread/goal/set')
+  assert.equal(goalSet?.params.objective, objective)
+
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('more than eight explicitly supplied dynamic tools are accepted', async () => {
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => ({
+      success: true,
+      contentItems: [{ type: 'inputText', text: 'ok' }],
+    }),
+  })
+  const dynamicTools = Array.from({ length: 12 }, (_, index) => ({
+    ...DYNAMIC_TOOL,
+    name: 'research_tool_' + index,
+  }))
+
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools }))
+  const startCall = boundary.requests.find((entry) => entry.method === 'thread/start')
+  assert.equal((startCall?.params.dynamicTools as unknown[])?.length, dynamicTools.length)
 
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
@@ -587,6 +1125,108 @@ test('dynamic root effects are executed once and replayed from the internal dedu
   assert.deepEqual(boundary.responses[0]?.result, boundary.responses[1]?.result)
 
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('dynamic tool results larger than four MiB are returned without a repository byte ceiling', async () => {
+  const largeResult = 'x'.repeat(4 * 1024 * 1024 + 1)
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => ({
+      success: true,
+      contentItems: [{ type: 'inputText', text: largeResult }],
+    }),
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: [DYNAMIC_TOOL] }))
+
+  await boundary.deliver(dynamicToolRequest('large-result-request', ROOT_THREAD_ID, 'large-result', 'x'))
+
+  assert.equal(boundary.responses[0]?.result.success, true)
+  assert.equal(boundary.responses[0]?.result.contentItems[0]?.text.length, largeResult.length)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('operator stop aborts an active dynamic owner operation before waiting for the message queue', async () => {
+  let operationSignal: AbortSignal | null = null
+  let missionFenceCalls = 0
+  let resolveStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    resolveStarted = resolve
+  })
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (_call, context) => {
+      operationSignal = context.signal
+      resolveStarted()
+      return new Promise<DynamicToolCallResult>((_resolve, reject) => {
+        const abort = (): void => {
+          reject(
+            context.signal.reason instanceof Error
+              ? context.signal.reason
+              : new Error('dynamic owner operation aborted'),
+          )
+        }
+        if (context.signal.aborted) {
+          abort()
+        } else {
+          context.signal.addEventListener('abort', abort, { once: true })
+        }
+      })
+    },
+    onMissionFence: async () => {
+      missionFenceCalls += 1
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: [DYNAMIC_TOOL] }))
+
+  const delivery = boundary.deliver(
+    dynamicToolRequest('cancelled-owner-request', ROOT_THREAD_ID, 'cancelled-owner-call', 'x'),
+  )
+  await started
+  const stopped = boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+
+  await Promise.all([delivery, stopped])
+  assert.equal((operationSignal as AbortSignal | null)?.aborted, true)
+  assert.equal(boundary.responses[0]?.result.success, false)
+  assert.equal(missionFenceCalls, 0)
+})
+
+test('operator stop aborts active native-material custody before waiting for the message queue', async () => {
+  let operationSignal: AbortSignal | null = null
+  let missionFenceCalls = 0
+  let resolveStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    resolveStarted = resolve
+  })
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (_observation, context) => {
+      operationSignal = context.signal
+      resolveStarted()
+      await new Promise<void>((_resolve, reject) => {
+        const abort = (): void => {
+          reject(
+            context.signal.reason instanceof Error
+              ? context.signal.reason
+              : new Error('native-material custody aborted'),
+          )
+        }
+        if (context.signal.aborted) {
+          abort()
+        } else {
+          context.signal.addEventListener('abort', abort, { once: true })
+        }
+      })
+    },
+    onMissionFence: async () => {
+      missionFenceCalls += 1
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+
+  const delivery = boundary.deliver(spawnItem('cancelled-material-child'))
+  await started
+  const stopped = boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+
+  await Promise.all([delivery, stopped])
+  assert.equal((operationSignal as AbortSignal | null)?.aborted, true)
+  assert.equal(missionFenceCalls, 0)
 })
 
 test('changed replay identity contains the unknown effect without executing it twice', async () => {
@@ -861,4 +1501,90 @@ test('generic thread mutation APIs stay disabled inside the dedicated Goal bound
     /disabled inside a bounded Goal boundary/,
   )
   assert.equal(boundary.requests.length, 0)
+})
+
+test('lifecycle cancellation drains a late mutation reply before rejecting requests left at close', async () => {
+  const fakeProcess = new FakeAppServerProcess()
+  const boundary = new RpcLifecycleBoundary(fakeProcess)
+  const lateMutation = boundary.rpc('thread/archive', { threadId: 'late-thread' })
+  const cancelled = boundary.rpc('thread/read', { threadId: 'cancelled-thread' })
+  const cancelledAssertion = assert.rejects(cancelled, /stopped/)
+  const stopPromise = boundary.stop()
+
+  fakeProcess.exit(0)
+  boundary.deliverResponse('req-1', { archived: true })
+  assert.deepEqual(await lateMutation, {
+    jsonrpc: '2.0',
+    id: 'req-1',
+    result: { archived: true },
+  })
+
+  fakeProcess.close(0)
+  await cancelledAssertion
+  await stopPromise
+})
+
+test('explicit RPC cancellation is typed and a late reply cannot satisfy another request', async () => {
+  const fakeProcess = new FakeAppServerProcess()
+  const boundary = new RpcLifecycleBoundary(fakeProcess)
+  const controller = new AbortController()
+  const cancelled = boundary.rpc('thread/read', { threadId: 'cancelled-thread' }, controller.signal)
+
+  controller.abort('operator_stop')
+  await assert.rejects(cancelled, (error: unknown) => {
+    assert.ok(error instanceof GoalEpochCancelledError)
+    assert.equal(error.phase, 'test lifecycle RPC')
+    assert.equal(error.reason, 'operator_stop')
+    return true
+  })
+
+  boundary.deliverResponse('req-1', { stale: true })
+  const next = boundary.rpc('thread/read', { threadId: 'next-thread' })
+  boundary.deliverResponse('req-2', { thread: { id: 'next-thread' } })
+  assert.deepEqual((await next).result, { thread: { id: 'next-thread' } })
+
+  const stopPromise = boundary.stop()
+  fakeProcess.exit(0)
+  fakeProcess.close(0)
+  await stopPromise
+})
+
+test('graceful stop sends TERM and waits for process close without a hidden deadline', async () => {
+  const fakeProcess = new FakeAppServerProcess()
+  const boundary = new RpcLifecycleBoundary(fakeProcess)
+  let settled = false
+  const stopPromise = boundary.stop().then(() => {
+    settled = true
+  })
+
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(fakeProcess.killSignals, ['SIGTERM'])
+  assert.equal(settled, false)
+
+  fakeProcess.exit(0)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(settled, false)
+
+  fakeProcess.close(0)
+  await stopPromise
+  assert.equal(settled, true)
+})
+
+test('graceful stop tolerates a false TERM return followed by authoritative process close', async () => {
+  const fakeProcess = new FakeAppServerProcess()
+  fakeProcess.killResult = false
+  const boundary = new RpcLifecycleBoundary(fakeProcess)
+  let settled = false
+  const stopPromise = boundary.stop().then(() => {
+    settled = true
+  })
+
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(fakeProcess.killSignals, ['SIGTERM'])
+  assert.equal(settled, false)
+
+  fakeProcess.exit(0)
+  fakeProcess.close(0)
+  await stopPromise
+  assert.equal(settled, true)
 })

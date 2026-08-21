@@ -11,9 +11,9 @@
 The Research Workspace is the durable, non-authoritative operating substrate
 for autonomous work on RH. It must:
 
-1. bind one finite Mission to an exact owner-rooted or system-rooted
-   cost/effects envelope;
-2. let one finite Goal-mode coordinating Codex Executive Epoch embody
+1. bind one durable Mission to an exact owner-rooted or system-rooted
+   effects envelope;
+2. let one Goal-mode coordinating Codex Executive Epoch embody
    autonomous Strategy and select and continue mathematical work inside that
    envelope;
 3. give that executive and each delegated role the broadest useful Context for
@@ -167,8 +167,9 @@ The target uses existing owners rather than parallel mechanisms:
 - the canonical RH state and validator remain the only mathematical authority;
 - one coordinating Codex task is the target adaptive Mission executive and
   normal semantic control surface;
-- finite Goal-mode Executive Epochs carry that role, while one nonsemantic
-  Mission Host reuses the existing Workstation Codex runtime boundary;
+- checkpointed, replaceable Goal-mode Executive Epochs carry that role, while
+  one nonsemantic Mission Host reuses the existing Workstation Codex runtime
+  boundary;
 - `research_core` owns Mission-through-Admission semantics;
 - one WorkspaceStore owns non-authoritative Mission state;
 - one content-addressed Evidence store owns immutable artifacts;
@@ -192,7 +193,7 @@ not become alternate authority.
 A Mission revision binds at least:
 
 - Mission id and revision;
-- finite objective and closeout conditions;
+- durable research objective and closeout conditions;
 - `coordination_mode = bounded_autonomous_control`;
 - `authority_source_ref` and authority mode;
 - effective provider, model, tool, network, and filesystem policy;
@@ -203,7 +204,7 @@ An Executive Epoch binds at least:
 
 - one stable epoch id and coordinating Codex thread/Goal identity;
 - its Mission revision and predecessor Continuation Checkpoint when any;
-- bounded objective, explicit non-goals, validation criteria, stopping
+- objective, explicit non-goals, validation criteria, semantic stopping
   conditions, and applicable filesystem/network/process/effect boundaries;
 - status, lifecycle lease/wake identity, start and end observations, and the
   actor identity authorized to author semantic decisions;
@@ -256,13 +257,17 @@ meaning or sufficiency.
    create the Mission Store under its complete authority vector and fixed
    Mission-runtime genesis binding.
 2. Resolve an owner-root or system-root operational authority source.
-3. Validate exact source, schema compatibility, resource ceilings, providers,
-   tools, network, paths, expiry, and emergency controls.
+3. Validate exact source and schema compatibility plus the Host's provider,
+   tool, network, path, emergency, and effect boundaries. Optional expiry and
+   resource ceilings are validated only for a separately selected generic
+   Session/Attempt authorization; the current native Goal seed uses no expiry
+   and an empty ceiling map, and retained legacy values are not native-Goal
+   research gates.
 4. Reconcile prior journal state and prove no conflicting coordinator lease.
 5. Create the Mission revision, initial Strategy portfolio, first Executive
    Epoch authorization, and hard-disabled canonical/public/expansion/
    credential/destructive effect posture atomically.
-6. Start or bind one finite Goal-mode Codex epoch through the canonical
+6. Start or bind one Goal-mode Codex epoch through the canonical
    Workstation Codex runtime boundary.
 
 Activation grants operational capacity only. It changes no canonical
@@ -318,8 +323,8 @@ or later Admission decision whose claim requires it.
    No-Result, or presently uninterpreted material with the actual scope,
    strength, limitations, and non-inferences it can justify.
 3. Settle any formal Session and resource aggregate exactly once; native
-   delegation receives factual epoch resource accounting without fabricating a
-   Session/Attempt chain.
+   delegation receives factual capacity and usage telemetry without fabricating
+   a Session/Attempt chain.
 4. Detect collisions with existing canonical items, Candidates, Branches,
    Evidence, and prior failed mechanisms.
 5. The coordinating Codex interprets and synthesizes the material into a
@@ -343,16 +348,18 @@ enter Admission as accepted output.
 
 ### Pause, recover, and close
 
-Restrictive authority revisions, exhausted ceilings, expiry, source drift,
-provider ambiguity, unknown effect, security faults, or invariant violations
-pause only the work whose authority or effect safety they invalidate. Recovery
-is readback-first and never launches work.
+Restrictive authority revisions, source drift, provider ambiguity, unknown
+effect, security faults, or invariant violations pause only the work whose
+authority or effect safety they invalidate. Exhausted ceilings or expiry have
+that meaning only for a generic Session/Attempt authorization that actually
+selects them; they do not stop the current native Goal. Recovery is
+readback-first and never launches work.
 
 Failure has separate operational-containment, semantic-preservation, and
 correction consequences. A pre-effect call rejection is
 correctable when the executive materially addresses its reported cause inside
-the existing Mission limits; unrelated correctable failures do not accumulate
-into a shared quota. Repeating an identical request against unchanged state is
+the existing Mission operational boundaries; unrelated correctable failures do
+not accumulate into a shared quota. Repeating an identical request against unchanged state is
 not reinvoked. A Goal-local failure terminalizes that epoch, preserves its
 captured interval, and allows a fresh authorized successor to reconstruct.
 Mission-wide fencing is reserved for actual shared authority loss, a forbidden
@@ -488,17 +495,19 @@ projection checks, completed-epoch receipts, and release-transition recovery
 graph.
 
 The active runtime contract contains only the project identity, objective, and
-operational polling/owner-bridge transport settings. An explicitly started Host
-process may continue through finite checkpointed successor epochs and whatever
-native worker portfolio is useful without an elapsed-time or count-based stop.
-Local shell/code computation is confined to the private Goal workspace; the
-repository stays read-only, network stays disabled, and the service environment
-is not inherited. A local invalid or stale material-capture rejection is
+operational polling setting. An explicitly started Host process may continue
+through checkpointed successor epochs and whatever native worker portfolio is
+useful without a repository research ceiling. Local shell/code computation and
+provider-hosted web search are available in the private Goal workspace; the
+repository stays read-only, the service environment/credentials are not
+inherited, public outbound traffic is allowed, and protected/private
+destinations are denied. Owner calls and App Server requests have no elapsed-
+time watchdog, and bulk results use private file-backed paging. A local invalid or stale material-capture rejection is
 isolated from unrelated work, while a shared Store/CAS integrity failure stops
 the Host. The service remains disabled with `Restart=no` and requires an
 explicit operator start.
 
-The next selected live identity is `mission.example.rh.fixture6`. The simplified
-source must be integrated, tested, committed, and deployed before that Goal is
-started. Unattended canonical Admission, canonical mutation, and public effect
+The retained live identity is `mission.example.rh.fixture6`. This source must be
+integrated, tested, committed, and deployed before the next explicit Goal start.
+Unattended canonical Admission, canonical mutation, and public effect
 remain unavailable.

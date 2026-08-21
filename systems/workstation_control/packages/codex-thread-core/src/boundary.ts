@@ -17,15 +17,15 @@ import { createLogger } from './logger.js'
 type PendingRequest = {
   resolve: (value: any) => void
   reject: (error: Error) => void
-  timeout: NodeJS.Timeout
+  cleanup: () => void
 }
 
 export interface CodexBoundary {
-  start(): Promise<void>
+  start(signal?: AbortSignal): Promise<void>
   stop(): Promise<void>
   isReady(): boolean
   getReadyReason(): string | null
-  sanityCheck(): Promise<void>
+  sanityCheck(signal?: AbortSignal): Promise<void>
   listThreads(): Promise<CodexRawThreadSummary[]>
   readThread(threadId: string): Promise<CodexRawThreadReadResult>
   resumeThread(threadId: string): Promise<void>
@@ -57,6 +57,8 @@ export type GoalProcessConfig = {
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
+  appServerCwd: string
+  protectedRoot: string
   readOnlyRoots?: readonly string[]
 }
 
@@ -66,11 +68,27 @@ export type GoalEpochInstructionHierarchy = Readonly<{
   instructionFileName?: string
 }>
 
+export type GoalEpochEnvironmentSelection = Readonly<{
+  environmentId: string
+  cwd: string
+}>
+
+export type GoalEpochCapabilityRootSelection = Readonly<{
+  id: string
+  location: Readonly<{
+    type: 'environment'
+    environmentId: string
+    path: string
+  }>
+}>
+
 export type BoundedGoalEpochRequest = {
   objective: string
   developerInstructions: string
   instructionHierarchy?: GoalEpochInstructionHierarchy
   dynamicTools: readonly DynamicToolSpec[]
+  environments?: readonly GoalEpochEnvironmentSelection[]
+  selectedCapabilityRoots?: readonly GoalEpochCapabilityRootSelection[]
 }
 
 export type BoundedGoalEpochIdentity = {
@@ -97,6 +115,27 @@ export type DynamicToolCall = {
 export type DynamicToolCallResult = {
   success: boolean
   contentItems: readonly { type: 'inputText'; text: string }[]
+}
+
+export type GoalEpochOperationContext = Readonly<{
+  signal: AbortSignal
+}>
+
+export class GoalEpochCancelledError extends Error {
+  constructor(
+    readonly phase: string,
+    readonly reason: unknown,
+  ) {
+    super(`bounded Goal operation was explicitly cancelled during ${phase}`)
+    this.name = 'GoalEpochCancelledError'
+  }
+}
+
+export class GoalEpochStartEffectUnknownError extends Error {
+  constructor(readonly reason: unknown, options?: ErrorOptions) {
+    super('thread/start ended without one reconcilable root thread identity after cancellation', options)
+    this.name = 'GoalEpochStartEffectUnknownError'
+  }
 }
 
 export type GoalEpochDescendantStatus =
@@ -171,9 +210,12 @@ export type GoalEpochMaterializedIdentity = Readonly<{
 }>
 
 export interface CodexGoalEpochBoundary {
-  startBoundedGoalEpoch(request: BoundedGoalEpochRequest): Promise<BoundedGoalEpochIdentity>
+  startBoundedGoalEpoch(
+    request: BoundedGoalEpochRequest,
+    signal?: AbortSignal,
+  ): Promise<BoundedGoalEpochIdentity>
   getThreadGoal(threadId: string): Promise<ThreadGoal | null>
-  readGoalEpochState(threadId: string): Promise<GoalEpochState>
+  readGoalEpochState(threadId: string, signal?: AbortSignal): Promise<GoalEpochState>
   pauseAndInterruptGoalEpoch(threadId: string): Promise<GoalEpochStopResult>
   stopBoundedGoalEpoch(
     threadId: string,
@@ -188,10 +230,16 @@ export interface CodexGoalEpochBoundary {
 export type CodexAppServerBoundaryOptions = {
   restartOnUnexpectedExit?: boolean
   goalPolicy?: GoalProcessConfig
-  dynamicToolHandler?: (call: DynamicToolCall) => Promise<DynamicToolCallResult>
+  dynamicToolHandler?: (
+    call: DynamicToolCall,
+    context: GoalEpochOperationContext,
+  ) => Promise<DynamicToolCallResult>
   onGoalTermination?: (context: GoalEpochStopContext) => Promise<void>
   onMissionFence?: (context: GoalEpochStopContext) => Promise<void>
-  onNativeMaterialObserved?: (observation: GoalEpochNativeMaterialObservation) => Promise<void>
+  onNativeMaterialObserved?: (
+    observation: GoalEpochNativeMaterialObservation,
+    context: GoalEpochOperationContext,
+  ) => Promise<void>
   onGoalEpochIdentityMaterialized?: (identity: GoalEpochMaterializedIdentity) => Promise<void>
 }
 
@@ -206,6 +254,8 @@ type ValidatedBoundedGoalEpochRequest = {
   expectedModel: string
   reasoningEffort: string
   dynamicTools: readonly DynamicToolSpec[]
+  environments: readonly GoalEpochEnvironmentSelection[]
+  selectedCapabilityRoots: readonly GoalEpochCapabilityRootSelection[]
   workspaceRoot: string
 }
 
@@ -227,6 +277,7 @@ type GoalRuntime = {
   toolNames: ReadonlySet<string>
   acceptingTools: boolean
   stopping: boolean
+  operationController: AbortController
   stopPromise: Promise<GoalEpochStopResult> | null
   firstTurn: Promise<string>
   resolveFirstTurn: (turnId: string) => void
@@ -254,9 +305,6 @@ type CodexCliInvocation = {
 }
 
 const REMOTE_CONTROL_DISABLED_ENV_VAR = 'CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED'
-const GOAL_OBJECTIVE_MAX_CHARS = 4_000
-const MAX_DYNAMIC_TOOLS = 8
-const MAX_DYNAMIC_TOOL_RESULT_UTF8_BYTES = 4 * 1024 * 1024
 const DYNAMIC_TOOL_NAME = /^[A-Za-z0-9_-]+$/
 const PERMISSION_PROFILE_ID = /^[A-Za-z0-9_.-]+$/
 const THREAD_SOURCE_KINDS = [
@@ -271,31 +319,16 @@ const THREAD_SOURCE_KINDS = [
   'subAgentOther',
   'unknown',
 ] as const
-const DISABLED_FEATURES = [
-  'apps',
-  'artifact',
-  'browser_use',
-  'browser_use_external',
-  'browser_use_full_cdp_access',
-  'computer_use',
-  'current_time_reminder',
-  'deferred_executor',
-  'hooks',
-  'image_generation',
-  'in_app_browser',
-  'memories',
-  'plugin_sharing',
-  'plugins',
-  'remote_plugin',
-  'request_permissions_tool',
-  'shell_snapshot',
-  'skill_mcp_dependency_install',
-  'standalone_web_search',
-  'token_budget',
-  'tool_call_mcp_elicitation',
-  'tool_suggest',
-  'workspace_dependencies',
-] as const
+
+function cancellationError(signal: AbortSignal, phase: string): GoalEpochCancelledError {
+  return new GoalEpochCancelledError(phase, signal.reason)
+}
+
+function throwIfCancelled(signal: AbortSignal | undefined, phase: string): void {
+  if (signal?.aborted) {
+    throw cancellationError(signal, phase)
+  }
+}
 
 function requireNonEmpty(value: unknown, field: string): string {
   if (typeof value !== 'string' || !value.trim()) {
@@ -388,8 +421,8 @@ function renderInstructions(
 }
 
 function normalizeDynamicTools(values: readonly DynamicToolSpec[]): DynamicToolSpec[] {
-  if (!Array.isArray(values) || values.length > MAX_DYNAMIC_TOOLS) {
-    throw new Error('dynamicTools must contain at most ' + MAX_DYNAMIC_TOOLS + ' tools')
+  if (!Array.isArray(values)) {
+    throw new Error('dynamicTools must be an array')
   }
   const normalized = values.map((value) => {
     if (!value || value.type !== 'function' || !DYNAMIC_TOOL_NAME.test(value.name)) {
@@ -412,17 +445,275 @@ function normalizeDynamicTools(values: readonly DynamicToolSpec[]): DynamicToolS
   return normalized
 }
 
+function existingNonSymlinkDirectory(value: unknown, field: string): string {
+  const candidate = requireNonEmpty(value, field)
+  if (!path.isAbsolute(candidate)) {
+    throw new Error(field + ' must be an absolute local path')
+  }
+  let stat: fs.Stats
+  try {
+    stat = fs.lstatSync(candidate)
+  } catch (error) {
+    throw new Error(field + ' must be one existing local directory', { cause: error })
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error(field + ' must be one existing non-symlink local directory')
+  }
+  return fs.realpathSync(candidate)
+}
+
+function rejectSymlinksBelow(root: string, field: string): void {
+  const pending = [root]
+  while (pending.length > 0) {
+    const directory = pending.pop()!
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const child = path.join(directory, entry.name)
+      if (entry.isSymbolicLink()) {
+        throw new Error(field + ' must not contain symlinks: ' + child)
+      }
+      if (entry.isDirectory()) {
+        pending.push(child)
+      }
+    }
+  }
+}
+
+function canonicalExistingRoots(values: readonly string[], field: string): string[] {
+  return values.map((value, index) =>
+    existingNonSymlinkDirectory(value, `${field}[${index}]`),
+  )
+}
+
+function canonicalProtectedRoot(value: string): string {
+  try {
+    return fs.realpathSync(value)
+  } catch {
+    return path.resolve(value)
+  }
+}
+
+const LOCAL_ENVIRONMENT_ID = 'local'
+
+function normalizeEnvironmentSelections(
+  values: readonly GoalEpochEnvironmentSelection[] | undefined,
+  writableRoot: string,
+): GoalEpochEnvironmentSelection[] {
+  const supplied = values ?? [{ environmentId: LOCAL_ENVIRONMENT_ID, cwd: writableRoot }]
+  if (!Array.isArray(supplied)) {
+    throw new Error('environments must be an array')
+  }
+  if (supplied.length !== 1) {
+    throw new Error('bounded Goal environments must select exactly one local environment')
+  }
+  const [value] = supplied
+  const environmentId = requireNonEmpty(value?.environmentId, 'environments.environmentId')
+  if (environmentId !== LOCAL_ENVIRONMENT_ID) {
+    throw new Error('bounded Goal environments must use the local environment')
+  }
+  const cwdInput = requireNonEmpty(value?.cwd, 'environments[0].cwd')
+  if (!path.isAbsolute(cwdInput)) {
+    throw new Error('environments[0].cwd must be an absolute local path')
+  }
+  const cwd = path.resolve(cwdInput)
+  const canonicalWritableRoot = path.resolve(writableRoot)
+  if (
+    !pathIsWithin(canonicalWritableRoot, cwd) ||
+    !pathIsWithin(cwd, canonicalWritableRoot)
+  ) {
+    throw new Error('bounded Goal local environment cwd must equal its writable Goal workspace')
+  }
+  return [{ environmentId: LOCAL_ENVIRONMENT_ID, cwd: canonicalWritableRoot }]
+}
+
+function normalizeCapabilityRootSelections(
+  values: readonly GoalEpochCapabilityRootSelection[] | undefined,
+  environments: readonly GoalEpochEnvironmentSelection[],
+  readOnlyRoots: readonly string[],
+  writableRoot: string,
+  protectedRoot: string,
+): GoalEpochCapabilityRootSelection[] {
+  if (values === undefined) {
+    return []
+  }
+  if (!Array.isArray(values)) {
+    throw new Error('selectedCapabilityRoots must be an array')
+  }
+  const environmentById = new Map(
+    environments.map((environment) => [environment.environmentId, environment]),
+  )
+  const canonicalReadOnlyRoots = canonicalExistingRoots(
+    readOnlyRoots,
+    'goalPolicy.readOnlyRoots',
+  )
+  const canonicalProtected = canonicalProtectedRoot(protectedRoot)
+  const normalized = values.map((value, index) => {
+    if (!value?.location || value.location.type !== 'environment') {
+      throw new Error('selectedCapabilityRoots must use an environment location')
+    }
+    const environmentId = requireNonEmpty(
+      value.location.environmentId,
+      'selectedCapabilityRoots.location.environmentId',
+    )
+    const environment = environmentById.get(environmentId)
+    if (!environment) {
+      throw new Error('selectedCapabilityRoots must reference a supplied environment')
+    }
+    if (environmentId !== LOCAL_ENVIRONMENT_ID) {
+      throw new Error('selectedCapabilityRoots currently support only the local environment')
+    }
+    const selectedRootInput = requireNonEmpty(
+      value.location.path,
+      `selectedCapabilityRoots[${index}].location.path`,
+    )
+    if (!path.isAbsolute(selectedRootInput)) {
+      throw new Error(`selectedCapabilityRoots[${index}].location.path must be an absolute local path`)
+    }
+    const lexicalSelectedRoot = path.resolve(selectedRootInput)
+    const lexicalWritableRoot = path.resolve(writableRoot)
+    const lexicalProtectedRoot = path.resolve(protectedRoot)
+    if (
+      pathIsWithin(lexicalWritableRoot, lexicalSelectedRoot) ||
+      pathIsWithin(lexicalSelectedRoot, lexicalWritableRoot)
+    ) {
+      throw new Error('selectedCapabilityRoots must not overlap the writable Goal root')
+    }
+    if (
+      pathIsWithin(lexicalProtectedRoot, lexicalSelectedRoot) ||
+      pathIsWithin(lexicalSelectedRoot, lexicalProtectedRoot)
+    ) {
+      throw new Error('selectedCapabilityRoots must not overlap the protected Goal root')
+    }
+    const selectedRoot = existingNonSymlinkDirectory(
+      selectedRootInput,
+      `selectedCapabilityRoots[${index}].location.path`,
+    )
+    if (!canonicalReadOnlyRoots.some((root) => pathIsWithin(root, selectedRoot))) {
+      throw new Error(
+        'selectedCapabilityRoots must stay inside one authorized read-only Goal root',
+      )
+    }
+    const canonicalWritableRoot = canonicalProtectedRoot(writableRoot)
+    if (
+      pathIsWithin(canonicalWritableRoot, selectedRoot) ||
+      pathIsWithin(selectedRoot, canonicalWritableRoot)
+    ) {
+      throw new Error('selectedCapabilityRoots must not overlap the writable Goal root')
+    }
+    if (
+      pathIsWithin(canonicalProtected, selectedRoot) ||
+      pathIsWithin(selectedRoot, canonicalProtected)
+    ) {
+      throw new Error('selectedCapabilityRoots must not overlap the protected Goal root')
+    }
+    rejectSymlinksBelow(
+      selectedRoot,
+      `selectedCapabilityRoots[${index}].location.path`,
+    )
+    return {
+      id: requireNonEmpty(value.id, 'selectedCapabilityRoots.id'),
+      location: {
+        type: 'environment' as const,
+        environmentId,
+        path: selectedRoot,
+      },
+    }
+  })
+  if (new Set(normalized.map((value) => value.id)).size !== normalized.length) {
+    throw new Error('selectedCapabilityRoots must not contain duplicate ids')
+  }
+  return normalized
+}
+
 function goalFeatureConfig(): Record<string, boolean> {
-  return Object.fromEntries([
-    ...DISABLED_FEATURES.map((name) => [name, false] as const),
-    ['goals', true],
-    ['multi_agent', true],
-    ['multi_agent_v2', true],
-    ['shell_tool', true],
-  ])
+  return {
+    apps: false,
+    browser_use: false,
+    browser_use_external: false,
+    computer_use: false,
+    enable_mcp_apps: false,
+    goals: true,
+    in_app_browser: false,
+    multi_agent: true,
+    plugin_sharing: false,
+    plugins: false,
+    remote_plugin: false,
+    rollout_budget: false,
+    shell_tool: true,
+    skill_mcp_dependency_install: false,
+    token_budget: false,
+  }
+}
+
+// Codex 0.144.1 has no null/unbounded representation for its V2 thread capacity.
+// The pinned amd64 runtime accepts signed TOML integers, so its representational
+// maximum removes the product's default four-slot backpressure without allocating
+// workers in advance. Provider and finite host capacity remain the real bounds.
+const CODEX_V2_THREAD_CAPACITY_TOML = '9223372036854775807'
+
+const CODEX_V2_SHARED_AGENT_USAGE_HINT = [
+  'Note that collaboration tools cannot be called from inside `functions.exec`. Call `spawn_agent`, `send_message`, `followup_task`, `wait_agent`, `interrupt_agent`, and `list_agents` only as direct tool calls using the recipient shown in their tool definitions, such as `to=functions.collaboration.spawn_agent`, since they are intentionally absent from the `functions.exec` `tools.*` namespace.',
+  'Available tools in `functions.exec` are explicitly described with a `tools` namespace in the developer message.',
+  'All agents share the same directory. In detail:',
+  '- All agents have access to the same container and filesystem as you.',
+  '- All agents use the same current working directory.',
+  '- As a result, edits made by one agent are immediately visible to all other agents.',
+].join('\n')
+
+const CODEX_V2_ROOT_AGENT_USAGE_HINT = [
+  "You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.",
+  'At the start of your turn, you are the active agent.',
+  'You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents.',
+  'All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.',
+  'You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent without triggering a turn.',
+  'Child agents can also spawn their own sub-agents.',
+  'You can decide how much context you want to propagate to your sub-agents with the `fork_turns` parameter.',
+  'You will receive messages in the analysis channel in the form:',
+  '```',
+  'Message Type: MESSAGE | FINAL_ANSWER',
+  'Task name: <recipient>',
+  'Sender: <author>',
+  'Payload:',
+  '<payload text>',
+  '```',
+  'They may be addressed as to=/root',
+  '',
+  CODEX_V2_SHARED_AGENT_USAGE_HINT,
+  '',
+].join('\n')
+
+const CODEX_V2_SUBAGENT_USAGE_HINT = [
+  'You are an agent in a team of agents collaborating to complete a task.',
+  'You can spawn sub-agents to handle subtasks, and those sub-agents can spawn their own sub-agents. All agents in the team, including the agents that you can assign tasks to, are equally intelligent and capable, and have access to the same set of tools.',
+  '',
+  'You can use `spawn_agent` to create a new agent, `followup_task` to give an existing agent a new task and trigger a turn, and `send_message` to pass a message to a running agent.',
+  'Child agents can also spawn their own sub-agents.',
+  'When you provide a response in the final channel, that content is immediately delivered back to your parent agent.',
+  'You will receive messages in the analysis channel in the form:',
+  '```',
+  'Message Type: NEW_TASK | MESSAGE | FINAL_ANSWER',
+  'Task name: <recipient>',
+  'Sender: <author>',
+  'Payload:',
+  '<payload text>',
+  '```',
+  'You may also see them addressed as to=/root/..., which indicates your identity is /root/...',
+  '',
+  CODEX_V2_SHARED_AGENT_USAGE_HINT,
+  '',
+].join('\n')
+
+function goalMultiAgentV2ThreadConfig(): Record<string, boolean | string> {
+  return {
+    'features.multi_agent_v2.enabled': true,
+    'features.multi_agent_v2.hide_spawn_agent_metadata': true,
+    'features.multi_agent_v2.root_agent_usage_hint_text': CODEX_V2_ROOT_AGENT_USAGE_HINT,
+    'features.multi_agent_v2.subagent_usage_hint_text': CODEX_V2_SUBAGENT_USAGE_HINT,
+  }
 }
 
 function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: string): GoalProcessConfig & {
+  appServerCwd: string
+  protectedRoot: string
   readOnlyRoots: readonly string[]
 } {
   const permissionProfileId = requireNonEmpty(config.permissionProfileId, 'goalPolicy.permissionProfileId')
@@ -434,16 +725,53 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   }
   const expectedModel = requireNonEmpty(config.expectedModel, 'goalPolicy.expectedModel')
   const reasoningEffort = requireNonEmpty(config.reasoningEffort, 'goalPolicy.reasoningEffort')
+  const appServerCwdInput = requireNonEmpty(config.appServerCwd, 'goalPolicy.appServerCwd')
+  if (!path.isAbsolute(appServerCwdInput)) {
+    throw new Error('goalPolicy.appServerCwd must be an absolute path')
+  }
+  const appServerCwd = path.resolve(appServerCwdInput)
+  const protectedRootInput = requireNonEmpty(config.protectedRoot, 'goalPolicy.protectedRoot')
+  if (!path.isAbsolute(protectedRootInput)) {
+    throw new Error('goalPolicy.protectedRoot must be an absolute path')
+  }
+  const protectedRoot = path.resolve(protectedRootInput)
   const readOnlyRoots = normalizeRoots(config.readOnlyRoots, 'goalPolicy.readOnlyRoots')
   const writableRoot = path.resolve(workspaceRoot)
-  if (!path.isAbsolute(workspaceRoot) || readOnlyRoots.some((root) => pathIsWithin(writableRoot, root))) {
+  if (
+    !path.isAbsolute(workspaceRoot) ||
+    readOnlyRoots.some(
+      (root) => pathIsWithin(writableRoot, root) || pathIsWithin(root, writableRoot),
+    )
+  ) {
     throw new Error('goalPolicy roots do not preserve one separate writable Goal root')
+  }
+  if (
+    pathIsWithin(protectedRoot, writableRoot) ||
+    pathIsWithin(writableRoot, protectedRoot) ||
+    readOnlyRoots.some(
+      (root) => pathIsWithin(protectedRoot, root) || pathIsWithin(root, protectedRoot),
+    )
+  ) {
+    throw new Error('goalPolicy.protectedRoot must not overlap any readable or writable Goal root')
+  }
+  if (
+    pathIsWithin(appServerCwd, writableRoot) ||
+    pathIsWithin(writableRoot, appServerCwd) ||
+    pathIsWithin(appServerCwd, protectedRoot) ||
+    pathIsWithin(protectedRoot, appServerCwd) ||
+    readOnlyRoots.some(
+      (root) => pathIsWithin(appServerCwd, root) || pathIsWithin(root, appServerCwd),
+    )
+  ) {
+    throw new Error('goalPolicy.appServerCwd must be separate from Goal readable, writable, and protected roots')
   }
   return {
     permissionProfileId,
     expectedModelProvider: 'openai',
     expectedModel,
     reasoningEffort,
+    appServerCwd,
+    protectedRoot,
     readOnlyRoots,
   }
 }
@@ -454,28 +782,29 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
   }
   const policy = normalizeGoalProcessConfig(config, workspaceRoot)
   const writableRoot = path.resolve(workspaceRoot).replaceAll('\\', '/')
-  const writableParent = path.dirname(path.resolve(workspaceRoot)).replaceAll('\\', '/')
+  const protectedRoot = policy.protectedRoot.replaceAll('\\', '/')
   const readOnlyRoots = policy.readOnlyRoots.map((root) => root.replaceAll('\\', '/'))
   const workspaceRoots = [writableRoot, ...readOnlyRoots]
     .map((root) => JSON.stringify(root) + ' = true')
     .join(', ')
-  const explicitReadRoots = readOnlyRoots.filter((root) => root !== writableParent)
   const filesystem = [
     '":root" = "deny"',
     '":minimal" = "read"',
     '":workspace_roots" = "read"',
     '":tmpdir" = "deny"',
     '":slash_tmp" = "deny"',
-    JSON.stringify(writableParent) + ' = "read"',
-    ...explicitReadRoots.map((root) => JSON.stringify(root) + ' = "read"'),
+    ...readOnlyRoots.map((root) => JSON.stringify(root) + ' = "read"'),
     JSON.stringify(writableRoot) + ' = "write"',
+    JSON.stringify(path.posix.join(writableRoot, '.codex')) + ' = "deny"',
+    JSON.stringify(path.posix.join(writableRoot, '.agents')) + ' = "deny"',
+    JSON.stringify(protectedRoot) + ' = "deny"',
   ].join(', ')
   const profile = [
     '{ description = "Bounded Goal workspace confinement"',
     'extends = ":workspace"',
     'workspace_roots = { ' + workspaceRoots + ' }',
     'filesystem = { ' + filesystem + ' }',
-    'network = { enabled = false } }',
+    'network = { enabled = true } }',
   ].join(', ')
   const overrides = [
     'permissions.' + policy.permissionProfileId + '=' + profile,
@@ -483,18 +812,46 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'model=' + JSON.stringify(policy.expectedModel),
     'model_provider="openai"',
     'model_reasoning_effort=' + JSON.stringify(policy.reasoningEffort),
-    'web_search="disabled"',
+    'web_search="live"',
     'apps._default.enabled=false',
     'apps._default.destructive_enabled=false',
     'apps._default.open_world_enabled=false',
     'shell_environment_policy.inherit="none"',
     'shell_environment_policy.ignore_default_excludes=false',
-    'orchestrator.skills.enabled=false',
+    'project_root_markers=[]',
+    'skills.bundled.enabled=false',
+    'orchestrator.skills.enabled=true',
     'orchestrator.mcp.enabled=false',
     'tools.experimental_request_user_input.enabled=false',
+    'features.multi_agent_v2.enabled=true',
+    'features.multi_agent_v2.hide_spawn_agent_metadata=true',
+    'features.multi_agent_v2.max_concurrent_threads_per_session=' +
+      CODEX_V2_THREAD_CAPACITY_TOML,
+    'features.multi_agent_v2.root_agent_usage_hint_text=' +
+      JSON.stringify(CODEX_V2_ROOT_AGENT_USAGE_HINT),
+    'features.multi_agent_v2.subagent_usage_hint_text=' +
+      JSON.stringify(CODEX_V2_SUBAGENT_USAGE_HINT),
     ...Object.entries(goalFeatureConfig()).map(([name, enabled]) => 'features.' + name + '=' + enabled),
   ]
   return ['--strict-config', ...overrides.flatMap((value) => ['-c', value])]
+}
+
+function assertConfigIsolatedDirectory(root: string, label: string): void {
+  let stat: fs.Stats
+  try {
+    stat = fs.lstatSync(root)
+  } catch (error) {
+    throw new Error(label + ' must be one existing local directory', { cause: error })
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error(label + ' must be one existing non-symlink directory')
+  }
+  if (
+    fs.existsSync(path.join(root, '.codex')) ||
+    fs.existsSync(path.join(root, '.agents'))
+  ) {
+    throw new Error(label + ' must not contain ambient Codex configuration, plugin, or skill material')
+  }
 }
 
 function codexCliInvocation(cliPath: string): CodexCliInvocation {
@@ -533,22 +890,6 @@ function deferred<T>(): {
     reject = rejectPromise
   })
   return { promise, resolve, reject }
-}
-
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  let timeout: NodeJS.Timeout | null = null
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_resolve, reject) => {
-        timeout = setTimeout(() => reject(new Error(message)), timeoutMs)
-      }),
-    ])
-  } finally {
-    if (timeout) {
-      clearTimeout(timeout)
-    }
-  }
 }
 
 function extractResult(message: any): any {
@@ -701,10 +1042,6 @@ function coerceDynamicToolResult(value: DynamicToolCallResult): DynamicToolCallR
   ) {
     throw new Error('dynamic tool handler returned the wrong shape')
   }
-  const bytes = value.contentItems.reduce((total, item) => total + Buffer.byteLength(item.text), 0)
-  if (bytes > MAX_DYNAMIC_TOOL_RESULT_UTF8_BYTES) {
-    throw new Error('dynamic tool result exceeds the fixed output bound')
-  }
   return value
 }
 
@@ -730,6 +1067,7 @@ export class CodexAppServerBoundary
   private readonly terminalStates = new Map<string, GoalEpochState>()
   private readonly dynamicToolCalls = new Map<string, CachedDynamicToolCall>()
   private child: ReturnType<typeof spawn> | null = null
+  private childClosed = true
   private lineReader: readline.Interface | null = null
   private nextId = 1
   private ready = false
@@ -751,7 +1089,8 @@ export class CodexAppServerBoundary
     super()
   }
 
-  async start(): Promise<void> {
+  async start(signal?: AbortSignal): Promise<void> {
+    throwIfCancelled(signal, 'boundary startup')
     if (this.ready) {
       return
     }
@@ -761,21 +1100,29 @@ export class CodexAppServerBoundary
     if (this.fatalBoundaryError) {
       throw new Error(this.fatalBoundaryError)
     }
-    this.startPromise = this.doStart().finally(() => {
+    this.startPromise = this.doStart(signal).finally(() => {
       this.startPromise = null
     })
     return this.startPromise
   }
 
-  private async doStart(): Promise<void> {
+  private async doStart(signal?: AbortSignal): Promise<void> {
     this.stopped = false
     this.intentionalTerminationReason = null
     this.ready = false
     this.readyReason = 'starting'
+    const normalizedGoalPolicy = this.options.goalPolicy
+      ? normalizeGoalProcessConfig(this.options.goalPolicy, this.workspaceRoot)
+      : null
+    const appServerCwd = normalizedGoalPolicy?.appServerCwd ?? this.workspaceRoot
+    if (normalizedGoalPolicy) {
+      assertConfigIsolatedDirectory(appServerCwd, 'goalPolicy.appServerCwd')
+      assertConfigIsolatedDirectory(this.workspaceRoot, 'Goal workspace root')
+    }
     const invocation = codexCliInvocation(this.cliPath)
     const args = goalConfigArgs(this.options.goalPolicy, this.workspaceRoot)
     const child = spawn(invocation.executable, [...invocation.prefixArgs, 'app-server', ...args], {
-      cwd: this.workspaceRoot,
+      cwd: appServerCwd,
       env: {
         ...process.env,
         ...(this.options.goalPolicy ? { [REMOTE_CONTROL_DISABLED_ENV_VAR]: '1' } : {}),
@@ -784,12 +1131,16 @@ export class CodexAppServerBoundary
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     this.child = child
+    this.childClosed = false
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk) => {
       this.logger.warn('bridge.boundary.stderr', { message: String(chunk).trim() })
     })
     child.once('exit', (code) => {
-      void this.onProcessExit(code)
+      this.markProcessExited(code)
+    })
+    child.once('close', (code) => {
+      void this.onProcessClose(code)
     })
     this.lineReader = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
     this.lineReader.on('line', (line) => {
@@ -803,28 +1154,55 @@ export class CodexAppServerBoundary
         this.logger.error('bridge.boundary.invalid_json_line', {})
       }
     })
-    await this.request('initialize', {
-      clientInfo: {
-        name: 'workstation-control-bridge',
-        title: 'Workstation Control Bridge',
-        version: '0.0.0',
-      },
-      capabilities: { experimentalApi: true },
-    })
-    await this.sanityCheck()
-    this.ready = true
-    this.readyReason = null
+    try {
+      await this.request(
+        'initialize',
+        {
+          clientInfo: {
+            name: 'workstation-control-bridge',
+            title: 'Workstation Control Bridge',
+            version: '0.0.0',
+          },
+          capabilities: { experimentalApi: true },
+        },
+        signal,
+        'boundary startup',
+      )
+      await this.sanityCheck(signal)
+      throwIfCancelled(signal, 'boundary startup')
+      this.ready = true
+      this.readyReason = null
+    } catch (error) {
+      if (signal?.aborted) {
+        this.intentionalTerminationReason = 'boundary startup explicitly cancelled'
+        this.ready = false
+        this.readyReason = this.intentionalTerminationReason
+        await this.stopNativeAppServerProcess()
+        this.cancelPendingRequests(this.readyReason)
+        throw cancellationError(signal, 'boundary startup')
+      }
+      throw error
+    }
   }
 
-  private async onProcessExit(code: number | null): Promise<void> {
+  private markProcessExited(code: number | null): void {
     this.ready = false
     this.readyReason =
       this.intentionalTerminationReason ?? 'boundary exited with code ' + (code ?? 'unknown')
+  }
+
+  private cancelPendingRequests(reason: string): void {
     for (const pending of this.pending.values()) {
-      clearTimeout(pending.timeout)
-      pending.reject(new Error(this.readyReason))
+      pending.cleanup()
+      pending.reject(new Error(reason))
     }
     this.pending.clear()
+  }
+
+  private async onProcessClose(code: number | null): Promise<void> {
+    this.childClosed = true
+    this.markProcessExited(code)
+    this.cancelPendingRequests(this.readyReason ?? 'Codex App Server process closed')
     if (this.stopped || this.intentionalTerminationReason !== null) {
       return
     }
@@ -846,6 +1224,7 @@ export class CodexAppServerBoundary
     const errors: unknown[] = []
     for (const runtime of [...this.activeGoals.values()]) {
       this.closeAdmission(runtime)
+      this.cancelRuntimeOperations(runtime, 'Codex App Server process closed')
       await this.messageQueue
       try {
         await Promise.all([...runtime.pendingMaterials.values()])
@@ -875,8 +1254,8 @@ export class CodexAppServerBoundary
       if (!pending) {
         return
       }
-      clearTimeout(pending.timeout)
       this.pending.delete(requestId)
+      pending.cleanup()
       if (message.error) {
         pending.reject(new JsonRpcResponseError(message.error))
       } else {
@@ -905,29 +1284,61 @@ export class CodexAppServerBoundary
     return next
   }
 
-  protected async ensureReady(): Promise<void> {
+  protected async ensureReady(signal?: AbortSignal): Promise<void> {
+    throwIfCancelled(signal, 'boundary readiness')
     if (this.fatalBoundaryError) {
       throw new Error(this.fatalBoundaryError)
     }
     if (!this.ready) {
-      await this.start()
+      await this.start(signal)
     }
+    throwIfCancelled(signal, 'boundary readiness')
   }
 
-  protected request(method: string, params: unknown, timeoutMs = 20_000): Promise<any> {
+  protected request(
+    method: string,
+    params: unknown,
+    signal?: AbortSignal,
+    cancellationPhase = 'App Server request',
+  ): Promise<any> {
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(cancellationError(signal, cancellationPhase))
+        return
+      }
       const stdin = this.child?.stdin
-      if (!stdin) {
+      if (!stdin || this.childClosed || this.stopped || this.intentionalTerminationReason !== null) {
         reject(new Error('boundary stdin is unavailable'))
         return
       }
       const id = 'req-' + this.nextId++
-      const timeout = setTimeout(() => {
+      let abortListener: (() => void) | null = null
+      const cleanup = (): void => {
+        if (abortListener) {
+          signal?.removeEventListener('abort', abortListener)
+          abortListener = null
+        }
+      }
+      const pending: PendingRequest = { resolve, reject, cleanup }
+      if (signal) {
+        abortListener = () => {
+          if (this.pending.get(id) !== pending) {
+            return
+          }
+          this.pending.delete(id)
+          cleanup()
+          reject(cancellationError(signal, cancellationPhase))
+        }
+        signal.addEventListener('abort', abortListener, { once: true })
+      }
+      this.pending.set(id, pending)
+      try {
+        stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+      } catch (error) {
         this.pending.delete(id)
-        reject(new Error(method + ' timed out after ' + timeoutMs + 'ms'))
-      }, timeoutMs)
-      this.pending.set(id, { resolve, reject, timeout })
-      stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+        cleanup()
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
     })
   }
 
@@ -935,6 +1346,9 @@ export class CodexAppServerBoundary
     requestId: string | number,
     result: DynamicToolCallResult,
   ): void {
+    if (this.childClosed) {
+      return
+    }
     const stdin = this.child?.stdin
     if (!stdin) {
       throw new Error('boundary stdin is unavailable for a server response')
@@ -1000,8 +1414,15 @@ export class CodexAppServerBoundary
     }
     const observation = { observationId, ...input }
     runtime.materials.set(observationId, observation)
+    const operationSignal = runtime.operationController.signal
     const delivery = this.options.onNativeMaterialObserved
-      ? this.options.onNativeMaterialObserved(observation)
+      ? this.options.onNativeMaterialObserved(observation, {
+          signal: operationSignal,
+        }).catch((error) => {
+          if (!operationSignal.aborted) {
+            throw error
+          }
+        })
       : Promise.resolve()
     runtime.pendingMaterials.set(observationId, delivery)
     void delivery.then(
@@ -1248,13 +1669,16 @@ export class CodexAppServerBoundary
       )
       return
     }
+    const operationSignal = binding.runtime.operationController.signal
     const resultPromise =
       cached?.result ??
       this.options
-        .dynamicToolHandler(call)
+        .dynamicToolHandler(call, { signal: operationSignal })
         .then(coerceDynamicToolResult)
         .catch((error) => {
-          this.triggerFatalContainment('unknown_effect', error)
+          if (!operationSignal.aborted) {
+            this.triggerFatalContainment('unknown_effect', error)
+          }
           return {
             success: false,
             contentItems: [
@@ -1347,9 +1771,6 @@ export class CodexAppServerBoundary
       throw new Error('bounded Goal requires a Mission-fence callback')
     }
     const objective = requireNonEmpty(request.objective, 'objective')
-    if (objective.length > GOAL_OBJECTIVE_MAX_CHARS) {
-      throw new Error('objective exceeds the bounded Goal limit')
-    }
     const developerInstructions = requireNonEmpty(
       request.developerInstructions,
       'developerInstructions',
@@ -1360,6 +1781,17 @@ export class CodexAppServerBoundary
       normalizedPolicy.readOnlyRoots,
     )
     const dynamicTools = normalizeDynamicTools(request.dynamicTools)
+    const environments = normalizeEnvironmentSelections(
+      request.environments,
+      workspaceRoot,
+    )
+    const selectedCapabilityRoots = normalizeCapabilityRootSelections(
+      request.selectedCapabilityRoots,
+      environments,
+      normalizedPolicy.readOnlyRoots,
+      workspaceRoot,
+      normalizedPolicy.protectedRoot,
+    )
     if (dynamicTools.length > 0 && !this.options.dynamicToolHandler) {
       throw new Error('bounded Goal dynamic tools require one handler')
     }
@@ -1372,61 +1804,88 @@ export class CodexAppServerBoundary
       expectedModel: normalizedPolicy.expectedModel,
       reasoningEffort: normalizedPolicy.reasoningEffort,
       dynamicTools,
+      environments,
+      selectedCapabilityRoots,
       workspaceRoot,
     }
   }
 
   async startBoundedGoalEpoch(
     requestInput: BoundedGoalEpochRequest,
+    signal?: AbortSignal,
   ): Promise<BoundedGoalEpochIdentity> {
+    throwIfCancelled(signal, 'before thread/start')
     const request = this.validateBoundedGoalEpochRequest(requestInput)
     if (this.activeGoals.size !== 0) {
       throw new Error('this dedicated boundary already owns an active bounded Goal')
     }
-    await this.ensureReady()
-    const started = await this.request('thread/start', {
-      cwd: request.workspaceRoot,
-      approvalPolicy: 'never',
-      approvalsReviewer: 'user',
-      developerInstructions: request.developerInstructions,
-      model: request.expectedModel,
-      modelProvider: request.expectedModelProvider,
-      allowProviderModelFallback: false,
-      config: {
-        ...Object.fromEntries(
-          Object.entries(goalFeatureConfig()).map(([name, enabled]) => [
-            'features.' + name,
-            enabled,
-          ]),
-        ),
-        'orchestrator.skills.enabled': false,
-        'orchestrator.mcp.enabled': false,
-        'tools.experimental_request_user_input.enabled': false,
-        web_search: 'disabled',
-        'apps._default.enabled': false,
-        'apps._default.destructive_enabled': false,
-        'apps._default.open_world_enabled': false,
-      },
-      dynamicTools: request.dynamicTools,
-      environments: [],
-      selectedCapabilityRoots: [],
-      runtimeWorkspaceRoots: [request.workspaceRoot],
-      permissions: request.permissionProfileId,
-      experimentalRawEvents: false,
-      ephemeral: false,
-    })
+    await this.ensureReady(signal)
+    throwIfCancelled(signal, 'before thread/start')
+    let started: any
+    try {
+      // thread/start is a durable mutation. Once sent, explicit cancellation waits for
+      // its reply so the exact returned thread can be contained rather than forgotten.
+      started = await this.request('thread/start', {
+        cwd: request.workspaceRoot,
+        approvalPolicy: 'never',
+        approvalsReviewer: 'user',
+        developerInstructions: request.developerInstructions,
+        model: request.expectedModel,
+        modelProvider: request.expectedModelProvider,
+        allowProviderModelFallback: false,
+        config: {
+          ...Object.fromEntries(
+            Object.entries(goalFeatureConfig()).map(([name, enabled]) => [
+              'features.' + name,
+              enabled,
+            ]),
+          ),
+          ...goalMultiAgentV2ThreadConfig(),
+          'orchestrator.skills.enabled': request.selectedCapabilityRoots.length > 0,
+          'orchestrator.mcp.enabled': false,
+          'tools.experimental_request_user_input.enabled': false,
+          web_search: 'live',
+          'apps._default.enabled': false,
+          'apps._default.destructive_enabled': false,
+          'apps._default.open_world_enabled': false,
+        },
+        dynamicTools: request.dynamicTools,
+        environments: request.environments,
+        selectedCapabilityRoots: request.selectedCapabilityRoots,
+        runtimeWorkspaceRoots: [request.workspaceRoot],
+        permissions: request.permissionProfileId,
+        experimentalRawEvents: false,
+        ephemeral: false,
+      })
+    } catch (error) {
+      if (signal?.aborted) {
+        throw new GoalEpochStartEffectUnknownError(signal.reason, { cause: error })
+      }
+      throw error
+    }
     const result = extractThreadResult(started)
     const threadId = extractThreadId(result)
     if (!threadId) {
+      if (signal?.aborted) {
+        throw new GoalEpochStartEffectUnknownError(signal.reason)
+      }
       throw new Error('thread/start returned no root thread id')
     }
     if (
       path.resolve(String(result.cwd)) !== request.workspaceRoot ||
       result.activePermissionProfile?.id !== request.permissionProfileId ||
-      result.sandbox?.networkAccess !== false
+      result.sandbox?.networkAccess !== true
     ) {
       await this.request('thread/archive', { threadId }).catch(() => undefined)
       throw new Error('thread/start did not preserve root Goal containment')
+    }
+    if (signal?.aborted) {
+      try {
+        await this.request('thread/archive', { threadId })
+      } catch (error) {
+        throw new GoalEpochStartEffectUnknownError(signal.reason, { cause: error })
+      }
+      throw cancellationError(signal, 'thread/start reconciliation')
     }
     const firstTurn = deferred<string>()
     void firstTurn.promise.catch(() => undefined)
@@ -1440,6 +1899,7 @@ export class CodexAppServerBoundary
       toolNames: new Set(request.dynamicTools.map((tool) => tool.name)),
       acceptingTools: false,
       stopping: false,
+      operationController: new AbortController(),
       stopPromise: null,
       firstTurn: firstTurn.promise,
       resolveFirstTurn: firstTurn.resolve,
@@ -1449,6 +1909,7 @@ export class CodexAppServerBoundary
       pendingMaterials: new Map(),
     }
     this.activeGoals.set(threadId, runtime)
+    let signalStopPromise: Promise<GoalEpochStopResult> | null = null
     try {
       if (this.options.onGoalEpochIdentityMaterialized) {
         await this.options.onGoalEpochIdentityMaterialized({
@@ -1456,6 +1917,9 @@ export class CodexAppServerBoundary
           workspaceRoot: request.workspaceRoot,
         })
       }
+      throwIfCancelled(signal, 'materialized Goal identity')
+      // thread/goal/set is also a mutation. Drain its exact reply before acting on
+      // cancellation so a late activation cannot race after local containment.
       const goalResponse = await this.request('thread/goal/set', {
         threadId,
         objective: request.objective,
@@ -1470,10 +1934,51 @@ export class CodexAppServerBoundary
         throw new Error('thread/goal/set did not preserve the bounded Goal objective')
       }
       runtime.goal = goal
-      await runtime.firstTurn
+      if (signal?.aborted) {
+        await this.stopBoundedGoalEpoch(threadId, 'operator_stop')
+        throw cancellationError(signal, 'Goal activation reconciliation')
+      }
+      const requestSignalStop = (): void => {
+        signalStopPromise ??= this.stopBoundedGoalEpoch(threadId, 'operator_stop')
+        void signalStopPromise.catch(() => undefined)
+      }
+      signal?.addEventListener('abort', requestSignalStop, { once: true })
+      if (signal?.aborted) {
+        requestSignalStop()
+      }
+      try {
+        await runtime.firstTurn
+        if (signal?.aborted) {
+          requestSignalStop()
+          await signalStopPromise
+          throw cancellationError(signal, 'first Goal turn')
+        }
+      } finally {
+        signal?.removeEventListener('abort', requestSignalStop)
+      }
       return { threadId }
     } catch (error) {
-      await this.stopBoundedGoalEpoch(threadId, 'turn_start_failure').catch(() => undefined)
+      let containmentError: unknown = null
+      try {
+        await (
+          signalStopPromise ??
+          this.stopBoundedGoalEpoch(
+            threadId,
+            signal?.aborted ? 'operator_stop' : 'turn_start_failure',
+          )
+        )
+      } catch (stopError) {
+        containmentError = stopError
+      }
+      if (containmentError) {
+        throw new AggregateError(
+          [error, containmentError],
+          'bounded Goal start failed and its known root could not be reconciled',
+        )
+      }
+      if (signal?.aborted) {
+        throw cancellationError(signal, 'known Goal containment')
+      }
       throw error
     }
   }
@@ -1510,7 +2015,7 @@ export class CodexAppServerBoundary
     }
   }
 
-  async readGoalEpochState(threadId: string): Promise<GoalEpochState> {
+  async readGoalEpochState(threadId: string, signal?: AbortSignal): Promise<GoalEpochState> {
     const terminal = this.terminalStates.get(threadId)
     if (terminal) {
       return structuredClone(terminal)
@@ -1519,10 +2024,39 @@ export class CodexAppServerBoundary
     if (!runtime) {
       throw new Error('bounded Goal is not owned by this boundary')
     }
-    await this.ensureReady()
+    await this.ensureReady(signal)
+    const tolerateReadFailure = async <T>(operation: Promise<T>, fallback: T): Promise<T> => {
+      try {
+        return await operation
+      } catch (error) {
+        if (error instanceof GoalEpochCancelledError) {
+          throw error
+        }
+        return fallback
+      }
+    }
     const [goal, read] = await Promise.all([
-      this.getThreadGoal(threadId).catch(() => runtime.goal),
-      this.request('thread/read', { threadId, includeTurns: true }).catch(() => null),
+      tolerateReadFailure(
+        this.request(
+          'thread/goal/get',
+          { threadId },
+          signal,
+          'Goal state read',
+        ).then((response) => {
+          const value = extractThreadResult(response).goal
+          return value == null ? null : coerceThreadGoal(value)
+        }),
+        runtime.goal,
+      ),
+      tolerateReadFailure(
+        this.request(
+          'thread/read',
+          { threadId, includeTurns: true },
+          signal,
+          'Goal state read',
+        ),
+        null,
+      ),
     ])
     if (goal) {
       runtime.goal = goal
@@ -1697,6 +2231,7 @@ export class CodexAppServerBoundary
       toolNames: new Set(),
       acceptingTools: false,
       stopping: false,
+      operationController: new AbortController(),
       stopPromise: null,
       firstTurn: firstTurn.promise,
       resolveFirstTurn: firstTurn.resolve,
@@ -1757,6 +2292,7 @@ export class CodexAppServerBoundary
     runtime.stopping = true
     runtime.acceptingTools = false
     runtime.rejectFirstTurn(new Error('bounded Goal stopped before its first turn: ' + reason))
+    this.cancelRuntimeOperations(runtime, 'bounded Goal operation cancelled: ' + reason)
     const stopPromise = (async () => {
       await this.messageQueue
       await Promise.all([...runtime!.pendingMaterials.values()])
@@ -1871,6 +2407,12 @@ export class CodexAppServerBoundary
     runtime.stopping = true
   }
 
+  private cancelRuntimeOperations(runtime: GoalRuntime, reason: string): void {
+    if (!runtime.operationController.signal.aborted) {
+      runtime.operationController.abort(new Error(reason))
+    }
+  }
+
   private removeRuntime(threadId: string): void {
     const runtime = this.activeGoals.get(threadId)
     if (runtime) {
@@ -1909,8 +2451,8 @@ export class CodexAppServerBoundary
     return this.readyReason
   }
 
-  async sanityCheck(): Promise<void> {
-    const result = await this.request('config/read', {})
+  async sanityCheck(signal?: AbortSignal): Promise<void> {
+    const result = await this.request('config/read', {}, signal, 'boundary startup')
     if (!extractResult(result)?.config) {
       throw new Error('boundary sanity check did not return config')
     }
@@ -1986,14 +2528,16 @@ export class CodexAppServerBoundary
 
   private async stopNativeAppServerProcess(): Promise<void> {
     const child = this.child
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
+    if (!child || this.childClosed) {
       return
     }
-    const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))
-    if (!child.killed && !child.kill()) {
-      throw new Error('failed to terminate the dedicated Codex App Server process')
+    const closed = new Promise<void>((resolve) => child.once('close', () => resolve()))
+    if (child.exitCode === null && child.signalCode === null && !child.killed) {
+      // A false return can race a natural child exit. `close` is the authoritative
+      // lifecycle edge because it also proves the stdio streams have drained.
+      child.kill('SIGTERM')
     }
-    await withTimeout(exited, 5_000, 'Codex App Server termination timed out')
+    await closed
   }
 
   private async terminateDedicatedAppServer(reason: string): Promise<void> {
@@ -2001,6 +2545,7 @@ export class CodexAppServerBoundary
     this.ready = false
     this.readyReason = reason
     await this.stopNativeAppServerProcess()
+    this.cancelPendingRequests(reason)
   }
 
   async stop(): Promise<void> {
@@ -2013,14 +2558,16 @@ export class CodexAppServerBoundary
       }
     }
     this.stopped = true
+    this.intentionalTerminationReason ??= 'stopped'
     this.ready = false
-    this.readyReason = 'stopped'
+    this.readyReason = this.intentionalTerminationReason
     if (this.restartTimer) {
       clearTimeout(this.restartTimer)
       this.restartTimer = null
     }
     try {
       await this.stopNativeAppServerProcess()
+      this.cancelPendingRequests(this.readyReason)
     } catch (error) {
       errors.push(error)
     }

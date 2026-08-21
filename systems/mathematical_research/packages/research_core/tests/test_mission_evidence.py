@@ -15,7 +15,6 @@ for value in (PACKAGE_ROOT, Path(__file__).resolve().parent):
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.mission_evidence import (  # noqa: E402
-    NATIVE_MATERIAL_EVIDENCE_SUBTYPE,
     commit_captured_native_material,
     commit_native_material_interpretation,
     prepare_captured_native_material,
@@ -92,8 +91,6 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             objective="Test one falsifiable RH-facing discriminator.",
             non_goals=("Do not claim RH.",),
             resource_limits={
-                "formal_attempt_limit": 0,
-                "remote_compute_job_limit": 0,
                 "allowed_network_scopes": [],
                 "allowed_filesystem_scopes": ["disposable_workspace"],
                 "allowed_effects": ["noncanonical_research_state"],

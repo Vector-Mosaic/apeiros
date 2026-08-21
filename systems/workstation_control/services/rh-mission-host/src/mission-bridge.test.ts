@@ -4,7 +4,53 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { PythonMissionBridge, type BridgeCommandRunner } from './mission-bridge.js'
+import {
+  MissionBridgeCancelledError,
+  PythonMissionBridge,
+  type BridgeCommandRunner,
+  type MissionBridgeConfig,
+} from './mission-bridge.js'
+
+function ownerEnvelope(data: Record<string, unknown>): Record<string, unknown> {
+  return {
+    schema_version: 'tool_result.v1',
+    tool_id: 'tool.mathematical_research.rh_mission',
+    status: 'ok',
+    verb: 'host-bridge',
+    summary: 'ok',
+    data,
+    warnings: [],
+    errors: [],
+  }
+}
+
+function writeResponse(args: readonly string[], value: unknown): void {
+  const responsePath = args[args.indexOf('--response') + 1]
+  assert.equal(typeof responsePath, 'string')
+  fs.writeFileSync(responsePath!, JSON.stringify(value), { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+}
+
+function bridgeFixture(prefix: string): { root: string; config: MissionBridgeConfig } {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const runtimeDir = path.join(root, 'runtime')
+  const repoRoot = path.join(root, 'release')
+  const missionWorkspaceRoot = path.join(root, 'workspace')
+  fs.mkdirSync(runtimeDir)
+  fs.mkdirSync(repoRoot)
+  fs.mkdirSync(missionWorkspaceRoot)
+  return {
+    root,
+    config: {
+      repoRoot,
+      missionWorkspaceRoot,
+      runtimeDir,
+      pythonPath: path.join(root, 'python'),
+      missionScriptPath: path.join(repoRoot, 'scripts', 'tools', 'rh_mission.py'),
+      projectId: 'project.rh',
+      missionId: 'mission.rh',
+    },
+  }
+}
 
 test('Python bridge invokes only host-bridge through an exact shell-free JSON-file command', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-mission-bridge-'))
@@ -23,23 +69,17 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     assert.equal(options.shell, false)
     assert.equal(options.cwd, repoRoot)
     assert.deepEqual(options.env, { PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' })
+    assert.equal('timeout' in options, false)
+    assert.equal('maxBuffer' in options, false)
     assert.deepEqual(args.slice(0, 2), [missionScriptPath, 'host-bridge'])
     assert.equal(args.includes('usage'), false)
     assert.equal(args.includes('capabilities'), false)
     const requestPath = args[args.indexOf('--request') + 1]
     capturedRequest = JSON.parse(fs.readFileSync(requestPath, 'utf8'))
+    writeResponse(args, ownerEnvelope({ accepted: true }))
     return {
       exitCode: 0,
-      stdout: JSON.stringify({
-        schema_version: 'tool_result.v1',
-        tool_id: 'tool.mathematical_research.rh_mission',
-        status: 'ok',
-        verb: 'host-bridge',
-        summary: 'ok',
-        data: { accepted: true },
-        warnings: [],
-        errors: [],
-      }),
+      stdout: '',
       stderr: '',
     }
   }
@@ -53,7 +93,6 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
       missionScriptPath,
       projectId: 'project.rh',
       missionId: 'mission.rh',
-      bridgeTimeoutMs: 1_000,
     },
     runner,
   )
@@ -122,10 +161,98 @@ test('Python bridge rejects a successful process with a non-owner result envelop
       missionScriptPath: path.join(root, 'rh_mission.py'),
       projectId: 'project.rh',
       missionId: 'mission.rh',
-      bridgeTimeoutMs: 1_000,
     },
-    async () => ({ exitCode: 0, stdout: JSON.stringify({ status: 'ok' }), stderr: '' }),
+    async (_executable, args) => {
+      writeResponse(args, { status: 'ok' })
+      return { exitCode: 0, stdout: '', stderr: '' }
+    },
   )
 
   await assert.rejects(() => bridge.reconstruct('host'), /wrong closed result envelope/)
+})
+
+test('Python bridge has no hidden deadline beyond the former 120 second boundary', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-slow-')
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  let simulatedElapsedMs = 0
+  let started!: () => void
+  const didStart = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args, options) => {
+    started()
+    assert.equal('timeout' in options, false)
+    await gate
+    assert.equal(simulatedElapsedMs, 120_001)
+    writeResponse(args, ownerEnvelope({ reconstructed: true }))
+    return { exitCode: 0, stdout: '', stderr: '' }
+  })
+
+  const pending = bridge.reconstruct('host')
+  await didStart
+  simulatedElapsedMs = 120_001
+  release()
+
+  assert.deepEqual(await pending, { reconstructed: true })
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge transports request, response, and streamed stdout beyond four MiB', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-large-')
+  const large = 'semantic-content:' + 'x'.repeat(5 * 1024 * 1024)
+  const helperPath = path.join(fixture.config.repoRoot, 'bridge-helper.cjs')
+  fs.writeFileSync(
+    helperPath,
+    [
+      "const fs = require('node:fs')",
+      'const args = process.argv.slice(2)',
+      "const requestPath = args[args.indexOf('--request') + 1]",
+      "const responsePath = args[args.indexOf('--response') + 1]",
+      'if (fs.statSync(requestPath).size <= 4 * 1024 * 1024) process.exit(2)',
+      "const large = 'semantic-content:' + 'x'.repeat(5 * 1024 * 1024)",
+      `const envelope = ${JSON.stringify(ownerEnvelope({}))}`,
+      "envelope.data = { status: 'completed', result: { content: large } }",
+      "fs.writeFileSync(responsePath, JSON.stringify(envelope), { encoding: 'utf8', flag: 'wx', mode: 0o600 })",
+      "process.stdout.write('o'.repeat(5 * 1024 * 1024))",
+      "process.stderr.write('e'.repeat(5 * 1024 * 1024))",
+    ].join('\n'),
+  )
+  const bridge = new PythonMissionBridge({
+    ...fixture.config,
+    pythonPath: process.execPath,
+    missionScriptPath: helperPath,
+  })
+
+  const result = await bridge.executeSemanticOperation(
+    { operation: 'retrieve', input: { query: large } },
+    { role: 'predecessor', rootThreadId: 'thread.root' },
+  )
+
+  assert.equal((result.result as Record<string, unknown>).content, large)
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge explicit cancellation terminates and drains every outstanding owner process', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-cancel-')
+  let started!: () => void
+  const didStart = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, _args, options) => {
+    started()
+    await new Promise<void>((resolve) => {
+      options.signal.addEventListener('abort', () => resolve(), { once: true })
+    })
+    return { exitCode: 1, stdout: '', stderr: '' }
+  })
+
+  const pending = bridge.reconstruct('host')
+  const rejected = assert.rejects(pending, MissionBridgeCancelledError)
+  await didStart
+  await bridge.cancelOutstanding('operator_stop')
+  await rejected
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
 })

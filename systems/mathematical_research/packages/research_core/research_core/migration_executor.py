@@ -51,6 +51,7 @@ from .workspace_schema import (
     _applied_migrations,
     _apply_offline_migration_plan,
     _connect_workspace,
+    _has_sealed_compatible_busy_retry_profile,
     connection_profile,
     _expected_schema_object_digest_for_version,
     _offline_migration_capability,
@@ -355,7 +356,7 @@ def _logical_database_digest(connection: sqlite3.Connection) -> str:
 
 def _read_only_logical_digest(database: Path) -> str:
     uri = f"{database.resolve().as_uri()}?mode=ro"
-    connection = sqlite3.connect(uri, uri=True, isolation_level=None)
+    connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0)
     try:
         connection.row_factory = sqlite3.Row
         return _logical_database_digest(connection)
@@ -859,7 +860,7 @@ def _verify_target_schema(
             not profile.foreign_keys
             or profile.journal_mode != "delete"
             or profile.synchronous != 2
-            or profile.busy_timeout_ms <= 0
+            or not _has_sealed_compatible_busy_retry_profile(profile)
             or profile.trusted_schema
         ):
             raise WorkspaceSchemaError(

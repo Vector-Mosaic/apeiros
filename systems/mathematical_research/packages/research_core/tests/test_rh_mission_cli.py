@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -99,6 +100,7 @@ class RhMissionCliTests(unittest.TestCase):
     ) -> tuple[int, dict[str, object]]:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "bridge.json"
+            response_path = Path(temporary) / "bridge-response.json"
             path.write_text(json.dumps(request), encoding="utf-8")
             with patch.object(TOOL.MissionInterface, "open", return_value=facade):
                 stream = io.StringIO()
@@ -114,11 +116,15 @@ class RhMissionCliTests(unittest.TestCase):
                             mission_id,
                             "--request",
                             str(path.resolve()),
+                            "--response",
+                            str(response_path.resolve()),
                             "--format",
                             "json",
                         ]
                     )
-        return exit_code, json.loads(stream.getvalue())
+            result = json.loads(response_path.read_text(encoding="utf-8"))
+            self.assertEqual(stream.getvalue(), "")
+        return exit_code, result
 
     def test_safe_handshake_exposes_only_canonical_semantic_operations(self) -> None:
         no_arg = self._run()
@@ -678,6 +684,145 @@ class RhMissionCliTests(unittest.TestCase):
                 ("failed", context),
             ],
         )
+
+    def test_host_bridge_transports_large_semantic_input_and_owner_result(self) -> None:
+        epoch, epoch_handle = _epoch_projection()
+        large_text = "mathematical-content:" + ("x" * (5 * 1024 * 1024))
+        captured: list[object] = []
+
+        class Facade:
+            @staticmethod
+            def current_epoch() -> dict[str, object]:
+                return epoch
+
+            @staticmethod
+            def capture_native_material_observation(value: object) -> dict[str, object]:
+                captured.append(value)
+                return {"status": "captured"}
+
+            @staticmethod
+            def reconstruct() -> dict[str, object]:
+                return {"ordinary_large_read": large_text, "canonical_effect": "none"}
+
+        observation = {
+            "observationId": "observation.large",
+            "materialKind": "output",
+            "content": large_text,
+            "rootThreadId": "thread.root",
+            "childThreadId": "thread.child.large",
+        }
+        binding = {
+            "role": "predecessor",
+            "rootThreadId": "thread.root",
+            "executiveEpochId": epoch_handle,
+        }
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "capture_native_material_observation",
+                {"observation": observation, "binding": binding},
+            ),
+            Facade(),
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(captured, [observation])
+
+        exit_code, result = self._run_bridge(
+            _bridge_request("reconstruct", {"role": "host"}),
+            Facade(),
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"]["ordinary_large_read"], large_text)
+
+    def test_host_bridge_replays_complete_owner_operation_past_old_busy_deadline(
+        self,
+    ) -> None:
+        request = _bridge_request("reconstruct", {"role": "host"})
+        busy_attempts = int(5 / TOOL._SQLITE_BUSY_RETRY_CADENCE_SECONDS) + 1
+        busy = sqlite3.OperationalError("database is busy")
+        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        busy.sqlite_errorname = "SQLITE_BUSY"
+        facade = SimpleNamespace(reconstruct=lambda: {"state": "reconstructed"})
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "bridge.json"
+            path.write_text(json.dumps(request), encoding="utf-8")
+            arguments = SimpleNamespace(request=str(path.resolve()))
+            options = {
+                "workspace_root": "C:\\rh-mission\\workspace",
+                "project_id": "project.rh",
+                "mission_id": "mission.1",
+            }
+            with (
+                patch.object(
+                    TOOL.MissionInterface,
+                    "open",
+                    side_effect=([busy] * busy_attempts) + [facade],
+                ) as opened,
+                patch.object(TOOL, "_wait_before_sqlite_busy_replay") as waited,
+            ):
+                result = TOOL._run_host_bridge(arguments, options)
+        self.assertEqual(result, {"state": "reconstructed"})
+        self.assertEqual(opened.call_count, busy_attempts + 1)
+        self.assertEqual(waited.call_count, busy_attempts)
+
+    def test_host_bridge_replays_extended_sqlite_busy_codes(self) -> None:
+        request = _bridge_request("reconstruct", {"role": "host"})
+        for error_code in (sqlite3.SQLITE_BUSY_RECOVERY, sqlite3.SQLITE_BUSY_SNAPSHOT):
+            with self.subTest(error_code=error_code):
+                busy = sqlite3.OperationalError("database is busy")
+                busy.sqlite_errorcode = error_code
+                busy.sqlite_errorname = "SQLITE_BUSY_EXTENDED"
+                facade = SimpleNamespace(
+                    reconstruct=lambda: {"state": "reconstructed"}
+                )
+                with tempfile.TemporaryDirectory() as temporary:
+                    path = Path(temporary) / "bridge.json"
+                    path.write_text(json.dumps(request), encoding="utf-8")
+                    arguments = SimpleNamespace(request=str(path.resolve()))
+                    options = {
+                        "workspace_root": "C:\\rh-mission\\workspace",
+                        "project_id": "project.rh",
+                        "mission_id": "mission.1",
+                    }
+                    with (
+                        patch.object(
+                            TOOL.MissionInterface,
+                            "open",
+                            side_effect=[busy, facade],
+                        ) as opened,
+                        patch.object(
+                            TOOL, "_wait_before_sqlite_busy_replay"
+                        ) as waited,
+                    ):
+                        result = TOOL._run_host_bridge(arguments, options)
+                self.assertEqual(result, {"state": "reconstructed"})
+                self.assertEqual(opened.call_count, 2)
+                waited.assert_called_once_with()
+
+    def test_host_bridge_does_not_retry_sqlite_locked(self) -> None:
+        request = _bridge_request("reconstruct", {"role": "host"})
+        locked = sqlite3.OperationalError("database table is locked")
+        locked.sqlite_errorcode = sqlite3.SQLITE_LOCKED
+        locked.sqlite_errorname = "SQLITE_LOCKED"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "bridge.json"
+            path.write_text(json.dumps(request), encoding="utf-8")
+            arguments = SimpleNamespace(request=str(path.resolve()))
+            options = {
+                "workspace_root": "C:\\rh-mission\\workspace",
+                "project_id": "project.rh",
+                "mission_id": "mission.1",
+            }
+            with (
+                patch.object(TOOL.MissionInterface, "open", side_effect=locked) as opened,
+                patch.object(TOOL, "_wait_before_sqlite_busy_replay") as waited,
+                self.assertRaises(sqlite3.OperationalError) as raised,
+            ):
+                TOOL._run_host_bridge(arguments, options)
+        self.assertIs(raised.exception, locked)
+        opened.assert_called_once_with(
+            "C:\\rh-mission\\workspace", "project.rh", "mission.1"
+        )
+        waited.assert_not_called()
 
     def test_host_bridge_rejects_shape_identity_and_epoch_mismatches(self) -> None:
         epoch, _handle = _epoch_projection()

@@ -26,6 +26,7 @@ from research_core.json_support import (  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
     commit_executive_epoch,
     prepare_executive_epoch_record,
+    read_current_executive_epoch_authority,
 )
 from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
@@ -113,8 +114,6 @@ class MissionInterfaceTests(unittest.TestCase):
     @staticmethod
     def _limits() -> dict[str, object]:
         return {
-            "formal_attempt_limit": 0,
-            "remote_compute_job_limit": 0,
             "allowed_network_scopes": [],
             "allowed_filesystem_scopes": ["disposable_workspace"],
             "allowed_effects": ["noncanonical_research_state"],
@@ -261,15 +260,12 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertEqual(before, after)
         self.assertEqual(projection["mission"]["mission_id"], "mission.1")
         self.assertEqual(projection["authorization"]["mode"], "restrictive_descendant")
-        self.assertTrue(projection["authorization_runtime"]["valid_now"])
-        self.assertEqual(
-            projection["authorization_runtime"]["chain_authorization_ids"],
-            ["auth.child.2", "auth.root.1"],
-        )
-        self.assertEqual(
-            projection["authorization_runtime"]["effective_authorization_id"],
-            status["authorization_runtime"]["effective_authorization_id"],
-        )
+        self.assertNotIn("allowed_tools", projection["authorization"])
+        self.assertNotIn("allowed_network_scopes", projection["authorization"])
+        self.assertNotIn("resource_ceilings", projection["authorization"])
+        self.assertNotIn("expires_at", projection["authorization"])
+        self.assertNotIn("authorization_runtime", projection)
+        self.assertNotIn("authorization_runtime", status)
         self.assertEqual(projection["canonical_effect"], "none")
         self.assertEqual(status["store_integrity"]["status"], "verified")
         self.assertEqual(
@@ -281,69 +277,49 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertNotIn("_sha256", projection_text)
         self.assertNotIn("_digest", projection_text)
 
-    def test_live_authorization_boundary_is_host_clocked_and_reads_remain_available(self) -> None:
-        expiry = datetime(2026, 12, 1, tzinfo=timezone.utc)
-        before_expiry = self._interface_at(expiry - timedelta(microseconds=1))
-        before = before_expiry.mission_projection()["authorization_runtime"]
-        self.assertTrue(before["valid_now"])
-        self.assertEqual(before["expired_authorization_ids"], [])
-        self.assertEqual(before["earliest_expires_at"], "2026-12-01T00:00:00.000000Z")
-
+    def test_legacy_authorization_runtime_is_not_projected_at_any_host_clock(self) -> None:
         metadata_before = dict(self.store.read_metadata())
-        at_expiry = self._interface_at(expiry)
-        projection = at_expiry.mission_projection()
-        status = at_expiry.status()
-        self.assertFalse(projection["authorization_runtime"]["valid_now"])
-        self.assertEqual(
-            projection["authorization_runtime"]["expired_authorization_ids"],
-            ["auth.child.2"],
-        )
-        self.assertEqual(
-            projection["authorization_runtime"]["evaluated_at"],
-            "2026-12-01T00:00:00.000000Z",
-        )
-        self.assertFalse(status["authorization_runtime"]["valid_now"])
-        self.assertEqual(at_expiry.current_epoch()["state"], "not_opened")
-        self.assertEqual(
-            at_expiry.reconstruct()["mission"]["payload"]["mission_id"],
-            "mission.1",
-        )
+        for instant in (
+            datetime(2026, 12, 1, tzinfo=timezone.utc) - timedelta(microseconds=1),
+            datetime(2026, 12, 1, tzinfo=timezone.utc),
+            datetime(2027, 1, 1, tzinfo=timezone.utc),
+        ):
+            with self.subTest(instant=instant.isoformat()):
+                interface = self._interface_at(instant)
+                projection = interface.mission_projection()
+                status = interface.status()
+                reconstruction = interface.reconstruct()
+                for outward in (projection, status, reconstruction):
+                    text = canonical_json_bytes(outward).decode("utf-8")
+                    self.assertNotIn('"authorization_runtime"', text)
+                    self.assertNotIn('"expires_at"', text)
+                    self.assertNotIn('"resource_ceilings"', text)
+                self.assertEqual(interface.current_epoch()["state"], "not_opened")
+                self.assertEqual(
+                    reconstruction["mission"]["payload"]["mission_id"],
+                    "mission.1",
+                )
         self.assertEqual(metadata_before, dict(self.store.read_metadata()))
 
-    def test_writer_rechecks_host_expiry_immediately_before_epoch_open(self) -> None:
+    def test_native_goal_epoch_is_not_gated_by_legacy_authorization_expiry(self) -> None:
         expiry = datetime(2026, 12, 1, tzinfo=timezone.utc)
-        values = iter((expiry - timedelta(microseconds=1), expiry))
         interface = MissionInterface(
             store=self.store,
             cas=self.cas,
             expected_mission_id="mission.1",
-            _clock=lambda: next(values),
+            _clock=lambda: expiry,
         )
-        metadata_before = dict(self.store.read_metadata())
-        with self.assertRaises(MissionInterfaceError) as raised:
-            interface.open_executive_epoch_from_owner(
-                {
-                    "role": "predecessor",
-                    "openingDisposition": "initial",
-                    "rootThreadId": "thread.expiry.race",
-                    "objective": "Prove expiry cannot race epoch creation.",
-                    "workspaceRoot": str(self.store.paths.root),
-                }
-            )
-        self.assertEqual(raised.exception.code, "mission_authorization_expired")
-        self.assertEqual(interface.current_epoch()["state"], "not_opened")
-        self.assertEqual(metadata_before, dict(self.store.read_metadata()))
-
-    def test_authorization_runtime_traverses_and_expires_the_root_ancestor(self) -> None:
-        root_expiry = self._interface_at(
-            datetime(2027, 1, 1, tzinfo=timezone.utc)
-        ).status()["authorization_runtime"]
-        self.assertFalse(root_expiry["valid_now"])
-        self.assertEqual(
-            root_expiry["expired_authorization_ids"],
-            ["auth.child.2", "auth.root.1"],
+        opened = interface.open_executive_epoch_from_owner(
+            {
+                "role": "predecessor",
+                "openingDisposition": "initial",
+                "rootThreadId": "thread.expiry.compatibility",
+                "objective": "Continue useful native Goal research without a repository expiry.",
+                "workspaceRoot": str(self.store.paths.root),
+            }
         )
-        self.assertTrue(root_expiry["chain"][1]["expired"])
+        self.assertFalse(opened["replayed"])
+        self.assertEqual(interface.current_epoch()["state"], "open")
 
     def test_current_epoch_and_exact_evidence_read_reissue_from_store(self) -> None:
         self._open_epoch_directly()
@@ -455,10 +431,8 @@ class MissionInterfaceTests(unittest.TestCase):
         expired_result = expired.execute_semantic_operation(
             self._semantic_request(ORIENT, {})
         )
-        self.assertEqual(
-            expired_result["error"]["code"], "mission_authorization_expired"
-        )
-        self.assertEqual(expired_result["error"]["failure_scope"], "operation")
+        self.assertIsNone(expired_result["error"])
+        self.assertTrue(expired_result["result"]["panorama"])
 
     def test_orient_and_retrieve_project_only_readable_research_content(self) -> None:
         self._open_epoch_directly()
@@ -684,17 +658,49 @@ class MissionInterfaceTests(unittest.TestCase):
             "workspaceRoot": str(self.store.paths.root),
         }
         first = self.interface.open_executive_epoch_from_owner(binding)
+        authority = read_current_executive_epoch_authority(
+            self.store,
+            cas=self.cas,
+            mission_id="mission.1",
+        )
+        resource_limits = authority.entry.record.document["resource_limits"]
         self.assertNotIn(
             "token_budget",
-            self.interface.current_epoch()["entry"]["document"]["resource_limits"],
+            resource_limits,
         )
         self.assertNotIn(
             "elapsed_time_seconds",
-            self.interface.current_epoch()["entry"]["document"]["resource_limits"],
+            resource_limits,
         )
         self.assertNotIn(
             "native_subagent_concurrency",
-            self.interface.current_epoch()["entry"]["document"]["resource_limits"],
+            resource_limits,
+        )
+        self.assertNotIn(
+            "formal_attempt_limit",
+            resource_limits,
+        )
+        self.assertNotIn(
+            "remote_compute_job_limit",
+            resource_limits,
+        )
+        self.assertEqual(
+            resource_limits["allowed_network_scopes"],
+            ("public_internet",),
+        )
+        projection_authorization = self.interface.mission_projection()["authorization"]
+        self.assertNotIn("resource_ceilings", projection_authorization)
+        self.assertNotIn("expires_at", projection_authorization)
+        _authority, context_source = self.interface._semantic_authority_and_source()
+        self.assertNotIn(
+            "max_prompt_bytes", context_source.execution_policy.document
+        )
+        self.assertNotIn(
+            "max_prompt_units", context_source.execution_policy.document
+        )
+        self.assertEqual(
+            context_source.validation_policy.document["budget_behavior"],
+            "no_repository_ceiling",
         )
         commit_after_first = self.store.read_metadata()["current_project_commit"]
         replay = self.interface.open_executive_epoch_from_owner(binding)
@@ -853,6 +859,230 @@ class MissionInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(canonical_json_bytes(first), canonical_json_bytes(second))
         self.assertEqual(dict(self.store.read_metadata()), metadata_before)
+
+    def test_retained_dot6_workspace_continues_native_goal_after_legacy_expiry(
+        self,
+    ) -> None:
+        document = mission_runtime_bootstrap_document()
+        document["contexts"] = []
+        document["sessions"] = []
+        document["reservations"] = []
+        document["missions"][0]["unresolved_decision_bundle_ceiling"] = 16
+        for authorization in document["authorizations"]:
+            authorization["allowed_tools"] = ["rh_mission"]
+            authorization["allowed_network_scopes"] = ["none"]
+            self.assertTrue(authorization["resource_ceilings"])
+            self.assertIsNotNone(authorization["expires_at"])
+        validated = validate_mission_bundle(document)
+        self.assertTrue(validated.ok, validated.failure)
+        assert validated.value is not None
+
+        paths = WorkspacePaths.from_root(Path(self.temporary.name) / "retained-dot6")
+        store = WorkspaceStore.initialize_mission_runtime(
+            paths,
+            project_id="project.rh",
+            canonical_snapshot=self.canonical,
+            actor="retained-dot6-regression",
+        )
+        metadata = store.read_metadata()
+        lease = store.claim_writer(
+            owner=stable_principal_owner_binding(attest_current_principal()),
+            creation_basis="retained-dot6-regression",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+        )
+        metadata = store.read_metadata()
+        store.persist_mission_runtime_bundle(
+            validated.value,
+            lease=lease,
+            command_id="retained-dot6.bootstrap",
+            actor="retained-dot6-regression",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+        )
+        stored = store.read_mission_runtime_snapshot().mission_bundle.document
+        self.assertEqual(
+            stored["missions"][0]["unresolved_decision_bundle_ceiling"], 16
+        )
+        self.assertEqual(
+            stored["authorizations"][1]["allowed_tools"], ("rh_mission",)
+        )
+        self.assertEqual(
+            stored["authorizations"][1]["allowed_network_scopes"], ("none",)
+        )
+        self.assertTrue(stored["authorizations"][1]["resource_ceilings"])
+        self.assertEqual(
+            stored["authorizations"][1]["expires_at"],
+            "2026-12-01T00:00:00+00:00",
+        )
+
+        before_expiry = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        interface = MissionInterface(
+            store=store,
+            cas=EvidenceCAS(store.paths),
+            expected_mission_id="mission.1",
+            _clock=lambda: before_expiry,
+        )
+        predecessor_thread = "thread.retained-dot6.predecessor"
+        interface.open_executive_epoch_from_owner(
+            {
+                "role": "predecessor",
+                "openingDisposition": "initial",
+                "rootThreadId": predecessor_thread,
+                "objective": "Preserve one exact retained-.6 predecessor frontier.",
+                "workspaceRoot": str(store.paths.root),
+            }
+        )
+        checkpoint_response = interface.execute_semantic_operation(
+            self._semantic_request(
+                CHECKPOINT,
+                {
+                    "disposition": "continue",
+                    "frontier": "The retained-.6 predecessor frontier remains useful.",
+                    "strategy": "Preserve the exact frontier for a fresh successor.",
+                    "selected_evidence": [],
+                    "open_questions": ["What should the fresh successor test next?"],
+                    "next_reassessment": "At fresh-successor reconstruction.",
+                },
+            )
+        )
+        self.assertEqual(
+            checkpoint_response["status"], "completed", checkpoint_response
+        )
+        checkpoint_id = checkpoint_response["result"]["record_id"]
+
+        failed_thread = "thread.retained-dot6.successor.failed"
+        failed_opened = interface.open_executive_epoch_from_owner(
+            {
+                "role": "fresh_successor",
+                "openingDisposition": "undecided",
+                "rootThreadId": failed_thread,
+                "objective": "Independently reassess the retained-.6 frontier.",
+                "workspaceRoot": str(store.paths.root),
+            }
+        )
+        self.assertEqual(failed_opened["opening_disposition"], "undecided")
+        interface.record_failed_executive_epoch_from_owner(
+            {"reason": "budgetLimited"}
+        )
+
+        reopened_store = WorkspaceStore.open(
+            store.paths,
+            expected_project_id="project.rh",
+        )
+        reopened_cas = EvidenceCAS(reopened_store.paths)
+        reopened_bundle = (
+            reopened_store.read_mission_runtime_snapshot().mission_bundle.document
+        )
+        self.assertEqual(
+            reopened_bundle["missions"][0]["unresolved_decision_bundle_ceiling"],
+            16,
+        )
+        self.assertTrue(reopened_bundle["authorizations"][1]["resource_ceilings"])
+        after_expiry = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        reopened = MissionInterface(
+            store=reopened_store,
+            cas=reopened_cas,
+            expected_mission_id="mission.1",
+            _clock=lambda: after_expiry,
+        )
+        reconstruction = reopened.reconstruct()
+        self.assertEqual(
+            reconstruction["current_checkpoint"]["reference"]["id"], checkpoint_id
+        )
+        self.assertEqual(
+            reconstruction["failed_epoch_interval"]["document"]["failure_reason"],
+            "budgetLimited",
+        )
+        for outward in (
+            reconstruction,
+            reopened.mission_projection(),
+            reopened.status(),
+        ):
+            text = canonical_json_bytes(outward).decode("utf-8")
+            for legacy_field in (
+                "authorization_runtime",
+                "allowed_tools",
+                "allowed_network_scopes",
+                "resource_ceilings",
+                "expires_at",
+                "unresolved_decision_bundle_ceiling",
+                "token_budget",
+                "elapsed_time_seconds",
+                "native_subagent_concurrency",
+                "formal_attempt_limit",
+                "remote_compute_job_limit",
+            ):
+                self.assertNotIn(f'"{legacy_field}"', text)
+
+        successor_thread = "thread.retained-dot6.successor.recovered"
+        self.assertNotEqual(successor_thread, failed_thread)
+        opened = reopened.open_executive_epoch_from_owner(
+            {
+                "role": "fresh_successor",
+                "openingDisposition": "undecided",
+                "rootThreadId": successor_thread,
+                "objective": (
+                    "Continue the retained frontier without legacy Goal quotas."
+                ),
+                "workspaceRoot": str(reopened_store.paths.root),
+            }
+        )
+        self.assertEqual(opened["opening_disposition"], "undecided")
+        current = reopened.current_epoch()
+        self.assertEqual(current["state"], "open")
+        current_authority = read_current_executive_epoch_authority(
+            reopened_store,
+            cas=reopened_cas,
+            mission_id="mission.1",
+        )
+        current_document = current_authority.entry.record.document
+        self.assertEqual(current_document["schema_version"], 4)
+        self.assertEqual(
+            set(current_document["resource_limits"]),
+            {
+                "allowed_network_scopes",
+                "allowed_filesystem_scopes",
+                "allowed_effects",
+            },
+        )
+        self.assertEqual(
+            current_document["resource_limits"]["allowed_network_scopes"],
+            ("public_internet",),
+        )
+        self.assertEqual(
+            current_document["resource_limits"]["allowed_filesystem_scopes"],
+            (str(reopened_store.paths.root),),
+        )
+        self.assertEqual(
+            current_document["resource_limits"]["allowed_effects"],
+            ("noncanonical_mission_state", "noncanonical_evidence"),
+        )
+        final_checkpoint = reopened.execute_semantic_operation(
+            self._semantic_request(
+                CHECKPOINT,
+                {
+                    "disposition": "continue",
+                    "frontier": (
+                        "The post-expiry successor preserved and advanced the frontier."
+                    ),
+                    "strategy": "Continue from the useful retained checkpoint.",
+                    "selected_evidence": [],
+                    "open_questions": ["Which mathematical discriminator is next?"],
+                    "next_reassessment": "At the next semantic checkpoint.",
+                },
+            )
+        )
+        self.assertEqual(
+            final_checkpoint["status"], "completed", final_checkpoint
+        )
+        self.assertIsNone(final_checkpoint["error"])
 
     def test_lean_model_inputs_preserve_research_state_and_owner_continuity(
         self,

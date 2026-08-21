@@ -35,7 +35,7 @@ Owner-derived identity, state, time, digest, encoding, and custody facts remain
 mechanical support rather than model work or research evidence.
 
 The active runtime contract supplies the research objective and operational
-polling/owner-bridge transport settings. The Host selects the preferred
+polling settings. The Host selects the preferred
 Sol/Ultra launch configuration; the
 epoch does not prove or attest that configuration after launch. Owner-facing
 research records use simple ids and readable material.
@@ -50,15 +50,15 @@ Goal establishes neither mathematical value nor canonical authority by itself.
 ## Executive epoch procedure
 
 One logical coordinating Codex holds semantic executive authority at a time
-through a finite Executive Epoch. At opening, the epoch must:
+through one Executive Epoch. At opening, the epoch must:
 
 1. read the immutable Mission and non-goals, effective operational authority,
    an organized panorama of current canonical state, the Mission-wide semantic
    frontier, Strategy and serious alternatives, strongest Evidence and
    objections, branch/Candidate state, resources, holds, and predecessor
    checkpoint, with lossless access to exact underlying research material;
-2. state its bounded objective, explicit non-goals, resources, validation
-   criteria, and stopping conditions; and
+2. state its objective, explicit non-goals, validation criteria, and semantic
+   stopping conditions; and
 3. preserve canonical/public/provider-expansion/credential/destructive effects
    as disabled unless their separate owner boundary has explicitly changed.
 
@@ -82,10 +82,15 @@ Context/provenance references, resource posture, stopping conditions, and the
 next reassessment. A transcript dump or unsupported summary does not satisfy
 the checkpoint.
 
-One explicit Host process invocation may continue through finite checkpointed
-successor epochs and useful native workers. No token, elapsed-time, epoch-count,
-or repository worker-count quota ends the research; semantic stop, operator
-stop, provider usage exhaustion, or fatal failure closes the process.
+One explicit Host process invocation may continue through checkpointed
+successor epochs and useful native workers. No repository token, elapsed-time,
+epoch-count, worker-count, Session/Attempt, compute-time, output-size, Context-
+size, objective-length, tool-count, owner-operation, or App Server request
+ceiling ends the research; semantic stop, operator stop, provider usage
+exhaustion, or fatal failure closes the process. Public Internet retrieval and
+local computation are available without inherited credentials or access to
+protected/private destinations. Graceful stop waits for cancellation and owner-
+state reconciliation; force-stop is an explicit operator decision.
 
 The Mission Host may observe, transport, or persist that checkpoint
 mechanically, but only the executive authors its semantic content. If a Goal

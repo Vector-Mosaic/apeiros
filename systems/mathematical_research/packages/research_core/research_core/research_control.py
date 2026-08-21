@@ -75,7 +75,6 @@ _MISSION_KEYS = {
     "mission_id",
     "lifecycle",
     "effective",
-    "unresolved_decision_bundle_ceiling",
 }
 _STRATEGY_KEYS = {
     "strategy_id",
@@ -588,14 +587,11 @@ def _derive_mission_payload(source: Mapping[str, Any]) -> dict[str, Any]:
     )
     bundles = _derive_bundles(unresolved_by_session)
     occupancy = len(bundles)
-    ceiling = mission["unresolved_decision_bundle_ceiling"]
-    saturated = occupancy >= ceiling
 
     strategies, selected_ready_units = _derive_strategy_state(
         source["strategies"],
         mission_id=mission_id,
         mission_actionable=mission["lifecycle"] == "active" and mission["effective"],
-        saturated=saturated,
         requirement_by_id=requirement_by_id,
         satisfied_ids=satisfied_ids,
         ambiguity_reasons=ambiguity_reasons,
@@ -630,7 +626,6 @@ def _derive_mission_payload(source: Mapping[str, Any]) -> dict[str, Any]:
         sessions,
         strategies=source["strategies"],
         context_status_by_id=context_status_by_id,
-        saturated=saturated,
         requirement_by_id=requirement_by_id,
         satisfied_ids=satisfied_ids,
         global_activation_reasons=global_activation_reasons,
@@ -666,11 +661,6 @@ def _derive_mission_payload(source: Mapping[str, Any]) -> dict[str, Any]:
     zero_launch_reasons: list[str] = []
     if not launch_eligible:
         zero_launch_reasons = sorted(set(global_launch_reasons))
-        if saturated and any(
-            item["lifecycle"] == "planned" and item["bound_requirement_id"] is None
-            for item in sessions
-        ):
-            zero_launch_reasons.append("broad_generation_backpressure")
         zero_launch_reasons.append("no_launch_eligible_session")
         zero_launch_reasons = sorted(set(zero_launch_reasons))
 
@@ -686,9 +676,6 @@ def _derive_mission_payload(source: Mapping[str, Any]) -> dict[str, Any]:
             "lifecycle": mission["lifecycle"],
             "effective": mission["effective"],
             "unresolved_decision_bundle_occupancy": occupancy,
-            "unresolved_decision_bundle_ceiling": ceiling,
-            "ceiling_saturated": saturated,
-            "broad_generation_allowed": not saturated,
         },
         "strategies": strategies,
         "selected_ready_units": selected_ready_units,
@@ -791,7 +778,6 @@ def _derive_strategy_state(
     *,
     mission_id: str,
     mission_actionable: bool,
-    saturated: bool,
     requirement_by_id: Mapping[str, Mapping[str, Any]],
     satisfied_ids: set[str],
     ambiguity_reasons: set[str],
@@ -836,8 +822,6 @@ def _derive_strategy_state(
                 reasons.append("bound_requirement_satisfied")
             elif requirement is not None and not debt_eligible:
                 reasons.append("requirement_function_mismatch")
-            if saturated and not debt_eligible:
-                reasons.append("decision_bundle_ceiling_saturated")
             ready_payload = {
                 "ready_unit_ref": ready["ready_unit_ref"],
                 "digest_sha256": ready["digest_sha256"],
@@ -878,7 +862,6 @@ def _derive_session_eligibility(
     *,
     strategies: Sequence[Mapping[str, Any]],
     context_status_by_id: Mapping[str, str],
-    saturated: bool,
     requirement_by_id: Mapping[str, Mapping[str, Any]],
     satisfied_ids: set[str],
     global_activation_reasons: Sequence[str],
@@ -912,8 +895,6 @@ def _derive_session_eligibility(
             reasons.append("bound_requirement_satisfied")
         elif requirement is not None and not debt_eligible:
             reasons.append("requirement_function_mismatch")
-        if saturated and not debt_eligible:
-            reasons.append("decision_bundle_ceiling_saturated")
         if session["topology"] == SessionTopology.BRANCH_WORK.value:
             strategy = strategy_by_id.get(session["strategy_id"])
             if strategy is None:
@@ -1125,17 +1106,6 @@ def _validate_mission_source(source: Mapping[str, Any]) -> None:
     if mission["lifecycle"] not in _MISSION_LIFECYCLES:
         raise _error("research_control_source_invalid", "research_control_source.mission.lifecycle", "unsupported lifecycle")
     _boolean(mission["effective"], "research_control_source.mission.effective")
-    ceiling = _nonnegative_int(
-        mission["unresolved_decision_bundle_ceiling"],
-        "research_control_source.mission.unresolved_decision_bundle_ceiling",
-    )
-    if ceiling == 0:
-        raise _error(
-            "research_control_source_invalid",
-            "research_control_source.mission.unresolved_decision_bundle_ceiling",
-            "must be positive",
-        )
-
     strategies = _records(
         source["strategies"],
         location="research_control_source.strategies",

@@ -41,6 +41,8 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
           expectedModelProvider: config.expectedModelProvider,
           expectedModel: config.expectedModel,
           reasoningEffort: config.reasoningEffort,
+          appServerCwd: config.runtimeDir,
+          protectedRoot: config.codexHome,
           readOnlyRoots: [config.repoRoot],
         },
         dynamicToolHandler: callbacks.onDynamicToolCall,

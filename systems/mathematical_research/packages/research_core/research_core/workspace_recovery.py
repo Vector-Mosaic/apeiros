@@ -858,7 +858,11 @@ def _remove_tree(
 
 def _sqlite_integrity(path: Path) -> None:
     try:
-        connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+        connection = sqlite3.connect(
+            f"file:{path.as_posix()}?mode=ro",
+            uri=True,
+            timeout=0,
+        )
         try:
             result = connection.execute("PRAGMA integrity_check").fetchone()
             foreign_key_failures = connection.execute("PRAGMA foreign_key_check").fetchall()

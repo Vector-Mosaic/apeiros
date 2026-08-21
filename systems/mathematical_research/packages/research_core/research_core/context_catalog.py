@@ -523,8 +523,6 @@ class ContextExecutionPolicy:
             "staged_input_supported",
             "prompt_transport",
             "prompt_measurement_profile",
-            "max_prompt_bytes",
-            "max_prompt_units",
             "mission_authorization_sha256",
             "mathematical_effect",
         }
@@ -535,6 +533,8 @@ class ContextExecutionPolicy:
         provider_keys = {
             "model_profile",
             "reasoning_effort",
+            "max_prompt_bytes",
+            "max_prompt_units",
             "qualification_receipt_sha256",
             "provider_input_capability_sha256",
         }
@@ -593,9 +593,13 @@ class ContextExecutionPolicy:
         ):
             if not isinstance(self.document[field_name], bool):
                 raise ValueError(f"{field_name} must be boolean")
-        _require_nonnegative_int(self.document["max_prompt_bytes"], "max_prompt_bytes")
-        _require_nonnegative_int(self.document["max_prompt_units"], "max_prompt_units")
         if not is_native_codex:
+            _require_nonnegative_int(
+                self.document["max_prompt_bytes"], "max_prompt_bytes"
+            )
+            _require_nonnegative_int(
+                self.document["max_prompt_units"], "max_prompt_units"
+            )
             qualification = self.document["qualification_receipt_sha256"]
             if qualification is not None:
                 _require_sha256(qualification, "qualification_receipt_sha256")
@@ -643,7 +647,7 @@ class ContextSelectionValidationPolicy:
             raise ValueError("Context policy must be issued by the Context owner")
         if self.digest_sha256 != _sha256(self.document):
             raise ValueError("Context policy digest is stale")
-        expected_keys = {
+        base_keys = {
             "schema_version",
             "kind",
             "policy_name",
@@ -653,12 +657,20 @@ class ContextSelectionValidationPolicy:
             "source_kind",
             "owner_snapshot_sha256",
             "execution_policy_sha256",
+            "mathematical_effect",
+        }
+        limit_keys = {
             "max_utf8_bytes",
             "max_selected_references",
             "max_attachment_count",
             "max_attachment_bytes",
-            "mathematical_effect",
         }
+        budget_behavior = self.document.get("budget_behavior")
+        expected_keys = (
+            base_keys
+            if budget_behavior == "no_repository_ceiling"
+            else base_keys | limit_keys
+        )
         if set(self.document) != expected_keys:
             raise ValueError("Context selection policy has the wrong closed shape")
         if (
@@ -671,8 +683,11 @@ class ContextSelectionValidationPolicy:
             != "executive_authored_every_catalog_member_exactly_once"
             or self.document["universal_control_rule"]
             != "require_exact_inclusion_or_block"
-            or self.document["budget_behavior"]
-            != "block_without_ranking_trimming_or_truncation"
+            or budget_behavior
+            not in {
+                "block_without_ranking_trimming_or_truncation",
+                "no_repository_ceiling",
+            }
             or self.document["mathematical_effect"] != "none"
         ):
             raise ValueError("Context selection policy semantics are invalid")
@@ -686,10 +701,11 @@ class ContextSelectionValidationPolicy:
             self.document["execution_policy_sha256"],
             "execution_policy_sha256",
         )
-        for field_name in ("max_utf8_bytes", "max_selected_references"):
-            _require_positive_int(self.document[field_name], field_name)
-        for field_name in ("max_attachment_count", "max_attachment_bytes"):
-            _require_nonnegative_int(self.document[field_name], field_name)
+        if budget_behavior != "no_repository_ceiling":
+            for field_name in ("max_utf8_bytes", "max_selected_references"):
+                _require_positive_int(self.document[field_name], field_name)
+            for field_name in ("max_attachment_count", "max_attachment_bytes"):
+                _require_nonnegative_int(self.document[field_name], field_name)
         if not hmac.compare_digest(
             self._issuer_seal,
             _seal("context_policy", self._seal_material()),
@@ -1553,11 +1569,6 @@ def _issue_store_native_context_execution_policy(
     if type(authority) is not ExecutiveEpochAuthority:
         raise TypeError("native Context policy requires ExecutiveEpochAuthority")
     authority.verify_issued()
-    ceilings = mission_authorization["resource_ceilings"]
-    max_prompt_bytes = min(
-        8 * 1024 * 1024,
-        int(ceilings["context_utf8_bytes"]),
-    )
     return _issue_execution_policy(
         {
             "schema_version": CONTEXT_EXECUTION_POLICY_SCHEMA_VERSION,
@@ -1578,8 +1589,6 @@ def _issue_store_native_context_execution_policy(
             "staged_input_supported": True,
             "prompt_transport": "native_subagent_context",
             "prompt_measurement_profile": "utf8_bytes_v1",
-            "max_prompt_bytes": max_prompt_bytes,
-            "max_prompt_units": max_prompt_bytes,
             "mission_authorization_sha256": _sha256(mission_authorization),
             "mathematical_effect": "none",
         }
@@ -1816,10 +1825,14 @@ def _issue_source_snapshot(
             ),
             owner_snapshot_sha256=owner_snapshot_sha256,
             execution_policy_sha256=assignment.execution_policy.digest_sha256,
-            max_utf8_bytes=context_budget_ceilings["max_utf8_bytes"],
-            max_references=context_budget_ceilings["max_references"],
-            max_attachment_count=context_budget_ceilings["max_attachment_count"],
-            max_attachment_bytes=context_budget_ceilings["max_attachment_bytes"],
+            max_utf8_bytes=context_budget_ceilings.get("max_utf8_bytes"),
+            max_references=context_budget_ceilings.get("max_references"),
+            max_attachment_count=context_budget_ceilings.get(
+                "max_attachment_count"
+            ),
+            max_attachment_bytes=context_budget_ceilings.get(
+                "max_attachment_bytes"
+            ),
         )
     )
     material = {
@@ -2379,33 +2392,55 @@ def _selection_policy_document(
     source_kind: str,
     owner_snapshot_sha256: str,
     execution_policy_sha256: str,
-    max_utf8_bytes: int,
-    max_references: int,
-    max_attachment_count: int,
-    max_attachment_bytes: int,
+    max_utf8_bytes: int | None,
+    max_references: int | None,
+    max_attachment_count: int | None,
+    max_attachment_bytes: int | None,
 ) -> Mapping[str, Any]:
-    return {
+    limits = (
+        max_utf8_bytes,
+        max_references,
+        max_attachment_count,
+        max_attachment_bytes,
+    )
+    if any(value is None for value in limits) and not all(
+        value is None for value in limits
+    ):
+        raise ValueError("Context selection limits must be all present or all absent")
+    document = {
         "schema_version": CONTEXT_SELECTION_POLICY_VERSION,
         "kind": "research_context_selection_validation_policy",
         "policy_name": EXECUTIVE_AUTHORED_PARTITION_POLICY_NAME,
         "partition_rule": "executive_authored_every_catalog_member_exactly_once",
         "universal_control_rule": "require_exact_inclusion_or_block",
-        "budget_behavior": "block_without_ranking_trimming_or_truncation",
+        "budget_behavior": (
+            "no_repository_ceiling"
+            if max_utf8_bytes is None
+            else "block_without_ranking_trimming_or_truncation"
+        ),
         "source_kind": source_kind,
         "owner_snapshot_sha256": owner_snapshot_sha256,
         "execution_policy_sha256": execution_policy_sha256,
-        "max_utf8_bytes": _require_positive_int(max_utf8_bytes, "max_utf8_bytes"),
-        "max_selected_references": _require_positive_int(
-            max_references, "max_references"
-        ),
-        "max_attachment_count": _require_nonnegative_int(
-            max_attachment_count, "max_attachment_count"
-        ),
-        "max_attachment_bytes": _require_nonnegative_int(
-            max_attachment_bytes, "max_attachment_bytes"
-        ),
         "mathematical_effect": "none",
     }
+    if max_utf8_bytes is not None:
+        document.update(
+            {
+                "max_utf8_bytes": _require_positive_int(
+                    max_utf8_bytes, "max_utf8_bytes"
+                ),
+                "max_selected_references": _require_positive_int(
+                    max_references, "max_references"
+                ),
+                "max_attachment_count": _require_nonnegative_int(
+                    max_attachment_count, "max_attachment_count"
+                ),
+                "max_attachment_bytes": _require_nonnegative_int(
+                    max_attachment_bytes, "max_attachment_bytes"
+                ),
+            }
+        )
+    return document
 
 
 def _issue_test_context_source_snapshot(
@@ -4111,7 +4146,11 @@ def issue_context_selection(
         required = _required_selection_keys(entries, assignment)
         if not required.issubset(included_set):
             raise ValueError("authored selection omits a universal control or dependency")
-        if len(included_rows) > int(policy.document["max_selected_references"]):
+        if (
+            "max_selected_references" in policy.document
+            and len(included_rows)
+            > int(policy.document["max_selected_references"])
+        ):
             return _failure(
                 "context_budget_exceeded",
                 "context_policy.max_selected_references",
@@ -4241,7 +4280,11 @@ def compose_authored_context(
         required_keys = _required_selection_keys(entries, assignment)
         if not required_keys.issubset(included_set):
             raise ValueError("sealed authored partition omits a required control")
-        if len(inclusions) > int(policy.document["max_selected_references"]):
+        if (
+            "max_selected_references" in policy.document
+            and len(inclusions)
+            > int(policy.document["max_selected_references"])
+        ):
             return _failure(
                 "context_budget_exceeded",
                 "context_policy.max_selected_references",
@@ -4250,13 +4293,19 @@ def compose_authored_context(
         attachments = _attachment_inventory(entries, included_set)
         attachment_count = len(attachments)
         attachment_bytes = sum(value[0] for value in attachments.values())
-        if attachment_count > int(policy.document["max_attachment_count"]):
+        if (
+            "max_attachment_count" in policy.document
+            and attachment_count > int(policy.document["max_attachment_count"])
+        ):
             return _failure(
                 "context_budget_exceeded",
                 "context_policy.max_attachment_count",
                 "selected attachments exceed the count budget; nothing was omitted",
             )
-        if attachment_bytes > int(policy.document["max_attachment_bytes"]):
+        if (
+            "max_attachment_bytes" in policy.document
+            and attachment_bytes > int(policy.document["max_attachment_bytes"])
+        ):
             return _failure(
                 "context_budget_exceeded",
                 "context_policy.max_attachment_bytes",
@@ -4391,14 +4440,22 @@ def compose_authored_context(
                     ),
                 )
             ],
-            "budgets": {
-                "max_utf8_bytes": policy.document["max_utf8_bytes"],
-                "max_selected_references": policy.document[
-                    "max_selected_references"
-                ],
-                "max_attachment_count": policy.document["max_attachment_count"],
-                "max_attachment_bytes": policy.document["max_attachment_bytes"],
-            },
+            "budgets": (
+                {
+                    "max_utf8_bytes": policy.document["max_utf8_bytes"],
+                    "max_selected_references": policy.document[
+                        "max_selected_references"
+                    ],
+                    "max_attachment_count": policy.document[
+                        "max_attachment_count"
+                    ],
+                    "max_attachment_bytes": policy.document[
+                        "max_attachment_bytes"
+                    ],
+                }
+                if "max_utf8_bytes" in policy.document
+                else {}
+            ),
             "canonical_effect": "none",
             "mathematical_effect": "none",
         }

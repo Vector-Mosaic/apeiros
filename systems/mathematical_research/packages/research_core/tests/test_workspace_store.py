@@ -92,6 +92,8 @@ from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.research_projections import project_autonomous_context  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_schema import (  # noqa: E402
+    ACTIVE_BUSY_RETRY_POLICY,
+    LEGACY_BOUNDED_BUSY_RETRY_POLICY,
     REQUIRED_TABLES,
     IdentityKind,
     RevisionRef,
@@ -1473,7 +1475,11 @@ class WorkspaceStoreTests(unittest.TestCase):
             self.assertTrue(verification.connection_profile.foreign_keys)
             self.assertEqual(verification.connection_profile.journal_mode, "wal")
             self.assertEqual(verification.connection_profile.synchronous, 2)
-            self.assertGreater(verification.connection_profile.busy_timeout_ms, 0)
+            self.assertEqual(verification.connection_profile.busy_timeout_ms, 0)
+            self.assertEqual(
+                verification.connection_profile.busy_retry_policy,
+                ACTIVE_BUSY_RETRY_POLICY,
+            )
             self.assertFalse(verification.connection_profile.trusted_schema)
             with self.assertRaises(sqlite3.OperationalError):
                 connection.execute("CREATE TABLE forbidden_public_mutation(value TEXT)")
@@ -1483,6 +1489,26 @@ class WorkspaceStoreTests(unittest.TestCase):
         self.assertEqual(metadata["current_project_commit"], 0)
         self.assertEqual(metadata["lifecycle"], "offline")
         self.assertNotIn(str(self.paths.root), metadata["canonical_authority_json"])
+
+    def test_sealed_snapshot_keeps_legacy_bounded_connection_compatibility(
+        self,
+    ) -> None:
+        target = Path(self.temporary.name) / "legacy-profile-backup.sqlite3"
+        self.store.export_verified_backup(target)
+        connection = sqlite3.connect(target, isolation_level=None)
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA trusted_schema = OFF")
+            connection.execute("PRAGMA synchronous = FULL")
+            verification = verify_schema(connection, allow_sealed_delete=True)
+        finally:
+            connection.close()
+        self.assertGreater(verification.connection_profile.busy_timeout_ms, 0)
+        self.assertEqual(
+            verification.connection_profile.busy_retry_policy,
+            LEGACY_BOUNDED_BUSY_RETRY_POLICY,
+        )
 
     def test_typed_ids_revisions_and_payloads_are_closed_and_deterministic(self) -> None:
         first = canonical_payload({"b": [2, 1], "a": {"x": True}})
@@ -2515,8 +2541,6 @@ class WorkspaceStoreTests(unittest.TestCase):
             objective="Test atomic reservation-ceiling enforcement.",
             non_goals=("Do not produce mathematical conclusions.",),
             resource_limits={
-                "formal_attempt_limit": 2,
-                "remote_compute_job_limit": 0,
                 "allowed_network_scopes": [],
                 "allowed_filesystem_scopes": ["disposable_workspace"],
                 "allowed_effects": ["noncanonical_research_state"],
@@ -2611,7 +2635,17 @@ class WorkspaceStoreTests(unittest.TestCase):
         def submit(item):
             certificate, kwargs = item
             barrier.wait(timeout=5)
-            return real_apply(certificate, **kwargs)
+            while True:
+                try:
+                    return real_apply(certificate, **kwargs)
+                except sqlite3.OperationalError as exc:
+                    error_code = getattr(exc, "sqlite_errorcode", None)
+                    if (
+                        not isinstance(error_code, int)
+                        or error_code & 0xFF != sqlite3.SQLITE_BUSY
+                    ):
+                        raise
+                    threading.Event().wait(0.001)
 
         outcomes = []
         failures = []

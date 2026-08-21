@@ -248,9 +248,22 @@ The replacement route uses Mission schema v6. An effective Mission has
 `authority_source_ref`, and one of `owner_root`, `system_root`,
 `owner_expansion`, `system_expansion`, or
 `restrictive_descendant`. Owner-root or system-root authority establishes or
-expands the cost/effects envelope. A restrictive descendant may narrow but
+expands the action/effects envelope. An empty `resource_ceilings` map means no
+repository quota; a restrictive descendant may narrow but
 cannot restore rights. Autonomous Strategy may make ordinary mathematical
 decisions inside the effective envelope.
+
+That generic authorization remains the authority for generic Session/Attempt
+work. The native Codex Goal is a different execution topology governed by the
+Host/Core filesystem, network, effect, lifecycle, and operator boundaries.
+Accordingly, retained `.6` Session/Attempt ceilings, expiry, tool/network
+scope, and unresolved-bundle-ceiling fields are inert historical metadata for
+native Goal work. Current seeds use `rh_mission`, `shell`, and `web_search`,
+`public_internet`, empty `resource_ceilings`, and a null `expires_at`; they omit
+the obsolete `unresolved_decision_bundle_ceiling` and other removed Goal
+quota/cap fields. The Goal projection does not expose the generic authorization
+runtime, and Research Control no longer applies unresolved-bundle-count
+backpressure.
 
 The generic Session-to-Attempt route is being integrated through versioned
 `research_session_execution_intent` and
@@ -273,7 +286,7 @@ interpret preserved worker output, record Strategy, checkpoint the frontier,
 and choose successor disposition. The owner derives storage identities and
 returns simple record ids; the model supplies mathematical meaning, strength,
 limitations, rationale, and next action. The active runtime contract contains
-the objective plus operational polling/owner-bridge transport settings, not
+the objective plus operational polling settings, not
 model attestations, receipt fields, or research quotas.
 OpenAI `gpt-5.6-sol` with reasoning effort `ultra` is selected when the Host
 launches Codex.
@@ -281,8 +294,10 @@ launches Codex.
 Native assignments and outputs are preserved in readable form before
 interpretation. Missing nickname metadata, task-path projection, notification
 order, event ordinal, workspace hash, or a per-thread attestation inventory
-does not invalidate otherwise attributable material. Output-custody loss,
-duplicate semantic mutation, filesystem/network escape, or an unauthorized effect still
+does not invalidate otherwise attributable material. Public research egress,
+provider-hosted web search, and local computation are available without
+credential inheritance; protected/private destinations remain denied. Output-
+custody loss, duplicate semantic mutation, filesystem/credential escape, or an unauthorized effect still
 fails the affected operation. One local invalid or stale material capture is
 reported and does not discard unrelated output or checkpoint work; a shared
 Store/CAS integrity failure stops the Host.
@@ -293,10 +308,13 @@ A fresh successor opens as undecided, receives that reconstruction without the
 predecessor transcript, and expresses `adopt`, `revise`, `redirect`, or `stop`
 through ordinary Strategy and checkpoint semantics. There is no separate
 disposition tool or first-call gate.
-One explicit Host process may continue through finite checkpointed successor
+One explicit Host process may continue through checkpointed successor
 epochs until semantic stop, operator stop, provider usage exhaustion, or fatal
-failure. No token, elapsed-time, epoch-count, or repository worker-count quota
-ends the research.
+failure. No repository token, elapsed-time, epoch-count, worker-count,
+Session/Attempt, compute-time, output-size, Context-size, objective-length,
+tool-count, owner-operation, or App Server request ceiling ends the research.
+Ordinary stop waits for cancellation and reconciliation without an automatic
+deadline; explicit force-stop is an operator containment decision.
 
 There is no separate provider-free Gate-A qualification prerequisite for
 ordinary noncanonical research. The retired Gate-A artifacts and Windows Host

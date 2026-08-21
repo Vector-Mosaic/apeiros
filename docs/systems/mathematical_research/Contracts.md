@@ -146,8 +146,9 @@ Mission schema v6 requires:
 - one authority mode from `owner_root`, `system_root`,
   `owner_expansion`, `system_expansion`, or
   `restrictive_descendant`;
-- finite objective, resource ceilings, expiry, providers, tools, network,
-  filesystem, interruption, and closeout fields; and
+- a nonempty objective, optional expiry, providers, tools, network, filesystem,
+  interruption, and closeout fields; optional resource ceilings, where an
+  empty map means no repository-defined quota; and
 - exact source and schema compatibility bindings.
 
 Owner-root and system-root authority may establish an envelope. Owner-expansion
@@ -229,14 +230,25 @@ successful canonical transaction may change mathematical truth.
 - reconstruct the current frontier for a fresh successor.
 
 The active RH runtime contract contains only the project identity, research
-objective, and operational polling/owner-bridge transport settings. Model/provider selection is Host launch
+objective, and operational polling settings. Model/provider selection is Host launch
 configuration, and the semantic operation projection comes from the owner;
 neither is copied into the runtime contract as an attestation schema.
-The runtime does not assign token, elapsed-time, epoch-count, or native-worker-
-count quotas to an Executive Epoch; token and time use are observational and do
-not terminate research. Local shell/code computation is allowed inside the
-private Goal workspace while repository writes, inherited service environment,
-and network access remain unavailable.
+The runtime does not assign token, elapsed-time, epoch-count, native-worker-
+count, Session/Attempt, compute-time, output-size, Context-size, objective-
+length, tool-count, owner-operation, or App Server request ceilings to an
+Executive Epoch. Local shell/code computation and provider-hosted web search
+are allowed inside the private Goal workspace. Repository writes and inherited
+service credentials remain unavailable; public outbound traffic is allowed
+while inbound, private, link-local, and metadata access is denied. Large owner
+results use private file-backed paging rather than a fixed payload-size failure.
+The pinned Codex V2 implementation receives its largest representable thread
+capacity because that release has no unbounded sentinel; it does not preallocate
+workers, and the actual provider and host capacities remain external facts.
+Legacy `.6` generic Session/Attempt authorization fields remain readable for
+historical Store integrity but are not native-Goal capability or expiry gates;
+the lean owner projection omits them. The current Mission shape has no
+unresolved-decision-bundle ceiling, and Research Control never blocks work from
+the number of unresolved bundles.
 
 The owner derives database identities and record references internally and
 returns simple owner ids. Callers provide meaningful content and ordinary
@@ -246,8 +258,10 @@ assignments and outputs cross the boundary directly. No separate Gate-A
 software qualifier, bootstrap receipt, or qualification-specific launch
 profile sits between a valid Mission and its bounded noncanonical research.
 
-An explicit Host process may continue through finite checkpointed successor
-epochs without a count-based stop. A local invalid or stale material capture is
+An explicit Host process may continue through checkpointed successor epochs
+without a repository-defined research stop. Graceful stop waits for
+cancellation and owner-state reconciliation; force-stop is an explicit operator
+choice. A local invalid or stale material capture is
 reported without discarding unrelated work; a shared Store/CAS integrity
 failure remains fatal.
 
