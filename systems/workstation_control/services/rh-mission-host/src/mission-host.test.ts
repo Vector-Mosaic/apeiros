@@ -36,7 +36,6 @@ type EpochScenario =
   | Readonly<{ kind: 'semantic_stop'; terminalGoalStatus?: 'complete' | 'blocked' }>
   | Readonly<{ kind: 'blocked_without_checkpoint' }>
   | Readonly<{ kind: 'usage_limited' }>
-  | Readonly<{ kind: 'wall_clock_limited' }>
   | Readonly<{ kind: 'recovery'; stoppedStatus?: 'complete' | 'usageLimited' }>
 
 function freshState(config: MissionHostConfig): MissionHostState {
@@ -220,8 +219,6 @@ class ScriptedBoundary {
       threadId: this.threadId,
       turnId: `turn.${this.threadId}`,
       workspaceRoot: this.workspaceRoot,
-      wallClockMs: Number(this.request.wallClockMs),
-      deadlineAt: new Date(Date.now() + Number(this.request.wallClockMs)).toISOString(),
       instructionSources: [],
     }
   }
@@ -253,14 +250,6 @@ class ScriptedBoundary {
       this.scenario.kind === 'usage_limited' ||
       this.scenario.kind === 'blocked_without_checkpoint'
     ) {
-      return
-    }
-    if (this.scenario.kind === 'wall_clock_limited') {
-      await this.callbacks.onGoalTermination({
-        threadId: this.threadId,
-        reason: 'wall_clock_deadline',
-        containmentScope: 'goal_local',
-      } as any)
       return
     }
     if (this.scenario.kind === 'semantic_stop') {
@@ -330,9 +319,6 @@ class ScriptedBoundary {
   private observedGoalStatus(): string {
     if (this.scenario.kind === 'usage_limited') {
       return 'usageLimited'
-    }
-    if (this.scenario.kind === 'wall_clock_limited') {
-      return 'active'
     }
     if (this.scenario.kind === 'blocked_without_checkpoint') {
       return 'blocked'
@@ -434,8 +420,6 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     projectId: 'project.riemann_hypothesis',
     missionId: 'mission.example.rh.fixture6',
     objective: 'Select and advance the highest-value credible work toward RH.',
-    wallClockMs: 21_600_000,
-    maxConcurrentSubagents: 2,
     pollIntervalMs: 0,
     bridgeTimeoutMs: 120_000,
     permissionProfileId: 'rh_mission_host',
@@ -505,9 +489,13 @@ test('productive epoch preserves useful worker material without prescribing work
     assert.match(prompt, /natural terminal point/)
     assert.doesNotMatch(prompt, /first substantive|synthesize before|delegation, or wait cycle/i)
     assert.doesNotMatch(prompt, /exactly two|RH_ROLE|citation|attestation|receipt|token budget|token limit/i)
+    assert.doesNotMatch(prompt, /concurrency limit/i)
     assert.equal('tokenBudget' in harness.boundaryFactory.requests[0]!, false)
+    assert.equal('wallClockMs' in harness.boundaryFactory.requests[0]!, false)
     assert.equal('instructionHierarchy' in harness.boundaryFactory.requests[0]!, false)
     assert.equal('tokenBudget' in harness.bridge.opens[0]!, false)
+    assert.equal('wallClockMs' in harness.bridge.opens[0]!, false)
+    assert.equal('maxConcurrentSubagents' in harness.bridge.opens[0]!, false)
     assert.equal(harness.bridge.opens[1]?.openingDisposition, 'undecided')
     const successorRequest = harness.boundaryFactory.requests[1]!
     assert.deepEqual(
@@ -656,22 +644,6 @@ test('provider usage limit is a clean bounded halt with durable owner failure co
   }
 })
 
-test('wall-clock limit remains a clean bounded halt rather than a generic boundary failure', async () => {
-  const harness = await createHarness([{ kind: 'wall_clock_limited' }])
-  try {
-    const result = await createHost(harness).run()
-
-    assert.equal(result.status, 'wall_clock_limited')
-    assert.equal(result.completedEpochs, 0)
-    assert.equal(result.finalContinuity?.kind, 'failed_epoch')
-    assert.equal(result.finalContinuity?.failureReason, 'wallClockDeadline')
-    assert.deepEqual(harness.bridge.terminations.map(({ reason }) => reason), ['wall_clock_deadline'])
-    assert.deepEqual(harness.bridge.failures.map(({ reason }) => reason), ['wallClockDeadline'])
-  } finally {
-    await cleanup(harness)
-  }
-})
-
 test('crash recovery trusts matching owner checkpoint continuity and resumes with a fresh successor', async () => {
   const harness = await createHarness([{ kind: 'recovery' }, { kind: 'semantic_stop' }])
   try {
@@ -725,27 +697,29 @@ test('restart after a durable stop checkpoint starts no new Goal or owner epoch'
   }
 })
 
-test('legacy budget-limited failure continuity resumes as an undecided successor', async () => {
-  const harness = await createHarness([{ kind: 'semantic_stop' }])
-  try {
-    const continuity = harness.bridge.seedFailure('thread.legacy-budget', 'budgetLimited')
-    harness.store.state = {
-      ...freshState(harness.config),
-      continuity,
+test('legacy quota-limited failure continuity resumes as an undecided successor', async () => {
+  for (const failureReason of ['budgetLimited', 'wallClockDeadline']) {
+    const harness = await createHarness([{ kind: 'semantic_stop' }])
+    try {
+      const continuity = harness.bridge.seedFailure(`thread.legacy.${failureReason}`, failureReason)
+      harness.store.state = {
+        ...freshState(harness.config),
+        continuity,
+      }
+
+      const result = await createHost(harness).run()
+
+      assert.equal(result.status, 'stopped_semantically')
+      assert.equal(result.completedEpochs, 1)
+      assert.equal(harness.boundaryFactory.requests.length, 1)
+      assert.equal(harness.bridge.opens.length, 1)
+      assert.equal(harness.bridge.opens[0]?.role, 'fresh_successor')
+      assert.equal(harness.bridge.opens[0]?.openingDisposition, 'undecided')
+      assert.equal(result.finalContinuity?.kind, 'checkpoint')
+      assert.equal(result.finalContinuity?.disposition, 'stop')
+    } finally {
+      await cleanup(harness)
     }
-
-    const result = await createHost(harness).run()
-
-    assert.equal(result.status, 'stopped_semantically')
-    assert.equal(result.completedEpochs, 1)
-    assert.equal(harness.boundaryFactory.requests.length, 1)
-    assert.equal(harness.bridge.opens.length, 1)
-    assert.equal(harness.bridge.opens[0]?.role, 'fresh_successor')
-    assert.equal(harness.bridge.opens[0]?.openingDisposition, 'undecided')
-    assert.equal(result.finalContinuity?.kind, 'checkpoint')
-    assert.equal(result.finalContinuity?.disposition, 'stop')
-  } finally {
-    await cleanup(harness)
   }
 })
 

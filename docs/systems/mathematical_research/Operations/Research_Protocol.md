@@ -34,8 +34,9 @@ and Context judgment, interpret already preserved material, and checkpoint.
 Owner-derived identity, state, time, digest, encoding, and custody facts remain
 mechanical support rather than model work or research evidence.
 
-The active runtime contract supplies the research objective and resource
-limits. The Host selects the preferred Sol/Ultra launch configuration; the
+The active runtime contract supplies the research objective and operational
+polling/owner-bridge transport settings. The Host selects the preferred
+Sol/Ultra launch configuration; the
 epoch does not prove or attest that configuration after launch. Owner-facing
 research records use simple ids and readable material.
 
@@ -82,8 +83,9 @@ next reassessment. A transcript dump or unsupported summary does not satisfy
 the checkpoint.
 
 One explicit Host process invocation may continue through finite checkpointed
-successor epochs. No arbitrary epoch count ends the research; semantic stop,
-operator stop, retained resource watchdogs, or failure close the process.
+successor epochs and useful native workers. No token, elapsed-time, epoch-count,
+or repository worker-count quota ends the research; semantic stop, operator
+stop, provider usage exhaustion, or fatal failure closes the process.
 
 The Mission Host may observe, transport, or persist that checkpoint
 mechanically, but only the executive authors its semantic content. If a Goal

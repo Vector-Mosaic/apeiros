@@ -22,7 +22,6 @@ const ROOT_TURN_ID = 'root-turn'
 
 const GOAL_POLICY: GoalProcessConfig = {
   permissionProfileId: 'rh-mission-test',
-  maxConcurrentSubagents: 2,
   expectedModelProvider: 'openai',
   expectedModel: 'gpt-5.6-sol',
   reasoningEffort: 'ultra',
@@ -72,7 +71,6 @@ function request(overrides: Partial<BoundedGoalEpochRequest> = {}): BoundedGoalE
   return {
     objective: 'Advance one bounded mathematical research epoch.',
     developerInstructions: 'Do the bounded work and preserve useful output.',
-    wallClockMs: 60_000,
     dynamicTools: [],
     ...overrides,
   }
@@ -104,6 +102,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
   readonly activeTurns = new Map<string, string>()
   readonly failedMethods = new Set<string>()
   startResultOverrides: Record<string, unknown> = {}
+  threadListPageOverride: ((params: Record<string, unknown>) => unknown) | null = null
 
   constructor(options: CodexAppServerBoundaryOptions = {}) {
     super('codex', WORKSPACE, {
@@ -178,13 +177,28 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
       return { result: { cleared: true } }
     }
     if (method === 'thread/list') {
+      if (this.threadListPageOverride) {
+        return { result: this.threadListPageOverride(params) }
+      }
       const parentThreadId = String(params.parentThreadId ?? '')
+      const rows = this.childTree.get(parentThreadId) ?? []
+      let offset = 0
+      if (params.cursor !== undefined) {
+        const match = typeof params.cursor === 'string' ? /^offset:(\d+)$/.exec(params.cursor) : null
+        if (!match) {
+          throw new Error('invalid fake thread/list cursor')
+        }
+        offset = Number(match[1])
+      }
+      const limit = Number(params.limit ?? 100)
+      const end = Math.min(offset + limit, rows.length)
       return {
         result: {
-          data: (this.childTree.get(parentThreadId) ?? []).map((id) => ({
+          data: rows.slice(offset, end).map((id) => ({
             id,
             parentThreadId,
           })),
+          nextCursor: end < rows.length ? 'offset:' + end : null,
         },
       }
     }
@@ -215,9 +229,6 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
             model: 'gpt-5.6-sol',
             model_provider: 'openai',
             model_reasoning_effort: 'ultra',
-            features: {
-              multi_agent_v2: { max_concurrent_threads_per_session: 3 },
-            },
           },
         },
       }
@@ -320,7 +331,13 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /model_reasoning_effort="ultra"/)
   assert.match(joined, /network = \{ enabled = false \}/)
   assert.match(joined, /shell_environment_policy\.inherit="none"/)
-  assert.match(joined, /features\.multi_agent_v2\.max_concurrent_threads_per_session=3/)
+  assert.doesNotMatch(joined, /agents\.max_depth|max_concurrent_threads_per_session/)
+  assert.doesNotMatch(
+    joined,
+    /features\.(?:code_mode|code_mode_only|shell_tool|unified_exec)=false/,
+  )
+  assert.match(joined, /features\.shell_tool=true/)
+  assert.doesNotMatch(joined, /features\.(?:code_mode|code_mode_only|unified_exec)=/)
   assert.doesNotMatch(joined, /mcp_servers\./)
   assert.match(joined, /features\.goals=true/)
   assert.match(joined, /features\.multi_agent_v2=true/)
@@ -349,8 +366,15 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   assert.equal(startCall.params.permissions, 'rh-mission-test')
   assert.equal(startCall.params.allowProviderModelFallback, false)
   assert.deepEqual(startCall.params.runtimeWorkspaceRoots, [WORKSPACE])
+  const startConfig = startCall.params.config as Record<string, unknown>
+  assert.equal('agents.max_depth' in startConfig, false)
+  assert.equal('features.multi_agent_v2.max_concurrent_threads_per_session' in startConfig, false)
+  assert.equal('features.code_mode' in startConfig, false)
+  assert.equal('features.code_mode_only' in startConfig, false)
+  assert.equal(startConfig['features.shell_tool'], true)
+  assert.equal('features.unified_exec' in startConfig, false)
   assert.equal(
-    Object.keys(startCall.params.config as Record<string, unknown>).some((key) =>
+    Object.keys(startConfig).some((key) =>
       key.startsWith('mcp_servers.'),
     ),
     false,
@@ -369,6 +393,23 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   assert.deepEqual(state.nativeMaterialObservations, [])
   assert.equal('modelAttestation' in state, false)
   assert.equal('nativeDelegations' in state, false)
+
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('Core tracks platform-created children without imposing a local concurrency ceiling', async () => {
+  const boundary = new FakeGoalBoundary()
+  await boundary.startBoundedGoalEpoch(request())
+
+  await boundary.deliver(spawnItem('child-a'))
+  await boundary.deliver(spawnItem('child-b'))
+  await boundary.deliver(spawnItem('child-c'))
+
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+  assert.deepEqual(
+    state.descendants.map((entry) => entry.threadId),
+    ['child-a', 'child-b', 'child-c'],
+  )
 
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
@@ -697,6 +738,77 @@ test('stop contains nested descendants deepest-first without subtree receipt pro
   assert.equal('subtreeVerifiedAbsent' in result, false)
   assert.equal('recoveryDisposition' in result, false)
   assert.equal('receipt' in result, false)
+})
+
+test('dead-runner recovery paginates and contains more than 100 direct descendants', async () => {
+  const boundary = new FakeGoalBoundary()
+  const descendants = Array.from(
+    { length: 205 },
+    (_, index) => 'child-' + String(index).padStart(3, '0'),
+  )
+  boundary.childTree.set(ROOT_THREAD_ID, descendants)
+
+  const result = await boundary.stopBoundedGoalEpoch(
+    ROOT_THREAD_ID,
+    'dead_runner_recovery',
+    {
+      phase: 'registered',
+      expectedObjective: 'Advance one bounded mathematical research epoch.',
+    },
+  )
+  const rootPages = boundary.requests.filter(
+    (entry) =>
+      entry.method === 'thread/list' && entry.params.parentThreadId === ROOT_THREAD_ID,
+  )
+  const archives = new Set(
+    boundary.requests
+      .filter((entry) => entry.method === 'thread/archive')
+      .map((entry) => String(entry.params.threadId)),
+  )
+
+  assert.equal(result.descendantsContained, descendants.length)
+  assert.deepEqual(
+    rootPages.map((entry) => entry.params.cursor ?? null),
+    [null, 'offset:100', 'offset:200'],
+  )
+  assert.deepEqual(rootPages[0]?.params.sourceKinds, [
+    'cli',
+    'vscode',
+    'exec',
+    'appServer',
+    'subAgent',
+    'subAgentReview',
+    'subAgentCompact',
+    'subAgentThreadSpawn',
+    'subAgentOther',
+    'unknown',
+  ])
+  assert.equal(descendants.every((threadId) => archives.has(threadId)), true)
+  assert.equal(archives.has(ROOT_THREAD_ID), true)
+})
+
+test('malformed descendant pagination fails closed through process containment', async () => {
+  const boundary = new FakeGoalBoundary()
+  boundary.threadListPageOverride = () => ({ data: [], nextCursor: 42 })
+  await boundary.startBoundedGoalEpoch(request())
+
+  const result = await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+
+  assert.equal(result.appServerTerminated, true)
+  assert.equal(boundary.getReadyReason(), 'Goal containment required process termination')
+})
+
+test('non-advancing descendant pagination fails closed through process containment', async () => {
+  const boundary = new FakeGoalBoundary()
+  boundary.threadListPageOverride = () => ({ data: [], nextCursor: 'stuck' })
+  await boundary.startBoundedGoalEpoch(request())
+
+  const result = await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  const listCalls = boundary.requests.filter((entry) => entry.method === 'thread/list')
+
+  assert.equal(listCalls.length, 2)
+  assert.equal(result.appServerTerminated, true)
+  assert.equal(boundary.getReadyReason(), 'Goal containment required process termination')
 })
 
 test('repeated stop is idempotent and does not require matching stop choreography', async () => {

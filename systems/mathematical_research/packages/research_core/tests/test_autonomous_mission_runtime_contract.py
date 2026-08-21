@@ -31,7 +31,8 @@ class RhAutonomousMissionRuntimeContractTests(unittest.TestCase):
 
         self.assertEqual(runtime["project_id"], "project.riemann_hypothesis")
         self.assertNotIn("token_budget", runtime["resource_limits"])
-        self.assertEqual(runtime["resource_limits"]["max_concurrent_subagents"], 2)
+        self.assertNotIn("wall_clock_ms", runtime["resource_limits"])
+        self.assertNotIn("max_concurrent_subagents", runtime["resource_limits"])
         self.assertIn("Advance the Riemann Hypothesis frontier", runtime["objective"])
 
     def test_owner_seed_is_one_active_valid_mission_with_a_productive_frontier(self) -> None:

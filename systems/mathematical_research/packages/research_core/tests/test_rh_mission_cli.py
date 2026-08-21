@@ -592,8 +592,6 @@ class RhMissionCliTests(unittest.TestCase):
             "openingDisposition": "initial",
             "rootThreadId": "thread.root",
             "objective": "Investigate one exact RH obstruction.",
-            "wallClockMs": 60_000,
-            "maxConcurrentSubagents": 2,
             "workspaceRoot": "C:\\rh-mission\\workspace",
         }
         semantic_request = _request("orient", {})

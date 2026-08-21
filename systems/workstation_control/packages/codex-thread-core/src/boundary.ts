@@ -54,7 +54,6 @@ export type ThreadGoal = {
 /** Process-wide policy inherited by the root Goal and its native children. */
 export type GoalProcessConfig = {
   permissionProfileId: string
-  maxConcurrentSubagents: number
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
@@ -71,7 +70,6 @@ export type BoundedGoalEpochRequest = {
   objective: string
   developerInstructions: string
   instructionHierarchy?: GoalEpochInstructionHierarchy
-  wallClockMs: number
   dynamicTools: readonly DynamicToolSpec[]
 }
 
@@ -134,7 +132,6 @@ export type GoalEpochState = {
 }
 
 export type GoalEpochStopReason =
-  | 'wall_clock_deadline'
   | 'usage_limited'
   | 'operator_stop'
   | 'boundary_shutdown'
@@ -204,8 +201,6 @@ type ValidatedBoundedGoalEpochRequest = {
   objective: string
   developerInstructions: string
   readOnlyRoots: readonly string[]
-  wallClockMs: number
-  maxConcurrentSubagents: number
   permissionProfileId: string
   expectedModelProvider: 'openai'
   expectedModel: string
@@ -226,12 +221,9 @@ type GoalRuntime = {
   threadId: string
   workspaceRoot: string
   expectedObjective: string
-  maxConcurrentSubagents: number
   goal: ThreadGoal | null
   threadStatus: unknown
   activeTurnId: string | null
-  timer: NodeJS.Timeout | null
-  deadlineAt: string
   toolNames: ReadonlySet<string>
   acceptingTools: boolean
   stopping: boolean
@@ -263,21 +255,28 @@ type CodexCliInvocation = {
 
 const REMOTE_CONTROL_DISABLED_ENV_VAR = 'CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED'
 const GOAL_OBJECTIVE_MAX_CHARS = 4_000
-const GOAL_WALL_CLOCK_MIN_MS = 1_000
-const GOAL_WALL_CLOCK_MAX_MS = 7 * 24 * 60 * 60 * 1_000
-const MAX_CONCURRENT_SUBAGENTS = 16
 const MAX_DYNAMIC_TOOLS = 8
 const MAX_DYNAMIC_TOOL_RESULT_UTF8_BYTES = 4 * 1024 * 1024
 const DYNAMIC_TOOL_NAME = /^[A-Za-z0-9_-]+$/
 const PERMISSION_PROFILE_ID = /^[A-Za-z0-9_.-]+$/
+const THREAD_SOURCE_KINDS = [
+  'cli',
+  'vscode',
+  'exec',
+  'appServer',
+  'subAgent',
+  'subAgentReview',
+  'subAgentCompact',
+  'subAgentThreadSpawn',
+  'subAgentOther',
+  'unknown',
+] as const
 const DISABLED_FEATURES = [
   'apps',
   'artifact',
   'browser_use',
   'browser_use_external',
   'browser_use_full_cdp_access',
-  'code_mode',
-  'code_mode_only',
   'computer_use',
   'current_time_reminder',
   'deferred_executor',
@@ -290,13 +289,11 @@ const DISABLED_FEATURES = [
   'remote_plugin',
   'request_permissions_tool',
   'shell_snapshot',
-  'shell_tool',
   'skill_mcp_dependency_install',
   'standalone_web_search',
   'token_budget',
   'tool_call_mcp_elicitation',
   'tool_suggest',
-  'unified_exec',
   'workspace_dependencies',
 ] as const
 
@@ -305,13 +302,6 @@ function requireNonEmpty(value: unknown, field: string): string {
     throw new Error(field + ' must be a non-empty string')
   }
   return value.trim()
-}
-
-function requireInteger(value: unknown, field: string, minimum: number, maximum: number): number {
-  if (!Number.isSafeInteger(value) || (value as number) < minimum || (value as number) > maximum) {
-    throw new Error(field + ' must be an integer from ' + minimum + ' through ' + maximum)
-  }
-  return value as number
 }
 
 function normalizeRoots(values: readonly string[] | undefined, field: string): string[] {
@@ -428,6 +418,7 @@ function goalFeatureConfig(): Record<string, boolean> {
     ['goals', true],
     ['multi_agent', true],
     ['multi_agent_v2', true],
+    ['shell_tool', true],
   ])
 }
 
@@ -438,12 +429,6 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   if (!PERMISSION_PROFILE_ID.test(permissionProfileId)) {
     throw new Error('goalPolicy.permissionProfileId is invalid')
   }
-  const maxConcurrentSubagents = requireInteger(
-    config.maxConcurrentSubagents,
-    'goalPolicy.maxConcurrentSubagents',
-    1,
-    MAX_CONCURRENT_SUBAGENTS,
-  )
   if (config.expectedModelProvider !== 'openai') {
     throw new Error('goalPolicy.expectedModelProvider must be openai')
   }
@@ -456,7 +441,6 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   }
   return {
     permissionProfileId,
-    maxConcurrentSubagents,
     expectedModelProvider: 'openai',
     expectedModel,
     reasoningEffort,
@@ -496,7 +480,6 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
   const overrides = [
     'permissions.' + policy.permissionProfileId + '=' + profile,
     'default_permissions=' + JSON.stringify(policy.permissionProfileId),
-    'agents.max_depth=' + policy.maxConcurrentSubagents,
     'model=' + JSON.stringify(policy.expectedModel),
     'model_provider="openai"',
     'model_reasoning_effort=' + JSON.stringify(policy.reasoningEffort),
@@ -510,8 +493,6 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'orchestrator.mcp.enabled=false',
     'tools.experimental_request_user_input.enabled=false',
     ...Object.entries(goalFeatureConfig()).map(([name, enabled]) => 'features.' + name + '=' + enabled),
-    'features.multi_agent_v2.max_concurrent_threads_per_session=' +
-      (policy.maxConcurrentSubagents + 1),
   ]
   return ['--strict-config', ...overrides.flatMap((value) => ['-c', value])]
 }
@@ -644,6 +625,21 @@ function coerceThreadListResult(message: any): CodexRawThreadSummary[] {
     }
     return thread
   })
+}
+
+function coerceThreadListPage(message: any): Readonly<{
+  data: readonly any[]
+  nextCursor: string | null
+}> {
+  const result = extractResult(message)
+  if (!result || typeof result !== 'object' || Array.isArray(result) || !Array.isArray(result.data)) {
+    throw new Error('thread/list returned an invalid pagination envelope')
+  }
+  const nextCursor = result.nextCursor
+  if (nextCursor !== null && (typeof nextCursor !== 'string' || nextCursor.length === 0)) {
+    throw new Error('thread/list returned an invalid nextCursor')
+  }
+  return { data: result.data, nextCursor }
 }
 
 function coerceThreadReadResult(message: any): CodexRawThreadReadResult {
@@ -983,12 +979,6 @@ export class CodexAppServerBoundary
       status: 'pending',
     }
     parent.runtime.descendants.set(threadId, descendant)
-    const live = [...parent.runtime.descendants.values()].filter(
-      (item) => !['complete', 'interrupted', 'failed', 'archived'].includes(item.status),
-    ).length
-    if (live > parent.runtime.maxConcurrentSubagents) {
-      throw new Error('native child concurrency exceeds the bounded Goal limit')
-    }
     return { rootThreadId: parent.rootThreadId, runtime: parent.runtime, descendant }
   }
 
@@ -1163,9 +1153,7 @@ export class CodexAppServerBoundary
       if (goal.status !== 'active') {
         runtime.acceptingTools = false
       }
-      if (goal.status === 'complete') {
-        this.clearDeadline(runtime)
-      } else if (goal.status === 'usageLimited') {
+      if (goal.status === 'usageLimited') {
         this.scheduleStop(runtime.threadId, 'usage_limited')
       }
       return
@@ -1366,12 +1354,6 @@ export class CodexAppServerBoundary
       request.developerInstructions,
       'developerInstructions',
     )
-    const wallClockMs = requireInteger(
-      request.wallClockMs,
-      'wallClockMs',
-      GOAL_WALL_CLOCK_MIN_MS,
-      GOAL_WALL_CLOCK_MAX_MS,
-    )
     const workspaceRoot = path.resolve(this.workspaceRoot)
     const instructionSources = resolveInstructionHierarchy(
       request.instructionHierarchy,
@@ -1385,8 +1367,6 @@ export class CodexAppServerBoundary
       objective,
       developerInstructions: renderInstructions(developerInstructions, instructionSources),
       readOnlyRoots: normalizedPolicy.readOnlyRoots,
-      wallClockMs,
-      maxConcurrentSubagents: normalizedPolicy.maxConcurrentSubagents,
       permissionProfileId: normalizedPolicy.permissionProfileId,
       expectedModelProvider: normalizedPolicy.expectedModelProvider,
       expectedModel: normalizedPolicy.expectedModel,
@@ -1413,9 +1393,6 @@ export class CodexAppServerBoundary
       modelProvider: request.expectedModelProvider,
       allowProviderModelFallback: false,
       config: {
-        'agents.max_depth': request.maxConcurrentSubagents,
-        'features.multi_agent_v2.max_concurrent_threads_per_session':
-          request.maxConcurrentSubagents + 1,
         ...Object.fromEntries(
           Object.entries(goalFeatureConfig()).map(([name, enabled]) => [
             'features.' + name,
@@ -1453,17 +1430,13 @@ export class CodexAppServerBoundary
     }
     const firstTurn = deferred<string>()
     void firstTurn.promise.catch(() => undefined)
-    const deadlineAt = new Date(Date.now() + request.wallClockMs).toISOString()
     const runtime: GoalRuntime = {
       threadId,
       workspaceRoot: request.workspaceRoot,
       expectedObjective: request.objective,
-      maxConcurrentSubagents: request.maxConcurrentSubagents,
       goal: null,
       threadStatus: result.thread?.status ?? null,
       activeTurnId: null,
-      timer: null,
-      deadlineAt,
       toolNames: new Set(request.dynamicTools.map((tool) => tool.name)),
       acceptingTools: false,
       stopping: false,
@@ -1476,7 +1449,6 @@ export class CodexAppServerBoundary
       pendingMaterials: new Map(),
     }
     this.activeGoals.set(threadId, runtime)
-    runtime.timer = setTimeout(() => this.scheduleStop(threadId, 'wall_clock_deadline'), request.wallClockMs)
     try {
       if (this.options.onGoalEpochIdentityMaterialized) {
         await this.options.onGoalEpochIdentityMaterialized({
@@ -1609,21 +1581,37 @@ export class CodexAppServerBoundary
         continue
       }
       visited.add(parentThreadId)
-      const response = await this.request('thread/list', {
-        parentThreadId,
-        archived: false,
-        limit: 100,
-      })
-      const result = extractThreadResult(response)
-      const rows = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : []
-      for (const row of rows) {
-        if (typeof row?.id !== 'string') {
-          continue
+      let cursor: string | null = null
+      const seenNextCursors = new Set<string>()
+      while (true) {
+        const response = await this.request('thread/list', {
+          parentThreadId,
+          archived: false,
+          limit: 100,
+          sourceKinds: THREAD_SOURCE_KINDS,
+          ...(cursor === null ? {} : { cursor }),
+        })
+        const page = coerceThreadListPage(response)
+        if (
+          page.nextCursor !== null &&
+          (page.nextCursor === cursor || seenNextCursors.has(page.nextCursor))
+        ) {
+          throw new Error('thread/list pagination cursor did not advance')
         }
-        const child = this.registerDescendant(row.id, parentThreadId)
-        if (child?.descendant) {
-          pendingParents.push(row.id)
+        for (const row of page.data) {
+          if (typeof row?.id !== 'string') {
+            throw new Error('thread/list returned an invalid descendant entry')
+          }
+          const child = this.registerDescendant(row.id, parentThreadId)
+          if (child?.descendant) {
+            pendingParents.push(row.id)
+          }
         }
+        if (page.nextCursor === null) {
+          break
+        }
+        seenNextCursors.add(page.nextCursor)
+        cursor = page.nextCursor
       }
     }
   }
@@ -1703,12 +1691,9 @@ export class CodexAppServerBoundary
       threadId,
       workspaceRoot: path.resolve(this.workspaceRoot),
       expectedObjective: recovery.expectedObjective,
-      maxConcurrentSubagents: this.options.goalPolicy?.maxConcurrentSubagents ?? 1,
       goal,
       threadStatus: null,
       activeTurnId: null,
-      timer: null,
-      deadlineAt: new Date().toISOString(),
       toolNames: new Set(),
       acceptingTools: false,
       stopping: false,
@@ -1772,7 +1757,6 @@ export class CodexAppServerBoundary
     runtime.stopping = true
     runtime.acceptingTools = false
     runtime.rejectFirstTurn(new Error('bounded Goal stopped before its first turn: ' + reason))
-    this.clearDeadline(runtime)
     const stopPromise = (async () => {
       await this.messageQueue
       await Promise.all([...runtime!.pendingMaterials.values()])
@@ -1842,7 +1826,6 @@ export class CodexAppServerBoundary
       throw new Error('bounded Goal epoch is unavailable for successful finalization')
     }
     runtime.acceptingTools = false
-    this.clearDeadline(runtime)
     await this.messageQueue
     if (runtime.stopPromise || this.activeGoals.get(threadId) !== runtime) {
       throw new Error('bounded Goal entered containment during successful finalization')
@@ -1883,23 +1866,14 @@ export class CodexAppServerBoundary
     this.terminalStates.set(runtime.threadId, structuredClone(this.stateFromRuntime(runtime)))
   }
 
-  private clearDeadline(runtime: GoalRuntime): void {
-    if (runtime.timer) {
-      clearTimeout(runtime.timer)
-      runtime.timer = null
-    }
-  }
-
   private closeAdmission(runtime: GoalRuntime): void {
     runtime.acceptingTools = false
     runtime.stopping = true
-    this.clearDeadline(runtime)
   }
 
   private removeRuntime(threadId: string): void {
     const runtime = this.activeGoals.get(threadId)
     if (runtime) {
-      this.clearDeadline(runtime)
       this.activeGoals.delete(threadId)
     }
     const prefix = threadId + '\u0000'

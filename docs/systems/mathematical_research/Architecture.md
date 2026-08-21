@@ -112,8 +112,9 @@ The **Mission Host** is a closed nonsemantic lifecycle supervisor around the
 coordinating Codex. It may start, resume, wake, stop, or roll an
 already-authorized Executive Epoch; observe and mechanically persist an
 executive-authored checkpoint; bind its Mathematical Research-owned semantic id
-to Goal/thread/process, lease, and wake identities; enforce hard budgets,
-reconcile processes and effects; and expose factual operational state. It never
+to Goal/thread/process, lease, and wake identities; enforce filesystem,
+network, process, and effect containment; reconcile processes and effects; and
+expose factual operational state. It never
 authors or repairs semantic checkpoint meaning. It cannot select Context,
 originate or rank Strategy,
 construct mathematical worker assignments, interpret Evidence, summarize a new
@@ -801,8 +802,9 @@ applicability require review. There is zero unexplained loss.
 3. run the thin Mission ledger, preserve-first native material, model-authored
    interpretation and Strategy, concise Continuation Checkpoints, and
    fresh-Goal reconstruction needed for productive bounded research;
-4. keep provider spend, concurrency, permissions, canonical mutation, and
-   public disclosure inside their explicit effect boundaries;
+4. keep provider availability, permissions, canonical mutation, and public
+   disclosure inside their explicit effect boundaries without imposing a
+   research time or worker-count quota;
 5. judge the noncanonical route by useful RH-facing work, preserved material,
    truthful checkpoints, and successor understanding rather than by an
    infrastructure qualification product;
@@ -835,7 +837,7 @@ Rollback of the noncanonical runtime stops the Host and preserves the Mission's
 readable mathematical material. A code release may replace the runtime without
 changing Mission identity or manufacturing a release-migration history.
 Infrastructure failure is local unless it compromises output custody, semantic
-state, resource containment, or an effect boundary.
+state, filesystem/network containment, or an effect boundary.
 
 ## System ownership boundaries
 
@@ -905,7 +907,8 @@ prerequisite.
 The lean source route contains only the machinery needed to do and retain useful
 noncanonical work:
 
-1. one bounded executive Goal under explicit resource and effect limits;
+1. one contained executive Goal under explicit filesystem, network, process,
+   and effect boundaries without a research time or worker-count quota;
 2. executive-selected native workers;
 3. readable assignment and output preservation;
 4. executive interpretation, Strategy, and a concise Continuation Checkpoint;
@@ -916,8 +919,9 @@ noncanonical work:
 Historical Missions `.1` through `.5` remain evidence of what happened, but
 their release-specific compatibility paths and completed-receipt schemas are
 not part of the current runtime. `mission.example.rh.fixture6` is the single clean
-transition to the lean state. The next live run remains pending source
-integration, verification, commit, and deployment.
+transition to the lean state. Its predecessor retained a redirect checkpoint;
+its first successor ran until the now-removed token-budget path stopped it. The
+service remains inactive/disabled until a later explicit start continues `.6`.
 
 One explicit Host process invocation may continue through finite checkpointed
 successor epochs without a count-based stop. A local rejected
@@ -928,16 +932,19 @@ while a shared Store/CAS integrity failure stops the Host.
 
 Mathematical Research remains the sole semantic owner. The Host controls process
 lifecycle and conveys model-authored meaning; it does not qualify the
-mathematics. Workstation Control owns execution limits and containment; it does
-not own Strategy, interpretation, checkpoint, Admission, or canonical state.
+mathematics. Workstation Control owns filesystem/network/effect boundaries and
+process containment; it does not own Strategy, interpretation, checkpoint,
+Admission, or canonical state.
 
 The semantic owner accepts meaningful content and derives record identities,
 references, timestamps, and storage details internally. Model-facing records
-use simple owner ids and readable research material. The executive may
-select any bounded worker portfolio that serves the mathematical frontier. A
-zero-worker epoch is valid when the executive itself produces a meaningful
-decision; a many-worker epoch is valid when the configured concurrency and
-resource limits permit it.
+use simple owner ids and readable research material. The executive may select
+whatever native worker portfolio serves the mathematical frontier. A zero-
+worker epoch is valid when the executive itself produces a meaningful decision;
+a many-worker epoch is valid without a repository-imposed count ceiling, while
+machine and provider capacity remain physical constraints. Local shell/code
+computation runs inside the private Goal workspace without repository writes,
+network access, or inherited service credentials.
 
 Success means changing the research frontier: producing or refuting a candidate
 lemma, isolating a precise obstruction, resolving an obligation, selecting a

@@ -119,7 +119,8 @@ of Mission-operation meaning.
 The Mission Host is a second subordinate capability with a closed nonsemantic
 action set. Mathematical Research owns the stable semantic Executive Epoch id
 and authority record; the host owns its local Goal/thread/process binding,
-lifecycle, wake/lease identity, hard budgets, process reconciliation,
+lifecycle, wake/lease identity, filesystem/network/process/effect containment,
+process reconciliation,
 requesting and durably transporting an executive-authored checkpoint,
 immediate stop, exact observation of explicit native assignments and returned
 material, and factual monitoring through the
@@ -195,7 +196,7 @@ A Mission revision binds at least:
 - `coordination_mode = bounded_autonomous_control`;
 - `authority_source_ref` and authority mode;
 - effective provider, model, tool, network, and filesystem policy;
-- resource ceilings, expiry, pause/revocation state, and notification policy;
+- provider/effect boundaries, pause/revocation state, and notification policy;
 - exact source and schema compatibility requirements.
 
 An Executive Epoch binds at least:
@@ -203,7 +204,7 @@ An Executive Epoch binds at least:
 - one stable epoch id and coordinating Codex thread/Goal identity;
 - its Mission revision and predecessor Continuation Checkpoint when any;
 - bounded objective, explicit non-goals, validation criteria, stopping
-  conditions, and applicable process/concurrency/compute/effect limits;
+  conditions, and applicable filesystem/network/process/effect boundaries;
 - status, lifecycle lease/wake identity, start and end observations, and the
   actor identity authorized to author semantic decisions;
 - one final Continuation Checkpoint or an explicit failed-before-checkpoint
@@ -478,17 +479,21 @@ turning operational failure into a mathematical judgment.
 
 ## Current implementation boundary
 
-The lean source route retains one semantic owner, one bounded Codex Goal tree,
+The lean source route retains one semantic owner, one contained Codex Goal tree,
 adaptive native delegation, readable output preservation, interpretation,
-Strategy, checkpoint, successor reconstruction, resource limits, and
-containment. It removes the Gate-A runner and profile, Windows Host-v4 route,
+Strategy, checkpoint, successor reconstruction, and process/effect containment.
+It removes the Gate-A runner and profile, Windows Host-v4 route,
 semantic-review manifest, model-attestation inventory, exact descendant
 projection checks, completed-epoch receipts, and release-transition recovery
 graph.
 
 The active runtime contract contains only the project identity, objective, and
-resource limits. An explicitly started Host process may continue through finite
-checkpointed successor epochs without a count-based stop. A local invalid or stale material-capture rejection is
+operational polling/owner-bridge transport settings. An explicitly started Host
+process may continue through finite checkpointed successor epochs and whatever
+native worker portfolio is useful without an elapsed-time or count-based stop.
+Local shell/code computation is confined to the private Goal workspace; the
+repository stays read-only, network stays disabled, and the service environment
+is not inherited. A local invalid or stale material-capture rejection is
 isolated from unrelated work, while a shared Store/CAS integrity failure stops
 the Host. The service remains disabled with `Restart=no` and requires an
 explicit operator start.

@@ -1879,8 +1879,6 @@ class MissionInterface:
             "role",
             "rootThreadId",
             "objective",
-            "wallClockMs",
-            "maxConcurrentSubagents",
             "workspaceRoot",
             "openingDisposition",
         }
@@ -1913,24 +1911,12 @@ class MissionInterface:
                     )
                 ),
             )
-        wall_clock_ms = binding["wallClockMs"]
-        max_subagents = binding["maxConcurrentSubagents"]
-        if any(
-            isinstance(value, bool) or not isinstance(value, int) or value <= 0
-            for value in (wall_clock_ms, max_subagents)
-        ):
-            raise MissionInterfaceError(
-                "mission_host_bridge_request_invalid",
-                "Executive resource limits must be positive integers.",
-            )
         expected_non_goals = (
             "No canonical RH claim, Admission, publication, or public effect.",
             "No provider, credential, authority, or destructive-effect expansion.",
             "No fixed choreography may substitute for semantic research value.",
         )
         expected_resource_limits = {
-            "elapsed_time_seconds": max(1, wall_clock_ms // 1_000),
-            "native_subagent_concurrency": max_subagents,
             "formal_attempt_limit": 0,
             "remote_compute_job_limit": 0,
             "allowed_network_scopes": (),

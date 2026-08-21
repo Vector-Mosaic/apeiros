@@ -53,8 +53,6 @@ export interface OpenExecutiveEpochInput {
   openingDisposition: 'initial' | 'undecided'
   rootThreadId: string
   objective: string
-  wallClockMs: number
-  maxConcurrentSubagents: number
   workspaceRoot: string
 }
 
@@ -223,8 +221,6 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       openingDisposition: input.openingDisposition,
       rootThreadId: input.rootThreadId,
       objective: input.objective,
-      wallClockMs: input.wallClockMs,
-      maxConcurrentSubagents: input.maxConcurrentSubagents,
       workspaceRoot: input.workspaceRoot,
     })
   }

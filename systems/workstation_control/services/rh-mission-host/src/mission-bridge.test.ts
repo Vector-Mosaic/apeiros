@@ -90,8 +90,6 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     openingDisposition: 'undecided',
     rootThreadId: 'thread.successor',
     objective: 'Advance RH.',
-    wallClockMs: 21_600_000,
-    maxConcurrentSubagents: 2,
     workspaceRoot,
   })
   assert.deepEqual(capturedRequest, {
@@ -106,8 +104,6 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
       openingDisposition: 'undecided',
       rootThreadId: 'thread.successor',
       objective: 'Advance RH.',
-      wallClockMs: 21_600_000,
-      maxConcurrentSubagents: 2,
       workspaceRoot,
     },
   })

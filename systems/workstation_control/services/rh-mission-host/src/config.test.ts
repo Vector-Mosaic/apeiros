@@ -20,8 +20,6 @@ function runtimeContract(): Record<string, unknown> {
     project_id: 'project.riemann_hypothesis',
     objective: OBJECTIVE,
     resource_limits: {
-      wall_clock_ms: 21600000,
-      max_concurrent_subagents: 2,
       poll_interval_ms: 2000,
       bridge_timeout_ms: 120000,
     },
@@ -139,8 +137,8 @@ test('config consumes the lean operational contract without a release proof grap
 
   assert.equal(config.releaseSha, RELEASE_SHA)
   assert.equal(config.objective, OBJECTIVE)
-  assert.equal(config.wallClockMs, 21600000)
-  assert.equal(config.maxConcurrentSubagents, 2)
+  assert.equal('wallClockMs' in config, false)
+  assert.equal('maxConcurrentSubagents' in config, false)
   assert.equal(config.expectedModelProvider, 'openai')
   assert.equal(config.expectedModel, 'gpt-5.6-sol')
   assert.equal(config.reasoningEffort, 'ultra')
@@ -167,7 +165,7 @@ test('production launch derives internal contract paths from the immutable relea
   assert.equal(config.releaseSha, RELEASE_SHA)
 })
 
-test('config rejects removed token and epoch limits plus prior role choreography', () => {
+test('config rejects removed quota fields plus prior role choreography', () => {
   const built = fixture()
   const old = runtimeContract()
   old.resource_limits = {

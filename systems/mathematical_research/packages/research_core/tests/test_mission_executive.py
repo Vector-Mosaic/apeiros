@@ -117,8 +117,6 @@ class MissionExecutiveTests(unittest.TestCase):
     @staticmethod
     def _limits():
         return {
-            "elapsed_time_seconds": 7_200,
-            "native_subagent_concurrency": 3,
             "formal_attempt_limit": 0,
             "remote_compute_job_limit": 0,
             "allowed_network_scopes": [],
@@ -391,20 +389,37 @@ class MissionExecutiveTests(unittest.TestCase):
             ),
         )
 
-    def test_new_epoch_has_no_token_quota_and_legacy_history_remains_readable(
+    def test_new_epoch_has_no_time_or_delegation_quotas_and_legacy_history_is_readable(
         self,
     ) -> None:
         record = self._prepare_epoch()
-        self.assertEqual(record.document["schema_version"], 2)
-        self.assertNotIn("token_budget", record.document["resource_limits"])
+        self.assertEqual(record.document["schema_version"], 3)
+        for field_name in (
+            "token_budget",
+            "elapsed_time_seconds",
+            "native_subagent_concurrency",
+        ):
+            self.assertNotIn(field_name, record.document["resource_limits"])
 
-        legacy = deep_thaw(record.document)
-        legacy["schema_version"] = 1
-        legacy["resource_limits"]["token_budget"] = 100_000
-        restored = executive_epoch_record_from_document(legacy)
-        self.assertEqual(restored.document["schema_version"], 1)
+        invalid_v3 = deep_thaw(record.document)
+        invalid_v3["resource_limits"]["elapsed_time_seconds"] = 7_200
+        with self.assertRaisesRegex(ValueError, "wrong closed shape"):
+            executive_epoch_record_from_document(invalid_v3)
+
+        legacy_v2 = deep_thaw(record.document)
+        legacy_v2["schema_version"] = 2
+        legacy_v2["resource_limits"]["elapsed_time_seconds"] = 7_200
+        legacy_v2["resource_limits"]["native_subagent_concurrency"] = 3
+        restored_v2 = executive_epoch_record_from_document(legacy_v2)
+        self.assertEqual(restored_v2.document["schema_version"], 2)
+
+        legacy_v1 = deep_thaw(legacy_v2)
+        legacy_v1["schema_version"] = 1
+        legacy_v1["resource_limits"]["token_budget"] = 100_000
+        restored_v1 = executive_epoch_record_from_document(legacy_v1)
+        self.assertEqual(restored_v1.document["schema_version"], 1)
         self.assertEqual(
-            restored.document["resource_limits"]["token_budget"],
+            restored_v1.document["resource_limits"]["token_budget"],
             100_000,
         )
 

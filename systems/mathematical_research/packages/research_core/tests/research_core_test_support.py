@@ -2607,8 +2607,6 @@ class StoreBoundMissionSemanticOutputFixture:
                 "Do not let worker output revise Strategy or canonical mathematics.",
             ),
             resource_limits={
-                "elapsed_time_seconds": 7_200,
-                "native_subagent_concurrency": 1,
                 "formal_attempt_limit": session_count_ceiling,
                 "remote_compute_job_limit": 0,
                 "allowed_network_scopes": [],

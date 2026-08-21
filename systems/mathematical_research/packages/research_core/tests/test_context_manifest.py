@@ -175,8 +175,6 @@ class ContextManifestTests(unittest.TestCase):
     @staticmethod
     def _resource_limits() -> dict[str, object]:
         return {
-            "elapsed_time_seconds": 7_200,
-            "native_subagent_concurrency": 3,
             "formal_attempt_limit": 0,
             "remote_compute_job_limit": 0,
             "allowed_network_scopes": [],

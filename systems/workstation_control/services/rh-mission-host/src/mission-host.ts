@@ -28,7 +28,6 @@ import {
 export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v3'
 const MISSION_TOOL_NAME = 'rh_mission'
 const USAGE_LIMITED_REASON = 'usageLimited'
-const WALL_CLOCK_LIMITED_REASON = 'wallClockDeadline'
 const USAGE_LIMITED_STOP = 'usage_limited' as GoalEpochStopReason
 
 export interface CodexEpochBoundary {
@@ -95,7 +94,6 @@ export interface MissionHostRunResult {
   status:
     | 'stopped_semantically'
     | 'usage_limited'
-    | 'wall_clock_limited'
     | 'operator_stopped'
   completedEpochs: number
   finalContinuity: ContinuityState | null
@@ -113,7 +111,6 @@ export type MissionOwnerBridgeFactory = () => MissionOwnerBridge
 type EpochMonitorResult =
   | Readonly<{ status: 'completed'; continuity: ContinuityState; reconstruction: JsonObject }>
   | Readonly<{ status: 'usage_limited' }>
-  | Readonly<{ status: 'wall_clock_limited' }>
   | Readonly<{ status: 'operator_stop' }>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -547,8 +544,6 @@ export class MissionHost {
       openingDisposition: active.openingDisposition,
       rootThreadId: active.threadId,
       objective: active.objective,
-      wallClockMs: this.config.wallClockMs,
-      maxConcurrentSubagents: this.config.maxConcurrentSubagents,
       workspaceRoot: active.workspaceRoot,
     }
   }
@@ -670,9 +665,7 @@ export class MissionHost {
     const resourceFailureReason =
       context.reason === 'usage_limited'
         ? USAGE_LIMITED_REASON
-        : context.reason === 'wall_clock_deadline'
-          ? WALL_CLOCK_LIMITED_REASON
-          : null
+        : null
     if (resourceFailureReason && active.failureReason === null) {
       active.failureReason = resourceFailureReason
       await this.saveState()
@@ -774,14 +767,13 @@ export class MissionHost {
       developerInstructions: [
         'Act as the sole coordinating mathematical executive for this bounded epoch.',
         'Prioritize useful RH progress: a credible lemma, a precise obstruction, a falsified route, a resolved dependency, or a concrete next experiment.',
-        'Choose whether workers help, how many to use within the concurrency limit, and what roles or questions are productive.',
+        'Choose whether workers help, how many to use, and what roles or questions are productive.',
         'Worker assignments and readable outputs are preserved automatically. Interpret material you rely on through the owner before using it in Strategy.',
         'Use rh_mission as the only Mission semantic console. Retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
         'At a natural terminal point, commit a truthful Continuation Checkpoint that preserves the useful mathematical frontier.',
         'Do not claim that finite work, agreement, or this noncanonical Mission establishes RH.',
         ...successorInstruction,
       ].join('\n'),
-      wallClockMs: this.config.wallClockMs,
       dynamicTools,
     } as BoundedGoalEpochRequest
   }
@@ -831,11 +823,6 @@ export class MissionHost {
         await this.saveState()
         await this.containActive(boundary, USAGE_LIMITED_STOP, USAGE_LIMITED_REASON)
         return { status: 'usage_limited' }
-      }
-      if (active.failureReason === WALL_CLOCK_LIMITED_REASON) {
-        await this.saveState()
-        await this.containActive(boundary, 'wall_clock_deadline', WALL_CLOCK_LIMITED_REASON)
-        return { status: 'wall_clock_limited' }
       }
       if (!observed.goal || ['paused', 'blocked'].includes(observed.goal.status)) {
         throw new Error(`Executive Epoch reached non-success terminal ${observed.goal?.status ?? 'goal_absent'}`)
@@ -903,7 +890,7 @@ export class MissionHost {
 
   private async recoverActiveGoal(
     reconstruction: JsonObject,
-  ): Promise<'ready' | 'usage_limited' | 'wall_clock_limited'> {
+  ): Promise<'ready' | 'usage_limited'> {
     const active = this.requireState().activeGoal
     if (!active) {
       return 'ready'
@@ -953,9 +940,6 @@ export class MissionHost {
     if (terminal?.failureReason === USAGE_LIMITED_REASON || recoveredFailureReason === USAGE_LIMITED_REASON) {
       return 'usage_limited'
     }
-    if (terminal?.failureReason === WALL_CLOCK_LIMITED_REASON || recoveredFailureReason === WALL_CLOCK_LIMITED_REASON) {
-      return 'wall_clock_limited'
-    }
     return 'ready'
   }
 
@@ -969,13 +953,6 @@ export class MissionHost {
     if (recovered === 'usage_limited') {
       return {
         status: 'usage_limited',
-        completedEpochs: this.completedEpochsThisRun,
-        finalContinuity: this.requireState().continuity,
-      }
-    }
-    if (recovered === 'wall_clock_limited') {
-      return {
-        status: 'wall_clock_limited',
         completedEpochs: this.completedEpochsThisRun,
         finalContinuity: this.requireState().continuity,
       }
@@ -1014,13 +991,6 @@ export class MissionHost {
       if (result.status === 'usage_limited') {
         return {
           status: 'usage_limited',
-          completedEpochs: this.completedEpochsThisRun,
-          finalContinuity: this.requireState().continuity,
-        }
-      }
-      if (result.status === 'wall_clock_limited') {
-        return {
-          status: 'wall_clock_limited',
           completedEpochs: this.completedEpochsThisRun,
           finalContinuity: this.requireState().continuity,
         }

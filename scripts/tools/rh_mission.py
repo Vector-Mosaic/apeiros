@@ -81,8 +81,6 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
             "openingDisposition",
             "rootThreadId",
             "objective",
-            "wallClockMs",
-            "maxConcurrentSubagents",
             "workspaceRoot",
         },
     },

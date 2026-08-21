@@ -229,11 +229,14 @@ successful canonical transaction may change mathematical truth.
 - reconstruct the current frontier for a fresh successor.
 
 The active RH runtime contract contains only the project identity, research
-objective, and resource limits. Model/provider selection is Host launch
+objective, and operational polling/owner-bridge transport settings. Model/provider selection is Host launch
 configuration, and the semantic operation projection comes from the owner;
 neither is copied into the runtime contract as an attestation schema.
-The runtime does not assign a token quota to an Executive Epoch; token usage is
-observational and does not terminate research.
+The runtime does not assign token, elapsed-time, epoch-count, or native-worker-
+count quotas to an Executive Epoch; token and time use are observational and do
+not terminate research. Local shell/code computation is allowed inside the
+private Goal workspace while repository writes, inherited service environment,
+and network access remain unavailable.
 
 The owner derives database identities and record references internally and
 returns simple owner ids. Callers provide meaningful content and ordinary
@@ -244,8 +247,9 @@ software qualifier, bootstrap receipt, or qualification-specific launch
 profile sits between a valid Mission and its bounded noncanonical research.
 
 An explicit Host process may continue through finite checkpointed successor
-epochs without a count-based stop. A local invalid or stale material capture is reported without
-discarding unrelated work; a shared Store/CAS integrity failure remains fatal.
+epochs without a count-based stop. A local invalid or stale material capture is
+reported without discarding unrelated work; a shared Store/CAS integrity
+failure remains fatal.
 
 This route has no canonical or public effect.
 
@@ -255,11 +259,11 @@ This route has no canonical or public effect.
 
 ### Current implementation boundary
 
-The current noncanonical loop is intentionally small: a bounded executive may
+The current noncanonical loop is intentionally small: a contained executive may
 select workers adaptively, preserve their readable outputs, interpret what
 matters, choose a Strategy, write a concise checkpoint, and hand that frontier
 to a fresh successor. Structural tests establish only that these operations and
-the safety limits work. They do not establish mathematical truth, Admission,
+the safety/effect boundaries work. They do not establish mathematical truth, Admission,
 canonical mutation, or public effect.
 ## Claim contract
 

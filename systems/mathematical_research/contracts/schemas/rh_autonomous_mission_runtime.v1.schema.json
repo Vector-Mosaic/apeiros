@@ -23,8 +23,6 @@
     },
     "resource_limits": {
       "const": {
-        "wall_clock_ms": 21600000,
-        "max_concurrent_subagents": 2,
         "poll_interval_ms": 2000,
         "bridge_timeout_ms": 120000
       }

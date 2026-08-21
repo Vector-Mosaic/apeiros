@@ -273,7 +273,8 @@ interpret preserved worker output, record Strategy, checkpoint the frontier,
 and choose successor disposition. The owner derives storage identities and
 returns simple record ids; the model supplies mathematical meaning, strength,
 limitations, rationale, and next action. The active runtime contract contains
-the objective and resource limits, not model attestations or receipt fields.
+the objective plus operational polling/owner-bridge transport settings, not
+model attestations, receipt fields, or research quotas.
 OpenAI `gpt-5.6-sol` with reasoning effort `ultra` is selected when the Host
 launches Codex.
 
@@ -281,7 +282,7 @@ Native assignments and outputs are preserved in readable form before
 interpretation. Missing nickname metadata, task-path projection, notification
 order, event ordinal, workspace hash, or a per-thread attestation inventory
 does not invalidate otherwise attributable material. Output-custody loss,
-duplicate semantic mutation, resource escape, or an unauthorized effect still
+duplicate semantic mutation, filesystem/network escape, or an unauthorized effect still
 fails the affected operation. One local invalid or stale material capture is
 reported and does not discard unrelated output or checkpoint work; a shared
 Store/CAS integrity failure stops the Host.
@@ -293,8 +294,9 @@ predecessor transcript, and expresses `adopt`, `revise`, `redirect`, or `stop`
 through ordinary Strategy and checkpoint semantics. There is no separate
 disposition tool or first-call gate.
 One explicit Host process may continue through finite checkpointed successor
-epochs until semantic stop, operator stop, a retained resource watchdog, or
-failure. No epoch count ends the research.
+epochs until semantic stop, operator stop, provider usage exhaustion, or fatal
+failure. No token, elapsed-time, epoch-count, or repository worker-count quota
+ends the research.
 
 There is no separate provider-free Gate-A qualification prerequisite for
 ordinary noncanonical research. The retired Gate-A artifacts and Windows Host

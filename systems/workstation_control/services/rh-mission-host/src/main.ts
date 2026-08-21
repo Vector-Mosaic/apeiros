@@ -38,7 +38,6 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
         restartOnUnexpectedExit: false,
         goalPolicy: {
           permissionProfileId: config.permissionProfileId,
-          maxConcurrentSubagents: config.maxConcurrentSubagents,
           expectedModelProvider: config.expectedModelProvider,
           expectedModel: config.expectedModel,
           reasoningEffort: config.reasoningEffort,

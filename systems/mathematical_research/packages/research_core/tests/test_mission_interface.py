@@ -113,8 +113,6 @@ class MissionInterfaceTests(unittest.TestCase):
     @staticmethod
     def _limits() -> dict[str, object]:
         return {
-            "elapsed_time_seconds": 3_600,
-            "native_subagent_concurrency": 2,
             "formal_attempt_limit": 0,
             "remote_compute_job_limit": 0,
             "allowed_network_scopes": [],
@@ -214,8 +212,6 @@ class MissionInterfaceTests(unittest.TestCase):
             "openingDisposition": "initial",
             "rootThreadId": "thread.successor-choice.predecessor",
             "objective": "Produce one exact predecessor frontier.",
-            "wallClockMs": 3_600_000,
-            "maxConcurrentSubagents": 2,
             "workspaceRoot": str(self.store.paths.root),
         }
 
@@ -242,8 +238,6 @@ class MissionInterfaceTests(unittest.TestCase):
             "openingDisposition": "undecided",
             "rootThreadId": "thread.successor-choice.fresh",
             "objective": "Independently disposition the exact predecessor frontier.",
-            "wallClockMs": 1_800_000,
-            "maxConcurrentSubagents": 1,
             "workspaceRoot": str(self.store.paths.root),
         }
 
@@ -333,8 +327,6 @@ class MissionInterfaceTests(unittest.TestCase):
                     "openingDisposition": "initial",
                     "rootThreadId": "thread.expiry.race",
                     "objective": "Prove expiry cannot race epoch creation.",
-                    "wallClockMs": 60_000,
-                    "maxConcurrentSubagents": 1,
                     "workspaceRoot": str(self.store.paths.root),
                 }
             )
@@ -689,13 +681,19 @@ class MissionInterfaceTests(unittest.TestCase):
             "openingDisposition": "initial",
             "rootThreadId": "thread.open.replay",
             "objective": "Open one exact disposable Executive Epoch.",
-            "wallClockMs": 3_600_000,
-            "maxConcurrentSubagents": 2,
             "workspaceRoot": str(self.store.paths.root),
         }
         first = self.interface.open_executive_epoch_from_owner(binding)
         self.assertNotIn(
             "token_budget",
+            self.interface.current_epoch()["entry"]["document"]["resource_limits"],
+        )
+        self.assertNotIn(
+            "elapsed_time_seconds",
+            self.interface.current_epoch()["entry"]["document"]["resource_limits"],
+        )
+        self.assertNotIn(
+            "native_subagent_concurrency",
             self.interface.current_epoch()["entry"]["document"]["resource_limits"],
         )
         commit_after_first = self.store.read_metadata()["current_project_commit"]
@@ -728,6 +726,22 @@ class MissionInterfaceTests(unittest.TestCase):
         opened = self.interface.open_executive_epoch_from_owner(binding)
         self.assertEqual(opened["opening_disposition"], "initial")
         self.assertEqual(self.interface.current_epoch()["state"], "open")
+
+    def test_host_epoch_open_rejects_removed_quota_fields(self) -> None:
+        binding = self._host_predecessor_binding()
+        metadata_before = dict(self.store.read_metadata())
+        for field_name, value in (
+            ("wallClockMs", 21_600_000),
+            ("maxConcurrentSubagents", 2),
+        ):
+            with self.subTest(field_name=field_name), self.assertRaisesRegex(
+                MissionInterfaceError,
+                "wrong closed shape",
+            ):
+                self.interface.open_executive_epoch_from_owner(
+                    {**binding, field_name: value}
+                )
+        self.assertEqual(metadata_before, dict(self.store.read_metadata()))
 
     def test_host_successor_opens_undecided_research_authority(self) -> None:
         self._checkpoint_host_predecessor()
@@ -1012,8 +1026,6 @@ class MissionInterfaceTests(unittest.TestCase):
             "openingDisposition": "initial",
             "rootThreadId": "thread.owner.linux",
             "objective": "Exercise one owner-authorized Mission mutation.",
-            "wallClockMs": 60_000,
-            "maxConcurrentSubagents": 1,
             "workspaceRoot": str(root.resolve()),
         }
         with patch(

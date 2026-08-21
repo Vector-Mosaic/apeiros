@@ -46,8 +46,9 @@ from .workspace_store import (
 from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
 
 
-LEGACY_EXECUTIVE_EPOCH_SCHEMA_VERSION = 1
-EXECUTIVE_EPOCH_SCHEMA_VERSION = 2
+LEGACY_TOKEN_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION = 1
+LEGACY_TIME_AND_CONCURRENCY_EXECUTIVE_EPOCH_SCHEMA_VERSION = 2
+EXECUTIVE_EPOCH_SCHEMA_VERSION = 3
 CONTINUATION_CHECKPOINT_SCHEMA_VERSION = 1
 FAILED_EXECUTIVE_EPOCH_SCHEMA_VERSION = 1
 EXECUTIVE_STRATEGY_DECISION_SCHEMA_VERSION = 1
@@ -110,8 +111,6 @@ _STORE_PRECONDITION_KEYS = {
     "canonical_authority_digest",
 }
 _RESOURCE_LIMIT_KEYS = {
-    "elapsed_time_seconds",
-    "native_subagent_concurrency",
     "formal_attempt_limit",
     "remote_compute_job_limit",
     "allowed_network_scopes",
@@ -333,21 +332,28 @@ def _validate_store_preconditions(value: Any) -> Mapping[str, Any]:
 def _validate_resource_limits(
     value: Any,
     *,
-    legacy_token_budget: bool = False,
+    schema_version: int = EXECUTIVE_EPOCH_SCHEMA_VERSION,
 ) -> Mapping[str, Any]:
-    expected_keys = (
-        _RESOURCE_LIMIT_KEYS | {"token_budget"}
-        if legacy_token_budget
-        else _RESOURCE_LIMIT_KEYS
-    )
+    legacy_time_and_concurrency = schema_version in {
+        LEGACY_TOKEN_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION,
+        LEGACY_TIME_AND_CONCURRENCY_EXECUTIVE_EPOCH_SCHEMA_VERSION,
+    }
+    expected_keys = set(_RESOURCE_LIMIT_KEYS)
+    if legacy_time_and_concurrency:
+        expected_keys.update(
+            {"elapsed_time_seconds", "native_subagent_concurrency"}
+        )
+    if schema_version == LEGACY_TOKEN_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION:
+        expected_keys.add("token_budget")
     if not isinstance(value, Mapping) or set(value) != expected_keys:
         raise ValueError("resource_limits has the wrong closed shape")
-    if legacy_token_budget:
+    if schema_version == LEGACY_TOKEN_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION:
         _require_positive_int(value["token_budget"], "token_budget")
-    _require_positive_int(value["elapsed_time_seconds"], "elapsed_time_seconds")
-    _require_positive_int(
-        value["native_subagent_concurrency"], "native_subagent_concurrency"
-    )
+    if legacy_time_and_concurrency:
+        _require_positive_int(value["elapsed_time_seconds"], "elapsed_time_seconds")
+        _require_positive_int(
+            value["native_subagent_concurrency"], "native_subagent_concurrency"
+        )
     _require_nonnegative_int(value["formal_attempt_limit"], "formal_attempt_limit")
     _require_nonnegative_int(
         value["remote_compute_job_limit"], "remote_compute_job_limit"
@@ -656,7 +662,11 @@ def _validate_epoch_document(document: Mapping[str, Any]) -> None:
         raise ValueError("Executive Epoch record has the wrong closed shape")
     if (
         document["schema_version"]
-        not in {LEGACY_EXECUTIVE_EPOCH_SCHEMA_VERSION, EXECUTIVE_EPOCH_SCHEMA_VERSION}
+        not in {
+            LEGACY_TOKEN_QUOTA_EXECUTIVE_EPOCH_SCHEMA_VERSION,
+            LEGACY_TIME_AND_CONCURRENCY_EXECUTIVE_EPOCH_SCHEMA_VERSION,
+            EXECUTIVE_EPOCH_SCHEMA_VERSION,
+        }
         or document["kind"] != "executive_epoch"
         or document["canonical_effect"] != "none"
         or document["mathematical_effect"] != "none"
@@ -680,9 +690,7 @@ def _validate_epoch_document(document: Mapping[str, Any]) -> None:
     _require_texts(document["stopping_conditions"], "stopping_conditions")
     _validate_resource_limits(
         document["resource_limits"],
-        legacy_token_budget=(
-            document["schema_version"] == LEGACY_EXECUTIVE_EPOCH_SCHEMA_VERSION
-        ),
+        schema_version=document["schema_version"],
     )
     _validate_strategy_reference(document["opening_strategy_reference"])
     _validate_store_preconditions(document["store_preconditions"])
