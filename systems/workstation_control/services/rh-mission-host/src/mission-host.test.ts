@@ -514,6 +514,9 @@ test('productive epoch preserves useful worker material without prescribing work
     const prompt = String(harness.boundaryFactory.requests[0]?.developerInstructions)
     assert.match(prompt, /Choose whether workers help/)
     assert.match(prompt, /Prioritize useful RH progress/)
+    assert.match(prompt, /Retrieve only the exact backing material needed/)
+    assert.match(prompt, /synthesize before starting another retrieve, delegation, or wait cycle/)
+    assert.match(prompt, /hard token limit is containment, not a wrap-up phase/)
     assert.doesNotMatch(prompt, /exactly two|RH_ROLE|citation|attestation|receipt/i)
     assert.equal(harness.bridge.opens[1]?.openingDisposition, 'stop')
   } finally {
