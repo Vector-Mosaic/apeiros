@@ -49,18 +49,16 @@ Goal establishes neither mathematical value nor canonical authority by itself.
 ## Executive epoch procedure
 
 One logical coordinating Codex holds semantic executive authority at a time
-through a finite Executive Epoch. Before ordinary work, the epoch must:
+through a finite Executive Epoch. At opening, the epoch must:
 
 1. read the immutable Mission and non-goals, effective operational authority,
    an organized panorama of current canonical state, the Mission-wide semantic
    frontier, Strategy and serious alternatives, strongest Evidence and
    objections, branch/Candidate state, resources, holds, and predecessor
    checkpoint, with lossless access to exact underlying research material;
-2. record whether it adopts, revises, or stops the predecessor Strategy rather
-   than silently inheriting it;
-3. state its bounded objective, explicit non-goals, resources, validation
+2. state its bounded objective, explicit non-goals, resources, validation
    criteria, and stopping conditions; and
-4. preserve canonical/public/provider-expansion/credential/destructive effects
+3. preserve canonical/public/provider-expansion/credential/destructive effects
    as disabled unless their separate owner boundary has explicitly changed.
 
 During work, the coordinating Codex chooses Strategy, Context, delegation
@@ -83,9 +81,9 @@ Context/provenance references, resource posture, stopping conditions, and the
 next reassessment. A transcript dump or unsupported summary does not satisfy
 the checkpoint.
 
-One explicit Host process invocation may complete at most two successful
-epochs. That is a per-run resource stop, not permanent Mission completion; a
-later explicit start may reconstruct and continue the same Mission.
+One explicit Host process invocation may continue through finite checkpointed
+successor epochs. No arbitrary epoch count ends the research; semantic stop,
+operator stop, retained resource watchdogs, or failure close the process.
 
 The Mission Host may observe, transport, or persist that checkpoint
 mechanically, but only the executive authors its semantic content. If a Goal

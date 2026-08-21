@@ -127,8 +127,9 @@ Candidate, Admission, or canonical-mutation path.
 
 The active runtime contract supplies the project identity, objective, and
 resource limits. Sol/Ultra is selected when Codex is launched, not attested
-after launch. One explicit Host process run completes at most two successful
-epochs; a later explicit start may continue the same Mission.
+after launch. One explicit Host process may continue through finite checkpointed
+successor epochs until semantic stop, operator stop, a retained resource
+watchdog, or failure; no epoch count ends the research.
 
 ## Admission behavior
 

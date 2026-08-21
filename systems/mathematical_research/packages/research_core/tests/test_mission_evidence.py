@@ -92,7 +92,6 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             objective="Test one falsifiable RH-facing discriminator.",
             non_goals=("Do not claim RH.",),
             resource_limits={
-                "token_budget": 100_000,
                 "elapsed_time_seconds": 7_200,
                 "native_subagent_concurrency": 2,
                 "formal_attempt_limit": 0,

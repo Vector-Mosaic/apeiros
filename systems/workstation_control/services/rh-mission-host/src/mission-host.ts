@@ -23,18 +23,13 @@ import {
   type JsonObject,
   type MissionOwnerBridge,
   type OpenExecutiveEpochInput,
-  type SuccessorDisposition,
 } from './mission-bridge.js'
 
 export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v3'
 const MISSION_TOOL_NAME = 'rh_mission'
-const SUCCESSOR_DISPOSITION_TOOL_NAME = 'rh_successor_disposition'
-const SUCCESSOR_DISPOSITIONS = new Set<SuccessorDisposition>(['adopt', 'revise', 'stop'])
 const USAGE_LIMITED_REASON = 'usageLimited'
-const BUDGET_LIMITED_REASON = 'budgetLimited'
 const WALL_CLOCK_LIMITED_REASON = 'wallClockDeadline'
 const USAGE_LIMITED_STOP = 'usage_limited' as GoalEpochStopReason
-const BUDGET_LIMITED_STOP = 'budget_limited' as GoalEpochStopReason
 
 export interface CodexEpochBoundary {
   start(): Promise<void>
@@ -47,7 +42,6 @@ export interface CodexEpochBoundary {
     recovery?: Readonly<{
       phase: 'pending' | 'registered'
       expectedObjective: string
-      expectedTokenBudget: number
     }>,
   ): Promise<GoalEpochStopResult>
   finalizeCompletedGoalEpoch(threadId: string): Promise<GoalEpochState>
@@ -70,9 +64,8 @@ export interface ActiveGoalState {
   phase: 'pending' | 'registered'
   threadId: string
   objective: string
-  tokenBudget: number
   workspaceRoot: string
-  openingDisposition: 'initial' | SuccessorDisposition | null
+  openingDisposition: 'initial' | 'undecided'
   executiveEpochId: string | null
   failureReason: string | null
 }
@@ -100,10 +93,9 @@ export interface MissionHostStateStore {
 
 export interface MissionHostRunResult {
   status:
-    | 'completed_epoch_limit'
-    | 'stopped_by_successor'
+    | 'stopped_semantically'
     | 'usage_limited'
-    | 'budget_limited'
+    | 'wall_clock_limited'
     | 'operator_stopped'
   completedEpochs: number
   finalContinuity: ContinuityState | null
@@ -121,7 +113,7 @@ export type MissionOwnerBridgeFactory = () => MissionOwnerBridge
 type EpochMonitorResult =
   | Readonly<{ status: 'completed'; continuity: ContinuityState; reconstruction: JsonObject }>
   | Readonly<{ status: 'usage_limited' }>
-  | Readonly<{ status: 'budget_limited' }>
+  | Readonly<{ status: 'wall_clock_limited' }>
   | Readonly<{ status: 'operator_stop' }>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -139,10 +131,6 @@ function exactKeys(value: Record<string, unknown>, expected: readonly string[]):
   const actual = Object.keys(value).sort()
   const wanted = [...expected].sort()
   return actual.length === wanted.length && actual.every((key, index) => key === wanted[index])
-}
-
-function isSuccessorDisposition(value: unknown): value is SuccessorDisposition {
-  return typeof value === 'string' && SUCCESSOR_DISPOSITIONS.has(value as SuccessorDisposition)
 }
 
 function pathKey(value: string): string {
@@ -198,7 +186,6 @@ function assertActiveGoal(value: unknown, config: MissionHostConfig): asserts va
       'phase',
       'threadId',
       'objective',
-      'tokenBudget',
       'workspaceRoot',
       'openingDisposition',
       'executiveEpochId',
@@ -211,9 +198,6 @@ function assertActiveGoal(value: unknown, config: MissionHostConfig): asserts va
   }
   requiredText(value.threadId, 'active Goal threadId')
   requiredText(value.objective, 'active Goal objective')
-  if (value.tokenBudget !== config.tokenBudget) {
-    throw new Error('RH Mission Host active Goal changed its token budget')
-  }
   const workspaceRoot = requiredText(value.workspaceRoot, 'active Goal workspaceRoot')
   if (
     !path.isAbsolute(workspaceRoot) ||
@@ -225,7 +209,7 @@ function assertActiveGoal(value: unknown, config: MissionHostConfig): asserts va
   const opening = value.openingDisposition
   if (
     (value.role === 'predecessor' && opening !== 'initial') ||
-    (value.role === 'fresh_successor' && opening !== null && !isSuccessorDisposition(opening))
+    (value.role === 'fresh_successor' && opening !== 'undecided')
   ) {
     throw new Error('RH Mission Host active Goal opening disposition differs from its role')
   }
@@ -457,21 +441,6 @@ function continuityFromReconstruction(
       }
     }
   }
-  if (
-    active?.role === 'fresh_successor' &&
-    active.openingDisposition === 'stop' &&
-    active.executiveEpochId &&
-    isRecord(reconstruction.continuity_head) &&
-    reconstruction.continuity_head.kind === 'executive_epoch'
-  ) {
-    return {
-      kind: 'executive_epoch',
-      ownerId: active.executiveEpochId,
-      disposition: 'stop',
-      failureReason: null,
-      epochThreadId,
-    }
-  }
   return null
 }
 
@@ -487,7 +456,7 @@ function sameContinuity(left: ContinuityState, right: ContinuityState): boolean 
 function objectiveForRole(config: MissionHostConfig, role: ExecutiveRole): string {
   return role === 'predecessor'
     ? config.objective
-    : `${config.objective} Begin by independently deciding whether the durable frontier should be adopted, revised, or stopped.`
+    : `${config.objective} Continue from the reconstructed durable frontier using independent mathematical judgment.`
 }
 
 export class MissionHost {
@@ -573,15 +542,11 @@ export class MissionHost {
   }
 
   private openInput(active: ActiveGoalState): OpenExecutiveEpochInput {
-    if (active.openingDisposition === null) {
-      throw new Error('Executive Epoch cannot open before a disposition is bound')
-    }
     return {
       role: active.role,
       openingDisposition: active.openingDisposition,
       rootThreadId: active.threadId,
       objective: active.objective,
-      tokenBudget: active.tokenBudget,
       wallClockMs: this.config.wallClockMs,
       maxConcurrentSubagents: this.config.maxConcurrentSubagents,
       workspaceRoot: active.workspaceRoot,
@@ -598,22 +563,11 @@ export class MissionHost {
       throw new Error('Mission owner replay returned a different Executive Epoch identity')
     }
     const priorId = active.executiveEpochId
-    const priorContinuity = structuredClone(this.requireState().continuity)
     active.executiveEpochId = id
-    if (active.role === 'fresh_successor' && active.openingDisposition === 'stop') {
-      this.requireState().continuity = {
-        kind: 'executive_epoch',
-        ownerId: id,
-        disposition: 'stop',
-        failureReason: null,
-        epochThreadId: active.threadId,
-      }
-    }
     try {
       await this.saveState()
     } catch (error) {
       active.executiveEpochId = priorId
-      this.requireState().continuity = priorContinuity
       throw error
     }
     return opened
@@ -633,18 +587,15 @@ export class MissionHost {
       phase: 'pending',
       threadId: identity.threadId,
       objective: pending.objective,
-      tokenBudget: this.config.tokenBudget,
       workspaceRoot: pending.workspaceRoot,
-      openingDisposition: pending.role === 'predecessor' ? 'initial' : null,
+      openingDisposition: pending.role === 'predecessor' ? 'initial' : 'undecided',
       executiveEpochId: null,
       failureReason: null,
     }
     state.activeGoal = active
     this.activeGoal = active
     await this.saveState()
-    if (active.role === 'predecessor') {
-      await this.openActiveEpoch(active)
-    }
+    await this.openActiveEpoch(active)
   }
 
   async onDynamicToolCall(call: DynamicToolCall): Promise<DynamicToolCallResult> {
@@ -653,52 +604,11 @@ export class MissionHost {
       if (active.phase !== 'registered' || call.threadId !== active.threadId) {
         throw new Error('dynamic tool call is outside the registered Executive Epoch')
       }
-      if (call.tool === SUCCESSOR_DISPOSITION_TOOL_NAME) {
-        if (
-          active.role !== 'fresh_successor' ||
-          !isRecord(call.arguments) ||
-          !exactKeys(call.arguments, ['disposition']) ||
-          !isSuccessorDisposition(call.arguments.disposition)
-        ) {
-          throw new Error('successor disposition requires one adopt, revise, or stop choice')
-        }
-        const disposition = call.arguments.disposition
-        if (active.openingDisposition !== null && active.openingDisposition !== disposition) {
-          throw new Error('successor disposition replay attempted to change the durable choice')
-        }
-        if (active.openingDisposition === null) {
-          active.openingDisposition = disposition
-          await this.saveState()
-        }
-        const opened = active.executiveEpochId ? { replayed: true } : await this.openActiveEpoch(active)
-        return {
-          success: true,
-          contentItems: [
-            {
-              type: 'inputText',
-              text: JSON.stringify({
-                status: 'completed',
-                operation: 'successor_disposition',
-                disposition,
-                semantic_authority: disposition !== 'stop',
-                owner_result: opened,
-              }),
-            },
-          ],
-        }
-      }
       if (call.tool !== MISSION_TOOL_NAME) {
         throw new Error('unknown RH Mission Host dynamic tool')
       }
       if (!active.executiveEpochId) {
         throw new Error('Mission semantic call arrived before owner Executive Epoch authority')
-      }
-      if (
-        active.role === 'fresh_successor' &&
-        active.openingDisposition !== 'adopt' &&
-        active.openingDisposition !== 'revise'
-      ) {
-        throw new Error('fresh successor semantics require prior adopt or revise authority')
       }
       const result = await this.requireBridge().executeSemanticOperation(call.arguments, {
         role: active.role,
@@ -760,11 +670,9 @@ export class MissionHost {
     const resourceFailureReason =
       context.reason === 'usage_limited'
         ? USAGE_LIMITED_REASON
-        : context.reason === 'budget_limited'
-          ? BUDGET_LIMITED_REASON
-          : context.reason === 'wall_clock_deadline'
-            ? WALL_CLOCK_LIMITED_REASON
-            : null
+        : context.reason === 'wall_clock_deadline'
+          ? WALL_CLOCK_LIMITED_REASON
+          : null
     if (resourceFailureReason && active.failureReason === null) {
       active.failureReason = resourceFailureReason
       await this.saveState()
@@ -846,21 +754,6 @@ export class MissionHost {
       throw new Error('fresh successor requires owner reconstruction')
     }
     const dynamicTools: BoundedGoalEpochRequest['dynamicTools'] = [
-      ...(role === 'fresh_successor'
-        ? [
-            {
-              type: 'function' as const,
-              name: SUCCESSOR_DISPOSITION_TOOL_NAME,
-              description: 'Independently choose whether to adopt, revise, or stop the durable frontier.',
-              inputSchema: {
-                type: 'object',
-                properties: { disposition: { type: 'string', enum: ['adopt', 'revise', 'stop'] } },
-                required: ['disposition'],
-                additionalProperties: false,
-              },
-            },
-          ]
-        : []),
       {
         type: 'function' as const,
         name: MISSION_TOOL_NAME,
@@ -871,8 +764,8 @@ export class MissionHost {
     const successorInstruction =
       role === 'fresh_successor'
         ? [
-            'First use rh_successor_disposition to choose adopt, revise, or stop independently.',
-            'If you stop, do not perform Mission semantics. If you adopt or revise, continue useful research in this same Goal.',
+            'Use the read-only owner reconstruction below to understand the durable frontier.',
+            'Exercise independent mathematical judgment through ordinary research, Strategy, and Continuation Checkpoint semantics; adopt, revise, redirect, or stop only as warranted by the work.',
             `Read-only owner reconstruction:\n${JSON.stringify(successorReconstruction)}`,
           ]
         : []
@@ -884,13 +777,10 @@ export class MissionHost {
         'Choose whether workers help, how many to use within the concurrency limit, and what roles or questions are productive.',
         'Worker assignments and readable outputs are preserved automatically. Interpret material you rely on through the owner before using it in Strategy.',
         'Use rh_mission as the only Mission semantic console. Retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
-        'After the first substantive owner or worker result, synthesize before starting another retrieve, delegation, or wait cycle. A supported partial result or precise obstruction is enough to revise Strategy when warranted and commit a truthful Continuation Checkpoint.',
-        'The hard token limit is containment, not a wrap-up phase. Do not defer a useful checkpoint while waiting for an ideal or exhaustive result.',
+        'At a natural terminal point, commit a truthful Continuation Checkpoint that preserves the useful mathematical frontier.',
         'Do not claim that finite work, agreement, or this noncanonical Mission establishes RH.',
         ...successorInstruction,
       ].join('\n'),
-      instructionHierarchy: { authorityRoot: this.config.repoRoot, targetPath: this.config.repoRoot },
-      tokenBudget: this.config.tokenBudget,
       wallClockMs: this.config.wallClockMs,
       dynamicTools,
     } as BoundedGoalEpochRequest
@@ -942,16 +832,10 @@ export class MissionHost {
         await this.containActive(boundary, USAGE_LIMITED_STOP, USAGE_LIMITED_REASON)
         return { status: 'usage_limited' }
       }
-      if (
-        observed.goal?.status === 'budgetLimited' ||
-        active.failureReason === BUDGET_LIMITED_REASON ||
-        active.failureReason === WALL_CLOCK_LIMITED_REASON
-      ) {
-        const ownerReason = active.failureReason ?? BUDGET_LIMITED_REASON
-        active.failureReason = ownerReason
+      if (active.failureReason === WALL_CLOCK_LIMITED_REASON) {
         await this.saveState()
-        await this.containActive(boundary, BUDGET_LIMITED_STOP, ownerReason)
-        return { status: 'budget_limited' }
+        await this.containActive(boundary, 'wall_clock_deadline', WALL_CLOCK_LIMITED_REASON)
+        return { status: 'wall_clock_limited' }
       }
       if (!observed.goal || ['paused', 'blocked'].includes(observed.goal.status)) {
         throw new Error(`Executive Epoch reached non-success terminal ${observed.goal?.status ?? 'goal_absent'}`)
@@ -1019,13 +903,13 @@ export class MissionHost {
 
   private async recoverActiveGoal(
     reconstruction: JsonObject,
-  ): Promise<'ready' | 'usage_limited' | 'budget_limited'> {
+  ): Promise<'ready' | 'usage_limited' | 'wall_clock_limited'> {
     const active = this.requireState().activeGoal
     if (!active) {
       return 'ready'
     }
     this.activeGoal = active
-    if (!active.executiveEpochId && active.openingDisposition !== null) {
+    if (!active.executiveEpochId) {
       await this.openActiveEpoch(active)
       reconstruction = await this.requireBridge().reconstruct('host')
     }
@@ -1041,15 +925,12 @@ export class MissionHost {
         const stopped = await boundary.stopBoundedGoalEpoch(active.threadId, 'dead_runner_recovery', {
           phase: active.phase,
           expectedObjective: active.objective,
-          expectedTokenBudget: active.tokenBudget,
         })
         if (!stopped.goalCleared) {
           throw new Error('dead Goal recovery did not clear the Goal')
         }
         if (stopped.goal?.status === 'usageLimited') {
           recoveredFailureReason = USAGE_LIMITED_REASON
-        } else if (stopped.goal?.status === 'budgetLimited') {
-          recoveredFailureReason = BUDGET_LIMITED_REASON
         }
       } finally {
         this.recovering = false
@@ -1072,13 +953,8 @@ export class MissionHost {
     if (terminal?.failureReason === USAGE_LIMITED_REASON || recoveredFailureReason === USAGE_LIMITED_REASON) {
       return 'usage_limited'
     }
-    if (
-      terminal?.failureReason === BUDGET_LIMITED_REASON ||
-      terminal?.failureReason === WALL_CLOCK_LIMITED_REASON ||
-      recoveredFailureReason === BUDGET_LIMITED_REASON ||
-      recoveredFailureReason === WALL_CLOCK_LIMITED_REASON
-    ) {
-      return 'budget_limited'
+    if (terminal?.failureReason === WALL_CLOCK_LIMITED_REASON || recoveredFailureReason === WALL_CLOCK_LIMITED_REASON) {
+      return 'wall_clock_limited'
     }
     return 'ready'
   }
@@ -1097,9 +973,9 @@ export class MissionHost {
         finalContinuity: this.requireState().continuity,
       }
     }
-    if (recovered === 'budget_limited') {
+    if (recovered === 'wall_clock_limited') {
       return {
-        status: 'budget_limited',
+        status: 'wall_clock_limited',
         completedEpochs: this.completedEpochsThisRun,
         finalContinuity: this.requireState().continuity,
       }
@@ -1115,9 +991,12 @@ export class MissionHost {
     } else if (reconstruction.continuity_head !== null && reconstruction.continuity_head !== undefined) {
       throw new Error('Mission owner has continuity absent from the fresh Host state')
     }
-    if (state.continuity?.kind === 'executive_epoch' && state.continuity.disposition === 'stop') {
+    if (
+      state.continuity?.disposition === 'stop' &&
+      ['checkpoint', 'executive_epoch'].includes(state.continuity.kind)
+    ) {
       return {
-        status: 'stopped_by_successor',
+        status: 'stopped_semantically',
         completedEpochs: this.completedEpochsThisRun,
         finalContinuity: state.continuity,
       }
@@ -1139,24 +1018,17 @@ export class MissionHost {
           finalContinuity: this.requireState().continuity,
         }
       }
-      if (result.status === 'budget_limited') {
+      if (result.status === 'wall_clock_limited') {
         return {
-          status: 'budget_limited',
+          status: 'wall_clock_limited',
           completedEpochs: this.completedEpochsThisRun,
           finalContinuity: this.requireState().continuity,
         }
       }
       reconstruction = result.reconstruction
-      if (role === 'fresh_successor' && result.continuity.disposition === 'stop') {
+      if (result.continuity.disposition === 'stop') {
         return {
-          status: 'stopped_by_successor',
-          completedEpochs: this.completedEpochsThisRun,
-          finalContinuity: result.continuity,
-        }
-      }
-      if (this.completedEpochsThisRun >= this.config.maxEpochsPerRun) {
-        return {
-          status: 'completed_epoch_limit',
+          status: 'stopped_semantically',
           completedEpochs: this.completedEpochsThisRun,
           finalContinuity: result.continuity,
         }

@@ -563,15 +563,16 @@ A Continuation Checkpoint is the durable semantic handoff containing the
 Mission connection, Strategy and rationale, rejected alternatives, live and
 dormant branches, strongest Evidence and objections, failed mechanisms,
 Context and provenance references, resource posture, stopping conditions, and
-the next reassessment. A successor epoch reconstructs from the ledger and
-explicitly adopts, revises, or stops the predecessor Strategy.
+the next reassessment. A successor epoch opens as undecided, reconstructs from
+the ledger, and expresses adoption, revision, redirection, or stop through
+ordinary Strategy and checkpoint work.
 
 **Truth and non-claim boundary.** An epoch is not the Mission, a proof object,
 an Admission role, a process-health guarantee, or a transcript identity.
 Completing, resuming, or replacing an epoch changes no canonical mathematics.
 The predecessor transcript is provenance and is excluded from the successor's
-initial independent disposition; after the successor records `adopt`, `revise`,
-or `stop`, it may retrieve that transcript when useful to later research.
+initial reconstruction. This creates no disposition prerequisite: authorized
+research material remains retrievable through the owner when useful.
 
 **Distinctions and relationships.** Mission owns the durable objective and
 operational envelope; the Executive Epoch temporarily exercises semantic

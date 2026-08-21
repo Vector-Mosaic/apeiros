@@ -288,11 +288,13 @@ Store/CAS integrity failure stops the Host.
 
 The Host asks the owner for a concise reconstruction containing the current
 frontier, Strategy, selected evidence, open questions, and next reassessment.
-A fresh successor receives that reconstruction without the predecessor
-transcript and independently chooses `adopt`, `revise`, or `stop`.
-One explicit Host process run completes at most two successful epochs; the
-counter is not durable Mission state, so a later explicit start may continue
-the same Mission.
+A fresh successor opens as undecided, receives that reconstruction without the
+predecessor transcript, and expresses `adopt`, `revise`, `redirect`, or `stop`
+through ordinary Strategy and checkpoint semantics. There is no separate
+disposition tool or first-call gate.
+One explicit Host process may continue through finite checkpointed successor
+epochs until semantic stop, operator stop, a retained resource watchdog, or
+failure. No epoch count ends the research.
 
 There is no separate provider-free Gate-A qualification prerequisite for
 ordinary noncanonical research. The retired Gate-A artifacts and Windows Host

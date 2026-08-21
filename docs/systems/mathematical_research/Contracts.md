@@ -232,6 +232,8 @@ The active RH runtime contract contains only the project identity, research
 objective, and resource limits. Model/provider selection is Host launch
 configuration, and the semantic operation projection comes from the owner;
 neither is copied into the runtime contract as an attestation schema.
+The runtime does not assign a token quota to an Executive Epoch; token usage is
+observational and does not terminate research.
 
 The owner derives database identities and record references internally and
 returns simple owner ids. Callers provide meaningful content and ordinary
@@ -241,9 +243,8 @@ assignments and outputs cross the boundary directly. No separate Gate-A
 software qualifier, bootstrap receipt, or qualification-specific launch
 profile sits between a valid Mission and its bounded noncanonical research.
 
-At most two successfully completed epochs run in one explicit Host process
-invocation. That count is process-local and does not permanently exhaust the
-Mission. A local invalid or stale material capture is reported without
+An explicit Host process may continue through finite checkpointed successor
+epochs without a count-based stop. A local invalid or stale material capture is reported without
 discarding unrelated work; a shared Store/CAS integrity failure remains fatal.
 
 This route has no canonical or public effect.

@@ -39,14 +39,12 @@ export type ThreadGoalStatus =
   | 'paused'
   | 'blocked'
   | 'usageLimited'
-  | 'budgetLimited'
   | 'complete'
 
 export type ThreadGoal = {
   threadId: string
   objective: string
   status: ThreadGoalStatus
-  tokenBudget: number | null
   tokensUsed: number
   timeUsedSeconds: number
   createdAt: number
@@ -73,7 +71,6 @@ export type BoundedGoalEpochRequest = {
   objective: string
   developerInstructions: string
   instructionHierarchy?: GoalEpochInstructionHierarchy
-  tokenBudget: number
   wallClockMs: number
   dynamicTools: readonly DynamicToolSpec[]
 }
@@ -139,7 +136,6 @@ export type GoalEpochState = {
 export type GoalEpochStopReason =
   | 'wall_clock_deadline'
   | 'usage_limited'
-  | 'budget_limited'
   | 'operator_stop'
   | 'boundary_shutdown'
   | 'turn_start_failure'
@@ -170,7 +166,6 @@ export type GoalEpochStopResult = {
 export type DeadRunnerRecoveryRequest = Readonly<{
   phase: 'pending' | 'registered'
   expectedObjective: string
-  expectedTokenBudget: number
 }>
 
 export type GoalEpochMaterializedIdentity = Readonly<{
@@ -209,7 +204,6 @@ type ValidatedBoundedGoalEpochRequest = {
   objective: string
   developerInstructions: string
   readOnlyRoots: readonly string[]
-  tokenBudget: number
   wallClockMs: number
   maxConcurrentSubagents: number
   permissionProfileId: string
@@ -232,7 +226,6 @@ type GoalRuntime = {
   threadId: string
   workspaceRoot: string
   expectedObjective: string
-  expectedTokenBudget: number
   maxConcurrentSubagents: number
   goal: ThreadGoal | null
   threadStatus: unknown
@@ -275,8 +268,6 @@ const GOAL_WALL_CLOCK_MAX_MS = 7 * 24 * 60 * 60 * 1_000
 const MAX_CONCURRENT_SUBAGENTS = 16
 const MAX_DYNAMIC_TOOLS = 8
 const MAX_DYNAMIC_TOOL_RESULT_UTF8_BYTES = 4 * 1024 * 1024
-const CALLBACK_TIMEOUT_MS = 20_000
-const FIRST_TURN_TIMEOUT_MS = 20_000
 const DYNAMIC_TOOL_NAME = /^[A-Za-z0-9_-]+$/
 const PERMISSION_PROFILE_ID = /^[A-Za-z0-9_.-]+$/
 const DISABLED_FEATURES = [
@@ -615,10 +606,9 @@ function coerceThreadGoal(value: unknown): ThreadGoal {
     !candidate ||
     typeof candidate.threadId !== 'string' ||
     typeof candidate.objective !== 'string' ||
-    !['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'].includes(
+    !['active', 'paused', 'blocked', 'usageLimited', 'complete'].includes(
       String(candidate.status),
     ) ||
-    (candidate.tokenBudget !== null && !Number.isSafeInteger(candidate.tokenBudget)) ||
     !Number.isSafeInteger(candidate.tokensUsed) ||
     !Number.isFinite(candidate.timeUsedSeconds) ||
     !Number.isFinite(candidate.createdAt) ||
@@ -1021,11 +1011,7 @@ export class CodexAppServerBoundary
     const observation = { observationId, ...input }
     runtime.materials.set(observationId, observation)
     const delivery = this.options.onNativeMaterialObserved
-      ? withTimeout(
-          this.options.onNativeMaterialObserved(observation),
-          CALLBACK_TIMEOUT_MS,
-          'native material preservation timed out',
-        )
+      ? this.options.onNativeMaterialObserved(observation)
       : Promise.resolve()
     runtime.pendingMaterials.set(observationId, delivery)
     void delivery.then(
@@ -1170,12 +1156,8 @@ export class CodexAppServerBoundary
         return
       }
       const goal = coerceThreadGoal(message?.params?.goal)
-      if (
-        goal.threadId !== runtime.threadId ||
-        goal.objective !== runtime.expectedObjective ||
-        goal.tokenBudget !== runtime.expectedTokenBudget
-      ) {
-        throw new Error('Goal update changed the bounded objective or token limit')
+      if (goal.threadId !== runtime.threadId || goal.objective !== runtime.expectedObjective) {
+        throw new Error('Goal update changed the bounded objective')
       }
       runtime.goal = goal
       if (goal.status !== 'active') {
@@ -1185,11 +1167,6 @@ export class CodexAppServerBoundary
         this.clearDeadline(runtime)
       } else if (goal.status === 'usageLimited') {
         this.scheduleStop(runtime.threadId, 'usage_limited')
-      } else if (
-        goal.status === 'budgetLimited' ||
-        (goal.tokenBudget !== null && goal.tokensUsed >= goal.tokenBudget)
-      ) {
-        this.scheduleStop(runtime.threadId, 'budget_limited')
       }
       return
     }
@@ -1361,7 +1338,7 @@ export class CodexAppServerBoundary
     if (!callback) {
       throw new Error('bounded Goal stop callback is unavailable')
     }
-    await withTimeout(callback(context), CALLBACK_TIMEOUT_MS, 'bounded Goal stop callback timed out')
+    await callback(context)
   }
 
   private validateBoundedGoalEpochRequest(
@@ -1389,7 +1366,6 @@ export class CodexAppServerBoundary
       request.developerInstructions,
       'developerInstructions',
     )
-    const tokenBudget = requireInteger(request.tokenBudget, 'tokenBudget', 1, Number.MAX_SAFE_INTEGER)
     const wallClockMs = requireInteger(
       request.wallClockMs,
       'wallClockMs',
@@ -1409,7 +1385,6 @@ export class CodexAppServerBoundary
       objective,
       developerInstructions: renderInstructions(developerInstructions, instructionSources),
       readOnlyRoots: normalizedPolicy.readOnlyRoots,
-      tokenBudget,
       wallClockMs,
       maxConcurrentSubagents: normalizedPolicy.maxConcurrentSubagents,
       permissionProfileId: normalizedPolicy.permissionProfileId,
@@ -1483,7 +1458,6 @@ export class CodexAppServerBoundary
       threadId,
       workspaceRoot: request.workspaceRoot,
       expectedObjective: request.objective,
-      expectedTokenBudget: request.tokenBudget,
       maxConcurrentSubagents: request.maxConcurrentSubagents,
       goal: null,
       threadStatus: result.thread?.status ?? null,
@@ -1514,33 +1488,17 @@ export class CodexAppServerBoundary
         threadId,
         objective: request.objective,
         status: 'active',
-        tokenBudget: request.tokenBudget,
       })
       const goal = coerceThreadGoal(extractThreadResult(goalResponse).goal)
       if (
         goal.threadId !== threadId ||
         goal.objective !== request.objective ||
-        goal.status !== 'active' ||
-        goal.tokenBudget !== request.tokenBudget
+        goal.status !== 'active'
       ) {
-        throw new Error('thread/goal/set did not preserve the hard Goal limits')
+        throw new Error('thread/goal/set did not preserve the bounded Goal objective')
       }
       runtime.goal = goal
-      try {
-        await withTimeout(
-          runtime.firstTurn,
-          FIRST_TURN_TIMEOUT_MS,
-          'bounded Goal did not expose its first root turn',
-        )
-      } catch (error) {
-        const read = await this.request('thread/read', { threadId, includeTurns: true }).catch(() => null)
-        const recovered = latestActiveTurnId(extractThreadResult(read)?.thread)
-        if (!recovered) {
-          throw error
-        }
-        runtime.activeTurnId = recovered
-        runtime.acceptingTools = true
-      }
+      await runtime.firstTurn
       return { threadId }
     } catch (error) {
       await this.stopBoundedGoalEpoch(threadId, 'turn_start_failure').catch(() => undefined)
@@ -1736,12 +1694,8 @@ export class CodexAppServerBoundary
       throw error
     }
     const goal = await this.getThreadGoal(threadId)
-    if (
-      goal &&
-      (goal.objective !== recovery.expectedObjective ||
-        goal.tokenBudget !== recovery.expectedTokenBudget)
-    ) {
-      throw new Error('recovered Goal differs from its durable objective or token limit')
+    if (goal && goal.objective !== recovery.expectedObjective) {
+      throw new Error('recovered Goal differs from its durable objective')
     }
     const firstTurn = deferred<string>()
     void firstTurn.promise.catch(() => undefined)
@@ -1749,7 +1703,6 @@ export class CodexAppServerBoundary
       threadId,
       workspaceRoot: path.resolve(this.workspaceRoot),
       expectedObjective: recovery.expectedObjective,
-      expectedTokenBudget: recovery.expectedTokenBudget,
       maxConcurrentSubagents: this.options.goalPolicy?.maxConcurrentSubagents ?? 1,
       goal,
       threadStatus: null,
@@ -1841,8 +1794,6 @@ export class CodexAppServerBoundary
       }
       if (goal && reason === 'usage_limited') {
         goal = { ...goal, status: 'usageLimited' }
-      } else if (goal && reason === 'budget_limited') {
-        goal = { ...goal, status: 'budgetLimited' }
       }
       runtime!.goal = goal
       let goalCleared = false

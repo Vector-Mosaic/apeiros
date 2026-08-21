@@ -135,12 +135,12 @@ the authoring epoch, current Strategy and rationale, rejected
 alternatives, Branch posture, failed mechanisms, strongest Evidence and
 objections, proof obligations, Candidates and holds, material Context and
 provenance references, resource posture, unresolved risks, next
-reassessment, and invalidation conditions. A successor epoch must reconstruct
-from these records without requiring the predecessor transcript and record
-`adopt`, `revise`, or `stop`. Only the executive authors checkpoint meaning;
-the Host may persist or transport it mechanically. Transcript history is
-provenance only and becomes retrievable after the successor's initial
-independent disposition.
+reassessment, and invalidation conditions. A successor epoch opens as
+undecided, reconstructs from these records without requiring the predecessor
+transcript, and expresses continuation or stop through ordinary Strategy and
+checkpoint work. Only the executive authors checkpoint meaning; the Host may
+persist or transport it mechanically. Transcript history is provenance only,
+not a prerequisite or gate on useful research.
 
 If a Goal ends after epoch opening but before a checkpoint, its terminal record
 identifies the last valid checkpoint and the exact interval of committed

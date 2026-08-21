@@ -203,7 +203,7 @@ An Executive Epoch binds at least:
 - one stable epoch id and coordinating Codex thread/Goal identity;
 - its Mission revision and predecessor Continuation Checkpoint when any;
 - bounded objective, explicit non-goals, validation criteria, stopping
-  conditions, and hard token/time/concurrency/compute/effect limits;
+  conditions, and applicable process/concurrency/compute/effect limits;
 - status, lifecycle lease/wake identity, start and end observations, and the
   actor identity authorized to author semantic decisions;
 - one final Continuation Checkpoint or an explicit failed-before-checkpoint
@@ -223,8 +223,9 @@ A Continuation Checkpoint binds at least:
 - the predecessor checkpoint when any.
 
 The checkpoint contains semantic state, not a transcript dump. A successor
-must record `adopt`, `revise`, or `stop` against it before becoming the
-effective executive.
+opens as undecided, reconstructs it, and expresses `adopt`, `revise`,
+`redirect`, or `stop` through ordinary Strategy and checkpoint work. No
+separate disposition call gates useful research.
 
 A Research Session binds at least:
 
@@ -282,8 +283,9 @@ mathematics.
    expansion. Deterministic cataloging and rendering may resolve exact material
    but cannot infer relevance or mathematical direction.
 3. The executive dynamically chooses a native subagent assignment by default.
-   Each worker receives the normal repository instruction hierarchy plus the
-   role-optimal mathematical view. An independence-motivated critic may begin
+   Each worker receives its mathematical assignment, the applicable Mission
+   safety boundary, and the role-optimal mathematical view; general software-
+   repository workflow is not injected into native research cognition. An independence-motivated critic may begin
    without the author's route or verdict only when that improves the exact
    attack objective; it later receives all proof-relevant material before its
    critique is relied on. Ordinary subagent cognition does not become an
@@ -325,8 +327,9 @@ or later Admission decision whose claim requires it.
 6. The coordinating Codex chooses whether to continue, redirect, pause, or
    close while useful work remains inside the effective envelope.
 7. Before the epoch ends, the coordinating Codex writes the required
-   Continuation Checkpoint. The next epoch cannot silently inherit Strategy;
-   it must reconstruct and record `adopt`, `revise`, or `stop`.
+   Continuation Checkpoint. The next epoch opens as undecided, reconstructs the
+   frontier, and records its continuation judgment through normal Strategy and
+   checkpoint semantics when the work warrants it.
 
 A worker-produced Strategy-shaped result remains a proposal and cannot revise
 Strategy until the coordinating Codex authors or explicitly approves the
@@ -484,9 +487,8 @@ projection checks, completed-epoch receipts, and release-transition recovery
 graph.
 
 The active runtime contract contains only the project identity, objective, and
-resource limits. The Host may complete at most two successful epochs in one
-explicit process invocation; that process-local count does not permanently
-exhaust the Mission. A local invalid or stale material-capture rejection is
+resource limits. An explicitly started Host process may continue through finite
+checkpointed successor epochs without a count-based stop. A local invalid or stale material-capture rejection is
 isolated from unrelated work, while a shared Store/CAS integrity failure stops
 the Host. The service remains disabled with `Restart=no` and requires an
 explicit operator start.

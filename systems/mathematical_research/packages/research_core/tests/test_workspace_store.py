@@ -2515,7 +2515,6 @@ class WorkspaceStoreTests(unittest.TestCase):
             objective="Test atomic reservation-ceiling enforcement.",
             non_goals=("Do not produce mathematical conclusions.",),
             resource_limits={
-                "token_budget": 100_000,
                 "elapsed_time_seconds": 7_200,
                 "native_subagent_concurrency": 3,
                 "formal_attempt_limit": 2,

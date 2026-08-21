@@ -60,7 +60,6 @@ function goal(
     threadId,
     objective: 'Advance one bounded mathematical research epoch.',
     status,
-    tokenBudget: 2_000,
     tokensUsed: 0,
     timeUsedSeconds: 0,
     createdAt: 1,
@@ -73,7 +72,6 @@ function request(overrides: Partial<BoundedGoalEpochRequest> = {}): BoundedGoalE
   return {
     objective: 'Advance one bounded mathematical research epoch.',
     developerInstructions: 'Do the bounded work and preserve useful output.',
-    tokenBudget: 2_000,
     wallClockMs: 60_000,
     dynamicTools: [],
     ...overrides,
@@ -155,7 +153,6 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
         typeof params.objective === 'string'
           ? goal(threadId, 'active', {
               objective: params.objective,
-              tokenBudget: Number(params.tokenBudget),
             })
           : {
               ...(existing ?? goal(threadId)),
@@ -361,6 +358,9 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   assert.equal('nickname' in startCall.params, false)
   assert.equal('threadSource' in startCall.params, false)
   assert.equal('sessionId' in startCall.params, false)
+  const goalSetCall = boundary.requests.find((entry) => entry.method === 'thread/goal/set')
+  assert.ok(goalSetCall)
+  assert.equal('tokenBudget' in goalSetCall.params, false)
 
   const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
   assert.equal(state.goal?.status, 'active')
@@ -622,46 +622,54 @@ test('child spawn model metadata does not become a fatal containment gate', asyn
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('usage and token-budget limits automatically stop and retain truthful Goal status', async () => {
-  for (const scenario of [
-    {
-      incomingStatus: 'usageLimited' as const,
-      expectedStatus: 'usageLimited' as const,
-      reason: 'usage_limited' as const,
-      tokensUsed: 500,
+test('provider usage limits automatically stop and retain truthful Goal status', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
     },
-    {
-      incomingStatus: 'active' as const,
-      expectedStatus: 'budgetLimited' as const,
-      reason: 'budget_limited' as const,
-      tokensUsed: 2_000,
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const limitedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited', {
+    tokensUsed: 500,
+  })
+
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, goal: limitedGoal },
+  })
+  await waitUntil(() => stopContexts.length === 1, 'usage_limited containment')
+  await boundary.waitForFatalBoundaryFence()
+  const result = await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+
+  assert.equal(stopContexts[0]?.reason, 'usage_limited')
+  assert.equal(stopContexts[0]?.containmentScope, 'goal_local')
+  assert.equal(result.goal?.status, 'usageLimited')
+  assert.equal(state.goal?.status, 'usageLimited')
+})
+
+test('token usage is telemetry and does not stop an active Goal', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
     },
-  ]) {
-    const stopContexts: GoalEpochStopContext[] = []
-    const boundary = new FakeGoalBoundary({
-      onGoalTermination: async (context) => {
-        stopContexts.push(context)
-      },
-    })
-    await boundary.startBoundedGoalEpoch(request())
-    const limitedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, scenario.incomingStatus, {
-      tokensUsed: scenario.tokensUsed,
-    })
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const activeGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'active', {
+    tokensUsed: Number.MAX_SAFE_INTEGER,
+  })
 
-    await boundary.deliver({
-      method: 'thread/goal/updated',
-      params: { threadId: ROOT_THREAD_ID, goal: limitedGoal },
-    })
-    await waitUntil(() => stopContexts.length === 1, scenario.reason + ' containment')
-    await boundary.waitForFatalBoundaryFence()
-    const result = await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
-    const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, goal: activeGoal },
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
 
-    assert.equal(stopContexts[0]?.reason, scenario.reason)
-    assert.equal(stopContexts[0]?.containmentScope, 'goal_local')
-    assert.equal(result.goal?.status, scenario.expectedStatus)
-    assert.equal(state.goal?.status, scenario.expectedStatus)
-  }
+  assert.equal(stopContexts.length, 0)
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'active')
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
 test('stop contains nested descendants deepest-first without subtree receipt proof', async () => {

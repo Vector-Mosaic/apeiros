@@ -32,6 +32,7 @@ from research_core.mission_executive import (  # noqa: E402
     commit_continuation_checkpoint,
     commit_executive_epoch,
     commit_failed_executive_epoch,
+    executive_epoch_record_from_document,
     issue_executive_strategy_decision,
     prepare_checkpoint_reference,
     prepare_continuation_checkpoint,
@@ -116,7 +117,6 @@ class MissionExecutiveTests(unittest.TestCase):
     @staticmethod
     def _limits():
         return {
-            "token_budget": 100_000,
             "elapsed_time_seconds": 7_200,
             "native_subagent_concurrency": 3,
             "formal_attempt_limit": 0,
@@ -391,6 +391,23 @@ class MissionExecutiveTests(unittest.TestCase):
             ),
         )
 
+    def test_new_epoch_has_no_token_quota_and_legacy_history_remains_readable(
+        self,
+    ) -> None:
+        record = self._prepare_epoch()
+        self.assertEqual(record.document["schema_version"], 2)
+        self.assertNotIn("token_budget", record.document["resource_limits"])
+
+        legacy = deep_thaw(record.document)
+        legacy["schema_version"] = 1
+        legacy["resource_limits"]["token_budget"] = 100_000
+        restored = executive_epoch_record_from_document(legacy)
+        self.assertEqual(restored.document["schema_version"], 1)
+        self.assertEqual(
+            restored.document["resource_limits"]["token_budget"],
+            100_000,
+        )
+
     def test_epoch_open_is_durable_reissuable_and_exactly_replayable(self) -> None:
         record, first = self._open_epoch()
         self.assertFalse(first.outcome.replayed)
@@ -493,7 +510,6 @@ class MissionExecutiveTests(unittest.TestCase):
             checkpoint.digest_sha256,
         )
         self.assertFalse(frontier["transcript_required"])
-        self.assertTrue(frontier["successor_disposition_required"])
         self.assertEqual(frontier["canonical_effect"], "none")
         self.assertEqual(frontier["mathematical_effect"], "none")
         self.assertEqual(frontier["strategy_effect"], "none")

@@ -81,7 +81,6 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
             "openingDisposition",
             "rootThreadId",
             "objective",
-            "tokenBudget",
             "wallClockMs",
             "maxConcurrentSubagents",
             "workspaceRoot",
@@ -675,7 +674,7 @@ def _current_epoch_binding(interface: Any) -> Mapping[str, Any]:
     disposition = document.get("opening_disposition")
     if disposition == "initial":
         role = "predecessor"
-    elif disposition in {"adopt", "revise"}:
+    elif disposition in {"undecided", "adopt", "revise"}:
         role = "fresh_successor"
     else:
         raise MissionInterfaceError(

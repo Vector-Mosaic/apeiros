@@ -83,6 +83,34 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
       },
     },
   })
+
+  capturedRequest = undefined
+  await bridge.openExecutiveEpoch({
+    role: 'fresh_successor',
+    openingDisposition: 'undecided',
+    rootThreadId: 'thread.successor',
+    objective: 'Advance RH.',
+    wallClockMs: 21_600_000,
+    maxConcurrentSubagents: 2,
+    workspaceRoot,
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'open_executive_epoch',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      role: 'fresh_successor',
+      openingDisposition: 'undecided',
+      rootThreadId: 'thread.successor',
+      objective: 'Advance RH.',
+      wallClockMs: 21_600_000,
+      maxConcurrentSubagents: 2,
+      workspaceRoot,
+    },
+  })
   assert.deepEqual(fs.readdirSync(runtimeDir), [])
 })
 

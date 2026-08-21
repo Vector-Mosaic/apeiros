@@ -113,7 +113,6 @@ class MissionInterfaceTests(unittest.TestCase):
     @staticmethod
     def _limits() -> dict[str, object]:
         return {
-            "token_budget": 10_000,
             "elapsed_time_seconds": 3_600,
             "native_subagent_concurrency": 2,
             "formal_attempt_limit": 0,
@@ -215,7 +214,6 @@ class MissionInterfaceTests(unittest.TestCase):
             "openingDisposition": "initial",
             "rootThreadId": "thread.successor-choice.predecessor",
             "objective": "Produce one exact predecessor frontier.",
-            "tokenBudget": 10_000,
             "wallClockMs": 3_600_000,
             "maxConcurrentSubagents": 2,
             "workspaceRoot": str(self.store.paths.root),
@@ -238,13 +236,12 @@ class MissionInterfaceTests(unittest.TestCase):
         )
         return str(checkpoint["record_id"])
 
-    def _host_successor_binding(self, disposition: str) -> dict[str, object]:
+    def _host_successor_binding(self) -> dict[str, object]:
         return {
             "role": "fresh_successor",
-            "openingDisposition": disposition,
+            "openingDisposition": "undecided",
             "rootThreadId": "thread.successor-choice.fresh",
             "objective": "Independently disposition the exact predecessor frontier.",
-            "tokenBudget": 5_000,
             "wallClockMs": 1_800_000,
             "maxConcurrentSubagents": 1,
             "workspaceRoot": str(self.store.paths.root),
@@ -336,7 +333,6 @@ class MissionInterfaceTests(unittest.TestCase):
                     "openingDisposition": "initial",
                     "rootThreadId": "thread.expiry.race",
                     "objective": "Prove expiry cannot race epoch creation.",
-                    "tokenBudget": 1_000,
                     "wallClockMs": 60_000,
                     "maxConcurrentSubagents": 1,
                     "workspaceRoot": str(self.store.paths.root),
@@ -693,12 +689,15 @@ class MissionInterfaceTests(unittest.TestCase):
             "openingDisposition": "initial",
             "rootThreadId": "thread.open.replay",
             "objective": "Open one exact disposable Executive Epoch.",
-            "tokenBudget": 10_000,
             "wallClockMs": 3_600_000,
             "maxConcurrentSubagents": 2,
             "workspaceRoot": str(self.store.paths.root),
         }
         first = self.interface.open_executive_epoch_from_owner(binding)
+        self.assertNotIn(
+            "token_budget",
+            self.interface.current_epoch()["entry"]["document"]["resource_limits"],
+        )
         commit_after_first = self.store.read_metadata()["current_project_commit"]
         replay = self.interface.open_executive_epoch_from_owner(binding)
         self.assertFalse(first["replayed"])
@@ -730,55 +729,39 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertEqual(opened["opening_disposition"], "initial")
         self.assertEqual(self.interface.current_epoch()["state"], "open")
 
-    def test_host_successor_adopt_opens_exact_research_authority(self) -> None:
+    def test_host_successor_opens_undecided_research_authority(self) -> None:
         self._checkpoint_host_predecessor()
         opened = self.interface.open_executive_epoch_from_owner(
-            self._host_successor_binding("adopt")
+            self._host_successor_binding()
         )
 
         current = self.interface.current_epoch()
-        self.assertEqual(opened["opening_disposition"], "adopt")
+        self.assertEqual(opened["opening_disposition"], "undecided")
         self.assertEqual(current["state"], "open")
         self.assertEqual(
-            current["entry"]["document"]["opening_disposition"], "adopt"
+            current["entry"]["document"]["opening_disposition"], "undecided"
         )
         self.assertNotIn("authority_sha256", current)
 
-    def test_host_successor_revise_opens_exact_research_authority(self) -> None:
+    def test_host_successor_rejects_predecided_opening(self) -> None:
         self._checkpoint_host_predecessor()
-        opened = self.interface.open_executive_epoch_from_owner(
-            self._host_successor_binding("revise")
-        )
+        metadata_before = dict(self.store.read_metadata())
+        for disposition in ("adopt", "revise", "stop"):
+            with self.subTest(disposition=disposition), self.assertRaisesRegex(
+                MissionInterfaceError,
+                "fresh_successor openingDisposition must be undecided",
+            ):
+                self.interface.open_executive_epoch_from_owner(
+                    {
+                        **self._host_successor_binding(),
+                        "openingDisposition": disposition,
+                    }
+                )
+        self.assertEqual(metadata_before, dict(self.store.read_metadata()))
 
-        current = self.interface.current_epoch()
-        self.assertEqual(opened["opening_disposition"], "revise")
-        self.assertEqual(current["state"], "open")
-        self.assertEqual(
-            current["entry"]["document"]["opening_disposition"], "revise"
-        )
-        self.assertNotIn("authority_sha256", current)
-
-    def test_host_successor_stop_is_durable_without_research_authority(self) -> None:
+    def test_host_successor_replay_binds_exact_undecided_opening(self) -> None:
         self._checkpoint_host_predecessor()
-        opened = self.interface.open_executive_epoch_from_owner(
-            self._host_successor_binding("stop")
-        )
-
-        current = self.interface.current_epoch()
-        self.assertEqual(opened["opening_disposition"], "stop")
-        self.assertEqual(current["state"], "closed")
-        self.assertEqual(
-            current["entry"]["document"]["opening_disposition"], "stop"
-        )
-        self.assertNotIn("authority_sha256", current)
-        rejected = self.interface.execute_semantic_operation(
-            self._semantic_request(ORIENT, {})
-        )
-        self.assertEqual(rejected["error"]["code"], "executive_epoch_unavailable")
-
-    def test_host_successor_replay_binds_exact_durable_choice(self) -> None:
-        self._checkpoint_host_predecessor()
-        binding = self._host_successor_binding("adopt")
+        binding = self._host_successor_binding()
         first = self.interface.open_executive_epoch_from_owner(binding)
         commit_after_first = self.store.read_metadata()["current_project_commit"]
         replay = self.interface.open_executive_epoch_from_owner(binding)
@@ -788,14 +771,14 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             replay["executive_epoch_id"], first["executive_epoch_id"]
         )
-        self.assertEqual(replay["opening_disposition"], "adopt")
+        self.assertEqual(replay["opening_disposition"], "undecided")
         self.assertEqual(
             self.store.read_metadata()["current_project_commit"],
             commit_after_first,
         )
         with self.assertRaisesRegex(StaleCommandError, "replay differs"):
             self.interface.open_executive_epoch_from_owner(
-                {**binding, "openingDisposition": "revise"}
+                {**binding, "objective": "A changed successor objective must not replay."}
             )
         self.assertEqual(
             self.store.read_metadata()["current_project_commit"],
@@ -945,11 +928,11 @@ class MissionInterfaceTests(unittest.TestCase):
 
         successor = self.interface.open_executive_epoch_from_owner(
             {
-                **self._host_successor_binding("adopt"),
+                **self._host_successor_binding(),
                 "rootThreadId": "thread.successor.lean",
             }
         )
-        self.assertEqual(successor["opening_disposition"], "adopt")
+        self.assertEqual(successor["opening_disposition"], "undecided")
         current = self.interface.current_epoch()["entry"]["document"]
         self.assertEqual(
             "evidence:" + current["predecessor_checkpoint"]["evidence_id"],
@@ -1029,7 +1012,6 @@ class MissionInterfaceTests(unittest.TestCase):
             "openingDisposition": "initial",
             "rootThreadId": "thread.owner.linux",
             "objective": "Exercise one owner-authorized Mission mutation.",
-            "tokenBudget": 1_000,
             "wallClockMs": 60_000,
             "maxConcurrentSubagents": 1,
             "workspaceRoot": str(root.resolve()),

@@ -11,7 +11,6 @@ const TOOL_ID = 'tool.mathematical_research.rh_mission'
 const MAX_JSON_BYTES = 4 * 1024 * 1024
 
 export type ExecutiveRole = 'predecessor' | 'fresh_successor'
-export type SuccessorDisposition = 'adopt' | 'revise' | 'stop'
 export type MissionHostRole = ExecutiveRole | 'host'
 
 export type JsonObject = Record<string, unknown>
@@ -51,10 +50,9 @@ export type BridgeCommandRunner = (
 
 export interface OpenExecutiveEpochInput {
   role: ExecutiveRole
-  openingDisposition: 'initial' | SuccessorDisposition
+  openingDisposition: 'initial' | 'undecided'
   rootThreadId: string
   objective: string
-  tokenBudget: number
   wallClockMs: number
   maxConcurrentSubagents: number
   workspaceRoot: string
@@ -225,7 +223,6 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       openingDisposition: input.openingDisposition,
       rootThreadId: input.rootThreadId,
       objective: input.objective,
-      tokenBudget: input.tokenBudget,
       wallClockMs: input.wallClockMs,
       maxConcurrentSubagents: input.maxConcurrentSubagents,
       workspaceRoot: input.workspaceRoot,

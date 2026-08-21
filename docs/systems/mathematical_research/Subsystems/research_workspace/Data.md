@@ -82,10 +82,10 @@ the authoring epoch, Strategy and rationale, rejected alternatives, Branch and
 failed-mechanism posture, strongest Evidence and objections, proof obligations,
 Candidates and holds, material Context and provenance, resource posture,
 unresolved risks, next reassessment, and invalidation conditions. A successor
-records `adopt`, `revise`, or `stop` after reconstruction without requiring the
-predecessor transcript.
-These two record families are selected target data and are not yet implemented
-or qualified.
+opens as undecided, reconstructs without requiring the predecessor transcript,
+and expresses continuation or stop through normal Strategy and checkpoint work.
+The active lean Mission path implements these records without a separate
+disposition call or qualification prerequisite.
 
 ## Context and Session records
 

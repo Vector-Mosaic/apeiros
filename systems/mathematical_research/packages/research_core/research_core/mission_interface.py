@@ -218,7 +218,6 @@ def _lean_reconstruction_value(value: Any) -> Any:
             "mission_bundle_sha256",
             "projection_sha256",
             "transcript_required",
-            "successor_disposition_required",
             "nonclaims",
         }
         return {
@@ -1880,7 +1879,6 @@ class MissionInterface:
             "role",
             "rootThreadId",
             "objective",
-            "tokenBudget",
             "wallClockMs",
             "maxConcurrentSubagents",
             "workspaceRoot",
@@ -1902,7 +1900,7 @@ class MissionInterface:
         allowed_openings = (
             {"initial"}
             if role == "predecessor"
-            else {"adopt", "revise", "stop"}
+            else {"undecided"}
         )
         if opening not in allowed_openings:
             raise MissionInterfaceError(
@@ -1911,17 +1909,15 @@ class MissionInterface:
                     "predecessor openingDisposition must be initial."
                     if role == "predecessor"
                     else (
-                        "fresh_successor openingDisposition must be exactly "
-                        "adopt, revise, or stop."
+                        "fresh_successor openingDisposition must be undecided."
                     )
                 ),
             )
-        token_budget = binding["tokenBudget"]
         wall_clock_ms = binding["wallClockMs"]
         max_subagents = binding["maxConcurrentSubagents"]
         if any(
             isinstance(value, bool) or not isinstance(value, int) or value <= 0
-            for value in (token_budget, wall_clock_ms, max_subagents)
+            for value in (wall_clock_ms, max_subagents)
         ):
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
@@ -1933,7 +1929,6 @@ class MissionInterface:
             "No fixed choreography may substitute for semantic research value.",
         )
         expected_resource_limits = {
-            "token_budget": token_budget,
             "elapsed_time_seconds": max(1, wall_clock_ms // 1_000),
             "native_subagent_concurrency": max_subagents,
             "formal_attempt_limit": 0,

@@ -46,7 +46,8 @@ from .workspace_store import (
 from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
 
 
-EXECUTIVE_EPOCH_SCHEMA_VERSION = 1
+LEGACY_EXECUTIVE_EPOCH_SCHEMA_VERSION = 1
+EXECUTIVE_EPOCH_SCHEMA_VERSION = 2
 CONTINUATION_CHECKPOINT_SCHEMA_VERSION = 1
 FAILED_EXECUTIVE_EPOCH_SCHEMA_VERSION = 1
 EXECUTIVE_STRATEGY_DECISION_SCHEMA_VERSION = 1
@@ -109,7 +110,6 @@ _STORE_PRECONDITION_KEYS = {
     "canonical_authority_digest",
 }
 _RESOURCE_LIMIT_KEYS = {
-    "token_budget",
     "elapsed_time_seconds",
     "native_subagent_concurrency",
     "formal_attempt_limit",
@@ -330,10 +330,20 @@ def _validate_store_preconditions(value: Any) -> Mapping[str, Any]:
     return deep_freeze(value)
 
 
-def _validate_resource_limits(value: Any) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping) or set(value) != _RESOURCE_LIMIT_KEYS:
+def _validate_resource_limits(
+    value: Any,
+    *,
+    legacy_token_budget: bool = False,
+) -> Mapping[str, Any]:
+    expected_keys = (
+        _RESOURCE_LIMIT_KEYS | {"token_budget"}
+        if legacy_token_budget
+        else _RESOURCE_LIMIT_KEYS
+    )
+    if not isinstance(value, Mapping) or set(value) != expected_keys:
         raise ValueError("resource_limits has the wrong closed shape")
-    _require_positive_int(value["token_budget"], "token_budget")
+    if legacy_token_budget:
+        _require_positive_int(value["token_budget"], "token_budget")
     _require_positive_int(value["elapsed_time_seconds"], "elapsed_time_seconds")
     _require_positive_int(
         value["native_subagent_concurrency"], "native_subagent_concurrency"
@@ -645,7 +655,8 @@ def _validate_epoch_document(document: Mapping[str, Any]) -> None:
     if set(document) != _EPOCH_DOCUMENT_KEYS:
         raise ValueError("Executive Epoch record has the wrong closed shape")
     if (
-        document["schema_version"] != EXECUTIVE_EPOCH_SCHEMA_VERSION
+        document["schema_version"]
+        not in {LEGACY_EXECUTIVE_EPOCH_SCHEMA_VERSION, EXECUTIVE_EPOCH_SCHEMA_VERSION}
         or document["kind"] != "executive_epoch"
         or document["canonical_effect"] != "none"
         or document["mathematical_effect"] != "none"
@@ -667,7 +678,12 @@ def _validate_epoch_document(document: Mapping[str, Any]) -> None:
     _require_texts(document["non_goals"], "non_goals")
     _require_texts(document["validation_criteria"], "validation_criteria")
     _require_texts(document["stopping_conditions"], "stopping_conditions")
-    _validate_resource_limits(document["resource_limits"])
+    _validate_resource_limits(
+        document["resource_limits"],
+        legacy_token_budget=(
+            document["schema_version"] == LEGACY_EXECUTIVE_EPOCH_SCHEMA_VERSION
+        ),
+    )
     _validate_strategy_reference(document["opening_strategy_reference"])
     _validate_store_preconditions(document["store_preconditions"])
     disposition = document["opening_disposition"]
@@ -3085,7 +3101,6 @@ def reconstruct_mission_frontier(
             ),
         },
         "transcript_required": False,
-        "successor_disposition_required": True,
         "nonclaims": [
             "does not recreate predecessor semantic authority",
             "does not judge mathematical quality or sufficiency",

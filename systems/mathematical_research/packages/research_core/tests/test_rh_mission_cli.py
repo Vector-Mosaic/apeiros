@@ -69,7 +69,7 @@ def _epoch_projection(
             "state": "open",
             "entry": {
                 "document": {
-                    "opening_disposition": "revise" if successor else "initial",
+                    "opening_disposition": "undecided" if successor else "initial",
                     "goal_thread_id": root_thread_id,
                     "executive_epoch_id": epoch_id,
                 },
@@ -179,8 +179,8 @@ class RhMissionCliTests(unittest.TestCase):
         )
         self.assertEqual(result["data"]["canonical_effect"], "none")
 
-    def test_host_binding_maps_only_authorized_successor_dispositions(self) -> None:
-        for disposition in ("adopt", "revise"):
+    def test_host_binding_maps_open_successor_dispositions(self) -> None:
+        for disposition in ("undecided", "adopt", "revise"):
             epoch, epoch_id = _epoch_projection(successor=True)
             epoch["entry"]["document"]["opening_disposition"] = disposition
             binding = TOOL._current_epoch_binding(
@@ -592,7 +592,6 @@ class RhMissionCliTests(unittest.TestCase):
             "openingDisposition": "initial",
             "rootThreadId": "thread.root",
             "objective": "Investigate one exact RH obstruction.",
-            "tokenBudget": 10_000,
             "wallClockMs": 60_000,
             "maxConcurrentSubagents": 2,
             "workspaceRoot": "C:\\rh-mission\\workspace",

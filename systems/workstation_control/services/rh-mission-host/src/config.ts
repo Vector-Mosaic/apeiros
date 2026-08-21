@@ -42,10 +42,8 @@ const DEFAULT_REPO_ROOT = path.resolve(
 )
 
 const EXPECTED_RESOURCE_LIMITS = {
-  token_budget: 200000,
   wall_clock_ms: 21600000,
   max_concurrent_subagents: 2,
-  max_epochs_per_run: 2,
   poll_interval_ms: 2000,
   bridge_timeout_ms: 120000,
 } as const
@@ -79,10 +77,8 @@ export interface MissionHostConfig {
   projectId: string
   missionId: string
   objective: string
-  tokenBudget: number
   wallClockMs: number
   maxConcurrentSubagents: number
-  maxEpochsPerRun: number
   pollIntervalMs: number
   bridgeTimeoutMs: number
   permissionProfileId: string
@@ -335,10 +331,8 @@ export function readMissionHostConfig(
     projectId: runtimeContract.project_id,
     missionId,
     objective: runtimeContract.objective,
-    tokenBudget: runtimeContract.resource_limits.token_budget,
     wallClockMs: runtimeContract.resource_limits.wall_clock_ms,
     maxConcurrentSubagents: runtimeContract.resource_limits.max_concurrent_subagents,
-    maxEpochsPerRun: runtimeContract.resource_limits.max_epochs_per_run,
     pollIntervalMs: runtimeContract.resource_limits.poll_interval_ms,
     bridgeTimeoutMs: runtimeContract.resource_limits.bridge_timeout_ms,
     permissionProfileId: `rh-mission-linux-${releaseSha}-${identityDigest.slice(0, 16)}`,

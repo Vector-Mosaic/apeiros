@@ -159,13 +159,13 @@ ground, and is followed by full-context collision. A hostile critic attacks an
 exact object, localizes defects, and preserves what survives; it is not a
 contrarian persona or vote.
 
-Every model-bearing executive, investigator, critic, successor, synthesis role,
-conditional Codex Attempt, and later Candidate or Admission role inherits the
-current applicable repository instruction hierarchy, including the root
-`AGENTS.md`. Repository behavior and safety instructions, durable RH authority,
-the executive-authored assignment, and role-optimal mathematical Context remain
-distinct layers. Agents need not recite or account for inapplicable
-instructions.
+Native Mission executives, investigators, critics, successors, and synthesis
+roles receive the applicable Mission authority/safety boundary, their
+mathematical assignment, and role-optimal mathematical Context. General
+software-repository workflow, Git procedure, and repository-task instructions
+are not injected into native mathematical cognition. Formal Codex Attempts and
+later Candidate or Admission roles receive only the additional instructions
+that their distinct job actually requires.
 
 The formal Workstation Attempt lane is used only when isolation, frozen input,
 exact-source or artifact custody, external effects, alternate environment or
@@ -537,10 +537,10 @@ it must not conceal applicable counterexamples, hypotheses, definitions,
 corrections, or known dependencies.
 
 Temporary isolation is limited to a named independence or anti-anchoring purpose
-and is followed by full-context collision. A fresh successor initially excludes
-the predecessor transcript while receiving the complete durable semantic
-frontier and underlying Evidence; after its independent disposition it may
-retrieve that transcript when useful.
+and is followed by full-context collision. A fresh successor excludes the
+predecessor transcript from its initial reconstruction while receiving the
+complete durable semantic frontier and underlying Evidence. This is not a
+first-call gate; authorized research material remains retrievable when useful.
 
 Definitions, normalizations, candidate hypotheses, program structure,
 dependency verdicts, applicable counterexamples, source corrections, or
@@ -919,9 +919,8 @@ not part of the current runtime. `mission.example.rh.fixture6` is the single cle
 transition to the lean state. The next live run remains pending source
 integration, verification, commit, and deployment.
 
-One explicit Host process invocation may complete at most two successful
-epochs. This process-local count is not persisted as a permanent Mission cap;
-a later explicit start may reconstruct and continue `.6`. A local rejected
+One explicit Host process invocation may continue through finite checkpointed
+successor epochs without a count-based stop. A local rejected
 material capture does not discard unrelated useful output or checkpoint work,
 while a shared Store/CAS integrity failure stops the Host.
 
