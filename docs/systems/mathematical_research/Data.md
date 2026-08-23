@@ -61,175 +61,43 @@ Research Workspace data is non-authoritative operational and evidentiary state.
 It may describe Missions, mathematical work, Candidates, and proposed
 Admission, but it cannot establish a canonical mathematical verdict.
 
-### Physical ownership
+### Current workspace data route
 
-The target workspace uses:
+The exact current Workspace record families, fields, persistence behavior, and
+implementation limitations live in [Research Workspace Data](Subsystems/research_workspace/Data.md),
+[Contracts](Contracts.md), and [Status](Status.md). Current code still includes
+the legacy aggregate Mission bundle, Session-bound formal records, narrower
+Context and Evidence projections, model-authored checkpoint summaries, and
+resource fields whose exact current application remains owned by those
+current-truth surfaces.
 
-- one deterministic project root selected only by the owning activation route;
-- one SQLite database with a single fenced writer and snapshot readers;
-- one content-addressed Evidence store with staging, committed metadata,
-  closure, quarantine, and verified-read handles;
-- append-only Attempt journals and sealed artifacts owned by Workstation
-  Control;
-- bound backup, restore, closeout, and migration evidence.
+### Target workspace data route
 
-A disposable caller-owned root remains disposable. The retained Card 11
-pre-cutover observer root remains quiesced and cannot be selected as a Mission
-root by inference.
+The accepted target data topology lives only in the [Research Workspace target
+architecture](Subsystems/research_workspace/Architecture.md), with system-wide
+meaning in [Vocabulary](Vocabulary.md). It distinguishes immutable mechanical
+raw capture from independently correctable Evidence meaning; gives Mission,
+Discovery Branch, one Mission-wide Strategy, Context, Evidence meaning, and
+Candidate independent heads; treats Mission bundles, opportunity portfolios,
+and owner-delta panoramas as rebuildable projections; uses a
+controller-constructed reference checkpoint plus one Store cut cursor; and
+retains formal Session/Attempt only for deliberately selected operational need.
+This current-horizon Data document does not duplicate that target schema, and
+none of those target changes is implemented, deployed, or active merely because
+the architecture is accepted.
 
-### Core record families
+### Applying current records
 
-The workspace persists immutable revisions or append-only records for:
-
-- Project, Mission, Executive Epoch, and Continuation Checkpoint;
-- Proof Program, Discovery Branch, and Strategy Item;
-- Context Manifest and rendered Context reference;
-- Research Session and semantic settlement;
-- Candidate, Evidence Item, collision, and synthesis result;
-- Admission preparation, review role, and decision reference;
-- resource reservation and aggregate settlement;
-- command, control, alert, hold, acknowledgement, and resolution;
-- compatibility observation and canonical rebind;
-- backup, restore, recovery, migration, and closeout.
-
-Heads and projections identify the current revision; they do not overwrite
-history or become alternate authority. Every derived view is rebuildable from
-its owning records.
-
-### Mission authority data
-
-Mission schema v6 records:
-
-- `coordination_mode = bounded_autonomous_control`;
-- `authority_source_ref`;
-- authority mode `owner_root`, `system_root`, `owner_expansion`,
-  `system_expansion`, or `restrictive_descendant`;
-- finite objective, ceilings, expiry, providers, tools, network, filesystem,
-  interruption, and closeout conditions;
-- exact source and schema compatibility.
-
-Authority ancestry is immutable and auditable. Expansion records must name a
-valid exact ancestor. Restrictive descendants may only narrow. Effective rights
-are derived from the full chain, never copied from a caller-authored summary.
-
-The authority source governs cost and external effects. It is not proof
-Evidence and cannot appear as an Admission vote.
-
-### Executive Epoch and continuation data
-
-Mathematical Research owns the stable semantic Executive Epoch identity and
-its authority record. Each epoch binds one Mission revision, any predecessor
-Continuation Checkpoint, the coordinating Codex Goal/thread identity, bounded
-objective and non-goals, validation and stopping conditions, hard limits,
-opening disposition, and terminal fact. Its initial semantic view is an
-organized Mission panorama with lossless access to the authorized research
-corpus; the data model does not require an exhaustive packet or per-record
-inclusion and omission partition. Workstation Control owns only the
-runtime binding of that semantic identity to a local Goal/thread/process,
-lease, wake, and lifecycle observation.
-
-A Continuation Checkpoint is an immutable, CAS-backed Mission-ledger revision.
-Its revision binds the SHA-256 digest of one canonical checkpoint document;
-transport copies and transcript summaries cannot replace those bytes. It binds
-the authoring epoch, current Strategy and rationale, rejected
-alternatives, Branch posture, failed mechanisms, strongest Evidence and
-objections, proof obligations, Candidates and holds, material Context and
-provenance references, resource posture, unresolved risks, next
-reassessment, and invalidation conditions. A successor epoch opens as
-undecided, reconstructs from these records without requiring the predecessor
-transcript, and expresses continuation or stop through ordinary Strategy and
-checkpoint work. Only the executive authors checkpoint meaning; the Host may
-persist or transport it mechanically. Transcript history is provenance only,
-not a prerequisite or gate on useful research.
-
-If a Goal ends after epoch opening but before a checkpoint, its terminal record
-identifies the last valid checkpoint and the exact interval of committed
-Mission revisions and safely captured native material that followed it. That
-interval remains available to a freshly authorized successor for independent
-disposition; no recovery path fabricates a checkpoint or reuses the dead Goal's
-authority.
-These Executive Epoch and Continuation Checkpoint record families are selected
-target data and are not yet implemented or qualified.
-
-### Session and Attempt data
-
-A Research Session stores the semantic assignment, Mission and Strategy
-bindings, exact Context revision, question, role, expected output, resources,
-invalidation rules, Evidence disposition, and exactly-once settlement.
-
-Before provider effect, Workstation Control persists an Attempt that binds the
-Session intent to exact source, working location, provider/model profile, tools,
-network, filesystem, resources, input artifacts, output contract, retry
-lineage, and provider fence. Raw provider lifecycle and telemetry stay in the
-Attempt owner. Mathematical Research stores only the Session-relative binding,
-result-envelope reference, Evidence interpretation, and settlement.
-
-Unknown-effect, late, mismatched, or unverifiable outputs retain their exact
-status. They are never normalized into successful results. Retry lineage does
-not reuse Attempt identity.
-
-### Context, Evidence, and Candidate data
-
-Native executive Context records consequential active-view judgments, material
-known omissions, permitted lossless retrieval, provenance/independence
-treatment, and dependencies that invalidate affected reasoning. It
-distinguishes available, actively supplied, inspected, and depended-on
-material; it does not require exhaustive per-catalog inclusion/omission or
-per-expansion accounting. Frozen formal Sessions retain exact complete Context,
-budget, and no-truncation data where that custody property is required.
-
-Evidence bytes are content-addressed. Exact explicit native assignments and
-outputs can be preserved first with mechanically established custody and
-provenance and no asserted mathematical classification. Append-only executive
-interpretations later record subject, scope, strength, independence disclosures,
-limitations, material omissions, dependencies, objections, non-inferences, and
-Mission use without replacing the captured bytes. Identical bytes do not merge
-meaning or independence. A verified-read handle must be issued from current
-committed closure and revalidated on every read. This preserve-first lineage is
-selected target data and does not claim that automatic boundary capture is
-currently implemented.
-
-Candidate records preserve exact statements, objects, hypotheses,
-normalizations, dependencies, component Evidence, gaps, objections, genealogy,
-smallest falsifiers, and claimed scope. Candidate-local objects never become
-canonical by reference.
-
-### Admission data
-
-An Admission Case binds the exact Candidate revision, Evidence, objections,
-assumptions, dependencies, claimed scope, proposed canonical delta, reviewer
-roles, checker results, and final disposition. Author and admitting roles must
-be disjoint for the same Candidate.
-
-The workspace stores preparation and audit Evidence only. The canonical writer
-remains the sole owner of the atomic mathematical transaction. A failed,
-rejected, or unapplied case changes no canonical state.
-
-### Recovery and retention
-
-Recovery binds the database, Evidence closure, Attempt reconciliation state,
-canonical authority vector, schema and migration history, exact source, and
-effective Mission authority. It is readback-only until an explicit control
-action; it never launches work.
-
-Backup restore is side-by-side and read-only before takeover. A takeover uses a
-new writer epoch and verifies that no live writer or Attempt fence conflicts.
-Partial or mutually inconsistent records remain retained and blocked for
-diagnosis.
-
-[Private operational or separate-project material omitted.]
-
-### Replacement boundary
-
-Obsolete parallel configuration, case, scoring, and disclosure records have no
-continuing current owner. Any retained database or
-artifact must be inventoried before deletion. Data with continuing generic
-value is migrated into the record families above; obsolete data is deleted
-with its code, schemas, tests, targets, generated routes, caches, and backups.
-No disabled duplicate schema remains.
-
-Current runtime presence and migration progress are reported only in
-[Status](Status.md) and [Testing](Testing.md).
+Current formal Session/Attempt bindings, Evidence closure, Candidate and
+Admission preparation, recovery, retention, Card 11 assurance, and replacement
+data remain governed by the current [Research Workspace Data](Subsystems/research_workspace/Data.md),
+[Contracts](Contracts.md), [Testing](Testing.md), and [Status](Status.md).
+Workstation Control continues to own concrete Attempt identity, provider
+effects, journals, raw telemetry, and sealed artifacts; Mathematical Research
+owns only its current semantic bindings and non-authoritative preparation
+records. Recovery remains readback-only and never launches work. The incumbent
+canonical writer remains the sole mathematical transaction owner. Target
+architecture does not silently rewrite any of these current records.
 
 ## Active operational data
 

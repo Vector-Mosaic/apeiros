@@ -196,6 +196,13 @@ without copying them. Corrections append within only the affected Evidence
 meaning lineage and stale only actual dependents; unaffected siblings and raw
 material survive.
 
+Raw capture facts remain immutable and begin pending. An optional revisable
+capture-local annotation may say that an exact remaining scope was reviewed and
+has no current semantic delta, solely to prevent neutral material from
+resurfacing indefinitely. It is not Evidence, No-Result, progress, completion,
+checkpoint eligibility, a queue, or a consumption ledger, and it may be reopened
+without a workflow.
+
 **Truth and non-claim boundary.** Evidence never promotes itself. Its strength
 remains what was actually established: heuristic, numerical diagnostic, exact
 finite identity, rigorous bounded result, conditional theorem, general theorem,
@@ -327,6 +334,11 @@ campaign-local route identifier, not automatically the durable Discovery
 Branch identity or a separate branch registry. Historical Campaigns do not
 become Discovery Branches by inference.
 
+Only `record_branch` forms, refines, revives, splits, merges, links a successor,
+or supersedes Branch identity. `record_strategy` may cite the resulting Branch
+fact and assign attention but cannot enact an identity change or revise a Branch
+as a side effect.
+
 Continue or refine a Branch while its stable question and leverage fingerprint
 remain materially unchanged. Split only when mechanisms acquire independently
 meaningful questions, target behavior, obstructions, Context, falsifiers,
@@ -388,6 +400,11 @@ creativity operator are semantic roles selected by Strategy, not records or
 enums. `redirect` is only an ordinary consequence of a causal Strategy or
 Branch revision, not a lifecycle state.
 
+`record_strategy` changes only the single Mission-wide Strategy head. Branch
+formation, refinement, revival, split, merge, linked succession, and identity
+supersession remain explicit `record_branch` operations. Strategy may compare
+and cite those changes but never performs or automatically couples them.
+
 Strategy revises only when the decision, a material basis, or a reconsideration
 condition changes. A resolved discriminator, corrected mathematics, synthesis,
 isolated interface gap, satisfied revival condition, duplication or circularity
@@ -428,8 +445,10 @@ architecture.
 has `canonical_effect = none`, and remains not admitted. Even a structurally
 complete purported proof Candidate cannot establish a canonical verdict,
 satisfy an obligation, activate a counterexample, authorize publication, or
-change public proof status. A surviving Candidate triggers independent review,
-not promotion.
+change public proof status. Survival alone changes no workflow. A Candidate
+explicitly advanced toward Admission requires independent review; a purported
+complete RH proof or disproof also receives its separately accepted
+preservation-first protection. Neither condition itself promotes mathematics.
 
 **Distinctions and relationships.** Candidate is distinct from a Discovery
 Branch, which owns the durable question; a Research Session, which performs one
@@ -594,7 +613,7 @@ until an explicit exclusive cutover.
 
 The coordinating Codex task exercises Strategy inside the Mission envelope.
 `Mission Controller` in applying architecture prose denotes the subordinate
-capability that validates and routes typed Mission or Strategy state
+capability that validates and routes typed owner state
 transitions through the writer; it is not the Mission, the Strategy function,
 an adaptive research executive, or a supervisor of Codex cognition.
 
@@ -626,15 +645,20 @@ dump.
 
 A Continuation Checkpoint is an immutable proof-neutral handoff cut over the
 exact current owner revisions and pending captured material on which the next
-decision depends. It states why references matter without copying their
+decision depends, exact pending-capture and unresolved-owner references, and one
+Store project-commit cut cursor. It points to already owner-authored connections
+that explain why references matter; it never states, copies, or reauthors their
 Strategy, Branch, failure, Candidate, Context, Evidence, or relationship
-meaning. Before invoking it, the executive settles consequential handoff meaning
-in the true owners; the controller constructs the reference cut; and the Host
-transports and persists it. It is not a model-filled summary, transcript, or
-receipt. Recovery composes the last valid checkpoint, all current owner
-heads, and the complete factual post-checkpoint interval. A successor epoch
-receives new authority, opens undecided, and may orient, retrieve, collide,
-synthesize, continue, revise, or stop without an opening disposition gate.
+meaning. Before invoking it, the executive settles known consequential handoff
+meaning in the true owners and leaves genuinely unresolved material pending; the
+controller constructs the reference cut; and the Host transports and persists
+it. It is not a model-filled summary, transcript, closure manifest,
+completeness validator, or receipt. Recovery composes the last valid checkpoint
+or none, all current owner heads, and the complete factual post-checkpoint
+interval. An epoch may instead end with the factual failed-before-checkpoint
+terminal and no fabricated cut. A successor epoch receives new authority, opens
+undecided, and may orient, retrieve, collide, synthesize, continue, revise, or
+stop without an opening disposition gate.
 
 **Truth and non-claim boundary.** An epoch is not the Mission, a proof object,
 an Admission role, a process-health guarantee, or a transcript identity.
@@ -657,8 +681,10 @@ owns implementation truth.
 **Intentionally deferred.** The current source implements the epoch Host,
 programmatic Goal boundary, and a narrower checkpointed successor rollover, but
 its projection still omits material owner meaning required above and the
-disabled service has no live epoch. Source integration and runtime health do
-not themselves activate a Mission or establish mathematical progress.
+last retained remote readback reported no live epoch. Current remote state is
+unknown pending a fresh inactive readback. Source integration and runtime
+health do not themselves activate a Mission or establish mathematical
+progress.
 
 ### Mission Host
 
@@ -674,7 +700,11 @@ semantic epoch id to local Goal/thread/process identity; enforce filesystem, net
 process, and effect boundaries; reconcile explicit cancellation and process
 effects; and expose factual liveness, integrity, provider-capacity,
 containment, cancellation, and uncertain-effect state through the canonical
-Workstation boundary. It cannot author or repair checkpoint meaning. It does
+Workstation boundary. For native cognition it also observes and hands exact
+explicit assignments and returned material into the existing Mathematical
+Research raw-capture path before destructive cleanup. Formal Attempt artifacts,
+effects, journals, and telemetry remain Workstation Control-owned. The Host
+cannot author or repair capture interpretation or checkpoint meaning. It does
 not enforce repository research budgets or stop useful work on a hidden
 deadline.
 
@@ -698,11 +728,12 @@ owns canonical promotion. These roles must not collapse into one controller.
 
 [Private operational or separate-project material omitted.]
 
-**Intentionally deferred.** The systemd service is deliberately disabled with
-`Restart=no`; deployment and each start remain explicit operator actions.
-Canonical mutation, public disclosure, provider expansion, credentials in the
-research shell, and destructive infrastructure effects remain outside the
-Mission Host.
+**Intentionally deferred.** The target systemd unit is configured disabled with
+`Restart=no`; deployment and each start remain explicit operator actions. The
+last retained remote readback reported that posture, while current remote state
+is unknown pending a fresh inactive readback. Canonical mutation, public
+disclosure, provider expansion, credentials in the research shell, and
+destructive infrastructure effects remain outside the Mission Host.
 
 ### Native Research Campaign
 

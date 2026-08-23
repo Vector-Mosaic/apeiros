@@ -98,7 +98,7 @@ or worker quota has been completed.
 The Mission state-transition capability, called the Mission Controller in
 architecture prose, is subordinate to that executive. It validates
 authorization, lifecycle, safety/effect boundaries, invariants, and typed
-Mission or Strategy transitions and routes accepted mutations through the sole
+owner transitions and routes accepted mutations through the sole
 workspace writer. A selected formal Session/Attempt retains only real provider
 capacity, safety, custody, cost/effect authorization, cancellation, and
 reconciliation constraints; it adds no repository budget, attempt count,
@@ -111,8 +111,12 @@ Workstation Control remains the subordinate owner of concrete Attempt effects,
 journaling, cancellation, retry mechanics, reconciliation, and recovery.
 Providers supply compute only. Neither the executive, its workers, nor either
 controller acquires canonical mathematical authority. Exact explicit native
-assignment and output material is preserved through the existing Evidence
-custody path before semantic classification or destructive cleanup. It remains
+assignment and output material is preserved through the existing Mathematical
+Research raw-capture/CAS path before semantic classification or destructive
+cleanup. A deliberately selected formal Attempt remains in Workstation
+Control's journal, effect, telemetry, and sealed-artifact custody; Mathematical
+Research may bind an authorized result only after verifying its result envelope
+and artifact identity. Raw captured material remains
 an untrusted, uninterpreted proposal until the executive assigns mathematical
 subject, scope, strength, limitations, non-inferences, and Mission significance.
 The executive receives exact assignments and responses in readable form;
@@ -143,12 +147,15 @@ research direction, choose continuation, or declare conclusions.
 Each epoch reads the durable Mission and every relevant current Branch,
 Strategy, Context, Evidence, Candidate, objection, and predecessor-checkpoint
 revision. A **Continuation Checkpoint** is an immutable, proof-neutral cut over
-exact owner revisions and pending captured material. It orients the successor
-to why those references matter and which decisions depend on them; it does not
-copy owner narratives, rank a strongest subset, dump a transcript, or become a
-second Strategy, failure, Context, or truth ledger. Semantic state persists in
-its owners before checkpoint time, so checkpoint failure cannot erase already
-committed mathematics.
+exact owner revisions and pending captured material plus one Store
+project-commit cursor. It points to owner-authored causal connections explaining
+why references matter; it never authors or copies that explanation, ranks a
+strongest subset, inventories every owner, carries a disposition or progress
+verdict, dumps a transcript, or becomes a second Strategy, failure, Context, or
+truth ledger. Semantic state persists in its owners before checkpoint time, so
+checkpoint failure cannot erase already committed mathematics. The Store
+transition journal is factual recovery substrate; best-effort observability
+events are not checkpoint authority.
 
 Recovery composes the last valid checkpoint, every current owner head, exact
 historical revisions needed to interpret them, and the complete factual
@@ -166,10 +173,11 @@ containment, cancellation, and uncertain-effect state. It cannot infer semantic
 stagnation or stop research because mathematics has not changed within a time,
 token, result, or checkpoint interval. Only the executive can make that
 semantic judgment, and an operator may explicitly stop or force-stop the owned
-process tree. The systemd unit remains disabled with `Restart=no`; a new process
-starts only on an explicit operator command and reconciles durable state before
-work. Recovery may never fabricate a checkpoint, replay a model turn blindly,
-or inherit predecessor authority.
+process tree. The target systemd unit is configured disabled with `Restart=no`;
+a new process starts only on an explicit operator command and reconciles
+durable state before work. This is a configuration contract, not a claim about
+current remote state. Recovery may never fabricate a checkpoint, replay a model
+turn blindly, or inherit predecessor authority.
 
 ### Adaptive workforce and conditional Attempts
 
@@ -237,6 +245,9 @@ The executive receives a thin semantic console with nine optional capabilities:
 mandatory workflow. The system exposes no `portfolio`, `recover_history`,
 `record_progress`, evaluator, or receipt operation: opportunity, recovery, and
 progress are executive judgments over existing owners and exact retrieval.
+Here `recovery` means targeted historical-retrieval judgment; factual restart
+recovery remains a nonsemantic owner operation that never dispatches or
+interprets.
 
 Storage reads, identity construction, hashing, encoding, clocks, custody,
 revision lookup, and other mechanical substeps do not become model obligations
@@ -247,6 +258,11 @@ owner heads and pending captured material rather than model-authored empty
 forms. Opening an epoch, preserving native material, emergency fencing, and
 concrete process stopping remain owner operations rather than semantic-console
 acts.
+
+Semantic owner requests are sparse and purpose-shaped. A property is supplied
+only when materially applicable to that exact meaning; no blank, default,
+`unknown`, filler, dossier completion, or field-population validator is required
+merely because an implementation schema can represent it.
 
 Normal owner and transport operations do not fail merely because elapsed time
 or content size crosses a repository threshold. Effectful calls use stable
@@ -262,9 +278,11 @@ class, preconditions, owner-fact injection points, and property-strength error
 meaning. The authorized model-facing schema and CLI are projections of the same
 contract; filtering may remove capabilities but cannot redefine them. Static
 JSON Schema, a qualification runner, transport, or host cannot become a parallel
-meaning owner. The nine operation names and forbidden additions above are
-accepted; their fields, schema layout, and error envelopes remain implementation
-decisions.
+meaning owner. The nine names describe the accepted target semantic jobs; they
+are not a runtime ceiling on research tools, skills, MCP tools, delegation, or a
+future architecture change that proves a genuinely new non-overlapping semantic
+job. The redundant operations forbidden above remain forbidden; fields, schema
+layout, and error envelopes remain implementation decisions.
 
 ### Property-local failure, correction, and salvage
 
@@ -280,7 +298,9 @@ retains every mathematical judgment.
 A systemic interface defect stops or disables the affected operation without
 invalidating captured mathematics. A Goal-specific failure
 terminates and reconciles that Goal while committed Mission state and exact
-captured material remain available to a freshly authorized successor.
+captured material remain available to a freshly authorized successor. If no
+checkpoint was cut, the epoch receives only a factual
+failed-before-checkpoint terminal and no fabricated semantic disposition.
 Mission-wide fencing is reserved for owner emergency stop or shared or uncertain
 effect, authority, identity, writer, lease, credential, security, or containment
 failure. Recovery preserves and reconciles; it never interprets, fabricates a
@@ -300,8 +320,10 @@ role, authority status, dependencies, limitations, non-inferences, parent-bet
 outcome, and decision consequence. Mathematical strength, semantic role,
 authority, parent outcome, and Strategy effect are separate axes; capture,
 agreement, repetition, computation scale, and confidence cannot upgrade them.
-Corrections append within only the affected meaning lineage and stale only
-actual dependents.
+Corrections append within only the affected meaning lineage. A dependency
+change derives exact local staleness or applicability facts for actual consumers
+and blocks unsupported dependent use; it never automatically revises a Context,
+Strategy, Branch, Candidate, sibling Evidence meaning, or unrelated owner head.
 
 **Mathematical residue** is any exact consequence that remains useful outside
 the disposition of its enclosing output, bet, Candidate, mechanism, or Branch.
@@ -320,8 +342,10 @@ decision-useful consequence. The executive checks shared objects, hypotheses,
 domains, normalizations, quantifiers, interfaces, dependencies, legality,
 circularity, and what survives an edge failure. If the relationship matters,
 its derivation is written once as Evidence or Candidate reasoning with exact
-input references, and only warranted consequences pass through Branch,
-Context, or Strategy operations. There is no Synthesis entity, graph, queue,
+input references. Each warranted Evidence or Candidate consequence uses its
+ordinary owner writer; any Branch, Context, or Strategy consequence requires a
+separate explicit owner call and `synthesize` never cascades into it. There is no
+aggregate Synthesis transaction, entity, graph, queue,
 all-pairs scan, vote, score, mandatory synthesis stage, or automatic Strategy
 transition. Before finalizing a decision, a known plausible relationship that
 could reverse it is either collided or retained as one explicit pending
@@ -331,8 +355,8 @@ synthesis question.
 
 One Mission has one integrated current Strategy lineage. It compares all
 currently serious Branch-relative opportunities, records its causal basis
-once, selects bets and Context treatment, and applies coherent attention or
-identity actions across affected Branches. Branch owns mathematical question,
+once, selects bets and Context treatment, and applies coherent attention across
+affected Branches. Branch owns mathematical question,
 leverage fingerprint, genealogy, residue, hooks, and revival conditions;
 Strategy alone owns attention. The attention meanings are `active`,
 `available`, `dormant`, and `superseded`. None is a truth verdict, score, rank,
@@ -343,6 +367,9 @@ linked-successor, and supersede; attention actions are activate, make
 available, or make dormant with the real missing prerequisite or no-current-bet
 basis. Exact mathematical resolution or scope exclusion requires admitted
 mathematics. No transition is triggered automatically by an outcome label.
+`record_strategy` changes only Strategy. Every Branch identity action occurs
+only through `record_branch`; Strategy may cite the resulting fact but cannot
+enact or silently couple it.
 
 Strategy changes only when the current decision, a material basis for it, or a
 reconsideration condition changes. A resolved discriminator, corrected
@@ -856,11 +883,12 @@ provenance. `V` may report the non-authoritative outcome only.
 `M/I/P/R/A` remain unchanged. Exact raw material and any independently useful
 `E/W` residue survive at truthful scope. No-Result itself makes no Strategy
 transition. A separately justified `S` decision may continue the same bet,
-select a materially different bet, make the Branch available, make it dormant
-under an exact missing prerequisite or no-current-bet judgment, or create a
-linked successor when the Branch fingerprint changes materially. A successor
-or materially changed bet receives regenerated `C`. `V` reports Strategy, not
-negative mathematical evidence.
+select a materially different bet, or assign available or dormant attention
+under an exact missing-prerequisite or no-current-bet judgment. When the Branch
+fingerprint changes materially, an explicit Branch-owner write first creates a
+linked successor; `S` may then cite that Branch and assign its attention. A
+successor or materially changed bet receives regenerated `C`. `V` reports
+Strategy, not negative mathematical evidence.
 
 ### D. Failed parent with valid lemma
 
@@ -917,12 +945,13 @@ state.
 
 ### J. Unforeseen revival
 
-After novelty, identity, and applicability review, `S` may reactivate the
-Branch or create a linked successor; `C` rebuilds; a conditional `D` opens only
-when a formal Session is independently justified; and `E/W/Q` may record the
-new leverage. `M/I/P/R/A` remain unchanged, and `V` changes Strategy only.
+After novelty, identity, and applicability review, an explicit Branch-owner
+write revives the Branch or creates a linked successor. `S` may then assign
+attention to that exact Branch; `C` rebuilds; a conditional `D` opens only when
+a formal Session is independently justified; and `E/W/Q` may record the new
+leverage. `M/I/P/R/A` remain unchanged, and `V` changes Strategy only.
 Unsupported or inapplicable leverage changes no owner; otherwise the
-Mission-wide Strategy chooses the Branch posture from the exact causal basis.
+Mission-wide Strategy chooses attention from the exact causal basis.
 
 ### K. Duplicate
 
@@ -1000,7 +1029,8 @@ Future contract tests must establish at minimum:
 - claims retain one identity across programs;
 - stale contexts block admission;
 - frontiers and current views are reproducible derived projections;
-- corrections freeze affected dependents and invalidate affected contexts;
+- dependency changes derive exact local staleness for actual consumers and
+  block unsupported dependent use without automatically mutating owner heads;
 - evidence survives correction, rejection, dormancy, and rollback;
 - revival triggers are sufficient rather than exhaustive;
 - failed canonical transactions restore coherence; and
@@ -1197,7 +1227,10 @@ their release-specific compatibility paths and completed-receipt schemas are
 not part of the current runtime. `mission.example.rh.fixture6` is the single clean
 transition to the lean state. Its predecessor retained a redirect checkpoint;
 its first successor ran until the now-removed token-budget path stopped it. The
-service remains inactive/disabled until a later explicit start continues `.6`.
+last retained August 20 remote readback reported the service inactive and
+disabled. Current remote release, service, process, and writer state is unknown
+until a fresh inactive readback; a later start still requires an explicit
+operator action.
 
 One explicit Host process invocation may continue through checkpointed
 successor epochs without a repository-defined count, time, compute, or content-
