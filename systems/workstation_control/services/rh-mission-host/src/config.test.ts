@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import {
+  PINNED_CODEX_CLI_VERSION,
+  PINNED_MODEL_CATALOG_RELATIVE_PATH,
   acquireRuntimeLock,
   readMissionHostConfig,
   readMissionHostConfigFromEnvironment,
@@ -12,6 +16,13 @@ import {
 } from './config.js'
 
 const RELEASE_SHA = 'a'.repeat(40)
+const PINNED_MODEL_CATALOG_SOURCE = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'assets',
+  `codex-model-catalog.${PINNED_CODEX_CLI_VERSION}.json`,
+)
+const PINNED_MODEL_CATALOG_SHA256 = '4fa809978297faa3e26acdf4fcdac44d711bf02da978ceef66cd503cf7064248'
 const OBJECTIVE =
   'Advance the current Riemann Hypothesis frontier by selecting the highest-value credible work, using workers adaptively when useful, preserving and interpreting valuable material, updating Strategy, and committing a truthful checkpoint.'
 function runtimeContract(): Record<string, unknown> {
@@ -58,6 +69,7 @@ type Fixture = {
   overrides: MissionHostPathOverrides
   runtimeContractPath: string
   projectionPath: string
+  modelCatalogPath: string
 }
 
 function fixture(): Fixture {
@@ -93,6 +105,7 @@ function fixture(): Fixture {
     'rh_autonomous_mission_seed.v1.json',
   )
   const projectionPath = path.join(repoRoot, '.vector-mosaic-rh-mission-model-projection.json')
+  const modelCatalogPath = path.join(repoRoot, ...PINNED_MODEL_CATALOG_RELATIVE_PATH.split('/'))
   const pythonPath = path.join(root, 'python3')
   const codexCliPath = path.join(root, 'codex')
   for (const filePath of [
@@ -101,6 +114,7 @@ function fixture(): Fixture {
     runtimeContractPath,
     missionSeedPath,
     projectionPath,
+    modelCatalogPath,
     pythonPath,
     codexCliPath,
   ]) {
@@ -113,6 +127,7 @@ function fixture(): Fixture {
   fs.writeFileSync(runtimeContractPath, `${JSON.stringify(runtimeContract())}\n`)
   fs.writeFileSync(missionSeedPath, '{}\n')
   fs.writeFileSync(projectionPath, `${JSON.stringify(modelProjection())}\n`)
+  fs.writeFileSync(modelCatalogPath, fs.readFileSync(PINNED_MODEL_CATALOG_SOURCE))
   fs.writeFileSync(pythonPath, '')
   fs.writeFileSync(codexCliPath, '')
   return {
@@ -120,6 +135,7 @@ function fixture(): Fixture {
     repoRoot,
     runtimeContractPath,
     projectionPath,
+    modelCatalogPath,
     overrides: {
       repoRoot,
       missionWorkspaceRoot: workspaceRoot,
@@ -142,11 +158,34 @@ test('config consumes the lean operational contract without a release proof grap
   assert.equal('bridgeTimeoutMs' in config, false)
   assert.equal('wallClockMs' in config, false)
   assert.equal('maxConcurrentSubagents' in config, false)
+  assert.equal(config.expectedCliVersion, '0.144.1')
   assert.equal(config.expectedModelProvider, 'openai')
   assert.equal(config.expectedModel, 'gpt-5.6-sol')
   assert.equal(config.reasoningEffort, 'ultra')
+  assert.equal(config.modelCatalogPath, built.modelCatalogPath)
   assert.equal(config.codexHome, built.overrides.codexHome)
   assert.equal(config.missionModelProjection.inputSchema.type, 'object')
+})
+
+test('pinned model catalog is the complete Codex 0.144.1 Sol record narrowed only to Ultra', () => {
+  const bytes = fs.readFileSync(PINNED_MODEL_CATALOG_SOURCE)
+  assert.equal(PINNED_CODEX_CLI_VERSION, '0.144.1')
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), PINNED_MODEL_CATALOG_SHA256)
+  const catalog = JSON.parse(bytes.toString('utf8')) as {
+    models: Array<Record<string, unknown>>
+  }
+  assert.deepEqual(Object.keys(catalog), ['models'])
+  assert.equal(catalog.models.length, 1)
+  const model = catalog.models[0]!
+  assert.equal(Object.keys(model).length, 35)
+  assert.equal(model.slug, 'gpt-5.6-sol')
+  assert.equal(model.default_reasoning_level, 'ultra')
+  assert.deepEqual(model.supported_reasoning_levels, [
+    { effort: 'ultra', description: 'Maximum reasoning with automatic task delegation' },
+  ])
+  assert.equal(typeof model.base_instructions, 'string')
+  assert.equal(typeof model.model_messages, 'object')
+  assert.equal(typeof model.truncation_policy, 'object')
 })
 
 test('production launch derives internal contract paths from the immutable release root', () => {
@@ -205,6 +244,19 @@ test('config rejects a Codex home that overlaps a Goal-readable or writable root
         codexHome: built.overrides.repoRoot,
       }),
     /paths must not overlap/,
+  )
+})
+
+test('config rejects model-catalog policy drift before starting Codex', () => {
+  const built = fixture()
+  const catalog = JSON.parse(fs.readFileSync(built.modelCatalogPath, 'utf8')) as {
+    models: Array<Record<string, unknown>>
+  }
+  catalog.models[0]!.default_reasoning_level = 'low'
+  fs.writeFileSync(built.modelCatalogPath, JSON.stringify(catalog))
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', built.overrides),
+    /exact Sol\/Ultra policy/,
   )
 })
 

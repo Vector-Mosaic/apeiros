@@ -19,30 +19,28 @@ for value in (PACKAGE_ROOT, Path(__file__).resolve().parent):
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.context_catalog import (  # noqa: E402
     ComposedContext,
+    ContextRevisionRecord,
+    PersistedContextRevision,
     ContextSelection,
     _issue_test_context_execution_policy,
     _issue_test_context_source_snapshot,
     compose_authored_context,
+    commit_context_revision,
     commit_native_context_judgment,
     commit_authored_context_evidence,
     context_reference_key,
     issue_context_assignment,
     issue_context_catalog,
+    issue_context_revision,
     issue_executive_context_source,
     issue_native_context_judgment,
-    issue_native_context_panorama,
     issue_native_delegation_context_assignment,
     issue_context_selection,
     rebind_composed_context,
-    read_authored_context_evidence,
-    read_native_context_judgment,
-    render_native_context_handle,
-    retrieve_native_context,
-    search_native_context,
+    read_context_revision,
 )
 from research_core.context_manifest import (  # noqa: E402
     CONTEXT_MANIFEST_SCHEMA_VERSION,
-    assess_native_context_judgment_staleness,
     validate_context_manifest,
     validate_context_manifest_document,
 )
@@ -55,11 +53,9 @@ from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
     ExecutiveEpochAuthority,
-    commit_continuation_checkpoint,
     commit_executive_epoch,
-    prepare_checkpoint_reference,
-    prepare_continuation_checkpoint,
     prepare_executive_epoch_record,
+    read_current_executive_epoch_authority,
 )
 from research_core.mission_model import MissionBundle, validate_mission_bundle  # noqa: E402
 from research_core.mission_semantic_output import (  # noqa: E402
@@ -71,7 +67,10 @@ from research_core.research_projections import (  # noqa: E402
     project_autonomous_context,
 )
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
-from research_core.workspace_store import WorkspaceStore  # noqa: E402
+from research_core.workspace_store import (  # noqa: E402
+    WorkspaceIntegrityError,
+    WorkspaceStore,
+)
 from research_core_test_support import mission_runtime_bootstrap_document  # noqa: E402
 
 
@@ -548,7 +547,7 @@ class ContextManifestTests(unittest.TestCase):
         after = self.store.read_mission_runtime_snapshot().mission_bundle
         self.assertEqual(before.digest_sha256, after.digest_sha256)
 
-    def test_native_panorama_search_one_item_context_and_local_staleness(self) -> None:
+    def test_schema9_root5_rejects_native_context_judgment_as_evidence(self) -> None:
         source = issue_executive_context_source(
             self.store,
             snapshot=self.store.read_mission_runtime_snapshot(),
@@ -559,50 +558,7 @@ class ContextManifestTests(unittest.TestCase):
         )
         catalog_result = issue_context_catalog(source)
         self.assertTrue(catalog_result.ok, catalog_result.failure)
-        catalog = catalog_result.value
-        panorama = issue_native_context_panorama(source)
-        self.assertTrue(panorama.ok, panorama.failure)
-        self.assertNotIn("entries", panorama.value.document)
-        self.assertGreater(panorama.value.document["available_count"], 1)
-        sections = panorama.value.document["sections"]
-        for capsule in (
-            *sections["mission_and_objective"],
-            *sections["proof_standard"],
-            *sections["frontier"]["current_strategies"],
-            *sections["frontier"]["current_branches"],
-        ):
-            self.assertEqual(
-                capsule["handle"],
-                render_native_context_handle(
-                    {
-                        "kind": capsule["kind"],
-                        "identity": capsule["identity"],
-                        "revision": capsule["revision"],
-                        "payload_sha256": capsule["handle"].rsplit("/", 1)[1],
-                    }
-                ),
-            )
-        self.assertEqual(
-            sections["frontier"]["current_strategies"][0]["identity"],
-            "strategy.theta.1",
-        )
-
-        searched = search_native_context(source, query="strategy.theta.1")
-        self.assertTrue(searched.ok, searched.failure)
-        self.assertGreater(searched.value["match_count"], 0)
-        first = searched.value["matches"][0]
-        handle = first["handle"]
-        self.assertEqual(handle, render_native_context_handle(first["reference"]))
-        retrieved = retrieve_native_context(source, references=(handle,))
-        self.assertTrue(retrieved.ok, retrieved.failure)
-        item = retrieved.value.document["items"][0]
-        self.assertTrue(item["complete"])
-        self.assertEqual(
-            item["canonical_utf8"].encode("utf-8"),
-            canonical_json_bytes(item["record"]),
-        )
-
-        reference = deep_thaw(first["reference"])
+        reference = deep_thaw(catalog_result.value.document["entries"][0]["reference"])
         issued = issue_native_context_judgment(
             source,
             self.authority,
@@ -631,49 +587,21 @@ class ContextManifestTests(unittest.TestCase):
             },
         )
         self.assertTrue(issued.ok, issued.failure)
-        outcome, persisted = commit_native_context_judgment(
-            self.store,
-            issued.value,
-            cas=self.cas,
-            authority=self.authority,
-            lease=self.lease,
-            actor="coordinating-codex",
-        )
-        self.assertFalse(outcome.replayed)
-        reopened = read_native_context_judgment(
-            self.store,
-            cas=self.cas,
-            evidence_id=persisted.evidence_id,
-        )
-        self.assertEqual(reopened.judgment.document, issued.value.document)
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            r"^schema9/root5 rejects the obsolete capture-as-Evidence "
+            r"and Context-through-Evidence writers$",
+        ):
+            commit_native_context_judgment(
+                self.store,
+                issued.value,
+                cas=self.cas,
+                authority=self.authority,
+                lease=self.lease,
+                actor="coordinating-codex",
+            )
 
-        current_refs = [
-            deep_thaw(entry["reference"]) for entry in catalog.document["entries"]
-        ]
-        self.assertTrue(
-            assess_native_context_judgment_staleness(
-                issued.value, current_references=current_refs
-            ).current
-        )
-        unrelated = copy.deepcopy(current_refs)
-        unrelated[-1]["payload_sha256"] = "0" * 64
-        self.assertTrue(
-            assess_native_context_judgment_staleness(
-                issued.value, current_references=unrelated
-            ).current
-        )
-        dependent = copy.deepcopy(current_refs)
-        dependency_key = context_reference_key(reference)[:2]
-        for candidate in dependent:
-            if context_reference_key(candidate)[:2] == dependency_key:
-                candidate["payload_sha256"] = "1" * 64
-        local = assess_native_context_judgment_staleness(
-            issued.value, current_references=dependent
-        )
-        self.assertFalse(local.current)
-        self.assertEqual(len(local.stale_dependencies), 1)
-
-    def test_authored_context_evidence_persists_and_rehydrates_exact_bytes(self) -> None:
+    def test_schema9_root5_rejects_authored_context_as_evidence(self) -> None:
         _source, catalog, assignment, policy = self._native_catalog()
         selection = self._selection(catalog, assignment, policy)
         self.assertTrue(selection.ok, selection.failure)
@@ -689,59 +617,157 @@ class ContextManifestTests(unittest.TestCase):
             repo_root=REPO_ROOT,
         )
         self.assertTrue(composed.ok, composed.failure)
-        before = self.store.read_mission_runtime_snapshot().mission_bundle
-        outcome, persisted = commit_authored_context_evidence(
-            self.store,
-            composed.value,
-            cas=self.cas,
-            lease=self.lease,
-            command_id="context.evidence.commit.1",
-            actor="coordinating-codex",
-            recorded_at="2026-08-12T04:30:00Z",
-        )
-        self.assertFalse(outcome.replayed)
-        persisted.verify_issued()
-        self.assertEqual(persisted.assignment.document["assignment_kind"], "native_delegation")
-        self.assertEqual(persisted.selection.digest_sha256, selection.value.digest_sha256)
-        self.assertEqual(
-            persisted.manifest.digest_sha256,
-            composed.value.manifest.digest_sha256,
-        )
-        self.assertEqual(
-            persisted.selection.authority.authority_sha256,
-            self.authority.authority_sha256,
-        )
-        after = self.store.read_mission_runtime_snapshot().mission_bundle
-        self.assertEqual(before.digest_sha256, after.digest_sha256)
-        self.assertEqual(len(after.document["sessions"]), 0)
-        self.assertEqual(len(after.document["attempt_references"]), 0)
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            r"^schema9/root5 rejects the obsolete capture-as-Evidence "
+            r"and Context-through-Evidence writers$",
+        ):
+            commit_authored_context_evidence(
+                self.store,
+                composed.value,
+                cas=self.cas,
+                lease=self.lease,
+                command_id="context.evidence.commit.1",
+                actor="coordinating-codex",
+                recorded_at="2026-08-12T04:30:00Z",
+            )
 
-        reopened_store = WorkspaceStore.open(
-            self.store.paths,
-            expected_project_id="project.rh",
-            expected_canonical_authority=self.canonical.authority_vector.to_mapping(),
+    def test_first_class_context_owns_meaning_not_session_or_rendering_state(self) -> None:
+        _source, catalog, _assignment, _policy = self._native_catalog()
+        reference = deep_thaw(
+            next(
+                entry["reference"]
+                for entry in catalog.document["entries"]
+                if entry["reference"]["kind"] == "branch"
+            )
         )
-        reopened = read_authored_context_evidence(
-            reopened_store,
-            cas=EvidenceCAS(reopened_store.paths),
-            assignment_id=assignment.document["assignment_id"],
+        record = issue_context_revision(
+            self.store,
+            cas=self.cas,
+            authority=self.authority,
+            context_id="context.rh.obstruction.1",
+            purpose="Choose the next falsifiable attack on the active obstruction.",
+            question="Which mechanism can distinguish a real route from a local analogy?",
+            indispensable_ground=(
+                {"reference": reference, "why": "it defines the current obstruction"},
+            ),
+            owner_source_references=(
+                {
+                    "reference": reference,
+                    "retrieval": "lossless owner revision",
+                    "provenance": "current verified research owner",
+                },
+            ),
+            known_omissions=("independent literature collision",),
+            restricted_uses=("do not treat analogy as proof",),
+            independence_treatment={
+                "method": "withhold incumbent verdict until construction",
+            },
+            restrictions=("no RH-completion claim",),
+            invalidation_conditions=(
+                {
+                    "reference": reference,
+                    "condition": "the referenced obstruction meaning changes",
+                },
+            ),
         )
-        reopened.verify_issued()
-        self.assertEqual(reopened.assignment_kind, "native_delegation")
-        self.assertEqual(
-            reopened.context_selection_sha256,
-            persisted.selection.digest_sha256,
+        self.assertIs(type(record), ContextRevisionRecord)
+        record.verify_issued()
+        self.assertEqual(record.dependency_heads, (record.document["owner_source_references"][0]["reference"],))
+        for forbidden in (
+            "session_id",
+            "executive_epoch_id",
+            "provider",
+            "rendered_prompt",
+            "budget",
+            "created_at",
+        ):
+            self.assertNotIn(forbidden, record.document)
+        with self.assertRaises(ValueError):
+            ContextRevisionRecord(
+                document=record.document,
+                digest_sha256=record.digest_sha256,
+                dependency_heads=record.dependency_heads,
+            )
+
+        committed = commit_context_revision(
+            self.store,
+            authority=self.authority,
+            record=record,
+            lease=self.lease,
+            actor="coordinating-codex",
         )
-        self.assertEqual(
-            reopened.context_manifest_sha256,
-            persisted.manifest.digest_sha256,
+        replayed = commit_context_revision(
+            self.store,
+            authority=self.authority,
+            record=record,
+            lease=self.lease,
+            actor="coordinating-codex",
         )
-        self.assertEqual(
-            reopened.executive_epoch_authority_sha256,
-            self.authority.authority_sha256,
+        semantic_noop = commit_context_revision(
+            self.store,
+            authority=self.authority,
+            record=record,
+            lease=self.lease,
+            actor="coordinating-codex",
+            command_id="context.same-meaning.new-command",
         )
-        self.assertEqual(reopened.selection_bytes, persisted.selection_bytes)
-        self.assertEqual(reopened.manifest_bytes, persisted.manifest_bytes)
+        self.assertTrue(replayed.replayed)
+        self.assertTrue(semantic_noop.replayed)
+        self.assertEqual(committed.project_commit, replayed.project_commit)
+        self.assertEqual(committed.project_commit, semantic_noop.project_commit)
+
+        persisted = read_context_revision(
+            self.store,
+            context_id="context.rh.obstruction.1",
+        )
+        self.assertIs(type(persisted), PersistedContextRevision)
+        self.assertEqual(persisted.revision, 1)
+        self.assertTrue(persisted.is_current_head)
+        self.assertEqual(persisted.record.document, record.document)
+
+        current_authority = read_current_executive_epoch_authority(
+            self.store,
+            cas=self.cas,
+            mission_id="mission.1",
+        )
+        corrected = issue_context_revision(
+            self.store,
+            cas=self.cas,
+            authority=current_authority,
+            context_id="context.rh.obstruction.1",
+            purpose=record.document["purpose"],
+            question="Which exact obstruction should the next construction discriminate?",
+            indispensable_ground=record.document["indispensable_ground"],
+            owner_source_references=record.document["owner_source_references"],
+            known_omissions=record.document["known_omissions"],
+            restricted_uses=record.document["restricted_uses"],
+            independence_treatment=record.document["independence_treatment"],
+            restrictions=record.document["restrictions"],
+            invalidation_conditions=record.document["invalidation_conditions"],
+        )
+        commit_context_revision(
+            self.store,
+            authority=current_authority,
+            record=corrected,
+            lease=self.lease,
+            actor="coordinating-codex",
+            expected_head_revision=persisted.revision,
+            expected_head_payload_digest=persisted.payload_digest,
+        )
+        revised = read_context_revision(
+            self.store,
+            context_id="context.rh.obstruction.1",
+        )
+        historical = read_context_revision(
+            self.store,
+            context_id="context.rh.obstruction.1",
+            revision=1,
+        )
+        self.assertEqual(revised.revision, 2)
+        self.assertEqual(revised.predecessor_revision, 1)
+        self.assertFalse(historical.is_current_head)
+        self.assertEqual(historical.record.document, record.document)
 
     def test_partition_rejects_missing_unknown_duplicate_and_omitted_control(self) -> None:
         _source, catalog, assignment, policy = self._catalog()
@@ -907,7 +933,7 @@ class ContextManifestTests(unittest.TestCase):
         self.assertFalse(live.ok)
         self.assertEqual(live.failure.code, "context_source_not_live")
 
-    def test_stale_foreign_and_tampered_executive_authority_fail_closed(self) -> None:
+    def test_foreign_and_tampered_executive_authority_fail_closed(self) -> None:
         _source, catalog, assignment, policy = self._catalog()
         inclusions, omissions = self._partition(catalog)
 
@@ -945,68 +971,6 @@ class ContextManifestTests(unittest.TestCase):
             omissions=omissions,
         )
         self.assertFalse(rejected_tamper.ok)
-
-        strategy_ref = prepare_checkpoint_reference(
-            self.store,
-            cas=self.cas,
-            mission_id="mission.1",
-            kind="strategy",
-            identity="strategy.theta.1",
-        )
-        branch_ref = prepare_checkpoint_reference(
-            self.store,
-            cas=self.cas,
-            mission_id="mission.1",
-            kind="branch",
-            identity="branch.theta",
-        )
-        checkpoint = prepare_continuation_checkpoint(
-            self.store,
-            cas=self.cas,
-            authority=self.authority,
-            strategy={
-                "reference": strategy_ref,
-                "rationale": "Current disposable Strategy.",
-            },
-            rejected_alternatives=(),
-            branches=(
-                {
-                    "reference": branch_ref,
-                    "posture": "live",
-                    "rationale": "Current disposable Branch.",
-                },
-            ),
-            strongest_evidence=(),
-            objections=(),
-            failed_mechanisms=(),
-            proof_obligations=(),
-            candidates_and_holds=(),
-            context_and_provenance=(),
-            resource_posture={"tokens_used": 100, "time_seconds": 10},
-            stopping_conditions=("Context authority test complete.",),
-            next_reassessment={"question": "Reconstruct in a fresh epoch."},
-            unresolved_risks=("No mathematical work was performed.",),
-            invalidation_conditions=("Any identity mismatch.",),
-            terminal_fact={"status": "checkpointed"},
-            authored_at="2026-08-12T05:00:00Z",
-        )
-        commit_continuation_checkpoint(
-            self.store,
-            cas=self.cas,
-            authority=self.authority,
-            checkpoint=checkpoint,
-            lease=self.lease,
-            command_id="context.checkpoint.1",
-            actor="coordinating-codex",
-        )
-        stale = self._selection(
-            catalog,
-            assignment,
-            policy,
-            inclusions=inclusions,
-            omissions=omissions,
-        )
-        self.assertFalse(stale.ok)
 
     def test_manifest_tampering_and_valid_looking_unissued_types_fail(self) -> None:
         _source, catalog, assignment, policy = self._catalog()

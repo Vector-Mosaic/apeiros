@@ -19,8 +19,11 @@ from typing import Any, Iterable, Mapping
 from .json_support import canonical_json_bytes, loads_strict_json_object
 
 
-APPLICATION_VERSION = "research-workspace-mission-runtime-v1"
-SCHEMA_VERSION = 8
+LEGACY_MISSION_RUNTIME_APPLICATION_VERSION = (
+    "research-workspace-mission-runtime-v1"
+)
+APPLICATION_VERSION = LEGACY_MISSION_RUNTIME_APPLICATION_VERSION
+SCHEMA_VERSION = 9
 ACTIVE_BUSY_RETRY_POLICY = "surface_immediately_for_owner_operation_replay"
 LEGACY_BOUNDED_BUSY_RETRY_POLICY = "legacy_bounded_sqlite_busy_timeout"
 UNMANAGED_BUSY_RETRY_POLICY = "unmanaged"
@@ -191,6 +194,11 @@ REQUIRED_TABLES = frozenset(
         "writer_epoch",
         "project_commit",
         "mission_bundle_snapshot",
+        "raw_capture",
+        "raw_capture_artifact",
+        "evidence_capture_source",
+        "capture_scope_annotation_revision",
+        "capture_scope_annotation_head",
         "transition_journal",
         "command_result",
         "mission_revision",
@@ -431,10 +439,10 @@ def _apply_migrations(
 
     migrations = load_migrations()
     rebuilds_runtime_parents = any(
-        migration.version in {5, 7, 8} for migration in migrations
+        migration.version in {5, 7, 8, 9} for migration in migrations
     )
     if rebuilds_runtime_parents:
-        # Migrations 0005, 0007, and 0008 rebuild referenced parent tables while
+        # Migrations 0005, 0007, 0008, and 0009 rebuild referenced parent tables while
         # preserving every historical row.
         # SQLite requires FK enforcement to be suspended before the exclusive
         # transaction; the complete graph is checked before commit and the
@@ -518,6 +526,10 @@ def _apply_offline_migration_plan(
         raise WorkspaceSchemaError("offline migration target exceeds package schema authority")
     if execution.target_schema_version <= execution.source_schema_version:
         raise WorkspaceSchemaError("offline migration must advance the schema")
+    if execution.target_schema_version == 9:
+        raise WorkspaceSchemaError(
+            "schema 9 requires the specialized local dot6 successor upgrader"
+        )
 
     migrations = load_migrations()
     registered = {
@@ -620,7 +632,10 @@ def _apply_offline_migration_plan(
             connection.execute(
                 "UPDATE workspace_metadata SET schema_version = ?, application_version = ? "
                 "WHERE singleton = 1",
-                (execution.target_schema_version, APPLICATION_VERSION),
+                (
+                    execution.target_schema_version,
+                    LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
+                ),
             )
             if connection.execute("SELECT changes()").fetchone()[0] != 1:
                 raise WorkspaceSchemaError("offline migration workspace metadata is absent")

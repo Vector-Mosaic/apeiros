@@ -54,9 +54,11 @@ export type ThreadGoal = {
 /** Process-wide policy inherited by the root Goal and its native children. */
 export type GoalProcessConfig = {
   permissionProfileId: string
+  expectedCliVersion: string
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
+  modelCatalogPath: string
   appServerCwd: string
   protectedRoot: string
   readOnlyRoots?: readonly string[]
@@ -175,6 +177,7 @@ export type GoalEpochStopReason =
   | 'operator_stop'
   | 'boundary_shutdown'
   | 'turn_start_failure'
+  | 'model_contract_violation'
   | 'boundary_failure'
   | 'shared_authority_loss'
   | 'unknown_effect'
@@ -271,6 +274,9 @@ type GoalRuntime = {
   threadId: string
   workspaceRoot: string
   expectedObjective: string
+  expectedModelProvider: 'openai'
+  expectedModel: string
+  reasoningEffort: string
   goal: ThreadGoal | null
   threadStatus: unknown
   activeTurnId: string | null
@@ -637,6 +643,7 @@ function goalFeatureConfig(): Record<string, boolean> {
     plugin_sharing: false,
     plugins: false,
     remote_plugin: false,
+    remote_models: false,
     rollout_budget: false,
     shell_tool: true,
     skill_mcp_dependency_install: false,
@@ -713,6 +720,7 @@ function goalMultiAgentV2ThreadConfig(): Record<string, boolean | string> {
 
 function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: string): GoalProcessConfig & {
   appServerCwd: string
+  modelCatalogPath: string
   protectedRoot: string
   readOnlyRoots: readonly string[]
 } {
@@ -720,11 +728,26 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   if (!PERMISSION_PROFILE_ID.test(permissionProfileId)) {
     throw new Error('goalPolicy.permissionProfileId is invalid')
   }
+  const expectedCliVersion = requireNonEmpty(
+    config.expectedCliVersion,
+    'goalPolicy.expectedCliVersion',
+  )
+  if (!/^\d+\.\d+\.\d+$/.test(expectedCliVersion)) {
+    throw new Error('goalPolicy.expectedCliVersion must be one exact stable Codex version')
+  }
   if (config.expectedModelProvider !== 'openai') {
     throw new Error('goalPolicy.expectedModelProvider must be openai')
   }
   const expectedModel = requireNonEmpty(config.expectedModel, 'goalPolicy.expectedModel')
   const reasoningEffort = requireNonEmpty(config.reasoningEffort, 'goalPolicy.reasoningEffort')
+  const modelCatalogPathInput = requireNonEmpty(
+    config.modelCatalogPath,
+    'goalPolicy.modelCatalogPath',
+  )
+  if (!path.isAbsolute(modelCatalogPathInput)) {
+    throw new Error('goalPolicy.modelCatalogPath must be an absolute path')
+  }
+  const modelCatalogPath = path.resolve(modelCatalogPathInput)
   const appServerCwdInput = requireNonEmpty(config.appServerCwd, 'goalPolicy.appServerCwd')
   if (!path.isAbsolute(appServerCwdInput)) {
     throw new Error('goalPolicy.appServerCwd must be an absolute path')
@@ -765,11 +788,16 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   ) {
     throw new Error('goalPolicy.appServerCwd must be separate from Goal readable, writable, and protected roots')
   }
+  if (!readOnlyRoots.some((root) => pathIsWithin(root, modelCatalogPath))) {
+    throw new Error('goalPolicy.modelCatalogPath must stay inside one read-only Goal root')
+  }
   return {
     permissionProfileId,
+    expectedCliVersion,
     expectedModelProvider: 'openai',
     expectedModel,
     reasoningEffort,
+    modelCatalogPath,
     appServerCwd,
     protectedRoot,
     readOnlyRoots,
@@ -812,6 +840,7 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'model=' + JSON.stringify(policy.expectedModel),
     'model_provider="openai"',
     'model_reasoning_effort=' + JSON.stringify(policy.reasoningEffort),
+    'model_catalog_json=' + JSON.stringify(policy.modelCatalogPath),
     'web_search="live"',
     'apps._default.enabled=false',
     'apps._default.destructive_enabled=false',
@@ -876,6 +905,35 @@ function codexCliInvocation(cliPath: string): CodexCliInvocation {
     return { executable, prefixArgs: [], shell: false }
   }
   return { executable: cliPath, prefixArgs: [], shell: process.platform === 'win32' }
+}
+
+function assertInitializedCodexVersion(response: any, expectedVersion: string): void {
+  const userAgent = extractResult(response)?.userAgent
+  const version =
+    typeof userAgent === 'string'
+      ? /^Codex Desktop\/(\S+)(?:\s|$)/.exec(userAgent)?.[1]
+      : undefined
+  if (version !== expectedVersion) {
+    throw new Error(`Codex App Server must be the pinned ${expectedVersion} runtime`)
+  }
+}
+
+function directValueDrift(value: unknown, expected: string): boolean {
+  return value !== undefined && value !== expected
+}
+
+function effectiveModelDrift(
+  settings: any,
+  expectedModelProvider: string,
+  expectedModel: string,
+  reasoningEffort: string,
+): boolean {
+  return (
+    directValueDrift(settings?.modelProvider, expectedModelProvider) ||
+    directValueDrift(settings?.model, expectedModel) ||
+    directValueDrift(settings?.reasoningEffort, reasoningEffort) ||
+    directValueDrift(settings?.effort, reasoningEffort)
+  )
 }
 
 function deferred<T>(): {
@@ -1155,7 +1213,7 @@ export class CodexAppServerBoundary
       }
     })
     try {
-      await this.request(
+      const initialized = await this.request(
         'initialize',
         {
           clientInfo: {
@@ -1168,6 +1226,14 @@ export class CodexAppServerBoundary
         signal,
         'boundary startup',
       )
+      if (normalizedGoalPolicy) {
+        try {
+          assertInitializedCodexVersion(initialized, normalizedGoalPolicy.expectedCliVersion)
+        } catch (error) {
+          await this.terminateDedicatedAppServer('pinned Codex App Server identity mismatch')
+          throw error
+        }
+      }
       await this.sanityCheck(signal)
       throwIfCancelled(signal, 'boundary startup')
       this.ready = true
@@ -1507,6 +1573,27 @@ export class CodexAppServerBoundary
   protected async handleNotification(message: any): Promise<void> {
     const method = typeof message?.method === 'string' ? message.method : null
     if (!method || this.activeGoals.size === 0) {
+      return
+    }
+    if (method === 'model/rerouted' || method === 'thread/settings/updated') {
+      const threadId = message?.params?.threadId
+      const binding = typeof threadId === 'string' ? this.findBinding(threadId) : null
+      if (!binding) {
+        return
+      }
+      const runtime = binding.runtime
+      const settings = message?.params?.threadSettings
+      if (
+        method === 'model/rerouted' ||
+        effectiveModelDrift(
+          settings,
+          runtime.expectedModelProvider,
+          runtime.expectedModel,
+          runtime.reasoningEffort,
+        )
+      ) {
+        this.scheduleStop(binding.rootThreadId, 'model_contract_violation')
+      }
       return
     }
     if (method === 'thread/started') {
@@ -1874,10 +1961,16 @@ export class CodexAppServerBoundary
     if (
       path.resolve(String(result.cwd)) !== request.workspaceRoot ||
       result.activePermissionProfile?.id !== request.permissionProfileId ||
-      result.sandbox?.networkAccess !== true
+      result.sandbox?.networkAccess !== true ||
+      effectiveModelDrift(
+        result,
+        request.expectedModelProvider,
+        request.expectedModel,
+        request.reasoningEffort,
+      )
     ) {
       await this.request('thread/archive', { threadId }).catch(() => undefined)
-      throw new Error('thread/start did not preserve root Goal containment')
+      throw new Error('thread/start did not preserve root Goal containment and model contract')
     }
     if (signal?.aborted) {
       try {
@@ -1893,6 +1986,9 @@ export class CodexAppServerBoundary
       threadId,
       workspaceRoot: request.workspaceRoot,
       expectedObjective: request.objective,
+      expectedModelProvider: request.expectedModelProvider,
+      expectedModel: request.expectedModel,
+      reasoningEffort: request.reasoningEffort,
       goal: null,
       threadStatus: result.thread?.status ?? null,
       activeTurnId: null,
@@ -2206,6 +2302,13 @@ export class CodexAppServerBoundary
     threadId: string,
     recovery: DeadRunnerRecoveryRequest,
   ): Promise<GoalRuntime | null> {
+    if (!this.options.goalPolicy) {
+      throw new Error('dead-runner Goal recovery requires a process-wide Goal policy')
+    }
+    const normalizedPolicy = normalizeGoalProcessConfig(
+      this.options.goalPolicy,
+      this.workspaceRoot,
+    )
     try {
       await this.request('thread/resume', { threadId, cwd: path.resolve(this.workspaceRoot) })
     } catch (error) {
@@ -2225,6 +2328,9 @@ export class CodexAppServerBoundary
       threadId,
       workspaceRoot: path.resolve(this.workspaceRoot),
       expectedObjective: recovery.expectedObjective,
+      expectedModelProvider: normalizedPolicy.expectedModelProvider,
+      expectedModel: normalizedPolicy.expectedModel,
+      reasoningEffort: normalizedPolicy.reasoningEffort,
       goal,
       threadStatus: null,
       activeTurnId: null,

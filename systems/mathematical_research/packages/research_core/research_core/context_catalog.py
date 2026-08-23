@@ -68,6 +68,7 @@ CONTEXT_ASSIGNMENT_CONTRACT_VERSION = 1
 CONTEXT_SELECTION_POLICY_VERSION = 1
 CONTEXT_SELECTION_SCHEMA_VERSION = 1
 CONTEXT_EXECUTION_POLICY_SCHEMA_VERSION = 2
+CONTEXT_REVISION_SCHEMA_VERSION = 1
 EXECUTIVE_AUTHORED_PARTITION_POLICY_NAME = "executive_authored_partition_v1"
 AUTHORED_CONTEXT_EVIDENCE_SUBTYPE = "authored_context_selection"
 NATIVE_CONTEXT_JUDGMENT_EVIDENCE_SUBTYPE = "native_context_judgment"
@@ -84,6 +85,7 @@ _EVIDENCE_MATERIAL_ISSUER_TOKEN = object()
 _PERSISTED_CONTEXT_ISSUER_TOKEN = object()
 _NATIVE_PANORAMA_ISSUER_TOKEN = object()
 _NATIVE_RETRIEVAL_ISSUER_TOKEN = object()
+_CONTEXT_REVISION_ISSUER_TOKEN = object()
 _ISSUER_SECRET = os.urandom(32)
 
 _REFERENCE_KEYS = {"kind", "identity", "revision", "payload_sha256"}
@@ -144,6 +146,25 @@ _INPUT_KINDS = {"program", "branch", "candidate", "evidence"}
 _SUPPORT_FUNCTIONS = {
     function.value for function in MISSION_SUPPORT_SESSION_FUNCTIONS
 }
+_CONTEXT_REVISION_KEYS = {
+    "schema_version",
+    "kind",
+    "project_id",
+    "mission_id",
+    "context_id",
+    "purpose",
+    "question",
+    "indispensable_ground",
+    "owner_source_references",
+    "known_omissions",
+    "restricted_uses",
+    "independence_treatment",
+    "restrictions",
+    "invalidation_conditions",
+}
+_CONTEXT_GROUND_KEYS = {"reference", "why"}
+_CONTEXT_SOURCE_KEYS = {"reference", "retrieval", "provenance"}
+_CONTEXT_INVALIDATION_KEYS = {"reference", "condition"}
 
 
 def _sha256(value: Any) -> str:
@@ -276,6 +297,86 @@ def _require_text_sequence(value: Any, location: str) -> tuple[str, ...]:
     if result != tuple(sorted(result)) or len(result) != len(set(result)):
         raise ValueError(f"{location} must be unique and sorted")
     return result
+
+
+def _validate_first_class_context_document(document: Mapping[str, Any]) -> None:
+    if not isinstance(document, Mapping) or set(document) != _CONTEXT_REVISION_KEYS:
+        raise ValueError("first-class Context has the wrong closed shape")
+    if document["schema_version"] != CONTEXT_REVISION_SCHEMA_VERSION:
+        raise ValueError("first-class Context schema version is unsupported")
+    if document["kind"] != "first_class_context":
+        raise ValueError("first-class Context kind is invalid")
+    for key in ("project_id", "mission_id", "context_id", "purpose", "question"):
+        _require_text(document[key], key)
+
+    sources = _require_mapping_sequence(
+        document["owner_source_references"], "owner_source_references"
+    )
+    source_keys: set[tuple[str, str, int, str]] = set()
+    for index, item in enumerate(sources):
+        if set(item) != _CONTEXT_SOURCE_KEYS:
+            raise ValueError(
+                f"owner_source_references[{index}] has the wrong closed shape"
+            )
+        reference_key = context_reference_key(item["reference"])
+        if reference_key in source_keys:
+            raise ValueError("owner_source_references must not repeat a reference")
+        source_keys.add(reference_key)
+        _require_text(item["retrieval"], f"owner_source_references[{index}].retrieval")
+        _require_text(item["provenance"], f"owner_source_references[{index}].provenance")
+
+    ground = _require_mapping_sequence(
+        document["indispensable_ground"], "indispensable_ground"
+    )
+    if not ground:
+        raise ValueError("indispensable_ground must not be empty")
+    ground_keys: set[tuple[str, str, int, str]] = set()
+    for index, item in enumerate(ground):
+        if set(item) != _CONTEXT_GROUND_KEYS:
+            raise ValueError(f"indispensable_ground[{index}] has the wrong closed shape")
+        reference_key = context_reference_key(item["reference"])
+        if reference_key not in source_keys:
+            raise ValueError("indispensable ground must name an exact owner/source reference")
+        if reference_key in ground_keys:
+            raise ValueError("indispensable_ground must not repeat a reference")
+        ground_keys.add(reference_key)
+        _require_text(item["why"], f"indispensable_ground[{index}].why")
+
+    for key in ("known_omissions", "restricted_uses", "restrictions"):
+        _require_text_sequence(document[key], key)
+    independence = _require_object(
+        document["independence_treatment"], "independence_treatment"
+    )
+    canonical_json_bytes(independence)
+
+    invalidations = _require_mapping_sequence(
+        document["invalidation_conditions"], "invalidation_conditions"
+    )
+    invalidation_keys: set[tuple[str, str, int, str]] = set()
+    for index, item in enumerate(invalidations):
+        if set(item) != _CONTEXT_INVALIDATION_KEYS:
+            raise ValueError(
+                f"invalidation_conditions[{index}] has the wrong closed shape"
+            )
+        reference_key = context_reference_key(item["reference"])
+        if reference_key not in source_keys:
+            raise ValueError(
+                "invalidation conditions must name an exact owner/source reference"
+            )
+        if reference_key in invalidation_keys:
+            raise ValueError("invalidation_conditions must not repeat a reference")
+        invalidation_keys.add(reference_key)
+        _require_text(item["condition"], f"invalidation_conditions[{index}].condition")
+
+
+def _context_dependency_heads(
+    document: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], ...]:
+    references = {
+        context_reference_key(item["reference"]): deep_freeze(item["reference"])
+        for item in document["owner_source_references"]
+    }
+    return tuple(references[key] for key in sorted(references))
 
 
 def context_attachment_logical_name(blob_sha256: str) -> str:
@@ -1131,6 +1232,293 @@ class ContextSourceSnapshot:
 
     def verify_issued(self) -> None:
         self.__post_init__()
+
+
+@dataclass(frozen=True, slots=True)
+class ContextRevisionRecord:
+    """Executive-issued semantic Context, independent of Session/rendering state."""
+
+    document: Mapping[str, Any]
+    digest_sha256: str
+    dependency_heads: tuple[Mapping[str, Any], ...]
+    _issuer_token: object | None = field(default=None, repr=False, compare=False)
+    _issuer_seal: str = field(default="", repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "document", deep_freeze(self.document))
+        object.__setattr__(
+            self,
+            "dependency_heads",
+            tuple(deep_freeze(item) for item in self.dependency_heads),
+        )
+        if self._issuer_token is not _CONTEXT_REVISION_ISSUER_TOKEN:
+            raise ValueError("Context revision requires executive issuance")
+        _validate_first_class_context_document(self.document)
+        if self.digest_sha256 != _sha256(self.document):
+            raise ValueError("Context revision digest is stale")
+        if self.dependency_heads != _context_dependency_heads(self.document):
+            raise ValueError("Context revision dependency heads are stale")
+        if not hmac.compare_digest(
+            self._issuer_seal,
+            _seal("first_class_context_revision", self._seal_material()),
+        ):
+            raise ValueError("Context revision issuer seal is stale")
+
+    def _seal_material(self) -> Mapping[str, Any]:
+        return {
+            "document": self.document,
+            "digest_sha256": self.digest_sha256,
+            "dependency_heads": self.dependency_heads,
+        }
+
+    def verify_issued(self) -> None:
+        if type(self) is not ContextRevisionRecord:
+            raise ValueError("Context revision subclasses have no authority")
+        self.__post_init__()
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedContextRevision:
+    """One Store-owned first-class Context revision and its owner metadata."""
+
+    record: ContextRevisionRecord
+    revision: int
+    payload_digest: str
+    predecessor_revision: int | None
+    created_actor: str
+    created_at: str
+    is_current_head: bool
+
+    def __post_init__(self) -> None:
+        if type(self.record) is not ContextRevisionRecord:
+            raise TypeError("persisted Context requires an exact ContextRevisionRecord")
+        self.record.verify_issued()
+        _require_positive_int(self.revision, "Context revision")
+        if self.predecessor_revision is not None:
+            _require_positive_int(
+                self.predecessor_revision,
+                "Context predecessor revision",
+            )
+            if self.predecessor_revision != self.revision - 1:
+                raise ValueError("Context predecessor revision is not contiguous")
+        elif self.revision != 1:
+            raise ValueError("only the first Context revision may lack a predecessor")
+        if _require_sha256(self.payload_digest, "Context payload digest") != (
+            self.record.digest_sha256
+        ):
+            raise ValueError("persisted Context payload digest is stale")
+        _require_text(self.created_actor, "Context created_actor")
+        _require_text(self.created_at, "Context created_at")
+        if not isinstance(self.is_current_head, bool):
+            raise TypeError("Context current-head state must be boolean")
+
+
+def _issue_context_revision_record(
+    document: Mapping[str, Any],
+) -> ContextRevisionRecord:
+    draft = object.__new__(ContextRevisionRecord)
+    object.__setattr__(draft, "document", deep_freeze(deep_thaw(document)))
+    object.__setattr__(draft, "digest_sha256", _sha256(document))
+    object.__setattr__(draft, "dependency_heads", _context_dependency_heads(document))
+    object.__setattr__(draft, "_issuer_token", _CONTEXT_REVISION_ISSUER_TOKEN)
+    object.__setattr__(draft, "_issuer_seal", "")
+    object.__setattr__(
+        draft,
+        "_issuer_seal",
+        _seal("first_class_context_revision", draft._seal_material()),
+    )
+    draft.__post_init__()
+    return draft
+
+
+def issue_context_revision(
+    store: Any,
+    *,
+    cas: EvidenceCAS,
+    authority: ExecutiveEpochAuthority,
+    context_id: str,
+    purpose: str,
+    question: str,
+    indispensable_ground: Sequence[Mapping[str, Any]],
+    owner_source_references: Sequence[Mapping[str, Any]],
+    known_omissions: Sequence[str],
+    restricted_uses: Sequence[str],
+    independence_treatment: Mapping[str, Any],
+    restrictions: Sequence[str],
+    invalidation_conditions: Sequence[Mapping[str, Any]],
+) -> ContextRevisionRecord:
+    """Issue one first-class Context meaning under the current Executive Epoch."""
+
+    snapshot = assert_executive_epoch_authority_current(
+        store,
+        cas=cas,
+        authority=authority,
+    )
+
+    def ordered_mapping_sequence(
+        values: Sequence[Mapping[str, Any]], label: str
+    ) -> list[Mapping[str, Any]]:
+        items = _require_mapping_sequence(values, label)
+        return [deep_thaw(item) for item in sorted(items, key=canonical_json_bytes)]
+
+    def ordered_text_sequence(values: Sequence[str], label: str) -> list[str]:
+        if isinstance(values, (str, bytes, bytearray)):
+            raise ValueError(f"{label} must be an array")
+        result = tuple(_require_text(item, label) for item in values)
+        if len(result) != len(set(result)):
+            raise ValueError(f"{label} must not contain duplicates")
+        return sorted(result)
+
+    document = {
+        "schema_version": CONTEXT_REVISION_SCHEMA_VERSION,
+        "kind": "first_class_context",
+        "project_id": snapshot.project_id,
+        "mission_id": authority.mission_id,
+        "context_id": _require_text(context_id, "context_id"),
+        "purpose": _require_text(purpose, "purpose"),
+        "question": _require_text(question, "question"),
+        "indispensable_ground": ordered_mapping_sequence(
+            indispensable_ground, "indispensable_ground"
+        ),
+        "owner_source_references": ordered_mapping_sequence(
+            owner_source_references, "owner_source_references"
+        ),
+        "known_omissions": ordered_text_sequence(
+            known_omissions, "known_omissions"
+        ),
+        "restricted_uses": ordered_text_sequence(
+            restricted_uses, "restricted_uses"
+        ),
+        "independence_treatment": deep_thaw(
+            _require_object(independence_treatment, "independence_treatment")
+        ),
+        "restrictions": ordered_text_sequence(restrictions, "restrictions"),
+        "invalidation_conditions": ordered_mapping_sequence(
+            invalidation_conditions, "invalidation_conditions"
+        ),
+    }
+    return _issue_context_revision_record(document)
+
+
+def _context_store_dependency_heads(
+    record: ContextRevisionRecord,
+) -> Mapping[str, tuple[int, str]]:
+    """Project only mutable Store-owner references into concurrency guards."""
+
+    owner_prefixes = {
+        "mission": "mission",
+        "branch": "branch",
+        "strategy": "strategy",
+        "context": "context",
+        "candidate": "candidate",
+        "evidence": "evidence",
+    }
+    dependencies: dict[str, tuple[int, str]] = {}
+    for reference in record.dependency_heads:
+        kind, identity, revision, digest = context_reference_key(reference)
+        prefix = owner_prefixes.get(kind)
+        if prefix is not None:
+            dependencies[f"{prefix}:{identity}"] = (revision, digest)
+    return deep_freeze(dict(sorted(dependencies.items())))
+
+
+def commit_context_revision(
+    store: Any,
+    *,
+    authority: ExecutiveEpochAuthority,
+    record: ContextRevisionRecord,
+    lease: Any,
+    actor: str,
+    expected_head_revision: int | None = None,
+    expected_head_payload_digest: str | None = None,
+    command_id: str | None = None,
+) -> Any:
+    """Commit one first-class Context through its sole target-local Store owner."""
+
+    if type(record) is not ContextRevisionRecord:
+        raise TypeError("commit_context_revision requires ContextRevisionRecord")
+    record.verify_issued()
+    authority.verify_issued()
+    if (
+        record.document["project_id"] != authority.entry.project_id
+        or record.document["mission_id"] != authority.mission_id
+    ):
+        raise ValueError("Context revision belongs to another current Mission")
+    if (expected_head_revision is None) != (
+        expected_head_payload_digest is None
+    ):
+        raise ValueError("expected Context head revision and digest travel together")
+    if expected_head_revision is not None:
+        _require_positive_int(expected_head_revision, "expected Context head revision")
+        _require_sha256(
+            expected_head_payload_digest,
+            "expected Context head payload digest",
+        )
+    dependency_heads = {
+        key: (int(value[0]), str(value[1]))
+        for key, value in _context_store_dependency_heads(record).items()
+    }
+    executive_head_key = f"evidence:{authority.entry.evidence_id}"
+    executive_head = (
+        authority.entry.evidence_revision,
+        authority.entry.evidence_payload_digest,
+    )
+    if (
+        executive_head_key in dependency_heads
+        and tuple(dependency_heads[executive_head_key]) != executive_head
+    ):
+        raise ValueError("Context dependency conflicts with Executive Epoch authority")
+    dependency_heads[executive_head_key] = executive_head
+    return store.commit_context_revision(
+        context_id=str(record.document["context_id"]),
+        payload=record.document,
+        expected_head_revision=expected_head_revision,
+        expected_head_payload_digest=expected_head_payload_digest,
+        dependency_heads=dependency_heads,
+        lease=lease,
+        command_id=(
+            command_id
+            or f"context:{record.document['context_id']}:{record.digest_sha256}"
+        ),
+        actor=_require_text(actor, "Context actor"),
+        expected_canonical_authority_digest=(
+            authority.entry.canonical_authority_digest
+        ),
+    )
+
+
+def read_context_revision(
+    store: Any,
+    *,
+    context_id: str,
+    revision: int | None = None,
+) -> PersistedContextRevision:
+    """Read one current or historical first-class Context owner revision."""
+
+    context_id = _require_text(context_id, "context_id")
+    if revision is not None:
+        _require_positive_int(revision, "Context revision")
+    stored = store.read_context_revision(context_id, revision=revision)
+    record = _issue_context_revision_record(stored["payload"])
+    if record.document["context_id"] != context_id:
+        raise ValueError("stored Context payload identity differs from its owner key")
+    current = stored if revision is None else store.read_context_revision(context_id)
+    return PersistedContextRevision(
+        record=record,
+        revision=int(stored["revision"]),
+        payload_digest=str(stored["payload_digest"]),
+        predecessor_revision=(
+            None
+            if stored["predecessor_revision"] is None
+            else int(stored["predecessor_revision"])
+        ),
+        created_actor=str(stored["created_actor"]),
+        created_at=str(stored["created_at"]),
+        is_current_head=(
+            int(current["revision"]) == int(stored["revision"])
+            and str(current["payload_digest"]) == str(stored["payload_digest"])
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -4967,6 +5355,7 @@ __all__ = [
     "NATIVE_CONTEXT_JUDGMENT_EVIDENCE_SUBTYPE",
     "CONTEXT_ASSIGNMENT_CONTRACT_VERSION",
     "CONTEXT_CATALOG_CONTRACT_VERSION",
+    "CONTEXT_REVISION_SCHEMA_VERSION",
     "CONTEXT_SELECTION_POLICY_VERSION",
     "CONTEXT_SELECTION_SCHEMA_VERSION",
     "EXECUTIVE_AUTHORED_PARTITION_POLICY_NAME",
@@ -4975,6 +5364,8 @@ __all__ = [
     "ContextCatalog",
     "ContextEvidenceMaterial",
     "ContextExecutionPolicy",
+    "ContextRevisionRecord",
+    "PersistedContextRevision",
     "NativeContextJudgment",
     "NativeContextPanorama",
     "NativeContextRetrieval",
@@ -4986,6 +5377,7 @@ __all__ = [
     "PersistedAuthoredContext",
     "PersistedAuthoredContextReference",
     "commit_authored_context_evidence",
+    "commit_context_revision",
     "commit_native_context_judgment",
     "assess_native_context_staleness",
     "compose_authored_context",
@@ -4993,6 +5385,7 @@ __all__ = [
     "context_reference_key",
     "issue_context_assignment",
     "issue_context_catalog",
+    "issue_context_revision",
     "issue_native_context_judgment",
     "issue_native_context_panorama",
     "issue_native_delegation_context_assignment",
@@ -5000,6 +5393,7 @@ __all__ = [
     "issue_executive_context_source",
     "parse_native_context_handle",
     "read_authored_context_evidence",
+    "read_context_revision",
     "read_native_context_judgment",
     "resolve_native_context_handle_for_checkpoint",
     "render_native_context_handle",

@@ -375,6 +375,11 @@ def _validate_plan(
         raise MigrationExecutionError(
             "verified_backup_required", "executor requires BackupSet"
         )
+    if plan.target_schema_version == 9:
+        raise MigrationExecutionError(
+            "specialized_dot6_successor_upgrader_required",
+            "schema 9 requires the specialized local dot6 successor upgrader",
+        )
     try:
         from .workspace_recovery import _verify_backup_for_trust_transition
 

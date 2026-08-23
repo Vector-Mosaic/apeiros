@@ -232,7 +232,7 @@ class MissionRuntimeTests(unittest.TestCase):
             ),
         )
         self.assertEqual(metadata["operating_mode"], "mission_runtime")
-        self.assertEqual(metadata["root_digest_version"], 4)
+        self.assertEqual(metadata["root_digest_version"], 5)
         self.assertEqual(metadata["project_id"], "project.rh")
 
         mapping_root = self.root / "mapping-genesis"
@@ -329,7 +329,7 @@ class MissionRuntimeTests(unittest.TestCase):
         self.assertEqual(currentness.call_count, 2)
         revalidated_metadata = revalidated.read_metadata()
         self.assertEqual(revalidated_metadata["operating_mode"], "mission_runtime")
-        self.assertEqual(revalidated_metadata["root_digest_version"], 4)
+        self.assertEqual(revalidated_metadata["root_digest_version"], 5)
 
     def _request(self, store=None):
         target_store = store or self.store

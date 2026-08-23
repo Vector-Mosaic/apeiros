@@ -38,9 +38,11 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
         restartOnUnexpectedExit: false,
         goalPolicy: {
           permissionProfileId: config.permissionProfileId,
+          expectedCliVersion: config.expectedCliVersion,
           expectedModelProvider: config.expectedModelProvider,
           expectedModel: config.expectedModel,
           reasoningEffort: config.reasoningEffort,
+          modelCatalogPath: config.modelCatalogPath,
           appServerCwd: config.runtimeDir,
           protectedRoot: config.codexHome,
           readOnlyRoots: [config.repoRoot],

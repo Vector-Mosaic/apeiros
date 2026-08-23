@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import sys
 import tempfile
@@ -156,7 +157,15 @@ class MissionInterfaceTests(unittest.TestCase):
             "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
             "operation": RECORD_CONTEXT,
             "input": {
+                "context_id": "context:context.preview.frontier",
                 "subject": "Test one exact RH-facing Context judgment.",
+                "question": "Which current material should govern the next decision?",
+                "material": [
+                    {
+                        "id": "canonical_claim:claim.preview",
+                        "why": "It is the exact claim being considered.",
+                    }
+                ],
             },
         }
 
@@ -411,9 +420,17 @@ class MissionInterfaceTests(unittest.TestCase):
             self._semantic_request(
                 INTERPRET_MATERIAL,
                 {
-                    "captured_material_id": "evidence:evidence.first",
+                    "evidence_id": "evidence:evidence.first",
+                    "capture_scopes": [
+                        {
+                            "captured_material_id": "capture:capture.first",
+                            "artifact_ordinal": 0,
+                            "exact_scope": "the complete first artifact",
+                        }
+                    ],
                     "unexpected_second_material_id": "evidence:evidence.second",
                     "interpretation": "This request must fail before either lineage changes.",
+                    "scope": "the exact preserved first artifact",
                     "strength": "heuristic",
                     "limitations": [],
                     "significance": "No semantic effect is permitted.",
@@ -584,30 +601,47 @@ class MissionInterfaceTests(unittest.TestCase):
         receipt_id = (
             f"canonical_receipt:{self.canonical.state['audit_receipts'][0]['id']}"
         )
-        recorded = self._execute_semantic(
-            RECORD_CONTEXT,
-            {
-                "subject": "The canonical claim is constrained by the current projection.",
-                "material": [
-                    {
-                        "id": claim_id,
-                        "why": "It is the exact mathematical claim under consideration.",
-                    },
-                    {
-                        "id": receipt_id,
-                        "why": "It records the exact prior canonical audit disposition.",
-                    },
-                ],
-                "dependencies": [
-                    {
-                        "id": projection_id,
-                        "change_that_matters": "The current projection changes materially.",
-                        "dependent_judgment": "Reassess the claim's active frontier placement.",
-                    }
-                ],
-            },
+        request = {
+            "context_id": "context:context.claim-frontier",
+            "subject": "The canonical claim is constrained by the current projection.",
+            "question": "Where does the claim belong on the active research frontier?",
+            "material": [
+                {
+                    "id": claim_id,
+                    "why": "It is the exact mathematical claim under consideration.",
+                },
+                {
+                    "id": receipt_id,
+                    "why": "It records the exact prior canonical audit disposition.",
+                },
+            ],
+            "known_omissions": ["No new numerical experiment is included."],
+            "restricted_uses": ["Do not treat this Context as a proof."],
+            "restrictions": ["Use only for the active research decision."],
+            "dependencies": [
+                {
+                    "id": projection_id,
+                    "change_that_matters": "The current projection changes materially.",
+                    "dependent_judgment": "Reassess the claim's active frontier placement.",
+                }
+            ],
+        }
+        with patch(
+            "research_core.context_catalog.commit_native_context_judgment",
+            side_effect=AssertionError("legacy Context-as-Evidence writer called"),
+        ):
+            recorded = self._execute_semantic(RECORD_CONTEXT, request)
+            replay = self._execute_semantic(RECORD_CONTEXT, request)
+
+        self.assertEqual(recorded["record_id"], "context:context.claim-frontier")
+        self.assertEqual(replay["revision"], recorded["revision"])
+        persisted = self.store.read_context_revision("context.claim-frontier")
+        self.assertEqual(persisted["revision"], 1)
+        self.assertEqual(
+            persisted["payload"]["question"],
+            "Where does the claim belong on the active research frontier?",
         )
-        self.assertTrue(str(recorded["record_id"]).startswith("evidence:"))
+        self.assertEqual(len(persisted["payload"]["indispensable_ground"]), 2)
 
     def test_record_context_defaults_optional_assurance_fields(self) -> None:
         self._open_epoch_directly()
@@ -621,7 +655,9 @@ class MissionInterfaceTests(unittest.TestCase):
         recorded = self._execute_semantic(
             RECORD_CONTEXT,
             {
+                "context_id": "context:context.active-branch-relevance",
                 "subject": "The selected material is relevant to the active branch.",
+                "question": "Should this material govern the active branch?",
                 "material": [
                     {
                         "id": selected,
@@ -630,7 +666,22 @@ class MissionInterfaceTests(unittest.TestCase):
                 ],
             },
         )
-        self.assertTrue(str(recorded["record_id"]).startswith("evidence:"))
+        self.assertEqual(
+            recorded["record_id"], "context:context.active-branch-relevance"
+        )
+        persisted = self.store.read_context_revision(
+            "context.active-branch-relevance"
+        )
+        self.assertEqual(tuple(persisted["payload"]["known_omissions"]), ())
+        self.assertEqual(tuple(persisted["payload"]["restricted_uses"]), ())
+        self.assertEqual(tuple(persisted["payload"]["restrictions"]), ())
+        self.assertEqual(
+            persisted["payload"]["independence_treatment"]["treatment"],
+            (
+                "ordinary integrated executive judgment; no special "
+                "independence treatment claimed"
+            ),
+        )
 
     def test_systemic_owner_integrity_failure_is_operation_unavailable(self) -> None:
         self._open_epoch_directly()
@@ -1103,11 +1154,19 @@ class MissionInterfaceTests(unittest.TestCase):
             }
         )
         interpretation_request = {
-            "captured_material_id": captured["material_id"],
+            "evidence_id": "evidence:evidence.limit-interchange",
+            "capture_scopes": [
+                {
+                    "captured_material_id": captured["material_id"],
+                    "artifact_ordinal": 0,
+                    "exact_scope": "the complete returned UTF-8 output",
+                }
+            ],
             "interpretation": (
                 "The child established one exact finite identity but did not justify "
                 "the limiting interchange."
             ),
+            "scope": "the finite identity and limiting interchange in the output",
             "strength": "exact_finite_identity",
             "limitations": ["The limit interchange remains unproved."],
             "significance": "The next useful step is to test the interchange directly.",
@@ -1192,6 +1251,92 @@ class MissionInterfaceTests(unittest.TestCase):
         self.assertIn(strategy_request["decision"], readable_strategy)
         for token in ("ctxh1", "_sha256", "provenance", "closure"):
             self.assertNotIn(token, readable_strategy.casefold())
+
+    def test_capture_uses_historical_provenance_without_current_authority(
+        self,
+    ) -> None:
+        predecessor_thread = "thread.predecessor.capture"
+        self.interface.open_executive_epoch_from_owner(
+            {
+                **self._host_predecessor_binding(),
+                "rootThreadId": predecessor_thread,
+            }
+        )
+        predecessor_epoch_id = self.interface.current_epoch()["entry"][
+            "executive_epoch_id"
+        ]
+        observation = {
+            "observationId": "observation.late.empty-output",
+            "materialKind": "output",
+            "content": "",
+            "rootThreadId": predecessor_thread,
+            "childThreadId": "thread.child.late",
+        }
+        with patch(
+            "research_core.mission_evidence.commit_captured_native_material",
+            side_effect=AssertionError("legacy capture-as-Evidence writer called"),
+        ), patch(
+            "research_core.mission_interface.read_current_executive_epoch_authority",
+            side_effect=AssertionError("capture requested current Executive authority"),
+        ):
+            captured = self.interface.capture_native_material_observation(observation)
+            capture_replay = self.interface.capture_native_material_observation(
+                observation
+            )
+        self.assertEqual(capture_replay, captured)
+        self.assertTrue(str(captured["material_id"]).startswith("capture:"))
+        capture_id = str(captured["material_id"]).partition(":")[2]
+        captured_owner = self.store.read_raw_capture(capture_id)
+        self.assertEqual(
+            captured_owner["record"]["executive_epoch_id"], predecessor_epoch_id
+        )
+        self.assertEqual(
+            captured_owner["record"]["assignment_id"], "thread.child.late"
+        )
+        self.assertEqual(
+            captured_owner["artifacts"][0]["blob_sha256"],
+            hashlib.sha256(b"").hexdigest(),
+        )
+
+        interpretation_request = {
+            "evidence_id": "evidence:evidence.late-empty-output",
+            "capture_scopes": [
+                {
+                    "captured_material_id": captured["material_id"],
+                    "artifact_ordinal": 0,
+                    "exact_scope": "the complete zero-byte UTF-8 artifact",
+                }
+            ],
+            "interpretation": (
+                "The authentic child output is empty and contains no mathematical argument."
+            ),
+            "scope": "the complete preserved child output",
+            "strength": "source",
+            "limitations": ["This says nothing about work not returned by the child."],
+            "significance": "Do not infer a mathematical result from this assignment.",
+        }
+        with patch(
+            "research_core.mission_evidence.commit_native_material_interpretation",
+            side_effect=AssertionError("legacy interpretation lineage writer called"),
+        ):
+            interpreted = self._execute_semantic(
+                INTERPRET_MATERIAL, interpretation_request
+            )
+        replay = self._execute_semantic(
+            INTERPRET_MATERIAL, interpretation_request
+        )
+        self.assertEqual(
+            interpreted["records"][0], replay["records"][0]
+        )
+        self.assertEqual(
+            interpreted["records"][0]["record_id"],
+            "evidence:evidence.late-empty-output",
+        )
+        meaning = self.store.read_evidence_meaning_revision(
+            "evidence.late-empty-output"
+        )
+        self.assertEqual(meaning["sources"][0]["capture_id"], capture_id)
+        self.assertEqual(meaning["record"]["blob_roles"], ())
 
     def test_owner_initializer_creates_one_linux_compatible_writer_and_can_mutate(
         self,

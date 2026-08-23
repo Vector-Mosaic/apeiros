@@ -17,12 +17,13 @@ from typing import Any, Callable, Mapping
 
 from .canonical_snapshot import load_canonical_snapshot
 from .context_catalog import (
-    commit_native_context_judgment,
+    commit_context_revision,
     issue_context_catalog,
+    issue_context_revision,
     issue_executive_context_source,
-    issue_native_context_judgment,
     issue_native_context_panorama,
     parse_native_context_handle,
+    read_context_revision,
     render_native_context_handle,
     resolve_native_context_handle_for_checkpoint,
     retrieve_native_context,
@@ -43,11 +44,14 @@ from .mission_executive import (
     reconstruct_mission_frontier,
 )
 from .mission_evidence import (
-    commit_captured_native_material,
-    commit_native_material_interpretation,
-    prepare_captured_native_material,
-    prepare_native_material_interpretation,
-    read_native_material_lineage,
+    CaptureScope,
+    RawCaptureArtifactInput,
+    commit_evidence_meaning,
+    commit_raw_capture,
+    prepare_evidence_meaning,
+    prepare_raw_capture,
+    read_evidence_meaning,
+    read_raw_capture,
 )
 from .mission_model import (
     MissionBundle,
@@ -1343,7 +1347,18 @@ class MissionInterface:
                     "executive_epoch_unavailable",
                     "No current Executive Epoch authorizes semantic work.",
                 )
-            authority, source = self._semantic_authority_and_source()
+            if operation == INTERPRET_MATERIAL:
+                # Interpretation reads exact Capture owners directly.  Building the
+                # legacy catalog here would incorrectly require an already-committed
+                # successor Evidence head to have a legacy own-root closure on replay.
+                authority = read_current_executive_epoch_authority(
+                    self._store,
+                    cas=self._cas,
+                    mission_id=self._mission_id,
+                )
+                source = None
+            else:
+                authority, source = self._semantic_authority_and_source()
             if operation == ORIENT:
                 panorama = _require_operation_value(
                     issue_native_context_panorama(source), operation
@@ -1434,62 +1449,111 @@ class MissionInterface:
                 )
                 material_references = resolved[: len(material)]
                 dependency_references = resolved[len(material) :]
-                context_id = "native-context:" + hashlib.sha256(
-                    canonical_json_bytes(
-                        {
-                            "mission_id": self._mission_id,
-                            "epoch": authority.executive_epoch_id,
-                            "request": parsed,
-                        }
-                    )
-                ).hexdigest()[:32]
-                judgment = _require_operation_value(
-                    issue_native_context_judgment(
-                        source,
-                        authority,
-                        context_id=context_id,
-                        subject=semantic_input["subject"],
-                        active_material_references=[
-                            {
-                                "reference": reference,
-                                "why": item["why"],
-                            }
-                            for item, reference in zip(
-                                material, material_references
-                            )
-                        ],
-                        invalidation_dependencies=[
-                            {
-                                "reference": reference,
-                                "change_that_matters": item["change_that_matters"],
-                                "dependent_judgment": item["dependent_judgment"],
-                            }
-                            for item, reference in zip(
-                                dependencies, dependency_references
-                            )
-                        ],
-                        known_omissions=semantic_input.get(
-                            "known_material_omissions", ()
-                        ),
-                        independence_treatment=semantic_input.get("independence"),
-                    ),
-                    operation,
+                context_kind, context_id = self._parse_record_id(
+                    semantic_input["context_id"]
                 )
-                _outcome, persisted = commit_native_context_judgment(
+                if context_kind != "context":
+                    raise ValueError("context_id must identify a Context owner")
+
+                reference_inputs = list(
+                    zip(
+                        material + dependencies,
+                        material_references + dependency_references,
+                    )
+                )
+                owner_sources_by_reference: dict[bytes, Mapping[str, Any]] = {}
+                for item, reference in reference_inputs:
+                    key = canonical_json_bytes(reference)
+                    owner_sources_by_reference.setdefault(
+                        key,
+                        {
+                            "reference": reference,
+                            "retrieval": str(item["id"]),
+                            "provenance": "current owner Context catalog",
+                        },
+                    )
+
+                try:
+                    prior = read_context_revision(
+                        self._store, context_id=context_id
+                    )
+                except StaleCommandError:
+                    expected_revision = None
+                    expected_digest = None
+                else:
+                    expected_revision = prior.revision
+                    expected_digest = prior.payload_digest
+
+                independence = semantic_input.get("independence")
+                if independence is None:
+                    independence = {
+                        "treatment": (
+                            "ordinary integrated executive judgment; no special "
+                            "independence treatment claimed"
+                        )
+                    }
+                context = issue_context_revision(
                     self._store,
-                    judgment,
                     cas=self._cas,
                     authority=authority,
+                    context_id=context_id,
+                    purpose=semantic_input["subject"],
+                    question=semantic_input["question"],
+                    indispensable_ground=[
+                        {"reference": reference, "why": item["why"]}
+                        for item, reference in zip(
+                            material, material_references
+                        )
+                    ],
+                    owner_source_references=list(
+                        owner_sources_by_reference.values()
+                    ),
+                    known_omissions=semantic_input.get("known_omissions", ()),
+                    restricted_uses=semantic_input.get("restricted_uses", ()),
+                    independence_treatment=independence,
+                    restrictions=semantic_input.get("restrictions", ()),
+                    invalidation_conditions=[
+                        {
+                            "reference": reference,
+                            "condition": (
+                                "Change that matters: "
+                                + str(item["change_that_matters"])
+                                + " Dependent judgment: "
+                                + str(item["dependent_judgment"])
+                            ),
+                        }
+                        for item, reference in zip(
+                            dependencies, dependency_references
+                        )
+                    ],
+                )
+                commit_context_revision(
+                    self._store,
+                    authority=authority,
+                    record=context,
                     lease=self._writer_lease(),
                     actor=_ACTOR,
+                    expected_head_revision=expected_revision,
+                    expected_head_payload_digest=expected_digest,
+                    command_id="semantic-context:"
+                    + hashlib.sha256(
+                        canonical_json_bytes(
+                            {
+                                "request": parsed,
+                                "expected_head_revision": expected_revision,
+                                "expected_head_payload_digest": expected_digest,
+                            }
+                        )
+                    ).hexdigest(),
+                )
+                persisted = read_context_revision(
+                    self._store, context_id=context_id
                 )
                 return _semantic_result(
                     operation,
                     result={
-                        "record_id": self._record_id(
-                            "evidence", persisted.evidence_id
-                        ),
-                        "revision": persisted.evidence_revision,
+                        "record_id": self._record_id("context", context_id),
+                        "revision": persisted.revision,
                         "semantic_summary": str(semantic_input["subject"]),
                     },
                 )
@@ -1498,7 +1562,7 @@ class MissionInterface:
             if operation == INTERPRET_MATERIAL:
                 return self._execute_semantic_interpretation(parsed, authority)
             if operation == CHECKPOINT:
-                return self._execute_semantic_checkpoint(parsed, authority, source)
+                return self._execute_semantic_checkpoint(parsed, authority)
             raise MissionInterfaceError(
                 "mission_operation_not_allowed", f"Unsupported operation {operation}."
             )
@@ -1638,80 +1702,85 @@ class MissionInterface:
         self, parsed: Mapping[str, Any], authority: Any
     ) -> Mapping[str, Any]:
         semantic_input = parsed["input"]
-        record_id = semantic_input["captured_material_id"]
-        reference = self._reference_for_record_id(record_id)
-        if reference["kind"] != "evidence":
-            raise ValueError("captured_material_id is not Evidence")
-        self._store.read_verified_evidence_revision(
-            cas=self._cas,
-            evidence_id=reference["identity"],
-            revision=int(reference["revision"]),
+        evidence_kind, evidence_id = self._parse_record_id(
+            semantic_input["evidence_id"]
         )
-        lineage = read_native_material_lineage(
-            self._store,
-            cas=self._cas,
-            evidence_id=reference["identity"],
-        )
-        scope = "This interpretation applies only to the exact captured material."
+        if evidence_kind != "evidence":
+            raise ValueError("evidence_id must identify an Evidence owner")
+
+        sources: list[CaptureScope] = []
+        for source_input in semantic_input["capture_scopes"]:
+            capture_kind, capture_id = self._parse_record_id(
+                source_input["captured_material_id"]
+            )
+            if capture_kind != "capture":
+                raise ValueError(
+                    "captured_material_id must identify an immutable raw Capture"
+                )
+            capture = read_raw_capture(self._store, capture_id=capture_id)
+            if capture.mission_id != self._mission_id:
+                raise ValueError("captured material belongs to another Mission")
+            artifact_ordinal = int(source_input["artifact_ordinal"])
+            if artifact_ordinal >= len(capture.artifacts):
+                raise ValueError("captured artifact ordinal is absent")
+            sources.append(
+                CaptureScope(
+                    capture_id=capture_id,
+                    artifact_ordinal=artifact_ordinal,
+                    exact_scope=source_input["exact_scope"],
+                )
+            )
+
+        try:
+            prior = read_evidence_meaning(
+                self._store, evidence_id=evidence_id
+            )
+        except StaleCommandError:
+            expected_revision = None
+            expected_digest = None
+        else:
+            expected_revision = prior.revision
+            expected_digest = prior.payload_digest
+
         non_inferences = (
             "Do not infer beyond the stated interpretation, strength, and limitations.",
         )
-        requested_semantics = {
-            "subject": semantic_input["interpretation"],
-            "scope": scope,
-            "strength": semantic_input["strength"],
-            "limitations": list(semantic_input["limitations"]),
-            "non_inferences": list(non_inferences),
-            "invalidation_dependencies": [],
-            "mission_significance": semantic_input["significance"],
-            "resulting_decision": None,
-        }
-        head = self._store.read_verified_evidence_revision(
-            cas=self._cas, evidence_id=reference["identity"]
-        )
-        if lineage.interpretations:
-            latest = deep_thaw(lineage.interpretations[-1])
-            if all(latest.get(key) == value for key, value in requested_semantics.items()):
-                row = {
-                    "record_id": self._record_id(
-                        "evidence", lineage.evidence_id
-                    ),
-                    "revision": head.evidence.revision,
-                    "semantic_summary": str(semantic_input["significance"]),
-                }
-                return _semantic_result(
-                    INTERPRET_MATERIAL,
-                    result={
-                        "records": [row],
-                        "semantic_summary": str(semantic_input["significance"]),
-                    },
-                )
-
-        record = prepare_native_material_interpretation(
+        semantic_role = {
+            "source": "source",
+            "objection": "objection",
+            "exact_counterexample": "counterexample",
+        }.get(str(semantic_input["strength"]), "result")
+        record = prepare_evidence_meaning(
             self._store,
             cas=self._cas,
             authority=authority,
-            evidence_id=reference["identity"],
-            subject=semantic_input["interpretation"],
-            scope=scope,
+            evidence_id=evidence_id,
+            statement=semantic_input["interpretation"],
+            exact_scope=semantic_input["scope"],
             strength=semantic_input["strength"],
-            limitations=semantic_input["limitations"],
+            semantic_role=semantic_role,
+            authority_basis=(
+                "current executive interpretation of exact preserved capture scopes"
+            ),
+            sources=sources,
             non_inferences=non_inferences,
-            invalidation_dependencies=(),
-            mission_significance=semantic_input["significance"],
-            resulting_decision=None,
+            limitations=semantic_input["limitations"],
+            decision_consequence=semantic_input["significance"],
+            expected_head_revision=expected_revision,
+            expected_head_payload_digest=expected_digest,
         )
-        committed = commit_native_material_interpretation(
+        commit_evidence_meaning(
             self._store,
-            cas=self._cas,
-            authority=authority,
             record=record,
             lease=self._writer_lease(),
             actor=_ACTOR,
         )
+        persisted = read_evidence_meaning(
+            self._store, evidence_id=evidence_id
+        )
         row = {
-            "record_id": self._record_id("evidence", committed.evidence_id),
-            "revision": committed.evidence_revision,
+            "record_id": self._record_id("evidence", persisted.evidence_id),
+            "revision": persisted.revision,
             "semantic_summary": str(semantic_input["significance"]),
         }
         return _semantic_result(
@@ -1722,7 +1791,7 @@ class MissionInterface:
             },
         )
     def _execute_semantic_checkpoint(
-        self, parsed: Mapping[str, Any], authority: Any, source: Any
+        self, parsed: Mapping[str, Any], authority: Any
     ) -> Mapping[str, Any]:
         semantic_input = parsed["input"]
         snapshot = self._snapshot()
@@ -1983,6 +2052,34 @@ class MissionInterface:
             "canonical_effect": "none",
         }
 
+    def _executive_epoch_id_for_root_thread(self, root_thread_id: str) -> str:
+        """Resolve exact historical production provenance without current authority."""
+
+        head = read_continuity_entry(
+            self._store,
+            cas=self._cas,
+            mission_id=self._mission_id,
+        )
+        matching_epoch_ids: set[str] = set()
+        for revision in range(1, head.evidence_revision + 1):
+            entry = read_continuity_entry(
+                self._store,
+                cas=self._cas,
+                mission_id=self._mission_id,
+                revision=revision,
+            )
+            if (
+                entry.entry_kind == "executive_epoch"
+                and entry.record.document["goal_thread_id"] == root_thread_id
+            ):
+                matching_epoch_ids.add(entry.executive_epoch_id)
+        if len(matching_epoch_ids) != 1:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "native observation root has no unique historical Executive Epoch.",
+            )
+        return next(iter(matching_epoch_ids))
+
     def capture_native_material_observation(
         self, observation: Mapping[str, Any]
     ) -> Mapping[str, Any]:
@@ -2000,42 +2097,55 @@ class MissionInterface:
                 "mission_host_bridge_request_invalid",
                 "native observation has the wrong input shape.",
             )
-        authority = read_current_executive_epoch_authority(
-            self._store, cas=self._cas, mission_id=self._mission_id
-        )
         root_thread_id = _require_text(observation["rootThreadId"], "rootThreadId")
-        if root_thread_id != authority.entry.record.document["goal_thread_id"]:
-            raise MissionInterfaceError(
-                "mission_host_bridge_binding_mismatch",
-                "native observation root differs from the current Executive Epoch.",
-            )
+        executive_epoch_id = self._executive_epoch_id_for_root_thread(
+            root_thread_id
+        )
         observation_id = _require_text(observation["observationId"], "observationId")
+        material_kind = _require_text(observation["materialKind"], "materialKind")
         child_thread_id = _require_text(
             observation["childThreadId"], "childThreadId"
         )
-        record = prepare_captured_native_material(
+        content = observation["content"]
+        if not isinstance(content, str):
+            raise TypeError("content must be text")
+        record = prepare_raw_capture(
             self._store,
-            cas=self._cas,
-            authority=authority,
-            observation={
+            mission_id=self._mission_id,
+            executive_epoch_id=executive_epoch_id,
+            capture_kind=material_kind,
+            observation_id=observation_id,
+            assignment_id=child_thread_id,
+            provenance={
+                "bridge": "native_host_observation",
                 "observation_id": observation_id,
-                "material_kind": observation["materialKind"],
+                "material_kind": material_kind,
                 "root_thread_id": root_thread_id,
                 "child_thread_id": child_thread_id,
             },
-            content_bytes=_require_text(observation["content"], "content").encode("utf-8"),
+            artifacts=(
+                RawCaptureArtifactInput(
+                    role=f"native_{material_kind}",
+                    logical_name=f"{observation_id}.{material_kind}.txt",
+                    content_bytes=content.encode("utf-8"),
+                    media_type="text/plain",
+                    encoding="utf-8",
+                ),
+            ),
         )
-        committed = commit_captured_native_material(
+        commit_raw_capture(
             self._store,
             cas=self._cas,
-            authority=authority,
             record=record,
             lease=self._writer_lease(),
             actor=_ACTOR,
         )
+        persisted = read_raw_capture(
+            self._store, capture_id=record.capture_id
+        )
         return {
-            "material_id": self._record_id("evidence", committed.evidence_id),
-            "revision": committed.evidence_revision,
+            "material_id": self._record_id("capture", persisted.capture_id),
+            "revision": 1,
             "custody_status": "store_cas_verified",
             "canonical_effect": "none",
         }

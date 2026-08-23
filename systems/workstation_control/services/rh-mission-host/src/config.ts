@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 export const PINNED_MODEL_PROVIDER = 'openai' as const
 export const PINNED_MODEL = 'gpt-5.6-sol' as const
 export const PINNED_REASONING_EFFORT = 'ultra' as const
+export const PINNED_CODEX_CLI_VERSION = '0.144.1' as const
 
 const MODEL_PROJECTION_SCHEMA_VERSION = 'mathematical_research.mission_model_projection.v1'
 const RUNTIME_CONTRACT_SCHEMA_VERSION = 'mathematical_research.rh_autonomous_mission_runtime.v1'
@@ -16,6 +17,8 @@ const MISSION_SEED_RELATIVE_PATH =
   'systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json'
 const SERVICE_ENTRYPOINT_RELATIVE_PATH =
   'systems/workstation_control/services/rh-mission-host/dist/main.js'
+export const PINNED_MODEL_CATALOG_RELATIVE_PATH =
+  `systems/workstation_control/services/rh-mission-host/assets/codex-model-catalog.${PINNED_CODEX_CLI_VERSION}.json`
 const REQUIRED_OPERATIONS = [
   'orient',
   'retrieve',
@@ -70,6 +73,7 @@ export interface MissionHostConfig {
   lockPath: string
   pythonPath: string
   codexCliPath: string
+  modelCatalogPath: string
   missionScriptPath: string
   missionModelProjectionPath: string
   missionModelProjection: MissionModelProjection
@@ -78,6 +82,7 @@ export interface MissionHostConfig {
   objective: string
   pollIntervalMs: number
   permissionProfileId: string
+  expectedCliVersion: typeof PINNED_CODEX_CLI_VERSION
   expectedModelProvider: typeof PINNED_MODEL_PROVIDER
   expectedModel: typeof PINNED_MODEL
   reasoningEffort: typeof PINNED_REASONING_EFFORT
@@ -246,6 +251,31 @@ function loadMissionModelProjection(projectionPath: string): MissionModelProject
   return { inputSchema }
 }
 
+function loadPinnedCodexModelCatalog(catalogPath: string): void {
+  requireRootOwnedImmutablePath(catalogPath, 'file', 'pinned Codex model catalog')
+  const value = readJsonFile(catalogPath, 'pinned Codex model catalog')
+  if (!isRecord(value)) {
+    throw new Error('pinned Codex model catalog must be one object')
+  }
+  requireExactKeys(value, ['models'], 'pinned Codex model catalog')
+  const models = value.models
+  if (!Array.isArray(models) || models.length !== 1 || !isRecord(models[0])) {
+    throw new Error('pinned Codex model catalog must contain exactly one complete model record')
+  }
+  const supported = models[0].supported_reasoning_levels
+  if (
+    models[0].slug !== PINNED_MODEL ||
+    models[0].default_reasoning_level !== PINNED_REASONING_EFFORT ||
+    !Array.isArray(supported) ||
+    supported.length !== 1 ||
+    !isRecord(supported[0]) ||
+    supported[0].effort !== PINNED_REASONING_EFFORT ||
+    typeof supported[0].description !== 'string'
+  ) {
+    throw new Error('pinned Codex model catalog differs from the exact Sol/Ultra policy')
+  }
+}
+
 function deterministicIdentity(missionId: string, releaseSha: string): string {
   return createHash('sha256').update(`${missionId}\0${releaseSha}`, 'utf8').digest('hex')
 }
@@ -287,6 +317,7 @@ export function readMissionHostConfig(
   const runtimeContractPath = path.join(repoRoot, ...RUNTIME_CONTRACT_RELATIVE_PATH.split('/'))
   const missionSeedPath = path.join(repoRoot, ...MISSION_SEED_RELATIVE_PATH.split('/'))
   const missionModelProjectionPath = path.join(repoRoot, MODEL_PROJECTION_NAME)
+  const modelCatalogPath = path.join(repoRoot, ...PINNED_MODEL_CATALOG_RELATIVE_PATH.split('/'))
 
   requireRootOwnedImmutablePath(repoRoot, 'directory', 'RH Mission release root')
   if (process.platform !== 'win32' && fs.realpathSync.native(repoRoot) !== repoRoot) {
@@ -301,6 +332,7 @@ export function readMissionHostConfig(
   requireRootOwnedImmutablePath(runtimeContractPath, 'file', 'RH autonomous Mission runtime contract')
   requireRootOwnedImmutablePath(missionSeedPath, 'file', 'RH autonomous Mission genesis seed')
   requireRootOwnedImmutablePath(missionModelProjectionPath, 'file', 'RH Mission model projection')
+  loadPinnedCodexModelCatalog(modelCatalogPath)
   const runtimeContract = loadRuntimeContract(runtimeContractPath)
   const missionModelProjection = loadMissionModelProjection(missionModelProjectionPath)
   if (
@@ -332,6 +364,7 @@ export function readMissionHostConfig(
     lockPath,
     pythonPath,
     codexCliPath,
+    modelCatalogPath,
     missionScriptPath,
     missionModelProjectionPath,
     missionModelProjection,
@@ -340,6 +373,7 @@ export function readMissionHostConfig(
     objective: runtimeContract.objective,
     pollIntervalMs: runtimeContract.runtime_settings.poll_interval_ms,
     permissionProfileId: `rh-mission-linux-${releaseSha}-${identityDigest.slice(0, 16)}`,
+    expectedCliVersion: PINNED_CODEX_CLI_VERSION,
     expectedModelProvider: PINNED_MODEL_PROVIDER,
     expectedModel: PINNED_MODEL,
     reasoningEffort: PINNED_REASONING_EFFORT,

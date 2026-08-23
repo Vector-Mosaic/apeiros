@@ -68,6 +68,7 @@ from .workspace_store import (
     WorkspaceStore,
     _HISTORICAL_SCHEMA6_IMMUTABLE_SNAPSHOT_AUTHORITY,
     _HISTORICAL_SCHEMA7_IMMUTABLE_SNAPSHOT_AUTHORITY,
+    _HISTORICAL_SCHEMA8_IMMUTABLE_SNAPSHOT_AUTHORITY,
     _issue_recovery_backup_integrity_scope,
     _validated_persisted_closure_authority_at_write,
 )
@@ -1257,6 +1258,7 @@ class StoreBinding:
             ("pre_cutover_observer", 2),
             ("mission_runtime", 3),
             ("mission_runtime", 4),
+            ("mission_runtime", 5),
         }:
             raise ValueError(
                 "store operating mode and root-digest version are not an authorized pair"
@@ -1266,6 +1268,10 @@ class StoreBinding:
             or (
                 self.root_digest_version == 4
                 and self.schema_version not in {7, 8}
+            )
+            or (
+                self.root_digest_version == 5
+                and self.schema_version != 9
             )
         ):
             raise ValueError(
@@ -1468,13 +1474,13 @@ class BackupSet:
 def _is_current_takeover_contract(manifest: BackupManifest) -> bool:
     store = manifest.store
     return (
-        store.schema_version == 8
+        store.schema_version == 9
         and store.application_version == APPLICATION_VERSION
         and (store.operating_mode, store.root_digest_version)
         in {
             ("inactive_foundation", 1),
             ("pre_cutover_observer", 2),
-            ("mission_runtime", 4),
+            ("mission_runtime", 5),
         }
     )
 
@@ -3073,7 +3079,7 @@ def _derive_external_reconciliation(database: Path) -> ExternalReconciliation:
                 "external_reconciliation_invalid",
                 "workspace metadata is absent",
             )
-        if int(metadata["schema_version"]) in {7, 8}:
+        if int(metadata["schema_version"]) in {7, 8, 9}:
             return _derive_external_reconciliation_v7(connection)
         attempts = tuple(connection.execute("SELECT * FROM attempt_reference ORDER BY attempt_id"))
         reservations = tuple(
@@ -4921,25 +4927,35 @@ def _verify_recovery_snapshot_semantics(
                 _HISTORICAL_SCHEMA6_IMMUTABLE_SNAPSHOT_AUTHORITY
             )
             historical_schema7_authority: object | None = None
+            historical_schema8_authority: object | None = None
         elif target_version == 7:
             historical_schema6_authority = None
             historical_schema7_authority = (
                 _HISTORICAL_SCHEMA7_IMMUTABLE_SNAPSHOT_AUTHORITY
             )
+            historical_schema8_authority = None
         elif target_version == 8:
             historical_schema6_authority = None
             historical_schema7_authority = None
+            historical_schema8_authority = (
+                _HISTORICAL_SCHEMA8_IMMUTABLE_SNAPSHOT_AUTHORITY
+            )
+        elif target_version == 9:
+            historical_schema6_authority = None
+            historical_schema7_authority = None
+            historical_schema8_authority = None
         else:
             raise RecoveryError(
                 "backup_semantic_schema_unsupported",
                 "strong backup semantics support only schema6/root3, "
-                "historical schema7/root4, or current schema8/root4",
+                "historical schema7-8/root4, or current schema9/root5",
             )
         integrity = store.verify_integrity(
             _connection_override=connection,
             _backup_scope_override=scope,
             _historical_schema6_authority=historical_schema6_authority,
             _historical_schema7_authority=historical_schema7_authority,
+            _historical_schema8_authority=historical_schema8_authority,
             _allow_sealed_delete=True,
         )
         binding = _store_binding_from_verified_snapshot(store, connection, integrity)
@@ -5020,7 +5036,7 @@ def _verify_backup_set_semantic(backup: BackupSet) -> BackupSet:
 
 
 def _verify_backup_for_trust_transition(backup: BackupSet) -> BackupSet:
-    """Use strong semantics for current v8 and exact quiesced bridge snapshots."""
+    """Use strong semantics for current v9 and exact quiesced bridge snapshots."""
 
     verified = verify_backup_set(backup.path)
     store = verified.manifest.store
@@ -5032,9 +5048,10 @@ def _verify_backup_for_trust_transition(backup: BackupSet) -> BackupSet:
         and (
             (store.schema_version == 6 and store.root_digest_version == 3)
             or (store.schema_version == 7 and store.root_digest_version == 4)
+            or (store.schema_version == 8 and store.root_digest_version == 4)
         )
     )
-    if store.schema_version == 8 or historical_bridge:
+    if store.schema_version == 9 or historical_bridge:
         return _verify_backup_set_semantic(verified)
     return verified
 
@@ -5473,9 +5490,9 @@ def _unseal_restored_for_takeover(paths: WorkspacePaths, permit: TakeoverPermit)
         ).fetchone()
         if (
             metadata is None
-            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 8
+            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 9
             or str(metadata["application_version"]) != APPLICATION_VERSION
-            or int(metadata["schema_version"]) != 8
+            or int(metadata["schema_version"]) != 9
             or (
                 str(metadata["operating_mode"]),
                 int(metadata["root_digest_version"]),
@@ -5483,7 +5500,7 @@ def _unseal_restored_for_takeover(paths: WorkspacePaths, permit: TakeoverPermit)
             not in {
                 ("inactive_foundation", 1),
                 ("pre_cutover_observer", 2),
-                ("mission_runtime", 4),
+                ("mission_runtime", 5),
             }
             or str(metadata["root_identity"]) != plan.source_root_identity
             or str(metadata["canonical_authority_digest"])

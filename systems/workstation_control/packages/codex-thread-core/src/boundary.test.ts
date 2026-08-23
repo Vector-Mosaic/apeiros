@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -24,14 +25,17 @@ const READ_ROOT = path.resolve('.')
 const APP_SERVER_CWD = path.resolve('..', 'bounded-goal-app-server')
 const PROTECTED_ROOT = path.resolve('..', 'bounded-goal-codex-home')
 const SELECTED_CAPABILITY_ROOT = path.join(READ_ROOT, 'src')
+const MODEL_CATALOG_PATH = path.join(READ_ROOT, 'codex-model-catalog.0.144.1.json')
 const ROOT_THREAD_ID = 'root-thread'
 const ROOT_TURN_ID = 'root-turn'
 
 const GOAL_POLICY: GoalProcessConfig = {
   permissionProfileId: 'rh-mission-test',
+  expectedCliVersion: '0.144.1',
   expectedModelProvider: 'openai',
   expectedModel: 'gpt-5.6-sol',
   reasoningEffort: 'ultra',
+  modelCatalogPath: MODEL_CATALOG_PATH,
   appServerCwd: APP_SERVER_CWD,
   protectedRoot: PROTECTED_ROOT,
   readOnlyRoots: [READ_ROOT],
@@ -107,6 +111,50 @@ async function waitUntil(predicate: () => boolean, description: string): Promise
     }
     await new Promise<void>((resolve) => setTimeout(resolve, 5))
   }
+}
+
+function createInitializeOnlyCodexCli(root: string, userAgent: string): string {
+  const serverPath = path.join(root, 'initialize-only-app-server.mjs')
+  const source = [
+    "import readline from 'node:readline'",
+    `const userAgent = ${JSON.stringify(userAgent)}`,
+    "const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })",
+    "lines.on('line', (line) => {",
+    '  const request = JSON.parse(line)',
+    "  if (request.method !== 'initialize') return",
+    '  const response = {',
+    '    jsonrpc: \'2.0\',',
+    '    id: request.id,',
+    '    result: {',
+    '      userAgent,',
+    '      codexHome: process.cwd(),',
+    `      platformFamily: ${JSON.stringify(process.platform)},`,
+    `      platformOs: ${JSON.stringify(process.platform)},`,
+    '    },',
+    '  }',
+    "  process.stdout.write(JSON.stringify(response) + '\\n', () => process.exit(0))",
+    '})',
+    '',
+  ].join('\n')
+  fs.writeFileSync(serverPath, source)
+
+  if (process.platform === 'win32') {
+    const launcherPath = path.join(root, 'initialize-only-codex.bat')
+    fs.writeFileSync(
+      launcherPath,
+      `@echo off\r\n"${process.execPath}" "${serverPath}" %*\r\n`,
+    )
+    return launcherPath
+  }
+
+  const launcherPath = path.join(root, 'initialize-only-codex')
+  const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
+  fs.writeFileSync(
+    launcherPath,
+    `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(serverPath)} "$@"\n`,
+    { mode: 0o755 },
+  )
+  return launcherPath
 }
 
 class FakeGoalBoundary extends CodexAppServerBoundary {
@@ -455,6 +503,10 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /model="gpt-5\.6-sol"/)
   assert.match(joined, /model_provider="openai"/)
   assert.match(joined, /model_reasoning_effort="ultra"/)
+  assert.equal(
+    joined.includes('model_catalog_json=' + JSON.stringify(MODEL_CATALOG_PATH)),
+    true,
+  )
   assert.match(joined, /network = \{ enabled = true \}/)
   const protectedDeny = JSON.stringify(PROTECTED_ROOT.replaceAll('\\', '/')) + ' = "deny"'
   const workspaceWrite = JSON.stringify(WORKSPACE.replaceAll('\\', '/')) + ' = "write"'
@@ -503,6 +555,7 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /features\.plugin_sharing=false/)
   assert.match(joined, /features\.plugins=false/)
   assert.match(joined, /features\.remote_plugin=false/)
+  assert.match(joined, /features\.remote_models=false/)
   assert.match(joined, /features\.rollout_budget=false/)
   assert.match(joined, /features\.skill_mcp_dependency_install=false/)
   assert.match(joined, /features\.token_budget=false/)
@@ -536,8 +589,54 @@ test('goalConfigArgs rejects a protected root that overlaps any readable or writ
     /protectedRoot must be an absolute path/,
   )
   assert.throws(
+    () => goalConfigArgs({ ...GOAL_POLICY, expectedCliVersion: 'latest' }, WORKSPACE),
+    /expectedCliVersion must be one exact stable Codex version/,
+  )
+  assert.throws(
     () => goalConfigArgs({ ...GOAL_POLICY, appServerCwd: WORKSPACE }, WORKSPACE),
     /appServerCwd must be separate/,
+  )
+  assert.throws(
+    () => goalConfigArgs({ ...GOAL_POLICY, modelCatalogPath: 'relative/catalog.json' }, WORKSPACE),
+    /modelCatalogPath must be an absolute path/,
+  )
+  assert.throws(
+    () =>
+      goalConfigArgs(
+        { ...GOAL_POLICY, modelCatalogPath: path.join(path.dirname(READ_ROOT), 'catalog.json') },
+        WORKSPACE,
+      ),
+    /modelCatalogPath must stay inside one read-only Goal root/,
+  )
+})
+
+test('boundary rejects the actual App Server when initialize reports a different version', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-version-boundary-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const workspaceRoot = path.join(root, 'workspace')
+  const readOnlyRoot = path.join(root, 'release')
+  const appServerCwd = path.join(root, 'runtime')
+  const protectedRoot = path.join(root, 'codex-home')
+  for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) {
+    fs.mkdirSync(directory)
+  }
+  const cliPath = createInitializeOnlyCodexCli(
+    root,
+    'Codex Desktop/0.143.0 (test; x86_64) dumb (workstation-control-bridge; 0.0.0)',
+  )
+  const boundary = new CodexAppServerBoundary(cliPath, workspaceRoot, {
+    restartOnUnexpectedExit: false,
+    goalPolicy: {
+      ...GOAL_POLICY,
+      modelCatalogPath: path.join(readOnlyRoot, 'catalog.json'),
+      appServerCwd,
+      protectedRoot,
+      readOnlyRoots: [readOnlyRoot],
+    },
+  })
+  await assert.rejects(
+    () => boundary.start(),
+    /Codex App Server must be the pinned 0\.144\.1 runtime/,
   )
 })
 
@@ -591,6 +690,7 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   assert.equal(startConfig['features.plugin_sharing'], false)
   assert.equal(startConfig['features.plugins'], false)
   assert.equal(startConfig['features.remote_plugin'], false)
+  assert.equal(startConfig['features.remote_models'], false)
   assert.equal(startConfig['features.rollout_budget'], false)
   assert.equal(startConfig['features.skill_mcp_dependency_install'], false)
   assert.equal(startConfig['features.token_budget'], false)
@@ -618,6 +718,7 @@ test('start launches one bounded Goal with pinned root policy and simple state',
       'features.plugin_sharing': false,
       'features.plugins': false,
       'features.remote_plugin': false,
+      'features.remote_models': false,
       'features.rollout_budget': false,
       'features.skill_mcp_dependency_install': false,
       'features.token_budget': false,
@@ -952,32 +1053,122 @@ test('Core tracks platform-created children without imposing a local concurrency
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('post-launch model readbacks and reroute notifications do not gate valid work', async () => {
-  const boundary = new FakeGoalBoundary()
-  boundary.startResultOverrides = {
-    modelProvider: 'provider-readback-drift',
-    model: 'model-readback-drift',
-    reasoningEffort: 'medium',
+test('thread/start rejects direct effective model or effort drift before Goal activation', async () => {
+  for (const override of [
+    { modelProvider: 'provider-readback-drift' },
+    { model: 'model-readback-drift' },
+    { reasoningEffort: 'medium' },
+  ]) {
+    const boundary = new FakeGoalBoundary()
+    boundary.startResultOverrides = override
+
+    await assert.rejects(
+      () => boundary.startBoundedGoalEpoch(request()),
+      /thread\/start did not preserve root Goal containment/,
+    )
+    assert.equal(
+      boundary.requests.some(
+        ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+      ),
+      true,
+    )
   }
-  const handle = await boundary.startBoundedGoalEpoch(request())
+})
+
+test('direct descendant settings drift stops only its Goal and preserves captured material', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  let missionFenceCalls = 0
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
+    },
+    onMissionFence: async () => {
+      missionFenceCalls += 1
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('child-before-settings-drift'))
+
+  await boundary.deliver({
+    method: 'thread/settings/updated',
+    params: {
+      threadId: 'child-before-settings-drift',
+      threadSettings: {
+        model: 'settings-readback-drift',
+        modelProvider: 'openai',
+        effort: 'ultra',
+      },
+    },
+  })
+  await waitUntil(() => stopContexts.length === 1, 'model settings containment')
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+
+  assert.equal(stopContexts[0]?.reason, 'model_contract_violation')
+  assert.equal(stopContexts[0]?.containmentScope, 'goal_local')
+  assert.equal(missionFenceCalls, 0)
+  assert.equal(
+    state.nativeMaterialObservations.some(
+      (entry) =>
+        entry.materialKind === 'assignment' &&
+        entry.childThreadId === 'child-before-settings-drift',
+    ),
+    true,
+  )
+})
+
+test('model/rerouted immediately stops only the affected Goal', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  let missionFenceCalls = 0
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
+    },
+    onMissionFence: async () => {
+      missionFenceCalls += 1
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+
+  await boundary.deliver({
+    method: 'model/rerouted',
+    params: {
+      threadId: ROOT_THREAD_ID,
+      turnId: ROOT_TURN_ID,
+      fromModel: 'gpt-5.6-sol',
+      toModel: 'rerouted-readback',
+      reason: 'highRiskCyberActivity',
+    },
+  })
+  await waitUntil(() => stopContexts.length === 1, 'model reroute containment')
+
+  assert.equal(stopContexts[0]?.reason, 'model_contract_violation')
+  assert.equal(stopContexts[0]?.containmentScope, 'goal_local')
+  assert.equal(missionFenceCalls, 0)
+})
+
+test('matching direct settings do not stop a valid Goal', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
 
   await boundary.deliver({
     method: 'thread/settings/updated',
     params: {
       threadId: ROOT_THREAD_ID,
       threadSettings: {
-        model: 'settings-readback-drift',
-        modelProvider: 'provider-readback-drift',
-        effort: 'medium',
+        model: 'gpt-5.6-sol',
+        modelProvider: 'openai',
+        effort: 'ultra',
       },
     },
   })
-  await boundary.deliver({
-    method: 'model/rerouted',
-    params: { threadId: ROOT_THREAD_ID, model: 'rerouted-readback' },
-  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
 
-  assert.deepEqual(handle, { threadId: ROOT_THREAD_ID })
+  assert.equal(stopContexts.length, 0)
   assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'active')
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
@@ -996,7 +1187,13 @@ test('early unrelated lifecycle notifications do not invalidate valid work', asy
   const handle = await boundary.startBoundedGoalEpoch(request())
   await boundary.deliver({
     method: 'model/rerouted',
-    params: { threadId: 'unrelated-child', model: 'gpt-other' },
+    params: {
+      threadId: 'unrelated-child',
+      turnId: 'unrelated-turn',
+      fromModel: 'gpt-5.6-sol',
+      toModel: 'gpt-other',
+      reason: 'highRiskCyberActivity',
+    },
   })
   assert.deepEqual(handle, { threadId: ROOT_THREAD_ID })
   const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)

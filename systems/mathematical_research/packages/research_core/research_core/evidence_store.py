@@ -1776,7 +1776,6 @@ class EvidenceCAS:
         self,
         paths: WorkspacePaths,
         *,
-        max_bytes: int = 128 * 1024 * 1024,
         observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
         observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> None:
@@ -1787,7 +1786,6 @@ class EvidenceCAS:
         self.root = paths.root
         self.cas_root = paths.cas_sha256
         self.staging_root = paths.staging
-        self.max_bytes = max_bytes
         self._observer = observer
         self._observation_environment = ObservationEnvironment(observation_environment)
 
@@ -1872,8 +1870,6 @@ class EvidenceCAS:
                     if not isinstance(chunk, bytes):
                         raise EvidenceStoreError("invalid_stream", "Evidence stream must yield bytes")
                     length += len(chunk)
-                    if length > self.max_bytes:
-                        raise EvidenceStoreError("blob_too_large", "Evidence byte ceiling exceeded")
                     if len(prefix) < 4096:
                         prefix.extend(chunk[: 4096 - len(prefix)])
                     secret_window = secret_tail + chunk

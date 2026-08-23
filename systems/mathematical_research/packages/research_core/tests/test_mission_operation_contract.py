@@ -232,16 +232,33 @@ class MissionOperationContractTests(unittest.TestCase):
             empty_search,
         )
 
-    def test_interpretation_is_one_retryable_evidence_lineage_per_call(self) -> None:
+    def test_interpretation_owns_one_retryable_evidence_head_over_ordered_capture_scopes(
+        self,
+    ) -> None:
         schema = deep_thaw(semantic_request_schema(INTERPRET_MATERIAL))
         properties = schema["properties"]["input"]["properties"]
-        self.assertIn("captured_material_id", properties)
+        self.assertIn("evidence_id", properties)
+        self.assertIn("capture_scopes", properties)
+        self.assertNotIn("captured_material_id", properties)
         self.assertNotIn("captured_material_ids", properties)
         request = _request(
             INTERPRET_MATERIAL,
             {
-                "captured_material_id": "evidence:capture.first",
+                "evidence_id": "evidence:evidence.obstruction",
+                "capture_scopes": [
+                    {
+                        "captured_material_id": "capture:capture.first",
+                        "artifact_ordinal": 0,
+                        "exact_scope": "the complete first artifact",
+                    },
+                    {
+                        "captured_material_id": "capture:capture.second",
+                        "artifact_ordinal": 2,
+                        "exact_scope": "lines 8 through 13",
+                    },
+                ],
                 "interpretation": "The worker isolated a usable obstruction.",
+                "scope": "the stated obstruction in the ordered source scopes",
                 "strength": "heuristic",
                 "limitations": ["The general case remains open."],
                 "significance": "This changes the next experiment.",
@@ -251,11 +268,20 @@ class MissionOperationContractTests(unittest.TestCase):
         plural = _request(
             INTERPRET_MATERIAL,
             {
+                "evidence_id": "evidence:evidence.obstruction",
+                "capture_scopes": [
+                    {
+                        "captured_material_id": "capture:capture.first",
+                        "artifact_ordinal": 0,
+                        "exact_scope": "the complete first artifact",
+                    }
+                ],
                 "captured_material_ids": [
-                    "evidence:capture.first",
-                    "evidence:capture.second",
+                    "capture:capture.first",
+                    "capture:capture.second",
                 ],
                 "interpretation": "Reject a cross-lineage interpretation request.",
+                "scope": "the complete captured artifacts",
                 "strength": "heuristic",
                 "limitations": [],
                 "significance": "No partial semantic write is allowed.",

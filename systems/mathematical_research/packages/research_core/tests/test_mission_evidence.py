@@ -15,11 +15,19 @@ for value in (PACKAGE_ROOT, Path(__file__).resolve().parent):
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.mission_evidence import (  # noqa: E402
+    CaptureScope,
+    RawCaptureArtifactInput,
+    commit_capture_scope_annotation,
+    commit_evidence_meaning,
+    commit_raw_capture,
     commit_captured_native_material,
-    commit_native_material_interpretation,
+    prepare_evidence_meaning,
+    prepare_capture_scope_annotation,
+    prepare_raw_capture,
     prepare_captured_native_material,
-    prepare_native_material_interpretation,
-    read_native_material_lineage,
+    read_evidence_meaning,
+    read_capture_scope_annotation,
+    read_raw_capture,
 )
 from research_core.mission_executive import (  # noqa: E402
     commit_executive_epoch,
@@ -30,6 +38,7 @@ from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_store import (  # noqa: E402
     StaleCommandError,
+    WorkspaceIntegrityError,
     WorkspaceStore,
 )
 from research_core_test_support import mission_runtime_bootstrap_document  # noqa: E402
@@ -118,7 +127,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             mission_id="mission.1",
         )
 
-    def test_capture_precedes_append_only_interpretation_and_replays_exactly(self) -> None:
+    def test_schema9_root5_rejects_capture_as_evidence_lineage(self) -> None:
         output = b"Returned native material: the two normalizations differ by a sign."
         observation = {
             "observation_id": "observation.native-lineage.output.1",
@@ -133,122 +142,21 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             observation=observation,
             content_bytes=output,
         )
-        first = commit_captured_native_material(
-            self.store,
-            cas=self.cas,
-            authority=self.authority,
-            record=capture,
-            lease=self.lease,
-            actor="native-capture-boundary",
-        )
-        replay = commit_captured_native_material(
-            self.store,
-            cas=self.cas,
-            authority=self.authority,
-            record=capture,
-            lease=self.lease,
-            actor="native-capture-boundary",
-        )
-        self.assertTrue(replay.outcome.replayed)
-        self.assertEqual(first.outcome.project_commit, replay.outcome.project_commit)
-        before = read_native_material_lineage(
-            self.store, cas=self.cas, evidence_id=first.evidence_id
-        )
-        self.assertEqual(before.content_bytes, output)
-        self.assertEqual(before.interpretations, ())
-
-        current = read_current_executive_epoch_authority(
-            self.store, cas=self.cas, mission_id="mission.1"
-        )
-        capture_reference = {
-            "kind": "evidence",
-            "identity": first.evidence_id,
-            "revision": 1,
-            "payload_sha256": first.evidence_payload_digest,
-        }
-        interpretation = prepare_native_material_interpretation(
-            self.store,
-            cas=self.cas,
-            authority=current,
-            evidence_id=first.evidence_id,
-            subject="the sign normalization in the active transform",
-            scope="the returned sign-normalization objection",
-            strength="objection",
-            limitations=("source literature was not independently fetched",),
-            non_inferences=("does not establish or disprove RH",),
-            invalidation_dependencies=(
-                {
-                    "reference": capture_reference,
-                    "why": "the judgment depends on the exact captured output",
-                },
-            ),
-            mission_significance="the active route must resolve the sign convention",
-            resulting_decision="keep the route live with a named sign obligation",
-        )
-        committed_interpretation = commit_native_material_interpretation(
-            self.store,
-            cas=self.cas,
-            authority=current,
-            record=interpretation,
-            lease=self.lease,
-            actor="coordinating-codex",
-        )
-        self.assertEqual(committed_interpretation.evidence_id, first.evidence_id)
-        self.assertEqual(committed_interpretation.evidence_revision, 2)
-        lineage = read_native_material_lineage(
-            self.store, cas=self.cas, evidence_id=first.evidence_id
-        )
-        self.assertEqual(lineage.capture, before.capture)
-        self.assertEqual(lineage.content_bytes, output)
-        self.assertEqual(len(lineage.interpretations), 1)
-        self.assertEqual(
-            lineage.interpretations[0]["capture"]["observed_material_kind"],
-            "output",
-        )
-        self.assertEqual(
-            lineage.interpretations[0]["subject"],
-            "the sign normalization in the active transform",
-        )
-        self.assertEqual(
-            lineage.interpretations[0]["invalidation_dependencies"],
-            (
-                {
-                    "reference": capture_reference,
-                    "why": "the judgment depends on the exact captured output",
-                },
-            ),
-        )
-        self.assertEqual(
-            lineage.interpretations[0]["mission_significance"],
-            "the active route must resolve the sign convention",
-        )
-        self.assertEqual(
-            lineage.interpretations[0]["resulting_decision"],
-            "keep the route live with a named sign obligation",
-        )
-
-        latest = read_current_executive_epoch_authority(
-            self.store, cas=self.cas, mission_id="mission.1"
-        )
-        divergent = prepare_captured_native_material(
-            self.store,
-            cas=self.cas,
-            authority=latest,
-            observation=observation,
-            content_bytes=b"different bytes under the same mechanical observation",
-        )
-        self.assertEqual(divergent.document["evidence_id"], first.evidence_id)
-        with self.assertRaises(StaleCommandError):
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            r"^schema9/root5 rejects the obsolete capture-as-Evidence "
+            r"and Context-through-Evidence writers$",
+        ):
             commit_captured_native_material(
                 self.store,
                 cas=self.cas,
-                authority=latest,
-                record=divergent,
+                authority=self.authority,
+                record=capture,
                 lease=self.lease,
                 actor="native-capture-boundary",
             )
 
-    def test_assignment_capture_stands_alone_without_fabricated_provenance(self) -> None:
+    def test_schema9_root5_rejects_assignment_capture_as_evidence(self) -> None:
         assignment = b"Investigate the supplied transform without assuming the verdict."
         observation = {
             "observation_id": "observation.native-lineage.assignment.1",
@@ -263,92 +171,374 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             observation=observation,
             content_bytes=assignment,
         )
-        committed = commit_captured_native_material(
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            r"^schema9/root5 rejects the obsolete capture-as-Evidence "
+            r"and Context-through-Evidence writers$",
+        ):
+            commit_captured_native_material(
+                self.store,
+                cas=self.cas,
+                authority=self.authority,
+                record=capture,
+                lease=self.lease,
+                actor="native-capture-boundary",
+            )
+
+    def test_successor_capture_preserves_empty_binary_multi_artifact_and_late_output(
+        self,
+    ) -> None:
+        artifacts = (
+            RawCaptureArtifactInput(
+                role="stdout",
+                logical_name="stdout.bin",
+                content_bytes=b"",
+            ),
+            RawCaptureArtifactInput(
+                role="result",
+                logical_name="result.bin",
+                content_bytes=b"\x00\xff\x10exact",
+            ),
+        )
+        capture = prepare_raw_capture(
+            self.store,
+            mission_id="mission.1",
+            executive_epoch_id="epoch.predecessor.closed",
+            capture_kind="output",
+            observation_id="native-output-observation.17",
+            assignment_id="native-assignment.17",
+            provenance={
+                "kind": "native_subagent_output",
+                "root_thread_id": "goal-thread:native-evidence-test",
+                "child_thread_id": "goal-child.17",
+            },
+            completion={"lifecycle": "completed", "exit_kind": "returned"},
+            artifacts=artifacts,
+        )
+        # Custody deliberately takes no current Executive Epoch authority: an
+        # authentic late result remains capturable after its producer closes.
+        first = commit_raw_capture(
             self.store,
             cas=self.cas,
-            authority=self.authority,
             record=capture,
             lease=self.lease,
             actor="native-capture-boundary",
         )
-        lineage = read_native_material_lineage(
-            self.store, cas=self.cas, evidence_id=committed.evidence_id
-        )
-        self.assertEqual(lineage.content_bytes, assignment)
-        self.assertEqual(lineage.interpretations, ())
-        self.assertEqual(lineage.capture["observed_material_kind"], "assignment")
-        self.assertEqual(
-            lineage.capture["root_thread_id"],
-            "goal-thread:native-evidence-test",
-        )
-        self.assertEqual(lineage.capture["child_thread_id"], "goal.child.1")
-        self.assertNotIn("provider", lineage.capture)
-        self.assertNotIn("model", lineage.capture)
-        self.assertNotIn("reasoning_effort", lineage.capture)
-        self.assertNotIn("completed_at", lineage.capture)
-        self.assertNotIn("capture_store_preconditions", lineage.capture)
-        self.assertIsInstance(lineage.capture["observed_at"], str)
-        self.assertTrue(lineage.capture["observed_at"])
-
-        verified = self.store.read_verified_evidence_revision(
-            cas=self.cas,
-            evidence_id=committed.evidence_id,
-        )
-        self.assertIsNone(verified.closure)
-        self.assertEqual(verified.provenance, ())
-        self.assertEqual(verified.independence_disclosures, ())
-        with self.store.snapshot_connection() as connection:
-            self.assertEqual(
-                connection.execute(
-                    "SELECT COUNT(*) FROM provenance_event WHERE evidence_id = ?",
-                    (committed.evidence_id,),
-                ).fetchone()[0],
-                0,
-            )
-            self.assertEqual(
-                connection.execute(
-                    "SELECT COUNT(*) FROM independence_disclosure "
-                    "WHERE evidence_id = ?",
-                    (committed.evidence_id,),
-                ).fetchone()[0],
-                0,
-            )
-            self.assertEqual(
-                connection.execute(
-                    "SELECT COUNT(*) FROM closure_manifest WHERE closure_id LIKE ?",
-                    ("%" + committed.evidence_id + "%",),
-                ).fetchone()[0],
-                0,
-            )
-
-        current = read_current_executive_epoch_authority(
-            self.store, cas=self.cas, mission_id="mission.1"
-        )
-        duplicate = prepare_captured_native_material(
+        replay = commit_raw_capture(
             self.store,
             cas=self.cas,
-            authority=current,
-            observation=observation,
-            content_bytes=assignment,
-        )
-        self.assertEqual(duplicate.digest_sha256, capture.digest_sha256)
-        duplicate_commit = commit_captured_native_material(
-            self.store,
-            cas=self.cas,
-            authority=current,
-            record=duplicate,
+            record=capture,
             lease=self.lease,
             actor="native-capture-boundary",
         )
-        self.assertTrue(duplicate_commit.outcome.replayed)
+        self.assertTrue(replay.replayed)
+        self.assertEqual(first.project_commit, replay.project_commit)
 
-        with self.assertRaisesRegex(ValueError, "wrong closed shape"):
-            prepare_captured_native_material(
+        readback = read_raw_capture(self.store, capture_id=capture.capture_id)
+        self.assertEqual(readback.capture_id, capture.capture_id)
+        self.assertEqual(readback.executive_epoch_id, "epoch.predecessor.closed")
+        self.assertEqual(
+            tuple(item.role for item in readback.artifacts), ("stdout", "result")
+        )
+        for artifact_input, descriptor in zip(
+            artifacts, readback.artifacts, strict=True
+        ):
+            self.assertEqual(
+                self.cas.path_for_digest(descriptor.blob_sha256).read_bytes(),
+                artifact_input.content_bytes,
+            )
+
+        changed_facts = prepare_raw_capture(
+            self.store,
+            mission_id="mission.1",
+            executive_epoch_id="epoch.predecessor.closed",
+            capture_kind="output",
+            observation_id="native-output-observation.17",
+            assignment_id="native-assignment.17",
+            provenance={
+                "kind": "native_subagent_output",
+                "root_thread_id": "goal-thread:native-evidence-test",
+                "child_thread_id": "goal-child.17",
+            },
+            completion={"lifecycle": "completed", "exit_kind": "returned"},
+            artifacts=(
+                artifacts[0],
+                RawCaptureArtifactInput(
+                    role="result",
+                    logical_name="result.bin",
+                    content_bytes=b"changed bytes",
+                ),
+            ),
+        )
+        self.assertEqual(changed_facts.capture_id, capture.capture_id)
+        with self.assertRaises(StaleCommandError):
+            commit_raw_capture(
                 self.store,
                 cas=self.cas,
-                authority=current,
-                observation={**observation, "completed_at": "obsolete"},
-                content_bytes=assignment,
+                record=changed_facts,
+                lease=self.lease,
+                actor="native-capture-boundary",
+            )
+
+    def test_successor_evidence_meanings_are_independent_and_scope_capture_bytes(
+        self,
+    ) -> None:
+        capture = prepare_raw_capture(
+            self.store,
+            mission_id="mission.1",
+            executive_epoch_id=self.authority.executive_epoch_id,
+            capture_kind="output",
+            observation_id="native-output-observation.meanings",
+            assignment_id="native-assignment.meanings",
+            provenance={"kind": "native_subagent_output", "child": "worker.1"},
+            completion={"lifecycle": "completed"},
+            artifacts=(
+                RawCaptureArtifactInput(
+                    role="derivation",
+                    logical_name="derivation.txt",
+                    content_bytes=b"identity and objection in one mixed result",
+                    media_type="text/plain",
+                    encoding="utf-8",
+                ),
+                RawCaptureArtifactInput(
+                    role="calculation",
+                    logical_name="check.bin",
+                    content_bytes=b"\x00\x01",
+                ),
+            ),
+        )
+        commit_raw_capture(
+            self.store,
+            cas=self.cas,
+            record=capture,
+            lease=self.lease,
+            actor="native-capture-boundary",
+        )
+        authority = read_current_executive_epoch_authority(
+            self.store, cas=self.cas, mission_id="mission.1"
+        )
+        scopes = (
+            CaptureScope(capture.capture_id, 0, {"lines": [1, 1]}),
+            CaptureScope(capture.capture_id, 1, "the complete exact calculation"),
+        )
+        first = prepare_evidence_meaning(
+            self.store,
+            cas=self.cas,
+            authority=authority,
+            evidence_id="evidence.meaning.sign-objection",
+            statement="The returned normalization has an unresolved sign mismatch.",
+            exact_scope="the stated transform normalization",
+            strength="objection",
+            semantic_role="objection",
+            authority_basis="executive interpretation of exact captured material",
+            sources=scopes,
+            non_inferences=("does not establish or disprove RH",),
+            limitations=("the cited source has not yet been independently fetched",),
+            standing="active_objection",
+            decision_consequence="retain a named sign obligation",
+        )
+        committed = commit_evidence_meaning(
+            self.store,
+            record=first,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        self.assertFalse(committed.replayed)
+        read_first = read_evidence_meaning(
+            self.store, evidence_id=first.evidence_id
+        )
+        self.assertEqual(read_first.revision, 1)
+        self.assertEqual(read_first.sources, scopes)
+        self.assertEqual(read_first.evidence.blob_roles, ())
+
+        authority = read_current_executive_epoch_authority(
+            self.store, cas=self.cas, mission_id="mission.1"
+        )
+        sibling = prepare_evidence_meaning(
+            self.store,
+            cas=self.cas,
+            authority=authority,
+            evidence_id="evidence.meaning.finite-identity",
+            statement="The captured finite calculation is exact at its stated scope.",
+            exact_scope="the two-byte finite calculation",
+            strength="exact_finite_identity",
+            semantic_role="result",
+            authority_basis="direct finite verification",
+            sources=(scopes[1],),
+            non_inferences=("does not extend beyond the finite case",),
+            standing="usable",
+        )
+        commit_evidence_meaning(
+            self.store,
+            record=sibling,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        authority = read_current_executive_epoch_authority(
+            self.store, cas=self.cas, mission_id="mission.1"
+        )
+        read_sibling = read_evidence_meaning(
+            self.store, evidence_id=sibling.evidence_id
+        )
+        correction = prepare_evidence_meaning(
+            self.store,
+            cas=self.cas,
+            authority=authority,
+            evidence_id=first.evidence_id,
+            statement="The sign mismatch is confined to the first normalization.",
+            exact_scope="only the first transform normalization",
+            strength="objection",
+            semantic_role="corrected_objection",
+            authority_basis="executive correction against exact captured material",
+            sources=(scopes[0],),
+            non_inferences=("does not affect the sibling finite identity",),
+            standing="scope_narrowed",
+            dependencies=(
+                {
+                    "kind": "evidence",
+                    "identity": sibling.evidence_id,
+                    "revision": read_sibling.revision,
+                    "payload_sha256": read_sibling.payload_digest,
+                },
+            ),
+            expected_head_revision=read_first.revision,
+            expected_head_payload_digest=read_first.payload_digest,
+            expected_dependency_heads={
+                f"evidence:{sibling.evidence_id}": (
+                    read_sibling.revision,
+                    read_sibling.payload_digest,
+                )
+            },
+        )
+        commit_evidence_meaning(
+            self.store,
+            record=correction,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        self.assertEqual(
+            read_evidence_meaning(
+                self.store, evidence_id=first.evidence_id
+            ).revision,
+            2,
+        )
+        self.assertEqual(
+            read_evidence_meaning(
+                self.store, evidence_id=sibling.evidence_id
+            ).revision,
+            1,
+        )
+        with self.store.snapshot_connection() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM evidence_blob WHERE evidence_id IN (?, ?)",
+                    (first.evidence_id, sibling.evidence_id),
+                ).fetchone()[0],
+                0,
+            )
+
+    def test_capture_scope_annotation_is_revisable_and_never_evidence(self) -> None:
+        capture = prepare_raw_capture(
+            self.store,
+            mission_id="mission.1",
+            executive_epoch_id=self.authority.executive_epoch_id,
+            capture_kind="output",
+            observation_id="native-output-observation.neutral",
+            assignment_id="native-assignment.neutral",
+            provenance={"kind": "native_subagent_output", "child": "worker.2"},
+            completion={"lifecycle": "completed"},
+            artifacts=(
+                RawCaptureArtifactInput(
+                    role="output",
+                    logical_name="neutral.txt",
+                    content_bytes=b"No presently useful semantic consequence.",
+                    media_type="text/plain",
+                    encoding="utf-8",
+                ),
+            ),
+        )
+        commit_raw_capture(
+            self.store,
+            cas=self.cas,
+            record=capture,
+            lease=self.lease,
+            actor="native-capture-boundary",
+        )
+        authority = read_current_executive_epoch_authority(
+            self.store, cas=self.cas, mission_id="mission.1"
+        )
+        with self.store.snapshot_connection() as connection:
+            evidence_before = connection.execute(
+                "SELECT COUNT(*) FROM evidence_item_revision"
+            ).fetchone()[0]
+        active = prepare_capture_scope_annotation(
+            self.store,
+            cas=self.cas,
+            authority=authority,
+            annotation_id="capture-annotation.neutral.1",
+            capture_id=capture.capture_id,
+            exact_scope={"artifact_ordinal": 0, "coverage": "complete artifact"},
+            lifecycle="active",
+            dependency_heads={
+                f"evidence:{authority.entry.evidence_id}": (
+                    authority.entry.evidence_revision,
+                    authority.entry.evidence_payload_digest,
+                )
+            },
+        )
+        commit_capture_scope_annotation(
+            self.store,
+            record=active,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        read_active = read_capture_scope_annotation(
+            self.store, annotation_id=active.annotation_id
+        )
+        self.assertEqual(
+            read_active.annotation_kind,
+            "reviewed-no-current-semantic-delta",
+        )
+        self.assertEqual(read_active.lifecycle, "active")
+
+        authority = read_current_executive_epoch_authority(
+            self.store, cas=self.cas, mission_id="mission.1"
+        )
+        removed = prepare_capture_scope_annotation(
+            self.store,
+            cas=self.cas,
+            authority=authority,
+            annotation_id=active.annotation_id,
+            capture_id=capture.capture_id,
+            exact_scope={"artifact_ordinal": 0, "coverage": "complete artifact"},
+            lifecycle="removed",
+            expected_head_revision=read_active.revision,
+            expected_head_payload_digest=read_active.payload_digest,
+        )
+        commit_capture_scope_annotation(
+            self.store,
+            record=removed,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        self.assertEqual(
+            read_capture_scope_annotation(
+                self.store, annotation_id=active.annotation_id
+            ).lifecycle,
+            "removed",
+        )
+        self.assertEqual(
+            read_capture_scope_annotation(
+                self.store, annotation_id=active.annotation_id, revision=1
+            ).lifecycle,
+            "active",
+        )
+        with self.store.snapshot_connection() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM evidence_item_revision"
+                ).fetchone()[0],
+                evidence_before,
             )
 
 

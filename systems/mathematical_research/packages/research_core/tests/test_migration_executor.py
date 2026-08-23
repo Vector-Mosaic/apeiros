@@ -35,6 +35,7 @@ from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.migration_executor import (  # noqa: E402
     MigrationExecutionError,
     _inspect_database,
+    _validate_plan,
     execute_offline_migration,
 )
 from research_core.observability import (  # noqa: E402
@@ -56,6 +57,7 @@ from research_core.workspace_recovery import (  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_schema import (  # noqa: E402
     APPLICATION_VERSION,
+    LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
     REQUIRED_TABLES,
     SCHEMA_VERSION,
     WorkspaceSchemaError,
@@ -70,7 +72,6 @@ from research_core.workspace_schema import (  # noqa: E402
     load_migrations,
     migration_set_digest,
     schema_object_digest,
-    verify_schema,
 )
 from research_core.workspace_store import (  # noqa: E402
     AuxiliaryTable,
@@ -81,7 +82,9 @@ from research_core.workspace_store import (  # noqa: E402
     WorkspaceStore,
     _issue_revision_command_authority,
     _validated_schema_v7_root_transition,
+    _validated_schema_v8_root_refresh,
     _workspace_root_digest_for_connection,
+    _verify_historical_schema8_snapshot,
 )
 from research_core_test_support import resolve_verified_test_source_commit  # noqa: E402
 
@@ -701,17 +704,17 @@ class SchemaV7MigrationTests(unittest.TestCase):
             "disposition_sha256": disposition_sha256,
         }
 
-    def test_fresh_schema_parses_to_exact_v8_table_set(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 8)
+    def test_fresh_schema_parses_to_exact_v9_table_set(self) -> None:
+        self.assertEqual(SCHEMA_VERSION, 9)
         self.assertEqual(
             tuple(item.version for item in load_migrations()),
-            (1, 2, 3, 4, 5, 6, 7, 8),
+            (1, 2, 3, 4, 5, 6, 7, 8, 9),
         )
         connection = sqlite3.connect(":memory:", isolation_level=None)
         connection.row_factory = sqlite3.Row
         self.addCleanup(connection.close)
         connection.execute("PRAGMA foreign_keys = OFF")
-        self._apply_through(connection, 8)
+        self._apply_through(connection, 9)
         tables = {
             str(row[0])
             for row in connection.execute(
@@ -817,12 +820,19 @@ class SchemaV7MigrationTests(unittest.TestCase):
                 8,
             )
             metadata = connection.execute(
-                "SELECT schema_version, root_digest_version, "
+                "SELECT schema_version, root_digest_version, application_version, "
                 "current_project_commit FROM workspace_metadata WHERE singleton = 1"
             ).fetchone()
-            self.assertEqual(tuple(metadata), (8, 4, 2))
+            self.assertEqual(
+                tuple(metadata),
+                (8, 4, LEGACY_MISSION_RUNTIME_APPLICATION_VERSION, 2),
+            )
             self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
-            self.assertEqual(verify_schema(connection).schema_version, 8)
+            connection.execute("PRAGMA journal_mode = DELETE")
+            self.assertEqual(
+                _verify_historical_schema8_snapshot(connection).schema_version,
+                8,
+            )
             connection.close()
 
     def test_v6_rows_migrate_byte_exact_without_v7_authority_synthesis(self) -> None:
@@ -1286,7 +1296,7 @@ class SchemaV7MigrationTests(unittest.TestCase):
                     finally:
                         connection.close()
 
-    def test_migrated_root4_store_requires_one_linked_transition_pair(self) -> None:
+    def test_migrated_root4_store_is_valid_historical_not_current_authority(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temporary:
             root = Path(temporary) / "workspace"
             root.mkdir()
@@ -1352,152 +1362,33 @@ class SchemaV7MigrationTests(unittest.TestCase):
             finally:
                 connection.close()
 
-            store = WorkspaceStore(paths, "riemann_hypothesis")
-            report = store.verify_integrity()
-            self.assertEqual(report.schema_version, 8)
-            self.assertEqual(report.current_project_commit, 2)
-            baseline_connection = _connect_workspace(paths.database)
+            historical_connection = _connect_workspace(paths.database)
             try:
+                historical_connection.execute("PRAGMA journal_mode = DELETE")
+                self.assertEqual(
+                    _verify_historical_schema8_snapshot(
+                        historical_connection
+                    ).schema_version,
+                    8,
+                )
+                self.assertEqual(
+                    int(
+                        historical_connection.execute(
+                            "SELECT current_project_commit FROM workspace_metadata "
+                            "WHERE singleton = 1"
+                        ).fetchone()[0]
+                    ),
+                    2,
+                )
                 baseline_transition = _validated_schema_v7_root_transition(
-                    baseline_connection
+                    historical_connection
                 )
+                _validated_schema_v8_root_refresh(historical_connection)
             finally:
-                baseline_connection.close()
+                historical_connection.close()
             self.assertEqual(baseline_transition.writer_epoch, 1)
-            metadata = store.read_metadata()
-            later_lease = store.claim_writer(
-                owner="test.schema-v7-later-writer",
-                creation_basis="post-migration history validation",
-                expected_project_commit=int(metadata["current_project_commit"]),
-                expected_root_digest=str(metadata["current_root_digest"]),
-                expected_canonical_authority_digest=str(
-                    metadata["canonical_authority_digest"]
-                ),
-            )
-            active_metadata = store.read_metadata()
-            store.release_writer(
-                later_lease,
-                expected_project_commit=int(active_metadata["current_project_commit"]),
-                expected_root_digest=str(active_metadata["current_root_digest"]),
-                expected_canonical_authority_digest=str(
-                    active_metadata["canonical_authority_digest"]
-                ),
-            )
-            later_report = store.verify_integrity()
-            self.assertEqual(later_report.current_project_commit, 2)
-
-            connection = _connect_workspace(paths.database)
-            try:
-                later_transition = _validated_schema_v7_root_transition(connection)
-                self.assertEqual(later_transition, baseline_transition)
-                transition_created_at = str(
-                    connection.execute(
-                        "SELECT created_at FROM workspace_root_contract_transition"
-                    ).fetchone()[0]
-                )
-                original_started_at = str(
-                    connection.execute(
-                        "SELECT started_at FROM migration_execution "
-                        "WHERE target_schema_version = 7"
-                    ).fetchone()[0]
-                )
-                original_source_applied_at = str(
-                    connection.execute(
-                        "SELECT applied_at FROM schema_migration WHERE version = 1"
-                    ).fetchone()[0]
-                )
-                original_history_sha256 = str(
-                    connection.execute(
-                        "SELECT applied_history_sha256 FROM migration_execution "
-                        "WHERE target_schema_version = 7"
-                    ).fetchone()[0]
-                )
-
-                connection.execute(
-                    "UPDATE schema_migration SET applied_at = ? WHERE version = 7",
-                    ("2026-08-10T12:03:01Z",),
-                )
-                with self.assertRaisesRegex(
-                    WorkspaceIntegrityError,
-                    "target migration history is stale",
-                ):
-                    store.verify_integrity()
-                connection.execute(
-                    "UPDATE schema_migration SET applied_at = ? WHERE version = 7",
-                    (transition_created_at,),
-                )
-
-                connection.execute(
-                    "UPDATE migration_execution SET started_at = ? "
-                    "WHERE target_schema_version = 7",
-                    ("2026-08-10T12:02:01Z",),
-                )
-                with self.assertRaisesRegex(
-                    WorkspaceIntegrityError,
-                    "transition journal dependencies are stale",
-                ):
-                    store.verify_integrity()
-                connection.execute(
-                    "UPDATE migration_execution SET started_at = ? "
-                    "WHERE target_schema_version = 7",
-                    (original_started_at,),
-                )
-
-                connection.execute(
-                    "UPDATE schema_migration SET applied_at = ? WHERE version = 1",
-                    ("2026-08-10T12:00:01Z",),
-                )
-                changed_history = [
-                    {
-                        "version": int(row["version"]),
-                        "name": str(row["name"]),
-                        "digest_sha256": str(row["digest_sha256"]),
-                        "applied_at": str(row["applied_at"]),
-                    }
-                    for row in connection.execute(
-                        "SELECT version, name, digest_sha256, applied_at "
-                        "FROM schema_migration WHERE version <= 6 ORDER BY version"
-                    )
-                ]
-                connection.execute(
-                    "UPDATE migration_execution SET applied_history_sha256 = ? "
-                    "WHERE target_schema_version = 7",
-                    (digest(canonical_json_bytes(changed_history)),),
-                )
-                with self.assertRaisesRegex(
-                    WorkspaceIntegrityError,
-                    "transition journal dependencies are stale",
-                ):
-                    store.verify_integrity()
-                connection.execute(
-                    "UPDATE schema_migration SET applied_at = ? WHERE version = 1",
-                    (original_source_applied_at,),
-                )
-                connection.execute(
-                    "UPDATE migration_execution SET applied_history_sha256 = ? "
-                    "WHERE target_schema_version = 7",
-                    (original_history_sha256,),
-                )
-                self.assertEqual(store.verify_integrity().schema_version, 8)
-
-                connection.execute(
-                    "INSERT INTO migration_execution("
-                    "execution_id, attempt_id, source_schema_version, "
-                    "target_schema_version, verified_backup_manifest_sha256, "
-                    "applied_history_sha256, plan_sha256, started_at, completed_at, "
-                    "status, canonical_effect) VALUES ("
-                    "'migration.extra-schema7', 'extra-schema7.attempt.0001', 6, 7, "
-                    "?, ?, ?, '2026-08-10T12:04:00Z', '2026-08-10T12:05:00Z', "
-                    "'applied', 'none')",
-                    (digest(b"extra.backup"), digest(b"extra.history"), digest(b"extra.plan")),
-                )
-            finally:
-                connection.close()
-            with self.assertRaisesRegex(
-                WorkspaceIntegrityError,
-                "transition is absent, extra, or unlinked",
-            ):
-                store.verify_integrity()
+            with self.assertRaises(WorkspaceIntegrityError):
+                WorkspaceStore(paths, "riemann_hypothesis").verify_integrity()
 
     def test_v7_guards_reject_ambiguous_or_orphaned_v6_state(self) -> None:
         cases = (
@@ -2261,6 +2152,34 @@ class SchemaV7MigrationTests(unittest.TestCase):
             connection.close()
 
 
+class GenericMigrationGuardTests(unittest.TestCase):
+    def test_schema9_names_the_specialized_dot6_successor_upgrader(self) -> None:
+        migration9 = load_migrations()[8]
+        plan = OfflineMigrationPlan(
+            current_schema_version=8,
+            target_schema_version=9,
+            verified_backup_manifest_sha256="a" * 64,
+            applied_history_sha256="b" * 64,
+            pending_migrations=((
+                migration9.version,
+                migration9.name,
+                migration9.digest_sha256,
+            ),),
+            lifecycle=RecoveryLifecycle.OFFLINE,
+        )
+        backup = BackupSet(
+            path=Path("unused-schema9-backup"),
+            manifest=SimpleNamespace(),
+        )
+        with self.assertRaises(MigrationExecutionError) as raised:
+            _validate_plan(plan, backup)
+        self.assertEqual(
+            raised.exception.code,
+            "specialized_dot6_successor_upgrader_required",
+        )
+        self.assertIn("specialized local dot6 successor upgrader", str(raised.exception))
+
+
 class OfflineMigrationExecutorTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="codex-rh-migration-tests-")
@@ -2675,6 +2594,14 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 )
             }
             connection.execute("BEGIN EXCLUSIVE")
+            for table_name in (
+                "capture_scope_annotation_head",
+                "evidence_capture_source",
+                "capture_scope_annotation_revision",
+                "raw_capture_artifact",
+                "raw_capture",
+            ):
+                connection.execute(f"DROP TABLE {table_name}")
             connection.execute("DROP TABLE transition_journal")
             connection.execute(transition_ddl)
             connection.executemany(
@@ -2985,7 +2912,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         migrations = load_migrations()
         self.assertEqual(
             tuple(item.version for item in migrations),
-            (1, 2, 3, 4, 5, 6, 7, 8),
+            (1, 2, 3, 4, 5, 6, 7, 8, 9),
         )
         with closing(sqlite3.connect(database, isolation_level=None)) as connection:
             connection.row_factory = sqlite3.Row
@@ -3250,7 +3177,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         migrations = load_migrations()
         self.assertEqual(
             tuple(item.version for item in migrations),
-            (1, 2, 3, 4, 5, 6, 7, 8),
+            (1, 2, 3, 4, 5, 6, 7, 8, 9),
         )
         with closing(sqlite3.connect(database, isolation_level=None)) as connection:
             connection.execute("PRAGMA foreign_keys = OFF")

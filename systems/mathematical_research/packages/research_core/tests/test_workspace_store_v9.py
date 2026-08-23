@@ -1,0 +1,550 @@
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+TEST_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[5]
+for candidate in (PACKAGE_ROOT, TEST_ROOT):
+    if str(candidate) not in sys.path:
+        sys.path.insert(0, str(candidate))
+
+from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.json_support import canonical_json_bytes  # noqa: E402
+from research_core.mission_model import validate_mission_bundle  # noqa: E402
+from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.workspace_schema import (  # noqa: E402
+    APPLICATION_VERSION,
+    LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
+    REQUIRED_TABLES,
+    SCHEMA_VERSION,
+    WorkspaceSchemaError,
+    _OfflineMigrationExecution,
+    _apply_offline_migration_plan,
+    _connect_workspace,
+    _iter_statements,
+    _offline_migration_capability,
+    load_migrations,
+)
+from research_core.workspace_store import (  # noqa: E402
+    AuxiliaryTable,
+    WorkspaceIntegrityError,
+    WorkspaceStore,
+    _AUXILIARY_SPECS,
+    _ROOT4_AUXILIARY_SPECS,
+    _ROOT5_EXECUTION_CONTRACT,
+    _load_current_mission_bundle_snapshot,
+    _row_digest,
+    _verify_historical_schema8_snapshot,
+    _workspace_root_digest_for_connection,
+)
+from research_core_test_support import mission_bundle_document  # noqa: E402
+
+
+_LEGACY_MIGRATION_DIGESTS = {
+    "0001_workspace.sql": "cf4f855aefb956c49b136d80d51ff4ad5b9bae1cf7a4eae04b36dfc4ab18a4b7",
+    "0002_migration_execution.sql": "1d01f35fb0e7d4ea19ed4e9a8d06fa3cd17ee2d42496c70838e20658c5995558",
+    "0003_resolution_requirement.sql": "24b59b9e82076b50ef8950ea2ce31de46e8de0403b4f991d3ac08ccbc26ab572",
+    "0004_card11_activation.sql": "82b0a3d64e004ffc8797926fd8604eb3587973bf9141f8ca31433f53f5a29c69",
+    "0005_mission_attempt_runtime.sql": "dcc911051f148645eb533314065e1f0b25ca0323aa5300538a069a08e8cd7a13",
+    "0006_autonomous_mission.sql": "1986e197826a1fc0b6dfa6ab03d0d6ae0221ff13290519e47fd2361f3b3a9767",
+    "0007_session_attempt_chain.sql": "6083884cf5ed700400dade29c1c932945af4084932b52116ac394b21b21d5b77",
+    "0008_sol_ultra_attempt_contract.sql": "2246d7420b65c413b9a804faa33bc1e9073e05732dee1ec92af93c3885882c96",
+}
+
+_SUCCESSOR_TABLES = frozenset(
+    {
+        "raw_capture",
+        "raw_capture_artifact",
+        "evidence_capture_source",
+        "capture_scope_annotation_revision",
+        "capture_scope_annotation_head",
+    }
+)
+
+
+def _digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+class WorkspaceStoreV9Tests(unittest.TestCase):
+    def _apply_through(
+        self,
+        target: int,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> sqlite3.Connection:
+        selected = connection or sqlite3.connect(":memory:", isolation_level=None)
+        selected.row_factory = sqlite3.Row
+        selected.execute("PRAGMA foreign_keys = OFF")
+        for migration in load_migrations()[:target]:
+            for statement in _iter_statements(migration.sql):
+                selected.execute(statement)
+            selected.execute(
+                "INSERT INTO schema_migration("
+                "version, name, digest_sha256, applied_at"
+                ") VALUES (?, ?, ?, ?)",
+                (
+                    migration.version,
+                    migration.name,
+                    migration.digest_sha256,
+                    "2026-08-23T00:00:00Z",
+                ),
+            )
+        selected.execute(f"PRAGMA user_version = {target}")
+        return selected
+
+    @staticmethod
+    def _tables(connection: sqlite3.Connection) -> frozenset[str]:
+        return frozenset(
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' "
+                "AND name NOT LIKE 'sqlite_%'"
+            )
+        )
+
+    @staticmethod
+    def _foreign_key_groups(
+        connection: sqlite3.Connection,
+        table: str,
+    ) -> frozenset[tuple[str, tuple[tuple[str, str], ...]]]:
+        grouped: dict[int, tuple[str, list[tuple[int, str, str]]]] = {}
+        for row in connection.execute(f"PRAGMA foreign_key_list({table})"):
+            key = int(row[0])
+            target = str(row[2])
+            if key not in grouped:
+                grouped[key] = (target, [])
+            grouped[key][1].append((int(row[1]), str(row[3]), str(row[4])))
+        return frozenset(
+            (
+                target,
+                tuple((source, destination) for _, source, destination in sorted(parts)),
+            )
+            for target, parts in grouped.values()
+        )
+
+    @staticmethod
+    def _index_columns(
+        connection: sqlite3.Connection,
+        index: str,
+    ) -> tuple[str, ...]:
+        return tuple(
+            str(row[2]) for row in connection.execute(f"PRAGMA index_info({index})")
+        )
+
+    def test_schema9_adds_only_the_five_factual_tables_and_exact_fks(self) -> None:
+        schema8 = self._apply_through(8)
+        self.addCleanup(schema8.close)
+        schema9 = self._apply_through(9)
+        self.addCleanup(schema9.close)
+
+        self.assertEqual(SCHEMA_VERSION, 9)
+        self.assertEqual(self._tables(schema9), REQUIRED_TABLES)
+        self.assertEqual(self._tables(schema9) - self._tables(schema8), _SUCCESSOR_TABLES)
+
+        expected_columns = {
+            "raw_capture": (
+                "capture_id",
+                "project_id",
+                "mission_id",
+                "executive_epoch_id",
+                "capture_kind",
+                "observation_id",
+                "assignment_id",
+                "provenance_json",
+                "completion_json",
+                "created_at",
+                "row_digest",
+            ),
+            "raw_capture_artifact": (
+                "capture_id",
+                "ordinal",
+                "role",
+                "logical_name",
+                "blob_sha256",
+            ),
+            "evidence_capture_source": (
+                "evidence_id",
+                "evidence_revision",
+                "source_ordinal",
+                "capture_id",
+                "artifact_ordinal",
+                "exact_scope_json",
+            ),
+            "capture_scope_annotation_revision": (
+                "annotation_id",
+                "revision",
+                "capture_id",
+                "annotation_kind",
+                "exact_scope_json",
+                "lifecycle",
+                "predecessor_revision",
+                "created_actor",
+                "created_epoch_id",
+                "created_at",
+                "payload_digest",
+                "row_digest",
+            ),
+            "capture_scope_annotation_head": (
+                "annotation_id",
+                "revision",
+                "payload_digest",
+                "project_commit_no",
+            ),
+        }
+        for table, columns in expected_columns.items():
+            with self.subTest(table=table):
+                self.assertEqual(
+                    tuple(str(row[1]) for row in schema9.execute(f"PRAGMA table_info({table})")),
+                    columns,
+                )
+
+        expected_fks = {
+            "raw_capture": frozenset(
+                {("workspace_metadata", (("project_id", "project_id"),))}
+            ),
+            "raw_capture_artifact": frozenset(
+                {
+                    ("raw_capture", (("capture_id", "capture_id"),)),
+                    ("blob", (("blob_sha256", "sha256"),)),
+                }
+            ),
+            "evidence_capture_source": frozenset(
+                {
+                    (
+                        "evidence_item_revision",
+                        (("evidence_id", "evidence_id"), ("evidence_revision", "revision")),
+                    ),
+                    (
+                        "raw_capture_artifact",
+                        (("capture_id", "capture_id"), ("artifact_ordinal", "ordinal")),
+                    ),
+                }
+            ),
+            "capture_scope_annotation_revision": frozenset(
+                {
+                    ("raw_capture", (("capture_id", "capture_id"),)),
+                    (
+                        "capture_scope_annotation_revision",
+                        (
+                            ("annotation_id", "annotation_id"),
+                            ("predecessor_revision", "revision"),
+                            ("capture_id", "capture_id"),
+                        ),
+                    ),
+                }
+            ),
+            "capture_scope_annotation_head": frozenset(
+                {
+                    (
+                        "capture_scope_annotation_revision",
+                        (
+                            ("annotation_id", "annotation_id"),
+                            ("revision", "revision"),
+                            ("payload_digest", "payload_digest"),
+                        ),
+                    ),
+                    ("project_commit", (("project_commit_no", "commit_no"),)),
+                }
+            ),
+        }
+        for table, foreign_keys in expected_fks.items():
+            with self.subTest(table=table):
+                self.assertEqual(self._foreign_key_groups(schema9, table), foreign_keys)
+
+        self.assertEqual(
+            self._index_columns(schema9, "raw_capture_mission_epoch_order"),
+            ("mission_id", "executive_epoch_id", "created_at", "capture_id"),
+        )
+        self.assertEqual(
+            self._index_columns(schema9, "raw_capture_artifact_blob"),
+            ("blob_sha256", "capture_id", "ordinal"),
+        )
+        self.assertEqual(
+            self._index_columns(schema9, "evidence_capture_source_capture_scope"),
+            (
+                "capture_id",
+                "artifact_ordinal",
+                "evidence_id",
+                "evidence_revision",
+                "source_ordinal",
+            ),
+        )
+        self.assertEqual(
+            self._index_columns(schema9, "capture_scope_annotation_capture_revision"),
+            ("capture_id", "annotation_id", "revision"),
+        )
+        schema9.execute("PRAGMA foreign_keys = ON")
+        self.assertEqual(tuple(schema9.execute("PRAGMA foreign_key_check")), ())
+
+    def test_migrations_0001_through_0008_remain_byte_frozen(self) -> None:
+        actual = {
+            migration.path.name: migration.digest_sha256
+            for migration in load_migrations()[:8]
+        }
+        self.assertEqual(actual, _LEGACY_MIGRATION_DIGESTS)
+        self.assertEqual(APPLICATION_VERSION, "research-workspace-mission-runtime-v1")
+        self.assertEqual(
+            LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
+            "research-workspace-mission-runtime-v1",
+        )
+
+    def test_root1_through_root4_bytes_are_frozen_and_root5_owns_new_facts(self) -> None:
+        schema8 = self._apply_through(8)
+        self.addCleanup(schema8.close)
+        expected_legacy_roots = {
+            1: "5cfcdb6477bcc70e591b8a2f25a4465e5647e305a0615d3ef2f95fda82b390dd",
+            2: "f77f5b64918f89a753e82effca2a14dd3caf953098d69f63af1da11f7e3c28e7",
+            3: "1573b4f504446000e36d79133357d92662ca01bec4c920d8d73b52e41aa01714",
+            4: "aa3be6fb1d94cb4ce4b1bcf6322ea767947f296923468f13df89ca288c680e82",
+        }
+        for version, expected in expected_legacy_roots.items():
+            mode = (
+                "inactive_foundation"
+                if version == 1
+                else "pre_cutover_observer"
+                if version == 2
+                else "mission_runtime"
+            )
+            with self.subTest(root_digest_version=version):
+                self.assertEqual(
+                    _workspace_root_digest_for_connection(
+                        schema8,
+                        project_id="project.rh",
+                        canonical_authority_digest="a" * 64,
+                        root_digest_version=version,
+                        operating_mode=mode,
+                    ),
+                    expected,
+                )
+
+        successor_specs = set(_AUXILIARY_SPECS) - set(_ROOT4_AUXILIARY_SPECS)
+        self.assertEqual(
+            successor_specs,
+            {
+                AuxiliaryTable.RAW_CAPTURE,
+                AuxiliaryTable.RAW_CAPTURE_ARTIFACT,
+                AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE,
+                AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION,
+                AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD,
+            },
+        )
+
+        schema9 = self._apply_through(9)
+        self.addCleanup(schema9.close)
+
+        def root(version: int) -> str:
+            return _workspace_root_digest_for_connection(
+                schema9,
+                project_id="project.rh",
+                canonical_authority_digest="a" * 64,
+                root_digest_version=version,
+                operating_mode="mission_runtime",
+            )
+
+        root5_before_snapshot = root(5)
+        self.assertEqual(_ROOT5_EXECUTION_CONTRACT, "mission_independent_owners.v1")
+        self.assertEqual(
+            root5_before_snapshot,
+            "cf9d72921ac3800ba9c3aa159705ffd00f93eadae03e8e556cff091691ba6179",
+        )
+        root4_before_snapshot = root(4)
+        schema9.execute(
+            "INSERT INTO mission_bundle_snapshot("
+            "project_commit_no, project_id, bundle_digest, bundle_json, "
+            "source_kind, created_at, row_digest"
+            ") VALUES (1, 'project.rh', ?, '{}', 'historical', ?, ?)",
+            ("b" * 64, "2026-08-23T00:00:00Z", "c" * 64),
+        )
+        self.assertEqual(root(5), root5_before_snapshot)
+        self.assertNotEqual(root(4), root4_before_snapshot)
+
+        capture_values = {
+            "capture_id": "capture.assignment.1",
+            "project_id": "project.rh",
+            "mission_id": "mission.example.rh.fixture6",
+            "executive_epoch_id": "epoch.1",
+            "capture_kind": "assignment",
+            "observation_id": "observation.assignment.1",
+            "assignment_id": "assignment.1",
+            "provenance_json": '{"source":"native"}',
+            "completion_json": None,
+            "created_at": "2026-08-23T00:00:00Z",
+        }
+        schema9.execute(
+            "INSERT INTO raw_capture VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (*capture_values.values(), _row_digest("raw_capture", capture_values)),
+        )
+        previous = root5_before_snapshot
+        current = root(5)
+        self.assertNotEqual(current, previous)
+
+        schema9.execute(
+            "INSERT INTO raw_capture_artifact VALUES "
+            "('capture.assignment.1', 0, 'primary', 'assignment.txt', ?)",
+            ("d" * 64,),
+        )
+        previous, current = current, root(5)
+        self.assertNotEqual(current, previous)
+
+        schema9.execute(
+            "INSERT INTO evidence_capture_source VALUES "
+            "('evidence.1', 1, 0, 'capture.assignment.1', 0, '{}')"
+        )
+        previous, current = current, root(5)
+        self.assertNotEqual(current, previous)
+
+        annotation_payload = {
+            "capture_id": "capture.assignment.1",
+            "exact_scope": {"artifact_ordinal": 0},
+            "lifecycle": "active",
+        }
+        annotation_values = {
+            "annotation_id": "capture-annotation.1",
+            "revision": 1,
+            "capture_id": "capture.assignment.1",
+            "annotation_kind": "reviewed-no-current-semantic-delta",
+            "exact_scope_json": '{"artifact_ordinal":0}',
+            "lifecycle": "active",
+            "predecessor_revision": None,
+            "created_actor": "executive.1",
+            "created_epoch_id": "epoch.1",
+            "created_at": "2026-08-23T00:00:00Z",
+            "payload_digest": _digest(canonical_json_bytes(annotation_payload)),
+        }
+        schema9.execute(
+            "INSERT INTO capture_scope_annotation_revision VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                *annotation_values.values(),
+                _row_digest(
+                    "capture_scope_annotation_revision",
+                    annotation_values,
+                ),
+            ),
+        )
+        previous, current = current, root(5)
+        self.assertNotEqual(current, previous)
+
+        schema9.execute(
+            "INSERT INTO capture_scope_annotation_head VALUES (?, 1, ?, 0)",
+            ("capture-annotation.1", annotation_values["payload_digest"]),
+        )
+        self.assertNotEqual(root(5), current)
+
+    def test_historical_schema8_and_snapshot_bytes_remain_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "schema8.sqlite3"
+            connection = _connect_workspace(database)
+            try:
+                self._apply_through(8, connection=connection)
+                connection.execute("PRAGMA foreign_keys = ON")
+                connection.execute("PRAGMA journal_mode = DELETE")
+                self.assertEqual(
+                    _verify_historical_schema8_snapshot(connection).schema_version,
+                    8,
+                )
+            finally:
+                connection.close()
+
+        schema9 = self._apply_through(9)
+        self.addCleanup(schema9.close)
+        document = mission_bundle_document()
+        validated = validate_mission_bundle(document)
+        self.assertTrue(validated.ok, validated.failure)
+        assert validated.value is not None
+        bundle_json = canonical_json_bytes(document).decode("utf-8")
+        values = {
+            "project_commit_no": 1,
+            "project_id": "project.rh",
+            "bundle_digest": validated.value.digest_sha256,
+            "bundle_json": bundle_json,
+            "source_kind": "historical",
+            "created_at": "2026-08-23T00:00:00Z",
+        }
+        schema9.execute(
+            "INSERT INTO mission_bundle_snapshot VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (*values.values(), _row_digest("mission_bundle_snapshot", values)),
+        )
+        loaded, loaded_digest = _load_current_mission_bundle_snapshot(
+            schema9,
+            project_id="project.rh",
+        )
+        self.assertEqual(loaded.digest_sha256, loaded_digest)
+        schema9.execute(
+            "UPDATE mission_bundle_snapshot SET source_kind = 'forged'"
+        )
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "Mission snapshot full-row digest mismatch",
+        ):
+            _load_current_mission_bundle_snapshot(schema9, project_id="project.rh")
+
+    def test_fresh_mission_runtime_is_schema9_root5(self) -> None:
+        loaded = load_canonical_snapshot(REPO_ROOT)
+        self.assertTrue(loaded.ok, loaded.failure)
+        assert loaded.value is not None
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = WorkspacePaths.from_root(Path(temporary) / "workspace")
+            store = WorkspaceStore.initialize_mission_runtime(
+                paths,
+                project_id="project.rh",
+                canonical_snapshot=loaded.value,
+                actor="test.schema9-root5",
+            )
+            metadata = store.read_metadata()
+            self.assertEqual(
+                (metadata["schema_version"], metadata["root_digest_version"]),
+                (9, 5),
+            )
+            self.assertEqual(store.verify_integrity().schema_version, 9)
+
+    def test_generic_offline_writer_rejects_schema9(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            database = Path(temporary) / "workspace.sqlite3"
+            sqlite3.connect(database).close()
+            capability = _offline_migration_capability(
+                database,
+                root_identity="a" * 64,
+            )
+            connection = _connect_workspace(database)
+            try:
+                migration9 = load_migrations()[8]
+                execution = _OfflineMigrationExecution(
+                    execution_id="migration.schema9-rejected",
+                    attempt_id="schema9-rejected.attempt.0001",
+                    source_schema_version=8,
+                    target_schema_version=9,
+                    verified_backup_manifest_sha256="a" * 64,
+                    applied_history_sha256="b" * 64,
+                    plan_sha256="c" * 64,
+                    started_at="2026-08-23T00:00:00Z",
+                    completed_at="2026-08-23T00:01:00Z",
+                )
+                with self.assertRaisesRegex(
+                    WorkspaceSchemaError,
+                    "specialized local dot6 successor upgrader",
+                ):
+                    _apply_offline_migration_plan(
+                        connection,
+                        pending_migrations=((
+                            migration9.version,
+                            migration9.name,
+                            migration9.digest_sha256,
+                        ),),
+                        execution=execution,
+                        capability=capability,
+                    )
+            finally:
+                connection.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

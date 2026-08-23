@@ -102,13 +102,18 @@ def _nullable(schema: Mapping[str, Any]) -> dict[str, Any]:
 _TEXT = _text()
 _TEXTS = _array(_TEXT)
 _REF = _closed({"id": _TEXT, "why": _TEXT})
-_REFS = _array(_REF)
-_KNOWN_OMISSION = _closed({"description": _TEXT, "possible_consequence": _TEXT})
 _DEPENDENCY = _closed(
     {"id": _TEXT, "change_that_matters": _TEXT, "dependent_judgment": _TEXT}
 )
 _INDEPENDENCE = _closed(
     {"purpose": _TEXT, "temporarily_withheld": _TEXTS, "collision_condition": _TEXT}
+)
+_CAPTURE_SCOPE = _closed(
+    {
+        "captured_material_id": _TEXT,
+        "artifact_ordinal": {"type": "integer", "minimum": 0},
+        "exact_scope": _TEXT,
+    }
 )
 _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     ORIENT: _closed({}),
@@ -137,18 +142,24 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     ),
     RECORD_CONTEXT: _closed(
         {
+            "context_id": _TEXT,
             "subject": _TEXT,
-            "material": _REFS,
-            "known_material_omissions": _array(_KNOWN_OMISSION),
+            "question": _TEXT,
+            "material": _array(_REF, nonempty=True),
+            "known_omissions": _TEXTS,
+            "restricted_uses": _TEXTS,
+            "restrictions": _TEXTS,
             "dependencies": _array(_DEPENDENCY),
             "independence": _nullable(_INDEPENDENCE),
         },
-        required=("subject",),
+        required=("context_id", "subject", "question", "material"),
     ),
     INTERPRET_MATERIAL: _closed(
         {
-            "captured_material_id": _TEXT,
+            "evidence_id": _TEXT,
+            "capture_scopes": _array(_CAPTURE_SCOPE, nonempty=True),
             "interpretation": _TEXT,
+            "scope": _TEXT,
             "strength": _enum(
                 "heuristic",
                 "numerical_diagnostic",
@@ -160,8 +171,6 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
                 "exact_counterexample",
                 "source",
                 "objection",
-                "no_result",
-                "uninterpreted",
             ),
             "limitations": _TEXTS,
             "significance": _TEXT,
