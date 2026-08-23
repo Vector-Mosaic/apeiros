@@ -39,6 +39,7 @@ type EpochScenario =
   | Readonly<{ kind: 'semantic_stop'; terminalGoalStatus?: 'complete' | 'blocked' }>
   | Readonly<{ kind: 'blocked_without_checkpoint' }>
   | Readonly<{ kind: 'usage_limited' }>
+  | Readonly<{ kind: 'model_contract_violation' }>
   | Readonly<{ kind: 'large_read' }>
   | Readonly<{ kind: 'large_read_tamper' }>
   | Readonly<{ kind: 'large_read_unconsumed_usage_limited' }>
@@ -339,6 +340,15 @@ class ScriptedBoundary {
       this.scenario.kind === 'blocked_without_checkpoint'
     ) {
       return
+    }
+    if (this.scenario.kind === 'model_contract_violation') {
+      await this.callbacks.onGoalTermination({
+        threadId: this.threadId,
+        turnId: `turn.${this.threadId}`,
+        reason: 'model_contract_violation',
+        containmentScope: 'goal_local',
+      })
+      throw new Error('simulated model contract violation')
     }
     if (this.scenario.kind === 'large_read_unconsumed_usage_limited') {
       const projected = await this.requireSuccessfulToolCall(
@@ -1309,6 +1319,30 @@ test('provider usage limit is a clean bounded halt with durable owner failure co
     assert.equal(result.finalContinuity?.failureReason, 'usageLimited')
     assert.equal(harness.store.state.activeGoal, null)
     assert.deepEqual(harness.bridge.failures.map(({ reason }) => reason), ['usageLimited'])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('model contract violation retains its exact durable failure cause', async () => {
+  const harness = await createHarness([{ kind: 'model_contract_violation' }])
+  try {
+    await assert.rejects(createHost(harness).run(), /simulated model contract violation/)
+
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.store.state.continuity?.kind, 'failed_epoch')
+    assert.equal(
+      harness.store.state.continuity?.failureReason,
+      'model_contract_violation',
+    )
+    assert.deepEqual(
+      harness.bridge.terminations.map(({ reason }) => reason),
+      ['model_contract_violation'],
+    )
+    assert.deepEqual(
+      harness.bridge.failures.map(({ reason }) => reason),
+      ['model_contract_violation'],
+    )
   } finally {
     await cleanup(harness)
   }

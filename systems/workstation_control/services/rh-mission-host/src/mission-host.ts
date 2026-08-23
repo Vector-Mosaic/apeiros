@@ -961,7 +961,9 @@ export class MissionHost {
     const resourceFailureReason =
       context.reason === 'usage_limited'
         ? USAGE_LIMITED_REASON
-        : null
+        : context.reason === 'model_contract_violation'
+          ? context.reason
+          : null
     if (resourceFailureReason && active.failureReason === null) {
       active.failureReason = resourceFailureReason
       await this.saveState()
@@ -1210,7 +1212,12 @@ export class MissionHost {
               await this.containActive(boundary, 'operator_stop', 'operator_stop')
               return { status: 'operator_stop' }
             }
-            await this.containActive(boundary, 'boundary_failure', 'boundary_failure')
+            const retainedReason = this.requireActive().failureReason
+            const failureReason =
+              retainedReason === 'model_contract_violation'
+                ? retainedReason
+                : 'boundary_failure'
+            await this.containActive(boundary, failureReason, failureReason)
           } catch (containmentError) {
             throw new AggregateError([error, containmentError], 'Executive Epoch failed and containment failed')
           }
