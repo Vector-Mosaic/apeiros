@@ -48,14 +48,17 @@ The target is designed from first principles rather than by universalizing the
 current campaign mechanism. It has three levels:
 
 1. **General mathematical research operating system.** Owns proof-strength
-   semantics, authority separation, admission, evidence provenance, context
-   control, bounded sessions, strategy transitions, and derived views.
+   semantics, authority separation, Admission, Evidence provenance, Context
+   control, adaptive research continuity, Strategy transitions, and derived
+   views.
 2. **Theorem-project and proof-program profiles.** Own theorem-specific
    definitions, dependency graphs, assumptions, circularity maps, target
    composition, applicable counterexamples, and source/literature rules.
-3. **Bounded research instances.** Own discovery, review, construction,
-   synthesis, source acquisition, or reproduction sessions. They produce
-   candidates and evidence, never truth directly.
+3. **Adaptive research activity.** Direct executive reasoning, native
+   delegation, retrieval, computation, construction, falsification, synthesis,
+   and conditionally selected formal Sessions produce Candidates and Evidence,
+   never truth directly. A semantic learning cycle is not identified with any
+   one worker run, Session, epoch, checkpoint, or duration.
 
 There is one mathematical authority per theorem project, but there may be
 several incomplete proof programs and many non-authoritative branches. The
@@ -80,12 +83,26 @@ to Codex workers; interprets their outputs; and chooses continuation,
 redirection, pause, or closeout inside the effective Mission envelope. It
 requests state and external-effect operations through typed owning boundaries.
 
+Its core research loop is semantic rather than procedural: compare the current
+opportunity portfolio; choose one or more deliberately distinct research bets;
+use whatever combination of reasoning, construction, source transfer,
+computation, delegation, and falsification serves them; extract exact lemmas,
+failure scopes, constraints, representation mappings, residue, and composition
+hooks; synthesize decision-relevant relations among results; update the
+mathematical frontier and Strategy only where the meaning warrants it;
+regenerate affected Context; and repeat. A cycle may create several independent
+meanings or no semantic delta. It ends when consequential material has reached
+its true owners and the next decision is reconstructable, not when a stage list
+or worker quota has been completed.
+
 The Mission state-transition capability, called the Mission Controller in
 architecture prose, is subordinate to that executive. It validates
 authorization, lifecycle, safety/effect boundaries, invariants, and typed
 Mission or Strategy transitions and routes accepted mutations through the sole
-workspace writer. Generic Session/Attempt resource policy remains applicable
-only when that separate execution lane is selected. It
+workspace writer. A selected formal Session/Attempt retains only real provider
+capacity, safety, custody, cost/effect authorization, cancellation, and
+reconciliation constraints; it adds no repository budget, attempt count,
+deadline, payload ceiling, expiry, or research stopping rule. The controller
 may reject an invalid request. It cannot manage Codex cognition, originate
 Strategy, select mathematical Context, delegate workers, interpret Evidence,
 synthesize mathematics, or choose semantic continuation.
@@ -112,32 +129,47 @@ cannot admit that Candidate.
 
 The **Mission Host** is a closed nonsemantic lifecycle supervisor around the
 coordinating Codex. It may start, resume, wake, stop, or roll an
-already-authorized Executive Epoch; observe and mechanically persist an
-executive-authored checkpoint; bind its Mathematical Research-owned semantic id
-to Goal/thread/process, lease, and wake identities; enforce filesystem,
+already-authorized Executive Epoch; observe and mechanically persist a
+controller-constructed checkpoint after the executive has settled consequential
+handoff meaning in its true owners; bind its Mathematical Research-owned
+semantic id to Goal/thread/process, lease, and wake identities; enforce filesystem,
 network, process, and effect containment; reconcile processes and effects; and
-expose factual operational state. It never
-authors or repairs semantic checkpoint meaning. It cannot select Context,
+expose factual operational state. It never authors or repairs the referenced
+owner meaning or decides that the cut is semantically sufficient. It cannot select Context,
 originate or rank Strategy,
 construct mathematical worker assignments, interpret Evidence, summarize a new
 research direction, choose continuation, or declare conclusions.
 
-Each epoch reads the durable Mission, Strategy, Context, Evidence, Candidate,
-objection, resource, and predecessor-checkpoint state. It writes a concise
-**Continuation Checkpoint** containing the Mission connection, Strategy and
-rationale, rejected alternatives, live and dormant branches, strongest
-Evidence and objections, failed mechanisms, Context and provenance references,
-resource posture, stopping conditions, and the next reassessment. A fresh
-successor reconstructs from that ledger without requiring the predecessor
-transcript and explicitly adopts, revises, or stops the prior Strategy.
+Each epoch reads the durable Mission and every relevant current Branch,
+Strategy, Context, Evidence, Candidate, objection, and predecessor-checkpoint
+revision. A **Continuation Checkpoint** is an immutable, proof-neutral cut over
+exact owner revisions and pending captured material. It orients the successor
+to why those references matter and which decisions depend on them; it does not
+copy owner narratives, rank a strongest subset, dump a transcript, or become a
+second Strategy, failure, Context, or truth ledger. Semantic state persists in
+its owners before checkpoint time, so checkpoint failure cannot erase already
+committed mathematics.
 
-The Mission Host may detect operational no-progress and enforce a hard stop.
-Only Codex can judge semantic stagnation, mathematical promise, or the next
-research question. The systemd unit remains disabled with `Restart=no`; a new
-process starts only on an explicit operator command and reconciles durable
-state before work. Recovery may never fabricate a checkpoint, replay a model
-turn blindly, import a predecessor transcript, or inherit predecessor
-authority.
+Recovery composes the last valid checkpoint, every current owner head, exact
+historical revisions needed to interpret them, and the complete factual
+post-checkpoint interval. Captured-but-uninterpreted material remains pending;
+interpreted-but-unsynthesized relations remain unresolved; process death
+invents no mathematical or Strategy meaning. A fresh successor receives new
+authority, opens undecided, and reconstructs through a purpose-shaped panorama
+plus lossless exact retrieval without requiring or initially importing the
+predecessor transcript. It may continue, revise, collide, synthesize, or stop
+through ordinary owner operations; no mandatory opening disposition gates
+research.
+
+The Host may expose factual liveness, integrity, provider-capacity, resource,
+containment, cancellation, and uncertain-effect state. It cannot infer semantic
+stagnation or stop research because mathematics has not changed within a time,
+token, result, or checkpoint interval. Only the executive can make that
+semantic judgment, and an operator may explicitly stop or force-stop the owned
+process tree. The systemd unit remains disabled with `Restart=no`; a new process
+starts only on an explicit operator command and reconciles durable state before
+work. Recovery may never fabricate a checkpoint, replay a model turn blindly,
+or inherit predecessor authority.
 
 ### Adaptive workforce and conditional Attempts
 
@@ -173,22 +205,55 @@ that their distinct job actually requires.
 The formal Workstation Attempt lane is used only when isolation, frozen input,
 exact-source or artifact custody, external effects, alternate environment or
 model configuration, independent replay, or recoverable process ownership
-justifies it. Every such Attempt retains all established identity, Context,
-resource, termination, retry, unknown-effect, recovery, and provenance
-invariants. One-shot `codex exec` is a worker provider only and never the
-executive.
+justifies it. Every such Attempt retains exact identity, Context, custody,
+provider/effect boundary, cancellation, unknown-effect, recovery,
+reconciliation, and provenance invariants. One-shot `codex exec` is a worker
+provider only and never the executive.
+
+A **research bet** is the executive's current judgment that applying a
+particular mathematical method or search transformation to an exact question
+can produce information that changes the next decision. It states the question
+or mechanism, its Opportunity or Branch connection, why it has leverage now,
+the discriminator, and natural reconsideration conditions. It is a semantic
+role carried by Strategy, Branch, Context, Candidate, and assignment meaning as
+applicable, not a persisted Bet object or mandatory form.
+
+Creativity comes from changing mathematical search conditions rather than
+multiplying prompts, workers, or personas. The executive may mutate
+representation, transfer an exact external theorem, invert known constraints,
+recombine frozen surviving intermediates, attack the smallest falsifier, form
+an orthogonal program, perturb a nearby model, or invent another transformation
+whose different information path is explicit. This open operator vocabulary is
+not an enum, registry, stage sequence, coverage requirement, or diversity
+score. Replication and adversarial checking remain valuable but do not become a
+new Branch merely because another worker performs them.
 
 ### Semantic Mission console and canonical operation owner
 
-The executive receives a thin semantic console organized around six distinct
-judgments: orient to the Mission panorama; retrieve exact relevant material;
-record or revise Strategy; record consequential Context judgment; interpret
-already preserved material; and write a semantic checkpoint and continuation
-disposition. Storage reads, identity construction, hashing, encoding, clocks,
-custody, revision lookup, and other mechanical substeps do not become model
-obligations when they support no separate research judgment. Opening an epoch,
-preserving native material, emergency fencing, and concrete process stopping
-remain owner operations rather than semantic console acts.
+The executive receives a thin semantic console with nine optional capabilities:
+`orient`, `retrieve`, `record_context`, `interpret_material`,
+`record_candidate`, `record_branch`, `synthesize`, `record_strategy`, and
+`checkpoint`. They are callable according to mathematical need rather than a
+mandatory workflow. The system exposes no `portfolio`, `recover_history`,
+`record_progress`, evaluator, or receipt operation: opportunity, recovery, and
+progress are executive judgments over existing owners and exact retrieval.
+
+Storage reads, identity construction, hashing, encoding, clocks, custody,
+revision lookup, and other mechanical substeps do not become model obligations
+when they support no separate research judgment. Controllers inject those
+facts, validate expected heads and authority, and persist idempotently; the
+executive supplies meaning. `checkpoint` is controller-constructed from exact
+owner heads and pending captured material rather than model-authored empty
+forms. Opening an epoch, preserving native material, emergency fencing, and
+concrete process stopping remain owner operations rather than semantic-console
+acts.
+
+Normal owner and transport operations do not fail merely because elapsed time
+or content size crosses a repository threshold. Effectful calls use stable
+identity and durable reconciliation; cancellation is explicit; and bulk content
+uses files, CAS references, streaming, pagination, or another lossless route
+with a small control envelope. A lost response cannot authorize duplicate
+meaning or an unknown repeated effect.
 
 Mathematical Research owns one canonical machine-readable Mission operation
 contract at its application boundary. That contract composes the existing
@@ -197,8 +262,9 @@ class, preconditions, owner-fact injection points, and property-strength error
 meaning. The authorized model-facing schema and CLI are projections of the same
 contract; filtering may remove capabilities but cannot redefine them. Static
 JSON Schema, a qualification runner, transport, or host cannot become a parallel
-meaning owner. Exact operation names, fields, schema layout, and error envelopes
-remain implementation decisions.
+meaning owner. The nine operation names and forbidden additions above are
+accepted; their fields, schema layout, and error envelopes remain implementation
+decisions.
 
 ### Property-local failure, correction, and salvage
 
@@ -222,6 +288,86 @@ checkpoint, inherits semantic authority, or dispatches. Safely preserved
 material survives a failed interval at its actual strength but does not turn
 that interval into progress.
 
+### Interpretation, residue, and synthesis
+
+Each exact assignment and output is captured once before semantic judgment.
+One capture may then yield zero, one, or several independently addressable
+Evidence meanings. Split meanings only when a consequence can be corrected,
+invalidated, admitted, rejected, recombined, or used by Strategy independently
+of its siblings. Each meaning retains its exact statement, objects, hypotheses,
+domain, normalization, quantifiers, scope, mathematical strength, semantic
+role, authority status, dependencies, limitations, non-inferences, parent-bet
+outcome, and decision consequence. Mathematical strength, semantic role,
+authority, parent outcome, and Strategy effect are separate axes; capture,
+agreement, repetition, computation scale, and confidence cannot upgrade them.
+Corrections append within only the affected meaning lineage and stale only
+actual dependents.
+
+**Mathematical residue** is any exact consequence that remains useful outside
+the disposition of its enclosing output, bet, Candidate, mechanism, or Branch.
+It may be a surviving lemma, exact identity, source map, scoped objection,
+failed interface, structural requirement, non-exclusion, falsifier, missing
+prerequisite, recombination hook, or revival condition. Residue stays in the
+Evidence, Candidate, Branch, Context, or canonical owner whose job it actually
+serves. Strategy may cite residue as causal basis for an attention decision, but
+owns attention rather than the residue. There is no Residue store, registry,
+queue, lifecycle, or parallel truth ledger. Parent failure cannot contaminate
+valid residue, and residue cannot rehabilitate the failed parent.
+
+**Cross-result synthesis** is an executive-authored judgment that an exact
+relationship among two or more already interpreted meanings creates a new
+decision-useful consequence. The executive checks shared objects, hypotheses,
+domains, normalizations, quantifiers, interfaces, dependencies, legality,
+circularity, and what survives an edge failure. If the relationship matters,
+its derivation is written once as Evidence or Candidate reasoning with exact
+input references, and only warranted consequences pass through Branch,
+Context, or Strategy operations. There is no Synthesis entity, graph, queue,
+all-pairs scan, vote, score, mandatory synthesis stage, or automatic Strategy
+transition. Before finalizing a decision, a known plausible relationship that
+could reverse it is either collided or retained as one explicit pending
+synthesis question.
+
+### Causal Strategy learning and productive progress
+
+One Mission has one integrated current Strategy lineage. It compares all
+currently serious Branch-relative opportunities, records its causal basis
+once, selects bets and Context treatment, and applies coherent attention or
+identity actions across affected Branches. Branch owns mathematical question,
+leverage fingerprint, genealogy, residue, hooks, and revival conditions;
+Strategy alone owns attention. The attention meanings are `active`,
+`available`, `dormant`, and `superseded`. None is a truth verdict, score, rank,
+allocation ratio, or worker slot.
+
+Branch identity actions are form, continue/refine, revive, split, merge,
+linked-successor, and supersede; attention actions are activate, make
+available, or make dormant with the real missing prerequisite or no-current-bet
+basis. Exact mathematical resolution or scope exclusion requires admitted
+mathematics. No transition is triggered automatically by an outcome label.
+
+Strategy changes only when the current decision, a material basis for it, or a
+reconsideration condition changes. A resolved discriminator, corrected
+mathematics, synthesis, interface gap, satisfied revival condition, detected
+duplication or circularity, or consequential source, capability, or Context
+change may cause reassessment. No-Result, elapsed time, tokens, compute,
+attempts, workers, agreement, result count, checkpoint creation, and a desire
+for variety do not. Identical decision, basis, and reconsideration is a no-op.
+Local failure may rule out only the unchanged mechanism under its proved
+conditions; it cannot become a global penalty for a Branch family, method,
+model, or worker.
+
+Productive research progress is a derived exact-scope relation: an owner-level
+semantic delta improves either the mathematical frontier or a consequential
+future research decision. Mathematical progress, search/Strategy progress,
+preservation, operational enablement, neutral work, and regression remain
+separate meanings and are never summed or netted. A correction may improve
+truth while shrinking an apparent frontier. No-Result and uninterpreted raw
+material are neutral. Checkpoint validity, activity, output volume, uptime,
+citations, worker count, and infrastructure qualification are not RH progress.
+There is no Progress or Evaluation entity, score, benchmark, evaluator,
+productivity ledger, reward model, or completed-evaluation receipt. Recursive
+improvement exists only when an inspectable chain from an earlier exact result
+or failure changes a later Context, Candidate, Branch, Strategy basis, or bet.
+
 ### Preservation-first evolution
 
 Every incumbent mechanism must be classified as retain, move, simplify or
@@ -230,7 +376,7 @@ do not survive only because they already exist. Nothing is removed until its
 consumers are traced, its mathematical and evidentiary meaning is preserved,
 and rollback no longer requires it.
 
-Migration begins with read-only projections and adversarial historical replay.
+Migration begins with read-only projections and exact dependency tracing.
 Admission procedures may prepare and authorize an exact canonical delta only
 through the incumbent whole-document canonical transaction. Replacing or
 splitting that canonical writer would be a separate future architecture
@@ -393,7 +539,8 @@ A theorem project has one theorem target, one canonical mathematical
 authority, one identity and current verdict per canonical claim, one
 proof-completion standard, and one admission gateway. It may have multiple
 incomplete proof programs, program frontiers, candidate architectures,
-discovery branches, representations, sessions, and attention allocations.
+discovery branches, representations, conditional Sessions, and Strategy
+attention states.
 
 One authority does not imply one global proof architecture or one global first
 gap. Each structurally admitted proof program has its own graph, assumptions,
@@ -402,17 +549,24 @@ frontier. Programs reuse shared canonical claims instead of copying them. A
 challenge to a shared item freezes every dependent program at the affected
 edge.
 
-### One thin Mission ledger
+### One noncanonical research workspace
 
-Mathematical Research owns one non-authoritative Mission ledger for the
-immutable Mission and non-goals, effective authority and operational
-boundaries, current Strategy and rationale, material Context judgments and provenance, claims and proof
-obligations, Evidence and objections, branch state, Candidates and review
-state, resource use, holds, Executive Epoch identities, and Continuation
-Checkpoints. It is thin because it preserves the semantic frontier and exact
-Evidence needed for reconstruction rather than every thought or transcript.
-Exact uninterpreted native material may be linked from that frontier without
-turning custody data or full execution history into semantic state.
+Mathematical Research owns one non-authoritative workspace. Its complete active
+semantic owners are Mission, Discovery Branch, one Mission-wide Strategy
+lineage, first-class Context, Evidence, and Candidate. The sole workspace writer
+persists their versioned revisions through generic head/revision storage and
+preserves raw assignment/output bytes in the content-addressed store. Claims,
+proof obligations, objections, holds, Executive Epoch authority, and
+Continuation Checkpoints remain within their existing owner boundaries. Exact
+uninterpreted material may be linked from the frontier without turning custody
+data, routine activity, or full execution history into semantic state.
+
+The **opportunity portfolio** and owner-delta panorama are regenerable read-only
+projections over current and decision-relevant historical owner revisions. A
+research opportunity, bet, residue, collision, synthesis, historical recovery,
+or productive-progress judgment is a semantic role or executive operation, not
+a new persisted entity, service, queue, graph, ledger, or score. Deleting or
+regenerating either derived view loses no mathematics or Strategy.
 
 [Private operational or separate-project material omitted.]
 
@@ -430,19 +584,44 @@ turning custody data or full execution history into semantic state.
 - A **candidate architecture** is a normalized, unproved possibility with a
   target interface, proposed chain or mechanism, assumptions, evidence status,
   gaps, circularity risks, and falsifiers.
-- A **discovery branch** is a stable non-authoritative question with distinct
-  leverage, representation, genealogy, target hook, maturation envelope, and
-  explicit non-claims. It may precede an end-to-end architecture.
-- A **session** is one bounded semantic assignment in exactly one topology.
-  `branch_work` binds a Branch, its Strategy, and the selected ready unit;
-  `mission_support` binds a Mission support function and explicitly has no
-  Branch, Strategy, or ready-unit owner. Worker runs are not mathematical
-  routes merely because they executed.
+- A **discovery branch** is a stable non-authoritative question with a distinct
+  leverage fingerprint, target hook, genealogy, scoped failures and
+  non-exclusions, retained residue, recombination interfaces, revival
+  conditions, and explicit nonclaims. It may precede an end-to-end architecture
+  and does not own attention.
+- One Mission-wide **Strategy** owns the integrated qualitative comparison,
+  selected bets, causal basis, serious alternatives, Context treatment,
+  reconsideration conditions, and Branch-relative attention. It does not copy
+  mathematical failure or residue from their owners.
+- A formal **Session** is one conditionally selected semantic assignment when
+  frozen input, recoverable process ownership, effects, or exact custody needs
+  justify the Attempt lane. Native executive reasoning and delegation need not
+  manufacture Session or Attempt identities.
 
-The active strategy portfolio is finite. Different notation is not diversity,
-and multiple derivations of the same conjectural step are labeled replication,
-not orthogonal discovery. Independent first passes remain isolated until exact
-intermediates are frozen and rederived.
+The opportunity portfolio is finite only by current decision relevance, never
+by a size cap. It includes selected opportunities, serious actionable
+alternatives that could displace or complement them, dormant Branches with
+meaningful revival conditions, and concrete synthesis or orthogonal-program
+formation opportunities. Each option needs exact owner references, its next bet
+or discriminator, why it can change the frontier or Strategy now, its strongest
+applicable obstruction or missing prerequisite, and the expected decision
+consequence or reversal condition. Different notation, prompts, workers,
+personas, or exposition are not diversity; another derivation of the same
+mechanism is replication. A Branch splits only when its question or leverage
+fingerprint becomes independently meaningful, merges only under established
+semantic identity, and otherwise uses a linked successor rather than silent
+mutation.
+
+Selection is integrated qualitative judgment over possible frontier or program
+consequence, novelty against known failures and target restatements, decisive
+falsifiability or information gain, dependency readiness, useful residue on
+failure, composition with other routes, shared-obstruction leverage,
+circularity or hypothesis risk, serious alternatives and opportunity cost, and
+actual source or capability fit where relevant. The executive may select one
+opportunity, several complementary opportunities, or only synthesis or
+reassessment. There is no probability score, expected-value formula, ordinal
+rank, allocation ratio, forced rotation, active-Branch count, or portfolio-size
+quota.
 
 ## Anchoring and context control
 
@@ -459,8 +638,10 @@ Research context distinguishes five classes:
 3. **Heuristic material:** analogies, toy models, conjectures, patterns,
    speculative transforms, unverified literature leads, and intuitions. It may
    inspire but is explicitly non-probative.
-4. **Strategy state:** priorities, budgets, active or dormant attention,
-   revival triggers, and allocation. It governs attention only.
+4. **Strategy state:** the integrated qualitative comparison, selected bets,
+   causal basis, serious alternatives, active/available/dormant/superseded
+   attention, and reconsideration or revival conditions. It governs attention
+   only.
 5. **Archive and provenance:** receipts, chronology, failed searches,
    diagnostics, superseded derivations, packets, and historical decisions. It
    remains preserved and searchable outside default creative context.
@@ -476,15 +657,16 @@ truth versus Strategy status, invalidity and circularity risk, and possible
 anchoring. No reference-count, token-count, minimum-packet objective, or
 exhaustive per-record partition replaces that judgment.
 
-Each epoch begins with an organized Mission panorama: objective and proof
-standard; exact definitions and obligations; the active, dormant, superseded,
-and scoped-excluded frontier; strongest Evidence, objections, counterexamples,
-Candidates, and dependencies; serious alternatives and opportunity costs;
-current Strategy, disputes, material uncertainty and omissions; and
-decision-relevant resources and holds. It also provides a clear lossless map to
-complete Evidence, derivations, sources, computations, worker material, route
-history, checkpoints, and provenance. Full bodies remain active whenever their
-detail improves judgment.
+Each epoch begins with a purpose-shaped Mission panorama: objective and proof
+standard; exact definitions and obligations; the active, available, dormant,
+superseded, and mathematically scope-excluded frontier; every relied-on
+Evidence meaning, objection, counterexample, Candidate, and dependency; serious
+alternatives and opportunity costs; current Strategy, disputes, material
+uncertainty and omissions; and decision-relevant capability or hold state. It
+also provides a clear lossless map to complete Evidence, historical revisions,
+derivations, sources, computations, worker material, route history,
+checkpoints, and provenance. Full bodies remain active whenever their detail
+improves judgment.
 
 Process identities, hashes, encodings, routine timestamps, retry journals,
 host receipts, and other procedural exhaust remain preserved outside default
@@ -501,8 +683,9 @@ Anchoring is not only document volume. The system separately controls:
   rules outside minimal orthogonal seeds;
 - **documentation anchoring** through relevance-based retrieval and compact
   current views rather than chronology dumps;
-- **procedural anchoring** through a bounded non-authoritative maturation
-  nursery before theorem-grade ceremony;
+- **procedural anchoring** through proportional rigor during ordinary
+  non-authoritative exploration, adding theorem-grade review only when a claim
+  reaches that boundary rather than forcing a nursery or stage sequence;
 - **narrative and recency anchoring** through fresh tasks and explicit branch
   comparison rather than automatic continuation of the latest successor;
 - **instrument and metric anchoring** by allowing conceptual reframing and
@@ -510,34 +693,37 @@ Anchoring is not only document volume. The system separately controls:
 - **social and outcome-pressure anchoring** by treating personal importance,
   enthusiasm, fame, and hoped-for impact as motivation, never evidence.
 
-### Context profiles
+### Purpose-shaped Context and derived execution views
 
-There is no universal RH packet. Versioned, read-only context manifests can
-produce distinct profiles from the same authority:
+There is no universal RH packet. First-class Context records the executive's
+consequential purpose, grounding, source provenance, restrictions, materially
+known omissions, exact retrieval paths, independence treatment, and
+dependency-local invalidation conditions for a bet or decision. Its active view
+combines only the layers the purpose needs: indispensable theorem ground;
+applicable current mathematics, failures, residue, Candidates, hooks, and
+uncertainties; and discovery exposure chosen to improve the bet. It does not
+need to account for every available, viewed, included, or omitted record.
 
-- a minimal discovery seed;
-- a direct-source or source-first packet;
-- an orthogonal-program packet;
-- a primary-literature transfer packet;
-- a frozen-intermediate recombination packet;
-- an adversarial collision packet;
-- a complete applicable admission packet; and
-- a self-contained reproduction or external-review packet.
+Packets, panoramas, indexes, capsules, search results, file pages, and streams
+are derived orientation or transport over exact retrievable material, not
+authority or substitutes for it. A frozen versioned Context Manifest is created
+only when a deliberately selected formal Attempt, Admission review,
+reproduction, or external-review job requires a fixed input. Source-first,
+orthogonal-program, frozen-intermediate recombination, and adversarial-collision
+views are possible Context treatments, not a closed profile registry or
+mandatory sequence.
 
-Every manifest records identity and version, canonical baseline, the assignment
-or decision it supports, consequential grounding and restrictions, materially
-known omissions, exact access to underlying material, and dependency-local
-invalidation conditions. It does not need to account for every available,
-viewed, included, or omitted record. Rendered packets, panoramas, indexes,
-capsules, and search results are derived orientation or presentation, not
-authority or substitutes for exact underlying material.
-
-Context selection is relevance-driven. A Session starts with the strongest
+Context selection is relevance-driven. Research starts with the strongest
 useful material available for its mathematical job and may autonomously
 retrieve or expand Context inside the Mission's legitimate resource and
 source-access envelope. Concision is useful only when it improves attention;
 it must not conceal applicable counterexamples, hypotheses, definitions,
 corrections, or known dependencies.
+
+Context has no repository token, byte, reference, attachment, retrieval,
+profile, or worker ceiling. Physical model context is handled with focused
+orientation, progressive exact retrieval, files, pagination, streaming, or
+staged reasoning rather than silent truncation or a false completeness label.
 
 Temporary isolation is limited to a named independence or anti-anchoring purpose
 and is followed by full-context collision. A fresh successor excludes the
@@ -560,8 +746,8 @@ and resulting consequential knowledge or limitation when one exists; ordinary
 lookup and browsing do not require an item-by-item consumption ledger. Strategy
 controls expansion autonomously inside the active Mission authority. Discovery
 that materially changes the question, Branch, Strategy purpose, proof strength,
-independence design, significant resource allocation, or authorized envelope
-returns to the executive for reframing.
+independence design, selected bet, or authorized envelope returns to the
+executive for reframing.
 
 Source and capability leverage remains proof-neutral:
 
@@ -625,6 +811,20 @@ or `T-001`; it must define its own objects, assumptions, circularity map,
 dependency chain, and complete implication to RH. Existing results apply to it
 only through exact hypothesis matching.
 
+Frontier-first historical recovery must preserve several known decision-bearing
+distinctions rather than flattening them into route-failed summaries:
+`C-97`/`C-98` separate a duplicate primitive-current route from a distinct
+arithmetic-production Candidate with history-sensitive revival; `C-102`
+preserves valid boundary algebra while localizing failure of a universal
+preserver and leaving the theta-defined actual-orbit cone open; `C-114` through
+`C-119` localize the missing estimate to the growing compensated core, retain
+the narrow classical-BMOA exclusion, and preserve source-specific cancellation
+interfaces; and `C-158` through `C-162` retain the linked one-sided-PF, cyclic,
+two-particle, and aggregate-semigroup genealogy, exact narrow failures,
+`C-161`/`C-162` residue, rejected overbroad obstruction, and non-diagonal
+theta/Jacobi revival condition. Historical labels supply retrieval leads and
+provenance only; current owners determine present meaning and Strategy use.
+
 ## End-to-end acceptance scenarios
 
 Before implementation can be called coherent, it must preserve the following
@@ -653,13 +853,14 @@ provenance. `V` may report the non-authoritative outcome only.
 
 ### C. No-result
 
-`M/I/P/R/A` remain unchanged. `D/E/Q` preserve the bounded attempt. `W` retains
-only exact useful residue. No-Result itself makes no Strategy transition. A
-separate reviewed `S` decision may continue, pause under an accepted dormancy
-basis, leave eligible work unallocated for lack of authority or capacity, or
-create a linked successor when the Branch fingerprint changes materially. A
-successor receives a regenerated `C`, as does a materially changed assignment.
-`V` reports strategy, not negative mathematical evidence.
+`M/I/P/R/A` remain unchanged. Exact raw material and any independently useful
+`E/W` residue survive at truthful scope. No-Result itself makes no Strategy
+transition. A separately justified `S` decision may continue the same bet,
+select a materially different bet, make the Branch available, make it dormant
+under an exact missing prerequisite or no-current-bet judgment, or create a
+linked successor when the Branch fingerprint changes materially. A successor
+or materially changed bet receives regenerated `C`. `V` reports Strategy, not
+negative mathematical evidence.
 
 ### D. Failed parent with valid lemma
 
@@ -682,8 +883,9 @@ the theta/Stieltjes route.
 may form a separate theorem candidate or stop; `W` changes only if definite
 mathematics is normalized. `M/I/P/R/A` remain unchanged, and `V` may display
 the diagnostic without proof movement. The originating `C` retains its
-manifest and provenance; a theorem candidate receives a separately regenerated
-and reviewed `C`.
+purpose, dependencies, and provenance; a theorem Candidate receives a
+purpose-shaped `C` revision. A frozen manifest is required only if a selected
+formal Session, reproduction, or Admission job needs fixed input.
 
 ### G. Admitted correction
 
@@ -695,11 +897,12 @@ Technical rollback never erases an earlier mathematical admission.
 ### H. Candidate to construction
 
 `M/I/P/R/A` remain unchanged except for separately admitted anchors. `E`
-stores the eligibility review; `W` records construction eligibility; `S` alone
-owns the resulting attention state, cursor, and budget; `D` opens construction
-sessions; `C` is enriched; `Q` remains instrumental; `V` changes
-non-authoritatively. Every composition edge is labeled proved/admitted or
-candidate-only.
+stores the eligibility basis; `W` records the Candidate; `S` alone owns the
+resulting comparative attention, selected bet, discriminator, and
+reconsideration conditions; `C` is enriched; conditional `D` opens only if a
+formal Session is actually needed; `Q` remains instrumental; and `V` changes
+non-authoritatively. Every composition edge is labeled proved/admitted,
+conditional, Candidate-only, heuristic, or failed at its exact scope.
 
 ### I. Complete proof candidate
 
@@ -715,9 +918,11 @@ state.
 ### J. Unforeseen revival
 
 After novelty, identity, and applicability review, `S` may reactivate the
-branch or create a linked successor; `C` rebuilds; `D` opens; `E/W/Q` may
-record the new leverage. `M/I/P/R/A` remain unchanged, and `V` changes strategy
-only. Failure to qualify leaves the branch dormant.
+Branch or create a linked successor; `C` rebuilds; a conditional `D` opens only
+when a formal Session is independently justified; and `E/W/Q` may record the
+new leverage. `M/I/P/R/A` remain unchanged, and `V` changes Strategy only.
+Unsupported or inapplicable leverage changes no owner; otherwise the
+Mission-wide Strategy chooses the Branch posture from the exact causal basis.
 
 ### K. Duplicate
 
@@ -737,6 +942,43 @@ appropriate boundary.
 or rerun; `E/Q` preserve old artifacts and baselines; `S` may pause or reframe;
 `M/I/P/R` remain unchanged; `V` exposes staleness. No deletion or truth
 mutation occurs.
+
+### M. Mixed result and local correction
+
+One captured output produces a failed parent mechanism, a surviving exact
+lemma, a scoped objection, and unrelated neutral material. The three
+consequential meanings receive independently correctable `E/W` identities that
+reference the same raw capture; neutral material creates no forced semantic
+record. Correcting the objection stales only its real dependents. Parent failure
+does not erase the lemma, and the lemma does not rehabilitate the parent.
+
+### N. Cross-result synthesis
+
+Two exact current meanings compose into a conditional Candidate while a third
+pair proves an interface incompatibility. The derivation and incompatibility
+are written once through `E/W` with exact inputs; valid premises survive either
+outcome. Branch and Context consequences are explicit, and `S` changes only if
+the relation alters its causal comparison. A mere summary creates no state.
+
+### O. Checkpoint, crash, and fresh successor
+
+A checkpoint references every decision-relied-on owner revision and pending
+captured item without copying their meaning. Crashes after capture, after one
+sibling interpretation, after Strategy commit, and after checkpoint commit
+reconcile without duplicate or invented semantics. A fresh successor receives
+an undecided purpose-shaped panorama, can retrieve exact current and historical
+revisions, and can use or challenge the state without the predecessor
+transcript.
+
+### P. Targeted historical recovery and recursive learning
+
+A live Branch or synthesis question retrieves only historical material capable
+of changing that decision. Exact recovered meaning enters the existing owner;
+a duplicate, inapplicable item, unsupported lead, or dependency-local omission
+creates no recovery queue or completion claim. Productive search learning is
+shown only when a recovered or newly produced exact constraint, residue, or
+hook causally changes a later Context, Candidate, Branch, Strategy basis, or
+research bet.
 
 ## Invariants and constraints
 
@@ -779,41 +1021,68 @@ records the completed foundation for:
 7. zero canonical mutation.
 
 This assurance supplies reusable representation and compatibility evidence at
-read-only, non-authoritative scope. The autonomous implementation blueprint is
-[Research Workspace Architecture](Subsystems/research_workspace/Architecture.md).
+read-only, non-authoritative scope. It does not require deterministic fixed
+Context rendering or historical replay as target runtime stages; those
+executable lanes are dispositioned below after reusable neutral mechanics are
+extracted. The autonomous implementation blueprint is [Research Workspace
+Architecture](Subsystems/research_workspace/Architecture.md).
 
 ## Preservation, migration, cutover, and rollback
 
-### Parity ledger
+### Canonical parity and targeted historical recovery
 
-Migration must map every incumbent object and meaning: canonical objects,
-obligations, DAG and first gap, claims, counterexamples, sources, receipts,
-dependencies, implications, exact scopes, non-exclusions, revival triggers,
-restrictions, campaign state, and proof-strength vocabulary. The ledger records
-current and target identities, owning plane, meaning, references, ambiguity,
-and verification. Automation checks structure; semantic equivalence and
-applicability require review. There is zero unexplained loss.
+The incumbent `research_state.json`, its objects, verdicts, dependencies,
+implications, exact scopes, non-exclusions, and canonical writer retain exact
+parity because they remain the sole mathematical authority. No workbench cutover
+may silently change them.
 
-### Sequence
+Noncanonical history follows a different rule. Recovery begins from a present
+decision hook: an obligation, Branch fingerprint, Candidate gap, revival
+condition, analogous failure, composition interface, source hypothesis,
+Context defect, or credible repeat risk. The executive retrieves and collides
+only known historical material plausibly capable of reversing that exact
+decision, extracts consequential meaning at current truthful strength, and
+writes it once through the existing Evidence, Candidate, Branch, Context, or
+Strategy owner. Historical receipts, computations, source material, and worker
+output remain preserved as Evidence, provenance, or retrieval leads; their old
+labels confer no authority.
 
-1. preserve the incumbent canonical state and Campaign-v4 evidence while the
-   generic workspace replacement is completed;
-2. remove deterministic Context relevance selection,
-   worker-proposal-to-Strategy self-application, and classification-before-
-   preservation so only the coordinating Codex authors semantic decisions;
-3. run the thin Mission ledger, preserve-first native material, model-authored
-   interpretation and Strategy, concise Continuation Checkpoints, and
-   fresh-Goal reconstruction needed for productive noncanonical research;
-4. keep provider availability, permissions, canonical mutation, and public
-   disclosure inside their explicit effect boundaries without imposing a
-   research time or worker-count quota;
-5. judge the noncanonical route by useful RH-facing work, preserved material,
-   truthful checkpoints, and successor understanding rather than by an
-   infrastructure qualification product;
-6. remove fixed worker choreography, thread/model attestations, lifecycle
-   envelope proofs, completed-epoch receipts, release-bound state, and
-   redundant hash/readback proofing from the active research path; and
-7. independently qualify the **Canonical Admission Enablement Gate** before
+There is no HistoricalRecovery entity, service, operation, queue, dossier,
+manifest, migration transaction, per-file disposition, coverage percentage, or
+global completeness claim. A known unresolved dependency names its possible
+decision consequence and blocks only that dependent judgment. A targeted inquiry
+ends with an owner delta, a confirmed duplicate, demonstrated inapplicability,
+unsupported material, or that exact unresolved omission. Unique source material
+is never deleted merely because its useful meaning has been normalized.
+
+### Cross-system cutover sequence
+
+This sequence governs preservation and authority across systems. The exact
+workspace build order and executable-surface dispositions are owned by the
+[Research Workspace Architecture](Subsystems/research_workspace/Architecture.md),
+not duplicated here as a second implementation authority.
+
+1. preserve the incumbent canonical state, raw historical material, and exact
+   runtime safety/effect boundaries while repairing the existing workspace;
+2. retain `mission.example.rh.fixture6` and implement its explicit offline upgrade
+   path without creating `.7`, re-genesis, automatic Host-start migration, or
+   a second live compatibility coordinator;
+3. implement and verify the workspace owner changes in the blueprint's exact
+   inside-out order;
+4. cut the Host, CLI, model projection, prompt, and selected capability surface
+   to those owners while keeping provider, credential, network, canonical,
+   destructive, and public effects inside their explicit boundaries;
+5. after dependency tracing and exclusive cutover, complete the blueprint's
+   exact executable-surface dispositions while preserving receipts, Git, ADRs,
+   backups, exact mathematics, and old outputs as non-executable provenance;
+6. verify qualitative owner-state, locality, synthesis, correction, crash,
+   retrieval, large-content, secretless-egress, checkpoint, and fresh-successor
+   scenarios without a productivity benchmark or receipt threshold;
+7. deploy an exact pushed release inactive, run the explicit offline `.6`
+   upgrade and readback, then use separately authorized starts for a genuine
+   smoke, frontier-first historical bootstrap, fresh-successor exercise, and
+   long Mission; and
+8. independently authorize the **Canonical Admission Enablement Gate** before
    any live canonical mutation.
 
 There is never dual proof authority. The incumbent whole-document canonical
@@ -823,8 +1092,11 @@ epoch.
 
 ### Gates and rollback
 
-The noncanonical Mission may run whenever its provider authorization
-and safety boundaries are active. It does not need a separate deterministic
+The noncanonical Mission may run only after the target implementation and
+qualitative checks are complete, the exact pushed release is deployed inactive,
+the exclusive Campaign cutover and offline `.6` upgrade/readback have succeeded,
+the effective provider and safety boundaries are active, and an operator has
+explicitly authorized that start. It does not need a separate deterministic
 qualification, operational receipt set, or model-attestation pass. Its
 substantive success is evaluated from the mathematics it preserves and how it
 changes the frontier and next decision.
@@ -843,14 +1115,15 @@ state, filesystem/network containment, or an effect boundary.
 
 ## System ownership boundaries
 
-Mathematical Research owns theorem state, Mission, Strategy, Context, Session,
-Candidate, Evidence, collision, synthesis, and Admission semantics. Its
-workspace writer is the sole non-authoritative persistence path; the incumbent
-canonical transaction remains the sole mathematical writer.
+Mathematical Research owns theorem state and the noncanonical Mission,
+Discovery Branch, Mission-wide Strategy, Context, Evidence, Candidate,
+collision, synthesis, conditional Session, checkpoint, recovery, and Admission
+semantics. Its workspace writer is the sole non-authoritative persistence path;
+the incumbent canonical transaction remains the sole mathematical writer.
 
-It also owns the one canonical Mission operation contract and the single
-Evidence lineage joining automatically preserved native material to later
-scoped executive interpretations. Model, CLI, qualification, and read-only
+It also owns the one canonical Mission operation contract, immutable raw
+capture lineage, and independently addressable Evidence meaning lineages that
+reference captured material. Model, CLI, verification, and read-only
 presentation surfaces derive from those owners and cannot redefine them or
 create a parallel ledger.
 
@@ -891,7 +1164,7 @@ Git owns code/canonical history and replication. The Evidence CAS owns immutable
 bytes but not their mathematical meaning. Public disclosure remains an
 owner-governed boundary and is never an Admission side effect.
 
-## Current implementation delta (as-of 2026-08-20)
+## Current implementation delta (as-of 2026-08-23)
 
 The repository has a substantial reusable research foundation: canonical-state
 validation, one SQLite semantic writer, durable noncanonical material, Mission
@@ -934,6 +1207,16 @@ destinations. A local rejected
 material capture does not discard unrelated useful output or checkpoint work,
 while a shared Store/CAS integrity failure stops the Host.
 
+That lean release is a reusable substrate, not the complete target promoted in
+this document. Its current seed has one generic Branch and one Branch-local
+Strategy, its interpretation path flattens mixed output into one meaning, its
+model console cannot author native Candidate or Branch revisions or multi-input
+synthesis, and its checkpoint projection omits material alternatives,
+objections, failures, Candidates, Context, provenance, risks, and cross-result
+questions that the lower-level owner can represent. It therefore must not be
+treated as the final long-run RH system or used for historical recovery. Those
+gaps require the separate implementation and inactive-cutover sequence above.
+
 ## Accepted implementation boundary
 
 Mathematical Research remains the sole semantic owner. The Host controls process
@@ -954,11 +1237,16 @@ inherited service credentials. It may reach the public Internet, while
 loopback, private, link-local, cloud-metadata, and other protected/internal
 destinations remain unavailable.
 
-Success means changing the research frontier: producing or refuting a candidate
-lemma, isolating a precise obstruction, resolving an obligation, selecting a
-better route, or defining a concrete next experiment. A process receipt, hash,
-attestation, release record, or well-formed checkpoint with no substantive
-change is not progress.
+[Private operational or separate-project material omitted.]
+
+Productive progress requires an exact owner-level semantic delta that improves
+the mathematical frontier or a consequential future decision: for example, a
+truthful lemma or refutation, precise obstruction or non-exclusion, resolved
+obligation, corrected scope, legal composition hook, causal Strategy change,
+or sharper discriminating bet. Preservation and operational enablement may
+conserve or enable that progress but are not mathematical progress. No-Result
+may be honest and neutral. A process receipt, hash, attestation, release record,
+output count, or well-formed checkpoint with no such delta is not RH progress.
 
 The noncanonical runtime may not perform Admission, canonical mutation, public
 disclosure, or proof promotion. Candidate-author/admitter separation and atomic
