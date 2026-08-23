@@ -1094,11 +1094,14 @@ not duplicated here as a second implementation authority.
 
 1. preserve the incumbent canonical state, raw historical material, and exact
    runtime safety/effect boundaries while repairing the existing workspace;
-2. retain `mission.example.rh.fixture6` and implement its explicit offline upgrade
-   path without creating `.7`, re-genesis, automatic Host-start migration, or
-   a second live compatibility coordinator;
-3. implement and verify the workspace owner changes in the blueprint's exact
-   inside-out order;
+2. retain `mission.example.rh.fixture6`, define its pure deterministic conversion,
+   and obtain the required fresh inactive source readback without creating
+   `.7`, re-genesis, automatic Host-start migration, or any live compatibility
+   coordinator;
+3. implement and verify the workspace owner and physical-root changes in the
+   blueprint's exact inside-out order, then finalize and locally test the
+   write-capable offline upgrader only after the storage and root contract it
+   writes exist;
 4. cut the Host, CLI, model projection, prompt, and selected capability surface
    to those owners while keeping provider, credential, network, canonical,
    destructive, and public effects inside their explicit boundaries;

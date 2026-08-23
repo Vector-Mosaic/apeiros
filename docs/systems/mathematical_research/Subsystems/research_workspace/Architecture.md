@@ -213,6 +213,15 @@ checks, and factual recovery are reused for these owners. No table is added for
 Portfolio, Opportunity, Bet, Residue, Synthesis, HistoricalRecovery, or
 Progress.
 
+The successor physical contract reuses the existing Mission, Discovery Branch,
+Mission-wide Strategy, Context, Evidence, and Candidate revision/head storage.
+It adds only the factual storage needed for immutable raw captures and their
+ordered artifacts, Evidence-to-capture source bindings, capture-scope
+annotations, and direct epoch/checkpoint control. Historical
+`mission_bundle_snapshot` rows remain readable provenance, but that aggregate
+leaves current-root authority; current state is rooted in the independent
+owners and factual control records above.
+
 No target component writes canonical mathematics directly. Admission prepares
 and validates an exact delta; the canonical writer applies it atomically or not
 at all.
@@ -893,10 +902,13 @@ Workspace root. This specialized in-place payload upgrade is not `.7`,
 re-genesis, Host-open or Host-start migration, the generic side-by-side
 workspace migration procedure, or a compatibility coordinator.
 
-Before the converter and carry-forward fixture are finalized, a fresh inactive
-readback of the actual `.6` root is required; retained August readback and local
-source preparation are not proof of the current remote installation. Execution
-requires all of the following facts at once:
+The pure deterministic source-to-successor conversion function may be built and
+tested without a database write route before remote inspection. Its real
+carry-forward fixture cannot be finalized until a fresh inactive readback of
+the actual `.6` root replaces the retained August snapshot, and the
+write-capable upgrader cannot be finalized until the successor storage and root
+contract it writes exist. Upgrade execution requires all of the following facts
+at once:
 
 - exact executing source and target contract plus matching Workspace path,
   project, Mission, release, authority, root, and owner-head inventory;
@@ -969,49 +981,21 @@ Synthesis, HistoricalRecovery, or Progress.
 
 ### Build and cutover order
 
-The implementation cards are outcome checkpoints, not artificial scope ceilings
-or a receipt sequence. Execute them in this dependency order:
+The local source work is one continuous implementation workstream. These
+numbered passes are dependency order and internal green checkpoints, not
+artificial scope ceilings, a receipt sequence, or nine separate approval gates:
 
-1. repair the existing complete-backup closure and abandoned-stage ownership
-   recovery, then implement the Mission owner schema and explicit, offline,
-   idempotent `.6` upgrader, including local backup/readback verification
-   without applying it to a live Mission;
-2. repair storage semantics on the existing revision/head tables and CAS for
-   raw captures, independently correctable Evidence meanings, and first-class
-   Context;
-3. add native Candidate and Discovery Branch owners plus their semantic
-   operations;
-4. replace Branch-local allocation with one Mission-wide Strategy lineage,
-   `record_strategy`, and the derived opportunity portfolio;
-5. add thin multi-input synthesis through existing Evidence, Candidate, Branch,
-   Context, and Strategy owners;
-6. complete checkpoint, factual recovery, owner-delta panorama, and fresh
-   successor reconstruction;
-7. cut the successor source's Host, CLI, model projection, prompt,
-   native-delegation boundary, conditional formal-Attempt lane, and selected
-   capabilities to the repaired owners, then prove that intended source route
-   is exclusive without deploying or starting it; this includes replacing the
-   Workstation formal lane's current singular 262,144-byte prompt failure and
-   `max_attempts = 1` contract with truthful large-content transport and
-   contextual retry semantics, without adding a research-size or attempt
-   ceiling;
-8. after that source-route proof and exact caller/data tracing,
-   dependency-trace and delete the obsolete executable surfaces below while
-   updating current-truth Behavior, Contracts, Data, Status, Testing, manifests,
-   and runbooks with the implementation that makes each claim true;
-9. run local qualitative semantic, operational, security, recovery, docs, and
-   manifest verification;
-10. only with separate deployment authority, push the exact release, deploy it
-    inactive, then apply and read back the explicit offline `.6` upgrade while
-    the service has no writer;
-11. only with separate start authority, run a genuine production smoke; and
-12. after the smoke and only through separately authorized starts, perform the
-    targeted frontier-first historical bootstrap through production owners,
-    exercise fresh-successor reconstruction and use, and then separately decide
-    whether to start the long Mission.
+A replacement writer may be prepared behind internal tests before its source
+cut, but each semantic owner activates only in the same atomic pass that rewires
+its callers and disables the exact incumbent writer for that owner. No source
+interval may expose old and new mutation authority together. Step 8 cuts the
+remaining external Host, CLI, model, and aggregate-interface routes; it is not a
+later cleanup for dual writers introduced by steps 4 or 5.
+
+[Private operational or separate-project material omitted.]
 
 After real callers and retained data are traced and the successor's exclusive
-source route has been proven in step 7, delete executable Campaign-v4
+source route has been proven in step 8, delete executable Campaign-v4
 validation/discovery/compatibility,
 CLI/MCP/catalog/test surfaces; Card 11 runtime surfaces; historical-replay
 qualification after extracting its neutral JSON-delta helper; fixed Context
@@ -1041,7 +1025,7 @@ remains after cutover.
 
 ## Verification and operation boundary
 
-The noncanonical runtime becomes technically eligible to run only after cards
+The noncanonical runtime becomes technically eligible to run only after steps
 1-10 are complete: its contained execution, semantic-owner, material-delivery,
 checkpoint, reconstruction, and containment paths pass their focused source
 tests; exclusive coordinator cutover has succeeded; and the selected exact
