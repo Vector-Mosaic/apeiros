@@ -1,9 +1,11 @@
 """Bound backup and fail-closed recovery for the inactive Research Workspace.
 
-Every backup is derived from a verified :class:`WorkspaceStore`, an exact
-typed Evidence closure, and a fresh live-canonical readback.  This module may
-prepare a takeover permit, but it cannot activate a writer, select a live root,
-resume a Mission, migrate a schema, or mutate canonical mathematics.
+Every current backup is derived from a verified :class:`WorkspaceStore`, every
+CAS object referenced by its copied SQLite snapshot, one exact typed Evidence
+closure retained as semantic metadata, and a fresh live-canonical readback.
+This module may prepare a takeover permit, but it cannot activate a writer,
+select a live root, resume a Mission, migrate a schema, or mutate canonical
+mathematics.
 """
 
 from __future__ import annotations
@@ -53,7 +55,12 @@ from .workspace_schema import (
     schema_object_digest,
 )
 from .workspace_paths import WorkspacePaths
-from .workspace_operation_lease import HeldKernelLease, KernelLeaseError, acquire_kernel_lease
+from .workspace_operation_lease import (
+    HeldKernelLease,
+    KernelLeaseError,
+    acquire_kernel_lease,
+    valid_kernel_lease_id,
+)
 from .workspace_store import (
     ResearchControlStoreSnapshot,
     WorkspaceBackupReport,
@@ -74,6 +81,8 @@ BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TAKEOVER_UNSEAL_MARKER = ".takeover-unseal.json"
 _CARD11_MODE_SCHEMA_VERSION = 4
+_LEGACY_CLOSURE_CAS_INVENTORY = "selected_evidence_closure.v1"
+_COMMITTED_BLOB_CAS_INVENTORY = "sqlite_committed_blob_inventory.v2"
 
 
 class RecoveryError(RuntimeError):
@@ -1337,6 +1346,7 @@ class BackupManifest:
     store: StoreBinding
     canonical: CanonicalBinding
     closure: ClosureManifest
+    cas_inventory_contract: str
     sqlite_relative_path: str
     sqlite_sha256: str
     sqlite_length: int
@@ -1352,11 +1362,29 @@ class BackupManifest:
     canonical_effect: str = "none"
 
     def __post_init__(self) -> None:
+        if self.cas_inventory_contract not in {
+            _LEGACY_CLOSURE_CAS_INVENTORY,
+            _COMMITTED_BLOB_CAS_INVENTORY,
+        }:
+            raise ValueError("backup CAS inventory contract is unsupported")
         object.__setattr__(
             self,
             "evidence_inventory",
             tuple(sorted(self.evidence_inventory, key=lambda item: item.sha256)),
         )
+        inventory_digests = tuple(item.sha256 for item in self.evidence_inventory)
+        if (
+            inventory_digests != tuple(sorted(set(inventory_digests)))
+            or (
+                self.cas_inventory_contract == _LEGACY_CLOSURE_CAS_INVENTORY
+                and set(inventory_digests) != set(self.closure.blob_sha256s)
+            )
+            or (
+                self.cas_inventory_contract == _COMMITTED_BLOB_CAS_INVENTORY
+                and not set(self.closure.blob_sha256s).issubset(inventory_digests)
+            )
+        ):
+            raise ValueError("backup CAS inventory does not match its contract")
         object.__setattr__(
             self,
             "deletion_directives",
@@ -1369,7 +1397,7 @@ class BackupManifest:
         )
 
     def body_payload(self) -> dict[str, Any]:
-        return {
+        payload = {
             "backup_id": self.backup_id,
             "created_at": self.created_at,
             "store": self.store.to_payload(),
@@ -1388,6 +1416,9 @@ class BackupManifest:
             "complete": self.complete,
             "canonical_effect": "none",
         }
+        if self.cas_inventory_contract != _LEGACY_CLOSURE_CAS_INVENTORY:
+            payload["cas_inventory_contract"] = self.cas_inventory_contract
+        return payload
 
     def to_payload(self) -> dict[str, Any]:
         return {**self.body_payload(), "manifest_sha256": self.manifest_sha256}
@@ -1485,8 +1516,9 @@ class _VerifiedBackupIntegrityAuthority:
             or any(type(item) is not BlobRecord for item in self.inventory)
             or tuple(item.sha256 for item in self.inventory)
             != tuple(sorted(set(item.sha256 for item in self.inventory)))
-            or set(item.sha256 for item in self.inventory)
-            != set(self.closure.blob_sha256s)
+            or not set(self.closure.blob_sha256s).issubset(
+                {item.sha256 for item in self.inventory}
+            )
         ):
             raise ValueError("verified backup integrity authority is malformed")
         _require_digest(
@@ -1905,9 +1937,14 @@ class OfflineMigrationPlan:
 class _PersistedBackupEvidence:
     closure: ClosureManifest
     blobs: Mapping[str, BlobRecord]
+    cas_inventory_contract: str
     deletion_directives: tuple[DeletionDirective, ...]
     tombstones: tuple[EvidenceTombstone, ...]
     metadata_sha256: str
+
+    @property
+    def inventory(self) -> tuple[BlobRecord, ...]:
+        return tuple(self.blobs[digest] for digest in sorted(self.blobs))
 
 
 def begin_recovery(
@@ -2205,13 +2242,43 @@ def _tombstone_from_row(row: sqlite3.Row) -> EvidenceTombstone:
         raise RecoveryError("persisted_deletion_invalid", f"invalid Evidence tombstone: {exc}") from exc
 
 
+def _committed_blob_digests(
+    connection: sqlite3.Connection,
+) -> tuple[str, ...]:
+    """Enumerate every Blob identity committed by the copied SQLite snapshot."""
+
+    digests = tuple(
+        str(row[0])
+        for row in connection.execute("SELECT sha256 FROM blob ORDER BY sha256")
+    )
+    if (
+        digests != tuple(sorted(set(digests)))
+        or any(SHA256_RE.fullmatch(digest) is None for digest in digests)
+    ):
+        raise RecoveryError(
+            "persisted_evidence_invalid",
+            "committed Blob identities are not exact unique SHA-256 digests",
+        )
+    return digests
+
+
 def _load_persisted_backup_evidence(
     database: Path,
     *,
     closure_id: str,
     cas: EvidenceCAS,
+    cas_inventory_contract: str,
 ) -> _PersistedBackupEvidence:
-    """Derive the complete backup Evidence set from one SQLite snapshot."""
+    """Derive one semantic closure plus its contract-selected CAS inventory."""
+
+    if cas_inventory_contract not in {
+        _LEGACY_CLOSURE_CAS_INVENTORY,
+        _COMMITTED_BLOB_CAS_INVENTORY,
+    }:
+        raise RecoveryError(
+            "backup_manifest_invalid",
+            "backup CAS inventory contract is unsupported",
+        )
 
     connection = open_snapshot_connection(database)
     try:
@@ -2251,8 +2318,18 @@ def _load_persisted_backup_evidence(
             )
         ]
 
+        inventory_digests = (
+            tuple(closure.blob_sha256s)
+            if cas_inventory_contract == _LEGACY_CLOSURE_CAS_INVENTORY
+            else _committed_blob_digests(connection)
+        )
+        if not set(closure.blob_sha256s).issubset(inventory_digests):
+            raise RecoveryError(
+                "backup_blob_reference_schema_invalid",
+                "selected Evidence closure contains a Blob absent from durable references",
+            )
         blobs: dict[str, BlobRecord] = {}
-        for digest in closure.blob_sha256s:
+        for digest in inventory_digests:
             row = connection.execute("SELECT * FROM blob WHERE sha256 = ?", (digest,)).fetchone()
             if row is None:
                 raise RecoveryError("persisted_evidence_invalid", f"Blob row is absent: {digest}")
@@ -2280,11 +2357,14 @@ def _load_persisted_backup_evidence(
             except Exception as exc:
                 raise RecoveryError("persisted_evidence_invalid", f"invalid Blob row: {exc}") from exc
             if not record.ordinary_available:
-                raise RecoveryError("backup_evidence_unavailable", "closure Blob is not available")
+                raise RecoveryError(
+                    "backup_evidence_unavailable",
+                    "durably referenced Blob is not available",
+                )
             try:
                 cas.verify_record(record)
             except EvidenceStoreError as exc:
-                raise RecoveryError("backup_closure_invalid", str(exc)) from exc
+                raise RecoveryError("backup_cas_invalid", str(exc)) from exc
             blobs[digest] = record
             normalized_rows.append(_normalized_row("blob", row))
 
@@ -2447,7 +2527,7 @@ def _load_persisted_backup_evidence(
     try:
         verify_closure_manifest(
             closure,
-            blobs=blobs,
+            blobs={digest: blobs[digest] for digest in closure.blob_sha256s},
             cas=cas,
             deletion_directives=directives,
             tombstones=tombstones,
@@ -2465,6 +2545,7 @@ def _load_persisted_backup_evidence(
     return _PersistedBackupEvidence(
         closure=closure,
         blobs=blobs,
+        cas_inventory_contract=cas_inventory_contract,
         deletion_directives=directives,
         tombstones=tombstones,
         metadata_sha256=metadata_sha256,
@@ -3198,6 +3279,23 @@ def _deletion_fence_payload(
     }
 
 
+def _restorable_inventory(
+    inventory: Sequence[BlobRecord],
+    directives: Sequence[DeletionDirective],
+) -> tuple[BlobRecord, ...]:
+    """Project archival closure through the active retrieval/deletion fence."""
+
+    fenced_digests = {
+        digest
+        for directive in directives
+        if directive.lifecycle == "active"
+        for digest in directive.blob_sha256s
+    }
+    return tuple(
+        record for record in inventory if record.sha256 not in fenced_digests
+    )
+
+
 def _tree_digest(root: Path, relative_files: Iterable[str]) -> str:
     entries: list[dict[str, Any]] = []
     for relative in sorted(relative_files):
@@ -3261,9 +3359,8 @@ def _execute_restore_copy(
             if directive.lifecycle == "active"
             for digest in directive.blob_sha256s
         }
-        for record in inventory:
-            if record.sha256 in deleted_blobs:
-                raise RecoveryError("deletion_fence_violation", "restore source contains deleted blob")
+        restorable_inventory = _restorable_inventory(inventory, directives)
+        for record in restorable_inventory:
             relative = cas_relative_path(record.sha256)
             _copy_verified(
                 source_root / relative,
@@ -3287,7 +3384,7 @@ def _execute_restore_copy(
             deletion_fence_sha256=_digest(fence_raw),
             read_only_seal_sha256=read_only_seal_sha256,
             sqlite_integrity="passed",
-            evidence_count=len(inventory),
+            evidence_count=len(restorable_inventory),
             verified_at=_now(),
         )
     except Exception:
@@ -3331,7 +3428,7 @@ def _publish_bound_backup_stage(
     """Restore-test, seal, and publish the sole bound-backup representation."""
 
     closure = persisted.closure
-    inventory = tuple(persisted.blobs[digest] for digest in closure.blob_sha256s)
+    inventory = persisted.inventory
     restore_verification = _execute_restore_copy(
         source_root=stage,
         target_root=restore_test_root,
@@ -3353,6 +3450,7 @@ def _publish_bound_backup_stage(
         store=store_binding,
         canonical=canonical,
         closure=closure,
+        cas_inventory_contract=persisted.cas_inventory_contract,
         sqlite_relative_path="workspace.sqlite3",
         sqlite_sha256=sqlite_sha256,
         sqlite_length=sqlite_length,
@@ -3375,6 +3473,12 @@ def _publish_bound_backup_stage(
         }
     )
     _write_exclusive(stage / "manifest.json", canonical_json_bytes(manifest.to_payload()))
+    if fault_hook is not None:
+        fault_hook(
+            "after_manifest_write_before_protection",
+            stage,
+            manifest,
+        )
     _protect_closed_tree(stage, deny_delete=False)
     if fault_hook is not None:
         fault_hook("before_publish", stage, manifest)
@@ -3404,7 +3508,7 @@ def _acquire_rebackup_lease(
     try:
         with acquire_kernel_lease(
             lock_path,
-            format_name="research-workspace-rebackup-lock-v1",
+            format_name="research-workspace-rebackup-lock-v2",
             scope={
                 "backup_id": backup_id,
                 "source_manifest_sha256": source_manifest_sha256,
@@ -3421,9 +3525,6 @@ def _acquire_rebackup_lease(
         raise RecoveryError(code, str(exc)) from exc
 
 
-_REBACKUP_STAGE_RECEIPT = ".rebackup-stage.json"
-
-
 def _rebackup_stage_document(
     *,
     backup_id: str,
@@ -3431,7 +3532,7 @@ def _rebackup_stage_document(
     migration_result_sha256: str,
 ) -> dict[str, Any]:
     body = {
-        "format": "research-workspace-rebackup-stage-v1",
+        "format": "research-workspace-rebackup-stage-v2",
         "backup_id": backup_id,
         "source_manifest_sha256": source_manifest_sha256,
         "migration_result_sha256": migration_result_sha256,
@@ -3443,10 +3544,18 @@ def _rebackup_stage_path(
     paths: WorkspacePaths,
     *,
     stage_document: Mapping[str, Any],
+    owner_lease_id: str,
 ) -> Path:
     backup_id = str(stage_document["backup_id"])
     binding_sha256 = str(stage_document["binding_sha256"])
-    candidate = paths.backups / f".stage-{backup_id}-{binding_sha256[:32]}"
+    if not valid_kernel_lease_id(owner_lease_id):
+        raise RecoveryError(
+            "rebackup_stage_invalid",
+            "rebackup stage owner lease identity is invalid",
+        )
+    candidate = paths.backups / (
+        f".stage-{backup_id}-{binding_sha256[:32]}-{owner_lease_id}"
+    )
     if _is_reparse_point(candidate):
         raise RecoveryError(
             "rebackup_stage_invalid",
@@ -3464,56 +3573,95 @@ def _rebackup_stage_path(
     return resolved
 
 
+def _rebackup_stage_owner_lease_id(lease: HeldKernelLease) -> str:
+    """Keep one exact same-scope abandoned owner across repeated crashes."""
+
+    if (
+        lease.prior_abandoned
+        and lease.predecessor_scope_sha256 == lease.scope_sha256
+        and lease.predecessor_lease_id is not None
+    ):
+        return lease.predecessor_lease_id
+    return lease.lease_id
+
+
 def _existing_rebackup_stage(
     paths: WorkspacePaths,
     *,
     backup_id: str,
-    expected_stage: Path,
     stage_document: Mapping[str, Any],
     inventory: Sequence[BlobRecord],
-) -> str | None:
+    lease: HeldKernelLease,
+) -> tuple[Path, str | None]:
+    try:
+        lease.assert_held()
+    except KernelLeaseError as exc:
+        raise RecoveryError("rebackup_lock_unsafe", str(exc)) from exc
+    stage_owner_lease_id = _rebackup_stage_owner_lease_id(lease)
+    expected_stage = _rebackup_stage_path(
+        paths,
+        stage_document=stage_document,
+        owner_lease_id=stage_owner_lease_id,
+    )
     prefix = f".stage-{backup_id}-"
     candidates = tuple(
-        item
-        for item in paths.backups.iterdir()
-        if item.name.startswith(prefix)
+        sorted(
+            item
+            for item in paths.backups.iterdir()
+            if item.name.startswith(prefix)
+        )
     )
     if not candidates:
-        return None
-    if len(candidates) != 1 or candidates[0] != expected_stage:
+        return expected_stage, None
+    if len(candidates) != 1:
         raise RecoveryError(
             "rebackup_stage_collision",
             "foreign or multiple rebackup stages share the requested identity",
         )
+    candidate = candidates[0]
+    if _is_reparse_point(candidate) or not candidate.is_dir():
+        raise RecoveryError(
+            "rebackup_stage_invalid",
+            "rebackup stage candidate is not a plain owned directory",
+        )
+    _assert_plain_tree(candidate, code="rebackup_stage_invalid")
+    operation_prefix = (
+        f".stage-{backup_id}-{str(stage_document['binding_sha256'])[:32]}-"
+    )
+    owner_lease_id = (
+        candidate.name[len(operation_prefix) :]
+        if candidate.name.startswith(operation_prefix)
+        else ""
+    )
+    if not valid_kernel_lease_id(owner_lease_id):
+        raise RecoveryError(
+            "rebackup_stage_collision",
+            "rebackup stage has no exact lease-bound owner identity",
+        )
+    if candidate != expected_stage:
+        raise RecoveryError(
+            "rebackup_stage_collision",
+            "rebackup stage belongs to another operation owner",
+        )
+    if owner_lease_id != lease.lease_id:
+        if (
+            not lease.prior_abandoned
+            or lease.predecessor_lease_id != owner_lease_id
+            or lease.predecessor_scope_sha256 != lease.scope_sha256
+        ):
+            raise RecoveryError(
+                "rebackup_stage_collision",
+                "rebackup stage is not owned by the exact abandoned predecessor scope",
+            )
     if _is_reparse_point(expected_stage) or not expected_stage.is_dir():
         raise RecoveryError(
             "rebackup_stage_invalid",
             "rebackup stage is not a plain owned directory",
         )
     _assert_plain_tree(expected_stage, code="rebackup_stage_invalid")
-    receipt = expected_stage / _REBACKUP_STAGE_RECEIPT
     manifest = expected_stage / "manifest.json"
-    if receipt.exists():
-        if receipt.is_symlink() or not receipt.is_file():
-            raise RecoveryError(
-                "rebackup_stage_invalid",
-                "rebackup stage receipt is not a regular file",
-            )
-        try:
-            observed = loads_strict_json_bytes(receipt.read_bytes())
-        except (OSError, ValueError) as exc:
-            raise RecoveryError(
-                "rebackup_stage_invalid",
-                "rebackup stage receipt cannot be verified",
-            ) from exc
-        if observed != stage_document or manifest.exists():
-            raise RecoveryError(
-                "rebackup_stage_collision",
-                "rebackup stage receipt belongs to another stage state",
-            )
-        return "partial"
     if manifest.exists():
-        return "sealed"
+        return expected_stage, "manifested"
     actual_files = {
         item.relative_to(expected_stage).as_posix()
         for item in expected_stage.rglob("*")
@@ -3523,14 +3671,12 @@ def _existing_rebackup_stage(
         "workspace.sqlite3",
         *(record.logical_path for record in inventory),
     }
-    if not actual_files:
-        return "partial"
-    if actual_files != expected_files:
-        raise RecoveryError(
-            "rebackup_stage_collision",
-            "receipt-free rebackup stage is not one exact copied result tree",
-        )
-    return "copied"
+    if actual_files == expected_files:
+        return expected_stage, "copied"
+    # Exact current or stable same-scope abandoned ownership authorizes removal
+    # and recreation of any unmanifested partial tree, including a hard crash midway
+    # through copying.  Foreign and unowned trees were rejected above.
+    return expected_stage, "partial"
 
 
 def create_bound_backup(
@@ -3596,9 +3742,9 @@ def create_bound_backup(
             db_target,
             closure_id=closure_id,
             cas=cas,
+            cas_inventory_contract=_COMMITTED_BLOB_CAS_INVENTORY,
         )
-        closure = persisted.closure
-        inventory = tuple(persisted.blobs[digest] for digest in closure.blob_sha256s)
+        inventory = persisted.inventory
         store_binding = _store_binding(store, backup_report, db_target)
         for record in inventory:
             source = cas.path_for_digest(record.sha256)
@@ -3703,7 +3849,8 @@ def _require_migrated_backup_match(
     source_manifest = source_backup.manifest
     manifest = backup.manifest
     if (
-        manifest.store != binding
+        manifest.cas_inventory_contract != _COMMITTED_BLOB_CAS_INVENTORY
+        or manifest.store != binding
         or manifest.store.schema_version != migration_result.target_schema_version
         or manifest.store.project_id != source_manifest.store.project_id
         or manifest.store.root_identity != source_manifest.store.root_identity
@@ -3804,15 +3951,6 @@ def rebackup_verified_offline_migration(
         )
     authority_root = Path(authority_repo_root).resolve(strict=True)
     verify_live_canonical_binding(verified_source.manifest.canonical, authority_root)
-    stage_document = _rebackup_stage_document(
-        backup_id=backup_id,
-        source_manifest_sha256=verified_source.manifest.manifest_sha256,
-        migration_result_sha256=result_digest,
-    )
-    stage = _rebackup_stage_path(
-        paths,
-        stage_document=stage_document,
-    )
     with _acquire_rebackup_lease(
         paths,
         backup_id=backup_id,
@@ -3843,12 +3981,17 @@ def rebackup_verified_offline_migration(
                 plan=plan,
                 backup=verified_source,
             )
-            stage_state = _existing_rebackup_stage(
+            stage_document = _rebackup_stage_document(
+                backup_id=backup_id,
+                source_manifest_sha256=verified_source.manifest.manifest_sha256,
+                migration_result_sha256=result_digest,
+            )
+            stage, stage_state = _existing_rebackup_stage(
                 paths,
                 backup_id=backup_id,
-                expected_stage=stage,
                 stage_document=stage_document,
                 inventory=verified_source.manifest.evidence_inventory,
+                lease=rebackup_lease,
             )
             if final.exists() or final.is_symlink():
                 if stage_state is not None:
@@ -3866,58 +4009,66 @@ def rebackup_verified_offline_migration(
                     rebackup_lease=rebackup_lease,
                     authority_repo_root=authority_root,
                 )
-            if stage_state == "partial":
-                _remove_tree(stage, owned_parent=paths.backups)
-                stage_state = None
-            if stage_state == "sealed":
-                staged = _verify_backup_set_semantic(verify_backup_set(stage))
-                staged_binding = _verify_migrated_snapshot_semantics(
-                    source_backup=verified_source,
-                    migration_result=migration_result,
-                    migration_plan=plan,
-                    snapshot_root=stage,
-                    backup_id=backup_id,
-                    migration_lease=migration_lease,
-                    rebackup_lease=rebackup_lease,
-                )
-                _require_migrated_backup_match(
-                    backup=staged,
-                    binding=staged_binding,
-                    source_backup=verified_source,
-                    migration_result=migration_result,
-                )
-                verify_live_canonical_binding(staged.manifest.canonical, authority_root)
-                os.rename(stage, final)
-                _fsync_directory(paths.backups)
-                return _reconcile_existing_migrated_backup(
-                    final=final,
-                    backup_id=backup_id,
-                    source_backup=verified_source,
-                    migration_result=migration_result,
-                    migration_plan=plan,
-                    migration_lease=migration_lease,
-                    rebackup_lease=rebackup_lease,
-                    authority_repo_root=authority_root,
-                )
             restore_test_root = _contained(
                 paths.recovery,
                 paths.recovery
                 / f".restore-test-{backup_id}-{uuid.uuid4().hex}",
             )
-            if stage_state is None:
-                stage.mkdir(mode=0o700)
-                if fault_hook is not None:
-                    fault_hook("after_rebackup_stage_mkdir", stage, migration_result)
-                _write_exclusive(
-                    stage / _REBACKUP_STAGE_RECEIPT,
-                    canonical_json_bytes(stage_document),
-                    read_only=True,
-                )
-                _fsync_directory(stage)
-                _fsync_directory(paths.backups)
-                if fault_hook is not None:
-                    fault_hook("after_rebackup_stage_created", stage, migration_result)
+            manifested_stage_verified_locally = False
             try:
+                if stage_state == "partial":
+                    _remove_tree(stage, owned_parent=paths.backups)
+                    stage_state = None
+                if stage_state == "manifested":
+                    try:
+                        staged = _verify_backup_set_semantic(
+                            verify_backup_set(stage)
+                        )
+                    except RecoveryError:
+                        _remove_tree(stage, owned_parent=paths.backups)
+                        stage_state = None
+                    else:
+                        staged_binding = _verify_migrated_snapshot_semantics(
+                            source_backup=verified_source,
+                            migration_result=migration_result,
+                            migration_plan=plan,
+                            snapshot_root=stage,
+                            backup_id=backup_id,
+                            migration_lease=migration_lease,
+                            rebackup_lease=rebackup_lease,
+                        )
+                        _require_migrated_backup_match(
+                            backup=staged,
+                            binding=staged_binding,
+                            source_backup=verified_source,
+                            migration_result=migration_result,
+                        )
+                        manifested_stage_verified_locally = True
+                        verify_live_canonical_binding(
+                            staged.manifest.canonical,
+                            authority_root,
+                        )
+                        os.rename(stage, final)
+                        _fsync_directory(paths.backups)
+                        return _reconcile_existing_migrated_backup(
+                            final=final,
+                            backup_id=backup_id,
+                            source_backup=verified_source,
+                            migration_result=migration_result,
+                            migration_plan=plan,
+                            migration_lease=migration_lease,
+                            rebackup_lease=rebackup_lease,
+                            authority_repo_root=authority_root,
+                        )
+                if stage_state is None:
+                    stage.mkdir(mode=0o700)
+                    _fsync_directory(paths.backups)
+                    if fault_hook is not None:
+                        fault_hook(
+                            "after_rebackup_stage_mkdir",
+                            stage,
+                            migration_result,
+                        )
                 source_database_sha256, source_database_length = _sha256_file(
                     migration_result.database
                 )
@@ -3942,8 +4093,6 @@ def rebackup_verified_offline_migration(
                         )
                     if fault_hook is not None:
                         fault_hook("after_rebackup_copy", stage, migration_result)
-                    _make_owner_writable(stage / _REBACKUP_STAGE_RECEIPT)
-                    (stage / _REBACKUP_STAGE_RECEIPT).unlink()
                     _fsync_directory(stage)
                     if fault_hook is not None:
                         fault_hook("after_rebackup_copy_bound", stage, migration_result)
@@ -3971,12 +4120,12 @@ def rebackup_verified_offline_migration(
                     stage / "workspace.sqlite3",
                     closure_id=verified_source.manifest.closure.closure_id,
                     cas=stage_cas,
+                    cas_inventory_contract=_COMMITTED_BLOB_CAS_INVENTORY,
                 )
                 source_manifest = verified_source.manifest
                 if (
                     persisted.closure != source_manifest.closure
-                    or tuple(persisted.blobs[digest] for digest in persisted.closure.blob_sha256s)
-                    != source_manifest.evidence_inventory
+                    or persisted.inventory != source_manifest.evidence_inventory
                     or persisted.deletion_directives
                     != source_manifest.deletion_directives
                     or persisted.tombstones != source_manifest.tombstones
@@ -4009,11 +4158,12 @@ def rebackup_verified_offline_migration(
                     fault_hook=fault_hook,
                 )
             except Exception:
-                _remove_tree(
-                    stage,
-                    owned_parent=paths.backups,
-                    ignore_errors=True,
-                )
+                if not manifested_stage_verified_locally:
+                    _remove_tree(
+                        stage,
+                        owned_parent=paths.backups,
+                        ignore_errors=True,
+                    )
                 _remove_tree(
                     restore_test_root,
                     owned_parent=paths.recovery,
@@ -4122,28 +4272,35 @@ def _blob_from_payload(payload: Mapping[str, Any]) -> BlobRecord:
 
 
 def _manifest_from_payload(payload: Mapping[str, Any]) -> BackupManifest:
+    inventory_contract = payload.get(
+        "cas_inventory_contract",
+        _LEGACY_CLOSURE_CAS_INVENTORY,
+    )
+    expected_manifest_keys = {
+        "backup_id",
+        "created_at",
+        "store",
+        "canonical",
+        "closure",
+        "sqlite_relative_path",
+        "sqlite_sha256",
+        "sqlite_length",
+        "evidence_inventory",
+        "evidence_root_sha256",
+        "evidence_metadata_sha256",
+        "deletion_directives",
+        "tombstones",
+        "integrity_result",
+        "restore_test",
+        "complete",
+        "canonical_effect",
+        "manifest_sha256",
+    }
+    if "cas_inventory_contract" in payload:
+        expected_manifest_keys.add("cas_inventory_contract")
     _expect_keys(
         payload,
-        {
-            "backup_id",
-            "created_at",
-            "store",
-            "canonical",
-            "closure",
-            "sqlite_relative_path",
-            "sqlite_sha256",
-            "sqlite_length",
-            "evidence_inventory",
-            "evidence_root_sha256",
-            "evidence_metadata_sha256",
-            "deletion_directives",
-            "tombstones",
-            "integrity_result",
-            "restore_test",
-            "complete",
-            "canonical_effect",
-            "manifest_sha256",
-        },
+        expected_manifest_keys,
         "backup manifest",
     )
     store_payload = payload["store"]
@@ -4266,6 +4423,7 @@ def _manifest_from_payload(payload: Mapping[str, Any]) -> BackupManifest:
         ),
         canonical=CanonicalBinding(**canonical_payload),
         closure=_closure_from_payload(closure_payload),
+        cas_inventory_contract=inventory_contract,
         sqlite_relative_path=payload["sqlite_relative_path"],
         sqlite_sha256=payload["sqlite_sha256"],
         sqlite_length=payload["sqlite_length"],
@@ -4336,6 +4494,10 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
     expected_fence_raw = canonical_json_bytes(
         _deletion_fence_payload(manifest.deletion_directives, manifest.tombstones)
     )
+    restorable_inventory = _restorable_inventory(
+        manifest.evidence_inventory,
+        manifest.deletion_directives,
+    )
     expected_restore_entries = [
         {
             "path": "workspace.sqlite3",
@@ -4353,7 +4515,7 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
                 "sha256": item.sha256,
                 "length": item.length,
             }
-            for item in manifest.evidence_inventory
+            for item in restorable_inventory
         ),
     ]
     expected_restore_root = _digest(
@@ -4370,7 +4532,7 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
                     [
                         "workspace.sqlite3",
                         "deletion_fence.json",
-                        *(item.logical_path for item in manifest.evidence_inventory),
+                        *(item.logical_path for item in restorable_inventory),
                     ]
                 ),
                 "protected_root_sha256": expected_restore_root,
@@ -4381,7 +4543,7 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
         )
     )
     if (
-        restore.evidence_count != len(manifest.evidence_inventory)
+        restore.evidence_count != len(restorable_inventory)
         or restore.deletion_fence_sha256 != _digest(expected_fence_raw)
         or restore.restored_root_sha256 != expected_restore_root
         or restore.read_only_seal_sha256 != expected_read_only_seal
@@ -4398,6 +4560,7 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
         db_path,
         closure_id=manifest.closure.closure_id,
         cas=backup_cas,
+        cas_inventory_contract=manifest.cas_inventory_contract,
     )
     if (
         persisted.closure != manifest.closure
@@ -4413,7 +4576,10 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
     try:
         verify_closure_manifest(
             manifest.closure,
-            blobs=blobs,
+            blobs={
+                digest: blobs[digest]
+                for digest in manifest.closure.blob_sha256s
+            },
             cas=backup_cas,
             deletion_directives=manifest.deletion_directives,
             tombstones=manifest.tombstones,
@@ -4426,7 +4592,7 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
         try:
             backup_cas.verify_record(record)
         except EvidenceStoreError as exc:
-            raise RecoveryError("backup_closure_invalid", str(exc)) from exc
+            raise RecoveryError("backup_cas_invalid", str(exc)) from exc
         if stat.S_IMODE(blob_path.stat().st_mode) & stat.S_IWUSR:
             raise RecoveryError("backup_evidence_mutable", "backup CAS object is owner-writable")
         expected_files.add(blob_path.resolve())
@@ -4586,11 +4752,15 @@ def _issue_verified_backup_integrity_authority(
             snapshot_cas = EvidenceCAS(WorkspacePaths.from_root(cas_root))
             for record in verified.manifest.evidence_inventory:
                 snapshot_cas.verify_record(record)
+            closure_blob_digests = set(
+                verified.manifest.closure.blob_sha256s
+            )
             verify_closure_manifest(
                 verified.manifest.closure,
                 blobs={
                     item.sha256: item
                     for item in verified.manifest.evidence_inventory
+                    if item.sha256 in closure_blob_digests
                 },
                 cas=snapshot_cas,
                 deletion_directives=verified.manifest.deletion_directives,
@@ -4951,8 +5121,12 @@ def verify_restored_workspace(restored: RestoredWorkspace) -> None:
     ):
         raise RecoveryError("restore_path_invalid", "restore is outside WorkspacePaths.recovery")
     _assert_plain_tree(restored_root, code="restored_workspace_corrupt")
+    restorable_inventory = _restorable_inventory(
+        manifest.evidence_inventory,
+        manifest.deletion_directives,
+    )
     protected_files = {"workspace.sqlite3", "deletion_fence.json"}
-    protected_files.update(item.logical_path for item in manifest.evidence_inventory)
+    protected_files.update(item.logical_path for item in restorable_inventory)
     expected_files = {*protected_files, "read_only_seal.json"}
     actual_files: set[str] = set()
     for path in restored.root.rglob("*"):
@@ -4972,7 +5146,7 @@ def verify_restored_workspace(restored: RestoredWorkspace) -> None:
     if (restored_root / "deletion_fence.json").read_bytes() != fence_raw:
         raise RecoveryError("deletion_fence_violation", "deletion fence changed")
     restore_cas = EvidenceCAS(WorkspacePaths.from_root(restored_root))
-    for record in manifest.evidence_inventory:
+    for record in restorable_inventory:
         try:
             restore_cas.verify_record(record)
         except EvidenceStoreError as exc:

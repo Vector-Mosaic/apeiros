@@ -217,7 +217,7 @@ class _RecoveryBackupIntegrityScope:
         if (
             any(type(item) is not BlobRecord for item in self.inventory)
             or inventory_digests != tuple(sorted(set(inventory_digests)))
-            or set(inventory_digests) != set(self.closure.blob_sha256s)
+            or not set(self.closure.blob_sha256s).issubset(inventory_digests)
             or re.fullmatch(r"[0-9a-f]{64}", self.source_backup_manifest_sha256)
             is None
             or (
@@ -14476,7 +14476,8 @@ def _verify_historical_schema6_snapshot(
             "historical schema6 integrity requires a transaction-free snapshot"
         )
     attached = tuple(connection.execute("PRAGMA database_list"))
-    if len(attached) != 1 or str(attached[0][1]) != "main":
+    attached_names = tuple(str(row[1]) for row in attached)
+    if attached_names not in {("main",), ("main", "temp")}:
         raise WorkspaceSchemaError(
             "historical schema6 integrity forbids attached databases"
         )
@@ -14549,9 +14550,9 @@ def _verify_historical_schema7_snapshot(
         )
     attached = tuple(connection.execute("PRAGMA database_list"))
     profile = connection_profile(connection)
+    attached_names = tuple(str(row[1]) for row in attached)
     if (
-        len(attached) != 1
-        or str(attached[0][1]) != "main"
+        attached_names not in {("main",), ("main", "temp")}
         or int(
             connection.execute("SELECT COUNT(*) FROM sqlite_temp_master").fetchone()[0]
         )
@@ -26098,8 +26099,9 @@ class WorkspaceStore:
             if (
                 inventory_digests
                 != tuple(sorted(set(inventory_digests)))
-                or set(inventory_digests)
-                != set(_backup_scope_override.closure.blob_sha256s)
+                or not set(
+                    _backup_scope_override.closure.blob_sha256s
+                ).issubset(inventory_digests)
                 or _backup_scope_override.database
                 == self.paths.database.resolve(strict=False)
                 or _backup_scope_override.cas_root

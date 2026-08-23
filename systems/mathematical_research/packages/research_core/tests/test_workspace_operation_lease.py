@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sys
 import tempfile
 import unittest
@@ -83,9 +84,88 @@ class WorkspaceOperationLeaseTests(unittest.TestCase):
                 scope={"project_id": "riemann_hypothesis"},
             ) as lease:
                 self.assertTrue(lease.prior_abandoned)
+                self.assertIsNone(lease.predecessor_lease_id)
+                self.assertIsNone(lease.predecessor_scope_sha256)
                 lease.assert_held()
             current = json.loads(lock_path.read_text(encoding="utf-8"))
-            self.assertEqual(current["predecessor_lease_id"], "lease-dead-process")
+            self.assertIsNone(current["predecessor_lease_id"])
+
+    def test_exact_abandoned_predecessor_exposes_identity_and_same_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory).resolve() / "operation.lock"
+            scope = {"project_id": "riemann_hypothesis", "actor": "test"}
+            predecessor_lease_id = "lease-" + "a" * 32
+            lock_path.write_text(
+                json.dumps(
+                    {
+                        "format": "test-kernel-lease-v1",
+                        **scope,
+                        "lease_id": predecessor_lease_id,
+                        "acquired_at": "2026-08-23T00:00:00.000000Z",
+                        "released_at": None,
+                        "lifecycle": "held",
+                        "predecessor_lease_id": None,
+                        "predecessor_abandoned": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with acquire_kernel_lease(
+                lock_path,
+                format_name="test-kernel-lease-v1",
+                scope=scope,
+            ) as lease:
+                self.assertTrue(lease.prior_abandoned)
+                self.assertEqual(
+                    lease.predecessor_lease_id,
+                    predecessor_lease_id,
+                )
+                self.assertEqual(
+                    lease.predecessor_scope_sha256,
+                    hashlib.sha256(
+                        json.dumps(
+                            scope,
+                            ensure_ascii=False,
+                            allow_nan=False,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                    ).hexdigest(),
+                )
+                self.assertEqual(
+                    lease.predecessor_scope_sha256,
+                    lease.scope_sha256,
+                )
+
+    def test_abandoned_predecessor_with_different_scope_is_not_adoptable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory).resolve() / "operation.lock"
+            predecessor_lease_id = "lease-" + "b" * 32
+            lock_path.write_text(
+                json.dumps(
+                    {
+                        "format": "test-kernel-lease-v1",
+                        "project_id": "another_project",
+                        "lease_id": predecessor_lease_id,
+                        "acquired_at": "2026-08-23T00:00:00.000000Z",
+                        "released_at": None,
+                        "lifecycle": "held",
+                        "predecessor_lease_id": None,
+                        "predecessor_abandoned": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with acquire_kernel_lease(
+                lock_path,
+                format_name="test-kernel-lease-v1",
+                scope={"project_id": "riemann_hypothesis"},
+            ) as lease:
+                self.assertTrue(lease.prior_abandoned)
+                self.assertIsNone(lease.predecessor_lease_id)
+                self.assertIsNone(lease.predecessor_scope_sha256)
 
     def test_relative_missing_parent_and_symlink_paths_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

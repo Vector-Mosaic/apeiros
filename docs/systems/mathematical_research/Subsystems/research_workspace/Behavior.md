@@ -162,9 +162,17 @@ distinct.
 
 Restart reconstructs Mission, Session, Attempt, Evidence, and control state
 from durable records. It never infers success from process exit or silence.
-Backup and restore bind database, Evidence closure, exact source, canonical
-authority vector, schema/migration history, and reconciliation state. Restore
-is side-by-side and read-only before explicit takeover.
+Every new backup binds the copied database and every CAS object represented by
+a committed Blob row in that SQLite snapshot; the selected Evidence closure
+remains semantic metadata, not the backup inventory boundary. A physical CAS
+file with no committed Blob metadata is a true orphan and is excluded.
+Rebackup may reuse or remove a partial stage only when its directory retains
+the stable operation owner carried through an exact same-scope abandoned lease
+chain, including repeated crashes before recovery begins. Foreign, unowned, or
+mismatched stages fail closed. Restore also binds exact
+source, canonical authority vector, schema/migration history, and
+reconciliation state and remains side-by-side and read-only before explicit
+takeover.
 
 Obsolete parallel data is migrated only when a real retained consumer is
 proved. Otherwise it is deleted with its schema, code, tests, targets,

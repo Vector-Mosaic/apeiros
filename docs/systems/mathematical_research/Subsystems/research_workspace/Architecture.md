@@ -1092,12 +1092,15 @@ most semantic categories hardcoded empty. Continuity alternates through an
 Evidence-backed checkpoint bundle with closure, whole-root preconditions, and
 record seals; reconstruction finds Branches through Strategy and much Context
 or Evidence through checkpoint citations rather than enumerating every direct
-owner head and complete post-cut interval. Backup currently follows one
-persisted Evidence closure rather than every CAS object durably referenced by
-the Workspace. Those facts remain current implementation truth; this target
-promotion changes no code, schema payload, remote root, service, Mission, or
-mathematics and does not make the detailed owner model or lossless continuity
-live.
+owner head and complete post-cut interval. Backup now follows every committed
+Blob row in the copied SQLite snapshot, including future factual capture bytes,
+while excluding physical CAS files with no committed Blob metadata. Rebackup
+stages now bind a stable operation-owner in their directory identity and permit
+recovery only through an exact same-scope abandoned lease chain, including
+repeated crashes before stage inspection. The remaining
+facts above stay current implementation truth; this implemented backup repair
+changes no schema payload, remote root, service, Mission, or mathematics and does not make
+the detailed owner model or lossless continuity live.
 
 The retained live identity is `mission.example.rh.fixture6`, and exact release
 `0000000000000000000000000000000000000000` is the lean implementation

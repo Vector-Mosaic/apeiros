@@ -6,6 +6,7 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -55,10 +56,19 @@ from research_core.workspace_recovery import (  # noqa: E402
     RecoveryLifecycle,
     TakeoverPermit,
     WriterFenceProof,
+    _LEGACY_CLOSURE_CAS_INVENTORY,
+    _COMMITTED_BLOB_CAS_INVENTORY,
+    _acquire_rebackup_lease,
     _canonical_binding_from_metadata,
     _derive_external_reconciliation,
+    _execute_restore_copy,
+    _existing_rebackup_stage,
     _issue_verified_backup_integrity_authority,
+    _load_persisted_backup_evidence,
     _protect_closed_tree,
+    _rebackup_stage_document,
+    _rebackup_stage_path,
+    _restore_test_record,
     _remove_tree,
     _remove_windows_write_deny,
     _sqlite_integrity,
@@ -98,8 +108,6 @@ def digest(value: bytes | str) -> str:
 
 def structured_digest(payload) -> str:
     return digest(canonical_json_bytes(payload))
-
-
 
 
 def build_valid_closure(
@@ -272,6 +280,203 @@ class SQLiteIntegrityConnectionTests(unittest.TestCase):
             uri=True,
             timeout=0,
         )
+
+class RebackupStageOwnershipTests(unittest.TestCase):
+    backup_id = "crash-owned-rebackup"
+    source_manifest_sha256 = "a" * 64
+    migration_result_sha256 = "b" * 64
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(
+            prefix="codex-rh-rebackup-stage-tests-"
+        )
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.paths = WorkspacePaths.from_root(self.root / "workspace")
+        self.paths.backups.mkdir(parents=True)
+        self.paths.recovery.mkdir(parents=True)
+        self.addCleanup(
+            _remove_tree,
+            self.paths.root,
+            owned_parent=self.root,
+            ignore_errors=True,
+        )
+
+    def stage_document(self) -> dict:
+        return _rebackup_stage_document(
+            backup_id=self.backup_id,
+            source_manifest_sha256=self.source_manifest_sha256,
+            migration_result_sha256=self.migration_result_sha256,
+        )
+
+    def crash_stage_owner(
+        self,
+        *,
+        source_manifest_sha256: str,
+        create_stage: bool = True,
+    ) -> None:
+        script = r"""
+import os
+import sys
+from pathlib import Path
+
+package_root = Path(sys.argv[1]).resolve()
+if str(package_root) not in sys.path:
+    sys.path.insert(0, str(package_root))
+
+from research_core.workspace_paths import WorkspacePaths
+from research_core.workspace_recovery import (
+    _acquire_rebackup_lease,
+    _fsync_directory,
+    _rebackup_stage_document,
+    _rebackup_stage_path,
+)
+
+paths = WorkspacePaths.from_root(Path(sys.argv[2]).resolve())
+backup_id, source_digest, result_digest = sys.argv[3:6]
+create_stage = sys.argv[6] == "1"
+document = _rebackup_stage_document(
+    backup_id=backup_id,
+    source_manifest_sha256=source_digest,
+    migration_result_sha256=result_digest,
+)
+with _acquire_rebackup_lease(
+    paths,
+    backup_id=backup_id,
+    source_manifest_sha256=source_digest,
+    migration_result_sha256=result_digest,
+) as lease:
+    if create_stage:
+        stage = _rebackup_stage_path(
+            paths,
+            stage_document=document,
+            owner_lease_id=lease.lease_id,
+        )
+        stage.mkdir(mode=0o700)
+        _fsync_directory(paths.backups)
+    os._exit(86)
+"""
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(PACKAGE_ROOT),
+                str(self.paths.root),
+                self.backup_id,
+                source_manifest_sha256,
+                self.migration_result_sha256,
+                "1" if create_stage else "0",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            completed.returncode,
+            86,
+            f"hard-crash fixture failed: stdout={completed.stdout!r} "
+            f"stderr={completed.stderr!r}",
+        )
+
+    def test_exact_abandoned_owner_survives_repeated_pre_adoption_crashes(
+        self,
+    ) -> None:
+        self.crash_stage_owner(
+            source_manifest_sha256=self.source_manifest_sha256
+        )
+        predecessor_stage = next(
+            self.paths.backups.glob(f".stage-{self.backup_id}-*")
+        )
+        document = self.stage_document()
+        operation_prefix = (
+            f".stage-{self.backup_id}-{document['binding_sha256'][:32]}-"
+        )
+        predecessor_owner = predecessor_stage.name.removeprefix(operation_prefix)
+        self.crash_stage_owner(
+            source_manifest_sha256=self.source_manifest_sha256,
+            create_stage=False,
+        )
+
+        with _acquire_rebackup_lease(
+            self.paths,
+            backup_id=self.backup_id,
+            source_manifest_sha256=self.source_manifest_sha256,
+            migration_result_sha256=self.migration_result_sha256,
+        ) as lease:
+            self.assertTrue(lease.prior_abandoned)
+            self.assertEqual(lease.predecessor_lease_id, predecessor_owner)
+            self.assertEqual(lease.predecessor_scope_sha256, lease.scope_sha256)
+            adopted, state = _existing_rebackup_stage(
+                self.paths,
+                backup_id=self.backup_id,
+                stage_document=document,
+                inventory=(),
+                lease=lease,
+            )
+            self.assertEqual(state, "partial")
+            self.assertEqual(adopted, predecessor_stage)
+            self.assertTrue(adopted.is_dir())
+
+    def test_unowned_foreign_and_different_scope_stages_fail_closed(self) -> None:
+        document = self.stage_document()
+        operation_prefix = (
+            f".stage-{self.backup_id}-{document['binding_sha256'][:32]}"
+        )
+        candidates = (
+            self.paths.backups / operation_prefix,
+            _rebackup_stage_path(
+                self.paths,
+                stage_document=document,
+                owner_lease_id="lease-" + "f" * 32,
+            ),
+        )
+        for candidate in candidates:
+            with self.subTest(stage=candidate.name):
+                candidate.mkdir()
+                with _acquire_rebackup_lease(
+                    self.paths,
+                    backup_id=self.backup_id,
+                    source_manifest_sha256=self.source_manifest_sha256,
+                    migration_result_sha256=self.migration_result_sha256,
+                ) as lease:
+                    with self.assertRaises(RecoveryError) as captured:
+                        _existing_rebackup_stage(
+                            self.paths,
+                            backup_id=self.backup_id,
+                            stage_document=document,
+                            inventory=(),
+                            lease=lease,
+                        )
+                    self.assertEqual(
+                        captured.exception.code,
+                        "rebackup_stage_collision",
+                    )
+                    self.assertTrue(candidate.exists())
+                _remove_tree(candidate, owned_parent=self.paths.backups)
+
+        self.crash_stage_owner(source_manifest_sha256="c" * 64)
+        mismatched = next(
+            self.paths.backups.glob(f".stage-{self.backup_id}-*")
+        )
+        with _acquire_rebackup_lease(
+            self.paths,
+            backup_id=self.backup_id,
+            source_manifest_sha256=self.source_manifest_sha256,
+            migration_result_sha256=self.migration_result_sha256,
+        ) as lease:
+            self.assertTrue(lease.prior_abandoned)
+            self.assertIsNone(lease.predecessor_scope_sha256)
+            with self.assertRaises(RecoveryError) as captured:
+                _existing_rebackup_stage(
+                    self.paths,
+                    backup_id=self.backup_id,
+                    stage_document=document,
+                    inventory=(),
+                    lease=lease,
+                )
+            self.assertEqual(captured.exception.code, "rebackup_stage_collision")
+            self.assertTrue(mismatched.exists())
 
 
 class WorkspaceRecoveryTests(unittest.TestCase):
@@ -916,6 +1121,25 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.assertEqual(verified.manifest.store.operating_mode, "inactive_foundation")
         self.assertEqual(verified.manifest.store.root_digest_version, 1)
 
+    def test_manifest_written_tree_is_not_publishable_until_protected(self) -> None:
+        backup = self.create_backup("physical-seal")
+        expected_manifest = backup.manifest.manifest_sha256
+        self.unlock_fixture_tree(backup.path)
+
+        with self.assertRaises(RecoveryError) as unsealed:
+            verify_backup_set(backup.path)
+        self.assertEqual(
+            unsealed.exception.code,
+            "restore_not_physically_read_only",
+        )
+
+        _remove_windows_write_deny(backup.path, recursive=True)
+        _protect_closed_tree(backup.path, deny_delete=False)
+        self.assertEqual(
+            verify_backup_set(backup.path).manifest.manifest_sha256,
+            expected_manifest,
+        )
+
     def test_historical_mode_binding_is_version_gated_and_never_infers_card11(self) -> None:
         self.assertEqual(
             _store_mode_binding_from_metadata({}, schema_version=2),
@@ -1104,8 +1328,14 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(
             tuple(item.sha256 for item in manifest.evidence_inventory),
-            self.closure.blob_sha256s,
+            tuple(sorted((self.blob.sha256, self.retired_blob.sha256))),
         )
+        self.assertEqual(
+            manifest.cas_inventory_contract,
+            _COMMITTED_BLOB_CAS_INVENTORY,
+        )
+        self.assertEqual(manifest.closure.blob_sha256s, (self.blob.sha256,))
+        self.assertTrue((backup.path / self.retired_blob.logical_path).is_file())
         self.assertEqual(manifest.restore_test.status, "passed")
         self.assertEqual(manifest.restore_test.sqlite_integrity, "passed")
         self.assertRegex(manifest.restore_test.receipt_sha256, r"^[0-9a-f]{64}$")
@@ -1167,6 +1397,74 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             captured.exception.code,
             "backup_integrity_authority_stale",
         )
+
+    def test_existing_legacy_closure_inventory_remains_readable_only(self) -> None:
+        backup = self.create_backup("legacy-readback")
+        self.unlock_fixture_tree(backup.path)
+        retired_path = backup.path / self.retired_blob.logical_path
+        os.chmod(
+            retired_path,
+            stat.S_IREAD | stat.S_IWRITE if os.name == "nt" else 0o600,
+        )
+        retired_path.unlink()
+
+        payload = json.loads(
+            (backup.path / "manifest.json").read_text(encoding="utf-8")
+        )
+        payload.pop("cas_inventory_contract")
+        payload["evidence_inventory"] = [
+            item
+            for item in payload["evidence_inventory"]
+            if item["sha256"] in self.closure.blob_sha256s
+        ]
+        payload["evidence_root_sha256"] = digest(
+            canonical_json_bytes(payload["evidence_inventory"])
+        )
+        legacy_persisted = _load_persisted_backup_evidence(
+            backup.path / "workspace.sqlite3",
+            closure_id=self.closure.closure_id,
+            cas=EvidenceCAS(WorkspacePaths.from_root(backup.path)),
+            cas_inventory_contract=_LEGACY_CLOSURE_CAS_INVENTORY,
+        )
+        payload["evidence_metadata_sha256"] = legacy_persisted.metadata_sha256
+        restore_root = self.paths.recovery / ".legacy-readback-restore"
+        verification = _execute_restore_copy(
+            source_root=backup.path,
+            target_root=restore_root,
+            owned_parent=self.paths.recovery,
+            sqlite_sha256=backup.manifest.sqlite_sha256,
+            sqlite_length=backup.manifest.sqlite_length,
+            inventory=(self.blob,),
+            directives=backup.manifest.deletion_directives,
+            tombstones=backup.manifest.tombstones,
+        )
+        payload["restore_test"] = _restore_test_record(verification).to_payload()
+        _remove_tree(restore_root, owned_parent=self.paths.recovery)
+        body = {
+            key: value
+            for key, value in payload.items()
+            if key != "manifest_sha256"
+        }
+        payload["manifest_sha256"] = digest(canonical_json_bytes(body))
+        manifest_path = backup.path / "manifest.json"
+        os.chmod(
+            manifest_path,
+            stat.S_IREAD | stat.S_IWRITE if os.name == "nt" else 0o600,
+        )
+        manifest_path.write_bytes(canonical_json_bytes(payload))
+        _protect_closed_tree(backup.path, deny_delete=False)
+
+        verified = verify_backup_set(backup.path)
+
+        self.assertEqual(
+            verified.manifest.cas_inventory_contract,
+            _LEGACY_CLOSURE_CAS_INVENTORY,
+        )
+        self.assertEqual(
+            tuple(item.sha256 for item in verified.manifest.evidence_inventory),
+            self.closure.blob_sha256s,
+        )
+        self.assertNotIn("cas_inventory_contract", verified.manifest.body_payload())
 
     def test_canonical_binding_separates_backup_commit_from_live_authority_origin(self) -> None:
         source_commit, _archive_bound = resolve_verified_test_source_commit(REPO_ROOT)
@@ -1344,7 +1642,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             self.assertIsNone(backup.manifest.store.current_writer_epoch)
             self.assertEqual(
                 tuple(item.sha256 for item in backup.manifest.evidence_inventory),
-                self.closure.blob_sha256s,
+                tuple(sorted((self.blob.sha256, self.retired_blob.sha256))),
             )
             self.assertNotIn(
                 unreferenced[0].sha256,
@@ -1648,7 +1946,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                     closure_id=self.closure.closure_id,
                     fault_hook=hook,
                 )
-            self.assertEqual(captured.exception.code, "backup_closure_invalid")
+            self.assertEqual(captured.exception.code, "backup_cas_invalid")
         finally:
             if held.exists():
                 held.rename(source)
@@ -1716,6 +2014,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
 
     def test_restore_reapplies_deletion_fence_without_deleting_source_bytes(self) -> None:
         backup = self.create_backup()
+        self.assertTrue((backup.path / self.retired_blob.logical_path).is_file())
         restored = prepare_side_by_side_restore(
             backup=backup,
             authority_repo_root=REPO_ROOT,
@@ -1743,6 +2042,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.assertEqual(fence["tombstones"][0]["tombstone_id"], "tombstone.1")
         self.assertFalse(fence["automatic_byte_deletion"])
         self.assertFalse((restored.root / self.retired_blob.logical_path).exists())
+        self.assertEqual(restored.verification.evidence_count, 1)
         self.assertTrue(self.cas.path_for_digest(self.retired_blob.sha256).exists())
         self.assertEqual(self.canonical_path.read_bytes(), self.canonical_bytes)
 
@@ -1769,7 +2069,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         blob_path.unlink()
         with self.assertRaises(RecoveryError) as captured:
             verify_backup_set(missing_blob.path)
-        self.assertEqual(captured.exception.code, "backup_closure_invalid")
+        self.assertEqual(captured.exception.code, "backup_cas_invalid")
 
         unsafe = self.create_backup("unsafe-path")
         def mutate(value):

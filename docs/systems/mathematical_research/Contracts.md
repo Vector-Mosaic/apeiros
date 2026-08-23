@@ -132,10 +132,17 @@ reads, caller-created handles, missing closure, and missing, changed, corrupt,
 deleted, or quarantined blobs fail closed. Deduplication never merges
 provenance or independence.
 
-Backup and recovery bind the database, Evidence closure, canonical authority
-vector, schema/migration history, exact source, and external reconciliation
-state. Restore is side-by-side and read-only until an explicit takeover. It
-never auto-resumes a Mission or launches an Attempt.
+Backup and recovery bind the database, every CAS object represented by a
+committed Blob row in the copied SQLite snapshot, the selected Evidence
+closure as semantic metadata, the canonical authority vector,
+schema/migration history, exact source, and external reconciliation state. New
+writers emit only the complete-Blob inventory contract. Existing closure-only
+manifests remain verifier-readable but are never newly written. A rebackup
+stage keeps one stable operation-owner identity across repeated crashes and is
+recoverable only through an exact same-scope abandoned lease chain.
+Restore is
+side-by-side and read-only until an explicit takeover and never auto-resumes a
+Mission or launches an Attempt.
 
 ### Mission authority contract
 
