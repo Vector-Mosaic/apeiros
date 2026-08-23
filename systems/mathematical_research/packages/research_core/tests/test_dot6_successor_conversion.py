@@ -1,0 +1,332 @@
+from __future__ import annotations
+
+import ast
+import hashlib
+import importlib
+import inspect
+import os
+import sqlite3
+import sys
+import time
+import unittest
+from dataclasses import fields, replace
+from pathlib import Path
+from unittest import mock
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
+
+import research_core.dot6_successor_conversion as conversion_module  # noqa: E402
+
+
+SOURCE_RELEASE = "a" * 40
+TARGET_RELEASE = "b" * 40
+
+
+def _digest(label: str) -> str:
+    return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def _payload_digest(payload: object) -> str:
+    return hashlib.sha256(conversion_module.canonical_json_bytes(payload)).hexdigest()
+
+
+def _ref(kind: str, object_id: str, revision: int) -> conversion_module.OwnerRevisionRef:
+    return conversion_module.OwnerRevisionRef(
+        kind,
+        object_id,
+        revision,
+        _digest(f"{kind}:{object_id}:{revision}"),
+    )
+
+
+def _mission_payload() -> dict[str, object]:
+    return {
+        "mission_id": conversion_module.DOT6_MISSION_ID,
+        "revision": 3,
+        "project_id": conversion_module.DOT6_PROJECT_ID,
+        "objective": "Resolve the Riemann Hypothesis under the accepted proof standard.",
+        "closeout_conditions": ["admitted proof", "admitted disproof"],
+        "coordination_mode": "bounded_autonomous_control",
+        "authority_source_ref": "authority.rh.6",
+        "filesystem_policy": {"protected_credentials": "denied"},
+        "network_policy": {"public_internet": "credential_isolated"},
+        "strategy_ids": [conversion_module.DOT6_OBSOLETE_STRATEGY_ID],
+    }
+
+
+def _source(*, reverse: bool = False) -> conversion_module.SuccessorSourceState:
+    mission_payload = _mission_payload()
+    refs = [
+        conversion_module.OwnerRevisionRef(
+            "mission",
+            conversion_module.DOT6_MISSION_ID,
+            3,
+            _payload_digest(mission_payload),
+        ),
+        _ref("branch", conversion_module.DOT6_OBSOLETE_BRANCH_ID, 2),
+        _ref("branch", "branch.substantive.retained", 1),
+        _ref("strategy", conversion_module.DOT6_OBSOLETE_STRATEGY_ID, 4),
+        _ref("context", "context.retained.1", 1),
+        _ref("session", "session.retained.1", 1),
+        _ref("candidate", "candidate.retained.1", 2),
+        _ref("evidence", "evidence.retained.1", 3),
+    ]
+    return conversion_module.SuccessorSourceState(
+        source_contract=conversion_module.DOT6_SOURCE_CONTRACT,
+        source_release=SOURCE_RELEASE,
+        project_id=conversion_module.DOT6_PROJECT_ID,
+        mission_id=conversion_module.DOT6_MISSION_ID,
+        source_root_digest=_digest("source-root"),
+        owner_heads=tuple(reversed(refs)) if reverse else tuple(refs),
+        occupied_strategy_ids=(conversion_module.DOT6_OBSOLETE_STRATEGY_ID,),
+        mission_payload=mission_payload,
+    )
+
+
+def _target(
+    source: conversion_module.SuccessorSourceState,
+) -> conversion_module.SuccessorTargetSpec:
+    heads = {item.identity: item for item in source.owner_heads}
+    return conversion_module.SuccessorTargetSpec(
+        target_release=TARGET_RELEASE,
+        expected_source_digest=source.digest_sha256,
+        obsolete_heads=(
+            heads[("branch", conversion_module.DOT6_OBSOLETE_BRANCH_ID)],
+            heads[("strategy", conversion_module.DOT6_OBSOLETE_STRATEGY_ID)],
+        ),
+    )
+
+
+class Dot6SuccessorConversionTests(unittest.TestCase):
+    def test_conversion_is_deterministic_order_independent_and_immutable(self) -> None:
+        source = _source()
+        reordered = _source(reverse=True)
+        first = conversion_module.convert_dot6_successor(source, _target(source))
+        second = conversion_module.convert_dot6_successor(reordered, _target(reordered))
+
+        self.assertEqual(source.digest_sha256, reordered.digest_sha256)
+        self.assertEqual(first.to_payload(), second.to_payload())
+        with self.assertRaises(TypeError):
+            first.projection["project_id"] = "changed"
+        with self.assertRaises(TypeError):
+            first.appended_revisions[0].payload["revision"] = 99
+
+    def test_derives_only_mission_delta_and_one_sparse_neutral_strategy(self) -> None:
+        source = _source()
+        result = conversion_module.convert_dot6_successor(source, _target(source))
+
+        self.assertEqual(
+            [(item.kind, item.object_id) for item in result.appended_revisions],
+            [
+                ("mission", conversion_module.DOT6_MISSION_ID),
+                ("strategy", conversion_module.DOT6_SUCCESSOR_STRATEGY_ID),
+            ],
+        )
+        source_mission = source.body_payload()["mission_payload"]
+        successor_mission = result.appended_revisions[0].to_payload()["payload"]
+        for key, value in source_mission.items():
+            if key not in {"revision", "strategy_ids"}:
+                self.assertEqual(successor_mission[key], value)
+        self.assertEqual(successor_mission["revision"], source_mission["revision"] + 1)
+        self.assertEqual(
+            successor_mission["strategy_ids"],
+            [conversion_module.DOT6_SUCCESSOR_STRATEGY_ID],
+        )
+        strategy = result.appended_revisions[1].to_payload()["payload"]
+        self.assertEqual(
+            strategy,
+            {
+                "contract": conversion_module.DOT6_SUCCESSOR_STRATEGY_CONTRACT,
+                "kind": "mission_wide_strategy",
+                "strategy_id": conversion_module.DOT6_SUCCESSOR_STRATEGY_ID,
+                "mission_id": conversion_module.DOT6_MISSION_ID,
+                "revision": 1,
+                "causal_decision": conversion_module.NEUTRAL_STRATEGY_DECISION,
+            },
+        )
+        resulting = {item.identity for item in result.resulting_heads}
+        self.assertNotIn(
+            ("branch", conversion_module.DOT6_OBSOLETE_BRANCH_ID), resulting
+        )
+        self.assertNotIn(
+            ("strategy", conversion_module.DOT6_OBSOLETE_STRATEGY_ID), resulting
+        )
+        for retained in (
+            ("branch", "branch.substantive.retained"),
+            ("context", "context.retained.1"),
+            ("session", "session.retained.1"),
+            ("candidate", "candidate.retained.1"),
+            ("evidence", "evidence.retained.1"),
+        ):
+            self.assertIn(retained, resulting)
+        self.assertNotIn("preserved_records", result.to_payload())
+        self.assertNotIn("preserved_owner_revisions", result.to_payload())
+
+    def test_rejects_collision_and_extra_current_strategy(self) -> None:
+        source = _source()
+        collision_source = replace(
+            source,
+            occupied_strategy_ids=(
+                conversion_module.DOT6_OBSOLETE_STRATEGY_ID,
+                conversion_module.DOT6_SUCCESSOR_STRATEGY_ID,
+            ),
+        )
+        with self.assertRaises(conversion_module.SuccessorConversionError) as collision:
+            conversion_module.convert_dot6_successor(
+                collision_source,
+                _target(collision_source),
+            )
+        self.assertEqual(collision.exception.code, "target_strategy_collision")
+
+        extra = _ref("strategy", "strategy.unclassified.extra", 1)
+        with self.assertRaises(conversion_module.SuccessorConversionError) as ambiguity:
+            replace(
+                source,
+                owner_heads=source.owner_heads + (extra,),
+                occupied_strategy_ids=source.occupied_strategy_ids + (extra.object_id,),
+            )
+        self.assertEqual(ambiguity.exception.code, "source_strategy_ambiguous")
+
+    def test_rejects_changed_source_and_obsolete_head_bindings(self) -> None:
+        source = _source()
+        target = _target(source)
+        changed_source = replace(source, source_root_digest=_digest("changed-root"))
+        with self.assertRaises(conversion_module.SuccessorConversionError) as changed:
+            conversion_module.convert_dot6_successor(changed_source, target)
+        self.assertEqual(changed.exception.code, "source_binding_changed")
+
+        stale_head = replace(target.obsolete_heads[0], payload_digest=_digest("stale"))
+        stale_target = replace(
+            target,
+            obsolete_heads=(stale_head, target.obsolete_heads[1]),
+        )
+        with self.assertRaises(conversion_module.SuccessorConversionError) as stale:
+            conversion_module.convert_dot6_successor(source, stale_target)
+        self.assertEqual(stale.exception.code, "obsolete_head_binding_changed")
+
+    def test_rejects_inexact_ids_contracts_releases_and_source_bindings(self) -> None:
+        source = _source()
+        for field_name, value, code in (
+            ("source_contract", "arbitrary.source", "source_contract_invalid"),
+            ("source_release", "A" * 40, "git_sha_invalid"),
+            ("project_id", "project.other", "source_project_invalid"),
+            ("mission_id", "mission.other", "source_mission_invalid"),
+        ):
+            with self.subTest(field=field_name):
+                with self.assertRaises(conversion_module.SuccessorConversionError) as error:
+                    replace(source, **{field_name: value})
+                self.assertEqual(error.exception.code, code)
+
+        changed_payload = source.body_payload()["mission_payload"]
+        changed_payload["strategy_ids"] = ["strategy.other"]
+        with self.assertRaises(conversion_module.SuccessorConversionError) as strategy:
+            replace(source, mission_payload=changed_payload)
+        self.assertEqual(strategy.exception.code, "source_mission_payload_invalid")
+
+        with self.assertRaises(conversion_module.SuccessorConversionError) as target_release:
+            replace(_target(source), target_release="short")
+        self.assertEqual(target_release.exception.code, "git_sha_invalid")
+        self.assertEqual(_target(source).target_contract, conversion_module.DOT6_TARGET_CONTRACT)
+
+    def test_rejects_source_mission_payload_digest_mismatch(self) -> None:
+        source = _source()
+        changed_payload = source.body_payload()["mission_payload"]
+        changed_payload["objective"] = "Invented replacement objective"
+        with self.assertRaises(conversion_module.SuccessorConversionError) as mismatch:
+            replace(source, mission_payload=changed_payload)
+        self.assertEqual(
+            mismatch.exception.code,
+            "source_mission_payload_digest_mismatch",
+        )
+
+    def test_substantive_head_retirement_and_target_content_are_impossible(self) -> None:
+        source = _source()
+        target = _target(source)
+        heads = {item.identity: item for item in source.owner_heads}
+        with self.assertRaises(conversion_module.SuccessorConversionError) as retirement:
+            replace(
+                target,
+                obsolete_heads=(
+                    heads[("branch", "branch.substantive.retained")],
+                    heads[("strategy", conversion_module.DOT6_OBSOLETE_STRATEGY_ID)],
+                ),
+            )
+        self.assertEqual(retirement.exception.code, "obsolete_head_set_invalid")
+
+        self.assertEqual(
+            {item.name for item in fields(conversion_module.SuccessorTargetSpec)},
+            {
+                "target_release",
+                "expected_source_digest",
+                "obsolete_heads",
+                "target_contract",
+                "digest_sha256",
+            },
+        )
+        with self.assertRaises(TypeError):
+            conversion_module.SuccessorTargetSpec(
+                target_release=TARGET_RELEASE,
+                expected_source_digest=source.digest_sha256,
+                obsolete_heads=target.obsolete_heads,
+                mission_payload={"selected_bets": ["invented"]},
+            )
+        self.assertNotIn("TargetMissionSpec", conversion_module.__all__)
+        self.assertNotIn("TargetStrategySpec", conversion_module.__all__)
+
+    def test_z_module_import_and_conversion_have_no_runtime_dependency(self) -> None:
+        module_source = inspect.getsource(conversion_module)
+        tree = ast.parse(module_source)
+        imports = {
+            node.module
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module is not None
+        }
+        imports.update(
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        )
+        self.assertEqual(
+            imports,
+            {"__future__", "dataclasses", "hashlib", "types", "typing", "json_support"},
+        )
+        for forbidden in (
+            "sqlite3",
+            "WorkspaceStore",
+            "EvidenceCAS",
+            "WriterLease",
+            "research_model",
+            "datetime",
+            "pathlib",
+            "subprocess",
+            "socket",
+            "open(",
+            "os.urandom",
+        ):
+            self.assertNotIn(forbidden, module_source)
+        self.assertFalse(
+            any(
+                token in name.casefold()
+                for name in conversion_module.__all__
+                for token in ("commit", "write", "apply", "persist", "install")
+            )
+        )
+
+        with (
+            mock.patch("builtins.open", side_effect=AssertionError("filesystem access")),
+            mock.patch.object(sqlite3, "connect", side_effect=AssertionError("database access")),
+            mock.patch.object(time, "time", side_effect=AssertionError("clock access")),
+            mock.patch.object(os, "urandom", side_effect=AssertionError("entropy access")),
+        ):
+            reloaded = importlib.reload(conversion_module)
+            source = _source()
+            result = reloaded.convert_dot6_successor(source, _target(source))
+        self.assertEqual(len(result.appended_revisions), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
