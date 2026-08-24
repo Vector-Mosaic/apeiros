@@ -17,13 +17,13 @@ REPO_ROOT = Path(__file__).resolve().parents[5]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-from research_core.candidate_contract import (  # noqa: E402
-    CANDIDATE_REVISION_V2_SCHEMA_REPO_PATH,
+from research_core.candidate_revision import (  # noqa: E402
+    CANDIDATE_REVISION_SCHEMA_REPO_PATH,
     CandidateRevisionV2,
     PersistedCandidateRevisionV2,
     candidate_a1_requirement,
-    candidate_requires_a1_v2,
-    candidate_v2_schema_digest,
+    candidate_requires_a1,
+    candidate_schema_digest,
     commit_candidate_revision,
     prepare_candidate_revision,
     read_candidate_revision,
@@ -79,9 +79,7 @@ def _active_epoch_readbacks(
     )
 
 
-def _authority(
-    *, epoch_id: str = "epoch.candidate.1"
-) -> DirectExecutiveEpochAuthority:
+def _authority(*, epoch_id: str = "epoch.candidate.1") -> DirectExecutiveEpochAuthority:
     return reissue_direct_executive_epoch_authority(
         event_readbacks=_active_epoch_readbacks(epoch_id=epoch_id),
         project_id="project.rh",
@@ -178,17 +176,16 @@ class CandidateSuccessorContractTests(unittest.TestCase):
     def test_schema_is_registered_and_sparse_document_has_no_runtime_filler(
         self,
     ) -> None:
-        schema_path = REPO_ROOT / CANDIDATE_REVISION_V2_SCHEMA_REPO_PATH
+        schema_path = REPO_ROOT / CANDIDATE_REVISION_SCHEMA_REPO_PATH
         schema = json.loads(schema_path.read_text(encoding="utf-8"))
         Draft202012Validator.check_schema(schema)
         self.assertEqual(
-            candidate_v2_schema_digest(REPO_ROOT),
+            candidate_schema_digest(REPO_ROOT),
             hashlib.sha256(schema_path.read_bytes()).hexdigest(),
         )
         manifest = json.loads(
             (
-                REPO_ROOT
-                / "systems/mathematical_research/system.manifest.json"
+                REPO_ROOT / "systems/mathematical_research/system.manifest.json"
             ).read_text(encoding="utf-8")
         )
         registered = [
@@ -196,7 +193,9 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             for row in manifest["contracts"]
             if row["path"] == "contracts/schemas/candidate_revision.v2.schema.json"
         ]
-        self.assertEqual(registered, ["contracts/schemas/candidate_revision.v2.schema.json"])
+        self.assertEqual(
+            registered, ["contracts/schemas/candidate_revision.v2.schema.json"]
+        )
 
         candidate = _base_candidate(_authority())
         self.assertTrue(
@@ -311,9 +310,12 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             "scope_and_reach": "a different theorem scope",
         }
         for field_name, changed_value in changes.items():
-            with self.subTest(field=field_name), self.assertRaisesRegex(
-                ValueError,
-                "linked new identity",
+            with (
+                self.subTest(field=field_name),
+                self.assertRaisesRegex(
+                    ValueError,
+                    "linked new identity",
+                ),
             ):
                 _base_candidate(
                     authority,
@@ -327,7 +329,9 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             gaps=("the closure argument still has one exact unresolved step",),
             objections=("the current estimate may not survive completion",),
         )
-        self.assertEqual(revised_basis.document["candidate_id"], first.document["candidate_id"])
+        self.assertEqual(
+            revised_basis.document["candidate_id"], first.document["candidate_id"]
+        )
         self.assertNotEqual(revised_basis.digest_sha256, first.digest_sha256)
 
         with self.assertRaisesRegex(ValueError, "exact genealogy link"):
@@ -437,7 +441,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             },
             repo_root=REPO_ROOT,
         )
-        self.assertTrue(candidate_requires_a1_v2(purported_complete.document))
+        self.assertTrue(candidate_requires_a1(purported_complete.document))
         expected_requirement = {
             "kind": "candidate_a1_requirement",
             "classification": "purported_complete_rh_proof_or_disproof",
@@ -458,7 +462,9 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             command_id="candidate.rh.complete.commit.1",
         )
         complete_call = store.commit_calls[-1]
-        self.assertEqual(deep_thaw(complete_call["a1_requirement"]), expected_requirement)
+        self.assertEqual(
+            deep_thaw(complete_call["a1_requirement"]), expected_requirement
+        )
         self.assertEqual(complete_call["payload"], purported_complete.document)
         self.assertNotIn("alert", complete_call)
         self.assertNotIn("evidence", complete_call)
@@ -476,7 +482,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             },
             repo_root=REPO_ROOT,
         )
-        self.assertTrue(candidate_requires_a1_v2(purported_disproof.document))
+        self.assertTrue(candidate_requires_a1(purported_disproof.document))
 
         store.rows[ordinary.document["candidate_id"]] = [
             {

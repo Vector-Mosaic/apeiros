@@ -22,7 +22,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 import research_core.dot6_successor_conversion as conversion_module  # noqa: E402
 from research_core.mission_frontier import StrategyRevision  # noqa: E402
-from research_core.mission_model import successor_mission_contract  # noqa: E402
+from research_core.mission_owner import successor_mission_contract  # noqa: E402
 
 
 SOURCE_RELEASE = "a" * 40
@@ -34,7 +34,7 @@ REAL_DOT6_SEED_MISSION = json.loads(
         / "systems/mathematical_research/contracts/"
         "rh_autonomous_mission_seed.v1.json"
     ).read_text(encoding="utf-8")
-)["missions"][0]
+)["mission"]
 
 
 def _digest(label: str) -> str:
@@ -137,9 +137,12 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
             successor_mission["strategy_ids"],
             [conversion_module.DOT6_SUCCESSOR_STRATEGY_ID],
         )
-        self.assertNotIn("purpose", source_mission)
-        self.assertNotIn("execution_policy", source_mission)
         expected_contract = conversion_module._thaw_json(successor_mission_contract())
+        self.assertEqual(source_mission["purpose"], expected_contract["purpose"])
+        self.assertEqual(
+            source_mission["execution_policy"],
+            expected_contract["execution_policy"],
+        )
         self.assertEqual(successor_mission["purpose"], expected_contract["purpose"])
         self.assertEqual(
             successor_mission["execution_policy"],
@@ -327,7 +330,7 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
                 "types",
                 "typing",
                 "json_support",
-                "mission_model",
+                "mission_owner",
             },
         )
         for forbidden in (

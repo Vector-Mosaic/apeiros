@@ -4,8 +4,8 @@ import sys
 import tempfile
 import unittest
 import hashlib
+import json
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -28,39 +28,92 @@ from research_core.mission_executive import (  # noqa: E402
     prepare_direct_executive_epoch_checkpointed_event,
     prepare_direct_executive_epoch_failed_before_checkpoint_event,
 )
-from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
     StaleCommandError,
     WorkspaceIntegrityError,
     WorkspaceStore,
     canonical_raw_capture_id,
-    _validated_schema_v7_root_transition,
-    _validated_schema_v8_root_refresh,
 )
 from research_core.workspace_schema import IdentityKind, TypedWorkspaceId  # noqa: E402
-from research_core.workspace_schema import (  # noqa: E402
-    _OfflineMigrationExecution,
-    _apply_offline_migration_plan,
-    _iter_statements,
-    _offline_migration_capability,
-    load_migrations,
-)
 from research_core.json_support import canonical_json_bytes  # noqa: E402
-from research_core_test_support import mission_runtime_bootstrap_document  # noqa: E402
+
+
+def _direct_genesis_fixture(
+    *,
+    project_id: str = "project.rh",
+    mission_id: str = "mission.1",
+    branch_id: str = "branch.theta",
+    strategy_id: str = "strategy.theta.1",
+) -> dict[str, object]:
+    seed = json.loads(
+        (
+            REPO_ROOT
+            / "systems"
+            / "mathematical_research"
+            / "contracts"
+            / "rh_autonomous_mission_seed.v1.json"
+        ).read_text(encoding="utf-8")
+    )
+    seed["project_id"] = project_id
+    seed["authority"]["project_id"] = project_id
+    mission = seed["mission"]
+    mission["project_id"] = project_id
+    mission["mission_id"] = mission_id
+    mission["strategy_ids"] = [strategy_id]
+    branch = seed["opening_branch"]
+    branch["project_id"] = project_id
+    branch["mission_id"] = mission_id
+    branch["branch_id"] = branch_id
+    strategy = seed["strategy"]
+    strategy["project_id"] = project_id
+    strategy["mission_id"] = mission_id
+    strategy["strategy_id"] = strategy_id
+    branch_digest = hashlib.sha256(canonical_json_bytes(branch)).hexdigest()
+
+    def rebind_references(value: object) -> None:
+        if isinstance(value, dict):
+            if set(value) == {
+                "kind",
+                "identity",
+                "revision",
+                "payload_sha256",
+            }:
+                value.update(
+                    {
+                        "kind": "branch",
+                        "identity": branch_id,
+                        "revision": 1,
+                        "payload_sha256": branch_digest,
+                    }
+                )
+                return
+            for child in value.values():
+                rebind_references(child)
+        elif isinstance(value, list):
+            for child in value:
+                rebind_references(child)
+
+    rebind_references(strategy)
+    return seed
+
+
 class SuccessorWorkspaceWriterTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        loaded = load_canonical_snapshot(REPO_ROOT)
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
         self.assertTrue(loaded.ok, loaded.failure)
         assert loaded.value is not None
-        self.store = WorkspaceStore.initialize_mission_runtime(
+        self.canonical_snapshot = loaded.value
+        self.store = WorkspaceStore.initialize_direct_mission_workspace(
             WorkspacePaths.from_root(Path(self.temporary.name) / "workspace"),
             project_id="project.rh",
-            canonical_snapshot=loaded.value,
+            canonical_snapshot=self.canonical_snapshot,
             actor="successor-writer-test",
         )
+        self.mission_id = "mission.1"
+        self.executive_epoch_id = "epoch.successor-writer.1"
         metadata = self.store.read_metadata()
         self.authority_digest = str(metadata["canonical_authority_digest"])
         self.lease = self.store.claim_writer(
@@ -70,24 +123,14 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
             expected_root_digest=str(metadata["current_root_digest"]),
             expected_canonical_authority_digest=self.authority_digest,
         )
-        document = mission_runtime_bootstrap_document()
-        document["contexts"] = []
-        document["sessions"] = []
-        document["reservations"] = []
-        validated = validate_mission_bundle(document)
-        self.assertTrue(validated.ok, validated.failure)
-        assert validated.value is not None
-        self.store.persist_mission_runtime_bundle(
-            validated.value,
+        self.store.initialize_direct_mission_genesis(
+            _direct_genesis_fixture(mission_id=self.mission_id),
+            mission_id=self.mission_id,
+            canonical_snapshot=self.canonical_snapshot,
             lease=self.lease,
-            command_id="successor-writer.bootstrap",
+            command_id="successor-writer.direct-genesis",
             actor="successor-writer-test",
-            expected_project_commit=int(metadata["current_project_commit"]),
-            expected_root_digest=str(metadata["current_root_digest"]),
-            expected_canonical_authority_digest=self.authority_digest,
         )
-        self.mission_id = "mission.1"
-        self.executive_epoch_id = "epoch.successor-writer.1"
         self._open_direct_epoch(self.executive_epoch_id)
 
     def _owner_ref(self, kind: IdentityKind, identity: str) -> OwnerRevisionRef:
@@ -473,6 +516,17 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
             int(strategy["revision"]),
             str(strategy["payload_digest"]),
         )
+        branch_stored = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.BRANCH, "branch.theta")
+        )
+        self.assertIsNotNone(branch_stored)
+        assert branch_stored is not None
+        branch_root = OwnerRevisionRef(
+            "branch",
+            "branch.theta",
+            branch_stored.reference.revision,
+            branch_stored.payload_digest,
+        )
         resolved = {
             mission_root.revision_identity: ResolvedOwnerRevision(
                 reference=mission_root,
@@ -484,6 +538,13 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
                 reference=strategy_root,
                 mission_id=self.mission_id,
                 validated_document=strategy["payload"],
+                outgoing_refs=(branch_root,),
+                is_current_head=True,
+            ),
+            branch_root.revision_identity: ResolvedOwnerRevision(
+                reference=branch_root,
+                mission_id=self.mission_id,
+                validated_document=branch_stored.payload,
                 is_current_head=True,
             ),
         }
@@ -661,137 +722,10 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
                 expected_digest=None,
             )
 
-    def test_root5_retains_exact_schema7_and_schema8_provenance(self) -> None:
-        from test_migration_executor import SchemaV7MigrationTests
-
-        root = Path(self.temporary.name) / "historical-workspace"
-        root.mkdir()
-        paths = WorkspacePaths.from_root(root)
-        database = paths.database
-        fixture = SchemaV7MigrationTests(methodName="runTest")
-        connection, execution7, capability7, pending7, _metadata = (
-            fixture._v7_transition_fixture(
-                database,
-                suffix="successor-history",
-                root_identity=paths.root_identity,
-                populated=False,
-            )
-        )
-        _apply_offline_migration_plan(
-            connection,
-            pending_migrations=pending7,
-            execution=execution7,
-            capability=capability7,
-        )
-        history_payload = [
-            {
-                "version": int(row["version"]),
-                "name": str(row["name"]),
-                "digest_sha256": str(row["digest_sha256"]),
-                "applied_at": str(row["applied_at"]),
-            }
-            for row in connection.execute(
-                "SELECT version, name, digest_sha256, applied_at "
-                "FROM schema_migration ORDER BY version"
-            )
-        ]
-        migration8 = load_migrations()[7]
-        execution8 = _OfflineMigrationExecution(
-            execution_id="migration.schema-v8-successor-history",
-            attempt_id="schema-v8-successor-history.attempt.0001",
-            source_schema_version=7,
-            target_schema_version=8,
-            verified_backup_manifest_sha256=hashlib.sha256(b"backup").hexdigest(),
-            applied_history_sha256=hashlib.sha256(
-                canonical_json_bytes(history_payload)
-            ).hexdigest(),
-            plan_sha256=hashlib.sha256(b"plan").hexdigest(),
-            started_at="2026-08-23T00:00:00Z",
-            completed_at="2026-08-23T00:01:00Z",
-        )
-        _apply_offline_migration_plan(
-            connection,
-            pending_migrations=(
-                (
-                    migration8.version,
-                    migration8.name,
-                    migration8.digest_sha256,
-                ),
-            ),
-            execution=execution8,
-            capability=_offline_migration_capability(
-                database,
-                root_identity=capability7.root_identity,
-            ),
-        )
-
-        migration9 = load_migrations()[8]
-        applied_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        connection.execute("PRAGMA foreign_keys = OFF")
-        for statement in _iter_statements(migration9.sql):
-            connection.execute(statement)
-        connection.execute(
-            "INSERT INTO schema_migration(version, name, digest_sha256, applied_at) "
-            "VALUES (?, ?, ?, ?)",
-            (migration9.version, migration9.name, migration9.digest_sha256, applied_at),
-        )
-        connection.execute("PRAGMA user_version = 9")
-        connection.execute(
-            "UPDATE workspace_metadata SET schema_version = 9, "
-            "root_digest_version = 5 "
-            "WHERE singleton = 1"
-        )
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.close()
-
-        historical_store = WorkspaceStore(paths, "riemann_hypothesis")
-        metadata = historical_store.read_metadata()
-        historical_lease = historical_store.claim_writer(
-            owner="successor-history-test",
-            creation_basis="prove-retained-v7-v8-provenance-under-root5",
-            expected_project_commit=int(metadata["current_project_commit"]),
-            expected_root_digest=str(metadata["current_root_digest"]),
-            expected_canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
-            ),
-        )
-        history_document = mission_runtime_bootstrap_document()
-
-        def rewrite_project(value):
-            if isinstance(value, dict):
-                return {key: rewrite_project(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [rewrite_project(item) for item in value]
-            return "riemann_hypothesis" if value == "project.rh" else value
-
-        history_document = rewrite_project(history_document)
-        history_document["contexts"] = []
-        history_document["sessions"] = []
-        history_document["reservations"] = []
-        history_bundle = validate_mission_bundle(history_document)
-        self.assertTrue(history_bundle.ok, history_bundle.failure)
-        assert history_bundle.value is not None
-        historical_store.persist_mission_runtime_bundle(
-            history_bundle.value,
-            lease=historical_lease,
-            command_id="successor-history.bootstrap",
-            actor="successor-history-test",
-            expected_project_commit=int(metadata["current_project_commit"]),
-            expected_root_digest=str(metadata["current_root_digest"]),
-            expected_canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
-            ),
-        )
-
-        with historical_store.snapshot_connection() as snapshot:
-            transition = _validated_schema_v7_root_transition(snapshot)
-            _validated_schema_v8_root_refresh(snapshot)
-        self.assertEqual(transition.project_commit_no, 1)
-        report = historical_store.verify_integrity()
-        self.assertEqual(report.schema_version, 9)
 
     def test_first_class_context_does_not_stale_executive_authority(self) -> None:
-        aggregate_before = self.store.read_mission_runtime_snapshot()
+        authority_before = self.store.read_active_executive_epoch(self.mission_id)
+        self.assertIsNotNone(authority_before)
         self._commit_context(
             context_id="context.successor-authority",
             payload={"purpose": "advance an unrelated first-class owner"},
@@ -799,11 +733,9 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
             expected_revision=None,
             expected_digest=None,
         )
-        aggregate_after = self.store.read_mission_runtime_snapshot()
-        self.maxDiff = None
         self.assertEqual(
-            aggregate_after.research_control.to_mapping(),
-            aggregate_before.research_control.to_mapping(),
+            self.store.read_active_executive_epoch(self.mission_id),
+            authority_before,
         )
 
 

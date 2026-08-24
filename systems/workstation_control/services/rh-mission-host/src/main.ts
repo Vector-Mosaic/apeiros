@@ -47,6 +47,8 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
           protectedRoot: config.codexHome,
           readOnlyRoots: [config.repoRoot],
         },
+        trustedMcpServerIds: config.trustedMcpServerIds,
+        trustedAppIds: config.trustedAppIds,
         dynamicToolHandler: callbacks.onDynamicToolCall,
         onNativeMaterialObserved: callbacks.onNativeMaterialObserved,
         onGoalTermination: callbacks.onGoalTermination,
@@ -57,9 +59,11 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
   }
   const host = new MissionHost(config, bridgeFactory, boundaryFactory)
   const abortController = new AbortController()
-  const requestStop = () => abortController.abort()
+  const requestStop = () => abortController.abort('operator_stop')
+  const requestForceStop = () => abortController.abort('explicit_force_stop')
   process.once('SIGINT', requestStop)
   process.once('SIGTERM', requestStop)
+  process.once('SIGUSR2', requestForceStop)
 
   let failure: unknown
   let failed = false
@@ -72,6 +76,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
   } finally {
     process.off('SIGINT', requestStop)
     process.off('SIGTERM', requestStop)
+    process.off('SIGUSR2', requestForceStop)
   }
   try {
     await lock.release()

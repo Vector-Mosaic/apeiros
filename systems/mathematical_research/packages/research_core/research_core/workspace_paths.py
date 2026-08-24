@@ -42,14 +42,6 @@ _SYNC_COMPONENTS = frozenset(
 _URI_OR_NETWORK_PREFIX = re.compile(
     r"^(?:[a-z][a-z0-9+.-]*://|smb:|nfs:|afp:)", re.IGNORECASE
 )
-_ACTIVATION_OPERATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_CARD11_PARENT_SUFFIX = PurePosixPath(
-    "VectorMosaic/mathematical_research/projects"
-)
-_CARD11_ROOT_SUFFIX = _CARD11_PARENT_SUFFIX / "riemann_hypothesis"
-_CARD11_CONTROL_SUFFIX = PurePosixPath(
-    "VectorMosaic/.control/mathematical_research/riemann_hypothesis"
-)
 _ATTESTATION_ISSUER = object()
 _ATTESTATION_SECRET = secrets.token_bytes(32)
 
@@ -203,21 +195,6 @@ def _physical_identity(path: Path) -> str:
     return hashlib.sha256(repr(sorted(identity.items())).encode("utf-8")).hexdigest()
 
 
-def _assert_plain_existing_chain(base: Path, target: Path, *, label: str) -> None:
-    try:
-        relative = target.relative_to(base)
-    except ValueError as exc:
-        raise WorkspacePathError(f"{label} escaped its trusted base") from exc
-    cursor = base
-    for component in relative.parts:
-        cursor = cursor / component
-        if cursor.exists() or cursor.is_symlink():
-            if _is_reparse_point(cursor) or not cursor.is_dir():
-                raise WorkspacePathError(
-                    f"{label} traverses a non-plain directory: {cursor.name}"
-                )
-
-
 def _utc_now() -> str:
     return (
         datetime.now(timezone.utc)
@@ -329,53 +306,6 @@ def stable_principal_owner_binding(attestation: PrincipalAttestation) -> str:
     }
     digest = hashlib.sha256(canonical_json_bytes(material)).hexdigest()
     return f"os-principal-owner:sha256:{digest}"
-
-
-def _windows_local_app_data_known_folder() -> Path:
-    """Resolve Local AppData through SHGetKnownFolderPath, never environment text."""
-
-    if os.name != "nt":
-        raise WorkspacePathError("trusted live workspace resolution requires Windows")
-    import ctypes
-    from ctypes import wintypes
-
-    class _Guid(ctypes.Structure):
-        _fields_ = (
-            ("data1", wintypes.DWORD),
-            ("data2", wintypes.WORD),
-            ("data3", wintypes.WORD),
-            ("data4", ctypes.c_ubyte * 8),
-        )
-
-    folder_id = _Guid(
-        0xF1B32785,
-        0x6FBA,
-        0x4FCF,
-        (ctypes.c_ubyte * 8)(0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91),
-    )
-    pointer = ctypes.c_wchar_p()
-    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
-    shell32.SHGetKnownFolderPath.argtypes = (
-        ctypes.POINTER(_Guid),
-        wintypes.DWORD,
-        wintypes.HANDLE,
-        ctypes.POINTER(ctypes.c_wchar_p),
-    )
-    shell32.SHGetKnownFolderPath.restype = ctypes.c_long
-    ole32.CoTaskMemFree.argtypes = (ctypes.c_void_p,)
-    ole32.CoTaskMemFree.restype = None
-    result = shell32.SHGetKnownFolderPath(
-        ctypes.byref(folder_id), 0, None, ctypes.byref(pointer)
-    )
-    if result != 0 or not pointer.value:
-        raise WorkspacePathError(
-            f"trusted Local AppData Known Folder resolution failed: HRESULT 0x{result & 0xFFFFFFFF:08X}"
-        )
-    try:
-        return Path(pointer.value)
-    finally:
-        ole32.CoTaskMemFree(ctypes.cast(pointer, ctypes.c_void_p))
 
 
 def _windows_principal_material() -> dict[str, str | int]:
@@ -581,132 +511,6 @@ def attest_current_principal() -> PrincipalAttestation:
     raise WorkspacePathError(
         f"principal attestation requires a native {family} process"
     )
-
-
-@dataclass(frozen=True, slots=True)
-class ActivationOperationPaths:
-    operation_id: str
-    root: Path
-    preauthorization_reference: Path
-    started: Path
-    authorization_reference: Path
-    closeout: Path
-
-
-@dataclass(frozen=True, slots=True)
-class ActivationControlPaths:
-    """Parent-scope operational paths; never a workspace-root registry."""
-
-    root: Path
-    activation_lock: Path
-    operations: Path
-
-    def for_operation(self, operation_id: str) -> ActivationOperationPaths:
-        if not isinstance(operation_id, str) or not _ACTIVATION_OPERATION_ID.fullmatch(
-            operation_id
-        ) or operation_id.endswith(".") or PureWindowsPath(operation_id).is_reserved():
-            raise WorkspacePathError("activation operation id is invalid")
-        operation_root = self.operations / operation_id
-        return ActivationOperationPaths(
-            operation_id=operation_id,
-            root=operation_root,
-            preauthorization_reference=(
-                operation_root / "preauthorization-reference.json"
-            ),
-            started=operation_root / "started.json",
-            authorization_reference=operation_root / "authorization-reference.json",
-            closeout=operation_root / "closeout.json",
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class TrustedLiveWorkspacePaths:
-    """Point-in-time Card-11 path binding resolved from the Windows OS."""
-
-    known_folder_base: Path
-    known_folder_base_identity: str
-    parent_relative_suffix: str
-    root_relative_suffix: str
-    direct_parent: Path
-    direct_parent_identity: str | None
-    root_observed_absent: bool
-    workspace: "WorkspacePaths"
-    control: ActivationControlPaths
-
-
-def _trusted_live_workspace_paths_from_base(
-    known_folder_base: str | os.PathLike[str],
-) -> TrustedLiveWorkspacePaths:
-    base = validate_workspace_root(known_folder_base)
-    if not base.is_dir() or _is_reparse_point(base):
-        raise WorkspacePathError("trusted Local AppData base is not a plain directory")
-
-    direct_parent = base.joinpath(*_CARD11_PARENT_SUFFIX.parts)
-    root = base.joinpath(*_CARD11_ROOT_SUFFIX.parts)
-    control_root = validate_workspace_root(
-        base.joinpath(*_CARD11_CONTROL_SUFFIX.parts)
-    )
-    _assert_plain_existing_chain(base, direct_parent, label="Card-11 direct parent")
-    _assert_plain_existing_chain(base, control_root, label="Card-11 control path")
-    workspace = WorkspacePaths.from_root(root)
-    if direct_parent.exists() or direct_parent.is_symlink():
-        if _is_reparse_point(direct_parent) or not direct_parent.is_dir():
-            raise WorkspacePathError("Card-11 direct parent is not a plain directory")
-        direct_parent_identity: str | None = _physical_identity(direct_parent)
-    else:
-        direct_parent_identity = None
-    control = ActivationControlPaths(
-        root=control_root,
-        activation_lock=control_root / "activation.lock",
-        operations=control_root / "operations",
-    )
-    return TrustedLiveWorkspacePaths(
-        known_folder_base=base,
-        known_folder_base_identity=_physical_identity(base),
-        parent_relative_suffix=_CARD11_PARENT_SUFFIX.as_posix(),
-        root_relative_suffix=_CARD11_ROOT_SUFFIX.as_posix(),
-        direct_parent=direct_parent,
-        direct_parent_identity=direct_parent_identity,
-        root_observed_absent=not root.exists() and not root.is_symlink(),
-        workspace=workspace,
-        control=control,
-    )
-
-
-def resolve_trusted_live_workspace_paths() -> TrustedLiveWorkspacePaths:
-    """Resolve the fixed Card-11 live layout with no caller override."""
-
-    if _platform_family(None) != "windows" or os.name != "nt":
-        raise WorkspacePathError("trusted live workspace resolution requires Windows")
-    return _trusted_live_workspace_paths_from_base(
-        _windows_local_app_data_known_folder()
-    )
-
-
-def resolve_disposable_card11_workspace_paths(
-    disposable_base: str | os.PathLike[str],
-) -> TrustedLiveWorkspacePaths:
-    """Resolve the fixed Card-11 layout beneath one caller-owned test base.
-
-    This is the sole explicit-root seam admitted for inactive Card-11
-    qualification.  It preserves the live relative suffixes and all physical
-    path checks, but it never consults or aliases the Windows Local AppData
-    known folder.  Callers remain responsible for proving that the supplied
-    base is disposable and distinct from the live base before any mutation.
-    """
-
-    base = Path(disposable_base).expanduser().resolve(strict=True)
-    if not base.is_absolute() or not base.is_dir() or _is_reparse_point(base):
-        raise WorkspacePathError(
-            "Card-11 disposable qualification requires a plain existing base"
-        )
-    if os.name == "nt":
-        live_base = _windows_local_app_data_known_folder().resolve(strict=True)
-        if base == live_base:
-            raise WorkspacePathError(
-                "Card-11 disposable path seam cannot select the live known folder"
-            )
-    return _trusted_live_workspace_paths_from_base(base)
 
 
 @dataclass(frozen=True, slots=True)

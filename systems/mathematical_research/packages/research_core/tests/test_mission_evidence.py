@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 
@@ -13,50 +18,105 @@ for value in (PACKAGE_ROOT, Path(__file__).resolve().parent):
         sys.path.insert(0, str(value))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
-from research_core.evidence_store import EvidenceCAS  # noqa: E402
+from research_core.evidence_store import (  # noqa: E402
+    QUARANTINE_REASON_OPAQUE_RESTRICTED,
+    EvidenceCAS,
+    EvidenceStoreError,
+)
+from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_evidence import (  # noqa: E402
     CaptureScope,
     InterpretedOwnerReference,
+    RawCaptureArtifactFileInput,
     RawCaptureArtifactInput,
+    RawCaptureRecord,
     commit_capture_scope_annotation,
     commit_evidence_meaning,
     commit_raw_capture,
-    commit_captured_native_material,
-    prepare_evidence_meaning,
     prepare_capture_scope_annotation,
+    prepare_evidence_meaning,
     prepare_raw_capture,
-    prepare_captured_native_material,
-    read_evidence_meaning,
     read_capture_scope_annotation,
+    read_evidence_meaning,
     read_raw_capture,
 )
+from research_core.mission_interface import MissionInterface  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
     DirectExecutiveEpochAuthority,
     OwnerRevisionRef,
-    commit_executive_epoch,
     prepare_direct_executive_epoch_authorized_event,
     prepare_direct_executive_epoch_bound_event,
     prepare_direct_executive_epoch_failed_before_checkpoint_event,
-    prepare_executive_epoch_record,
-    read_current_executive_epoch_authority,
     reissue_direct_executive_epoch_authority,
 )
-from research_core.mission_model import validate_mission_bundle  # noqa: E402
-from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_store import (  # noqa: E402
     IdentityKind,
     StaleCommandError,
     TypedWorkspaceId,
-    WorkspaceIntegrityError,
-    WorkspaceStore,
 )
-from research_core_test_support import mission_runtime_bootstrap_document  # noqa: E402
+
+
+def _direct_genesis_fixture() -> dict[str, object]:
+    project_id = "project.rh"
+    mission_id = "mission.1"
+    branch_id = "branch.theta"
+    strategy_id = "strategy.theta.1"
+    seed = json.loads(
+        (
+            REPO_ROOT
+            / "systems"
+            / "mathematical_research"
+            / "contracts"
+            / "rh_autonomous_mission_seed.v1.json"
+        ).read_text(encoding="utf-8")
+    )
+    seed["project_id"] = project_id
+    seed["authority"]["project_id"] = project_id
+    mission = seed["mission"]
+    mission["project_id"] = project_id
+    mission["mission_id"] = mission_id
+    mission["strategy_ids"] = [strategy_id]
+    branch = seed["opening_branch"]
+    branch["project_id"] = project_id
+    branch["mission_id"] = mission_id
+    branch["branch_id"] = branch_id
+    strategy = seed["strategy"]
+    strategy["project_id"] = project_id
+    strategy["mission_id"] = mission_id
+    strategy["strategy_id"] = strategy_id
+    branch_digest = hashlib.sha256(canonical_json_bytes(branch)).hexdigest()
+
+    def rebind_references(value: object) -> None:
+        if isinstance(value, dict):
+            if set(value) == {
+                "kind",
+                "identity",
+                "revision",
+                "payload_sha256",
+            }:
+                value.update(
+                    {
+                        "kind": "branch",
+                        "identity": branch_id,
+                        "revision": 1,
+                        "payload_sha256": branch_digest,
+                    }
+                )
+                return
+            for child in value.values():
+                rebind_references(child)
+        elif isinstance(value, list):
+            for child in value:
+                rebind_references(child)
+
+    rebind_references(strategy)
+    return seed
 
 
 class MissionNativeEvidenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        loaded = load_canonical_snapshot(REPO_ROOT)
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
         if not loaded.ok or loaded.value is None:
             raise AssertionError(loaded.failure)
         cls.canonical = loaded.value
@@ -64,77 +124,17 @@ class MissionNativeEvidenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        paths = WorkspacePaths.from_root(Path(self.temporary.name) / "workspace")
-        document = mission_runtime_bootstrap_document()
-        document["contexts"] = []
-        document["sessions"] = []
-        document["reservations"] = []
-        validated = validate_mission_bundle(document)
-        self.assertTrue(validated.ok, validated.failure)
-        assert validated.value is not None
-        self.store = WorkspaceStore.initialize_mission_runtime(
-            paths,
+        interface = MissionInterface.initialize_from_owner(
+            Path(self.temporary.name) / "workspace",
             project_id="project.rh",
+            mission_id="mission.1",
             canonical_snapshot=self.canonical,
-            actor="native-evidence-test",
+            genesis_seed=_direct_genesis_fixture(),
+            owner_command_id="evidence-test.direct-genesis",
         )
-        metadata = self.store.read_metadata()
-        self.lease = self.store.claim_writer(
-            owner="native-evidence-test",
-            creation_basis="disposable-native-evidence-test",
-            expected_project_commit=int(metadata["current_project_commit"]),
-            expected_root_digest=str(metadata["current_root_digest"]),
-            expected_canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
-            ),
-        )
-        metadata = self.store.read_metadata()
-        self.store.persist_mission_runtime_bundle(
-            validated.value,
-            lease=self.lease,
-            command_id="native-evidence.bootstrap",
-            actor="native-evidence-test",
-            expected_project_commit=int(metadata["current_project_commit"]),
-            expected_root_digest=str(metadata["current_root_digest"]),
-            expected_canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
-            ),
-        )
+        self.store = interface._store
+        self.lease = interface._writer_lease()
         self.cas = EvidenceCAS(self.store.paths)
-        epoch = prepare_executive_epoch_record(
-            self.store,
-            cas=self.cas,
-            mission_id="mission.1",
-            executive_epoch_id="epoch.native-evidence.1",
-            objective="Test one falsifiable RH-facing discriminator.",
-            non_goals=("Do not claim RH.",),
-            resource_limits={
-                "allowed_network_scopes": [],
-                "allowed_filesystem_scopes": ["disposable_workspace"],
-                "allowed_effects": ["noncanonical_research_state"],
-            },
-            validation_criteria=("Preserve exact output and limitations.",),
-            stopping_conditions=("Checkpoint after one delegation.",),
-            goal_thread_id="goal-thread:native-evidence-test",
-            opening_disposition="initial",
-            strategy_id="strategy.theta.1",
-            opened_at="2026-08-12T10:00:00Z",
-        )
-        committed = commit_executive_epoch(
-            self.store,
-            cas=self.cas,
-            record=epoch,
-            lease=self.lease,
-            command_id="native-evidence.open-epoch",
-            actor="coordinating-codex",
-        )
-        assert committed.authority is not None
-        self.authority = committed.authority
-        self.authority = read_current_executive_epoch_authority(
-            self.store,
-            cas=self.cas,
-            mission_id="mission.1",
-        )
 
     def _open_direct_epoch(self) -> DirectExecutiveEpochAuthority:
         mission_head = self.store.get_head(
@@ -192,64 +192,6 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             canonical_authority_digest=authority_digest,
         )
 
-    def test_schema9_root5_rejects_capture_as_evidence_lineage(self) -> None:
-        output = b"Returned native material: the two normalizations differ by a sign."
-        observation = {
-            "observation_id": "observation.native-lineage.output.1",
-            "material_kind": "output",
-            "root_thread_id": "goal-thread:native-evidence-test",
-            "child_thread_id": "goal.child.1",
-        }
-        capture = prepare_captured_native_material(
-            self.store,
-            cas=self.cas,
-            authority=self.authority,
-            observation=observation,
-            content_bytes=output,
-        )
-        with self.assertRaisesRegex(
-            WorkspaceIntegrityError,
-            r"^schema9/root5 rejects the obsolete capture-as-Evidence "
-            r"and Context-through-Evidence writers$",
-        ):
-            commit_captured_native_material(
-                self.store,
-                cas=self.cas,
-                authority=self.authority,
-                record=capture,
-                lease=self.lease,
-                actor="native-capture-boundary",
-            )
-
-    def test_schema9_root5_rejects_assignment_capture_as_evidence(self) -> None:
-        assignment = b"Investigate the supplied transform without assuming the verdict."
-        observation = {
-            "observation_id": "observation.native-lineage.assignment.1",
-            "material_kind": "assignment",
-            "root_thread_id": "goal-thread:native-evidence-test",
-            "child_thread_id": "goal.child.1",
-        }
-        capture = prepare_captured_native_material(
-            self.store,
-            cas=self.cas,
-            authority=self.authority,
-            observation=observation,
-            content_bytes=assignment,
-        )
-        with self.assertRaisesRegex(
-            WorkspaceIntegrityError,
-            r"^schema9/root5 rejects the obsolete capture-as-Evidence "
-            r"and Context-through-Evidence writers$",
-        ):
-            commit_captured_native_material(
-                self.store,
-                cas=self.cas,
-                authority=self.authority,
-                record=capture,
-                lease=self.lease,
-                actor="native-capture-boundary",
-            )
-
     def test_successor_capture_preserves_empty_binary_multi_artifact_and_late_output(
         self,
     ) -> None:
@@ -271,9 +213,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             lease=self.lease,
             command_id="native-evidence.direct.fail-before-late-capture",
             actor="coordinating-codex",
-            expected_canonical_authority_digest=(
-                authority.canonical_authority_digest
-            ),
+            expected_canonical_authority_digest=(authority.canonical_authority_digest),
         )
         artifacts = (
             RawCaptureArtifactInput(
@@ -370,6 +310,352 @@ class MissionNativeEvidenceTests(unittest.TestCase):
                 actor="native-capture-boundary",
             )
 
+    def test_file_backed_raw_capture_streams_large_exact_artifact_without_evidence(
+        self,
+    ) -> None:
+        authority = self._open_direct_epoch()
+        sealed_root = Path(self.temporary.name) / "workstation-seals"
+        sealed_root.mkdir()
+        source = sealed_root / "formal-result.bin"
+        digest = hashlib.sha256()
+        byte_length = 0
+        with source.open("wb") as stream:
+            for ordinal in range(6):
+                chunk = bytes([ordinal + 17]) * (1024 * 1024)
+                stream.write(chunk)
+                digest.update(chunk)
+                byte_length += len(chunk)
+            tail = b"file-backed-result-tail"
+            stream.write(tail)
+            digest.update(tail)
+            byte_length += len(tail)
+            stream.flush()
+            os.fsync(stream.fileno())
+        self.assertGreater(byte_length, 4 * 1024 * 1024)
+        opaque_source = sealed_root / "opaque-output.zip"
+        opaque_bytes = b"PK\x03\x04\napi_key=untrusted-formal-output-bytes"
+        opaque_source.write_bytes(opaque_bytes)
+        opaque_digest = hashlib.sha256(opaque_bytes).hexdigest()
+
+        capture = prepare_raw_capture(
+            self.store,
+            mission_id="mission.1",
+            executive_epoch_id=authority.executive_epoch_id,
+            capture_kind="output",
+            observation_id="formal-output-observation.file-backed",
+            assignment_id="formal-session.file-backed",
+            provenance={"kind": "formal_attempt_output", "attempt_id": "attempt.44"},
+            completion={"lifecycle": "completed"},
+            artifacts=(
+                RawCaptureArtifactFileInput(
+                    role="result",
+                    logical_name="formal-result.bin",
+                    source_path=source,
+                    sha256=digest.hexdigest(),
+                    byte_length=byte_length,
+                ),
+                RawCaptureArtifactInput(
+                    role="result-envelope",
+                    logical_name="result-envelope.json",
+                    content_bytes=b'{"status":"completed"}',
+                    media_type="application/json",
+                    encoding="utf-8",
+                ),
+                RawCaptureArtifactFileInput(
+                    role="opaque-output",
+                    logical_name="opaque-output.zip",
+                    source_path=opaque_source,
+                    sha256=opaque_digest,
+                    byte_length=len(opaque_bytes),
+                    media_type="application/zip",
+                    quarantine_reason=QUARANTINE_REASON_OPAQUE_RESTRICTED,
+                ),
+            ),
+            cas=self.cas,
+        )
+        committed = commit_raw_capture(
+            self.store,
+            cas=self.cas,
+            record=capture,
+            lease=self.lease,
+            actor="formal-capture-boundary",
+        )
+        self.assertFalse(committed.replayed)
+        readback = read_raw_capture(self.store, capture_id=capture.capture_id)
+        self.assertEqual(len(readback.artifacts), 3)
+        installed = self.cas.path_for_digest(readback.artifacts[0].blob_sha256)
+        self.assertEqual(installed.stat().st_size, byte_length)
+        installed_digest = hashlib.sha256()
+        with installed.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                installed_digest.update(chunk)
+        self.assertEqual(installed_digest.hexdigest(), digest.hexdigest())
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            automatic_meanings = connection.execute(
+                "SELECT COUNT(*) FROM evidence_capture_source WHERE capture_id = ?",
+                (capture.capture_id,),
+            ).fetchone()[0]
+            opaque_quarantine = connection.execute(
+                "SELECT quarantine_state FROM blob WHERE sha256 = ?",
+                (opaque_digest,),
+            ).fetchone()[0]
+        self.assertEqual(automatic_meanings, 0)
+        self.assertEqual(opaque_quarantine, "quarantined")
+
+    def test_same_digest_quarantine_conflict_is_rejected_in_either_order(
+        self,
+    ) -> None:
+        authority = self._open_direct_epoch()
+        source_root = Path(self.temporary.name) / "duplicate-quarantine"
+        source_root.mkdir()
+        payload = b"same exact ordinary output"
+        digest = hashlib.sha256(payload).hexdigest()
+        first_source = source_root / "first.bin"
+        second_source = source_root / "second.bin"
+        first_source.write_bytes(payload)
+        second_source.write_bytes(payload)
+        clear = RawCaptureArtifactFileInput(
+            role="clear",
+            logical_name="clear.bin",
+            source_path=first_source,
+            sha256=digest,
+            byte_length=len(payload),
+        )
+        quarantined = RawCaptureArtifactFileInput(
+            role="opaque",
+            logical_name="opaque.bin",
+            source_path=second_source,
+            sha256=digest,
+            byte_length=len(payload),
+            quarantine_reason=QUARANTINE_REASON_OPAQUE_RESTRICTED,
+        )
+
+        for order, artifact_inputs in enumerate(
+            ((clear, quarantined), (quarantined, clear)),
+            start=1,
+        ):
+            with self.subTest(order=order), self.assertRaises(ValueError) as conflict:
+                prepare_raw_capture(
+                    self.store,
+                    mission_id="mission.1",
+                    executive_epoch_id=authority.executive_epoch_id,
+                    capture_kind="output",
+                    observation_id=f"formal-output-observation.duplicate-{order}",
+                    assignment_id="formal-session.duplicate-quarantine",
+                    provenance={"kind": "formal_attempt_output"},
+                    completion={"lifecycle": "completed"},
+                    artifacts=artifact_inputs,
+                    cas=self.cas,
+                )
+            self.assertIn("conflicting physical Blob metadata", str(conflict.exception))
+
+    def test_file_backed_raw_capture_replays_after_source_deletion_and_rejects_drift(
+        self,
+    ) -> None:
+        authority = self._open_direct_epoch()
+        source_root = Path(self.temporary.name) / "deleted-replay-source"
+        source_root.mkdir()
+        source = source_root / "result.bin"
+        payload = b"sealed result that becomes disposable after custody"
+        source.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def prepare_one(
+            *,
+            sha256: str = digest,
+            media_type: str = "application/octet-stream",
+        ) -> RawCaptureRecord:
+            return prepare_raw_capture(
+                self.store,
+                mission_id="mission.1",
+                executive_epoch_id=authority.executive_epoch_id,
+                capture_kind="output",
+                observation_id="formal-output-observation.deleted-replay",
+                assignment_id="formal-session.deleted-replay",
+                provenance={
+                    "kind": "formal_attempt_output",
+                    "attempt_id": "attempt.45",
+                },
+                completion={"lifecycle": "completed"},
+                artifacts=(
+                    RawCaptureArtifactFileInput(
+                        role="result",
+                        logical_name="result.bin",
+                        source_path=source,
+                        sha256=sha256,
+                        byte_length=len(payload),
+                        media_type=media_type,
+                    ),
+                ),
+                cas=self.cas,
+            )
+
+        first_record = prepare_one()
+        first = commit_raw_capture(
+            self.store,
+            cas=self.cas,
+            record=first_record,
+            lease=self.lease,
+            actor="formal-capture-boundary",
+        )
+        source.unlink()
+        self.assertFalse(source.exists())
+
+        replay_record = prepare_one()
+        replay = commit_raw_capture(
+            self.store,
+            cas=self.cas,
+            record=replay_record,
+            lease=self.lease,
+            actor="formal-capture-boundary",
+        )
+        self.assertTrue(replay.replayed)
+        self.assertEqual(first.project_commit, replay.project_commit)
+        self.assertEqual(self.cas.path_for_digest(digest).read_bytes(), payload)
+
+        metadata_drift = prepare_one(media_type="text/plain")
+        with self.assertRaises(StaleCommandError):
+            commit_raw_capture(
+                self.store,
+                cas=self.cas,
+                record=metadata_drift,
+                lease=self.lease,
+                actor="formal-capture-boundary",
+            )
+        digest_drift = prepare_one(sha256=hashlib.sha256(b"changed result").hexdigest())
+        with self.assertRaises(StaleCommandError):
+            commit_raw_capture(
+                self.store,
+                cas=self.cas,
+                record=digest_drift,
+                lease=self.lease,
+                actor="formal-capture-boundary",
+            )
+
+    def test_file_backed_raw_capture_rejects_unsafe_source_identity_and_collision(
+        self,
+    ) -> None:
+        authority = self._open_direct_epoch()
+        source_root = Path(self.temporary.name) / "source-safety"
+        source_root.mkdir()
+
+        def prepare_one(
+            source: Path,
+            *,
+            sha256: str,
+            byte_length: int,
+            observation: str,
+        ) -> None:
+            prepare_raw_capture(
+                self.store,
+                mission_id="mission.1",
+                executive_epoch_id=authority.executive_epoch_id,
+                capture_kind="output",
+                observation_id=observation,
+                assignment_id="formal-session.source-safety",
+                provenance={"kind": "formal_attempt_output"},
+                completion={"lifecycle": "completed"},
+                artifacts=(
+                    RawCaptureArtifactFileInput(
+                        role="result",
+                        logical_name="result.bin",
+                        source_path=source,
+                        sha256=sha256,
+                        byte_length=byte_length,
+                    ),
+                ),
+                cas=self.cas,
+            )
+
+        regular = source_root / "regular.bin"
+        regular.write_bytes(b"exact-source")
+        with self.assertRaises(EvidenceStoreError) as wrong_digest:
+            prepare_one(
+                regular,
+                sha256=hashlib.sha256(b"different").hexdigest(),
+                byte_length=regular.stat().st_size,
+                observation="formal-output-observation.wrong-digest",
+            )
+        self.assertEqual(wrong_digest.exception.code, "exact_file_digest_mismatch")
+
+        hard_link = source_root / "regular-hard-link.bin"
+        os.link(regular, hard_link)
+        with self.assertRaises(EvidenceStoreError) as linked:
+            prepare_one(
+                regular,
+                sha256=hashlib.sha256(b"exact-source").hexdigest(),
+                byte_length=regular.stat().st_size,
+                observation="formal-output-observation.hard-link",
+            )
+        self.assertEqual(linked.exception.code, "exact_file_link_unsupported")
+        hard_link.unlink()
+
+        directory = source_root / "not-a-file"
+        directory.mkdir()
+        with self.assertRaises(EvidenceStoreError) as non_regular:
+            prepare_one(
+                directory,
+                sha256=hashlib.sha256(b"").hexdigest(),
+                byte_length=0,
+                observation="formal-output-observation.non-regular",
+            )
+        self.assertEqual(non_regular.exception.code, "exact_file_not_regular")
+
+        symlink = source_root / "regular-symlink.bin"
+        try:
+            symlink.symlink_to(regular)
+        except OSError:
+            pass
+        else:
+            with self.assertRaises(EvidenceStoreError) as linked:
+                prepare_one(
+                    symlink,
+                    sha256=hashlib.sha256(b"exact-source").hexdigest(),
+                    byte_length=regular.stat().st_size,
+                    observation="formal-output-observation.symlink",
+                )
+            self.assertEqual(linked.exception.code, "exact_file_link_unsupported")
+
+        existing = self.cas.ingest_bytes(
+            b"existing-cas-object",
+            original_name="existing.bin",
+        )
+        with self.assertRaises(EvidenceStoreError) as collision:
+            prepare_one(
+                existing.path,
+                sha256=existing.record.sha256,
+                byte_length=existing.record.length,
+                observation="formal-output-observation.path-collision",
+            )
+        self.assertEqual(collision.exception.code, "exact_file_path_collision")
+
+    def test_exact_file_stream_rejects_source_mutation_and_cleans_stage(self) -> None:
+        source_root = Path(self.temporary.name) / "mutation-source"
+        source_root.mkdir()
+        source = source_root / "result.bin"
+        original = b"a" * (2 * 1024 * 1024)
+        source.write_bytes(original)
+
+        def mutate_after_stream(phase: str, path: Path) -> None:
+            if phase != "after_source_streamed":
+                return
+            with path.open("r+b") as stream:
+                stream.seek(0)
+                stream.write(b"b")
+                stream.flush()
+                os.fsync(stream.fileno())
+
+        with self.assertRaises(EvidenceStoreError) as changed:
+            self.cas.ingest_exact_file(
+                source,
+                expected_sha256=hashlib.sha256(original).hexdigest(),
+                expected_length=len(original),
+                original_name="result.bin",
+                fault_hook=mutate_after_stream,
+            )
+        self.assertEqual(changed.exception.code, "exact_file_changed")
+        self.assertEqual(tuple(self.cas.staging_root.iterdir()), ())
+
     def test_successor_evidence_meanings_are_independent_and_scope_capture_bytes(
         self,
     ) -> None:
@@ -430,9 +716,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             actor="coordinating-codex",
         )
         self.assertFalse(committed.replayed)
-        read_first = read_evidence_meaning(
-            self.store, evidence_id=first.evidence_id
-        )
+        read_first = read_evidence_meaning(self.store, evidence_id=first.evidence_id)
         self.assertEqual(read_first.revision, 1)
         self.assertEqual(read_first.sources, scopes)
         self.assertEqual(read_first.evidence.blob_roles, ())
@@ -493,15 +777,11 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             actor="coordinating-codex",
         )
         self.assertEqual(
-            read_evidence_meaning(
-                self.store, evidence_id=first.evidence_id
-            ).revision,
+            read_evidence_meaning(self.store, evidence_id=first.evidence_id).revision,
             2,
         )
         self.assertEqual(
-            read_evidence_meaning(
-                self.store, evidence_id=sibling.evidence_id
-            ).revision,
+            read_evidence_meaning(self.store, evidence_id=sibling.evidence_id).revision,
             1,
         )
         with self.store.snapshot_connection() as connection:
@@ -603,7 +883,9 @@ class MissionNativeEvidenceTests(unittest.TestCase):
                 evidence_before,
             )
 
-    def test_derived_evidence_uses_two_exact_interpreted_inputs_without_capture(self) -> None:
+    def test_derived_evidence_uses_two_exact_interpreted_inputs_without_capture(
+        self,
+    ) -> None:
         authority = self._open_direct_epoch()
         capture = prepare_raw_capture(
             self.store,
@@ -640,7 +922,9 @@ class MissionNativeEvidenceTests(unittest.TestCase):
         )
 
         inputs = []
-        for ordinal, evidence_id in enumerate(("evidence.synthesis.a", "evidence.synthesis.b")):
+        for ordinal, evidence_id in enumerate(
+            ("evidence.synthesis.a", "evidence.synthesis.b")
+        ):
             prepared = prepare_evidence_meaning(
                 authority=authority,
                 evidence_id=evidence_id,
@@ -649,7 +933,9 @@ class MissionNativeEvidenceTests(unittest.TestCase):
                 strength="exact_finite_identity",
                 semantic_role="result",
                 authority_basis="executive interpretation of exact captured material",
-                sources=(CaptureScope(capture.capture_id, ordinal, "complete artifact"),),
+                sources=(
+                    CaptureScope(capture.capture_id, ordinal, "complete artifact"),
+                ),
                 non_inferences=("does not establish RH",),
             )
             commit_evidence_meaning(
@@ -692,9 +978,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             actor="coordinating-codex",
         )
         self.assertFalse(committed.replayed)
-        persisted = read_evidence_meaning(
-            self.store, evidence_id=derived.evidence_id
-        )
+        persisted = read_evidence_meaning(self.store, evidence_id=derived.evidence_id)
         self.assertEqual(persisted.sources, ())
         self.assertEqual(
             persisted.interpreted_inputs,
@@ -736,9 +1020,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             int(self.store.read_metadata()["current_project_commit"]), before_noop
         )
         self.assertEqual(
-            read_evidence_meaning(
-                self.store, evidence_id=derived.evidence_id
-            ).revision,
+            read_evidence_meaning(self.store, evidence_id=derived.evidence_id).revision,
             1,
         )
 

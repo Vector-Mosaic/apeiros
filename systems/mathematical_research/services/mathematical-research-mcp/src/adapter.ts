@@ -20,9 +20,6 @@ import {
 } from "./mcp-contract.js";
 
 const PYTHON_EXECUTABLE = "python";
-const REQUEST_TIMEOUT_MS = 10_000;
-const MAX_STDOUT_BYTES = 1024 * 1024;
-const MAX_INPUT_BYTES = 8 * 1024 * 1024;
 
 const AUTHORITY_WRAPPER = "scripts/tools/validate_mathematical_research.py";
 const REMOTE_WRAPPER = "scripts/tools/rh_remote_research_verification.py";
@@ -30,23 +27,16 @@ const STATE_PATH =
   "systems/mathematical_research/projects/riemann_hypothesis/research_state.json";
 const STATE_SCHEMA_PATH =
   "systems/mathematical_research/contracts/schemas/research_state.schema.json";
-const CAMPAIGN_PATH =
-  "docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md";
-const PROTOCOL_PATH =
-  "docs/systems/mathematical_research/Operations/Research_Protocol.md";
 const REMOTE_PROFILE_PATH =
   "systems/mathematical_research/contracts/rh_remote_research_verification_profile.v1.json";
 const REMOTE_EVIDENCE_PREFIX =
   "artifacts/workstation_control/remote_compute/collected";
 
 export type ValidationErrorClass =
-  | "busy"
   | "input_unavailable"
   | "input_unsafe"
   | "input_changed"
   | "child_unavailable"
-  | "child_timeout"
-  | "child_output_too_large"
   | "child_contract_invalid"
   | "child_exit_invalid"
   | "invalid_evidence";
@@ -69,14 +59,12 @@ export interface MathematicalResearchValidationClient {
 }
 
 interface SpawnedChild {
-  readonly pid?: number;
   readonly stdout: Readable;
   once(event: "error", listener: (error: Error) => void): this;
   once(
     event: "close",
     listener: (code: number | null, signal: NodeJS.Signals | null) => void,
   ): this;
-  kill(signal?: NodeJS.Signals | number): boolean;
 }
 
 export type SpawnLike = (
@@ -85,15 +73,9 @@ export type SpawnLike = (
   options: SpawnOptions,
 ) => SpawnedChild;
 
-export type KillTree = (child: SpawnedChild) => Promise<void>;
-
 interface AdapterOptions {
   repoRoot?: string;
   spawnImpl?: SpawnLike;
-  killTree?: KillTree;
-  timeoutMs?: number;
-  maxStdoutBytes?: number;
-  maxInputBytes?: number;
 }
 
 interface InputDigest {
@@ -108,69 +90,6 @@ interface ChildResult {
 
 const nodeSpawn: SpawnLike = (command, args, options) =>
   spawn(command, [...args], options) as unknown as SpawnedChild;
-
-function windowsTaskkillPath(): string | undefined {
-  const systemRoot = environmentValue("SYSTEMROOT") ?? environmentValue("WINDIR");
-  if (!systemRoot || !path.win32.isAbsolute(systemRoot)) return undefined;
-  return path.win32.join(systemRoot, "System32", "taskkill.exe");
-}
-
-async function defaultKillTree(child: SpawnedChild): Promise<void> {
-  const pid = child.pid;
-  if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0) return;
-  if (process.platform !== "win32") {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // The child may have exited between timeout detection and teardown.
-      }
-    }
-    return;
-  }
-
-  const taskkillPath = windowsTaskkillPath();
-  if (taskkillPath !== undefined) {
-    const taskkillSucceeded = await new Promise<boolean>((resolve) => {
-      let settled = false;
-      let killer;
-      try {
-        killer = spawn(taskkillPath, ["/PID", String(pid), "/T", "/F"], {
-          shell: false,
-          windowsHide: true,
-          stdio: "ignore",
-        });
-      } catch {
-        resolve(false);
-        return;
-      }
-      const finish = (succeeded: boolean): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve(succeeded);
-      };
-      const timer = setTimeout(() => {
-        try {
-          killer.kill("SIGKILL");
-        } catch {
-          // The cleanup helper may already have exited.
-        }
-        finish(false);
-      }, 750);
-      killer.once("error", () => finish(false));
-      killer.once("close", (code) => finish(code === 0));
-    });
-    if (taskkillSucceeded) return;
-  }
-  try {
-    child.kill("SIGKILL");
-  } catch {
-    // Fail closed without resolving a task-kill helper through PATH.
-  }
-}
 
 function defaultRepoRoot(): string {
   const sourcePath = fileURLToPath(import.meta.url);
@@ -231,7 +150,6 @@ async function rejectSymlinkAncestors(repoRoot: string, relativePath: string): P
 async function digestFixedInput(
   repoRoot: string,
   relativePath: string,
-  maxInputBytes: number,
 ): Promise<InputDigest> {
   await rejectSymlinkAncestors(repoRoot, relativePath);
   const candidate = path.resolve(repoRoot, ...relativePath.split("/"));
@@ -250,45 +168,58 @@ async function digestFixedInput(
   if (!containedRelativePath(realRepoRoot, realCandidate) || !stat.isFile()) {
     throw new MathematicalResearchValidationError("input_unsafe");
   }
-  if (!Number.isSafeInteger(stat.size) || stat.size < 1 || stat.size > maxInputBytes) {
-    throw new MathematicalResearchValidationError("input_unsafe");
-  }
-  let bytes: Buffer;
+  const digest = createHash("sha256");
+  let observedBytes = 0;
   try {
-    bytes = await fs.readFile(realCandidate);
-  } catch {
+    const handle = await fs.open(realCandidate, "r");
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.size !== stat.size) {
+        throw new MathematicalResearchValidationError("input_changed");
+      }
+      for await (const chunk of handle.createReadStream({ autoClose: false })) {
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        observedBytes += bytes.byteLength;
+        digest.update(bytes);
+      }
+      const closed = await handle.stat();
+      if (closed.size !== opened.size || closed.mtimeMs !== opened.mtimeMs) {
+        throw new MathematicalResearchValidationError("input_changed");
+      }
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if (error instanceof MathematicalResearchValidationError) throw error;
     throw new MathematicalResearchValidationError("input_unavailable");
   }
-  if (bytes.byteLength !== stat.size || bytes.byteLength > maxInputBytes) {
-    throw new MathematicalResearchValidationError("input_unsafe");
+  if (observedBytes !== stat.size) {
+    throw new MathematicalResearchValidationError("input_changed");
   }
   return {
     relativePath,
-    sha256: createHash("sha256").update(bytes).digest("hex"),
+    sha256: digest.digest("hex"),
   };
 }
 
 async function digestFixedInputs(
   repoRoot: string,
   relativePaths: readonly string[],
-  maxInputBytes: number,
 ): Promise<InputDigest[]> {
   return Promise.all(
-    relativePaths.map((item) => digestFixedInput(repoRoot, item, maxInputBytes)),
+    relativePaths.map((item) => digestFixedInput(repoRoot, item)),
   );
 }
 
 async function assertInputsUnchanged(
   repoRoot: string,
   before: readonly InputDigest[],
-  maxInputBytes: number,
 ): Promise<void> {
   let after: InputDigest[];
   try {
     after = await digestFixedInputs(
       repoRoot,
       before.map((item) => item.relativePath),
-      maxInputBytes,
     );
   } catch {
     throw new MathematicalResearchValidationError("input_changed");
@@ -301,10 +232,8 @@ async function assertInputsUnchanged(
   }
 }
 
-function authorityInputPaths(scope: "all" | "state" | "campaign"): string[] {
-  return scope === "state"
-    ? [AUTHORITY_WRAPPER, STATE_PATH, STATE_SCHEMA_PATH]
-    : [AUTHORITY_WRAPPER, STATE_PATH, STATE_SCHEMA_PATH, CAMPAIGN_PATH, PROTOCOL_PATH];
+function authorityInputPaths(): string[] {
+  return [AUTHORITY_WRAPPER, STATE_PATH, STATE_SCHEMA_PATH];
 }
 
 function remoteInputPaths(attemptId: string): string[] {
@@ -332,7 +261,7 @@ const FindingWireSchema = z
 
 const ErrorWireSchema = z
   .object({
-    code: z.string().min(1).max(128),
+    code: z.string().min(1),
   })
   .strip();
 
@@ -344,12 +273,11 @@ const AuthorityWireSchema = z
     verb: z.literal("validate"),
     data: z
       .object({
-        scope: z.enum(["all", "state", "campaign"]),
         counts: z.record(z.string(), z.unknown()),
-        findings: z.array(FindingWireSchema).max(8192),
+        findings: z.array(FindingWireSchema),
       })
       .strip(),
-    errors: z.array(ErrorWireSchema).max(8192),
+    errors: z.array(ErrorWireSchema),
   })
   .strip();
 
@@ -364,22 +292,19 @@ const RemoteWireSchema = z
         attempt_id: RemoteAttemptIdSchema.optional(),
         valid: z.boolean().optional(),
         verification_outcome: z.enum(["passed", "failed", "invalid"]).optional(),
-        evidence_class: z.string().max(128).optional(),
-        mathematical_effect: z.string().max(32).optional(),
+        evidence_class: z.string().optional(),
+        mathematical_effect: z.string().optional(),
         may_promote_claim: z.boolean().optional(),
         may_change_proof_state: z.boolean().optional(),
       })
       .strip(),
-    errors: z.array(ErrorWireSchema).max(8192),
+    errors: z.array(ErrorWireSchema),
   })
   .strip();
 
-function parseAuthorityResult(
-  result: ChildResult,
-  expectedScope: "all" | "state" | "campaign",
-): ValidateAuthorityOutput {
+function parseAuthorityResult(result: ChildResult): ValidateAuthorityOutput {
   const parsed = AuthorityWireSchema.safeParse(decodeJson(result.stdout));
-  if (!parsed.success || parsed.data.data.scope !== expectedScope) {
+  if (!parsed.success) {
     throw new MathematicalResearchValidationError("child_contract_invalid");
   }
   const value = parsed.data;
@@ -405,7 +330,6 @@ function parseAuthorityResult(
   }
   return ValidateAuthorityOutputSchema.parse({
     valid,
-    scope: expectedScope,
     finding_count: value.data.findings.length,
     error_count: errorCount,
     counts: counts.data,
@@ -459,17 +383,11 @@ function parseRemoteResult(
   });
 }
 
-async function runBoundedChild(
+async function runChild(
   spawnImpl: SpawnLike,
-  killTree: KillTree,
   repoRoot: string,
   args: readonly string[],
-  timeoutMs: number,
-  maxStdoutBytes: number,
 ): Promise<ChildResult> {
-  if (process.platform === "win32" && windowsTaskkillPath() === undefined) {
-    throw new MathematicalResearchValidationError("child_unavailable");
-  }
   let child: SpawnedChild;
   try {
     child = spawnImpl(PYTHON_EXECUTABLE, args, {
@@ -488,39 +406,22 @@ async function runBoundedChild(
     const chunks: Buffer[] = [];
     let totalBytes = 0;
     let settled = false;
-    let stopping = false;
-    const settleError = (errorClass: ValidationErrorClass, terminate: boolean): void => {
-      if (settled || stopping) return;
-      stopping = true;
-      clearTimeout(timer);
-      child.stdout.removeAllListeners("data");
-      const cleanup = terminate ? killTree(child) : Promise.resolve();
-      void cleanup.finally(() => {
-        if (settled) return;
-        settled = true;
-        reject(new MathematicalResearchValidationError(errorClass));
-      });
+    const settleError = (errorClass: ValidationErrorClass): void => {
+      if (settled) return;
+      settled = true;
+      reject(new MathematicalResearchValidationError(errorClass));
     };
-    const timer = setTimeout(
-      () => settleError("child_timeout", true),
-      timeoutMs,
-    );
 
     child.stdout.on("data", (chunk: Buffer | string) => {
       if (settled) return;
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       totalBytes += bytes.byteLength;
-      if (totalBytes > maxStdoutBytes) {
-        settleError("child_output_too_large", true);
-        return;
-      }
       chunks.push(bytes);
     });
-    child.once("error", () => settleError("child_unavailable", true));
+    child.once("error", () => settleError("child_unavailable"));
     child.once("close", (code) => {
-      if (settled || stopping) return;
+      if (settled) return;
       settled = true;
-      clearTimeout(timer);
       if (code === null || !Number.isSafeInteger(code)) {
         reject(new MathematicalResearchValidationError("child_exit_invalid"));
         return;
@@ -550,117 +451,69 @@ export class ChildProcessMathematicalResearchValidationClient
 {
   readonly #repoRoot: string;
   readonly #spawn: SpawnLike;
-  readonly #killTree: KillTree;
-  readonly #timeoutMs: number;
-  readonly #maxStdoutBytes: number;
-  readonly #maxInputBytes: number;
-  #inFlight = false;
 
   constructor(options: AdapterOptions = {}) {
     this.#repoRoot = path.resolve(options.repoRoot ?? defaultRepoRoot());
     this.#spawn = options.spawnImpl ?? nodeSpawn;
-    this.#killTree = options.killTree ?? defaultKillTree;
-    this.#timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
-    this.#maxStdoutBytes = options.maxStdoutBytes ?? MAX_STDOUT_BYTES;
-    this.#maxInputBytes = options.maxInputBytes ?? MAX_INPUT_BYTES;
-    if (
-      !Number.isInteger(this.#timeoutMs) ||
-      this.#timeoutMs < 1 ||
-      !Number.isInteger(this.#maxStdoutBytes) ||
-      this.#maxStdoutBytes < 1 ||
-      !Number.isInteger(this.#maxInputBytes) ||
-      this.#maxInputBytes < 1
-    ) {
-      throw new TypeError("Validation adapter limits must be positive integers.");
-    }
-  }
-
-  async #exclusive<T>(operation: () => Promise<T>): Promise<T> {
-    if (this.#inFlight) {
-      throw new MathematicalResearchValidationError("busy");
-    }
-    this.#inFlight = true;
-    try {
-      return await operation();
-    } finally {
-      this.#inFlight = false;
-    }
   }
 
   async validateAuthority(input: ValidateAuthorityInput): Promise<ValidateAuthorityOutput> {
-    const safeInput = ValidateAuthorityInputSchema.parse(input);
-    return this.#exclusive(async () => {
-      const before = await digestFixedInputs(
+    ValidateAuthorityInputSchema.parse(input);
+    const before = await digestFixedInputs(this.#repoRoot, authorityInputPaths());
+    const result = await runChild(
+      this.#spawn,
+      this.#repoRoot,
+      [
+        "-I",
+        "-B",
+        path.join(this.#repoRoot, ...AUTHORITY_WRAPPER.split("/")),
+        "validate",
+        "--root",
         this.#repoRoot,
-        authorityInputPaths(safeInput.scope),
-        this.#maxInputBytes,
-      );
-      const result = await runBoundedChild(
-        this.#spawn,
-        this.#killTree,
-        this.#repoRoot,
-        [
-          "-I",
-          "-B",
-          path.join(this.#repoRoot, ...AUTHORITY_WRAPPER.split("/")),
-          "validate",
-          "--root",
-          this.#repoRoot,
-          "--scope",
-          safeInput.scope,
-          "--format",
-          "json",
-        ],
-        this.#timeoutMs,
-        this.#maxStdoutBytes,
-      );
-      await assertInputsUnchanged(this.#repoRoot, before, this.#maxInputBytes);
-      return parseAuthorityResult(result, safeInput.scope);
-    });
+        "--format",
+        "json",
+      ],
+    );
+    await assertInputsUnchanged(this.#repoRoot, before);
+    return parseAuthorityResult(result);
   }
 
   async validateRemoteAttempt(
     input: ValidateRemoteAttemptInput,
   ): Promise<ValidateRemoteAttemptOutput> {
     const safeInput = ValidateRemoteAttemptInputSchema.parse(input);
-    return this.#exclusive(async () => {
-      try {
-        const before = await digestFixedInputs(
-          this.#repoRoot,
-          remoteInputPaths(safeInput.attempt_id),
-          this.#maxInputBytes,
-        );
-        const result = await runBoundedChild(
-          this.#spawn,
-          this.#killTree,
-          this.#repoRoot,
-          [
-            "-I",
-            "-B",
-            path.join(this.#repoRoot, ...REMOTE_WRAPPER.split("/")),
-            "validate",
-            "--attempt-id",
-            safeInput.attempt_id,
-            "--format",
-            "json",
-          ],
-          this.#timeoutMs,
-          this.#maxStdoutBytes,
-        );
-        await assertInputsUnchanged(this.#repoRoot, before, this.#maxInputBytes);
-        return parseRemoteResult(result, safeInput.attempt_id);
-      } catch (error) {
-        const errorClass = validationErrorClass(error);
-        if (
-          errorClass === "input_unavailable" ||
-          errorClass === "input_unsafe" ||
-          errorClass === "input_changed"
-        ) {
-          throw new MathematicalResearchValidationError("invalid_evidence");
-        }
-        throw error;
+    try {
+      const before = await digestFixedInputs(
+        this.#repoRoot,
+        remoteInputPaths(safeInput.attempt_id),
+      );
+      const result = await runChild(
+        this.#spawn,
+        this.#repoRoot,
+        [
+          "-I",
+          "-B",
+          path.join(this.#repoRoot, ...REMOTE_WRAPPER.split("/")),
+          "validate",
+          "--attempt-id",
+          safeInput.attempt_id,
+          "--format",
+          "json",
+        ],
+      );
+      await assertInputsUnchanged(this.#repoRoot, before);
+      return parseRemoteResult(result, safeInput.attempt_id);
+    } catch (error) {
+      const errorClass = validationErrorClass(error);
+      if (
+        errorClass === "input_unavailable" ||
+        errorClass === "input_unsafe" ||
+        errorClass === "input_changed"
+      ) {
+        throw new MathematicalResearchValidationError("invalid_evidence");
       }
-    });
+      throw error;
+    }
   }
 }
 

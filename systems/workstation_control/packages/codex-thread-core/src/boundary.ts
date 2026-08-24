@@ -76,6 +76,7 @@ export type GoalEpochEnvironmentSelection = Readonly<{
 }>
 
 export type GoalEpochCapabilityRootSelection = Readonly<{
+  kind: 'skill' | 'plugin'
   id: string
   location: Readonly<{
     type: 'environment'
@@ -84,13 +85,29 @@ export type GoalEpochCapabilityRootSelection = Readonly<{
   }>
 }>
 
+export type GoalEpochToolAllowlistSelection = Readonly<{
+  id: string
+  enabledTools: readonly string[]
+}>
+
+export type GoalEpochBrowserSelection = Readonly<{
+  mode: 'isolated_ephemeral_unauthenticated'
+}>
+
+export type GoalEpochCapabilitySelections = Readonly<{
+  localRoots: readonly GoalEpochCapabilityRootSelection[]
+  mcpServers: readonly GoalEpochToolAllowlistSelection[]
+  apps: readonly GoalEpochToolAllowlistSelection[]
+  browser: GoalEpochBrowserSelection | null
+}>
+
 export type BoundedGoalEpochRequest = {
   objective: string
   developerInstructions: string
   instructionHierarchy?: GoalEpochInstructionHierarchy
   dynamicTools: readonly DynamicToolSpec[]
   environments?: readonly GoalEpochEnvironmentSelection[]
-  selectedCapabilityRoots?: readonly GoalEpochCapabilityRootSelection[]
+  selectedCapabilities?: GoalEpochCapabilitySelections
 }
 
 export type BoundedGoalEpochIdentity = {
@@ -245,6 +262,10 @@ export type CodexAppServerBoundaryOptions = {
     context: GoalEpochOperationContext,
   ) => Promise<void>
   onGoalEpochIdentityMaterialized?: (identity: GoalEpochMaterializedIdentity) => Promise<void>
+  /** Exhaustive ids of protected App-Server MCP definitions selectable by a Mission. */
+  trustedMcpServerIds?: readonly string[]
+  /** Exhaustive ids of protected connector definitions selectable by a Mission. */
+  trustedAppIds?: readonly string[]
 }
 
 type ResolvedInstructionSource = Readonly<{ path: string; content: string }>
@@ -259,7 +280,9 @@ type ValidatedBoundedGoalEpochRequest = {
   reasoningEffort: string
   dynamicTools: readonly DynamicToolSpec[]
   environments: readonly GoalEpochEnvironmentSelection[]
-  selectedCapabilityRoots: readonly GoalEpochCapabilityRootSelection[]
+  selectedCapabilities: GoalEpochCapabilitySelections
+  trustedMcpServerIds: readonly string[]
+  trustedAppIds: readonly string[]
   workspaceRoot: string
 }
 
@@ -342,6 +365,41 @@ function requireNonEmpty(value: unknown, field: string): string {
     throw new Error(field + ' must be a non-empty string')
   }
   return value.trim()
+}
+
+function requireClosedObject(
+  value: unknown,
+  keys: readonly string[],
+  field: string,
+): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(field + ' must be one object')
+  }
+  const record = value as Record<string, unknown>
+  const actual = Object.keys(record).sort()
+  const expected = [...keys].sort()
+  if (
+    actual.length !== expected.length ||
+    actual.some((key, index) => key !== expected[index])
+  ) {
+    throw new Error(field + ' has the wrong closed shape')
+  }
+  return record
+}
+
+function requireExactIdentifier(value: unknown, field: string): string {
+  if (
+    typeof value !== 'string' ||
+    !value ||
+    value.trim() !== value ||
+    [...value].some((character) => {
+      const codePoint = character.codePointAt(0) ?? 0
+      return codePoint < 32 || codePoint === 127
+    })
+  ) {
+    throw new Error(field + ' must be one exact trimmed identifier without control characters')
+  }
+  return value
 }
 
 function normalizeRoots(values: readonly string[] | undefined, field: string): string[] {
@@ -533,17 +591,14 @@ function normalizeEnvironmentSelections(
 }
 
 function normalizeCapabilityRootSelections(
-  values: readonly GoalEpochCapabilityRootSelection[] | undefined,
+  values: readonly GoalEpochCapabilityRootSelection[],
   environments: readonly GoalEpochEnvironmentSelection[],
   readOnlyRoots: readonly string[],
   writableRoot: string,
   protectedRoot: string,
 ): GoalEpochCapabilityRootSelection[] {
-  if (values === undefined) {
-    return []
-  }
   if (!Array.isArray(values)) {
-    throw new Error('selectedCapabilityRoots must be an array')
+    throw new Error('selectedCapabilities.localRoots must be an array')
   }
   const environmentById = new Map(
     environments.map((environment) => [environment.environmentId, environment]),
@@ -554,26 +609,40 @@ function normalizeCapabilityRootSelections(
   )
   const canonicalProtected = canonicalProtectedRoot(protectedRoot)
   const normalized = values.map((value, index) => {
-    if (!value?.location || value.location.type !== 'environment') {
-      throw new Error('selectedCapabilityRoots must use an environment location')
+    const root = requireClosedObject(
+      value,
+      ['kind', 'id', 'location'],
+      `selectedCapabilities.localRoots[${index}]`,
+    )
+    if (root.kind !== 'skill' && root.kind !== 'plugin') {
+      throw new Error('selectedCapabilities.localRoots.kind must be skill or plugin')
+    }
+    const kind: 'skill' | 'plugin' = root.kind
+    const location = requireClosedObject(
+      root.location,
+      ['type', 'environmentId', 'path'],
+      `selectedCapabilities.localRoots[${index}].location`,
+    )
+    if (location.type !== 'environment') {
+      throw new Error('selectedCapabilities.localRoots must use an environment location')
     }
     const environmentId = requireNonEmpty(
-      value.location.environmentId,
-      'selectedCapabilityRoots.location.environmentId',
+      location.environmentId,
+      'selectedCapabilities.localRoots.location.environmentId',
     )
     const environment = environmentById.get(environmentId)
     if (!environment) {
-      throw new Error('selectedCapabilityRoots must reference a supplied environment')
+      throw new Error('selectedCapabilities.localRoots must reference a supplied environment')
     }
     if (environmentId !== LOCAL_ENVIRONMENT_ID) {
-      throw new Error('selectedCapabilityRoots currently support only the local environment')
+      throw new Error('selectedCapabilities.localRoots currently support only the local environment')
     }
     const selectedRootInput = requireNonEmpty(
-      value.location.path,
-      `selectedCapabilityRoots[${index}].location.path`,
+      location.path,
+      `selectedCapabilities.localRoots[${index}].location.path`,
     )
     if (!path.isAbsolute(selectedRootInput)) {
-      throw new Error(`selectedCapabilityRoots[${index}].location.path must be an absolute local path`)
+      throw new Error(`selectedCapabilities.localRoots[${index}].location.path must be an absolute local path`)
     }
     const lexicalSelectedRoot = path.resolve(selectedRootInput)
     const lexicalWritableRoot = path.resolve(writableRoot)
@@ -582,21 +651,21 @@ function normalizeCapabilityRootSelections(
       pathIsWithin(lexicalWritableRoot, lexicalSelectedRoot) ||
       pathIsWithin(lexicalSelectedRoot, lexicalWritableRoot)
     ) {
-      throw new Error('selectedCapabilityRoots must not overlap the writable Goal root')
+      throw new Error('selectedCapabilities.localRoots must not overlap the writable Goal root')
     }
     if (
       pathIsWithin(lexicalProtectedRoot, lexicalSelectedRoot) ||
       pathIsWithin(lexicalSelectedRoot, lexicalProtectedRoot)
     ) {
-      throw new Error('selectedCapabilityRoots must not overlap the protected Goal root')
+      throw new Error('selectedCapabilities.localRoots must not overlap the protected Goal root')
     }
     const selectedRoot = existingNonSymlinkDirectory(
       selectedRootInput,
-      `selectedCapabilityRoots[${index}].location.path`,
+      `selectedCapabilities.localRoots[${index}].location.path`,
     )
     if (!canonicalReadOnlyRoots.some((root) => pathIsWithin(root, selectedRoot))) {
       throw new Error(
-        'selectedCapabilityRoots must stay inside one authorized read-only Goal root',
+        'selectedCapabilities.localRoots must stay inside one authorized read-only Goal root',
       )
     }
     const canonicalWritableRoot = canonicalProtectedRoot(writableRoot)
@@ -604,20 +673,21 @@ function normalizeCapabilityRootSelections(
       pathIsWithin(canonicalWritableRoot, selectedRoot) ||
       pathIsWithin(selectedRoot, canonicalWritableRoot)
     ) {
-      throw new Error('selectedCapabilityRoots must not overlap the writable Goal root')
+      throw new Error('selectedCapabilities.localRoots must not overlap the writable Goal root')
     }
     if (
       pathIsWithin(canonicalProtected, selectedRoot) ||
       pathIsWithin(selectedRoot, canonicalProtected)
     ) {
-      throw new Error('selectedCapabilityRoots must not overlap the protected Goal root')
+      throw new Error('selectedCapabilities.localRoots must not overlap the protected Goal root')
     }
     rejectSymlinksBelow(
       selectedRoot,
-      `selectedCapabilityRoots[${index}].location.path`,
+      `selectedCapabilities.localRoots[${index}].location.path`,
     )
     return {
-      id: requireNonEmpty(value.id, 'selectedCapabilityRoots.id'),
+      kind,
+      id: requireExactIdentifier(root.id, 'selectedCapabilities.localRoots.id'),
       location: {
         type: 'environment' as const,
         environmentId,
@@ -626,23 +696,146 @@ function normalizeCapabilityRootSelections(
     }
   })
   if (new Set(normalized.map((value) => value.id)).size !== normalized.length) {
-    throw new Error('selectedCapabilityRoots must not contain duplicate ids')
+    throw new Error('selectedCapabilities.localRoots must not contain duplicate ids')
+  }
+  const selectedPathKeys = normalized.map((value) =>
+    process.platform === 'win32'
+      ? value.location.path.toLowerCase()
+      : value.location.path,
+  )
+  if (new Set(selectedPathKeys).size !== normalized.length) {
+    throw new Error('selectedCapabilities.localRoots must not contain duplicate paths')
   }
   return normalized
 }
 
-function goalFeatureConfig(): Record<string, boolean> {
+function normalizeToolAllowlistSelections(
+  values: readonly GoalEpochToolAllowlistSelection[],
+  field: string,
+): GoalEpochToolAllowlistSelection[] {
+  if (!Array.isArray(values)) {
+    throw new Error(field + ' must be an array')
+  }
+  const normalized = values.map((value, index) => {
+    const location = `${field}[${index}]`
+    const record = requireClosedObject(value, ['id', 'enabledTools'], location)
+    const id = requireExactIdentifier(record.id, `${location}.id`)
+    if (!Array.isArray(record.enabledTools)) {
+      throw new Error(`${location}.enabledTools must be an array`)
+    }
+    const enabledTools = record.enabledTools.map((tool, toolIndex) =>
+      requireExactIdentifier(tool, `${location}.enabledTools[${toolIndex}]`),
+    )
+    if (enabledTools.length === 0) {
+      throw new Error(`${location}.enabledTools must name at least one exact tool`)
+    }
+    if (new Set(enabledTools).size !== enabledTools.length) {
+      throw new Error(`${location}.enabledTools must not contain duplicate tools`)
+    }
+    return { id, enabledTools }
+  })
+  if (new Set(normalized.map((value) => value.id)).size !== normalized.length) {
+    throw new Error(field + ' must not contain duplicate ids')
+  }
+  return normalized
+}
+
+function normalizeTrustedCapabilityIds(
+  values: readonly string[] | undefined,
+  field: 'trustedMcpServerIds' | 'trustedAppIds',
+): string[] {
+  if (values === undefined) {
+    return []
+  }
+  if (!Array.isArray(values)) {
+    throw new Error(field + ' must be an array')
+  }
+  const normalized = values.map((value, index) =>
+    requireExactIdentifier(value, `${field}[${index}]`),
+  )
+  if (new Set(normalized).size !== normalized.length) {
+    throw new Error(field + ' must not contain duplicate ids')
+  }
+  return normalized
+}
+
+function normalizeCapabilitySelections(
+  value: GoalEpochCapabilitySelections | undefined,
+  environments: readonly GoalEpochEnvironmentSelection[],
+  readOnlyRoots: readonly string[],
+  writableRoot: string,
+  protectedRoot: string,
+  trustedMcpServerIds: readonly string[],
+  trustedAppIds: readonly string[],
+): GoalEpochCapabilitySelections {
+  const supplied = value ?? {
+    localRoots: [],
+    mcpServers: [],
+    apps: [],
+    browser: null,
+  }
+  const selection = requireClosedObject(
+    supplied,
+    ['localRoots', 'mcpServers', 'apps', 'browser'],
+    'selectedCapabilities',
+  )
+  const localRoots = normalizeCapabilityRootSelections(
+    selection.localRoots as readonly GoalEpochCapabilityRootSelection[],
+    environments,
+    readOnlyRoots,
+    writableRoot,
+    protectedRoot,
+  )
+  const mcpServers = normalizeToolAllowlistSelections(
+    selection.mcpServers as readonly GoalEpochToolAllowlistSelection[],
+    'selectedCapabilities.mcpServers',
+  )
+  const trusted = new Set(trustedMcpServerIds)
+  const untrusted = mcpServers.find((server) => !trusted.has(server.id))
+  if (untrusted) {
+    throw new Error(
+      `selectedCapabilities.mcpServers contains untrusted preconfigured server id ${untrusted.id}`,
+    )
+  }
+  const apps = normalizeToolAllowlistSelections(
+    selection.apps as readonly GoalEpochToolAllowlistSelection[],
+    'selectedCapabilities.apps',
+  )
+  const trustedApps = new Set(trustedAppIds)
+  const untrustedApp = apps.find((app) => !trustedApps.has(app.id))
+  if (untrustedApp) {
+    throw new Error(
+      `selectedCapabilities.apps contains untrusted connector id ${untrustedApp.id}`,
+    )
+  }
+  const browserRecord = selection.browser === null
+    ? null
+    : requireClosedObject(selection.browser, ['mode'], 'selectedCapabilities.browser')
+  if (
+    browserRecord !== null &&
+    browserRecord.mode !== 'isolated_ephemeral_unauthenticated'
+  ) {
+    throw new Error(
+      'selectedCapabilities.browser must select only the isolated ephemeral unauthenticated browser',
+    )
+  }
   return {
-    apps: false,
-    browser_use: false,
-    browser_use_external: false,
-    computer_use: false,
-    enable_mcp_apps: false,
+    localRoots,
+    mcpServers,
+    apps,
+    browser: browserRecord === null
+      ? null
+      : { mode: 'isolated_ephemeral_unauthenticated' },
+  }
+}
+
+function goalProcessFeatureConfig(): Record<string, boolean> {
+  return {
+    browser_use_full_cdp_access: false,
     goals: true,
     in_app_browser: false,
     multi_agent: true,
     plugin_sharing: false,
-    plugins: false,
     remote_plugin: false,
     remote_models: false,
     rollout_budget: false,
@@ -650,6 +843,66 @@ function goalFeatureConfig(): Record<string, boolean> {
     skill_mcp_dependency_install: false,
     token_budget: false,
   }
+}
+
+function goalThreadFeatureConfig(
+  selected: GoalEpochCapabilitySelections,
+): Record<string, boolean> {
+  const hasApps = selected.apps.length > 0
+  const hasBrowser = selected.browser !== null
+  const hasPlugins = selected.localRoots.some((root) => root.kind === 'plugin')
+  return {
+    ...goalProcessFeatureConfig(),
+    apps: hasApps,
+    browser_use: hasBrowser,
+    browser_use_external: hasBrowser,
+    computer_use: hasBrowser,
+    enable_mcp_apps: hasApps,
+    plugins: hasPlugins,
+  }
+}
+
+function quotedTomlKeySegment(value: string): string {
+  return JSON.stringify(value)
+}
+
+function goalCapabilityThreadConfig(
+  selected: GoalEpochCapabilitySelections,
+  trustedMcpServerIds: readonly string[],
+  trustedAppIds: readonly string[],
+): Record<string, unknown> {
+  const config: Record<string, unknown> = {
+    'orchestrator.skills.enabled': selected.localRoots.length > 0,
+    'orchestrator.mcp.enabled': selected.mcpServers.length > 0,
+    'apps._default.enabled': false,
+    'apps._default.destructive_enabled': false,
+    'apps._default.open_world_enabled': false,
+  }
+  const selectedMcpById = new Map(
+    selected.mcpServers.map((server) => [server.id, server]),
+  )
+  for (const id of trustedMcpServerIds) {
+    const key = `mcp_servers.${quotedTomlKeySegment(id)}`
+    const selection = selectedMcpById.get(id)
+    config[`${key}.enabled`] = selection !== undefined
+    config[`${key}.enabled_tools`] = selection ? [...selection.enabledTools] : []
+  }
+  const selectedAppById = new Map(selected.apps.map((app) => [app.id, app]))
+  for (const id of trustedAppIds) {
+    const key = `apps.${quotedTomlKeySegment(id)}`
+    const app = selectedAppById.get(id)
+    config[`${key}.enabled`] = app !== undefined
+    config[`${key}.default_tools_enabled`] = false
+    config[`${key}.default_tools_approval_mode`] = 'auto'
+    config[`${key}.destructive_enabled`] = false
+    config[`${key}.open_world_enabled`] = false
+    for (const tool of app?.enabledTools ?? []) {
+      const toolKey = `${key}.tools.${quotedTomlKeySegment(tool)}`
+      config[`${toolKey}.enabled`] = true
+      config[`${toolKey}.approval_mode`] = 'auto'
+    }
+  }
+  return config
 }
 
 // Codex 0.144.1 has no null/unbounded representation for its V2 thread capacity.
@@ -833,7 +1086,7 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'extends = ":workspace"',
     'workspace_roots = { ' + workspaceRoots + ' }',
     'filesystem = { ' + filesystem + ' }',
-    'network = { enabled = true } }',
+    'network = { enabled = true, mode = "limited", allow_local_binding = false, allow_upstream_proxy = false, dangerously_allow_non_loopback_proxy = false, dangerously_allow_all_unix_sockets = false, domains = { "*" = "allow" } } }',
   ].join(', ')
   const overrides = [
     'permissions.' + policy.permissionProfileId + '=' + profile,
@@ -851,17 +1104,17 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'project_root_markers=[]',
     'skills.bundled.enabled=false',
     'orchestrator.skills.enabled=true',
-    'orchestrator.mcp.enabled=false',
     'tools.experimental_request_user_input.enabled=false',
     'features.multi_agent_v2.enabled=true',
     'features.multi_agent_v2.hide_spawn_agent_metadata=true',
+    'features.network_proxy.enabled=true',
     'features.multi_agent_v2.max_concurrent_threads_per_session=' +
       CODEX_V2_THREAD_CAPACITY_TOML,
     'features.multi_agent_v2.root_agent_usage_hint_text=' +
       JSON.stringify(CODEX_V2_ROOT_AGENT_USAGE_HINT),
     'features.multi_agent_v2.subagent_usage_hint_text=' +
       JSON.stringify(CODEX_V2_SUBAGENT_USAGE_HINT),
-    ...Object.entries(goalFeatureConfig()).map(([name, enabled]) => 'features.' + name + '=' + enabled),
+    ...Object.entries(goalProcessFeatureConfig()).map(([name, enabled]) => 'features.' + name + '=' + enabled),
   ]
   return ['--strict-config', ...overrides.flatMap((value) => ['-c', value])]
 }
@@ -1010,21 +1263,6 @@ function asThreadSummary(value: unknown): CodexRawThreadSummary | null {
     id: candidate.id,
     name: typeof candidate.name === 'string' ? candidate.name : null,
   } as CodexRawThreadSummary
-}
-
-function coerceThreadListResult(message: any): CodexRawThreadSummary[] {
-  const result = extractThreadResult(message)
-  const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : null
-  if (!data) {
-    throw new Error('thread/list returned invalid data')
-  }
-  return data.map((entry: unknown) => {
-    const thread = asThreadSummary(entry)
-    if (!thread) {
-      throw new Error('thread/list returned an invalid thread entry')
-    }
-    return thread
-  })
 }
 
 function coerceThreadListPage(message: any): Readonly<{
@@ -1873,12 +2111,22 @@ export class CodexAppServerBoundary
       request.environments,
       workspaceRoot,
     )
-    const selectedCapabilityRoots = normalizeCapabilityRootSelections(
-      request.selectedCapabilityRoots,
+    const trustedMcpServerIds = normalizeTrustedCapabilityIds(
+      this.options.trustedMcpServerIds,
+      'trustedMcpServerIds',
+    )
+    const trustedAppIds = normalizeTrustedCapabilityIds(
+      this.options.trustedAppIds,
+      'trustedAppIds',
+    )
+    const selectedCapabilities = normalizeCapabilitySelections(
+      request.selectedCapabilities,
       environments,
       normalizedPolicy.readOnlyRoots,
       workspaceRoot,
       normalizedPolicy.protectedRoot,
+      trustedMcpServerIds,
+      trustedAppIds,
     )
     if (dynamicTools.length > 0 && !this.options.dynamicToolHandler) {
       throw new Error('bounded Goal dynamic tools require one handler')
@@ -1893,7 +2141,9 @@ export class CodexAppServerBoundary
       reasoningEffort: normalizedPolicy.reasoningEffort,
       dynamicTools,
       environments,
-      selectedCapabilityRoots,
+      selectedCapabilities,
+      trustedMcpServerIds,
+      trustedAppIds,
       workspaceRoot,
     }
   }
@@ -1909,6 +2159,9 @@ export class CodexAppServerBoundary
     }
     await this.ensureReady(signal)
     throwIfCancelled(signal, 'before thread/start')
+    const selectedCapabilityRoots = request.selectedCapabilities.localRoots.map(
+      ({ id, location }) => ({ id, location }),
+    )
     let started: any
     try {
       // thread/start is a durable mutation. Once sent, explicit cancellation waits for
@@ -1923,23 +2176,23 @@ export class CodexAppServerBoundary
         allowProviderModelFallback: false,
         config: {
           ...Object.fromEntries(
-            Object.entries(goalFeatureConfig()).map(([name, enabled]) => [
+            Object.entries(goalThreadFeatureConfig(request.selectedCapabilities)).map(([name, enabled]) => [
               'features.' + name,
               enabled,
             ]),
           ),
           ...goalMultiAgentV2ThreadConfig(),
-          'orchestrator.skills.enabled': request.selectedCapabilityRoots.length > 0,
-          'orchestrator.mcp.enabled': false,
+          ...goalCapabilityThreadConfig(
+            request.selectedCapabilities,
+            request.trustedMcpServerIds,
+            request.trustedAppIds,
+          ),
           'tools.experimental_request_user_input.enabled': false,
           web_search: 'live',
-          'apps._default.enabled': false,
-          'apps._default.destructive_enabled': false,
-          'apps._default.open_world_enabled': false,
         },
         dynamicTools: request.dynamicTools,
         environments: request.environments,
-        selectedCapabilityRoots: request.selectedCapabilityRoots,
+        selectedCapabilityRoots,
         runtimeWorkspaceRoots: [request.workspaceRoot],
         permissions: request.permissionProfileId,
         experimentalRawEvents: false,
@@ -2638,7 +2891,35 @@ export class CodexAppServerBoundary
 
   async listThreads(): Promise<CodexRawThreadSummary[]> {
     await this.ensureReady()
-    return coerceThreadListResult(await this.request('thread/list', { limit: 100 }))
+    const threads: CodexRawThreadSummary[] = []
+    let cursor: string | null = null
+    const seenNextCursors = new Set<string>()
+    while (true) {
+      const page = coerceThreadListPage(
+        await this.request('thread/list', {
+          limit: 100,
+          ...(cursor === null ? {} : { cursor }),
+        }),
+      )
+      if (
+        page.nextCursor !== null &&
+        (page.nextCursor === cursor || seenNextCursors.has(page.nextCursor))
+      ) {
+        throw new Error('thread/list pagination cursor did not advance')
+      }
+      for (const row of page.data) {
+        const thread = asThreadSummary(row)
+        if (!thread) {
+          throw new Error('thread/list returned an invalid thread entry')
+        }
+        threads.push(thread)
+      }
+      if (page.nextCursor === null) {
+        return threads
+      }
+      seenNextCursors.add(page.nextCursor)
+      cursor = page.nextCursor
+    }
   }
 
   async readThread(threadId: string): Promise<CodexRawThreadReadResult> {

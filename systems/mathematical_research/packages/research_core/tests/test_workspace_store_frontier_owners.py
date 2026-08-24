@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
 import tempfile
 import unittest
@@ -16,51 +18,99 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(candidate))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
-from research_core.candidate_contract import (  # noqa: E402
+from research_core.candidate_revision import (  # noqa: E402
     candidate_a1_requirement,
-    candidate_v2_schema_digest,
+    candidate_schema_digest,
 )
-from research_core.evidence_store import (  # noqa: E402
-    EvidenceCAS,
-    EvidenceItemRevision,
-)
+from research_core.evidence_store import EvidenceItemRevision  # noqa: E402
+from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
-    commit_executive_epoch,
-    issue_executive_strategy_decision,
-    prepare_executive_epoch_record,
-    read_current_executive_epoch_authority,
-)
-from research_core.mission_model import (  # noqa: E402
-    MissionTransitionKind,
-    apply_executive_strategy_decision,
-    executive_strategy_transition_parameters,
-    issue_mission_state_transition,
-    validate_mission_bundle,
+    OwnerRevisionRef,
+    prepare_direct_executive_epoch_authorized_event,
+    prepare_direct_executive_epoch_bound_event,
+    reissue_direct_executive_epoch_authority,
 )
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.workspace_schema import IdentityKind, TypedWorkspaceId  # noqa: E402
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
     StaleCommandError,
     WorkspaceIntegrityError,
     WorkspaceStore,
 )
-from research_core_test_support import (  # noqa: E402
-    mission_runtime_bootstrap_document,
-)
+
+
+def _direct_genesis_fixture(
+    *,
+    project_id: str = "project.rh",
+    mission_id: str = "mission.1",
+    branch_id: str = "branch.theta",
+    strategy_id: str = "strategy.theta.1",
+) -> dict[str, object]:
+    seed = json.loads(
+        (
+            REPO_ROOT
+            / "systems"
+            / "mathematical_research"
+            / "contracts"
+            / "rh_autonomous_mission_seed.v1.json"
+        ).read_text(encoding="utf-8")
+    )
+    seed["project_id"] = project_id
+    seed["authority"]["project_id"] = project_id
+    mission = seed["mission"]
+    mission["project_id"] = project_id
+    mission["mission_id"] = mission_id
+    mission["strategy_ids"] = [strategy_id]
+    branch = seed["opening_branch"]
+    branch["project_id"] = project_id
+    branch["mission_id"] = mission_id
+    branch["branch_id"] = branch_id
+    strategy = seed["strategy"]
+    strategy["project_id"] = project_id
+    strategy["mission_id"] = mission_id
+    strategy["strategy_id"] = strategy_id
+    branch_digest = hashlib.sha256(canonical_json_bytes(branch)).hexdigest()
+
+    def rebind_references(value: object) -> None:
+        if isinstance(value, dict):
+            if set(value) == {
+                "kind",
+                "identity",
+                "revision",
+                "payload_sha256",
+            }:
+                value.update(
+                    {
+                        "kind": "branch",
+                        "identity": branch_id,
+                        "revision": 1,
+                        "payload_sha256": branch_digest,
+                    }
+                )
+                return
+            for child in value.values():
+                rebind_references(child)
+        elif isinstance(value, list):
+            for child in value:
+                rebind_references(child)
+
+    rebind_references(strategy)
+    return seed
 
 
 class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        loaded = load_canonical_snapshot(REPO_ROOT)
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
         self.assertTrue(loaded.ok, loaded.failure)
         assert loaded.value is not None
         self.canonical_snapshot = loaded.value
         self.store, self.authority_digest, self.lease = self._new_store("workspace")
 
     def _new_store(self, suffix: str):
-        store = WorkspaceStore.initialize_mission_runtime(
+        store = WorkspaceStore.initialize_direct_mission_workspace(
             WorkspacePaths.from_root(Path(self.temporary.name) / suffix),
             project_id="project.rh",
             canonical_snapshot=self.canonical_snapshot,
@@ -74,6 +124,67 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             expected_project_commit=int(metadata["current_project_commit"]),
             expected_root_digest=str(metadata["current_root_digest"]),
             expected_canonical_authority_digest=authority_digest,
+        )
+        store.initialize_direct_mission_genesis(
+            _direct_genesis_fixture(),
+            mission_id="mission.1",
+            canonical_snapshot=self.canonical_snapshot,
+            lease=lease,
+            command_id=f"frontier-owner-test.{suffix}.direct-genesis",
+            actor="frontier-owner-test",
+        )
+        mission = store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, "mission.1")
+        )
+        self.assertIsNotNone(mission)
+        assert mission is not None
+        self.executive_epoch_id = f"epoch.frontier-owner.{suffix}"
+        authorized = prepare_direct_executive_epoch_authorized_event(
+            executive_epoch_id=self.executive_epoch_id,
+            mission_root=OwnerRevisionRef(
+                "mission",
+                "mission.1",
+                mission.reference.revision,
+                mission.payload_digest,
+            ),
+            predecessor_checkpoint=None,
+        )
+        store.authorize_executive_epoch(
+            mission_id="mission.1",
+            executive_epoch_id=self.executive_epoch_id,
+            event=authorized,
+            lease=lease,
+            command_id=f"{self.executive_epoch_id}.authorize",
+            actor="frontier-owner-test",
+            expected_canonical_authority_digest=authority_digest,
+        )
+        bound = prepare_direct_executive_epoch_bound_event(
+            executive_epoch_id=self.executive_epoch_id,
+            mission_id="mission.1",
+            goal_thread_id=f"goal-thread:{self.executive_epoch_id}",
+            workspace_root=str(store.paths.root),
+        )
+        store.bind_executive_epoch(
+            mission_id="mission.1",
+            executive_epoch_id=self.executive_epoch_id,
+            event=bound,
+            expected_event_ordinal=1,
+            expected_event_digest=authorized.digest_sha256,
+            lease=lease,
+            command_id=f"{self.executive_epoch_id}.bind",
+            actor="frontier-owner-test",
+            expected_canonical_authority_digest=authority_digest,
+        )
+        active_epoch = store.read_active_executive_epoch("mission.1")
+        self.assertIsNotNone(active_epoch)
+        assert active_epoch is not None
+        self.executive_epoch_authority_sha256 = (
+            reissue_direct_executive_epoch_authority(
+                event_readbacks=active_epoch,
+                project_id="project.rh",
+                root_identity=store.paths.root_identity,
+                canonical_authority_digest=authority_digest,
+            ).authority_sha256
         )
         return store, authority_digest, lease
 
@@ -90,6 +201,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         a1_requirement: dict[str, object] | None = None,
     ):
         return self.store.commit_candidate_revision(
+            executive_epoch_id=self.executive_epoch_id,
             mission_id=mission_id,
             candidate_id=candidate_id,
             payload={
@@ -119,6 +231,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         dependencies: dict[str, tuple[int, str]] | None = None,
     ):
         return self.store.commit_branch_revision(
+            executive_epoch_id=self.executive_epoch_id,
             mission_id=mission_id,
             branch_id=branch_id,
             payload={
@@ -147,6 +260,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         dependencies: dict[str, tuple[int, str]] | None = None,
     ):
         return self.store.commit_strategy_revision(
+            executive_epoch_id=self.executive_epoch_id,
             mission_id=mission_id,
             strategy_id=strategy_id,
             payload={
@@ -287,16 +401,18 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             )
 
     def test_mission_enumeration_history_and_exactly_one_strategy(self) -> None:
-        for candidate_id, mission_id in (
-            ("candidate.alpha", "mission.1"),
-            ("candidate.beta", "mission.1"),
-            ("candidate.foreign", "mission.2"),
-        ):
+        for candidate_id in ("candidate.alpha", "candidate.beta"):
             self._commit_candidate(
                 candidate_id=candidate_id,
-                mission_id=mission_id,
                 meaning=f"meaning for {candidate_id}",
                 command_id=f"{candidate_id}.create",
+            )
+        with self.assertRaisesRegex(StaleCommandError, "another Mission"):
+            self._commit_candidate(
+                candidate_id="candidate.foreign",
+                mission_id="mission.2",
+                meaning="foreign Mission Candidate",
+                command_id="candidate.foreign.create",
             )
         candidate_heads = self.store.list_mission_candidate_heads("mission.1")
         self.assertEqual(
@@ -334,42 +450,47 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                 candidate_id="candidate.alpha",
             )
 
-        for branch_id, mission_id in (
-            ("branch.alpha", "mission.1"),
-            ("branch.beta", "mission.1"),
-            ("branch.foreign", "mission.2"),
-        ):
+        for branch_id in ("branch.alpha", "branch.beta"):
             self._commit_branch(
                 branch_id=branch_id,
-                mission_id=mission_id,
                 meaning=f"meaning for {branch_id}",
                 command_id=f"{branch_id}.create",
+            )
+        with self.assertRaisesRegex(StaleCommandError, "another Mission"):
+            self._commit_branch(
+                branch_id="branch.foreign",
+                mission_id="mission.2",
+                meaning="foreign Mission Branch",
+                command_id="branch.foreign.create",
             )
         self.assertEqual(
             [
                 item["branch_id"]
                 for item in self.store.list_mission_branch_heads("mission.1")
             ],
-            ["branch.alpha", "branch.beta"],
+            ["branch.alpha", "branch.beta", "branch.theta"],
         )
 
-        with self.assertRaises(StaleCommandError):
-            self.store.read_mission_strategy_head("mission.1")
+        opening_strategy = self.store.read_mission_strategy_head("mission.1")
+        self.assertEqual(opening_strategy["strategy_id"], "strategy.theta.1")
         self._commit_strategy(
-            strategy_id="strategy.one",
+            strategy_id="strategy.theta.1",
             meaning="one coherent Mission-wide comparison",
-            command_id="strategy.one.create",
-        )
-        self._commit_strategy(
-            strategy_id="strategy.foreign",
-            mission_id="mission.2",
-            meaning="foreign Mission strategy",
-            command_id="strategy.foreign.create",
+            command_id="strategy.theta.update",
+            expected_revision=int(opening_strategy["revision"]),
+            expected_digest=str(opening_strategy["payload_digest"]),
         )
         self.assertEqual(
             self.store.read_mission_strategy_head("mission.1")["strategy_id"],
-            "strategy.one",
+            "strategy.theta.1",
         )
+        with self.assertRaisesRegex(StaleCommandError, "another Mission"):
+            self._commit_strategy(
+                strategy_id="strategy.foreign",
+                mission_id="mission.2",
+                meaning="foreign Mission strategy",
+                command_id="strategy.foreign.create",
+            )
         self._commit_strategy(
             strategy_id="strategy.ambiguous",
             meaning="second current head must be diagnosed",
@@ -380,6 +501,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "mission_id"):
             self.store.commit_branch_revision(
+                executive_epoch_id=self.executive_epoch_id,
                 mission_id="mission.1",
                 branch_id="branch.mismatch",
                 payload={
@@ -408,7 +530,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         return {
             "schema_version": 2,
             "kind": "candidate_revision",
-            "contract_schema_sha256": candidate_v2_schema_digest(REPO_ROOT),
+            "contract_schema_sha256": candidate_schema_digest(REPO_ROOT),
             "candidate_id": candidate_id,
             "mission_id": "mission.1",
             "proposal_kind": "mathematical_statement",
@@ -423,8 +545,10 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             },
             "provenance": {
                 "kind": "native_executive_epoch",
-                "executive_epoch_id": "epoch.frontier-owner-a1",
-                "executive_epoch_authority_sha256": "1" * 64,
+                "executive_epoch_id": self.executive_epoch_id,
+                "executive_epoch_authority_sha256": (
+                    self.executive_epoch_authority_sha256
+                ),
             },
             "authority_class": "candidate_only",
             "canonical_effect": "none",
@@ -440,7 +564,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         return {
             "schema_version": 2,
             "kind": "candidate_revision",
-            "contract_schema_sha256": candidate_v2_schema_digest(REPO_ROOT),
+            "contract_schema_sha256": candidate_schema_digest(REPO_ROOT),
             "candidate_id": candidate_id,
             "mission_id": "mission.1",
             "proposal_kind": "lemma",
@@ -475,6 +599,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         requirement = candidate_a1_requirement(payload)
         self.assertIsNotNone(requirement)
         return self.store.commit_candidate_revision(
+            executive_epoch_id=self.executive_epoch_id,
             mission_id="mission.1",
             candidate_id=candidate_id,
             payload=payload,
@@ -578,9 +703,27 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             )
 
     def test_complete_candidate_a1_rolls_back_every_database_effect(self) -> None:
+        tracked_tables = (
+            "candidate_head",
+            "evidence_item_head",
+            "alert_event",
+            "hold",
+            "transition_journal",
+            "command_result",
+        )
+        with self.store.snapshot_connection() as connection:
+            baseline_counts = {
+                table: int(
+                    connection.execute(
+                        f"SELECT COUNT(*) FROM {table}"
+                    ).fetchone()[0]
+                )
+                for table in tracked_tables
+            }
         payload = self._full_rh_candidate_payload()
         with self.assertRaisesRegex(WorkspaceIntegrityError, "requires atomic"):
             self.store.commit_candidate_revision(
+                executive_epoch_id=self.executive_epoch_id,
                 mission_id="mission.1",
                 candidate_id="candidate.complete-rh",
                 payload=payload,
@@ -596,6 +739,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         malformed_requirement["extra"] = "forbidden"
         with self.assertRaisesRegex(WorkspaceIntegrityError, "exact closed"):
             self.store.commit_candidate_revision(
+                executive_epoch_id=self.executive_epoch_id,
                 mission_id="mission.1",
                 candidate_id="candidate.complete-rh",
                 payload=payload,
@@ -617,17 +761,10 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                 self._commit_full_rh_candidate(command_id="candidate.a1.rollback")
 
         with self.store.snapshot_connection() as connection:
-            for table in (
-                "candidate_head",
-                "evidence_item_head",
-                "alert_event",
-                "hold",
-                "transition_journal",
-                "command_result",
-            ):
+            for table in tracked_tables:
                 self.assertEqual(
                     int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]),
-                    0,
+                    baseline_counts[table],
                     table,
                 )
         recovered = self._commit_full_rh_candidate(
@@ -757,6 +894,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(StaleCommandError, "not dependency-bound"):
             self.store.commit_evidence_meaning_revision(
+                executive_epoch_id=self.executive_epoch_id,
                 record=self._derived_record("evidence.unbound", 1),
                 sources=(),
                 interpreted_inputs=inputs,
@@ -771,6 +909,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
 
         record = self._derived_record("evidence.synthesis", 1)
         committed = self.store.commit_evidence_meaning_revision(
+            executive_epoch_id=self.executive_epoch_id,
             record=record,
             sources=(),
             interpreted_inputs=inputs,
@@ -784,6 +923,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         )
         self.assertFalse(committed.replayed)
         replay = self.store.commit_evidence_meaning_revision(
+            executive_epoch_id=self.executive_epoch_id,
             record=record,
             sources=(),
             interpreted_inputs=inputs,
@@ -811,6 +951,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                 ).fetchone()[0]
             )
         semantic_noop = self.store.commit_evidence_meaning_revision(
+            executive_epoch_id=self.executive_epoch_id,
             record=self._derived_record("evidence.synthesis", 2),
             sources=(),
             interpreted_inputs=inputs,
@@ -852,6 +993,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             expected_digest=str(alpha["payload_digest"]),
         )
         historical = self.store.commit_evidence_meaning_revision(
+            executive_epoch_id=self.executive_epoch_id,
             record=self._derived_record("evidence.historical", 1),
             sources=(),
             interpreted_inputs=inputs,
@@ -871,6 +1013,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         self.assertFalse(historical.replayed)
         with self.assertRaisesRegex(ValueError, "at least two"):
             self.store.commit_evidence_meaning_revision(
+                executive_epoch_id=self.executive_epoch_id,
                 record=self._derived_record("evidence.too-few", 1),
                 sources=(),
                 interpreted_inputs=inputs[:1],
@@ -882,182 +1025,6 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                 expected_canonical_authority_digest=self.authority_digest,
             )
 
-    def test_root5_rejects_coupled_branch_strategy_transition(self) -> None:
-        store, authority_digest, lease = self._new_store("legacy-transition")
-        document = mission_runtime_bootstrap_document()
-        document["contexts"] = []
-        document["sessions"] = []
-        document["reservations"] = []
-        validated = validate_mission_bundle(document)
-        self.assertTrue(validated.ok, validated.failure)
-        assert validated.value is not None
-        metadata = store.read_metadata()
-        store.persist_mission_runtime_bundle(
-            validated.value,
-            lease=lease,
-            command_id="legacy-transition.bootstrap",
-            actor="frontier-owner-test",
-            expected_project_commit=int(metadata["current_project_commit"]),
-            expected_root_digest=str(metadata["current_root_digest"]),
-            expected_canonical_authority_digest=authority_digest,
-        )
-        cas = EvidenceCAS(store.paths)
-        epoch = prepare_executive_epoch_record(
-            store,
-            cas=cas,
-            mission_id="mission.1",
-            executive_epoch_id="epoch.frontier-owner.1",
-            objective="Prove the obsolete coupled Strategy writer is closed.",
-            non_goals=("Do not alter canonical mathematics.",),
-            resource_limits={
-                "allowed_network_scopes": [],
-                "allowed_filesystem_scopes": ["disposable_workspace"],
-                "allowed_effects": ["noncanonical_research_state"],
-            },
-            validation_criteria=("Observe the exact Store rejection.",),
-            stopping_conditions=("Stop after rejection.",),
-            goal_thread_id="goal-thread:frontier-owner-test",
-            opening_disposition="initial",
-            strategy_id="strategy.theta.1",
-            opened_at="2026-08-23T12:00:00Z",
-        )
-        opened = commit_executive_epoch(
-            store,
-            cas=cas,
-            record=epoch,
-            lease=lease,
-            command_id="legacy-transition.open-epoch",
-            actor="frontier-owner-test",
-        )
-        assert opened.authority is not None
-        for ordinal in (1, 2):
-            ordinary_payload = self._ordinary_candidate_v2_payload(
-                candidate_id=f"candidate.native-ordinary.{ordinal}",
-                executive_epoch_id=opened.authority.executive_epoch_id,
-                executive_epoch_authority_sha256=opened.authority.authority_sha256,
-            )
-            self.assertIsNone(candidate_a1_requirement(ordinary_payload))
-            store.commit_candidate_revision(
-                mission_id="mission.1",
-                candidate_id=str(ordinary_payload["candidate_id"]),
-                payload=ordinary_payload,
-                expected_head_revision=None,
-                expected_head_payload_digest=None,
-                a1_requirement=None,
-                lease=lease,
-                command_id=f"candidate.native-ordinary.{ordinal}.commit",
-                actor="frontier-owner-test",
-                expected_canonical_authority_digest=authority_digest,
-            )
-            store.verify_integrity()
-            current_authority = read_current_executive_epoch_authority(
-                store,
-                cas=cas,
-                mission_id="mission.1",
-            )
-            self.assertEqual(
-                current_authority.executive_epoch_id,
-                opened.authority.executive_epoch_id,
-            )
-            self.assertEqual(
-                current_authority.authority_sha256,
-                opened.authority.authority_sha256,
-            )
-        snapshot = store.read_mission_runtime_snapshot()
-        strategy = next(
-            item
-            for item in snapshot.mission_bundle.document["strategies"]
-            if item["strategy_id"] == "strategy.theta.1"
-        )
-        branch = next(
-            item
-            for item in snapshot.mission_bundle.document["branches"]
-            if item["branch_id"] == strategy["branch_id"]
-        )
-        decision = issue_executive_strategy_decision(
-            store,
-            cas=cas,
-            authority=opened.authority,
-            target_strategy_id=strategy["strategy_id"],
-            expected_strategy_revision=strategy["revision"],
-            expected_branch_revision=branch["revision"],
-            attention_state="active",
-            decision_capsule=strategy["decision_capsule"],
-            issued_at="2026-08-23T12:01:00Z",
-        )
-        revised = apply_executive_strategy_decision(
-            snapshot.mission_bundle,
-            decision,
-        )
-        self.assertTrue(revised.ok, revised.failure)
-        assert revised.value is not None
-        issued = issue_mission_state_transition(
-            snapshot.mission_bundle,
-            revised.value,
-            transition_kind=MissionTransitionKind.REVISE_STRATEGY,
-            parameters=executive_strategy_transition_parameters(decision),
-            executive_strategy_decision=decision,
-        )
-        self.assertTrue(issued.ok, issued.failure)
-        assert issued.value is not None
-        with self.assertRaisesRegex(
-            WorkspaceIntegrityError,
-            "coupled Branch/Strategy transitions",
-        ):
-            store.apply_mission_state_transition(
-                issued.value,
-                snapshot=snapshot,
-                lease=lease,
-                command_id="legacy-transition.revise-strategy",
-                actor="frontier-owner-test",
-            )
-
-        direct_before = store.read_strategy_revision(
-            mission_id="mission.1",
-            strategy_id=strategy["strategy_id"],
-        )
-        self.assertEqual(direct_before["revision"], strategy["revision"])
-        self.assertEqual(direct_before["payload"], strategy)
-        direct_payload = dict(direct_before["payload"])
-        direct_payload["direct_owner_note"] = (
-            "new Strategy meaning outside the retained aggregate"
-        )
-        store.commit_strategy_revision(
-            mission_id="mission.1",
-            strategy_id=strategy["strategy_id"],
-            payload=direct_payload,
-            expected_head_revision=int(direct_before["revision"]),
-            expected_head_payload_digest=str(direct_before["payload_digest"]),
-            lease=lease,
-            command_id="strategy.direct-owner.advance",
-            actor="frontier-owner-test",
-            expected_canonical_authority_digest=authority_digest,
-        )
-        retained_after_direct_advance = store.read_mission_runtime_snapshot()
-        direct_after = store.read_strategy_revision(
-            mission_id="mission.1",
-            strategy_id=strategy["strategy_id"],
-        )
-        historical = store.read_strategy_revision(
-            mission_id="mission.1",
-            strategy_id=strategy["strategy_id"],
-            revision=int(strategy["revision"]),
-        )
-        self.assertEqual(
-            retained_after_direct_advance.mission_bundle.digest_sha256,
-            snapshot.mission_bundle.digest_sha256,
-        )
-        self.assertIn(
-            (f"strategy:{strategy['strategy_id']}", int(strategy["revision"])),
-            retained_after_direct_advance.mission_head_revisions,
-        )
-        self.assertEqual(historical["payload"], strategy)
-        self.assertEqual(
-            int(direct_after["revision"]), int(strategy["revision"]) + 1
-        )
-        self.assertNotEqual(
-            direct_after["payload_digest"], historical["payload_digest"]
-        )
 
 
 if __name__ == "__main__":

@@ -1,39 +1,46 @@
-"""Noninteractive, read-only Codex Exec provider.
+"""Durable noninteractive Codex provider for one immutable formal Attempt.
 
-The provider never automates Codex Desktop and never enables the dangerous
-approval/sandbox bypass. The adapter supplies already-verified immutable prompt
-bytes for stdin; source paths and prompt bodies never enter provider metadata.
+The public provider remains the single Workstation owner.  Internally it starts
+one detached Attempt worker which owns one Codex App Server process, records its
+own terminal observation atomically, and remains observable after this Python
+provider object or process is replaced.
 """
 
 from __future__ import annotations
 
-import hashlib
+import base64
 import json
+import math
 import os
 import shutil
 import stat
 import subprocess
-import threading
+import sys
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping, Sequence
 
-from .errors import ProviderEffectUnknownError, ProviderRejectedError
+from .durable_supervisor import (
+    identity_matches,
+    process_identity,
+    read_json_object,
+    require_no_link_components,
+    write_json_once,
+)
+from .errors import ContractError, ProviderEffectUnknownError, ProviderRejectedError
 from .models import (
-    OutputArtifact,
-    EnforcementLevel,
+    BrowserCapabilityMode,
+    LocalCapabilityKind,
+    NetworkPolicy,
     ProviderExecutionSpec,
-    PromptInputAssessment,
-    PromptMeasurementProfile,
-    PromptTransport,
     ProviderObservation,
     ProviderState,
-    ProviderInputCapability,
-    ResourceEnforcementReport,
-    SandboxPolicy,
+    VerifiedOuterContainment,
     canonical_json_bytes,
-    measure_prompt_units,
+    require_capability_identifier,
     sha256_bytes,
     sha256_file,
+    staged_attachment_path,
+    staged_inventory_digest,
 )
 from .provider import LaunchRequest, ProviderRequest
 
@@ -55,1094 +62,932 @@ _ENV_ALLOWLIST = {
     "USERPROFILE",
     "WINDIR",
 }
-_CODEX_PROVIDER_PROFILE = "codex-provider.v1"
-_CODEX_MAX_PROMPT_BYTES = 262_144
+_CODEX_PROVIDER_PROFILE = "codex-provider.v2"
 _CODEX_MODEL_PROVIDER = "openai"
 _CODEX_MODEL = "gpt-5.6-sol"
 _CODEX_REASONING_EFFORT = "ultra"
-_CODEX_DISABLED_MULTI_AGENT_FEATURES = ("multi_agent", "multi_agent_v2")
-_CODEX_RUNTIME_POLICY_FAILURE_DETAILS = frozenset(
-    {
-        "codex_exec_model_reroute_forbidden",
-        "codex_exec_multi_agent_event_forbidden",
-        "codex_exec_runtime_error_event_forbidden",
-    }
-)
-_MULTI_AGENT_EVENT_NAMES = frozenset(
-    {
-        "assign_agent_task",
-        "close_agent",
-        "collab_tool_call",
-        "followup_task",
-        "interrupt_agent",
-        "resume_agent",
-        "send_input",
-        "send_message",
-        "spawn_agent",
-        "wait",
-        "wait_agent",
-    }
-)
-_MULTI_AGENT_IDENTITY_KEYS = frozenset(
-    {
-        "child_thread_id",
-        "parent_thread_id",
-        "receiver_agent_id",
-        "subagent_id",
-        "target_agent_id",
-    }
-)
-
-
-def _require_codex_cognitive_policy(
-    *,
-    model_profile: str,
-    reasoning_effort: str,
-) -> None:
-    if (
-        model_profile != _CODEX_MODEL
-        or reasoning_effort != _CODEX_REASONING_EFFORT
-    ):
-        raise ProviderRejectedError(
-            "codex_cognitive_policy_mismatch",
-            "Codex Exec requires the exact openai/gpt-5.6-sol/ultra policy.",
-        )
+_BASELINE_CAPABILITIES = frozenset({"shell", "web_search", "native_delegation"})
+_PERMISSION_ID = "wc_formal_attempt"
+_LOCAL_ENVIRONMENT_ID = "local"
+# Codex 0.144.1 has no null/unbounded V2 thread-capacity representation.  Its
+# signed-integer maximum removes the product default without preallocating jobs;
+# actual provider and machine capacity remain observed facts.
+_UNBOUNDED_V2_THREAD_CAPACITY = "9223372036854775807"
 
 
 class CodexExecProvider:
-    """One-process-per-Attempt provider with conservative restart semantics."""
+    """One durable Attempt-owned worker job; recorded effects are never relaunched."""
 
     provider_id = "codex_exec"
 
     def __init__(
         self,
         *,
+        state_root: str | Path,
+        model_catalog_path: str | Path,
         executable: str = "codex",
         environment: Mapping[str, str] | None = None,
-        popen_factory=None,
+        outer_containment: VerifiedOuterContainment | None = None,
+        trusted_mcp_server_ids: Sequence[str] = (),
+        trusted_app_ids: Sequence[str] = (),
+        polling_cadence_seconds: float = 0.25,
+        worker_launcher=None,
+        identity_reader: Callable[[int], dict[str, object] | None] = process_identity,
+        identity_matcher: Callable[[object], bool] = identity_matches,
     ) -> None:
         self.executable = self._resolve_executable(executable)
+        self.model_catalog_path = self._require_model_catalog_path(model_catalog_path)
         base_environment = dict(os.environ if environment is None else environment)
         self._environment = {
             key: value
             for key, value in base_environment.items()
             if key.upper() in _ENV_ALLOWLIST
         }
-        self._popen = popen_factory or subprocess.Popen
-        self._processes: dict[str, subprocess.Popen[bytes]] = {}
-        self._requests: dict[str, LaunchRequest] = {}
-        self._cancelled: set[str] = set()
-        self._lock = threading.RLock()
+        if (
+            outer_containment is not None
+            and type(outer_containment) is not VerifiedOuterContainment
+        ):
+            raise ContractError(
+                "invalid_outer_containment",
+                "Provider containment must be an independently verified fact.",
+            )
+        self._outer_containment = outer_containment
+        self._trusted_mcp_server_ids = self._trusted_ids(
+            trusted_mcp_server_ids, "trusted_mcp_server_ids"
+        )
+        self._trusted_app_ids = self._trusted_ids(
+            trusted_app_ids, "trusted_app_ids"
+        )
+        if (
+            isinstance(polling_cadence_seconds, bool)
+            or not isinstance(polling_cadence_seconds, (int, float))
+            or not math.isfinite(float(polling_cadence_seconds))
+            or polling_cadence_seconds <= 0
+        ):
+            raise ContractError(
+                "invalid_polling_cadence",
+                "polling_cadence_seconds must be a positive transport cadence.",
+            )
+        self.polling_cadence_seconds = float(polling_cadence_seconds)
+        self.state_root = Path(state_root).absolute()
+        self.state_root.mkdir(parents=True, exist_ok=True)
+        self._require_directory(self.state_root, "provider_state_root")
+        self._worker_launcher = worker_launcher or subprocess.Popen
+        self._identity_reader = identity_reader
+        self._identity_matcher = identity_matcher
 
     def build_argv(self, request: LaunchRequest) -> list[str]:
+        """Return the dedicated App Server invocation used by the durable worker."""
+
         spec = request.execution_spec
-        self._require_execution_spec_policy(spec)
-        final_message = str(Path(spec.output_directory) / "final-message.txt")
-        argv = [
-            self.executable,
-            "exec",
-            "-",
-            "--json",
-            "--ephemeral",
-            "--strict-config",
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--model",
-            spec.model_profile,
-            "--config",
-            f'model_provider="{_CODEX_MODEL_PROVIDER}"',
-            "--config",
-            f'model_reasoning_effort="{spec.reasoning_effort}"',
-            "--disable",
-            "multi_agent",
-            "--disable",
-            "multi_agent_v2",
-            "--sandbox",
-            spec.sandbox_policy.value,
+        selected_roots = self._require_execution_spec_policy(spec)
+        writable = [spec.scratch_directory, spec.output_directory]
+        readable = [spec.source_working_directory, spec.input_staging_root, *selected_roots]
+        workspace_roots = ", ".join(
+            f"{json.dumps(self._forward(path))} = true" for path in [*writable, *readable]
+        )
+        filesystem_parts = [
+            '":root" = "deny"',
+            '":minimal" = "read"',
+            '":workspace_roots" = "read"',
+            '":tmpdir" = "deny"',
+            '":slash_tmp" = "deny"',
+            *(f"{json.dumps(self._forward(path))} = \"read\"" for path in readable),
+            *(f"{json.dumps(self._forward(path))} = \"write\"" for path in writable),
+            f"{json.dumps(self._forward(Path(spec.scratch_directory) / '.codex'))} = \"deny\"",
+            f"{json.dumps(self._forward(Path(spec.scratch_directory) / '.agents'))} = \"deny\"",
         ]
-        argv.extend(
-            [
-            "--output-last-message",
-            final_message,
-            "-C",
-            spec.working_directory,
-            ]
-        )
-        return argv
-
-    def enforcement_report(
-        self,
-        execution_spec: ProviderExecutionSpec,
-    ) -> ResourceEnforcementReport:
-        return ResourceEnforcementReport(
-            provider_id=self.provider_id,
-            provider_profile=execution_spec.provider_profile,
-            vcpu=EnforcementLevel.UNSUPPORTED,
-            memory_mb=EnforcementLevel.UNSUPPORTED,
-            disk_mb=EnforcementLevel.UNSUPPORTED,
-            timeout_seconds=EnforcementLevel.BEST_EFFORT,
-            max_output_bytes=EnforcementLevel.BEST_EFFORT,
-            tool_policy=EnforcementLevel.UNSUPPORTED,
-            network_policy=EnforcementLevel.UNSUPPORTED,
-            sandbox_policy=execution_spec.sandbox_policy,
-            sandbox_enforced=(
-                execution_spec.sandbox_policy is SandboxPolicy.READ_ONLY
-            ),
-        )
-
-    def input_capability(
-        self,
-        provider_profile: str,
-        model_profile: str,
-    ) -> ProviderInputCapability:
-        if provider_profile != _CODEX_PROVIDER_PROFILE:
-            raise ProviderRejectedError(
-                "codex_provider_profile_unsupported",
-                "Codex Exec supports only its closed code-owned provider profile.",
+        if spec.protected_root is not None:
+            filesystem_parts.append(
+                f"{json.dumps(self._forward(spec.protected_root))} = \"deny\""
             )
-        _require_codex_cognitive_policy(
-            model_profile=model_profile,
-            reasoning_effort=_CODEX_REASONING_EFFORT,
-        )
-        return ProviderInputCapability(
-            provider_id=self.provider_id,
-            provider_profile=provider_profile,
-            model_profile=model_profile,
-            reasoning_effort=_CODEX_REASONING_EFFORT,
-            prompt_transport=PromptTransport.STDIN_PROMPT,
-            max_prompt_bytes=_CODEX_MAX_PROMPT_BYTES,
-            prompt_measurement_profile=PromptMeasurementProfile.UTF8_BYTES_V1,
-            max_prompt_units=_CODEX_MAX_PROMPT_BYTES,
-            qualification_receipt_sha256=None,
-            max_attachment_count=0,
-            max_attachment_bytes=0,
-            supported_media_types=(
-                "application/json",
-                "application/x-ndjson",
-                "text/plain",
-            ),
-            supported_encodings=("utf-8",),
-            binary_encoding_supported=False,
-            staged_input_supported=False,
-        )
-
-    def assess_prompt(
-        self,
-        provider_profile: str,
-        model_profile: str,
-        prompt_digest: str,
-        prompt_bytes: bytes,
-    ) -> PromptInputAssessment:
-        capability = self.input_capability(provider_profile, model_profile)
-        if type(prompt_bytes) is not bytes or sha256_bytes(prompt_bytes) != prompt_digest:
-            raise ProviderRejectedError(
-                "codex_prompt_mismatch",
-                "The Codex prompt bytes do not match their exact digest.",
+        profile = ", ".join(
+            (
+                '{ description = "Formal Attempt confinement"',
+                'extends = ":workspace"',
+                f"workspace_roots = {{ {workspace_roots} }}",
+                f"filesystem = {{ {', '.join(filesystem_parts)} }}",
+                "network = { enabled = "
+                + ("true" if spec.network_policy is NetworkPolicy.PUBLIC else "false")
+                + " } }",
             )
-        measured_units = measure_prompt_units(
-            capability.prompt_measurement_profile,
-            prompt_bytes,
         )
-        return PromptInputAssessment(
-            provider_id=self.provider_id,
-            provider_profile=provider_profile,
-            model_profile=model_profile,
-            reasoning_effort=capability.reasoning_effort,
-            provider_input_capability_sha256=capability.digest,
-            prompt_digest=prompt_digest,
-            prompt_byte_length=len(prompt_bytes),
-            prompt_transport=capability.prompt_transport,
-            prompt_measurement_profile=capability.prompt_measurement_profile,
-            measured_units=measured_units,
-            fits=(
-                len(prompt_bytes) <= capability.max_prompt_bytes
-                and measured_units <= capability.max_prompt_units
+        overrides: list[str] = [
+            f"permissions.{_PERMISSION_ID}={profile}",
+            f"default_permissions={json.dumps(_PERMISSION_ID)}",
+            f"model={json.dumps(_CODEX_MODEL)}",
+            f"model_provider={json.dumps(_CODEX_MODEL_PROVIDER)}",
+            f"model_reasoning_effort={json.dumps(_CODEX_REASONING_EFFORT)}",
+            (
+                "model_catalog_json="
+                + json.dumps(self._forward(self.model_catalog_path))
             ),
-        )
+            (
+                'web_search="live"'
+                if "web_search" in spec.baseline_capabilities
+                else 'web_search="disabled"'
+            ),
+            "apps._default.enabled=false",
+            "apps._default.destructive_enabled=false",
+            "apps._default.open_world_enabled=false",
+            'shell_environment_policy.inherit="none"',
+            "shell_environment_policy.ignore_default_excludes=false",
+            "project_root_markers=[]",
+            "skills.bundled.enabled=false",
+            "orchestrator.skills.enabled=true",
+            "orchestrator.mcp.enabled=false",
+            "tools.experimental_request_user_input.enabled=false",
+            "features.browser_use_full_cdp_access=false",
+            "features.goals=false",
+            "features.in_app_browser=false",
+            "features.multi_agent=true",
+            "features.multi_agent_v2.max_concurrent_threads_per_session="
+            + _UNBOUNDED_V2_THREAD_CAPACITY,
+            "features.plugin_sharing=false",
+            "features.remote_plugin=false",
+            "features.remote_models=false",
+            "features.rollout_budget=false",
+            "features.shell_tool=true",
+            "features.skill_mcp_dependency_install=false",
+            "features.token_budget=false",
+        ]
+        return [
+            self.executable,
+            "app-server",
+            "--stdio",
+            "--strict-config",
+            *[item for override in overrides for item in ("--config", override)],
+        ]
 
     def launch(self, request: LaunchRequest) -> ProviderObservation:
         spec = request.execution_spec
-        self._require_execution_spec_policy(spec)
-        capability = self.input_capability(
-            spec.provider_profile,
-            spec.model_profile,
-        )
-        if (
-            spec.provider_id != self.provider_id
-            or capability.digest
-            != spec.provider_input_capability_sha256
-            or spec.staged_attachments
-        ):
-            raise ProviderRejectedError(
-                "codex_input_capability_mismatch",
-                "The launch request exceeds the fixed Codex input capability.",
-            )
-        issued_assessment = self.assess_prompt(
-            spec.provider_profile,
-            spec.model_profile,
-            request.prompt_digest,
-            request.prompt_bytes,
-        )
-        if issued_assessment != request.prompt_input_assessment:
-            raise ProviderRejectedError(
-                "codex_prompt_assessment_mismatch",
-                "The prompt assessment differs from fixed Codex provider truth.",
-            )
-        if not issued_assessment.fits:
-            raise ProviderRejectedError(
-                "codex_prompt_limit_exceeded",
-                "The exact prompt exceeds the fixed Codex input capability.",
-            )
-        output_directory = Path(spec.output_directory)
-        process_path = output_directory / "process.json"
-        if process_path.exists():
-            metadata = self._read_json(process_path)
-            self._validate_process_metadata(metadata, request)
-            return self.reconcile(
-                ProviderRequest(
-                    attempt_id=request.attempt_id,
-                    provider_ref=self._provider_ref(request.attempt_id),
-                    binding_digest=spec.binding_digest,
-                    provider_execution_spec_sha256=spec.digest,
-                    prompt_digest=request.prompt_digest,
-                    prompt_byte_length=request.prompt_byte_length,
-                    prompt_input_assessment_sha256=(
-                        request.prompt_input_assessment.digest
-                    ),
-                    output_directory=spec.output_directory,
-                    input_staging_root=spec.input_staging_root,
-                    staged_attachments=spec.staged_attachments,
-                )
-            )
-        output_directory.mkdir(parents=True, exist_ok=True)
-        existing = [path for path in output_directory.iterdir() if path.name != process_path.name]
-        if existing:
-            raise ProviderRejectedError(
-                "codex_output_not_empty",
-                "The exact Attempt output directory is not empty.",
-            )
-        prompt_bytes = request.prompt_bytes
+        selected_roots = self._require_execution_spec_policy(spec)
+        self._validate_bootstrap(request)
         self._verify_staged_inputs(request)
-        argv = self.build_argv(request)
-        enforcement = self.enforcement_report(spec)
-        jsonl_path = output_directory / "codex-exec.jsonl"
-        stderr_path = output_directory / "stderr.log"
-        stdout_handle = jsonl_path.open("wb")
-        stderr_handle = stderr_path.open("wb")
-        creationflags = 0
-        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
-            creationflags = subprocess.CREATE_NO_WINDOW
-        try:
-            process = self._popen(
-                argv,
-                cwd=spec.working_directory,
-                stdin=subprocess.PIPE,
-                stdout=stdout_handle,
-                stderr=stderr_handle,
-                env=self._environment,
-                shell=False,
-                creationflags=creationflags,
+        state_directory = self._state_directory(request.attempt_id)
+        state_directory.mkdir(mode=0o700, exist_ok=True)
+        self._require_directory(state_directory, "attempt_provider_state")
+        completion_path = self._completion_path(request.attempt_id)
+        if completion_path.exists():
+            return self._read_completion(
+                completion_path, request.attempt_id, spec.digest
             )
-        except (FileNotFoundError, PermissionError, OSError) as exc:
-            stdout_handle.close()
-            stderr_handle.close()
+        launch_path = self._launch_path(request.attempt_id)
+        if launch_path.exists():
+            launch = read_json_object(launch_path)
+            self._validate_launch_binding(launch, request)
+            return self._observe_recorded_launch(request.attempt_id, launch)
+
+        worker_request = {
+            "schema": "wc.codex_attempt_worker_request.v1",
+            "attempt_id": request.attempt_id,
+            "session_id": request.session_id,
+            "provider_ref": self._provider_ref(request.attempt_id),
+            "execution_spec_sha256": spec.digest,
+            "execution_spec": spec.as_dict(),
+            "bootstrap_sha256": request.bootstrap_sha256,
+            "bootstrap_base64": base64.b64encode(request.bootstrap_bytes).decode("ascii"),
+            "app_server_argv": self.build_argv(request),
+            "thread_start_params": self._thread_start_params(spec, selected_roots),
+            "polling_cadence_seconds": self.polling_cadence_seconds,
+        }
+        worker_request_sha256 = sha256_bytes(canonical_json_bytes(worker_request))
+        worker_request_path = self._worker_request_path(request.attempt_id)
+        write_json_once(worker_request_path, worker_request)
+        launch = {
+            "schema": "wc.codex_attempt_launch.v3",
+            "attempt_id": request.attempt_id,
+            "session_id": request.session_id,
+            "provider_ref": self._provider_ref(request.attempt_id),
+            "execution_spec_sha256": spec.digest,
+            "bootstrap_sha256": request.bootstrap_sha256,
+            "bootstrap_manifest_sha256": spec.bootstrap_manifest_sha256,
+            "staged_inventory_sha256": staged_inventory_digest(spec.staged_attachments),
+            "worker_request_sha256": worker_request_sha256,
+        }
+        write_json_once(launch_path, launch)
+        launch_sha256 = sha256_bytes(canonical_json_bytes(launch))
+        module = (
+            "systems.workstation_control.packages.research_attempt_adapter."
+            "codex_attempt_worker"
+        )
+        argv = [
+            sys.executable,
+            "-m",
+            module,
+            "--state-directory",
+            str(state_directory),
+        ]
+        kwargs: dict[str, object] = {
+            "args": argv,
+            "cwd": str(Path(__file__).resolve().parents[4]),
+            "env": self._environment,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "shell": False,
+        }
+        if os.name == "nt":
+            kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+                | getattr(subprocess, "DETACHED_PROCESS", 0x8)
+            )
+        else:
+            kwargs["start_new_session"] = True
+        try:
+            worker = self._worker_launcher(**kwargs)
+        except OSError as exc:
             raise ProviderRejectedError(
-                "codex_process_not_started",
-                "Codex Exec could not be started.",
+                "codex_worker_start_rejected", "The Attempt worker could not be started."
             ) from exc
-        stdout_handle.close()
-        stderr_handle.close()
-        provider_ref = self._provider_ref(request.attempt_id)
-        with self._lock:
-            self._processes[request.attempt_id] = process
-            self._requests[request.attempt_id] = request
-        try:
-            self._write_json_atomic(
-                process_path,
-                {
-                    "schema": "wc.research_attempt_codex_process.v4",
-                    "attempt_id": request.attempt_id,
-                    "binding_digest": spec.binding_digest,
-                    "provider_execution_spec_sha256": spec.digest,
-                    "prompt_digest": request.prompt_digest,
-                    "prompt_byte_length": request.prompt_byte_length,
-                    "prompt_input_assessment_sha256": (
-                        request.prompt_input_assessment.digest
-                    ),
-                    "provider_ref": provider_ref,
-                    "pid": process.pid,
-                    "cwd": spec.working_directory,
-                    "output_directory": spec.output_directory,
-                    "argv": argv,
-                    "provider_profile": spec.provider_profile,
-                    "model_profile": spec.model_profile,
-                    "model_provider": _CODEX_MODEL_PROVIDER,
-                    "reasoning_effort": spec.reasoning_effort,
-                    "multi_agent_enabled": False,
-                    "resource_request": spec.resource_request.as_dict(),
-                    "resource_enforcement": enforcement.as_dict(),
-                    "input_staging_root": spec.input_staging_root,
-                    "staged_attachments": [
-                        item.as_dict() for item in spec.staged_attachments
-                    ],
-                },
-            )
-            monitor = threading.Thread(
-                target=self._monitor,
-                args=(request.attempt_id,),
-                name=f"research-attempt-{request.attempt_id}",
-                daemon=True,
-            )
-            monitor.start()
-            if process.stdin is None:
-                raise BrokenPipeError("Codex Exec stdin was unavailable.")
-            process.stdin.write(prompt_bytes)
-            process.stdin.close()
-        except Exception as exc:
-            try:
-                process.terminate()
-            except Exception:
-                pass
+        identity = self._identity_reader(int(worker.pid))
+        if identity is None:
             raise ProviderEffectUnknownError(
-                "codex_launch_effect_unknown",
-                "Codex Exec started, but launch completion could not be proven.",
-            ) from exc
+                "codex_worker_identity_unknown",
+                "The worker started but its process-birth identity could not be established.",
+            )
+        owner = {
+            "schema": "wc.codex_attempt_worker_owner.v1",
+            "attempt_id": request.attempt_id,
+            "launch_binding_sha256": launch_sha256,
+            "process_identity": identity,
+        }
+        write_json_once(self._owner_path(request.attempt_id), owner)
         return ProviderObservation(
             provider_id=self.provider_id,
-            provider_ref=provider_ref,
+            provider_ref=self._provider_ref(request.attempt_id),
             state=ProviderState.RUNNING,
-            detail_code="codex_exec_running",
+            detail_code="codex_worker_running",
+            resource_facts={"worker_pid": int(worker.pid)},
         )
 
-    def cancel(self, request: ProviderRequest) -> ProviderObservation:
-        completion = self._completion_observation(request)
-        if completion is not None:
-            return completion
-        with self._lock:
-            process = self._processes.get(request.attempt_id)
-            launch_request = self._requests.get(request.attempt_id)
-            if process is None or launch_request is None:
-                raise ProviderEffectUnknownError(
-                    "codex_cancel_process_unowned",
-                    "The process is not owned by this provider instance.",
-                )
-            if (
-                launch_request.execution_spec.binding_digest
-                != request.binding_digest
-                or launch_request.execution_spec.digest
-                != request.provider_execution_spec_sha256
-            ):
-                raise ProviderRejectedError(
-                    "codex_attempt_conflict",
-                    "The Attempt binding conflicts with the owned process.",
-                )
-            self._cancelled.add(request.attempt_id)
-        try:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-            self._finalize(request.attempt_id, process.returncode)
-        except Exception as exc:
-            raise ProviderEffectUnknownError(
-                "codex_cancel_effect_unknown",
-                "Codex Exec cancellation could not be proven.",
-            ) from exc
-        observation = self._completion_observation(request)
-        if observation is None:
-            raise ProviderEffectUnknownError(
-                "codex_cancel_effect_unknown",
-                "Codex Exec cancellation evidence is unavailable.",
+    def request_cancel(self, request: ProviderRequest) -> ProviderObservation:
+        return self._request_control(request, "cancel")
+
+    def force_stop(self, request: ProviderRequest) -> ProviderObservation:
+        return self._request_control(request, "force_stop")
+
+    def reconcile(self, request: ProviderRequest) -> ProviderObservation:
+        completion_path = self._completion_path(request.attempt_id)
+        if completion_path.exists():
+            return self._read_completion(
+                completion_path, request.attempt_id, request.execution_spec_sha256
+            )
+        launch = self._validated_provider_launch(request)
+        return self._observe_recorded_launch(request.attempt_id, launch)
+
+    def _request_control(
+        self, request: ProviderRequest, action: str
+    ) -> ProviderObservation:
+        completion_path = self._completion_path(request.attempt_id)
+        if completion_path.exists():
+            return self._read_completion(
+                completion_path, request.attempt_id, request.execution_spec_sha256
+            )
+        launch = self._validated_provider_launch(request)
+        control = {
+            "schema": "wc.codex_attempt_control.v1",
+            "attempt_id": request.attempt_id,
+            "provider_ref": str(launch["provider_ref"]),
+            "launch_binding_sha256": sha256_bytes(canonical_json_bytes(launch)),
+            "action": action,
+        }
+        write_json_once(self._control_path(request.attempt_id, action), control)
+        observation = self._observe_recorded_launch(request.attempt_id, launch)
+        if observation.state is ProviderState.RUNNING:
+            return ProviderObservation(
+                provider_id=self.provider_id,
+                provider_ref=observation.provider_ref,
+                state=ProviderState.RUNNING,
+                detail_code=(
+                    "codex_cancel_requested"
+                    if action == "cancel"
+                    else "codex_force_stop_requested"
+                ),
+                resource_facts=dict(observation.resource_facts),
             )
         return observation
 
-    def reconcile(self, request: ProviderRequest) -> ProviderObservation:
-        completion = self._completion_observation(request)
-        if completion is not None:
-            return completion
-        process_path = Path(request.output_directory) / "process.json"
-        if not process_path.is_file():
-            return ProviderObservation(
-                provider_id=self.provider_id,
-                provider_ref=request.provider_ref or self._provider_ref(request.attempt_id),
-                state=ProviderState.NOT_FOUND,
-                detail_code="codex_exec_not_found",
-            )
-        metadata = self._read_json(process_path)
-        self._validate_process_metadata(metadata, request)
-        with self._lock:
-            process = self._processes.get(request.attempt_id)
-        if process is None:
-            # PID alone is insufficient after restart because it may have been
-            # reused. Never claim running or relaunch from this condition.
-            return ProviderObservation(
-                provider_id=self.provider_id,
-                provider_ref=metadata["provider_ref"],
-                state=ProviderState.UNKNOWN,
-                detail_code="codex_exec_restart_unknown",
-            )
-        exit_code = process.poll()
-        if exit_code is None:
-            return ProviderObservation(
-                provider_id=self.provider_id,
-                provider_ref=metadata["provider_ref"],
-                state=ProviderState.RUNNING,
-                detail_code="codex_exec_running",
-            )
-        self._finalize(request.attempt_id, exit_code)
-        completion = self._completion_observation(request)
-        if completion is None:
-            return ProviderObservation(
-                provider_id=self.provider_id,
-                provider_ref=metadata["provider_ref"],
-                state=ProviderState.UNKNOWN,
-                detail_code="codex_exec_completion_unknown",
-            )
-        return completion
-
-    def _monitor(self, attempt_id: str) -> None:
-        with self._lock:
-            process = self._processes.get(attempt_id)
-            request = self._requests.get(attempt_id)
-        if process is None or request is None:
-            return
-        try:
-            exit_code = process.wait(
-                timeout=request.execution_spec.resource_request.timeout_seconds
-            )
-        except subprocess.TimeoutExpired:
-            try:
-                process.kill()
-                exit_code = process.wait(timeout=5)
-            except Exception:
-                exit_code = -1
-            self._finalize(attempt_id, exit_code, timed_out=True)
-        except Exception:
-            self._finalize(attempt_id, -1, effect_unknown=True)
-        else:
-            self._finalize(attempt_id, exit_code)
-
-    def _finalize(
-        self,
-        attempt_id: str,
-        exit_code: int | None,
-        *,
-        timed_out: bool = False,
-        effect_unknown: bool = False,
-    ) -> None:
-        with self._lock:
-            request = self._requests.get(attempt_id)
-            cancelled = attempt_id in self._cancelled
-        if request is None:
-            return
-        spec = request.execution_spec
-        completion_path = Path(spec.output_directory) / "completion.json"
+    def _observe_recorded_launch(
+        self, attempt_id: str, launch: Mapping[str, object]
+    ) -> ProviderObservation:
+        completion_path = self._completion_path(attempt_id)
         if completion_path.exists():
-            return
-        if effect_unknown:
-            state = ProviderState.UNKNOWN
-            detail_code = "codex_exec_completion_unknown"
-        elif cancelled:
-            state = ProviderState.CANCELLED
-            detail_code = "codex_exec_cancelled"
-        elif timed_out:
-            state = ProviderState.FAILED
-            detail_code = "codex_exec_timeout"
-        elif exit_code == 0:
-            state = ProviderState.SUCCEEDED
-            detail_code = "codex_exec_succeeded"
-        else:
-            state = ProviderState.FAILED
-            detail_code = "codex_exec_failed"
-        multi_agent_event_count = 0
-        model_reroute_event_count = 0
-        runtime_error_event_count = 0
-        try:
-            (
-                multi_agent_event_count,
-                model_reroute_event_count,
-                runtime_error_event_count,
-            ) = self._jsonl_policy_event_counts(
-                Path(spec.output_directory) / "codex-exec.jsonl",
+            return self._read_completion(
+                completion_path, attempt_id, str(launch["execution_spec_sha256"])
             )
-            policy_failure_detail = self._runtime_policy_failure_detail(
-                multi_agent_event_count=multi_agent_event_count,
-                model_reroute_event_count=model_reroute_event_count,
-                runtime_error_event_count=runtime_error_event_count,
+        owner_path = self._owner_path(attempt_id)
+        if not owner_path.exists():
+            return ProviderObservation(
+                provider_id=self.provider_id,
+                provider_ref=str(launch["provider_ref"]),
+                state=ProviderState.UNKNOWN,
+                detail_code="codex_worker_owner_unavailable",
             )
-            if policy_failure_detail is not None:
-                state = ProviderState.FAILED
-                detail_code = policy_failure_detail
-            artifacts = self._collect_artifacts(Path(spec.output_directory))
-        except ProviderEffectUnknownError as exc:
-            state = ProviderState.UNKNOWN
-            detail_code = exc.code
-            artifacts = ()
+        owner = read_json_object(owner_path)
+        expected_launch_sha256 = sha256_bytes(canonical_json_bytes(launch))
         if (
-            state is ProviderState.SUCCEEDED
-            and sum(artifact.size_bytes for artifact in artifacts)
-            > spec.resource_request.max_output_bytes
-        ):
-            state = ProviderState.FAILED
-            detail_code = "codex_exec_output_limit_exceeded"
-        self._write_json_atomic(
-            completion_path,
-            {
-                "schema": "wc.research_attempt_codex_completion.v4",
-                "attempt_id": attempt_id,
-                "binding_digest": spec.binding_digest,
-                "provider_execution_spec_sha256": spec.digest,
-                "provider_ref": self._provider_ref(attempt_id),
-                "model_provider": _CODEX_MODEL_PROVIDER,
-                "model_profile": spec.model_profile,
-                "reasoning_effort": spec.reasoning_effort,
-                "multi_agent_enabled": False,
-                "multi_agent_event_count": multi_agent_event_count,
-                "model_reroute_event_count": model_reroute_event_count,
-                "runtime_error_event_count": runtime_error_event_count,
-                "state": state.value,
-                "detail_code": detail_code,
-                "exit_code": exit_code,
-                "artifacts": [artifact.as_dict() for artifact in artifacts],
-            },
-        )
-
-    def _completion_observation(
-        self,
-        request: ProviderRequest,
-    ) -> ProviderObservation | None:
-        path = Path(request.output_directory) / "completion.json"
-        if not path.is_file():
-            return None
-        payload = self._read_json(path)
-        if (
-            payload.get("schema") != "wc.research_attempt_codex_completion.v4"
-            or payload.get("attempt_id") != request.attempt_id
-            or payload.get("binding_digest") != request.binding_digest
-            or payload.get("provider_execution_spec_sha256")
-            != request.provider_execution_spec_sha256
-            or payload.get("model_provider") != _CODEX_MODEL_PROVIDER
-            or payload.get("model_profile") != _CODEX_MODEL
-            or payload.get("reasoning_effort") != _CODEX_REASONING_EFFORT
-            or payload.get("multi_agent_enabled") is not False
+            owner.get("schema") != "wc.codex_attempt_worker_owner.v1"
+            or owner.get("attempt_id") != attempt_id
+            or owner.get("launch_binding_sha256") != expected_launch_sha256
         ):
             raise ProviderEffectUnknownError(
-                "codex_completion_conflict",
-                "Codex Exec completion metadata conflicts with the Attempt.",
+                "codex_worker_owner_invalid", "The worker ownership record is invalid."
             )
-        try:
-            artifacts = tuple(OutputArtifact(**item) for item in payload["artifacts"])
-            state = ProviderState(payload["state"])
-            multi_agent_event_count = payload["multi_agent_event_count"]
-            model_reroute_event_count = payload["model_reroute_event_count"]
-            runtime_error_event_count = payload["runtime_error_event_count"]
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ProviderEffectUnknownError(
-                "codex_completion_invalid",
-                "Codex Exec completion metadata is invalid.",
-            ) from exc
-        event_counts = (
-            multi_agent_event_count,
-            model_reroute_event_count,
-            runtime_error_event_count,
-        )
-        policy_failure_detail = self._runtime_policy_failure_detail(
-            multi_agent_event_count=multi_agent_event_count,
-            model_reroute_event_count=model_reroute_event_count,
-            runtime_error_event_count=runtime_error_event_count,
-        )
-        if any(
-            isinstance(count, bool) or not isinstance(count, int) or count < 0
-            for count in event_counts
-        ) or (
-            policy_failure_detail is not None
-            and (
-                state is not ProviderState.FAILED
-                or payload.get("detail_code") != policy_failure_detail
+        identity = owner.get("process_identity")
+        if self._identity_matcher(identity):
+            worker_pid = (
+                identity.get("pid") if isinstance(identity, dict) else None
             )
-        ) or (
-            policy_failure_detail is None
-            and payload.get("detail_code") in _CODEX_RUNTIME_POLICY_FAILURE_DETAILS
-        ):
-            raise ProviderEffectUnknownError(
-                "codex_completion_invalid",
-                "Codex Exec completion has invalid runtime-policy evidence.",
+            return ProviderObservation(
+                provider_id=self.provider_id,
+                provider_ref=str(launch["provider_ref"]),
+                state=ProviderState.RUNNING,
+                detail_code="codex_worker_running",
+                resource_facts={"worker_pid": worker_pid},
             )
-        observed_event_counts = self._jsonl_policy_event_counts(
-            Path(request.output_directory) / "codex-exec.jsonl"
-        )
-        if event_counts != observed_event_counts:
-            raise ProviderEffectUnknownError(
-                "codex_completion_runtime_evidence_conflict",
-                "Codex Exec completion runtime-policy counts conflict with JSONL.",
+        if completion_path.exists():
+            return self._read_completion(
+                completion_path, attempt_id, str(launch["execution_spec_sha256"])
             )
         return ProviderObservation(
             provider_id=self.provider_id,
-            provider_ref=payload["provider_ref"],
-            state=state,
-            detail_code=payload["detail_code"],
-            exit_code=payload.get("exit_code"),
-            artifacts=artifacts,
+            provider_ref=str(launch["provider_ref"]),
+            state=ProviderState.UNKNOWN,
+            detail_code="codex_worker_exited_without_terminal_record",
         )
+
+    def _thread_start_params(
+        self, spec: ProviderExecutionSpec, resolved_local_roots: tuple[str, ...]
+    ) -> dict[str, object]:
+        selected = spec.selected_capabilities
+        has_browser = selected.browser is not None
+        has_plugins = any(
+            root.kind is LocalCapabilityKind.PLUGIN for root in selected.local_roots
+        )
+        config: dict[str, object] = {
+            "features.apps": bool(selected.apps),
+            "features.browser_use": has_browser,
+            "features.browser_use_external": has_browser,
+            "features.computer_use": has_browser,
+            "features.enable_mcp_apps": bool(selected.apps),
+            "features.plugins": has_plugins,
+            "features.browser_use_full_cdp_access": False,
+            "features.goals": False,
+            "features.in_app_browser": False,
+            "features.multi_agent": "native_delegation" in spec.baseline_capabilities,
+            "features.multi_agent_v2.enabled": "native_delegation"
+            in spec.baseline_capabilities,
+            "features.plugin_sharing": False,
+            "features.remote_plugin": False,
+            "features.remote_models": False,
+            "features.rollout_budget": False,
+            "features.shell_tool": "shell" in spec.baseline_capabilities,
+            "features.skill_mcp_dependency_install": False,
+            "features.token_budget": False,
+            "orchestrator.skills.enabled": bool(selected.local_roots),
+            "orchestrator.mcp.enabled": bool(selected.mcp_servers),
+            "apps._default.enabled": False,
+            "apps._default.destructive_enabled": False,
+            "apps._default.open_world_enabled": False,
+            "tools.experimental_request_user_input.enabled": False,
+            "web_search": (
+                "live"
+                if "web_search" in spec.baseline_capabilities
+                else "disabled"
+            ),
+        }
+        selected_mcp = {item.server_id: item for item in selected.mcp_servers}
+        for server_id in self._trusted_mcp_server_ids:
+            key = f"mcp_servers.{json.dumps(server_id)}"
+            selection = selected_mcp.get(server_id)
+            config[f"{key}.enabled"] = selection is not None
+            config[f"{key}.enabled_tools"] = (
+                list(selection.enabled_tools) if selection is not None else []
+            )
+        selected_apps = {item.app_id: item for item in selected.apps}
+        for app_id in self._trusted_app_ids:
+            key = f"apps.{json.dumps(app_id)}"
+            selection = selected_apps.get(app_id)
+            config[f"{key}.enabled"] = selection is not None
+            config[f"{key}.default_tools_enabled"] = False
+            config[f"{key}.default_tools_approval_mode"] = "auto"
+            config[f"{key}.destructive_enabled"] = False
+            config[f"{key}.open_world_enabled"] = False
+            if selection is not None:
+                for tool in selection.enabled_tools:
+                    tool_key = f"{key}.tools.{json.dumps(tool)}"
+                    config[f"{tool_key}.enabled"] = True
+                    config[f"{tool_key}.approval_mode"] = "auto"
+        selected_capability_roots = [
+            {
+                "id": selection.id,
+                "location": {
+                    "type": "environment",
+                    "environmentId": _LOCAL_ENVIRONMENT_ID,
+                    "path": resolved_path,
+                },
+            }
+            for selection, resolved_path in zip(
+                selected.local_roots, resolved_local_roots, strict=True
+            )
+        ]
+        return {
+            "cwd": spec.scratch_directory,
+            "approvalPolicy": "never",
+            "approvalsReviewer": "user",
+            "developerInstructions": (
+                "Execute only this Workstation-owned formal Attempt. Read the immutable "
+                "bootstrap manifest and retain all factual work under the supplied output "
+                "or scratch root. Do not treat operational execution as mathematical acceptance."
+            ),
+            "model": _CODEX_MODEL,
+            "modelProvider": _CODEX_MODEL_PROVIDER,
+            "allowProviderModelFallback": False,
+            "config": config,
+            "dynamicTools": None,
+            "environments": [
+                {
+                    "environmentId": _LOCAL_ENVIRONMENT_ID,
+                    "cwd": spec.scratch_directory,
+                }
+            ],
+            "selectedCapabilityRoots": selected_capability_roots,
+            "runtimeWorkspaceRoots": [
+                spec.scratch_directory,
+                spec.output_directory,
+                spec.source_working_directory,
+                spec.input_staging_root,
+                *resolved_local_roots,
+            ],
+            "permissions": _PERMISSION_ID,
+            "experimentalRawEvents": False,
+            "ephemeral": True,
+        }
+
+    def _require_execution_spec_policy(
+        self, spec: ProviderExecutionSpec
+    ) -> tuple[str, ...]:
+        if (
+            spec.provider_id != self.provider_id
+            or spec.provider_profile != _CODEX_PROVIDER_PROFILE
+            or spec.model_profile != _CODEX_MODEL
+            or spec.reasoning_effort != _CODEX_REASONING_EFFORT
+        ):
+            raise ProviderRejectedError(
+                "codex_cognitive_policy_mismatch",
+                "Codex requires exact openai/gpt-5.6-sol/ultra with no fallback.",
+            )
+        if not set(spec.baseline_capabilities).issubset(_BASELINE_CAPABILITIES):
+            raise ProviderRejectedError(
+                "codex_baseline_capability_unsupported",
+                "baseline_capabilities names only shell, web search, or native delegation; selected capabilities carry every additional exact tool.",
+            )
+        selected = spec.selected_capabilities
+        selected_mcp = {item.server_id for item in selected.mcp_servers}
+        selected_apps = {item.app_id for item in selected.apps}
+        if not selected_mcp.issubset(self._trusted_mcp_server_ids):
+            raise ProviderRejectedError(
+                "codex_untrusted_mcp_server",
+                "Selected MCP server is not one server-side trusted preconfiguration.",
+            )
+        if not selected_apps.issubset(self._trusted_app_ids):
+            raise ProviderRejectedError(
+                "codex_untrusted_app",
+                "Selected app is not one server-side trusted connector.",
+            )
+        network_capabilities_selected = bool(
+            selected.mcp_servers or selected.apps or selected.browser is not None
+        )
+        if (
+            (
+                "web_search" in spec.baseline_capabilities
+                or network_capabilities_selected
+            )
+            and spec.network_policy is not NetworkPolicy.PUBLIC
+        ):
+            raise ProviderRejectedError(
+                "codex_capability_network_mismatch",
+                "Live network capabilities require the verified PUBLIC network binding.",
+            )
+        if selected.browser is not None and (
+            selected.browser
+            is not BrowserCapabilityMode.ISOLATED_EPHEMERAL_UNAUTHENTICATED
+        ):
+            raise ProviderRejectedError(
+                "codex_browser_policy_unsupported", "Browser selection is not isolated."
+            )
+        if spec.network_policy is NetworkPolicy.PUBLIC:
+            if (
+                self._outer_containment is None
+                or spec.outer_containment != self._outer_containment
+            ):
+                raise ProviderRejectedError(
+                    "codex_outer_containment_mismatch",
+                    "PUBLIC execution does not match the provider's verified outer boundary.",
+                )
+        elif spec.outer_containment is not None:
+            raise ProviderRejectedError(
+                "codex_outer_containment_mismatch",
+                "Denied execution cannot claim a public outer boundary.",
+            )
+        if spec.resource_request.provider_parameters:
+            raise ProviderRejectedError(
+                "codex_provider_parameters_unsupported",
+                "Codex Attempt intent cannot carry commands, URLs, credentials, or opaque provider parameters.",
+            )
+        codex_home = self._environment.get("CODEX_HOME")
+        if codex_home is not None and (
+            spec.protected_root is None
+            or Path(spec.protected_root).absolute() != Path(codex_home).absolute()
+        ):
+            raise ProviderRejectedError(
+                "codex_protected_root_mismatch",
+                "The outer CODEX_HOME must be the exact model-denied protected root.",
+            )
+        execution_roots = [
+            self.state_root,
+            Path(spec.source_working_directory),
+            Path(spec.input_staging_root),
+            Path(spec.scratch_directory),
+            Path(spec.output_directory),
+        ]
+        if spec.protected_root is not None:
+            execution_roots.append(Path(spec.protected_root))
+        for index, first in enumerate(execution_roots):
+            for second in execution_roots[index + 1 :]:
+                if self._paths_overlap(first, second):
+                    raise ProviderRejectedError(
+                        "codex_execution_roots_overlap",
+                        "Provider state, protected, readable, and writable roots must be disjoint.",
+                    )
+        source_root = Path(spec.source_working_directory).resolve(strict=True)
+        try:
+            model_catalog_path = self._require_model_catalog_path(
+                self.model_catalog_path
+            )
+        except ContractError as exc:
+            raise ProviderRejectedError(
+                "codex_model_catalog_invalid",
+                "The pinned Codex model catalog is no longer one safe release file.",
+            ) from exc
+        if source_root not in model_catalog_path.parents:
+            raise ProviderRejectedError(
+                "codex_model_catalog_outside_source",
+                "The pinned Codex model catalog must be inside the immutable release.",
+            )
+        resolved_local_roots: list[str] = []
+        seen_paths: set[str] = set()
+        for selection in selected.local_roots:
+            candidate = source_root.joinpath(*selection.release_relative_path.split("/"))
+            try:
+                candidate = candidate.resolve(strict=True)
+            except OSError as exc:
+                raise ProviderRejectedError(
+                    "codex_capability_root_unavailable",
+                    "Selected local capability root is unavailable.",
+                ) from exc
+            if candidate == source_root or source_root not in candidate.parents:
+                raise ProviderRejectedError(
+                    "codex_capability_root_escape",
+                    "Selected local capability root escapes the immutable release.",
+                )
+            self._require_directory(candidate, "selected_capability_root")
+            self._reject_links_below(candidate, "selected_capability_root")
+            key = os.path.normcase(str(candidate))
+            if key in seen_paths:
+                raise ProviderRejectedError(
+                    "codex_capability_root_duplicate",
+                    "Selected local capability roots contain a duplicate path.",
+                )
+            seen_paths.add(key)
+            resolved_local_roots.append(str(candidate))
+        return tuple(resolved_local_roots)
 
     @classmethod
     def _verify_staged_inputs(cls, request: LaunchRequest) -> None:
         spec = request.execution_spec
         root = Path(spec.input_staging_root)
+        cls._require_directory(root, "input_staging_root")
+        manifest = Path(spec.bootstrap_manifest_path)
+        cls._verify_file(
+            manifest, spec.bootstrap_manifest_sha256, None, "bootstrap_manifest"
+        )
+        expected = {str(manifest.absolute()).casefold()}
+        for item in spec.staged_attachments:
+            path = Path(staged_attachment_path(str(root), item.logical_name))
+            if Path(item.staged_path) != path:
+                raise ProviderRejectedError(
+                    "codex_staged_layout_mismatch", "Staged input path is inconsistent."
+                )
+            cls._verify_file(path, item.sha256, item.byte_length, "staged_input")
+            expected.add(str(path.absolute()).casefold())
+        actual = {
+            str((Path(directory) / name).absolute()).casefold()
+            for directory, _directories, files in os.walk(root, followlinks=False)
+            for name in files
+        }
+        for directory, directories, _files in os.walk(root, followlinks=False):
+            for name in directories:
+                cls._require_directory(Path(directory) / name, "staged_directory")
+        if actual != expected:
+            raise ProviderRejectedError(
+                "codex_staged_inventory_mismatch",
+                "Staged input contains missing or extra files.",
+            )
+
+    @staticmethod
+    def _validate_bootstrap(request: LaunchRequest) -> None:
         try:
-            root_details = root.lstat()
+            payload = json.loads(request.bootstrap_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProviderRejectedError(
+                "codex_bootstrap_invalid", "Attempt bootstrap is not canonical JSON."
+            ) from exc
+        spec = request.execution_spec
+        if (
+            not isinstance(payload, dict)
+            or canonical_json_bytes(payload) != request.bootstrap_bytes
+            or set(payload)
+            != {
+                "schema",
+                "attempt_id",
+                "session_id",
+                "manifest_path",
+                "output_root",
+                "scratch_root",
+                "instruction",
+            }
+            or payload.get("schema") != "wc.formal_attempt_bootstrap.v2"
+            or payload.get("attempt_id") != request.attempt_id
+            or payload.get("session_id") != request.session_id
+            or payload.get("manifest_path") != spec.bootstrap_manifest_path
+            or payload.get("output_root") != spec.output_directory
+            or payload.get("scratch_root") != spec.scratch_directory
+            or not isinstance(payload.get("instruction"), str)
+            or not payload["instruction"]
+        ):
+            raise ProviderRejectedError(
+                "codex_bootstrap_binding_mismatch",
+                "Attempt bootstrap does not bind the exact manifest and custody roots.",
+            )
+
+    @classmethod
+    def _verify_file(
+        cls, path: Path, digest: str, size: int | None, role: str
+    ) -> None:
+        require_no_link_components(path, role)
+        try:
+            details = path.lstat()
         except OSError as exc:
             raise ProviderRejectedError(
-                "codex_input_stage_unavailable",
-                "The exact staged input root is unavailable.",
+                "codex_input_unavailable", f"{role} unavailable."
             ) from exc
-        if cls._is_link_or_reparse(root_details) or not stat.S_ISDIR(
-            root_details.st_mode
+        if (
+            cls._is_link_or_reparse(details)
+            or not stat.S_ISREG(details.st_mode)
+            or details.st_nlink != 1
+            or (size is not None and details.st_size != size)
+            or sha256_file(path) != digest
         ):
             raise ProviderRejectedError(
-                "codex_input_stage_unsafe",
-                "The exact staged input root is not a safe directory.",
+                "codex_input_custody_mismatch",
+                f"{role} failed exact custody verification.",
             )
-        expected = {Path(item.staged_path) for item in spec.staged_attachments}
-        observed: set[Path] = set()
-        for current_name, directory_names, file_names in os.walk(
-            root,
-            topdown=True,
-            followlinks=False,
-        ):
-            current = Path(current_name)
-            for name in directory_names:
-                details = (current / name).lstat()
-                if cls._is_link_or_reparse(details) or not stat.S_ISDIR(
-                    details.st_mode
-                ):
+
+    @classmethod
+    def _require_directory(cls, path: Path, role: str) -> None:
+        require_no_link_components(path, role)
+        try:
+            details = path.lstat()
+        except OSError as exc:
+            raise ContractError("unsafe_directory", f"{role} is unavailable.") from exc
+        if cls._is_link_or_reparse(details) or not stat.S_ISDIR(details.st_mode):
+            raise ContractError("unsafe_directory", f"{role} must be a non-link directory.")
+
+    @classmethod
+    def _reject_links_below(cls, root: Path, role: str) -> None:
+        for directory, directories, files in os.walk(root, followlinks=False):
+            for name in [*directories, *files]:
+                try:
+                    details = (Path(directory) / name).lstat()
+                except OSError as exc:
                     raise ProviderRejectedError(
-                        "codex_input_stage_unsafe",
-                        "The staged input layout contains an unsafe directory.",
+                        "codex_capability_root_unobservable",
+                        "Selected local capability root changed during validation.",
+                    ) from exc
+                if cls._is_link_or_reparse(details):
+                    raise ProviderRejectedError(
+                        "codex_capability_root_link",
+                        f"{role} contains a link or reparse point.",
                     )
-            observed.update(current / name for name in file_names)
-        if observed != expected:
+
+    def _validated_provider_launch(
+        self, request: ProviderRequest
+    ) -> dict[str, object]:
+        launch_path = self._launch_path(request.attempt_id)
+        if not launch_path.exists():
+            raise ProviderEffectUnknownError(
+                "codex_launch_state_missing", "The durable Codex launch is unavailable."
+            )
+        launch = read_json_object(launch_path)
+        expected = {
+            "schema": "wc.codex_attempt_launch.v3",
+            "attempt_id": request.attempt_id,
+            "session_id": request.session_id,
+            "provider_ref": request.provider_ref or self._provider_ref(request.attempt_id),
+            "execution_spec_sha256": request.execution_spec_sha256,
+            "bootstrap_manifest_sha256": request.bootstrap_manifest_sha256,
+            "staged_inventory_sha256": staged_inventory_digest(request.staged_attachments),
+        }
+        if any(launch.get(key) != value for key, value in expected.items()):
             raise ProviderRejectedError(
-                "codex_input_stage_conflict",
-                "The staged input layout differs from the exact provider request.",
+                "codex_launch_binding_mismatch",
+                "Provider request does not bind the durable Attempt worker.",
             )
-        for item in spec.staged_attachments:
-            path = Path(item.staged_path)
-            try:
-                before = path.lstat()
-            except OSError as exc:
-                raise ProviderRejectedError(
-                    "codex_input_stage_unavailable",
-                    "An exact staged input is unavailable.",
-                ) from exc
-            if (
-                cls._is_link_or_reparse(before)
-                or not stat.S_ISREG(before.st_mode)
-                or before.st_nlink != 1
-                or before.st_size != item.byte_length
-            ):
-                raise ProviderRejectedError(
-                    "codex_input_stage_unsafe",
-                    "An exact staged input has unsafe or conflicting identity.",
-                )
-            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(
-                os,
-                "O_NOFOLLOW",
-                0,
-            )
-            try:
-                descriptor = os.open(path, flags)
-            except OSError as exc:
-                raise ProviderRejectedError(
-                    "codex_input_stage_unavailable",
-                    "An exact staged input could not be opened safely.",
-                ) from exc
-            digest = hashlib.sha256()
-            try:
-                with os.fdopen(descriptor, "rb") as stream:
-                    descriptor = -1
-                    opened = os.fstat(stream.fileno())
-                    if (
-                        cls._is_link_or_reparse(opened)
-                        or not stat.S_ISREG(opened.st_mode)
-                        or opened.st_nlink != 1
-                        or not cls._same_file_identity(before, opened)
-                    ):
-                        raise ProviderRejectedError(
-                            "codex_input_stage_changed",
-                            "An exact staged input changed during validation.",
-                        )
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        digest.update(chunk)
-            finally:
-                if descriptor >= 0:
-                    os.close(descriptor)
-            try:
-                after = path.lstat()
-            except OSError as exc:
-                raise ProviderRejectedError(
-                    "codex_input_stage_changed",
-                    "An exact staged input changed during validation.",
-                ) from exc
-            if (
-                not cls._same_file_identity(opened, after)
-                or digest.hexdigest() != item.sha256
-            ):
-                raise ProviderRejectedError(
-                    "codex_input_stage_changed",
-                    "An exact staged input changed during validation.",
-                )
+        return launch
 
-    @staticmethod
-    def _is_link_or_reparse(details: os.stat_result) -> bool:
-        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-        file_attributes = getattr(details, "st_file_attributes", 0)
-        return stat.S_ISLNK(details.st_mode) or bool(file_attributes & reparse_flag)
-
-    @staticmethod
-    def _same_file_identity(first: os.stat_result, second: os.stat_result) -> bool:
-        return (
-            first.st_dev,
-            first.st_ino,
-            first.st_size,
-            first.st_mtime_ns,
-        ) == (
-            second.st_dev,
-            second.st_ino,
-            second.st_size,
-            second.st_mtime_ns,
-        )
-
-    def _validate_process_metadata(
-        self,
-        payload: Mapping[str, object],
-        request: LaunchRequest | ProviderRequest,
+    def _validate_launch_binding(
+        self, launch: Mapping[str, object], request: LaunchRequest
     ) -> None:
-        if isinstance(request, LaunchRequest):
-            self._require_execution_spec_policy(request.execution_spec)
-            binding_digest = request.execution_spec.binding_digest
-            execution_spec_digest = request.execution_spec.digest
-            input_staging_root = request.execution_spec.input_staging_root
-            staged_attachments = request.execution_spec.staged_attachments
-            prompt_binding_conflict = (
-                payload.get("prompt_digest") != request.prompt_digest
-                or payload.get("prompt_byte_length") != request.prompt_byte_length
-                or payload.get("prompt_input_assessment_sha256")
-                != request.prompt_input_assessment.digest
-            )
-        else:
-            binding_digest = request.binding_digest
-            execution_spec_digest = request.provider_execution_spec_sha256
-            input_staging_root = request.input_staging_root
-            staged_attachments = request.staged_attachments
-            prompt_binding_conflict = (
-                payload.get("prompt_digest") != request.prompt_digest
-                or payload.get("prompt_byte_length") != request.prompt_byte_length
-                or payload.get("prompt_input_assessment_sha256")
-                != request.prompt_input_assessment_sha256
-            )
-        if (
-            payload.get("schema") != "wc.research_attempt_codex_process.v4"
-            or payload.get("attempt_id") != request.attempt_id
-            or payload.get("binding_digest") != binding_digest
-            or payload.get("provider_execution_spec_sha256")
-            != execution_spec_digest
-            or payload.get("input_staging_root") != input_staging_root
-            or payload.get("staged_attachments")
-            != [item.as_dict() for item in staged_attachments]
-            or prompt_binding_conflict
-            or payload.get("model_provider") != _CODEX_MODEL_PROVIDER
-            or payload.get("model_profile") != _CODEX_MODEL
-            or payload.get("reasoning_effort") != _CODEX_REASONING_EFFORT
-            or payload.get("multi_agent_enabled") is not False
-            or not self._argv_has_exact_cognitive_policy(payload.get("argv"))
-        ):
-            raise ProviderEffectUnknownError(
-                "codex_process_conflict",
-                "Codex Exec process metadata conflicts with the Attempt.",
-            )
-
-    @staticmethod
-    def _require_execution_spec_policy(spec: ProviderExecutionSpec) -> None:
-        if spec.provider_id != CodexExecProvider.provider_id:
-            raise ProviderRejectedError(
-                "codex_cognitive_policy_mismatch",
-                "Codex Exec requires its exact provider identity.",
-            )
-        _require_codex_cognitive_policy(
-            model_profile=spec.model_profile,
-            reasoning_effort=spec.reasoning_effort,
-        )
-
-    @staticmethod
-    def _argv_has_exact_cognitive_policy(argv: object) -> bool:
-        if not isinstance(argv, list) or any(not isinstance(item, str) for item in argv):
-            return False
-        required_flags = ("--strict-config", "--ignore-user-config", "--ignore-rules")
-        if any(argv.count(flag) != 1 for flag in required_flags):
-            return False
-        if any(
-            forbidden in argv
-            for forbidden in (
-                "--profile",
-                "--oss",
-                "--local-provider",
-                "--dangerously-bypass-approvals-and-sandbox",
-            )
-        ):
-            return False
-        disable_values = [
-            argv[index + 1]
-            for index, value in enumerate(argv[:-1])
-            if value == "--disable"
-        ]
-        if (
-            argv.count("--disable") != len(_CODEX_DISABLED_MULTI_AGENT_FEATURES)
-            or disable_values != list(_CODEX_DISABLED_MULTI_AGENT_FEATURES)
-        ):
-            return False
-        try:
-            model_index = argv.index("--model")
-        except ValueError:
-            return False
-        if argv.count("--model") != 1 or model_index + 1 >= len(argv):
-            return False
-        if argv[model_index + 1] != _CODEX_MODEL:
-            return False
-        config_values = [
-            argv[index + 1]
-            for index, value in enumerate(argv[:-1])
-            if value == "--config"
-        ]
-        return (
-            argv.count("--config") == 2
-            and config_values
-            == [
-                f'model_provider="{_CODEX_MODEL_PROVIDER}"',
-                f'model_reasoning_effort="{_CODEX_REASONING_EFFORT}"',
-            ]
-        )
-
-    @classmethod
-    def _jsonl_policy_event_counts(cls, path: Path) -> tuple[int, int, int]:
-        if not path.is_file():
-            return (0, 0, 0)
-        try:
-            lines = path.read_text(encoding="utf-8", errors="strict").splitlines()
-        except (OSError, UnicodeDecodeError) as exc:
-            raise ProviderEffectUnknownError(
-                "codex_jsonl_invalid",
-                "Codex Exec JSONL could not be checked for runtime-policy events.",
-            ) from exc
-        multi_agent_event_count = 0
-        model_reroute_event_count = 0
-        runtime_error_event_count = 0
-        for line in lines:
-            if not line.strip():
-                continue
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ProviderEffectUnknownError(
-                    "codex_jsonl_invalid",
-                    "Codex Exec JSONL could not be checked for runtime-policy events.",
-                ) from exc
-            if not isinstance(payload, dict):
-                raise ProviderEffectUnknownError(
-                    "codex_jsonl_invalid",
-                    "Codex Exec JSONL events must be objects.",
-                )
-            if cls._contains_multi_agent_event(payload):
-                multi_agent_event_count += 1
-            if cls._is_model_reroute_event(payload):
-                model_reroute_event_count += 1
-            if cls._is_runtime_error_event(payload):
-                runtime_error_event_count += 1
-        return (
-            multi_agent_event_count,
-            model_reroute_event_count,
-            runtime_error_event_count,
-        )
-
-    @staticmethod
-    def _is_model_reroute_event(payload: dict[str, object]) -> bool:
-        """Match only stable structured Codex reroute envelopes, never text."""
-
-        if payload.get("method") == "model/rerouted":
-            return True
-        if payload.get("type") == "model_reroute":
-            return True
-        nested = payload.get("payload")
-        return (
-            payload.get("type") == "event_msg"
-            and isinstance(nested, dict)
-            and nested.get("type") == "model_reroute"
-        )
-
-    @staticmethod
-    def _is_runtime_error_event(payload: dict[str, object]) -> bool:
-        """Conservatively cover Codex Exec 0.144.1's lossy reroute projection.
-
-        That release converts the structured app-server ``model/rerouted``
-        notification into a generic completed ``error`` item. Its human message
-        is the only remaining discriminator, so every such item is forbidden
-        instead of treating mutable message text as model evidence.
-        """
-
-        item = payload.get("item")
-        return (
-            payload.get("type") == "item.completed"
-            and isinstance(item, dict)
-            and item.get("type") == "error"
-        )
-
-    @staticmethod
-    def _runtime_policy_failure_detail(
-        *,
-        multi_agent_event_count: object,
-        model_reroute_event_count: object,
-        runtime_error_event_count: object,
-    ) -> str | None:
-        counts = (
-            multi_agent_event_count,
-            model_reroute_event_count,
-            runtime_error_event_count,
-        )
-        if any(
-            isinstance(count, bool) or not isinstance(count, int) or count < 0
-            for count in counts
-        ):
-            return None
-        if model_reroute_event_count:
-            return "codex_exec_model_reroute_forbidden"
-        if multi_agent_event_count:
-            return "codex_exec_multi_agent_event_forbidden"
-        if runtime_error_event_count:
-            return "codex_exec_runtime_error_event_forbidden"
-        return None
-
-    @classmethod
-    def _contains_multi_agent_event(cls, value: object) -> bool:
-        if isinstance(value, dict):
-            for key, item in value.items():
-                if (
-                    key in {"type", "kind", "name", "tool", "tool_name", "action"}
-                    and isinstance(item, str)
-                    and item in _MULTI_AGENT_EVENT_NAMES
-                ):
-                    return True
-                if key in _MULTI_AGENT_IDENTITY_KEYS and item not in (None, ""):
-                    return True
-                if (
-                    key in {"session_source", "thread_source"}
-                    and item == "subagent"
-                ):
-                    return True
-                if cls._contains_multi_agent_event(item):
-                    return True
-            return False
-        if isinstance(value, list):
-            return any(cls._contains_multi_agent_event(item) for item in value)
-        return False
-
-    @staticmethod
-    def _resolve_executable(executable: str) -> str:
-        if executable != "codex":
-            return executable
-        candidates = ("codex.cmd", "codex.exe") if os.name == "nt" else ("codex",)
-        for candidate in candidates:
-            resolved = shutil.which(candidate)
-            if resolved:
-                return resolved
-        return candidates[0]
-
-    @staticmethod
-    def _collect_artifacts(output_directory: Path) -> tuple[OutputArtifact, ...]:
-        names = {
-            "codex_jsonl": (
-                output_directory / "codex-exec.jsonl",
-                "application/x-ndjson",
-                "utf-8",
-            ),
-            "stderr": (output_directory / "stderr.log", "text/plain", "utf-8"),
-            "final_message": (
-                output_directory / "final-message.txt",
-                "text/plain",
-                "utf-8",
-            ),
-            "process_record": (
-                output_directory / "process.json",
-                "application/json",
-                "utf-8",
+        expected = {
+            "schema": "wc.codex_attempt_launch.v3",
+            "attempt_id": request.attempt_id,
+            "session_id": request.session_id,
+            "provider_ref": self._provider_ref(request.attempt_id),
+            "execution_spec_sha256": request.execution_spec.digest,
+            "bootstrap_sha256": request.bootstrap_sha256,
+            "bootstrap_manifest_sha256": request.execution_spec.bootstrap_manifest_sha256,
+            "staged_inventory_sha256": staged_inventory_digest(
+                request.execution_spec.staged_attachments
             ),
         }
-        artifacts: list[OutputArtifact] = []
-        for name, (path, media_type, encoding) in names.items():
-            if path.is_file():
-                CodexExecProvider._validate_artifact_payload(
-                    path,
-                    media_type=media_type,
-                )
-                artifacts.append(
-                    OutputArtifact(
-                        name=name,
-                        path=str(path.resolve()),
-                        sha256=sha256_file(path),
-                        size_bytes=path.stat().st_size,
-                        media_type=media_type,
-                        encoding=encoding,
-                    )
-                )
-        return tuple(artifacts)
+        if any(launch.get(key) != value for key, value in expected.items()):
+            raise ProviderRejectedError(
+                "codex_launch_binding_mismatch",
+                "Persisted Codex launch binding drifted.",
+            )
+        worker_request_path = self._worker_request_path(request.attempt_id)
+        if (
+            not worker_request_path.is_file()
+            or launch.get("worker_request_sha256") != sha256_file(worker_request_path)
+        ):
+            raise ProviderRejectedError(
+                "codex_worker_request_binding_mismatch",
+                "Persisted worker request drifted.",
+            )
+
+    def _read_completion(
+        self, path: Path, attempt_id: str, execution_spec_sha256: str
+    ) -> ProviderObservation:
+        payload = read_json_object(path)
+        launch = read_json_object(self._launch_path(attempt_id))
+        if (
+            payload.get("schema") != "wc.codex_attempt_completion.v3"
+            or payload.get("attempt_id") != attempt_id
+            or payload.get("execution_spec_sha256") != execution_spec_sha256
+            or payload.get("launch_binding_sha256")
+            != sha256_bytes(canonical_json_bytes(launch))
+            or not isinstance(payload.get("observation"), dict)
+        ):
+            raise ProviderEffectUnknownError(
+                "codex_completion_invalid", "Codex completion facts are invalid."
+            )
+        try:
+            observation = ProviderObservation.from_dict(payload["observation"])
+        except (ContractError, KeyError, TypeError, ValueError) as exc:
+            raise ProviderEffectUnknownError(
+                "codex_completion_invalid", "Codex terminal observation is invalid."
+            ) from exc
+        if (
+            observation.provider_id != self.provider_id
+            or observation.provider_ref != self._provider_ref(attempt_id)
+            or observation.state
+            not in {
+                ProviderState.SUCCEEDED,
+                ProviderState.FAILED,
+                ProviderState.CANCELLED,
+                ProviderState.FORCE_STOPPED,
+            }
+        ):
+            raise ProviderEffectUnknownError(
+                "codex_completion_invalid", "Codex terminal observation is invalid."
+            )
+        return observation
 
     @staticmethod
-    def _validate_artifact_payload(path: Path, *, media_type: str) -> None:
-        try:
-            text = path.read_text(encoding="utf-8", errors="strict")
-        except (OSError, UnicodeError) as exc:
-            raise ProviderEffectUnknownError(
-                "codex_artifact_encoding_invalid",
-                "A Codex output artifact is not valid UTF-8.",
-            ) from exc
-        try:
-            if media_type == "application/json":
-                if not isinstance(json.loads(text), dict):
-                    raise ValueError("JSON artifact must be one object")
-            elif media_type == "application/x-ndjson":
-                for line in text.splitlines():
-                    if not line or not isinstance(json.loads(line), dict):
-                        raise ValueError("JSONL rows must be objects")
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise ProviderEffectUnknownError(
-                "codex_artifact_shape_invalid",
-                "A structured Codex output artifact has invalid shape.",
-            ) from exc
+    def _trusted_ids(values: Sequence[str], field_name: str) -> frozenset[str]:
+        if isinstance(values, (str, bytes)):
+            raise ContractError("invalid_trusted_capabilities", f"{field_name} is invalid.")
+        normalized = tuple(
+            require_capability_identifier(item, f"{field_name}[{index}]")
+            for index, item in enumerate(values)
+        )
+        if len(normalized) != len(set(normalized)):
+            raise ContractError(
+                "invalid_trusted_capabilities", f"{field_name} contains duplicates."
+            )
+        return frozenset(normalized)
+
+    def _state_directory(self, attempt_id: str) -> Path:
+        return self.state_root / attempt_id
+
+    def _launch_path(self, attempt_id: str) -> Path:
+        return self._state_directory(attempt_id) / "launch.json"
+
+    def _worker_request_path(self, attempt_id: str) -> Path:
+        return self._state_directory(attempt_id) / "worker-request.json"
+
+    def _owner_path(self, attempt_id: str) -> Path:
+        return self._state_directory(attempt_id) / "worker-owner.json"
+
+    def _completion_path(self, attempt_id: str) -> Path:
+        return self._state_directory(attempt_id) / "completion.json"
+
+    def _control_path(self, attempt_id: str, action: str) -> Path:
+        return self._state_directory(attempt_id) / f"{action}.request.json"
 
     @staticmethod
     def _provider_ref(attempt_id: str) -> str:
-        return f"codex-exec:{attempt_id}"
+        return f"codex:{attempt_id}"
 
     @staticmethod
-    def _read_json(path: Path) -> dict[str, object]:
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise ProviderEffectUnknownError(
-                "codex_metadata_unreadable",
-                "Codex Exec metadata is unreadable.",
-            ) from exc
-        if not isinstance(payload, dict):
-            raise ProviderEffectUnknownError(
-                "codex_metadata_invalid",
-                "Codex Exec metadata is invalid.",
+    def _forward(path: str | Path) -> str:
+        return str(Path(path).absolute()).replace("\\", "/")
+
+    @staticmethod
+    def _paths_overlap(first: Path, second: Path) -> bool:
+        first_abs = Path(os.path.normcase(os.path.abspath(first)))
+        second_abs = Path(os.path.normcase(os.path.abspath(second)))
+        return (
+            first_abs == second_abs
+            or first_abs in second_abs.parents
+            or second_abs in first_abs.parents
+        )
+
+    @classmethod
+    def _require_model_catalog_path(cls, value: str | Path) -> Path:
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            raise ContractError(
+                "invalid_model_catalog",
+                "model_catalog_path must be one absolute pinned release file.",
             )
-        return payload
+        normalized = Path(os.path.abspath(candidate))
+        try:
+            require_no_link_components(normalized, "model_catalog")
+            normalized = normalized.resolve(strict=True)
+            require_no_link_components(normalized, "model_catalog")
+            details = normalized.lstat()
+        except (OSError, ProviderEffectUnknownError) as exc:
+            raise ContractError(
+                "invalid_model_catalog",
+                "model_catalog_path must be one available non-link release file.",
+            ) from exc
+        if (
+            cls._is_link_or_reparse(details)
+            or not stat.S_ISREG(details.st_mode)
+            or details.st_nlink != 1
+        ):
+            raise ContractError(
+                "invalid_model_catalog",
+                "model_catalog_path must be one single-link regular release file.",
+            )
+        return normalized
 
     @staticmethod
-    def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_bytes(canonical_json_bytes(payload))
-        temporary.replace(path)
+    def _resolve_executable(executable: str) -> str:
+        resolved = shutil.which(executable)
+        if resolved is None:
+            candidate = Path(executable)
+            if candidate.is_absolute() and candidate.exists():
+                resolved = str(candidate)
+            else:
+                raise ContractError(
+                    "codex_executable_unavailable", "Codex executable was not found."
+                )
+        path = Path(resolved)
+        if os.name == "nt" and path.suffix.casefold() == ".cmd":
+            native = (
+                path.parent
+                / "node_modules"
+                / "@openai"
+                / "codex"
+                / "node_modules"
+                / "@openai"
+                / "codex-win32-x64"
+                / "vendor"
+                / "x86_64-pc-windows-msvc"
+                / "bin"
+                / "codex.exe"
+            )
+            if path.name.casefold() == "codex.cmd" and native.is_file():
+                return str(native)
+        return str(path)
+
+    @staticmethod
+    def _is_link_or_reparse(details: os.stat_result) -> bool:
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        return stat.S_ISLNK(details.st_mode) or bool(
+            getattr(details, "st_file_attributes", 0) & reparse
+        )

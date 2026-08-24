@@ -1,165 +1,174 @@
 {
-  "schema_version": 6,
-  "kind": "research_mission_bundle",
-  "authority_class": "non_authoritative",
-  "coordination_mode": "bounded_autonomous_control",
+  "schema_version": "mathematical_research.direct_mission_genesis.v1",
+  "kind": "direct_mission_genesis",
   "project_id": "project.riemann_hypothesis",
-  "coordination_epoch": "epoch.rh.autonomous.6",
-  "evaluated_at": "2026-08-20T13:12:56Z",
-  "effective_authorization_id": "authorization.rh.runtime.6",
-  "authorizations": [
-    {
-      "authorization_id": "authorization.rh.owner.6",
-      "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.6",
-      "authorization_revision": 1,
-      "control_revision": 1,
-      "mode": "owner_root",
-      "parent_authorization_id": null,
-      "authority_source_ref": "owner.authorization.research operator.rh.autonomous.20260819",
-      "allowed_program_ids": [],
-      "allowed_branch_ids": [
-        "branch.rh.primary.6"
+  "authority": {
+    "project_id": "project.riemann_hypothesis",
+    "coordination_epoch": "epoch.rh.autonomous.6",
+    "authorization_id": "authorization.rh.runtime.6",
+    "expires_at": null
+  },
+  "mission": {
+    "mission_id": "mission.example.rh.fixture6",
+    "revision": 1,
+    "project_id": "project.riemann_hypothesis",
+    "coordination_epoch": "epoch.rh.autonomous.6",
+    "authorization_id": "authorization.rh.runtime.6",
+    "control_revision": 2,
+    "lifecycle": "active",
+    "fence_reason": null,
+    "fenced_at": null,
+    "autonomous": true,
+    "effective": true,
+    "strategy_ids": [
+      "strategy.rh.primary.6"
+    ],
+    "purpose": {
+      "objective": "Advance the Riemann Hypothesis frontier through the highest-value mathematically credible work available: select the next question, delegate adaptively when independent work helps, preserve and interpret useful results, revise Strategy from what was learned, and commit a concise truthful Continuation Checkpoint.",
+      "proof_standard": "A genuinely correct, novel, self-contained, independently checkable proof or disproof of the Riemann Hypothesis whose exact statement, dependencies, derivation, assumptions, and verification package withstand independent reconstruction; computation, model confidence, repeated agreement, or system state cannot establish it.",
+      "non_goals": [
+        "Claiming a theorem from finite moments, bounded-degree tests, floating-point evidence, model agreement, or a green verification target.",
+        "Reusing PatchProof's code-patch semantics.",
+        "Owning public answer synthesis, repo retrieval, or Protocol Runner execution.",
+        "Treating the system as an automated theorem prover.",
+        "Requiring research operator to act as the mathematical strategist or routine proof reviewer, or treating AI agreement as a substitute for checkable mathematics.",
+        "Treating an immortal process, unattended daemon, completed Goal, worker count, artifact count, or infrastructure qualification as research success."
       ],
-      "allowed_actions": [
-        "execute_session",
-        "prepare_session",
-        "record_evidence"
-      ],
-      "allowed_tools": [
-        "rh_mission",
-        "shell",
-        "web_search"
-      ],
-      "allowed_execution_profiles": [
-        {
-          "provider_id": "codex_goal",
-          "provider_profile": "native_subagent",
-          "model_profile": "gpt-5.6-sol",
-          "reasoning_effort": "ultra"
-        }
-      ],
-      "allowed_security_classifications": [
-        "internal",
-        "sensitive"
-      ],
-      "allowed_network_scopes": [
-        "public_internet"
-      ],
-      "resource_ceilings": {},
-      "allow_no_program": true,
-      "expires_at": null
+      "closeout_conditions": {
+        "strategy_mission_continuation": "closeout",
+        "semantic_effect": "Closeout is a Strategy-owned coordination decision; it does not establish proof, disproof, Admission, or research success."
+      }
     },
-    {
-      "authorization_id": "authorization.rh.runtime.6",
-      "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.6",
-      "authorization_revision": 2,
-      "control_revision": 2,
-      "mode": "restrictive_descendant",
-      "parent_authorization_id": "authorization.rh.owner.6",
-      "authority_source_ref": null,
-      "allowed_program_ids": [],
-      "allowed_branch_ids": [
-        "branch.rh.primary.6"
-      ],
-      "allowed_actions": [
-        "execute_session",
-        "prepare_session",
-        "record_evidence"
-      ],
-      "allowed_tools": [
+    "execution_policy": {
+      "provider": "openai",
+      "model": "gpt-5.6-sol",
+      "reasoning_effort": "ultra",
+      "model_fallback": false,
+      "baseline_capabilities": [
         "rh_mission",
         "shell",
-        "web_search"
+        "web_search",
+        "native_delegation"
       ],
-      "allowed_execution_profiles": [
-        {
-          "provider_id": "codex_goal",
-          "provider_profile": "native_subagent",
-          "model_profile": "gpt-5.6-sol",
-          "reasoning_effort": "ultra"
-        }
-      ],
-      "allowed_security_classifications": [
-        "internal"
-      ],
-      "allowed_network_scopes": [
-        "public_internet"
-      ],
-      "resource_ceilings": {},
-      "allow_no_program": true,
-      "expires_at": null
-    }
-  ],
-  "missions": [
-    {
-      "mission_id": "mission.example.rh.fixture6",
-      "revision": 1,
-      "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.6",
-      "authorization_id": "authorization.rh.runtime.6",
-      "control_revision": 2,
-      "lifecycle": "active",
-      "fence_reason": null,
-      "fenced_at": null,
-      "autonomous": true,
-      "effective": true,
-      "strategy_ids": [
-        "strategy.rh.primary.6"
-      ]
-    }
-  ],
-  "branches": [
-    {
-      "branch_id": "branch.rh.primary.6",
-      "revision": 1,
-      "project_id": "project.riemann_hypothesis",
-      "coordination_epoch": "epoch.rh.autonomous.6",
-      "current_strategy_id": "strategy.rh.primary.6",
-      "current_disposition": "continue",
-      "disposition_actor_kind": "autonomous_strategy_controller",
-      "lifecycle": "active"
-    }
-  ],
-  "strategies": [
-    {
-      "strategy_id": "strategy.rh.primary.6",
-      "revision": 1,
-      "mission_id": "mission.example.rh.fixture6",
-      "branch_id": "branch.rh.primary.6",
-      "is_current": true,
-      "lifecycle": "active",
-      "branch_revision": 1,
-      "attention_state": "active",
-      "decision_capsule": {
-        "decision_class": "ordinary_continuation",
-        "attention_transition": "continue",
-        "selected_action": "Run a productive autonomous executive epoch against the current RH frontier.",
-        "selected_ready_unit": {
-          "unit_kind": "source_work",
-          "exact_reference": "systems/mathematical_research/projects/riemann_hypothesis/research_state.json#project.active_target",
-          "question": "What is the highest-leverage unresolved mathematical question on the current RH frontier, and which investigation would most change the next decision?",
-          "decisive_discriminator": "The work produces a candidate lemma or derivation, resolves an open obligation, weakens or closes a route, or identifies a precise blocker and next experiment.",
-          "expected_decision_consequence": "Advance, redirect, or retire the route according to the mathematical result and its limitations.",
-          "stop_or_reconsideration_condition": "Change method or stop when the work only repackages known material or cannot identify a credible next mathematical experiment.",
-          "output_contract_sha256": "ef9147fa94a9bb8c3c4cc77ae8752301407059c1c67b99a5743b283acc3a0b0a",
-          "resolution_requirement_ref": null
-        },
-        "exact_no_unit_reason": null,
-        "concise_rationale": "Prioritize mathematical frontier change and use independent workers only when their distinct work can answer the current question.",
-        "evidence_basis": [],
-        "eligibility_frontier": [],
-        "successor_mapping": null
+      "selected_capabilities": {
+        "local_roots": [],
+        "mcp_servers": [],
+        "apps": [],
+        "browser": null
       },
-      "decision_capsule_sha256": "72909255e00ced971c061510e789820edbf4868ab9faf5ad1e5a93dd33107db3"
+      "network": {
+        "public_egress": true,
+        "secretless": true,
+        "credential_inheritance": false,
+        "denied_destinations": [
+          "loopback",
+          "private_internal",
+          "link_local",
+          "cloud_metadata"
+        ]
+      },
+      "filesystem": {
+        "release_access": "read_only",
+        "goal_workspace": "fresh_private_writable",
+        "protected_credentials_access": "denied"
+      },
+      "automatic_installation": false
     }
-  ],
-  "contexts": [],
-  "sessions": [],
-  "candidates": [],
-  "reservations": [],
-  "holds": [],
-  "attempt_references": [],
-  "settlements": []
+  },
+  "opening_branch": {
+    "schema_version": 1,
+    "kind": "discovery_branch",
+    "project_id": "project.riemann_hypothesis",
+    "mission_id": "mission.example.rh.fixture6",
+    "branch_id": "branch.rh.primary.6",
+    "question": "What is the highest-leverage unresolved mathematical question on the current RH frontier, and which investigation would most change the next decision?",
+    "leverage_fingerprint": "The work produces a candidate lemma or derivation, resolves an open obligation, weakens or closes a route, or identifies a precise blocker and next experiment.",
+    "target_hook": "source_work: systems/mathematical_research/projects/riemann_hypothesis/research_state.json#project.active_target; output contract SHA-256 ef9147fa94a9bb8c3c4cc77ae8752301407059c1c67b99a5743b283acc3a0b0a",
+    "genealogy": [],
+    "nonclaims": [
+      "This inherited opening direction is a research bet, not a mathematical result or a proof of RH."
+    ],
+    "owner_refs": [],
+    "scoped_failures": [],
+    "non_exclusions": [],
+    "retained_residue": [],
+    "composition_interfaces": [],
+    "recombination_interfaces": [],
+    "revival_conditions": []
+  },
+  "strategy": {
+    "schema_version": 1,
+    "kind": "mission_strategy",
+    "project_id": "project.riemann_hypothesis",
+    "mission_id": "mission.example.rh.fixture6",
+    "strategy_id": "strategy.rh.primary.6",
+    "mission_continuation": "continue",
+    "integrated_comparison": "Prioritize mathematical frontier change and use independent workers only when their distinct work can answer the current question. Selected action: Run a productive autonomous executive epoch against the current RH frontier. Expected decision consequence: Advance, redirect, or retire the route according to the mathematical result and its limitations.",
+    "causal_inputs": [],
+    "serious_opportunities": [],
+    "selected_bets": [
+      {
+        "bet": "Run a productive autonomous executive epoch against the current RH frontier.",
+        "discriminator": "The work produces a candidate lemma or derivation, resolves an open obligation, weakens or closes a route, or identifies a precise blocker and next experiment.",
+        "owner_refs": [
+          {
+            "kind": "branch",
+            "identity": "branch.rh.primary.6",
+            "revision": 1,
+            "payload_sha256": "42ddfacd0f0a2092f2971c40a271075a6757f467e02c0a2d9f464b4f06db66e0"
+          }
+        ]
+      }
+    ],
+    "attention_actions": [
+      {
+        "branch_ref": {
+          "kind": "branch",
+          "identity": "branch.rh.primary.6",
+          "revision": 1,
+          "payload_sha256": "42ddfacd0f0a2092f2971c40a271075a6757f467e02c0a2d9f464b4f06db66e0"
+        },
+        "attention": "active",
+        "consequence": "Advance, redirect, or retire the route according to the mathematical result and its limitations."
+      }
+    ],
+    "context_treatment": [],
+    "creativity_treatment": [
+      {
+        "treatment": "Prioritize mathematical frontier change and use independent workers only when their distinct work can answer the current question.",
+        "decision_consequence": "Advance, redirect, or retire the route according to the mathematical result and its limitations.",
+        "owner_refs": [
+          {
+            "kind": "branch",
+            "identity": "branch.rh.primary.6",
+            "revision": 1,
+            "payload_sha256": "42ddfacd0f0a2092f2971c40a271075a6757f467e02c0a2d9f464b4f06db66e0"
+          }
+        ]
+      }
+    ],
+    "owner_refs": [
+      {
+        "kind": "branch",
+        "identity": "branch.rh.primary.6",
+        "revision": 1,
+        "payload_sha256": "42ddfacd0f0a2092f2971c40a271075a6757f467e02c0a2d9f464b4f06db66e0"
+      }
+    ],
+    "reconsideration_conditions": [
+      {
+        "condition": "Change method or stop when the work only repackages known material or cannot identify a credible next mathematical experiment.",
+        "owner_refs": [
+          {
+            "kind": "branch",
+            "identity": "branch.rh.primary.6",
+            "revision": 1,
+            "payload_sha256": "42ddfacd0f0a2092f2971c40a271075a6757f467e02c0a2d9f464b4f06db66e0"
+          }
+        ]
+      }
+    ],
+    "reversal_conditions": [],
+    "revival_conditions": []
+  }
 }

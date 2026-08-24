@@ -13,6 +13,7 @@ import {
   type BindExecutiveEpochInput,
   type DirectFailedExecutiveEpochInput,
   type ExecutiveEpochBinding,
+  type FormalAttemptRequest,
   type GoalStopContext,
   type JsonObject,
   type MissionOwnerBridge,
@@ -46,6 +47,7 @@ type EpochScenario =
   | Readonly<{ kind: 'large_read_unconsumed_usage_limited' }>
   | Readonly<{ kind: 'core_cancel_dynamic' }>
   | Readonly<{ kind: 'core_cancel_material' }>
+  | Readonly<{ kind: 'formal_attempt' }>
   | Readonly<{
       kind: 'recovery'
       stoppedStatus?: 'complete' | 'usageLimited'
@@ -73,7 +75,12 @@ const MISSION_EXECUTION_POLICY: JsonObject = {
   reasoning_effort: 'ultra',
   model_fallback: false,
   baseline_capabilities: ['rh_mission', 'shell', 'web_search', 'native_delegation'],
-  selected_local_roots: [],
+  selected_capabilities: {
+    local_roots: [],
+    mcp_servers: [],
+    apps: [],
+    browser: null,
+  },
   network: {
     public_egress: true,
     secretless: true,
@@ -124,12 +131,17 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   readonly authorizations: string[] = []
   readonly bindings: BindExecutiveEpochInput[] = []
   readonly semantics: Array<{ request: unknown; binding: SemanticOperationBinding }> = []
+  readonly formalAttempts: Array<{
+    request: FormalAttemptRequest
+    binding: ExecutiveEpochBinding
+  }> = []
   readonly nativeMaterial: unknown[] = []
   readonly nativeBindings: ExecutiveEpochBinding[] = []
   readonly failures: DirectFailedExecutiveEpochInput[] = []
   readonly fences: GoalStopContext[] = []
   readonly cancellations: unknown[] = []
   readonly semanticSignals: AbortSignal[] = []
+  readonly formalSignals: AbortSignal[] = []
   readonly nativeMaterialSignals: AbortSignal[] = []
   captureFailuresRemaining = 0
   largeReadContent: string | null = null
@@ -467,6 +479,33 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     return { status: 'completed', operation, result: { accepted: true } }
   }
 
+  async executeFormalAttempt(
+    request: FormalAttemptRequest,
+    binding: ExecutiveEpochBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    this.formalAttempts.push({
+      request: structuredClone(request),
+      binding: structuredClone(binding),
+    })
+    if (signal) {
+      this.formalSignals.push(signal)
+    }
+    return {
+      schema: 'mr.formal_attempt_reconciliation.v1',
+      session_id: 'session.formal.test',
+      attempt_id: 'attempt.formal.test',
+      attempt_state: 'succeeded',
+      provider_effect_certainty: 'known',
+      result_digest_sha256: 'd'.repeat(64),
+      raw_capture: null,
+      session_was_terminal: false,
+      session_is_terminal: true,
+      result_bound_to_session: true,
+      terminal_transition_replayed: false,
+    }
+  }
+
   async captureNativeMaterialObservation(
     observation: unknown,
     binding: ExecutiveEpochBinding,
@@ -716,6 +755,26 @@ class ScriptedBoundary {
         encoded = projected.contentItems[0].text
       }
       this.largeReadResult = JSON.parse(encoded) as JsonObject
+      await this.recordContinuation('closeout', 'strategy')
+      await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
+      )
+      return
+    }
+    if (this.scenario.kind === 'formal_attempt') {
+      const projected = await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_formal_attempt',
+          {
+            selected_bet_sha256: 'f'.repeat(64),
+            correction_basis: null,
+          },
+          'formal-attempt',
+        ),
+      )
+      const factual = JSON.parse(projected.contentItems[0].text) as JsonObject
+      assert.equal(factual.session_id, 'session.formal.test')
+      assert.equal(factual.attempt_id, 'attempt.formal.test')
       await this.recordContinuation('closeout', 'strategy')
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
@@ -1014,8 +1073,10 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     },
     projectId: 'project.riemann_hypothesis',
     missionId: 'mission.example.rh.fixture6',
-    pollIntervalMs: 0,
+    pollIntervalMs: 2000,
     permissionProfileId: 'rh_mission_host',
+    trustedMcpServerIds: [],
+    trustedAppIds: [],
     expectedCliVersion: '0.144.1',
     expectedModelProvider: 'openai',
     expectedModel: 'gpt-5.6-sol',
@@ -1153,7 +1214,12 @@ test('productive epoch preserves useful worker material without prescribing work
         cwd: harness.boundaryFactory.boundaries[0]?.workspaceRoot,
       },
     ])
-    assert.deepEqual(harness.boundaryFactory.requests[0]?.selectedCapabilityRoots, [])
+    assert.deepEqual(harness.boundaryFactory.requests[0]?.selectedCapabilities, {
+      localRoots: [],
+      mcpServers: [],
+      apps: [],
+      browser: null,
+    })
     assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
     assert.equal(harness.bridge.bindings.length, 2)
     const successorRequest = harness.boundaryFactory.requests[1]!
@@ -1163,10 +1229,15 @@ test('productive epoch preserves useful worker material without prescribing work
         cwd: harness.boundaryFactory.boundaries[1]?.workspaceRoot,
       },
     ])
-    assert.deepEqual(successorRequest.selectedCapabilityRoots, [])
+    assert.deepEqual(successorRequest.selectedCapabilities, {
+      localRoots: [],
+      mcpServers: [],
+      apps: [],
+      browser: null,
+    })
     assert.deepEqual(
       (successorRequest.dynamicTools as Array<{ name: string }>).map(({ name }) => name),
-      ['rh_mission', 'rh_mission_page'],
+      ['rh_mission', 'rh_formal_attempt', 'rh_mission_page'],
     )
     const successorInstructions = String(successorRequest.developerInstructions)
     assert.match(successorInstructions, /Begin undecided/i)
@@ -1227,27 +1298,98 @@ test('an initial Strategy closeout terminates after checkpoint without forcing a
   }
 })
 
-test('Mission-selected release capability roots reach the Goal boundary exactly', async () => {
+test('formal execution is one explicit operational tool outside the nine semantic operations', async () => {
+  const harness = await createHarness([{ kind: 'formal_attempt' }])
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.deepEqual(harness.bridge.formalAttempts, [
+      {
+        request: {
+          selected_bet_sha256: 'f'.repeat(64),
+          correction_basis: null,
+        },
+        binding: {
+          rootThreadId: 'thread.0',
+          executiveEpochId: 'epoch.0',
+        },
+      },
+    ])
+    assert.deepEqual(
+      harness.bridge.semantics.map(({ request }) =>
+        isRecordForTest(request) ? request.operation : null,
+      ),
+      ['record_strategy', 'checkpoint'],
+    )
+    const tools = harness.boundaryFactory.requests[0]?.dynamicTools as Array<{
+      name: string
+      inputSchema: Record<string, unknown>
+    }>
+    assert.deepEqual(tools.map(({ name }) => name), [
+      'rh_mission',
+      'rh_formal_attempt',
+      'rh_mission_page',
+    ])
+    assert.deepEqual(Object.keys(tools[1]?.inputSchema ?? {}).sort(), [
+      'additionalProperties',
+      'properties',
+      'required',
+      'type',
+    ])
+    assert.match(
+      String(harness.boundaryFactory.requests[0]?.developerInstructions),
+      /operational execution, never another Mission semantic operation/,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('Mission-selected capability families reach the Goal boundary exactly', async () => {
   const harness = await createHarness([{ kind: 'semantic_stop' }])
   try {
     const selectedRoot = path.join(harness.config.repoRoot, 'capabilities', 'research')
     await fs.promises.mkdir(selectedRoot, { recursive: true })
-    harness.bridge.missionExecutionPolicy.selected_local_roots = [
-      { id: 'rh-research', release_relative_path: 'capabilities/research' },
-    ]
+    harness.bridge.missionExecutionPolicy.selected_capabilities = {
+      local_roots: [
+        {
+          kind: 'plugin',
+          id: 'rh research',
+          release_relative_path: 'capabilities/research',
+        },
+      ],
+      mcp_servers: [
+        { server_id: 'source server', enabled_tools: ['source/read', 'source check'] },
+      ],
+      apps: [
+        { app_id: 'source app', enabled_tools: ['read/item'] },
+      ],
+      browser: 'isolated_ephemeral_unauthenticated',
+    }
 
     await createHost(harness).run()
 
-    assert.deepEqual(harness.boundaryFactory.requests[0]?.selectedCapabilityRoots, [
-      {
-        id: 'rh-research',
-        location: {
-          type: 'environment',
-          environmentId: 'local',
-          path: selectedRoot,
+    assert.deepEqual(harness.boundaryFactory.requests[0]?.selectedCapabilities, {
+      localRoots: [
+        {
+          kind: 'plugin',
+          id: 'rh research',
+          location: {
+            type: 'environment',
+            environmentId: 'local',
+            path: selectedRoot,
+          },
         },
-      },
-    ])
+      ],
+      mcpServers: [
+        { id: 'source server', enabledTools: ['source/read', 'source check'] },
+      ],
+      apps: [
+        { id: 'source app', enabledTools: ['read/item'] },
+      ],
+      browser: { mode: 'isolated_ephemeral_unauthenticated' },
+    })
   } finally {
     await cleanup(harness)
   }
@@ -1281,12 +1423,21 @@ test('Mission purpose or execution-policy drift fails before epoch authorization
   }
 })
 
-test('Mission selected roots cannot escape the immutable release', async () => {
+test('Mission selections are closed and roots cannot escape the immutable release', async () => {
   const harness = await createHarness([{ kind: 'semantic_stop' }])
   try {
-    harness.bridge.missionExecutionPolicy.selected_local_roots = [
-      { id: 'ambient', release_relative_path: '../ambient-skills' },
-    ]
+    harness.bridge.missionExecutionPolicy.selected_capabilities = {
+      local_roots: [
+        {
+          kind: 'skill',
+          id: 'ambient',
+          release_relative_path: '../ambient-skills',
+        },
+      ],
+      mcp_servers: [],
+      apps: [],
+      browser: null,
+    }
     await assert.rejects(
       createHost(harness).run(),
       /canonical release-relative path|escapes the immutable release/,
@@ -1295,6 +1446,30 @@ test('Mission selected roots cannot escape the immutable release', async () => {
     assert.deepEqual(harness.boundaryFactory.requests, [])
   } finally {
     await cleanup(harness)
+  }
+
+  const authHarness = await createHarness([{ kind: 'semantic_stop' }])
+  try {
+    authHarness.bridge.missionExecutionPolicy.selected_capabilities = {
+      local_roots: [],
+      mcp_servers: [
+        {
+          server_id: 'trusted',
+          enabled_tools: ['read'],
+          oauth_token: 'must-not-enter-Mission-state',
+        },
+      ],
+      apps: [],
+      browser: null,
+    }
+    await assert.rejects(
+      createHost(authHarness).run(),
+      /wrong closed shape/,
+    )
+    assert.deepEqual(authHarness.bridge.authorizations, [])
+    assert.deepEqual(authHarness.boundaryFactory.requests, [])
+  } finally {
+    await cleanup(authHarness)
   }
 })
 
@@ -1510,7 +1685,7 @@ test('ordinary owner reads larger than four MiB remain fully available through H
     )
     assert.deepEqual(
       (harness.boundaryFactory.requests[0]?.dynamicTools as Array<{ name: string }>).map(({ name }) => name),
-      ['rh_mission', 'rh_mission_page'],
+      ['rh_mission', 'rh_formal_attempt', 'rh_mission_page'],
     )
   } finally {
     await cleanup(harness)
@@ -1698,6 +1873,28 @@ test('operator cancellation drains a blocked initial reconstruction without star
     assert.equal(harness.boundaryFactory.requests.length, 0)
     assert.equal(harness.store.state.activeGoal, null)
     assert.ok(harness.bridge.cancellations.length >= 1)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('explicit force-stop reason remains distinct while draining an owner operation', async () => {
+  const harness = await createHarness([])
+  harness.bridge.blockReconstructionResponse = true
+  let started!: () => void
+  const reconstructStarted = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  harness.bridge.onReconstructStarted = started
+  const controller = new AbortController()
+  try {
+    const running = createHost(harness).run(controller.signal)
+    await reconstructStarted
+    controller.abort('explicit_force_stop')
+    const result = await running
+
+    assert.equal(result.status, 'operator_stopped')
+    assert.ok(harness.bridge.cancellations.includes('explicit_force_stop'))
   } finally {
     await cleanup(harness)
   }

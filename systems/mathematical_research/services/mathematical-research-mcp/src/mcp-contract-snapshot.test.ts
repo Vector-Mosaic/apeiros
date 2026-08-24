@@ -28,7 +28,7 @@ test("offline live SDK discovery is deterministic and matches the committed snap
   }
 });
 
-test("snapshot carries exact identities, provenance, revision, bounds, and sorted tools", async () => {
+test("snapshot carries exact identities, provenance, revision, and sorted tools", async () => {
   const snapshot = await buildMcpContractSnapshot();
   assert.equal(
     snapshot.schema_version,
@@ -62,9 +62,10 @@ test("snapshot carries exact identities, provenance, revision, bounds, and sorte
   assert.equal(configuration.transport, "stdio");
   assert.equal(configuration.auth_mode, "none");
   assert.equal(configuration.principal_class, "local_os_user");
-  assert.equal(configuration.subprocess_concurrency, "one_in_flight_fail_fast");
-  assert.equal(configuration.subprocess_timeout_ms, 10_000);
-  assert.equal(configuration.subprocess_stdout_limit_bytes, 1024 * 1024);
+  assert.equal(
+    configuration.subprocess_completion,
+    "terminal_exit_without_repository_deadline",
+  );
   assert.equal(configuration.mathematical_effect, "none");
   assert.equal(configuration.mcp_http_listener, false);
 
@@ -93,8 +94,6 @@ test("snapshot carries exact identities, provenance, revision, bounds, and sorte
     "scripts/tools/validate_mathematical_research.py",
     "scripts/tools/rh_remote_research_verification.py",
     "systems/mathematical_research/packages/research_core/research_core/validator.py",
-    "systems/mathematical_research/packages/research_core/research_core/campaign_discovery_validator.py",
-    "systems/mathematical_research/packages/research_core/research_core/campaign_validator.py",
     "systems/mathematical_research/packages/research_core/research_core/remote_research_verification_contract.py",
     "systems/mathematical_research/contracts/schemas/research_state.schema.json",
     "systems/mathematical_research/contracts/rh_remote_research_verification_profile.v1.json",
@@ -116,6 +115,10 @@ test("snapshot carries exact identities, provenance, revision, bounds, and sorte
     sourceInputs.some((item) => item.endsWith("RH_Active_Research_Campaign.md")),
     false,
   );
+  assert.equal(
+    sourceInputs.some((item) => item.includes("campaign_validator")),
+    false,
+  );
   assert.equal(sourceInputs.some((item) => item.startsWith("artifacts/")), false);
 
   const catalog = snapshot.catalog as {
@@ -135,7 +138,7 @@ test("snapshot carries exact identities, provenance, revision, bounds, and sorte
   );
   assert.deepEqual(
     Object.keys(catalog.tools[0]?.inputSchema.properties ?? {}),
-    ["scope"],
+    [],
   );
   assert.deepEqual(
     Object.keys(catalog.tools[1]?.inputSchema.properties ?? {}),
@@ -174,12 +177,8 @@ test("snapshot and runtime expose no mutation, arbitrary selector, network, or l
   assert.match(adapterSource, /"-B"/);
   assert.match(adapterSource, /shell: false/);
   assert.match(adapterSource, /stdio: \["ignore", "pipe", "ignore"\]/);
-  assert.match(adapterSource, /path\.win32\.join\(systemRoot, "System32", "taskkill\.exe"\)/);
-  assert.match(
-    adapterSource,
-    /process\.platform === "win32" && windowsTaskkillPath\(\) === undefined/,
-  );
   assert.doesNotMatch(adapterSource, /spawn\(\s*"taskkill\.exe"/);
+  assert.doesNotMatch(adapterSource, /timeoutMs|maxStdoutBytes|maxInputBytes/);
   assert.doesNotMatch(runtimeSource, /node:http|node:https|\bfetch\s*\(/);
   assert.doesNotMatch(mainSource, /createServer|\.listen\s*\(/);
   assert.doesNotMatch(runtimeSource, /rh_remote_qualification\.py|build-aggregate|build-set/);

@@ -13,12 +13,19 @@ export type JsonObject = Record<string, unknown>
 
 export interface MissionBridgeConfig {
   repoRoot: string
+  releaseSha: string
   missionWorkspaceRoot: string
   runtimeDir: string
+  codexHome: string
   pythonPath: string
+  codexCliPath: string
   missionScriptPath: string
   projectId: string
   missionId: string
+  pollIntervalMs: number
+  permissionProfileId: string
+  trustedMcpServerIds: readonly string[]
+  trustedAppIds: readonly string[]
 }
 
 export interface BridgeCommandOptions {
@@ -68,6 +75,11 @@ export interface SemanticOperationBinding {
   executiveEpochId: string
 }
 
+export interface FormalAttemptRequest {
+  selected_bet_sha256: string
+  correction_basis: string | null
+}
+
 export interface GoalStopContext {
   threadId: string
   reason: string
@@ -102,6 +114,11 @@ export interface MissionOwnerBridge {
     binding: SemanticOperationBinding,
     signal?: AbortSignal,
   ): Promise<JsonObject>
+  executeFormalAttempt(
+    request: FormalAttemptRequest,
+    binding: ExecutiveEpochBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
   captureNativeMaterialObservation(
     observation: unknown,
     binding: ExecutiveEpochBinding,
@@ -125,16 +142,27 @@ const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
       env: options.env,
       shell: options.shell,
       windowsHide: options.windowsHide,
-      signal: options.signal,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let spawnFailed = false
+    const requestStop = (): void => {
+      const explicitForce = options.signal.reason === 'explicit_force_stop'
+      child.kill(
+        explicitForce && process.platform !== 'win32' ? 'SIGUSR2' : 'SIGTERM',
+      )
+    }
+    if (options.signal.aborted) {
+      requestStop()
+    } else {
+      options.signal.addEventListener('abort', requestStop, { once: true })
+    }
     child.stdout.resume()
     child.stderr.resume()
     child.on('error', () => {
       spawnFailed = true
     })
     child.on('close', (code) => {
+      options.signal.removeEventListener('abort', requestStop)
       resolve({ exitCode: code ?? (spawnFailed ? 1 : 0), stdout: '', stderr: '' })
     })
   })
@@ -168,12 +196,19 @@ export class PythonMissionBridge implements MissionOwnerBridge {
   constructor(config: MissionBridgeConfig | MissionHostConfig, private readonly run: BridgeCommandRunner = defaultCommandRunner) {
     this.config = {
       repoRoot: config.repoRoot,
+      releaseSha: config.releaseSha,
       missionWorkspaceRoot: config.missionWorkspaceRoot,
       runtimeDir: config.runtimeDir,
+      codexHome: config.codexHome,
       pythonPath: config.pythonPath,
+      codexCliPath: config.codexCliPath,
       missionScriptPath: config.missionScriptPath,
       projectId: config.projectId,
       missionId: config.missionId,
+      pollIntervalMs: config.pollIntervalMs,
+      permissionProfileId: config.permissionProfileId,
+      trustedMcpServerIds: config.trustedMcpServerIds,
+      trustedAppIds: config.trustedAppIds,
     }
   }
 
@@ -304,6 +339,31 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       binding: {
         rootThreadId: binding.rootThreadId,
         executiveEpochId: binding.executiveEpochId,
+      },
+    }, signal)
+  }
+
+  executeFormalAttempt(
+    request: FormalAttemptRequest,
+    binding: ExecutiveEpochBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('execute_formal_attempt', {
+      request,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+      },
+      runtime: {
+        release_root: this.config.repoRoot,
+        release_commit: this.config.releaseSha,
+        state_root: path.join(this.config.runtimeDir, 'formal-attempt'),
+        codex_executable: this.config.codexCliPath,
+        codex_home: this.config.codexHome,
+        outer_containment_id: this.config.permissionProfileId,
+        trusted_mcp_server_ids: [...this.config.trustedMcpServerIds],
+        trusted_app_ids: [...this.config.trustedAppIds],
+        polling_cadence_seconds: this.config.pollIntervalMs / 1000,
       },
     }, signal)
   }

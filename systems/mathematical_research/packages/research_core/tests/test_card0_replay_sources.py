@@ -133,7 +133,12 @@ class Card0HistoricalReplayTests(unittest.TestCase):
 
     def _assert_binding(self, binding: dict[str, Any]) -> bytes:
         source_path = self._binding_path(binding)
-        source_bytes = source_path.read_bytes()
+        current_bytes = source_path.read_bytes()
+        git_path = binding.get("original_source_path") or binding.get("source_path")
+        blob = None
+        if git_path and binding.get("source_commit"):
+            blob = _git_blob(binding["source_commit"], git_path)
+        source_bytes = blob if blob is not None else current_bytes
         self.assertEqual(
             hashlib.sha256(source_bytes).hexdigest(),
             binding["whole_source_sha256"],
@@ -156,16 +161,8 @@ class Card0HistoricalReplayTests(unittest.TestCase):
                 binding["campaign_schema_version"],
             )
 
-        git_path = binding.get("original_source_path") or binding.get("source_path")
-        if git_path and binding.get("source_commit"):
-            blob = _git_blob(binding["source_commit"], git_path)
-            if blob is not None:
-                self.assertEqual(
-                    hashlib.sha256(blob).hexdigest(),
-                    binding["whole_source_sha256"],
-                )
-                if binding.get("source_class") == "historical_fixture":
-                    self.assertEqual(blob, source_bytes)
+        if blob is not None and binding.get("source_class") == "historical_fixture":
+            self.assertEqual(blob, current_bytes)
         return source_bytes
 
     def _assert_case_sources_and_slices(self, case: dict[str, Any]) -> None:

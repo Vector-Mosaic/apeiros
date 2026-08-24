@@ -11,10 +11,12 @@ from unittest.mock import patch
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[5]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 import research_core.dot6_successor_upgrade as upgrade_module  # noqa: E402
+from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.dot6_successor_conversion import (  # noqa: E402
     DOT6_MISSION_ID,
     DOT6_OBSOLETE_BRANCH_ID,
@@ -89,6 +91,21 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
         self.paths = WorkspacePaths.from_root(self.paths.root)
         self._create_schema8_source()
         self.backup = self._copy_fake_verified_backup()
+        backup_connection = sqlite3.connect(
+            self.backup.path / self.backup.manifest.sqlite_relative_path
+        )
+        backup_connection.row_factory = sqlite3.Row
+        try:
+            backup_metadata = backup_connection.execute(
+                "SELECT canonical_authority_json, canonical_authority_digest "
+                "FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            self.legacy_authority_json = str(backup_metadata["canonical_authority_json"])
+            self.legacy_authority_digest = str(
+                backup_metadata["canonical_authority_digest"]
+            )
+        finally:
+            backup_connection.close()
 
     def _insert_owner_revision(
         self,
@@ -147,19 +164,45 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                         CREATED_AT,
                     ),
                 )
-            authority_digest = _digest(b"{}")
+            authority_value = canonical_payload(
+                {
+                    "source_class": "live_canonical",
+                    "canonical_state_path": "legacy/research_state.json",
+                    "canonical_state_sha256": "1" * 64,
+                    "canonical_schema_version": 2,
+                    "validation_contract_sha256": "2" * 64,
+                    "campaign_path": None,
+                    "campaign_sha256": None,
+                    "protocol_path": None,
+                    "protocol_sha256": None,
+                    "state_schema_path": "legacy/research_state.schema.json",
+                    "state_schema_sha256": "3" * 64,
+                    "workbench_schema_path": None,
+                    "workbench_schema_sha256": None,
+                    "architecture_sha256": "4" * 64,
+                    "contracts_sha256": "5" * 64,
+                    "status_sha256": "6" * 64,
+                    "testing_sha256": "7" * 64,
+                    "workbench_sha256": None,
+                    "workbench_record_revisions": [],
+                    "renderer_contract_version": None,
+                    "source_commit": None,
+                }
+            )
+            authority_digest = authority_value.sha256
             connection.execute(
                 "INSERT INTO workspace_metadata(singleton, project_id, "
                 "application_version, schema_version, root_identity, lifecycle, "
                 "canonical_authority_json, canonical_authority_digest, "
                 "current_writer_epoch, current_project_commit, current_root_digest, "
                 "transition_head_digest, created_at, updated_at, operating_mode, "
-                "root_digest_version) VALUES (1, ?, ?, 6, ?, 'quiesced', '{}', ?, "
+                "root_digest_version) VALUES (1, ?, ?, 6, ?, 'quiesced', ?, ?, "
                 "NULL, 0, ?, NULL, ?, ?, 'mission_runtime', 3)",
                 (
                     DOT6_PROJECT_ID,
                     LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
                     self.paths.root_identity,
+                    authority_value.text,
                     authority_digest,
                     "0" * 64,
                     CREATED_AT,
@@ -316,6 +359,12 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
         return BackupSet(path=backup_path, manifest=manifest)
 
     def _upgrade(self, *, target_release: str = TARGET_RELEASE, fault_hook=None):
+        loaded = load_canonical_snapshot(
+            REPO_ROOT,
+            source_commit=target_release,
+        )
+        if not loaded.ok or loaded.value is None:
+            raise AssertionError(loaded.failure)
         with patch.object(
             upgrade_module,
             "_verify_backup_for_trust_transition",
@@ -325,6 +374,7 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                 backup=self.backup,
                 source_release=SOURCE_RELEASE,
                 target_release=target_release,
+                target_canonical_snapshot=loaded.value,
                 _clock=lambda: "2026-08-24T01:00:00Z",
                 _fault_hook=fault_hook,
             )
@@ -345,6 +395,32 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             self.assertEqual(int(metadata["root_digest_version"]), 5)
             self.assertIsNone(metadata["current_writer_epoch"])
             self.assertEqual(int(metadata["current_project_commit"]), result.project_commit)
+            current_authority = upgrade_module.loads_strict_json_object(
+                str(metadata["canonical_authority_json"])
+            )
+            self.assertEqual(
+                current_authority,
+                {
+                    "binding_version": 2,
+                    "source_class": "live_canonical",
+                    "canonical_state_path": (
+                        "systems/mathematical_research/projects/riemann_hypothesis/"
+                        "research_state.json"
+                    ),
+                    "canonical_state_sha256": hashlib.sha256(
+                        (
+                            REPO_ROOT
+                            / "systems/mathematical_research/projects/"
+                            "riemann_hypothesis/research_state.json"
+                        ).read_bytes()
+                    ).hexdigest(),
+                    "source_commit": TARGET_RELEASE,
+                },
+            )
+            self.assertEqual(
+                str(metadata["canonical_authority_digest"]),
+                _digest(str(metadata["canonical_authority_json"]).encode("utf-8")),
+            )
 
             journal = connection.execute(
                 "SELECT changed_heads_json, authorization_json FROM transition_journal "
@@ -456,6 +532,26 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             )
         finally:
             connection.close()
+
+        backup_connection = sqlite3.connect(
+            self.backup.path / self.backup.manifest.sqlite_relative_path
+        )
+        backup_connection.row_factory = sqlite3.Row
+        try:
+            backup_metadata = backup_connection.execute(
+                "SELECT canonical_authority_json, canonical_authority_digest "
+                "FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            self.assertEqual(
+                str(backup_metadata["canonical_authority_json"]),
+                self.legacy_authority_json,
+            )
+            self.assertEqual(
+                str(backup_metadata["canonical_authority_digest"]),
+                self.legacy_authority_digest,
+            )
+        finally:
+            backup_connection.close()
 
     def test_fault_before_commit_restores_exact_schema8_source(self) -> None:
         before = upgrade_module._read_only_logical_digest(self.paths.database)

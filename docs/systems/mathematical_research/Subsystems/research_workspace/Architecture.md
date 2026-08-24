@@ -43,11 +43,11 @@ or historical receipt is only a checkpoint.
 
 ## Present truth and non-goals
 
-The repository has substantial reusable foundations: canonical RH state,
-Campaign-v4 research history, immutable workbench identities, an inactive
-SQLite/CAS workspace, exact-source binding, provider fencing, sealed artifacts,
-recovery, and Card 11 owner assurance. Those foundations do not yet constitute
-the complete autonomous loop.
+The repository has substantial reusable foundations and a locally implemented
+successor: canonical RH state, retained historical research, one SQLite/CAS
+workspace, direct semantic owners, exact-source binding, provider fencing,
+complete output custody, recovery, and the separate formal-execution bridge.
+Deployment and productive live operation remain unproven.
 
 The target does not:
 
@@ -67,8 +67,9 @@ The target does not:
   Mission envelope; or
 - claim that a real RH Mission is active.
 
-Campaign v4 remains the incumbent coordinator until one explicit exclusive
-cutover. Effective Campaign and Mission coordination cannot overlap.
+Campaign v4 and Card 11 remain historical provenance only. The direct Mission
+route is the sole current coordinator in local source; no historical
+coordinator may run alongside it or serve as fallback.
 
 ## Ownership
 
@@ -161,19 +162,12 @@ provider or late-output service.
 
 ### Operational authority sources
 
-An effective Mission binds a stable `authority_source_ref`. The allowed
-authority modes are:
-
-- `owner_root`;
-- `system_root`;
-- `owner_expansion`;
-- `system_expansion`; and
-- `restrictive_descendant`.
-
-An owner or exact system policy may establish or expand the cost/effects
-envelope. A restrictive descendant may narrow existing rights but cannot add
-rights or restore revoked rights. Autonomous mathematical decisions inside the
-effective envelope do not need a new authority revision.
+An effective direct Mission binds one explicit owner authorization identity,
+control revision, purpose, lifecycle, and closed execution policy. A new
+Mission revision may change deliberately selected capabilities or narrow/stop
+effects, but no inherited authority chain, descendant mode, or cost envelope
+is part of the current semantic contract. Autonomous mathematical decisions
+inside the effective Mission policy do not need case-by-case approval.
 
 Owner-only actions remain owner-only where governing policy says so, including
 final shared-infrastructure destruction and public disclosure of a purported
@@ -189,7 +183,8 @@ The target uses existing owners rather than parallel mechanisms:
 - checkpointed, replaceable Goal-mode Executive Epochs carry that role, while
   one nonsemantic Mission Host reuses the existing Workstation Codex runtime
   boundary;
-- `research_core` owns Mission-through-Admission semantics;
+- `research_core` owns current noncanonical Mission semantics; any future
+  admission remains a separate independently authorized boundary;
 - one WorkspaceStore owns non-authoritative Mission state;
 - one content-addressed Store/CAS path owns immutable raw captured bytes while
   Evidence owns independently correctable interpretation;
@@ -222,19 +217,18 @@ annotations, and direct epoch/checkpoint control. Historical
 leaves current-root authority; current state is rooted in the independent
 owners and factual control records above.
 
-No target component writes canonical mathematics directly. Admission prepares
-and validates an exact delta; the canonical writer applies it atomically or not
-at all.
+No target component writes canonical mathematics directly. Any future
+admission must prepare and validate one exact delta for an independent
+canonical writer to apply atomically or not at all.
 
 ## Identity and data invariants
 
 ### Owner identity, projection, and sparse semantics
 
 Mission, Discovery Branch, one Mission-wide Strategy, Context, Evidence
-meaning, and Candidate have independent semantic heads. A Mission bundle is
-only a rebuildable transaction and read projection over those owners; it cannot
-be accepted as a whole-state mutation authority, recovery prerequisite, or
-second current-state owner.
+meaning, and Candidate have independent semantic heads. Historical Mission
+bundles are readable provenance only; they are not a current transaction,
+projection prerequisite, mutation authority, or second current-state owner.
 
 Every semantic entity retains one stable identity once referenced. Development
 of the same meaning appends an immutable revision linked to its predecessor; an
@@ -277,13 +271,11 @@ research limit.
 A Mission revision binds at least:
 
 - Mission id and revision;
-- durable research objective and closeout conditions;
-- `coordination_mode = bounded_autonomous_control`;
-- `authority_source_ref` and authority mode;
-- fixed model selection, effective provider, selected tool/capability, public
-  network, and filesystem policy;
-- provider/effect boundaries, pause/revocation state, and notification policy;
-- exact source and schema compatibility requirements; and
+- project and coordination identity, owner authorization, and control revision;
+- lifecycle, fence state, autonomous/effective state, and Strategy-head ids;
+- durable objective, proof standard, non-goals, and closeout conditions;
+- fixed model selection, no fallback, baseline and selected capabilities,
+  public network, and filesystem policy; and
 - no repository token, time, epoch, worker, attempt, Branch, Context-size,
   objective-length, tool-count, payload, RPC, or shutdown research ceiling.
 
@@ -291,10 +283,7 @@ An Executive Epoch binds at least:
 
 - one stable epoch id and coordinating Codex thread/Goal identity;
 - its Mission revision and predecessor Continuation Checkpoint when any;
-- objective, explicit non-goals, validation criteria, semantic stopping
-  conditions, and applicable filesystem/network/process/effect boundaries;
-- status, lifecycle lease/wake identity, start and end observations, and the
-  actor identity authorized to author semantic decisions;
+- exact authorized and bound events under the current direct Mission;
 - one final Continuation Checkpoint or an explicit failed-before-checkpoint
   terminal fact.
 
@@ -559,9 +548,9 @@ Attempt. A digest identifies bytes, not mathematical meaning or sufficiency.
 
 ### Establish and activate
 
-1. Load and reverify the exact issuer-sealed live canonical snapshot, then
-   create the Mission Store under its complete authority vector and fixed
-   Mission-runtime genesis binding.
+1. Load and validate the exact canonical Research State bytes from the fixed
+   canonical path, bind them to the exact verified source release, and create
+   the Mission Store under that five-field versioned binding.
 2. Resolve an owner-root or system-root operational authority source.
 3. Validate exact source and schema compatibility plus the Host's provider,
    selected capability, public-network, path, emergency, credential, and effect
@@ -861,32 +850,15 @@ votes.
 
 [Private operational or separate-project material omitted.]
 
-## Card 11 historical assurance boundary
+## Historical Card 11 provenance
 
-Card 11 remains valid assurance for its exact operational boundary:
-
-- C11-G qualified task-explicit destructive-operation protection on a
-  disposable root and exact source;
-- C11-H established an authenticated, quiesced pre-cutover observer root with
-  startup/readback, fencing, backup, rollback, and owner control;
-- neither receipt grants Mission coordination, provider dispatch, autonomous
-  mathematics, canonical mutation, or public effect.
-
-The retained authority and receipts are:
-
-- [Card 11 task-explicit assurance ADR](../../../../adr/20260806_card11_task_explicit_qualification_assurance.md);
-- [Card 11 live-activation assurance ADR](../../../../adr/20260806_card11_task_explicit_live_activation_assurance.md);
-- [C11-G receipt](../../Operations/Receipts/Research_Workspace_Card11_G_Task_Explicit_Qualification_2026-08-06.md);
-- [C11-H receipt](../../Operations/Receipts/Research_Workspace_Card11_H_Live_Activation_2026-08-07.md).
-
-These remain historical evidence for the exact properties they established,
-not a target runtime dependency or second execution path. After dependency
-tracing and exclusive cutover, Card 11 activation, qualification, lifecycle,
-replica, Store/recovery, schema-table, test-target, CLI, and runbook surfaces are
-deleted as executable machinery. The ADRs, receipts, backups, and exact source
-remain non-executable provenance; generic writer fencing, CAS, backup/restore,
-and real destructive-operation authorization survive in their actual owners.
-
+C11-G/C11-H ADRs and receipts preserve exact point-in-time owner,
+backup/restore, fencing, and quiescent-observer evidence. They grant no current
+Mission, provider, canonical, public, proof, or mathematical authority. All
+Card 11 activation, qualification, lifecycle, replica, Store-command, CLI,
+test-target, and runbook machinery is retired from current execution; only
+historical source/data and generic mechanisms that belong to their real owners
+remain.
 ## Replacement and migration
 
 The target repairs the existing physical owners rather than wrapping them or
@@ -1056,56 +1028,43 @@ Mission start requires its own later authorization.
 
 ## Current implementation boundary
 
-The lean source route retains one semantic owner, one contained Codex Goal tree,
-adaptive native delegation, readable output preservation, interpretation,
-Strategy, checkpoint, successor reconstruction, and process/effect containment.
-It removes the Gate-A runner and profile, Windows Host-v4 route,
-semantic-review manifest, model-attestation inventory, exact descendant
-projection checks, completed-epoch receipts, and release-transition recovery
-graph.
+The direct successor is now implemented locally in the isolated feature
+worktree. Its current source route has:
 
-The active Mission revision owns the purpose and execution policy; fixed Host
-code owns only the RH project bridge identity and polling cadence as transport
-facts. An explicitly started Host process may continue
-through checkpointed successor epochs and whatever native worker portfolio is
-useful without a repository research ceiling. Local shell/code computation and
-provider-hosted web search are available in the private Goal workspace; the
-repository stays read-only, the service environment/credentials are not
-inherited, public outbound traffic is allowed, and protected/private
-destinations are denied. Owner calls and App Server requests have no elapsed-
-time watchdog, and bulk results use private file-backed paging. A local invalid or stale material-capture rejection is
-isolated from unrelated work, while a shared Store/CAS integrity failure stops
-the Host. Current source configures the service disabled with `Restart=no` and
-requires an explicit operator start; current remote state remains unknown until
-fresh inactive readback.
+- separate Mission, Executive Epoch, Context, raw capture, Evidence, Candidate,
+  Branch, Strategy, Continuation Checkpoint, and optional formal Session owners;
+- exactly nine semantic Mission operations;
+- adaptive native delegation and readable assignment/output preservation;
+- direct owner-head orientation, retrieval, synthesis, Strategy, and
+  checkpoint/reconstruction;
+- Candidate A1 preservation for purported complete RH proof/disproof material;
+- Strategy-selected formal execution through a separate narrow Host action,
+  deterministic Session-before-effect, Workstation-owned Attempt custody,
+  restart reconciliation without relaunch, and explicit correction basis;
+- secretless public egress, provider-hosted search, local computation, selected
+  optional capabilities, and protected/internal/credential/repository
+  exclusions;
+- graceful stop without a hidden deadline and explicit owned-tree force-stop;
+  and
+- no repository token, time, epoch, worker, Attempt, Context, objective, tool,
+  payload, output, or cumulative-compute research ceiling.
 
-The predecessor lean implementation is materially narrower than this target. Its
-whole `MissionBundle` and bundle digest still act as aggregate transition
-authority; Branch and Strategy revise together; native Context is projected
-through Evidence and formal Context remains Session-bound; Candidate creation
-still requires formal Session/Attempt ancestry; and one mixed output becomes one
-flattened meaning. Its model console exposes six operations, has no native
-Candidate, Branch, or thin multi-input synthesis owner operation, and still
-uses the universal `ResearchSynthesisOutcome` path.
+The completed exclusive cut deletes the executable aggregate Mission,
+ResearchControl/operator, workbench/projection, Campaign/Card 11,
+preauthorization, completed-receipt, recursive-attestation, old
+Session/result-envelope, and legacy admission compatibility routes after exact
+caller tracing. Historical rows, schemas, migrations, fixtures, backups,
+receipts, raw outputs, Git history, ADRs, and mathematical records remain
+read-only provenance.
 
-Current checkpointing also remains model-authored summary/disposition work with
-most semantic categories hardcoded empty. Continuity alternates through an
-Evidence-backed checkpoint bundle with closure, whole-root preconditions, and
-record seals; reconstruction finds Branches through Strategy and much Context
-or Evidence through checkpoint citations rather than enumerating every direct
-owner head and complete post-cut interval. Backup now follows every committed
-Blob row in the copied SQLite snapshot, including future factual capture bytes,
-while excluding physical CAS files with no committed Blob metadata. Rebackup
-stages now bind a stable operation-owner in their directory identity and permit
-recovery only through an exact same-scope abandoned lease chain, including
-repeated crashes before stage inspection. The remaining
-facts above stay current implementation truth; this implemented backup repair
-changes no schema payload, remote root, service, Mission, or mathematics and does not make
-the detailed owner model or lossless continuity live.
+The local implementation and affected offline integration pass are complete on
+the isolated feature branch. That source checkpoint is not deployment or
+runtime evidence; review, merge, inactive deployment, and live proof remain
+separate actions.
 
-The retained live identity is `mission.example.rh.fixture6`, and exact release
-`0000000000000000000000000000000000000000` is the lean implementation
-baseline. The target successor must be implemented, tested, committed, deployed
-inactive, upgraded and read back offline with no writer, and separately
-authorized before another Goal start. Unattended canonical Admission, canonical
-mutation, and public effect remain unavailable.
+No remote release, inactive workspace, service, process, or writer state is
+claimed current. The retained Mission identity is
+`mission.example.rh.fixture6`, but deployment, inactive offline upgrade and
+readback, containment canaries, genuine opening smoke, and any long Mission
+start remain separate later actions requiring their own authority. Canonical
+admission, canonical mutation, and public disclosure remain unavailable.

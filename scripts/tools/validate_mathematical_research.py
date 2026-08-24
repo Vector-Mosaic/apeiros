@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate tracked mathematical research state and campaign-slot control."""
+"""Validate the tracked canonical mathematical research state."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ from repo_platform.tooling.tool_handshake import (  # noqa: E402
     tool_result_payload,
     tool_usage_payload,
 )
-from research_core.campaign_validator import validate_campaign_file  # noqa: E402
 from research_core.validator import validate_file  # noqa: E402
 
 
@@ -34,19 +33,14 @@ ENTRYPOINT = "python scripts/tools/validate_mathematical_research.py"
 DEFAULT_STATE = (
     "systems/mathematical_research/projects/riemann_hypothesis/research_state.json"
 )
-DEFAULT_CAMPAIGN = (
-    "docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md"
-)
-DEFAULT_PROTOCOL = "docs/systems/mathematical_research/Operations/Research_Protocol.md"
 
 
 def _usage_payload() -> dict[str, object]:
     return tool_usage_payload(
         tool_id=TOOL_ID,
         purpose=(
-            "Validate canonical theorem state and the single research campaign "
-            "slot, including explicit idle state or active campaign authority, "
-            "transfer, prediction, lane, and closeout contracts."
+            "Validate the canonical theorem state, including structural, "
+            "dependency, and epistemic invariants."
         ),
         entrypoint=ENTRYPOINT,
         safe_first_calls=[
@@ -59,7 +53,7 @@ def _usage_payload() -> dict[str, object]:
             ToolVerb(
                 "validate",
                 "repo read-only",
-                "Validate tracked research state, campaign slot, or both.",
+                "Validate the tracked canonical research state.",
             ),
         ],
         selectors=[
@@ -70,16 +64,6 @@ def _usage_payload() -> dict[str, object]:
                 "--state",
                 False,
                 f"Repo-relative state path; defaults to {DEFAULT_STATE}.",
-            ),
-            ToolSelector(
-                "--campaign",
-                False,
-                f"Repo-relative campaign-slot path; defaults to {DEFAULT_CAMPAIGN}.",
-            ),
-            ToolSelector(
-                "--scope",
-                False,
-                "Validation surface: all, state, or campaign; defaults to all.",
             ),
         ],
         output_formats=["text", "json"],
@@ -106,12 +90,11 @@ def _usage_payload() -> dict[str, object]:
             "docs/systems/mathematical_research/Contracts.md",
             "docs/systems/mathematical_research/Testing.md",
             "docs/systems/mathematical_research/Operations/Research_Protocol.md",
-            "docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md",
         ],
         errors=[
             {
                 "code": "mathematical_research_state_invalid",
-                "meaning": "Tracked state or campaign slot violates a structural, dependency, or epistemic invariant.",
+                "meaning": "Tracked canonical state violates a structural, dependency, or epistemic invariant.",
             }
         ],
     )
@@ -158,47 +141,21 @@ def _resolve_path(root: Path, raw_path: str) -> Path:
     return (root / candidate).resolve()
 
 
-def _repo_path(root: Path, path: Path) -> str:
-    try:
-        return path.relative_to(root).as_posix()
-    except ValueError:
-        return path.as_posix()
-
-
 def run_validate(
     root: Path,
     state_path: Path,
-    campaign_path: Path,
     *,
-    scope: str,
     output_format: str,
 ) -> int:
-    results = []
-    if scope in {"all", "state"}:
-        results.append(validate_file(state_path))
-    if scope in {"all", "campaign"}:
-        protocol_path = _resolve_path(root, DEFAULT_PROTOCOL)
-        results.append(
-            validate_campaign_file(
-                campaign_path,
-                state_path,
-                protocol_path,
-                state_repo_path=_repo_path(root, state_path),
-                protocol_repo_path=_repo_path(root, protocol_path),
-            )
-        )
-    findings = tuple(item for result in results for item in result.findings)
+    result = validate_file(state_path)
+    findings = result.findings
     errors = tuple(item for item in findings if item.severity == "ERROR")
-    counts: dict[str, int] = {}
-    for result in results:
-        counts.update(result.counts)
-    count_parts = [f"scope={scope}"]
+    counts = dict(result.counts)
+    count_parts = []
     for key, label in (
         ("claims", "claims"),
         ("counterexamples", "counterexamples"),
         ("dag_edges", "DAG edges"),
-        ("active_campaigns", "active campaigns"),
-        ("campaign_lanes", "campaign lanes"),
     ):
         if key in counts:
             count_parts.append(f"{counts[key]} {label}")
@@ -215,9 +172,7 @@ def run_validate(
         summary=summary,
         data={
             "repo_root": str(root),
-            "scope": scope,
             "state_path": str(state_path),
-            "campaign_path": str(campaign_path),
             "counts": counts,
             "findings": [item.to_dict() for item in findings],
         },
@@ -246,24 +201,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     _verb, arg_tokens = _extract_verb(raw_argv)
     parser = argparse.ArgumentParser(
-        description="Validate tracked mathematical research state and campaign slot."
+        description="Validate the tracked canonical mathematical research state."
     )
     parser.add_argument("--root", default=".", help="Repo root (default: .)")
     parser.add_argument(
         "--state",
         default=DEFAULT_STATE,
         help="Repo-relative or absolute research-state path.",
-    )
-    parser.add_argument(
-        "--campaign",
-        default=DEFAULT_CAMPAIGN,
-        help="Repo-relative or absolute campaign-slot path.",
-    )
-    parser.add_argument(
-        "--scope",
-        choices=("all", "state", "campaign"),
-        default="all",
-        help="Validation surface (default: all).",
     )
     parser.add_argument(
         "--format", choices=("text", "json"), default="text", help="Output format."
@@ -275,8 +219,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return run_validate(
         root,
         _resolve_path(root, args.state),
-        _resolve_path(root, args.campaign),
-        scope=args.scope,
         output_format=output_format,
     )
 

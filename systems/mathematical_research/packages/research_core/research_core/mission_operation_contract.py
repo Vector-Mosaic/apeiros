@@ -76,17 +76,13 @@ def _array(
     *,
     nonempty: bool = False,
     minimum: int | None = None,
-    maximum: int | None = None,
 ) -> dict[str, Any]:
-    schema = {
+    return {
         "type": "array",
         "items": deep_thaw(item),
         "minItems": minimum if minimum is not None else (1 if nonempty else 0),
         "uniqueItems": True,
     }
-    if maximum is not None:
-        schema["maxItems"] = maximum
-    return schema
 
 
 def _closed(
@@ -991,7 +987,6 @@ _FORBIDDEN_OWNER_KEYS = frozenset(
         "mission_revision",
         "authority",
         "authority_object",
-        "authority_source_ref",
         "executive_epoch_id",
         "goal_thread_id",
         "thread_id",

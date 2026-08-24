@@ -24,6 +24,7 @@ import {
   MissionBridgeError,
   type DirectFailedEpochReconciliation,
   type ExecutiveEpochBinding,
+  type FormalAttemptRequest,
   type JsonObject,
   type MissionOwnerBridge,
 } from './mission-bridge.js'
@@ -31,6 +32,8 @@ import {
 export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v4'
 const MISSION_TOOL_NAME = 'rh_mission'
 const MISSION_PAGE_TOOL_NAME = 'rh_mission_page'
+const FORMAL_ATTEMPT_TOOL_NAME = 'rh_formal_attempt'
+const SHA256 = /^[0-9a-f]{64}$/
 const INLINE_TOOL_RESULT_BYTES = 512 * 1024
 const TOOL_RESULT_PAGE_BYTES = 512 * 1024
 const TOOL_RESULT_DIRECTORY = '.rh-mission-owner-results'
@@ -144,7 +147,7 @@ type PagedToolResult = Readonly<{
 
 type MissionLaunchContract = Readonly<{
   objective: string
-  selectedCapabilityRoots: NonNullable<BoundedGoalEpochRequest['selectedCapabilityRoots']>
+  selectedCapabilities: NonNullable<BoundedGoalEpochRequest['selectedCapabilities']>
 }>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -156,6 +159,91 @@ function requiredText(value: unknown, label: string): string {
     throw new Error(`${label} must be one non-empty trimmed string`)
   }
   return value
+}
+
+function formalAttemptRequest(value: unknown): FormalAttemptRequest {
+  if (
+    !isRecord(value) ||
+    !exactKeys(value, ['selected_bet_sha256', 'correction_basis']) ||
+    typeof value.selected_bet_sha256 !== 'string' ||
+    !SHA256.test(value.selected_bet_sha256) ||
+    (
+      value.correction_basis !== null &&
+      (typeof value.correction_basis !== 'string' || !value.correction_basis.trim())
+    )
+  ) {
+    throw new Error(
+      'formal Attempt request must contain only one exact selected bet digest and a null or non-empty correction basis',
+    )
+  }
+  return {
+    selected_bet_sha256: value.selected_bet_sha256,
+    correction_basis: value.correction_basis as string | null,
+  }
+}
+
+function formalAttemptResult(value: unknown): JsonObject {
+  if (
+    !isRecord(value) ||
+    !exactKeys(value, [
+      'schema',
+      'session_id',
+      'attempt_id',
+      'attempt_state',
+      'provider_effect_certainty',
+      'result_digest_sha256',
+      'raw_capture',
+      'session_was_terminal',
+      'session_is_terminal',
+      'result_bound_to_session',
+      'terminal_transition_replayed',
+    ]) ||
+    value.schema !== 'mr.formal_attempt_reconciliation.v1' ||
+    typeof value.session_id !== 'string' ||
+    !value.session_id ||
+    typeof value.attempt_id !== 'string' ||
+    !value.attempt_id ||
+    !['succeeded', 'failed', 'cancelled', 'force_stopped', 'fenced', 'unknown'].includes(
+      String(value.attempt_state),
+    ) ||
+    !['none', 'known', 'unknown'].includes(String(value.provider_effect_certainty)) ||
+    typeof value.result_digest_sha256 !== 'string' ||
+    !SHA256.test(value.result_digest_sha256) ||
+    typeof value.session_was_terminal !== 'boolean' ||
+    typeof value.session_is_terminal !== 'boolean' ||
+    typeof value.result_bound_to_session !== 'boolean' ||
+    (
+      value.terminal_transition_replayed !== null &&
+      typeof value.terminal_transition_replayed !== 'boolean'
+    )
+  ) {
+    throw new Error('formal Attempt owner returned the wrong factual reconciliation')
+  }
+  if (
+    value.raw_capture !== null &&
+    (
+      !isRecord(value.raw_capture) ||
+      !exactKeys(value.raw_capture, ['capture_id', 'capture_digest_sha256']) ||
+      typeof value.raw_capture.capture_id !== 'string' ||
+      !value.raw_capture.capture_id ||
+      typeof value.raw_capture.capture_digest_sha256 !== 'string' ||
+      !SHA256.test(value.raw_capture.capture_digest_sha256)
+    )
+  ) {
+    throw new Error('formal Attempt owner returned an invalid raw-capture reference')
+  }
+  return value
+}
+
+function requiredCapabilityIdentifier(value: unknown, label: string): string {
+  const identifier = requiredText(value, label)
+  if ([...identifier].some((character) => {
+    const codePoint = character.codePointAt(0) ?? 0
+    return codePoint < 32 || codePoint === 127
+  })) {
+    throw new Error(`${label} must not contain control characters`)
+  }
+  return identifier
 }
 
 function goalStopReason(value: string | null): GoalEpochStopReason {
@@ -747,7 +835,7 @@ function missionLaunchContract(
       'reasoning_effort',
       'model_fallback',
       'baseline_capabilities',
-      'selected_local_roots',
+      'selected_capabilities',
       'network',
       'filesystem',
       'automatic_installation',
@@ -760,7 +848,16 @@ function missionLaunchContract(
     !Array.isArray(policy.baseline_capabilities) ||
     JSON.stringify(policy.baseline_capabilities) !==
       JSON.stringify(['rh_mission', 'shell', 'web_search', 'native_delegation']) ||
-    !Array.isArray(policy.selected_local_roots) ||
+    !isRecord(policy.selected_capabilities) ||
+    !exactKeys(policy.selected_capabilities, [
+      'local_roots',
+      'mcp_servers',
+      'apps',
+      'browser',
+    ]) ||
+    !Array.isArray(policy.selected_capabilities.local_roots) ||
+    !Array.isArray(policy.selected_capabilities.mcp_servers) ||
+    !Array.isArray(policy.selected_capabilities.apps) ||
     !isRecord(policy.network) ||
     !exactKeys(policy.network, [
       'public_egress',
@@ -786,16 +883,27 @@ function missionLaunchContract(
   ) {
     throw new Error('current Mission execution policy is incompatible with the fixed Host boundary')
   }
+  const capabilitySelection = policy.selected_capabilities
+  const localRootSelections = capabilitySelection.local_roots as unknown[]
+  const mcpServerSelections = capabilitySelection.mcp_servers as unknown[]
+  const appSelections = capabilitySelection.apps as unknown[]
   const ids = new Set<string>()
   const resolvedPaths = new Set<string>()
-  const selectedCapabilityRoots = policy.selected_local_roots.map((item, index) => {
-    if (!isRecord(item) || !exactKeys(item, ['id', 'release_relative_path'])) {
-      throw new Error(`Mission selected_local_roots[${index}] has the wrong closed shape`)
+  const localRoots = localRootSelections.map((item, index) => {
+    if (!isRecord(item) || !exactKeys(item, ['kind', 'id', 'release_relative_path'])) {
+      throw new Error(`Mission selected_capabilities.local_roots[${index}] has the wrong closed shape`)
     }
-    const id = requiredText(item.id, `Mission selected_local_roots[${index}].id`)
+    if (item.kind !== 'skill' && item.kind !== 'plugin') {
+      throw new Error(`Mission selected_capabilities.local_roots[${index}].kind is invalid`)
+    }
+    const kind: 'skill' | 'plugin' = item.kind
+    const id = requiredCapabilityIdentifier(
+      item.id,
+      `Mission selected_capabilities.local_roots[${index}].id`,
+    )
     const relativePath = requiredText(
       item.release_relative_path,
-      `Mission selected_local_roots[${index}].release_relative_path`,
+      `Mission selected_capabilities.local_roots[${index}].release_relative_path`,
     )
     if (
       path.isAbsolute(relativePath) ||
@@ -815,6 +923,7 @@ function missionLaunchContract(
     ids.add(id)
     resolvedPaths.add(resolvedKey)
     return {
+      kind,
       id,
       location: {
         type: 'environment' as const,
@@ -823,7 +932,63 @@ function missionLaunchContract(
       },
     }
   })
-  return { objective, selectedCapabilityRoots }
+
+  const selectedToolAllowlist = (
+    raw: unknown[],
+    family: 'mcp_servers' | 'apps',
+    idKey: 'server_id' | 'app_id',
+  ): Array<{ id: string; enabledTools: string[] }> => {
+    const selectedIds = new Set<string>()
+    return raw.map((item, index) => {
+      const location = `Mission selected_capabilities.${family}[${index}]`
+      if (!isRecord(item) || !exactKeys(item, [idKey, 'enabled_tools'])) {
+        throw new Error(`${location} has the wrong closed shape`)
+      }
+      const id = requiredCapabilityIdentifier(item[idKey], `${location}.${idKey}`)
+      if (!Array.isArray(item.enabled_tools) || item.enabled_tools.length === 0) {
+        throw new Error(`${location}.enabled_tools must name at least one exact tool`)
+      }
+      const enabledTools = item.enabled_tools.map((tool, toolIndex) =>
+        requiredCapabilityIdentifier(tool, `${location}.enabled_tools[${toolIndex}]`),
+      )
+      if (new Set(enabledTools).size !== enabledTools.length) {
+        throw new Error(`${location}.enabled_tools contains a duplicate tool`)
+      }
+      if (selectedIds.has(id)) {
+        throw new Error(`Mission selected_capabilities.${family} contains a duplicate id`)
+      }
+      selectedIds.add(id)
+      return { id, enabledTools }
+    })
+  }
+  const mcpServers = selectedToolAllowlist(
+    mcpServerSelections,
+    'mcp_servers',
+    'server_id',
+  )
+  const apps = selectedToolAllowlist(
+    appSelections,
+    'apps',
+    'app_id',
+  )
+  const browserValue = capabilitySelection.browser
+  if (
+    browserValue !== null &&
+    browserValue !== 'isolated_ephemeral_unauthenticated'
+  ) {
+    throw new Error('Mission selected_capabilities.browser has an invalid selection')
+  }
+  return {
+    objective,
+    selectedCapabilities: {
+      localRoots,
+      mcpServers,
+      apps,
+      browser: browserValue === null
+        ? null
+        : { mode: 'isolated_ephemeral_unauthenticated' },
+    },
+  }
 }
 
 function missionContinuationFromReconstruction(reconstruction: JsonObject): MissionContinuation {
@@ -1402,13 +1567,29 @@ export class MissionHost {
           contentItems: [{ type: 'inputText', text: JSON.stringify(page) }],
         }
       }
-      if (call.tool !== MISSION_TOOL_NAME) {
+      if (
+        call.tool !== MISSION_TOOL_NAME &&
+        call.tool !== FORMAL_ATTEMPT_TOOL_NAME
+      ) {
         throw new Error('unknown RH Mission Host dynamic tool')
       }
       const executiveEpochId = requiredText(
         active.executiveEpochId,
         'active executiveEpochId',
       )
+      if (call.tool === FORMAL_ATTEMPT_TOOL_NAME) {
+        const result = formalAttemptResult(
+          await this.requireBridge().executeFormalAttempt(
+            formalAttemptRequest(call.arguments),
+            {
+              rootThreadId,
+              executiveEpochId,
+            },
+            operationSignal(this.operatorSignal, context),
+          ),
+        )
+        return this.projectDynamicToolResult(active, result, true)
+      }
       const result = await this.requireBridge().executeSemanticOperation(call.arguments, {
         rootThreadId,
         executiveEpochId,
@@ -1666,6 +1847,31 @@ export class MissionHost {
       },
       {
         type: 'function' as const,
+        name: FORMAL_ATTEMPT_TOOL_NAME,
+        description: (
+          'Explicitly execute the exact currently selected Strategy formal request. '
+          + 'This is an operational invocation, not a Mission semantic operation.'
+        ),
+        inputSchema: {
+          type: 'object',
+          properties: {
+            selected_bet_sha256: {
+              type: 'string',
+              pattern: '^[0-9a-f]{64}$',
+            },
+            correction_basis: {
+              anyOf: [
+                { type: 'string', minLength: 1 },
+                { type: 'null' },
+              ],
+            },
+          },
+          required: ['selected_bet_sha256', 'correction_basis'],
+          additionalProperties: false,
+        },
+      },
+      {
+        type: 'function' as const,
         name: MISSION_PAGE_TOOL_NAME,
         description: 'Continue reading a large RH Mission JSON result from Host-private transport storage.',
         inputSchema: {
@@ -1695,13 +1901,14 @@ export class MissionHost {
         'Choose whether workers help, how many to use, and what roles or questions are productive.',
         'Worker assignments and readable outputs are preserved automatically. Interpret material you rely on through the owner before using it in Strategy.',
         'Use rh_mission as the only Mission semantic console. Retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
+        'Use rh_formal_attempt only when you explicitly choose to execute the exact formal_request selected by the current Strategy. Supply its selected_bet_sha256 and null for the first Attempt; supply a non-empty correction_basis only for an explicit corrected retry. It is operational execution, never another Mission semantic operation.',
         'When a large owner result uses host_private_json_pages, continue with rh_mission_page at each exact next_offset until complete; concatenate content in order as one JSON result.',
         'At a natural terminal point, ensure the current Strategy and its mission_continuation are truthful; revise Strategy only when owner meaning changed, then checkpoint with exact empty input. Strategy alone chooses whether the Mission continues, pauses, or closes out.',
         ...ownerOrientation,
       ].join('\n'),
       dynamicTools,
       environments: [{ environmentId: 'local', cwd: workspaceRoot }],
-      selectedCapabilityRoots: contract.selectedCapabilityRoots,
+      selectedCapabilities: contract.selectedCapabilities,
     } as BoundedGoalEpochRequest
   }
 
@@ -1975,7 +2182,7 @@ export class MissionHost {
     this.operatorSignal = signal
     const cancelActiveOwnerOperation = (): void => {
       if (this.bridge) {
-        void this.bridge.cancelOutstanding('operator_stop')
+        void this.bridge.cancelOutstanding(signal?.reason ?? 'operator_stop')
       }
     }
     signal?.addEventListener('abort', cancelActiveOwnerOperation, { once: true })
@@ -1994,7 +2201,7 @@ export class MissionHost {
     } finally {
       signal?.removeEventListener('abort', cancelActiveOwnerOperation)
       if (signal?.aborted && this.bridge) {
-        await this.bridge.cancelOutstanding('operator_stop')
+        await this.bridge.cancelOutstanding(signal.reason ?? 'operator_stop')
       }
       this.operatorSignal = undefined
     }

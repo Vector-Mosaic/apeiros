@@ -17,21 +17,10 @@ export const MCP_SERVER_VERSION = "0.1.0";
 export const REMOTE_ATTEMPT_ID_PATTERN = "^rca-[0-9a-f]{20}$";
 export const REMOTE_EVIDENCE_CLASS = "software_and_finite_calculations_only";
 
-export const AuthorityScopeSchema = z.enum(["all", "state", "campaign"]);
-
-export const ValidateAuthorityInputSchema = z
-  .object({
-    scope: AuthorityScopeSchema.default("all"),
-  })
-  .strict();
+export const ValidateAuthorityInputSchema = z.object({}).strict();
 
 export const AuthorityCountsSchema = z
   .object({
-    active_campaigns: z.number().int().nonnegative().optional(),
-    campaign_lanes: z.number().int().nonnegative().optional(),
-    campaign_predictions: z.number().int().nonnegative().optional(),
-    campaign_revision: z.number().int().nonnegative().optional(),
-    campaign_transfer_entries: z.number().int().nonnegative().optional(),
     claims: z.number().int().nonnegative().optional(),
     counterexamples: z.number().int().nonnegative().optional(),
     dag_edges: z.number().int().nonnegative().optional(),
@@ -44,7 +33,6 @@ export const AuthorityCountsSchema = z
 export const ValidateAuthorityOutputSchema = z
   .object({
     valid: z.boolean(),
-    scope: AuthorityScopeSchema,
     finding_count: z.number().int().nonnegative(),
     error_count: z.number().int().nonnegative(),
     counts: AuthorityCountsSchema,
@@ -104,7 +92,7 @@ export const MCP_TOOL_DEFINITIONS = [
     name: "mathematical_research.validate_authority",
     title: "Validate Mathematical Research authority",
     description:
-      "Validate the fixed canonical Mathematical Research state, campaign slot, or both and return only bounded counts and validity. An invalid authority state is an observational result and never changes proof state.",
+      "Validate the fixed canonical Mathematical Research state and return only projected counts and validity. An invalid authority state is an observational result and never changes proof state.",
     inputSchema: ValidateAuthorityInputSchema,
     outputSchema: ValidateAuthorityOutputSchema,
     annotations: READ_ONLY_ANNOTATIONS,

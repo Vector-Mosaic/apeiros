@@ -1,51 +1,82 @@
 # research-core
 
 `research-core` is the Mathematical Research package for proof-neutral research
-state, autonomous Mission and Session semantics, durable Evidence, operational
-control, recovery, and exact settlement. It does not decide whether a
-mathematical claim is true, publish a result, or silently promote work into the
-canonical mathematical record.
+state, autonomous Mission and formal Session semantics, durable Evidence,
+operational control, recovery, and exact settlement. It does not decide whether
+a mathematical claim is true, publish a result, or silently promote work into
+the canonical mathematical record.
 
-The package's permanent execution boundary is one ordinary Research Session:
+Formal execution is an optional, explicit Host operational action. It is not a
+tenth Mission semantic operation and is never an automatic scheduler. Its
+current lifecycle is:
 
-1. Mathematical Research validates a bounded Session execution intent.
-2. The WorkspaceStore persists that intent before any provider effect.
-3. Workstation Control prepares and journals the concrete Attempt, verifies its
-   exact source and execution policy, and owns provider dispatch and recovery.
-4. Mathematical Research binds the prepared Attempt to the Session before
-   launch, admits only verified terminal artifacts as ordinary Evidence, and
-   applies settlement exactly once.
-5. Unknown, late, mismatched, or unreconciled provider effects remain
-   Evidence-only and cannot settle the Session.
+1. The coordinating executive explicitly identifies one exact `formal_request`
+   selected by the current Strategy through its `selected_bet_sha256`. Only an
+   explicit corrected retry adds a non-empty correction basis.
+2. Mathematical Research deterministically creates or replays the open
+   revision-one formal Session from the exact current Mission, Strategy,
+   selected bet, and Context facts. The WorkspaceStore persists it before any
+   provider effect.
+3. The Host constructs the Attempt intent from protected runtime facts, the
+   immutable release, current Mission policy, and the exact persisted Context.
+   The model cannot author provider parameters, tools, paths, credentials,
+   limits, clocks, identities, or digests.
+4. Workstation Control prepares, dispatches, and reconciles the one concrete
+   Attempt. Its Attempt-owned durable worker survives a replacement controller
+   process; restart observes the same running or terminal Attempt and never
+   relaunches it.
+5. Mathematical Research accepts operational facts only after fresh
+   `verify_result()` and sealed-artifact verification. Verified files are
+   retained through exact file-backed Raw Capture; this boundary creates zero
+   Evidence, Admission, canonical, public, or mathematical meaning.
+6. Only a known `succeeded` or nonretryable `fenced` Attempt with an eligible
+   verified result can settle the Session. A known `failed`, `cancelled`, or
+   `force_stopped` Attempt preserves its exact result and Raw Capture but leaves
+   the Session open; only an explicit materially corrected request may create a
+   distinct successor Attempt under that same immutable Session. `UNKNOWN`,
+   active, mismatched, or unverifiable results remain factual custody and cannot
+   retry. Fenced or late output remains evidence-only even when the nonretryable
+   fenced result closes the Session; no fake receipt or artifact is
+   manufactured.
+7. Exact replay after a lost reply reuses the Session, Attempt, Raw Capture,
+   and any terminal revision rather than duplicating or automatically retrying
+   any of them. Retry has no count ceiling, but every successor requires its own
+   explicit correction basis and a material operational or readiness change.
 
-This boundary uses ordinary Mission, Session, semantic-work-unit, authorization,
-coordination, source, configuration, provider, and execution-policy identities.
-Agents pursue the Mission directly with the applicable mathematical context and
-tools allowed by its execution envelope. Owner authorization governs resource,
-credential, infrastructure, destructive, and public-disclosure boundaries.
+This boundary uses owner-rooted Mission, Strategy, selected-bet, Context,
+formal-Session, executive-authority, Attempt, source, capability, containment,
+provider, and execution-policy identities. Agents pursue the Mission directly
+with the applicable mathematical context and tools allowed by its execution
+envelope. Owner authorization governs resource, credential, infrastructure,
+destructive, and public-disclosure boundaries.
 
 The reusable safety properties remain strict:
 
 - one canonical WorkspaceStore writer and CAS-bound transitions;
 - stable Mission, Session, Attempt, authorization, and coordination identity;
-- persist-before-effect dispatch and zero blind relaunch after restart;
-- exact source, prompt, provider, configuration, budget, and policy binding;
+- persist-before-effect dispatch and reconciliation without relaunch after
+  restart;
+- exact source, provider, configuration, capability, Context, and policy
+  binding;
 - append-only Attempt journaling, cancellation, fencing, and reconciliation;
-- content-addressed sealed artifacts with admission-time reopen and rehash;
+- complete sealed-artifact custody with settlement-time reopen and rehash;
 - explicit uncertainty, provenance, collision checks, alerts, and holds;
-- independent autonomous Admission with author/reviewer separation;
 - no automatic Strategy, canonical-state, proof, publication, or public effect.
 
-Card 11 remains a separately bounded operational/source/recovery assurance path
-for the retained pre-cutover workspace. Its owner checkpoints authorize local
-workspace effects; they do not assess mathematical capability and do not gate
-ordinary Mission research.
+The repository adds no token, elapsed-time, Attempt-count, worker-count,
+tool-count, output-size, Context-size, objective-length, RPC, shutdown, or other
+research ceiling to this operation. Polling cadence is a transport fact, not a
+deadline. Graceful cancellation calls the Workstation cancellation path and
+waits without hidden escalation; explicit force-stop is a distinct operator
+choice against the exact owned process tree and also has no hidden deadline.
 
-The package currently supplies the execution substrate and a caller-authored
-Session vertical slice. Autonomous Strategy selection, Context construction,
-multi-Session scheduling, synthesis, and semantic Admission are the next
-controller layer; their absence must not be confused with proof or research
-completion.
+The package now supplies the direct Mission owner, Strategy-selected formal
+request discovery, deterministic Session owner, persisted Context staging, and
+the explicit formal-Attempt controller. The controller still chooses no
+Strategy, Context, synthesis, Evidence meaning, Admission, or mathematical
+result: the coordinating executive owns those semantic decisions. The absence
+of an automatic formal scheduler is deliberate and must not be confused with
+proof or research completion.
 
 Canonical documentation:
 

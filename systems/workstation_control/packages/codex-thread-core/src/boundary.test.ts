@@ -13,6 +13,7 @@ import {
   type BoundedGoalEpochRequest,
   type CodexAppServerBoundaryOptions,
   type DynamicToolCallResult,
+  type GoalEpochCapabilitySelections,
   type GoalEpochNativeMaterialObservation,
   type GoalEpochStopContext,
   type GoalProcessConfig,
@@ -91,6 +92,18 @@ function request(overrides: Partial<BoundedGoalEpochRequest> = {}): BoundedGoalE
     objective: 'Advance one bounded mathematical research epoch.',
     developerInstructions: 'Do the bounded work and preserve useful output.',
     dynamicTools: [],
+    ...overrides,
+  }
+}
+
+function selectedCapabilities(
+  overrides: Partial<GoalEpochCapabilitySelections> = {},
+): GoalEpochCapabilitySelections {
+  return {
+    localRoots: [],
+    mcpServers: [],
+    apps: [],
+    browser: null,
     ...overrides,
   }
 }
@@ -507,7 +520,12 @@ test('goalConfigArgs selects launch preferences and enforces process containment
     joined.includes('model_catalog_json=' + JSON.stringify(MODEL_CATALOG_PATH)),
     true,
   )
-  assert.match(joined, /network = \{ enabled = true \}/)
+  assert.match(joined, /network = \{ enabled = true, mode = "limited"/)
+  assert.match(joined, /allow_local_binding = false/)
+  assert.match(joined, /allow_upstream_proxy = false/)
+  assert.match(joined, /dangerously_allow_non_loopback_proxy = false/)
+  assert.match(joined, /dangerously_allow_all_unix_sockets = false/)
+  assert.match(joined, /domains = \{ "\*" = "allow" \}/)
   const protectedDeny = JSON.stringify(PROTECTED_ROOT.replaceAll('\\', '/')) + ' = "deny"'
   const workspaceWrite = JSON.stringify(WORKSPACE.replaceAll('\\', '/')) + ' = "write"'
   const workspaceParentRead =
@@ -526,7 +544,7 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.equal(joined.includes(workspaceSkillDeny), true)
   assert.equal(joined.indexOf(workspaceSkillDeny) > joined.indexOf(workspaceWrite), true)
   assert.match(joined, /skills\.bundled\.enabled=false/)
-  assert.doesNotMatch(joined, /network_proxy|domains =|allow_local_binding|allow_upstream_proxy/)
+  assert.match(joined, /features\.network_proxy\.enabled=true/)
   assert.match(joined, /shell_environment_policy\.inherit="none"/)
   assert.match(joined, /shell_environment_policy\.ignore_default_excludes=false/)
   assert.match(joined, /project_root_markers=\[\]/)
@@ -546,14 +564,15 @@ test('goalConfigArgs selects launch preferences and enforces process containment
     /features\.(?:code_mode|code_mode_only|shell_tool|unified_exec)=false/,
   )
   assert.match(joined, /features\.shell_tool=true/)
-  assert.match(joined, /features\.apps=false/)
-  assert.match(joined, /features\.browser_use=false/)
-  assert.match(joined, /features\.browser_use_external=false/)
-  assert.match(joined, /features\.computer_use=false/)
-  assert.match(joined, /features\.enable_mcp_apps=false/)
+  assert.doesNotMatch(joined, /features\.apps=/)
+  assert.doesNotMatch(joined, /features\.browser_use=/)
+  assert.doesNotMatch(joined, /features\.browser_use_external=/)
+  assert.match(joined, /features\.browser_use_full_cdp_access=false/)
+  assert.doesNotMatch(joined, /features\.computer_use=/)
+  assert.doesNotMatch(joined, /features\.enable_mcp_apps=/)
   assert.match(joined, /features\.in_app_browser=false/)
   assert.match(joined, /features\.plugin_sharing=false/)
-  assert.match(joined, /features\.plugins=false/)
+  assert.doesNotMatch(joined, /features\.plugins=/)
   assert.match(joined, /features\.remote_plugin=false/)
   assert.match(joined, /features\.remote_models=false/)
   assert.match(joined, /features\.rollout_budget=false/)
@@ -561,6 +580,7 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /features\.token_budget=false/)
   assert.doesNotMatch(joined, /features\.(?:code_mode|code_mode_only|unified_exec)=/)
   assert.doesNotMatch(joined, /mcp_servers\./)
+  assert.doesNotMatch(joined, /orchestrator\.mcp\.enabled=/)
   assert.match(joined, /features\.goals=true/)
   assert.doesNotMatch(joined, /windows\.sandbox/)
   assert.doesNotMatch(joined, /attestation|sessionId|nickname/)
@@ -684,6 +704,7 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   assert.equal(startConfig['features.apps'], false)
   assert.equal(startConfig['features.browser_use'], false)
   assert.equal(startConfig['features.browser_use_external'], false)
+  assert.equal(startConfig['features.browser_use_full_cdp_access'], false)
   assert.equal(startConfig['features.computer_use'], false)
   assert.equal(startConfig['features.enable_mcp_apps'], false)
   assert.equal(startConfig['features.in_app_browser'], false)
@@ -712,6 +733,7 @@ test('start launches one bounded Goal with pinned root policy and simple state',
       'features.apps': false,
       'features.browser_use': false,
       'features.browser_use_external': false,
+      'features.browser_use_full_cdp_access': false,
       'features.computer_use': false,
       'features.enable_mcp_apps': false,
       'features.in_app_browser': false,
@@ -776,6 +798,20 @@ test('recovery discovers the one unarchived root bound to the exact Goal workspa
     2,
   )
   assert.equal(boundary.requests.some(({ method }) => method === 'thread/start'), false)
+})
+
+test('generic thread listing returns every App Server page without a repository count ceiling', async () => {
+  const boundary = new FakeGoalBoundary()
+  const ids = Array.from({ length: 205 }, (_value, index) => `thread.${index}`)
+  boundary.childTree.set('', ids)
+
+  const threads = await boundary.listThreads()
+
+  assert.deepEqual(threads.map((thread) => thread.id), ids)
+  assert.equal(
+    boundary.requests.filter(({ method }) => method === 'thread/list').length,
+    3,
+  )
 })
 
 test('recovery refuses ambiguous materialized roots in one Goal workspace', async () => {
@@ -918,8 +954,9 @@ test('Goal state reads propagate explicit cancellation instead of accepting stal
 test('explicit environment capability roots are passed through without enabling ambient MCP', async () => {
   const boundary = new FakeGoalBoundary()
   const environments = [{ environmentId: 'local', cwd: WORKSPACE }]
-  const selectedCapabilityRoots = [
+  const localRoots = [
     {
+      kind: 'skill' as const,
       id: 'selected-skill-root',
       location: {
         type: 'environment' as const,
@@ -929,14 +966,227 @@ test('explicit environment capability roots are passed through without enabling 
     },
   ]
 
-  await boundary.startBoundedGoalEpoch(request({ environments, selectedCapabilityRoots }))
+  await boundary.startBoundedGoalEpoch(
+    request({
+      environments,
+      selectedCapabilities: selectedCapabilities({ localRoots }),
+    }),
+  )
   const startCall = boundary.requests.find((entry) => entry.method === 'thread/start')
   assert.ok(startCall)
   assert.deepEqual(startCall.params.environments, environments)
-  assert.deepEqual(startCall.params.selectedCapabilityRoots, selectedCapabilityRoots)
+  assert.deepEqual(startCall.params.selectedCapabilityRoots, [
+    {
+      id: 'selected-skill-root',
+      location: localRoots[0]?.location,
+    },
+  ])
   const startConfig = startCall.params.config as Record<string, unknown>
   assert.equal(startConfig['orchestrator.skills.enabled'], true)
   assert.equal(startConfig['orchestrator.mcp.enabled'], false)
+
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('deliberate optional families expose only exact roots, ids, and tools', async () => {
+  const boundary = new FakeGoalBoundary({
+    trustedMcpServerIds: ['trusted.alpha', 'trusted.beta'],
+    trustedAppIds: ['app-one', 'app-two'],
+  })
+  await boundary.startBoundedGoalEpoch(
+    request({
+      selectedCapabilities: selectedCapabilities({
+        localRoots: [
+          {
+            kind: 'plugin',
+            id: 'local-plugin',
+            location: {
+              type: 'environment',
+              environmentId: 'local',
+              path: SELECTED_CAPABILITY_ROOT,
+            },
+          },
+        ],
+        mcpServers: [
+          { id: 'trusted.alpha', enabledTools: ['lookup/exact', 'check'] },
+        ],
+        apps: [
+          { id: 'app-one', enabledTools: ['read/item'] },
+        ],
+        browser: { mode: 'isolated_ephemeral_unauthenticated' },
+      }),
+    }),
+  )
+
+  const startCall = boundary.requests.find((entry) => entry.method === 'thread/start')
+  assert.ok(startCall)
+  assert.equal(startCall.params.model, 'gpt-5.6-sol')
+  assert.equal(startCall.params.modelProvider, 'openai')
+  assert.deepEqual(startCall.params.selectedCapabilityRoots, [
+    {
+      id: 'local-plugin',
+      location: {
+        type: 'environment',
+        environmentId: 'local',
+        path: SELECTED_CAPABILITY_ROOT,
+      },
+    },
+  ])
+  const config = startCall.params.config as Record<string, unknown>
+  assert.equal(config.web_search, 'live')
+  assert.equal(config['features.apps'], true)
+  assert.equal(config['features.browser_use'], true)
+  assert.equal(config['features.browser_use_external'], true)
+  assert.equal(config['features.browser_use_full_cdp_access'], false)
+  assert.equal(config['features.computer_use'], true)
+  assert.equal(config['features.enable_mcp_apps'], true)
+  assert.equal(config['features.in_app_browser'], false)
+  assert.equal(config['features.plugins'], true)
+  assert.equal(config['features.plugin_sharing'], false)
+  assert.equal(config['features.remote_plugin'], false)
+  assert.equal(config['features.skill_mcp_dependency_install'], false)
+  assert.equal(config['orchestrator.skills.enabled'], true)
+  assert.equal(config['orchestrator.mcp.enabled'], true)
+  assert.equal(config['apps._default.enabled'], false)
+  assert.equal(config['apps."app-one".enabled'], true)
+  assert.equal(config['apps."app-one".default_tools_enabled'], false)
+  assert.equal(config['apps."app-one".destructive_enabled'], false)
+  assert.equal(config['apps."app-one".open_world_enabled'], false)
+  assert.equal(config['apps."app-one".tools."read/item".enabled'], true)
+  assert.equal(config['apps."app-two".enabled'], false)
+  assert.equal(config['mcp_servers."trusted.alpha".enabled'], true)
+  assert.deepEqual(
+    config['mcp_servers."trusted.alpha".enabled_tools'],
+    ['lookup/exact', 'check'],
+  )
+  assert.equal(config['mcp_servers."trusted.beta".enabled'], false)
+  assert.deepEqual(config['mcp_servers."trusted.beta".enabled_tools'], [])
+  assert.equal(
+    Object.keys(config).some((key) =>
+      /(?:oauth|bearer_token|http_headers|env_http_headers|\.command$|\.url$)/i.test(key),
+    ),
+    false,
+  )
+  assert.deepEqual(startCall.params.environments, [
+    { environmentId: 'local', cwd: WORKSPACE },
+  ])
+  assert.deepEqual(startCall.params.runtimeWorkspaceRoots, [WORKSPACE])
+  for (const forbidden of [
+    'browserProfile',
+    'browserSession',
+    'browserEnvironment',
+    'browserMounts',
+    'hostBrowser',
+    'inAppBrowser',
+  ]) {
+    assert.equal(forbidden in startCall.params, false)
+  }
+  assert.equal(
+    Object.keys(config).some((key) =>
+      key.startsWith('apps.') && key.includes('.tools.') && !key.includes('"read/item"'),
+    ),
+    false,
+  )
+
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('untrusted MCP selection is rejected before any thread effect', async () => {
+  const boundary = new FakeGoalBoundary({ trustedMcpServerIds: ['trusted.alpha'] })
+
+  await assert.rejects(
+    boundary.startBoundedGoalEpoch(
+      request({
+        selectedCapabilities: selectedCapabilities({
+          mcpServers: [
+            { id: 'not-trusted', enabledTools: ['lookup'] },
+          ],
+        }),
+      }),
+    ),
+    /untrusted preconfigured server id not-trusted/,
+  )
+  assert.deepEqual(boundary.requests, [])
+})
+
+test('untrusted apps and auth-shaped selection fields are rejected before thread effects', async () => {
+  const untrusted = new FakeGoalBoundary({ trustedAppIds: ['trusted-app'] })
+  await assert.rejects(
+    untrusted.startBoundedGoalEpoch(
+      request({
+        selectedCapabilities: selectedCapabilities({
+          apps: [{ id: 'other-app', enabledTools: ['read'] }],
+        }),
+      }),
+    ),
+    /untrusted connector id other-app/,
+  )
+  assert.deepEqual(untrusted.requests, [])
+
+  const authShaped = new FakeGoalBoundary({ trustedAppIds: ['trusted-app'] })
+  await assert.rejects(
+    authShaped.startBoundedGoalEpoch(
+      request({
+        selectedCapabilities: {
+          ...selectedCapabilities(),
+          apps: [
+            {
+              id: 'trusted-app',
+              enabledTools: ['read'],
+              oauthToken: 'must-not-enter-the-selection',
+            } as never,
+          ],
+        },
+      }),
+    ),
+    /wrong closed shape/,
+  )
+  assert.deepEqual(authShaped.requests, [])
+
+  const personalBrowser = new FakeGoalBoundary()
+  await assert.rejects(
+    personalBrowser.startBoundedGoalEpoch(
+      request({
+        selectedCapabilities: {
+          ...selectedCapabilities(),
+          browser: {
+            mode: 'isolated_ephemeral_unauthenticated',
+            profileId: 'personal-session',
+          } as never,
+        },
+      }),
+    ),
+    /wrong closed shape/,
+  )
+  assert.deepEqual(personalBrowser.requests, [])
+})
+
+test('capability selections add no repository count or identifier length ceiling', async () => {
+  const appId = `app ${'identity-'.repeat(1_500)}`
+  const enabledTools = Array.from(
+    { length: 1_000 },
+    (_, index) => `tool/${index}/${'detail'.repeat(20)}`,
+  )
+  const boundary = new FakeGoalBoundary({ trustedAppIds: [appId] })
+
+  await boundary.startBoundedGoalEpoch(
+    request({
+      selectedCapabilities: selectedCapabilities({
+        apps: [{ id: appId, enabledTools }],
+      }),
+    }),
+  )
+  const startCall = boundary.requests.find((entry) => entry.method === 'thread/start')
+  assert.ok(startCall)
+  const config = startCall.params.config as Record<string, unknown>
+  const appKey = `apps.${JSON.stringify(appId)}`
+  assert.equal(config[`${appKey}.enabled`], true)
+  assert.equal(
+    enabledTools.every((tool) =>
+      config[`${appKey}.tools.${JSON.stringify(tool)}.enabled`] === true,
+    ),
+    true,
+  )
 
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
@@ -947,16 +1197,19 @@ test('a capability root cannot silently bind an ambient environment', async () =
   await assert.rejects(
     boundary.startBoundedGoalEpoch(
       request({
-        selectedCapabilityRoots: [
-          {
-            id: 'unbound-root',
-            location: {
-              type: 'environment',
-              environmentId: 'ambient-environment',
-              path: '/opt/ambient',
+        selectedCapabilities: selectedCapabilities({
+          localRoots: [
+            {
+              kind: 'skill',
+              id: 'unbound-root',
+              location: {
+                type: 'environment',
+                environmentId: 'ambient-environment',
+                path: '/opt/ambient',
+              },
             },
-          },
-        ],
+          ],
+        }),
       }),
     ),
     /must reference a supplied environment/,
@@ -1000,16 +1253,19 @@ test('Goal environment stays local and selected roots stay absolute, read-only, 
   await assert.rejects(
     new FakeGoalBoundary().startBoundedGoalEpoch(
       request({
-        selectedCapabilityRoots: [
-          {
-            id: 'outside-read-only-root',
-            location: {
-              type: 'environment',
-              environmentId: 'local',
-              path: os.tmpdir(),
+        selectedCapabilities: selectedCapabilities({
+          localRoots: [
+            {
+              kind: 'skill',
+              id: 'outside-read-only-root',
+              location: {
+                type: 'environment',
+                environmentId: 'local',
+                path: os.tmpdir(),
+              },
             },
-          },
-        ],
+          ],
+        }),
       }),
     ),
     /must stay inside one authorized read-only Goal root/,
@@ -1018,16 +1274,19 @@ test('Goal environment stays local and selected roots stay absolute, read-only, 
   await assert.rejects(
     new FakeGoalBoundary().startBoundedGoalEpoch(
       request({
-        selectedCapabilityRoots: [
-          {
-            id: 'writable-root',
-            location: {
-              type: 'environment',
-              environmentId: 'local',
-              path: WORKSPACE,
+        selectedCapabilities: selectedCapabilities({
+          localRoots: [
+            {
+              kind: 'skill',
+              id: 'writable-root',
+              location: {
+                type: 'environment',
+                environmentId: 'local',
+                path: WORKSPACE,
+              },
             },
-          },
-        ],
+          ],
+        }),
       }),
     ),
     /must not overlap the writable Goal root/,
@@ -1036,16 +1295,19 @@ test('Goal environment stays local and selected roots stay absolute, read-only, 
   await assert.rejects(
     new FakeGoalBoundary().startBoundedGoalEpoch(
       request({
-        selectedCapabilityRoots: [
-          {
-            id: 'protected-root',
-            location: {
-              type: 'environment',
-              environmentId: 'local',
-              path: PROTECTED_ROOT,
+        selectedCapabilities: selectedCapabilities({
+          localRoots: [
+            {
+              kind: 'skill',
+              id: 'protected-root',
+              location: {
+                type: 'environment',
+                environmentId: 'local',
+                path: PROTECTED_ROOT,
+              },
             },
-          },
-        ],
+          ],
+        }),
       }),
     ),
     /must not overlap the protected Goal root/,

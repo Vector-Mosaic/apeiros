@@ -9,7 +9,6 @@ import {
   ChildProcessMathematicalResearchValidationClient,
   MathematicalResearchValidationError,
   sanitizedPythonEnvironment,
-  type KillTree,
   type SpawnLike,
 } from "./adapter.js";
 
@@ -18,12 +17,6 @@ const ATTEMPT_ID = "rca-0123456789abcdef0123";
 class FakeChild extends EventEmitter {
   readonly pid = 41231;
   readonly stdout = new PassThrough();
-  killed = false;
-
-  kill(): boolean {
-    this.killed = true;
-    return true;
-  }
 }
 
 function asSpawned(child: FakeChild): ReturnType<SpawnLike> {
@@ -37,7 +30,7 @@ function closeWith(child: FakeChild, value: unknown, code: number): void {
   });
 }
 
-function authorityPayload(valid: boolean, scope = "all"): Record<string, unknown> {
+function authorityPayload(valid: boolean): Record<string, unknown> {
   const findings = valid
     ? []
     : [{ severity: "ERROR", location: "SECRET_PATH", message: "SECRET_DETAIL" }];
@@ -47,7 +40,6 @@ function authorityPayload(valid: boolean, scope = "all"): Record<string, unknown
     status: valid ? "ok" : "error",
     verb: "validate",
     data: {
-      scope,
       counts: {
         claims: 3,
         counterexamples: 2,
@@ -111,14 +103,6 @@ async function makeRepo(options: { remote?: boolean } = {}): Promise<string> {
     ),
     writeFile(
       root,
-      "docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md",
-    ),
-    writeFile(
-      root,
-      "docs/systems/mathematical_research/Operations/Research_Protocol.md",
-    ),
-    writeFile(
-      root,
       "systems/mathematical_research/contracts/rh_remote_research_verification_profile.v1.json",
       "{}\n",
     ),
@@ -157,11 +141,8 @@ async function expectErrorClass(
 }
 
 test("live current authority validation runs through the real fixed wrapper", async () => {
-  const result = await new ChildProcessMathematicalResearchValidationClient().validateAuthority({
-    scope: "all",
-  });
+  const result = await new ChildProcessMathematicalResearchValidationClient().validateAuthority({});
   assert.equal(result.valid, true);
-  assert.equal(result.scope, "all");
   assert.equal(result.error_count, 0);
   assert.equal(result.mathematical_effect, "none");
   assert.equal(result.may_change_proof_state, false);
@@ -175,13 +156,13 @@ test("authority adapter uses fixed argv, no shell, ignored input and stderr, and
     const spawnImpl: SpawnLike = (command, args, options) => {
       observed = { command, args, options };
       const child = new FakeChild();
-      closeWith(child, authorityPayload(true, "state"), 0);
+      closeWith(child, authorityPayload(true), 0);
       return asSpawned(child);
     };
     const result = await new ChildProcessMathematicalResearchValidationClient({
       repoRoot: root,
       spawnImpl,
-    }).validateAuthority({ scope: "state" });
+    }).validateAuthority({});
     assert.equal(result.valid, true);
     assert.equal(observed?.command, "python");
     assert.deepEqual(observed?.args, [
@@ -191,8 +172,6 @@ test("authority adapter uses fixed argv, no shell, ignored input and stderr, and
       "validate",
       "--root",
       root,
-      "--scope",
-      "state",
       "--format",
       "json",
     ]);
@@ -218,10 +197,9 @@ test("synthetic invalid authority is a minimized successful semantic result", as
     const result = await new ChildProcessMathematicalResearchValidationClient({
       repoRoot: root,
       spawnImpl,
-    }).validateAuthority({ scope: "all" });
+    }).validateAuthority({});
     assert.deepEqual(result, {
       valid: false,
-      scope: "all",
       finding_count: 1,
       error_count: 1,
       counts: { claims: 3, counterexamples: 2, dag_edges: 1 },
@@ -338,7 +316,7 @@ test("symlinked fixed authority input is rejected before child spawn", async (co
     }
     await expectErrorClass(
       new ChildProcessMathematicalResearchValidationClient({ repoRoot: root })
-        .validateAuthority({ scope: "state" }),
+        .validateAuthority({}),
       "input_unsafe",
     );
   } finally {
@@ -347,27 +325,24 @@ test("symlinked fixed authority input is rejected before child spawn", async (co
   }
 });
 
-test("oversize fixed input is rejected before child spawn", async () => {
+test("large fixed input is hashed and validated without a repository ceiling", async () => {
   const root = await makeRepo();
   try {
     await writeFile(
       root,
       "systems/mathematical_research/projects/riemann_hypothesis/research_state.json",
-      "x".repeat(256),
+      "x".repeat(9 * 1024 * 1024),
     );
-    let spawned = false;
-    await expectErrorClass(
-      new ChildProcessMathematicalResearchValidationClient({
-        repoRoot: root,
-        maxInputBytes: 128,
-        spawnImpl: () => {
-          spawned = true;
-          return asSpawned(new FakeChild());
-        },
-      }).validateAuthority({ scope: "state" }),
-      "input_unsafe",
-    );
-    assert.equal(spawned, false);
+    const spawnImpl: SpawnLike = () => {
+      const child = new FakeChild();
+      closeWith(child, authorityPayload(true), 0);
+      return asSpawned(child);
+    };
+    const result = await new ChildProcessMathematicalResearchValidationClient({
+      repoRoot: root,
+      spawnImpl,
+    }).validateAuthority({});
+    assert.equal(result.valid, true);
   } finally {
     await removeRepo(root);
   }
@@ -388,14 +363,14 @@ test("fixed input digest change during execution is rejected", async () => {
       const child = new FakeChild();
       setImmediate(() => {
         void fs.writeFile(statePath, "{\"changed\":true}\n", "utf8").then(() =>
-          closeWith(child, authorityPayload(true, "state"), 0),
+          closeWith(child, authorityPayload(true), 0),
         );
       });
       return asSpawned(child);
     };
     await expectErrorClass(
       new ChildProcessMathematicalResearchValidationClient({ repoRoot: root, spawnImpl })
-        .validateAuthority({ scope: "state" }),
+        .validateAuthority({}),
       "input_changed",
     );
   } finally {
@@ -403,66 +378,46 @@ test("fixed input digest change during execution is rejected", async () => {
   }
 });
 
-test("timeout awaits process-tree teardown before returning the fixed error", async () => {
+test("a slow child is allowed to reach its terminal result without a repository deadline", async () => {
   const root = await makeRepo();
   try {
-    let cleanupComplete = false;
-    let child: FakeChild | undefined;
-    const killTree: KillTree = async (value) => {
-      await new Promise<void>((resolve) => setTimeout(resolve, 20));
-      cleanupComplete = true;
-      value.kill("SIGKILL");
-    };
-    const spawnImpl: SpawnLike = () => {
-      child = new FakeChild();
-      return asSpawned(child);
-    };
-    await expectErrorClass(
-      new ChildProcessMathematicalResearchValidationClient({
-        repoRoot: root,
-        spawnImpl,
-        killTree,
-        timeoutMs: 5,
-      }).validateAuthority({ scope: "state" }),
-      "child_timeout",
-    );
-    assert.equal(cleanupComplete, true);
-    assert.equal(child?.killed, true);
-  } finally {
-    await removeRepo(root);
-  }
-});
-
-test("stdout limit awaits process-tree teardown and never retains child output", async () => {
-  const root = await makeRepo();
-  try {
-    let cleanupComplete = false;
-    const killTree: KillTree = async (child) => {
-      await new Promise<void>((resolve) => setTimeout(resolve, 5));
-      cleanupComplete = true;
-      child.kill("SIGKILL");
-    };
     const spawnImpl: SpawnLike = () => {
       const child = new FakeChild();
-      setImmediate(() => child.stdout.write(`SECRET_CHILD_STREAM_${"x".repeat(128)}`));
+      setTimeout(() => closeWith(child, authorityPayload(true), 0), 30);
       return asSpawned(child);
     };
-    await expectErrorClass(
-      new ChildProcessMathematicalResearchValidationClient({
-        repoRoot: root,
-        spawnImpl,
-        killTree,
-        maxStdoutBytes: 32,
-      }).validateAuthority({ scope: "state" }),
-      "child_output_too_large",
-    );
-    assert.equal(cleanupComplete, true);
+    const result = await new ChildProcessMathematicalResearchValidationClient({
+      repoRoot: root,
+      spawnImpl,
+    }).validateAuthority({});
+    assert.equal(result.valid, true);
   } finally {
     await removeRepo(root);
   }
 });
 
-test("one in-flight call is enforced with fail-fast busy", async () => {
+test("large valid child output is projected without a repository payload ceiling", async () => {
+  const root = await makeRepo();
+  try {
+    const spawnImpl: SpawnLike = () => {
+      const child = new FakeChild();
+      const payload = authorityPayload(true);
+      payload.unprojected_padding = "x".repeat(2 * 1024 * 1024);
+      closeWith(child, payload, 0);
+      return asSpawned(child);
+    };
+    const result = await new ChildProcessMathematicalResearchValidationClient({
+      repoRoot: root,
+      spawnImpl,
+    }).validateAuthority({});
+    assert.equal(result.valid, true);
+    assert.equal("unprojected_padding" in result, false);
+  } finally {
+    await removeRepo(root);
+  }
+});
+
+test("concurrent read-only validations are not rejected by an adapter worker cap", async () => {
   const root = await makeRepo();
   try {
     let release: (() => void) | undefined;
@@ -471,15 +426,16 @@ test("one in-flight call is enforced with fail-fast busy", async () => {
     });
     const spawnImpl: SpawnLike = () => {
       const child = new FakeChild();
-      void gate.then(() => closeWith(child, authorityPayload(true, "state"), 0));
+      void gate.then(() => closeWith(child, authorityPayload(true), 0));
       return asSpawned(child);
     };
     const client = new ChildProcessMathematicalResearchValidationClient({ repoRoot: root, spawnImpl });
-    const first = client.validateAuthority({ scope: "state" });
+    const first = client.validateAuthority({});
     await new Promise<void>((resolve) => setImmediate(resolve));
-    await expectErrorClass(client.validateAuthority({ scope: "state" }), "busy");
+    const second = client.validateAuthority({});
     release?.();
     assert.equal((await first).valid, true);
+    assert.equal((await second).valid, true);
   } finally {
     await removeRepo(root);
   }
@@ -498,18 +454,18 @@ test("malformed child JSON and impossible exit semantics fail with fixed classes
     };
     await expectErrorClass(
       new ChildProcessMathematicalResearchValidationClient({ repoRoot: root, spawnImpl: malformedSpawn })
-        .validateAuthority({ scope: "state" }),
+        .validateAuthority({}),
       "child_contract_invalid",
     );
 
     const wrongExitSpawn: SpawnLike = () => {
       const child = new FakeChild();
-      closeWith(child, authorityPayload(true, "state"), 1);
+      closeWith(child, authorityPayload(true), 1);
       return asSpawned(child);
     };
     await expectErrorClass(
       new ChildProcessMathematicalResearchValidationClient({ repoRoot: root, spawnImpl: wrongExitSpawn })
-        .validateAuthority({ scope: "state" }),
+        .validateAuthority({}),
       "child_exit_invalid",
     );
   } finally {

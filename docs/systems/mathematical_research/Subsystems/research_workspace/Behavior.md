@@ -4,189 +4,153 @@
 
 ## Scope
 
-The workspace persists and reconciles non-authoritative autonomous research
-state. It does not prove RH, decide mathematical truth, launch through a second
-provider path, or write canonical state directly.
+The Research Workspace is one noncanonical Mission Store plus Evidence CAS. It
+preserves useful mathematical work, exposes current owner heads to one
+coordinating executive, supports optional formal execution, and recovers exact
+durable facts. It is not a second theorem ledger, Campaign coordinator,
+approval system, provider owner, admission writer, or public surface.
 
-## State and writer behavior
+## Writer and state behavior
 
-One fenced SQLite writer owns immutable revisions, current heads, project
-commits, writer epochs, command idempotency, resource reservations, settlements,
-alerts, holds, and transition journals. Every mutation compares the expected
-workspace-root identity, writer epoch, project commit, canonical authority
-vector, and current heads. Stale or mismatched writes fail closed.
+One writer lease owns semantic mutation. Every current write uses one direct
+successor owner, immutable revision content, compare-and-swap head state,
+deterministic command identity, and one project commit. Stale leases, stale
+heads, conflicting replay, broken source bindings, or Store/CAS integrity
+failures reject the exact write.
 
-Initial topology and accepted transitions append a complete store-owned source
-snapshot in the same transaction as projections and auxiliary rows. Matching
-heads cannot substitute for that snapshot when authorization or accounting
-meaning is absent.
+The Store derives identities, revisions, timestamps, digests, authority, and
+storage order. Model-facing inputs contain readable mathematical meaning and
+simple owner references. Historical aggregate rows remain queryable provenance
+but are not accepted command sources or compatibility writers.
 
-A new Mission-runtime Store can be created only from an exact loader-issued
-`LIVE_CANONICAL` snapshot. The Store verifies the snapshot's issuer binding and
-re-reads every bound live authority surface before any filesystem effect, then
-repeats that verification immediately before the genesis commit. It persists
-the complete authority vector under fixed `mission_runtime` and root-digest-v3
-semantics. The operational Store `project_id` remains an explicit independent
-identity; callers cannot supply a substitute authority mapping or select the
-operating mode or root-digest version.
+## Mission and Executive Epoch behavior
 
-Snapshot readers are read-only. Derived views are regenerated from owning
-records and never become a second source of truth.
+Mission owns purpose, proof standard, non-goals, closeout conditions, fixed
+Sol/Ultra/no-fallback execution policy, selected capabilities, and lifecycle.
+An Executive Epoch receives explicit authority for one current Mission
+revision, binds one Goal thread/workspace, and ends with a checkpoint or an
+exact failure-before-checkpoint fact.
 
-## Mission authority behavior
+A fresh Epoch starts undecided. It does not inherit a predecessor transcript,
+research score, receipt obligation, fixed worker choreography, or stopping
+budget. It reconstructs from current owner heads and the selected Continuation
+Checkpoint.
 
-Mission schema v6 binds
-`coordination_mode = bounded_autonomous_control`, a stable
-`authority_source_ref`, and one of:
+## Semantic operation behavior
 
-- `owner_root`;
-- `system_root`;
-- `owner_expansion`;
-- `system_expansion`;
-- `restrictive_descendant`.
+The sole model-facing facade implements exactly:
 
-Owner-root or system-root authority establishes an operational envelope.
-Expansion requires an exact valid ancestor and may add only the recorded
-rights. A restrictive descendant may remove rights but cannot add or restore
-them. Revocation, expiry, source drift, or invalid ancestry blocks affected
-work.
+```text
+orient
+retrieve
+record_context
+interpret_material
+record_candidate
+record_branch
+synthesize
+record_strategy
+checkpoint
+```
 
-Inside an effective envelope, Strategy may autonomously select, continue,
-pause, revive, split, merge, or close mathematical work. A new authority
-revision is required only when cost or external effects would exceed the
-effective envelope.
+`orient` and `retrieve` are read-only. The other operations validate
+readable semantic input and route it to the exact owner. There is no aggregate
+Campaign transaction or hidden tenth lifecycle operation. Host bridge actions
+for Epoch binding, raw capture, reconstruction, failure recording, formal
+execution, and Mission fencing are nonsemantic owner plumbing.
 
-## Context and Session behavior
+## Capture and Evidence behavior
 
-The native Context path distinguishes material available to
-retrieve, actively supplied, actually inspected, and depended on. It provides
-an organized Mission panorama and exact lossless retrieval by simple record id;
-only consequential Context judgments, known omissions, independence treatment,
-and dependency-local invalidation are persisted. It does not require an
-exhaustive included/omitted partition. The separate frozen formal-Attempt
-Context contract retains its exact complete/no-truncation behavior.
+Native child output and formal output are captured as readable raw artifacts
+before interpretation. Raw capture owns only factual provenance and byte
+custody. Evidence meaning is a later explicit revision with exact capture
+scope, interpretation, strength, limitations, and significance.
 
-A Research Session is one semantic assignment. Its intent binds the exact
-Mission revision, authority source, Strategy/Branch/Candidate references as
-applicable, Context revision, question, role, expected output, resource
-request, invalidation rules, and retry semantics.
+A complete artifact may instead receive a
+`reviewed_no_current_semantic_delta` annotation. This prevents repeated
+review without pretending that the artifact is useless or mathematically
+false.
 
-Session settlement occurs exactly once. Repeated operational attempts remain
-one Session only when the semantic intent is byte-identical. A changed question
-or output contract creates a new Session.
+Missing or corrupt bytes block only use of the affected material and
+demonstrated dependents. One invalid local capture does not discard unrelated
+output or checkpoint work. Shared Store/CAS failure blocks mutation until
+reconciled.
 
-## Attempt behavior
+## Context, Candidate, Branch, and Strategy behavior
 
-Mathematical Research submits only the versioned
-`research_session_execution_intent` to Workstation Control. Workstation
-Control:
+Context is purpose-shaped and may state omissions, restrictions, dependencies,
+and temporary independence treatment. It is revised when its question or
+material dependency changes.
 
-1. validates exact source, provider/model, tool, network, filesystem,
-   resources, working location, inputs, and output contract;
-2. persists a concrete Attempt before provider effect;
-3. launches only through its fenced provider adapter;
-4. journals lifecycle and raw telemetry;
-5. seals terminal artifacts; and
-6. returns a versioned
-   `research_attempt_result_envelope`.
+Candidate revisions preserve exact claims, argument/dependency structure,
+Evidence, objections, limitations, nonclaims, status, and genealogy. A
+purported complete RH proof/disproof is atomically protected by Candidate A1.
+No Mission, Host, test, or formal result can clear that protection.
 
-Mathematical Research verifies the returned identities and artifacts before
-staging the Session/Attempt/Evidence binding. Unknown, late, mismatched, or
-unverifiable output cannot settle the Session, clear a hold, or cause automatic
-retry.
+Branch revisions preserve exact strategy failures and successes: affected
+scope, non-exclusions, surviving results, constraints, composition hooks,
+relations, attention, and revival conditions. Identity-changing work uses an
+explicit successor or split/merge relation.
 
-Cancellation and timeout do not erase possible effects. Reconciliation reads
-the durable journal and provider fence. Recovery never launches. An accepted
-retry receives a new Attempt identity and preserves lineage.
+Synthesis compares multiple exact owners and records a semantic delta. Strategy
+then compares opportunities, chooses deliberately different bets, records
+causal learning and creativity treatment, selects formal work only when useful,
+and chooses continuation. Neither operation creates scores, quotas, automatic
+promotion, or a fixed research portfolio.
 
-## Evidence and synthesis behavior
+## Formal execution behavior
 
-Evidence bytes stage into a content-addressed store. Ordinary availability
-requires committed metadata and closure plus a store-issued verified-read
-handle. Missing, changed, corrupt, deleted, quarantined, or directly addressed
-content fails closed.
+Strategy may include a formal request bound to one exact Context and selected
+bet. Until that happens, zero Sessions and zero Attempts is valid.
+`rh_formal_attempt` is a separate narrow Host capability and not a semantic
+Mission operation.
 
-Evidence retains actual strength, provenance, independence disclosures,
-limitations, and non-inferences. Process success, repetition, scale, or worker
-agreement cannot upgrade that strength.
+Mathematical Research deterministically commits the Session before effect.
+Workstation Control commits the concrete Attempt, stages the exact Context/CAS
+material, runs the dedicated provider worker/App Server, preserves complete
+output and scratch custody, and returns a typed result. The current path has no
+repository token, runtime, payload, attachment-count, Attempt-chain, output,
+cost, or research deadline.
 
-The Goal boundary preserves readable native assignments and outputs before
-cleanup and gives them to the Mathematical Research owner. The owner prevents
-duplicate ingestion and retains the material at its actual strength. Incidental
-Codex projection metadata, notification order, nicknames, and task paths are not
-semantic admission criteria.
+Restart reconciliation reads durable state and does not relaunch an unknown
+effect. `UNKNOWN` remains unsettled. Late, mismatched, or unverifiable output
+may be preserved only as factual raw capture until explicit interpretation. A
+corrected retry is a new Attempt with an explicit correction basis.
 
-A local invalid or stale material-capture rejection is logged and isolated; it
-does not discard unrelated output or prevent a valid checkpoint. A shared
-Store/CAS integrity failure stops the Host because it invalidates the common
-persistence boundary.
+## Checkpoint, stop, and recovery behavior
 
-The executive records interpretations, a Strategy decision, and a concise
-Continuation Checkpoint. It does not expose a second synthesis owner or a direct
-Candidate, Admission, or canonical-mutation path.
+A checkpoint preserves current owner heads plus a concise frontier,
+unresolved questions, risks, causal Strategy, next reassessment, and
+invalidation conditions. It is not an epoch receipt or transcript inventory.
 
-The active Mission revision supplies the purpose and execution policy. Fixed
-Host code owns only the RH project bridge identity and polling cadence as
-transport facts. Sol/Ultra is checked when Codex is launched, not attested after
-launch. One explicit Host process may
-continue through checkpointed successor epochs and whatever native
-worker portfolio is useful until semantic stop, operator stop, provider usage
-exhaustion, or fatal failure; no repository token, elapsed-time, epoch-count,
-worker-count, Session/Attempt, compute-time, output-size, Context-size,
-objective-length, tool-count, owner-operation, or App Server request ceiling
-ends the research. Local shell/code computation and provider-hosted web search
-are available inside the private Goal workspace without repository writes or
-inherited service credentials. Public outbound traffic is allowed while
-inbound, private, link-local, and metadata access is denied. Graceful stop waits
-for cancellation/reconciliation; explicit force-stop is an operator choice.
+Ordinary stop requests graceful cancellation, reconciles durable effects, and
+waits for verified exit without a hidden repository deadline. Explicit
+force-stop terminates the exact owned process tree when the operator decides.
 
-## Admission behavior
+Recovery verifies Store identity, schema, writer facts, CAS availability,
+backup/restore provenance, current successor heads, and in-flight Attempt
+state. It may reissue exact current authority but cannot fabricate a
+checkpoint, interpretation, terminal Attempt, admission decision, or
+mathematical result.
 
-Admission preparation seals the Candidate, Evidence, objections, assumptions,
-dependencies, claimed scope, and proposed canonical delta. Reviewer roles are
-separate from the Candidate author. Applicable deterministic or formal checks
-attach Evidence; they do not decide mathematical truth by themselves.
+## Inactive upgrade behavior
 
-Only an independently grounded Admission Decision may authorize the exact
-canonical transaction. The workspace never applies an alternate verdict. A
-failed, rejected, stale, or unapplied case changes nothing canonical.
+The `.6` conversion reads an inactive predecessor and constructs the complete
+schema-9 successor before replacement. It preserves historical rows, CAS
+objects, raw output, backups, receipts, and Git/ADR provenance while retiring
+old aggregate writer/coordinator authority.
 
-A purported complete proof or disproof creates a preservation-first A1 hold
-and fresh-context adversarial review. It does not automatically publish,
-promote, or mutate state.
+Conversion and local tests do not deploy, mutate a remote workspace, enable a
+service, or start research. Deployment, inactive upgrade, canaries, smoke, and
+Mission start remain separate explicit operations.
 
-## Control, recovery, and migration behavior
+## Safety and proof boundary
 
-Research controls change semantic work state. Operator controls cancel or
-contain physical execution. Their identities and audit records remain
-distinct.
+The workspace has no canonical-state, admission, publication, infrastructure,
+or provider-lifecycle authority. Public research egress and hosted search are
+available only through Workstation Control's secretless boundary; protected
+destinations, credentials, repository writes, and inbound access remain
+denied.
 
-Restart reconstructs Mission, Session, Attempt, Evidence, and control state
-from durable records. It never infers success from process exit or silence.
-Every new backup binds the copied database and every CAS object represented by
-a committed Blob row in that SQLite snapshot; the selected Evidence closure
-remains semantic metadata, not the backup inventory boundary. A physical CAS
-file with no committed Blob metadata is a true orphan and is excluded.
-Rebackup may reuse or remove a partial stage only when its directory retains
-the stable operation owner carried through an exact same-scope abandoned lease
-chain, including repeated crashes before recovery begins. Foreign, unowned, or
-mismatched stages fail closed. Restore also binds exact
-source, canonical authority vector, schema/migration history, and
-reconciliation state and remains side-by-side and read-only before explicit
-takeover.
-
-Obsolete parallel data is migrated only when a real retained consumer is
-proved. Otherwise it is deleted with its schema, code, tests, targets,
-artifacts, caches, and generated routing. No fallback selects it.
-
-## Card 11 behavior retained
-
-[Private operational or separate-project material omitted.]
-
-## Current limitation
-
-The lean autonomous source route is under integration and has not yet completed
-a live research epoch. Its source tests can prove bounded execution, material
-delivery, checkpoint continuity, and containment; they cannot prove useful
-mathematics. Role-separated Admission, canonical mutation, and public effect
-remain outside this noncanonical runtime.
+Candidate A1 preserves potential proof/disproof material for later independent
+review. A passing workspace test proves only the named software property. It
+does not establish mathematical truth or RH.

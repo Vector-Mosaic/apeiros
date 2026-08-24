@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import sys
 import tempfile
@@ -17,8 +18,11 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
-from research_core.mission_model import validate_mission_bundle  # noqa: E402
-from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.workspace_paths import (  # noqa: E402
+    WorkspacePaths,
+    attest_current_principal,
+    stable_principal_owner_binding,
+)
 from research_core.workspace_schema import (  # noqa: E402
     APPLICATION_VERSION,
     LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
@@ -34,12 +38,13 @@ from research_core.workspace_schema import (  # noqa: E402
 )
 from research_core.workspace_store import (  # noqa: E402
     AuxiliaryTable,
+    RevisionCommandFamily,
     WorkspaceIntegrityError,
     WorkspaceStore,
     _AUXILIARY_SPECS,
+    _FAMILY_COMMAND_KINDS,
     _ROOT4_AUXILIARY_SPECS,
     _ROOT5_EXECUTION_CONTRACT,
-    _load_current_mission_bundle_snapshot,
     _prepare_auxiliary_write,
     _prepare_continuation_checkpoint_auxiliary,
     _prepare_executive_epoch_event_auxiliary,
@@ -49,7 +54,6 @@ from research_core.workspace_store import (  # noqa: E402
     _verify_historical_schema8_snapshot,
     _workspace_root_digest_for_connection,
 )
-from research_core_test_support import mission_bundle_document  # noqa: E402
 
 
 _LEGACY_MIGRATION_DIGESTS = {
@@ -169,7 +173,7 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
         self.addCleanup(schema9.close)
 
         self.assertEqual(SCHEMA_VERSION, 9)
-        self.assertEqual(self._tables(schema9), REQUIRED_TABLES)
+        self.assertTrue(REQUIRED_TABLES.issubset(self._tables(schema9)))
         self.assertEqual(self._tables(schema9) - self._tables(schema8), _SUCCESSOR_TABLES)
 
         expected_columns = {
@@ -435,7 +439,14 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
         self.assertEqual(_ROOT5_EXECUTION_CONTRACT, "mission_independent_owners.v1")
         self.assertEqual(
             root5_before_snapshot,
-            "3bdf2161d7705e64cb5ee0d051b858642296bda027790bca2bcd1835a5cefa46",
+            "774225226785b150660862f2e6515bf6620221005e51ca19b5a5186dc7371525",
+        )
+        self.assertIn(
+            "quarantine_reason",
+            {
+                str(row["name"])
+                for row in schema9.execute("PRAGMA table_info(blob)")
+            },
         )
         root4_before_snapshot = root(4)
         schema9.execute(
@@ -905,7 +916,8 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
                     checkpoint_id="checkpoint.direct.1",
                 )
 
-    def test_historical_schema8_and_snapshot_bytes_remain_validated(self) -> None:
+
+    def test_historical_schema8_snapshot_schema_remains_validated(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database = Path(temporary) / "schema8.sqlite3"
             connection = _connect_workspace(database)
@@ -920,46 +932,13 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
             finally:
                 connection.close()
 
-        schema9 = self._apply_through(9)
-        self.addCleanup(schema9.close)
-        document = mission_bundle_document()
-        validated = validate_mission_bundle(document)
-        self.assertTrue(validated.ok, validated.failure)
-        assert validated.value is not None
-        bundle_json = canonical_json_bytes(document).decode("utf-8")
-        values = {
-            "project_commit_no": 1,
-            "project_id": "project.rh",
-            "bundle_digest": validated.value.digest_sha256,
-            "bundle_json": bundle_json,
-            "source_kind": "historical",
-            "created_at": "2026-08-23T00:00:00Z",
-        }
-        schema9.execute(
-            "INSERT INTO mission_bundle_snapshot VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (*values.values(), _row_digest("mission_bundle_snapshot", values)),
-        )
-        loaded, loaded_digest = _load_current_mission_bundle_snapshot(
-            schema9,
-            project_id="project.rh",
-        )
-        self.assertEqual(loaded.digest_sha256, loaded_digest)
-        schema9.execute(
-            "UPDATE mission_bundle_snapshot SET source_kind = 'forged'"
-        )
-        with self.assertRaisesRegex(
-            WorkspaceIntegrityError,
-            "Mission snapshot full-row digest mismatch",
-        ):
-            _load_current_mission_bundle_snapshot(schema9, project_id="project.rh")
-
-    def test_fresh_mission_runtime_is_schema9_root5(self) -> None:
-        loaded = load_canonical_snapshot(REPO_ROOT)
+    def test_fresh_direct_mission_workspace_is_schema9_root5(self) -> None:
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
         self.assertTrue(loaded.ok, loaded.failure)
         assert loaded.value is not None
         with tempfile.TemporaryDirectory() as temporary:
             paths = WorkspacePaths.from_root(Path(temporary) / "workspace")
-            store = WorkspaceStore.initialize_mission_runtime(
+            store = WorkspaceStore.initialize_direct_mission_workspace(
                 paths,
                 project_id="project.rh",
                 canonical_snapshot=loaded.value,
@@ -970,7 +949,189 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
                 (metadata["schema_version"], metadata["root_digest_version"]),
                 (9, 5),
             )
+            authority = json.loads(str(metadata["canonical_authority_json"]))
+            self.assertEqual(
+                set(authority),
+                {
+                    "binding_version",
+                    "source_class",
+                    "canonical_state_path",
+                    "canonical_state_sha256",
+                    "source_commit",
+                },
+            )
             self.assertEqual(store.verify_integrity().schema_version, 9)
+            with store.snapshot_connection() as connection:
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM mission_bundle_snapshot"
+                    ).fetchone()[0],
+                    0,
+                )
+            legacy_raw = canonical_json_bytes(
+                {
+                    "source_class": "live_canonical",
+                    "canonical_state_path": authority["canonical_state_path"],
+                    "canonical_state_sha256": authority["canonical_state_sha256"],
+                    "source_commit": None,
+                }
+            )
+            connection = sqlite3.connect(paths.database)
+            try:
+                connection.execute(
+                    "UPDATE workspace_metadata SET canonical_authority_json = ?, "
+                    "canonical_authority_digest = ? WHERE singleton = 1",
+                    (
+                        legacy_raw.decode("utf-8"),
+                        hashlib.sha256(legacy_raw).hexdigest(),
+                    ),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "exact five-key v2 release binding",
+            ):
+                store.verify_integrity()
+
+    def test_direct_genesis_is_one_atomic_revision_one_store_command(self) -> None:
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
+        self.assertTrue(loaded.ok, loaded.failure)
+        assert loaded.value is not None
+        seed = json.loads(
+            (
+                REPO_ROOT
+                / "systems"
+                / "mathematical_research"
+                / "contracts"
+                / "rh_autonomous_mission_seed.v1.json"
+            ).read_text(encoding="utf-8")
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = WorkspacePaths.from_root(Path(temporary) / "workspace")
+            store = WorkspaceStore.initialize_direct_mission_workspace(
+                paths,
+                project_id="project.riemann_hypothesis",
+                canonical_snapshot=loaded.value,
+                actor="test.direct-genesis",
+            )
+            metadata = store.read_metadata()
+            lease = store.claim_writer(
+                owner=stable_principal_owner_binding(attest_current_principal()),
+                creation_basis="test.direct-genesis",
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+            )
+            outcome = store.initialize_direct_mission_genesis(
+                seed,
+                mission_id="mission.example.rh.fixture6",
+                canonical_snapshot=loaded.value,
+                lease=lease,
+                command_id="test.direct-genesis",
+                actor="test.direct-genesis",
+            )
+            self.assertEqual(outcome.project_commit, 1)
+            self.assertEqual(
+                tuple(reference.revision for reference in outcome.changed_heads),
+                (1, 1, 1),
+            )
+            integrity = store.verify_integrity()
+            self.assertEqual(
+                (integrity.current_project_commit, integrity.revision_count),
+                (1, 3),
+            )
+            self.assertFalse(
+                hasattr(WorkspaceStore, "materialize_successor_genesis_frontier")
+            )
+            for retired_name in (
+                "initialize_card11",
+                "issue_card11_store_capability",
+                "claim_card11_writer",
+                "release_card11_writer",
+                "fail_card11_activation",
+                "apply_card11_activation_command",
+                "read_card11_workspace_snapshot",
+            ):
+                self.assertFalse(hasattr(WorkspaceStore, retired_name))
+            self.assertNotIn(
+                "campaign_compatibility",
+                {family.value for family in RevisionCommandFamily},
+            )
+            self.assertNotIn(
+                "card11_activation",
+                {family.value for family in RevisionCommandFamily},
+            )
+            executable_command_kinds = {
+                command_kind
+                for command_kinds in _FAMILY_COMMAND_KINDS.values()
+                for command_kind in command_kinds
+            }
+            self.assertTrue(
+                {
+                    "activate_campaign_observer",
+                    "persist_campaign_observation",
+                    "materialize_successor_genesis_frontier",
+                    "persist_validated_inactive_topology",
+                    "persist_inactive_attempt_result",
+                }.isdisjoint(executable_command_kinds)
+            )
+            with store.snapshot_connection() as connection:
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM mission_bundle_snapshot"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM executive_epoch_event"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    connection.execute("SELECT COUNT(*) FROM writer_epoch").fetchone()[0],
+                    1,
+                )
+                self.assertEqual(
+                    tuple(
+                        row["revision"]
+                        for table in (
+                            "mission_revision",
+                            "branch_revision",
+                            "strategy_revision",
+                        )
+                        for row in connection.execute(
+                            f"SELECT revision FROM {table}"
+                        )
+                    ),
+                    (1, 1, 1),
+                )
+
+            replay = store.initialize_direct_mission_genesis(
+                seed,
+                mission_id="mission.example.rh.fixture6",
+                canonical_snapshot=loaded.value,
+                lease=lease,
+                command_id="test.direct-genesis",
+                actor="test.direct-genesis",
+            )
+            self.assertEqual(replay.project_commit, 1)
+            malformed = json.loads(json.dumps(seed))
+            malformed["strategy"]["mission_id"] = "mission.other"
+            with self.assertRaises(ValueError):
+                store.initialize_direct_mission_genesis(
+                    malformed,
+                    mission_id="mission.example.rh.fixture6",
+                    canonical_snapshot=loaded.value,
+                    lease=lease,
+                    command_id="test.direct-genesis.malformed",
+                    actor="test.direct-genesis",
+                )
+            self.assertEqual(store.read_metadata()["current_project_commit"], 1)
 
     def test_generic_offline_writer_rejects_schema9(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

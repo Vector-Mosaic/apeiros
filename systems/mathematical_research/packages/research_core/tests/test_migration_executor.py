@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,14 +23,18 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(candidate))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
-from research_core.evidence_store import (  # noqa: E402
-    ClosureMember,
-    ClosureReference,
-    EvidenceCAS,
-    EvidenceItemRevision,
-    build_closure_manifest,
+from research_core.candidate_revision import (  # noqa: E402
+    candidate_a1_requirement,
+    candidate_schema_digest,
 )
+from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
+from research_core.mission_executive import (  # noqa: E402
+    OwnerRevisionRef,
+    prepare_direct_executive_epoch_authorized_event,
+    prepare_direct_executive_epoch_bound_event,
+    reissue_direct_executive_epoch_authority,
+)
 from research_core.migration_executor import (  # noqa: E402
     MigrationExecutionError,
     _inspect_database,
@@ -48,6 +51,7 @@ from research_core.workspace_recovery import (  # noqa: E402
     OfflineMigrationPlan,
     RecoveryError,
     RecoveryLifecycle,
+    _load_persisted_backup_evidence,
     _protect_closed_tree,
     _remove_tree,
     create_bound_backup,
@@ -57,9 +61,11 @@ from research_core.workspace_recovery import (  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_schema import (  # noqa: E402
     APPLICATION_VERSION,
+    IdentityKind,
     LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
     REQUIRED_TABLES,
     SCHEMA_VERSION,
+    TypedWorkspaceId,
     WorkspaceSchemaError,
     _MigrationCapability,
     _OfflineMigrationExecution,
@@ -74,13 +80,8 @@ from research_core.workspace_schema import (  # noqa: E402
     schema_object_digest,
 )
 from research_core.workspace_store import (  # noqa: E402
-    AuxiliaryTable,
-    AuxiliaryWrite,
-    EvidenceHeadAdvance,
-    RevisionCommandFamily,
     WorkspaceIntegrityError,
     WorkspaceStore,
-    _issue_revision_command_authority,
     _validated_schema_v7_root_transition,
     _validated_schema_v8_root_refresh,
     _workspace_root_digest_for_connection,
@@ -91,6 +92,65 @@ from research_core_test_support import resolve_verified_test_source_commit  # no
 
 def digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
+
+
+def _direct_genesis_fixture(
+    *,
+    project_id: str,
+    mission_id: str,
+    branch_id: str,
+    strategy_id: str,
+) -> dict[str, object]:
+    seed = json.loads(
+        (
+            REPO_ROOT
+            / "systems"
+            / "mathematical_research"
+            / "contracts"
+            / "rh_autonomous_mission_seed.v1.json"
+        ).read_text(encoding="utf-8")
+    )
+    seed["project_id"] = project_id
+    seed["authority"]["project_id"] = project_id
+    mission = seed["mission"]
+    mission["project_id"] = project_id
+    mission["mission_id"] = mission_id
+    mission["strategy_ids"] = [strategy_id]
+    branch = seed["opening_branch"]
+    branch["project_id"] = project_id
+    branch["mission_id"] = mission_id
+    branch["branch_id"] = branch_id
+    strategy = seed["strategy"]
+    strategy["project_id"] = project_id
+    strategy["mission_id"] = mission_id
+    strategy["strategy_id"] = strategy_id
+    branch_digest = digest(canonical_json_bytes(branch))
+
+    def rebind_references(value: object) -> None:
+        if isinstance(value, dict):
+            if set(value) == {
+                "kind",
+                "identity",
+                "revision",
+                "payload_sha256",
+            }:
+                value.update(
+                    {
+                        "kind": "branch",
+                        "identity": branch_id,
+                        "revision": 1,
+                        "payload_sha256": branch_digest,
+                    }
+                )
+                return
+            for child in value.values():
+                rebind_references(child)
+        elif isinstance(value, list):
+            for child in value:
+                rebind_references(child)
+
+    rebind_references(strategy)
+    return seed
 
 
 _CRASH_WORKER_ENV = "RESEARCH_CORE_MIGRATION_CRASH_WORKER"
@@ -722,7 +782,7 @@ class SchemaV7MigrationTests(unittest.TestCase):
                 "AND name NOT LIKE 'sqlite_%'"
             )
         }
-        self.assertEqual(tables, REQUIRED_TABLES)
+        self.assertTrue(REQUIRED_TABLES.issubset(tables))
         self.assertEqual(schema_object_digest(connection), expected_schema_object_digest())
         transition_columns = {
             str(row[1])
@@ -2205,272 +2265,155 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         self.snapshot = loaded.value
         assert self.snapshot is not None
         self.authority = self.snapshot.authority_vector.to_mapping()
-        self.store = WorkspaceStore.initialize(
+        self.store = WorkspaceStore.initialize_direct_mission_workspace(
             self.paths,
             project_id="riemann_hypothesis",
-            canonical_authority=self.authority,
+            canonical_snapshot=self.snapshot,
             actor="test.migration.fixture",
         )
         self.paths = self.store.paths
         self.cas = EvidenceCAS(self.paths)
 
     def _create_current_backup(self):
-        installed = self.cas.ingest_bytes(
-            b"migration fixture Evidence",
-            original_name="migration-evidence.txt",
-            media_type="text/plain",
-            encoding="utf-8",
-        ).record
-        blob = replace(installed, availability_state="verified_available")
-        evidence = EvidenceItemRevision(
-            evidence_id="evidence.migration",
-            revision=1,
-            subtype="derivation",
-            subject={"candidate_id": "candidate.migration"},
-            exact_scope="offline migration fixture",
-            rigor="exact_symbolic",
-            limitations=("fixture only",),
-            non_inferences=("does not establish RH",),
-            security_classification="internal",
-            retention="retain",
-            blob_roles=(("primary", blob.sha256),),
-            availability_state="verified_available",
-        )
-        evidence_digest = digest(canonical_json_bytes(evidence.to_payload()))
-        provenance = {
-            "provenance_id": "provenance.migration",
-            "evidence_id": evidence.evidence_id,
-            "evidence_revision": evidence.revision,
-            "origin": {"source": "fixture"},
-            "activity": {"kind": "seal"},
-            "agent": {"id": "agent"},
-            "tool": {"id": "unittest"},
-            "input": {"digest": blob.sha256},
-            "transformation": {"kind": "none"},
-            "custody": {"state": "sealed"},
-        }
-        independence = {
-            "disclosure_id": "independence.migration",
-            "evidence_id": evidence.evidence_id,
-            "evidence_revision": evidence.revision,
-            "model": {"model": "fixture"},
-            "exposure": {"context": "minimal"},
-            "method": {"method": "test"},
-            "sources": [],
-            "implementation": {"shared": False},
-            "environment": {"kind": "temporary"},
-            "correlation": {"known": []},
-        }
-        members = (
-            ClosureMember(
-                "candidate",
-                "candidate.migration",
-                1,
-                digest(b"candidate.migration"),
-                references=(
-                    ClosureReference("evidence", "evidence", evidence.evidence_id, 1),
-                    ClosureReference(
-                        "dependency", "dependency", "dependency.migration", 1
-                    ),
-                ),
-            ),
-            ClosureMember(
-                "evidence",
-                evidence.evidence_id,
-                1,
-                evidence_digest,
-                references=(
-                    ClosureReference("blob", "blob", blob.sha256),
-                    ClosureReference(
-                        "provenance", "provenance", "provenance.migration", 1
-                    ),
-                    ClosureReference(
-                        "independence_disclosure",
-                        "independence_disclosure",
-                        "independence.migration",
-                        1,
-                    ),
-                ),
-            ),
-            ClosureMember(
-                "provenance",
-                "provenance.migration",
-                1,
-                digest(canonical_json_bytes(provenance)),
-            ),
-            ClosureMember(
-                "independence_disclosure",
-                "independence.migration",
-                1,
-                digest(canonical_json_bytes(independence)),
-            ),
-            ClosureMember(
-                "dependency",
-                "dependency.migration",
-                1,
-                digest(b"dependency.migration"),
-            ),
-            ClosureMember("blob", blob.sha256, None, blob.sha256),
-        )
-        closure = build_closure_manifest(
-            closure_id="closure.migration",
-            root=ClosureReference("candidate", "candidate", "candidate.migration", 1),
-            members=members,
-            blobs={blob.sha256: blob},
-            cas=self.cas,
-            canonical_pre_state=self.authority,
-        )
+        project_id = self.store.project_id
+        mission_id = "mission.migration"
+        epoch_id = "epoch.migration.fixture"
         metadata = self.store.read_metadata()
+        authority_digest = str(metadata["canonical_authority_digest"])
         lease = self.store.claim_writer(
             owner="migration-fixture-writer",
-            creation_basis="persist migration fixture",
+            creation_basis="persist direct migration fixture",
             expected_project_commit=int(metadata["current_project_commit"]),
             expected_root_digest=str(metadata["current_root_digest"]),
-            expected_canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
-            ),
+            expected_canonical_authority_digest=authority_digest,
         )
-        metadata = self.store.read_metadata()
-        envelope = {
-            "command_id": "command.commit-migration-evidence",
-            "actor": "migration-fixture-writer",
-            "command_kind": "commit_verified_evidence_bundle",
-            "request": {"closure_id": closure.closure_id},
-            "writes": (),
-            "auxiliary_writes": (
-                AuxiliaryWrite(
-                    AuxiliaryTable.BLOB,
-                    {
-                        "sha256": blob.sha256,
-                        "byte_length": blob.length,
-                        "media_type": blob.media_type,
-                        "encoding": blob.encoding,
-                        "integrity_state": "verified",
-                        "availability_state": "verified_available",
-                        "logical_cas_path": blob.logical_path,
-                        "first_verified_at": blob.first_verified_at,
-                        "last_verified_at": blob.last_verified_at,
-                        "quarantine_state": "clear",
-                    },
-                ),
-                AuxiliaryWrite(
-                    AuxiliaryTable.EVIDENCE_ITEM_REVISION,
-                    {
-                        "evidence_id": evidence.evidence_id,
-                        "revision": evidence.revision,
-                        "subtype": evidence.subtype,
-                        "subject_json": dict(evidence.subject),
-                        "exact_scope_json": {"scope": evidence.exact_scope},
-                        "rigor": evidence.rigor,
-                        "limitations_json": list(evidence.limitations),
-                        "non_inferences_json": list(evidence.non_inferences),
-                        "security_json": {
-                            "classification": evidence.security_classification
-                        },
-                        "retention_json": {"policy": evidence.retention},
-                        "availability_state": "verified_available",
-                        "payload_digest": evidence_digest,
-                    },
-                ),
-                AuxiliaryWrite(
-                    AuxiliaryTable.EVIDENCE_BLOB,
-                    {
-                        "evidence_id": evidence.evidence_id,
-                        "evidence_revision": evidence.revision,
-                        "ordinal": 0,
-                        "role": "primary",
-                        "blob_sha256": blob.sha256,
-                    },
-                ),
-                AuxiliaryWrite(
-                    AuxiliaryTable.PROVENANCE_EVENT,
-                    {
-                        "provenance_id": provenance["provenance_id"],
-                        "evidence_id": evidence.evidence_id,
-                        "evidence_revision": evidence.revision,
-                        "origin_json": provenance["origin"],
-                        "activity_json": provenance["activity"],
-                        "agent_json": provenance["agent"],
-                        "tool_json": provenance["tool"],
-                        "input_json": provenance["input"],
-                        "transformation_json": provenance["transformation"],
-                        "custody_json": provenance["custody"],
-                    },
-                ),
-                AuxiliaryWrite(
-                    AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
-                    {
-                        "disclosure_id": independence["disclosure_id"],
-                        "evidence_id": evidence.evidence_id,
-                        "evidence_revision": evidence.revision,
-                        "model_json": independence["model"],
-                        "exposure_json": independence["exposure"],
-                        "method_json": independence["method"],
-                        "sources_json": independence["sources"],
-                        "implementation_json": independence["implementation"],
-                        "environment_json": independence["environment"],
-                        "correlation_json": independence["correlation"],
-                    },
-                ),
-                AuxiliaryWrite(
-                    AuxiliaryTable.EVIDENCE_RELATION,
-                    {
-                        "relation_id": "relation.migration.legacy-review",
-                        "source_evidence_id": evidence.evidence_id,
-                        "source_revision": evidence.revision,
-                        "target_evidence_id": evidence.evidence_id,
-                        "target_revision": evidence.revision,
-                        "relation_kind": "review",
-                        "scope_json": {"scope": "existing v2 relation"},
-                    },
-                ),
-                AuxiliaryWrite(
-                    AuxiliaryTable.CLOSURE_MANIFEST,
-                    {
-                        "closure_id": closure.closure_id,
-                        "root_kind": closure.root.target_kind,
-                        "root_digest": closure.manifest_sha256,
-                        "members_json": [
-                            member.to_payload() for member in closure.members
-                        ],
-                        "contract_json": closure.to_payload(),
-                    },
-                ),
+        self.store.initialize_direct_mission_genesis(
+            _direct_genesis_fixture(
+                project_id=project_id,
+                mission_id=mission_id,
+                branch_id="branch.migration",
+                strategy_id="strategy.migration",
             ),
-            "evidence_head_advances": (
-                EvidenceHeadAdvance(
-                    evidence.evidence_id,
-                    evidence.revision,
-                    evidence_digest,
-                ),
-            ),
-            "result": {"accepted": True, "canonical_effect": "none"},
-            "authorization": {"scope": "disposable-root"},
-            "expected_project_commit": int(metadata["current_project_commit"]),
-            "expected_root_digest": str(metadata["current_root_digest"]),
-            "expected_canonical_authority_digest": str(
-                metadata["canonical_authority_digest"]
-            ),
-        }
-        authority = _issue_revision_command_authority(
-            family=RevisionCommandFamily.EVIDENCE,
-            source=closure,
-            project_id=self.store.project_id,
-            root_identity=self.paths.root_identity,
-            **envelope,
-        )
-        self.store.apply_revision_command(
+            mission_id=mission_id,
+            canonical_snapshot=self.snapshot,
             lease=lease,
-            command_authority=authority,
-            **envelope,
+            command_id="migration.direct-genesis",
+            actor="test.migration.fixture",
         )
-        metadata = self.store.read_metadata()
+        mission = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, mission_id)
+        )
+        self.assertIsNotNone(mission)
+        assert mission is not None
+        authorized = prepare_direct_executive_epoch_authorized_event(
+            executive_epoch_id=epoch_id,
+            mission_root=OwnerRevisionRef(
+                "mission",
+                mission_id,
+                mission.reference.revision,
+                mission.payload_digest,
+            ),
+            predecessor_checkpoint=None,
+        )
+        self.store.authorize_executive_epoch(
+            mission_id=mission_id,
+            executive_epoch_id=epoch_id,
+            event=authorized,
+            lease=lease,
+            command_id="migration.epoch.authorize",
+            actor="test.migration.fixture",
+            expected_canonical_authority_digest=authority_digest,
+        )
+        bound = prepare_direct_executive_epoch_bound_event(
+            executive_epoch_id=epoch_id,
+            mission_id=mission_id,
+            goal_thread_id="thread:migration-fixture",
+            workspace_root=str(self.paths.root),
+        )
+        self.store.bind_executive_epoch(
+            mission_id=mission_id,
+            executive_epoch_id=epoch_id,
+            event=bound,
+            expected_event_ordinal=1,
+            expected_event_digest=authorized.digest_sha256,
+            lease=lease,
+            command_id="migration.epoch.bind",
+            actor="test.migration.fixture",
+            expected_canonical_authority_digest=authority_digest,
+        )
+        events = self.store.read_active_executive_epoch(mission_id)
+        self.assertIsNotNone(events)
+        assert events is not None
+        authority = reissue_direct_executive_epoch_authority(
+            event_readbacks=events,
+            project_id=project_id,
+            root_identity=self.paths.root_identity,
+            canonical_authority_digest=authority_digest,
+        )
+        candidate_id = "candidate.migration"
+        candidate = {
+            "schema_version": 2,
+            "kind": "candidate_revision",
+            "contract_schema_sha256": candidate_schema_digest(REPO_ROOT),
+            "candidate_id": candidate_id,
+            "mission_id": mission_id,
+            "proposal_kind": "mathematical_statement",
+            "exact_statement": (
+                "This Candidate proves the Riemann Hypothesis and supplies a "
+                "complete unconditional proof."
+            ),
+            "scope_and_reach": "complete unconditional proof of RH",
+            "standing": {
+                "status": "open",
+                "basis": "migration fixture preserving one exact A1 closure",
+            },
+            "provenance": {
+                "kind": "native_executive_epoch",
+                "executive_epoch_id": epoch_id,
+                "executive_epoch_authority_sha256": authority.authority_sha256,
+            },
+            "authority_class": "candidate_only",
+            "canonical_effect": "none",
+        }
+        requirement = candidate_a1_requirement(candidate)
+        self.assertIsNotNone(requirement)
+        self.store.commit_candidate_revision(
+            executive_epoch_id=epoch_id,
+            mission_id=mission_id,
+            candidate_id=candidate_id,
+            payload=candidate,
+            expected_head_revision=None,
+            expected_head_payload_digest=None,
+            a1_requirement=requirement,
+            lease=lease,
+            command_id="migration.candidate.a1",
+            actor="test.migration.fixture",
+            expected_canonical_authority_digest=authority_digest,
+        )
+        stored = self.store.read_candidate_revision(
+            mission_id=mission_id,
+            candidate_id=candidate_id,
+        )
+        binding = self.store.read_candidate_a1_binding(
+            candidate_id=candidate_id,
+            candidate_revision=int(stored["revision"]),
+            candidate_digest=str(stored["payload_digest"]),
+        )
+        closure = self.store.load_verified_closure_bundle(
+            cas=self.cas,
+            closure_id=binding.closure_id,
+        )
+        self._legacy_relation_evidence = (
+            binding.evidence_id,
+            binding.evidence_revision,
+        )
+        post = self.store.read_metadata()
         self.store.release_writer(
             lease,
-            expected_project_commit=int(metadata["current_project_commit"]),
-            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_project_commit=int(post["current_project_commit"]),
+            expected_root_digest=str(post["current_root_digest"]),
             expected_canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
+                post["canonical_authority_digest"]
             ),
         )
         return create_bound_backup(
@@ -2478,7 +2421,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             cas=self.cas,
             backup_id="migration-source-current",
             authority_repo_root=REPO_ROOT,
-            closure_id=closure.closure_id,
+            closure_id=closure.manifest.closure_id,
         )
 
     def _downgrade_current_backup(self, target_schema_version: int):
@@ -2523,6 +2466,23 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 for statement in _iter_statements(load_migrations()[0].sql)
                 if statement.startswith("CREATE TABLE workspace_metadata ")
             )
+            evidence_id, evidence_revision = self._legacy_relation_evidence
+            connection.execute(
+                "INSERT INTO evidence_relation (relation_id, source_evidence_id, "
+                "source_revision, target_evidence_id, target_revision, relation_kind, "
+                "scope_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "relation.migration.legacy-review",
+                    evidence_id,
+                    evidence_revision,
+                    evidence_id,
+                    evidence_revision,
+                    "review",
+                    canonical_json_bytes({"scope": "existing v2 relation"}).decode(
+                        "utf-8"
+                    ),
+                ),
+            )
             relation_rows = tuple(
                 dict(row)
                 for row in connection.execute(
@@ -2535,6 +2495,29 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 statement
                 for statement in _iter_statements(load_migrations()[0].sql)
                 if statement.startswith("CREATE TABLE evidence_relation ")
+            )
+            blob_columns = (
+                "sha256",
+                "byte_length",
+                "media_type",
+                "encoding",
+                "integrity_state",
+                "availability_state",
+                "logical_cas_path",
+                "first_verified_at",
+                "last_verified_at",
+                "quarantine_state",
+            )
+            blob_rows = tuple(
+                tuple(row[column] for column in blob_columns)
+                for row in connection.execute(
+                    "SELECT " + ", ".join(blob_columns) + " FROM blob ORDER BY sha256"
+                )
+            )
+            blob_ddl = next(
+                statement
+                for statement in _iter_statements(load_migrations()[0].sql)
+                if statement.startswith("CREATE TABLE blob ")
             )
             transition_rows = tuple(
                 dict(row)
@@ -2594,6 +2577,16 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 )
             }
             connection.execute("BEGIN EXCLUSIVE")
+            connection.execute("DROP TABLE blob")
+            connection.execute(blob_ddl)
+            connection.executemany(
+                "INSERT INTO blob ("
+                + ", ".join(blob_columns)
+                + ") VALUES ("
+                + ", ".join("?" for _ in blob_columns)
+                + ")",
+                blob_rows,
+            )
             for table_name in (
                 "continuation_checkpoint",
                 "executive_epoch_event",
@@ -2736,6 +2729,8 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         history = payload["store"]["migration_history"][:target_schema_version]
         payload["store"]["application_version"] = "research-workspace-inactive-v1"
         payload["store"]["schema_version"] = target_schema_version
+        payload["store"]["operating_mode"] = "inactive_foundation"
+        payload["store"]["root_digest_version"] = 1
         payload["store"]["migration_history"] = history
         payload["store"]["migration_history_sha256"] = digest(
             canonical_json_bytes(history)
@@ -2767,6 +2762,14 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         payload["store"]["integrity_report_sha256"] = digest(
             canonical_json_bytes(integrity_payload)
         )
+
+        persisted_evidence = _load_persisted_backup_evidence(
+            database,
+            closure_id=backup.manifest.closure.closure_id,
+            cas=EvidenceCAS(WorkspacePaths.from_root(backup.path)),
+            cas_inventory_contract=str(payload["cas_inventory_contract"]),
+        )
+        payload["evidence_metadata_sha256"] = persisted_evidence.metadata_sha256
 
         sqlite_raw = database.read_bytes()
         payload["sqlite_sha256"] = digest(sqlite_raw)

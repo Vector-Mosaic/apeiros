@@ -7,9 +7,9 @@ import argparse
 import json
 import os
 import re
+import signal
 import sqlite3
 import sys
-import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -18,8 +18,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = (
     REPO_ROOT / "systems" / "mathematical_research" / "packages" / "research_core"
 )
-if str(PACKAGE_ROOT) not in sys.path:
-    sys.path.insert(0, str(PACKAGE_ROOT))
+WORKSTATION_PACKAGES_ROOT = REPO_ROOT / "systems" / "workstation_control" / "packages"
+for package_root in (PACKAGE_ROOT, WORKSTATION_PACKAGES_ROOT):
+    if str(package_root) not in sys.path:
+        sys.path.insert(0, str(package_root))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.json_support import (  # noqa: E402
@@ -40,15 +42,23 @@ from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
     MissionInterfaceError,
 )
-from research_core.mission_model import validate_mission_bundle  # noqa: E402
+from research_core.mission_attempt_runtime import (  # noqa: E402
+    FormalAttemptBridgeError,
+    FormalAttemptControl,
+    FormalAttemptRuntimeFacts,
+    build_formal_attempt_adapter,
+    execute_formal_attempt_operation,
+)
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.validator import _schema_violations  # noqa: E402
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
     StaleCommandError,
     WorkspaceIntegrityError,  # noqa: F401 - exported through this loaded tool module in tests
+    WorkspaceStore,
     WorkspaceStoreError,
 )
+from research_attempt_adapter import ResearchAttemptAdapterError  # noqa: E402
 
 
 TOOL_ID = "tool.mathematical_research.rh_mission"
@@ -65,6 +75,7 @@ MISSION_SEED_RELATIVE_PATH = Path(
     "systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json"
 )
 _FULL_GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 _CLI_PROJECTION = deep_thaw(project_cli_operations())
 _CLI_ITEMS_BY_VERB = {
@@ -91,6 +102,14 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "execute_semantic_operation": {
         "owner_method": "execute_semantic_operation",
         "payload_keys": {"request", "binding"},
+        "binding_keys": {
+            "rootThreadId",
+            "executiveEpochId",
+        },
+    },
+    "execute_formal_attempt": {
+        "owner_method": "formal_attempt_runtime",
+        "payload_keys": {"request", "binding", "runtime"},
         "binding_keys": {
             "rootThreadId",
             "executiveEpochId",
@@ -124,9 +143,21 @@ _HOST_BRIDGE_OUTER_BINDING_KEYS = {
     "project_id",
     "mission_id",
 }
-_SQLITE_BUSY_RETRY_CADENCE_SECONDS = 0.05
-
-
+_FORMAL_ATTEMPT_REQUEST_KEYS = {
+    "selected_bet_sha256",
+    "correction_basis",
+}
+_FORMAL_ATTEMPT_RUNTIME_KEYS = {
+    "release_root",
+    "release_commit",
+    "state_root",
+    "codex_executable",
+    "codex_home",
+    "outer_containment_id",
+    "trusted_mcp_server_ids",
+    "trusted_app_ids",
+    "polling_cadence_seconds",
+}
 def _usage_contract() -> dict[str, Any]:
     return {
         "schema_version": "tool_usage.v1",
@@ -539,7 +570,7 @@ def _run_owner_genesis(
     if _read_owner_release_commit() != source_commit:
         raise ValueError("owner genesis source commit differs from the installed release")
 
-    canonical = load_canonical_snapshot(REPO_ROOT)
+    canonical = load_canonical_snapshot(REPO_ROOT, source_commit=source_commit)
     if not canonical.ok or canonical.value is None:
         message = canonical.failure.message if canonical.failure is not None else "unknown failure"
         raise ValueError(f"canonical RH state could not be loaded: {message}")
@@ -553,36 +584,14 @@ def _run_owner_genesis(
         seed = loads_strict_json_object(seed_raw)
     except (TypeError, ValueError, UnicodeError) as exc:
         raise ValueError(f"owner Mission seed is not strict UTF-8 JSON: {exc}") from exc
-    validated = validate_mission_bundle(seed)
-    if not validated.ok or validated.value is None:
-        message = validated.failure.message if validated.failure is not None else "unknown failure"
-        raise ValueError(f"owner Mission bundle is invalid: {message}")
-    mission_bundle = validated.value
-    if mission_bundle.document["project_id"] != project_id:
-        raise ValueError("owner Mission bundle project differs from the selector")
-    missions = [
-        item for item in mission_bundle.document["missions"] if item["mission_id"] == mission_id
-    ]
-    if len(missions) != 1:
-        raise ValueError("owner Mission bundle does not contain the selected Mission exactly once")
-    authority_sources = [
-        item["authority_source_ref"]
-        for item in mission_bundle.document["authorizations"]
-        if item["mode"] == "owner_root"
-    ]
-    if (
-        len(authority_sources) != 1
-        or not isinstance(authority_sources[0], str)
-        or not authority_sources[0]
-    ):
-        raise ValueError("owner Mission bundle has no unique owner authority source")
-    current_strategies = [
-        item
-        for item in mission_bundle.document["strategies"]
-        if item["mission_id"] == mission_id and item["is_current"] is True
-    ]
-    if len(current_strategies) != 1:
-        raise ValueError("owner Mission bundle does not contain one current Strategy")
+    try:
+        genesis_seed = WorkspaceStore.validate_direct_mission_genesis_seed(
+            seed,
+            project_id=project_id,
+            mission_id=mission_id,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"owner direct Mission seed is invalid: {exc}") from exc
 
     owner_command_id = f"owner-genesis:{source_commit}:{mission_id}"
     interface = MissionInterface.initialize_from_owner(
@@ -590,8 +599,7 @@ def _run_owner_genesis(
         project_id=project_id,
         mission_id=mission_id,
         canonical_snapshot=snapshot,
-        mission_bundle=mission_bundle,
-        authority_source_ref=authority_sources[0],
+        genesis_seed=genesis_seed,
         owner_command_id=owner_command_id,
     )
     return {
@@ -625,7 +633,7 @@ def _validate_host_binding(
             f"{action} does not accept a nested causal binding.",
         )
     value = _require_closed_mapping(binding, keys, location=f"payload.{action}.binding")
-    if action == "execute_semantic_operation":
+    if action in {"execute_semantic_operation", "execute_formal_attempt"}:
         for key in ("rootThreadId", "executiveEpochId"):
             _require_host_text(value[key], location=f"payload.binding.{key}")
     elif action == "capture_native_material_observation":
@@ -787,6 +795,86 @@ def _validate_preview_result(
     return normalized
 
 
+def _validate_formal_attempt_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    request = _require_closed_mapping(
+        payload["request"],
+        _FORMAL_ATTEMPT_REQUEST_KEYS,
+        location="payload.request",
+    )
+    selected_bet_sha256 = _require_host_text(
+        request["selected_bet_sha256"],
+        location="payload.request.selected_bet_sha256",
+    )
+    if _SHA256.fullmatch(selected_bet_sha256) is None:
+        raise MissionInterfaceError(
+            "mission_host_bridge_request_invalid",
+            "payload.request.selected_bet_sha256 must be one lowercase SHA-256 digest.",
+        )
+    correction_basis = request["correction_basis"]
+    if correction_basis is not None:
+        correction_basis = _require_host_text(
+            correction_basis,
+            location="payload.request.correction_basis",
+        )
+
+    runtime = _require_closed_mapping(
+        payload["runtime"],
+        _FORMAL_ATTEMPT_RUNTIME_KEYS,
+        location="payload.runtime",
+    )
+    for key in (
+        "release_root",
+        "state_root",
+        "codex_executable",
+        "codex_home",
+        "outer_containment_id",
+    ):
+        _require_host_text(runtime[key], location=f"payload.runtime.{key}")
+    release_commit = _require_host_text(
+        runtime["release_commit"],
+        location="payload.runtime.release_commit",
+    )
+    if _FULL_GIT_COMMIT.fullmatch(release_commit) is None:
+        raise MissionInterfaceError(
+            "mission_host_bridge_request_invalid",
+            "payload.runtime.release_commit must be one exact lowercase Git commit.",
+        )
+    for key in ("trusted_mcp_server_ids", "trusted_app_ids"):
+        values = runtime[key]
+        if not isinstance(values, list):
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                f"payload.runtime.{key} must be an exact JSON array.",
+            )
+        normalized = [
+            _require_host_text(item, location=f"payload.runtime.{key}[{index}]")
+            for index, item in enumerate(values)
+        ]
+        if len(normalized) != len(set(normalized)):
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                f"payload.runtime.{key} contains a duplicate trusted connector.",
+            )
+    cadence = runtime["polling_cadence_seconds"]
+    if (
+        isinstance(cadence, bool)
+        or not isinstance(cadence, (int, float))
+        or cadence <= 0
+    ):
+        raise MissionInterfaceError(
+            "mission_host_bridge_request_invalid",
+            "payload.runtime.polling_cadence_seconds must be a positive transport cadence.",
+        )
+    return {
+        "request": {
+            "selected_bet_sha256": selected_bet_sha256,
+            "correction_basis": correction_basis,
+        },
+        "binding": deep_thaw(payload["binding"]),
+        "runtime": deep_thaw(runtime),
+    }
+
+
 def _parse_host_bridge_request(
     value: Mapping[str, Any],
     *,
@@ -858,6 +946,10 @@ def _parse_host_bridge_request(
         )
         payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
         payload["binding"] = deep_thaw(causal)
+    elif action == "execute_formal_attempt":
+        causal = _validate_host_binding(payload["binding"], action=action)
+        payload["binding"] = deep_thaw(causal)
+        payload = _validate_formal_attempt_payload(payload)
     elif action == "capture_native_material_observation":
         causal = _validate_host_binding(
             payload["binding"], action=action
@@ -892,15 +984,7 @@ def _dispatch_host_bridge_attempt(
     """Run one complete owner operation against a freshly opened facade."""
 
     attempt_payload = deep_thaw(payload)
-    method_name = str(_HOST_BRIDGE_ACTIONS[action]["owner_method"])
     interface = MissionInterface.open(workspace_root, project_id, mission_id)
-    method = getattr(interface, method_name, None)
-    if not callable(method):
-        raise MissionInterfaceError(
-            "mission_operation_unavailable",
-            f"MissionInterface.{method_name} is unavailable.",
-            missing_owner_primitives=(method_name,),
-        )
     binding = attempt_payload.get("binding")
     if isinstance(binding, Mapping) and action != "capture_native_material_observation":
         _validate_current_epoch_causality(
@@ -919,6 +1003,75 @@ def _dispatch_host_bridge_attempt(
     }:
         _validate_current_epoch_causality(
             interface, action=action, binding=attempt_payload
+        )
+    if action == "execute_formal_attempt":
+        assert isinstance(binding, Mapping)
+        authority = interface._direct_epoch_authority(  # noqa: SLF001
+            str(binding["executiveEpochId"])
+        )
+        if authority is None:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "Formal execution requires the exact active direct Executive Epoch.",
+            )
+        runtime_payload = attempt_payload["runtime"]
+        runtime = FormalAttemptRuntimeFacts(
+            release_root=Path(runtime_payload["release_root"]),
+            release_commit=str(runtime_payload["release_commit"]),
+            state_root=Path(runtime_payload["state_root"]),
+            codex_executable=Path(runtime_payload["codex_executable"]),
+            codex_home=Path(runtime_payload["codex_home"]),
+            outer_containment_id=str(runtime_payload["outer_containment_id"]),
+            trusted_mcp_server_ids=tuple(runtime_payload["trusted_mcp_server_ids"]),
+            trusted_app_ids=tuple(runtime_payload["trusted_app_ids"]),
+            polling_cadence_seconds=float(
+                runtime_payload["polling_cadence_seconds"]
+            ),
+        )
+        adapter = build_formal_attempt_adapter(cas=interface._cas, runtime=runtime)  # noqa: SLF001
+        control = FormalAttemptControl()
+        previous_handlers: dict[int, Any] = {}
+
+        def handle_control(signum: int, _frame: Any) -> None:
+            if signum == getattr(signal, "SIGUSR2", None):
+                control.request_force_stop()
+            else:
+                control.request_cancel()
+
+        control_signals = [signal.SIGINT, signal.SIGTERM]
+        explicit_force_signal = getattr(signal, "SIGUSR2", None)
+        if explicit_force_signal is not None:
+            control_signals.append(explicit_force_signal)
+        try:
+            for signum in control_signals:
+                previous_handlers[int(signum)] = signal.getsignal(signum)
+                signal.signal(signum, handle_control)
+            request = attempt_payload["request"]
+            result = execute_formal_attempt_operation(
+                interface._store,  # noqa: SLF001
+                cas=interface._cas,  # noqa: SLF001
+                authority=authority,
+                adapter=adapter,
+                runtime=runtime,
+                selected_bet_sha256=str(request["selected_bet_sha256"]),
+                correction_basis=request["correction_basis"],
+                lease=interface._writer_lease(),  # noqa: SLF001
+                control=control,
+            )
+        except (FormalAttemptBridgeError, ResearchAttemptAdapterError) as exc:
+            raise MissionInterfaceError(exc.code, str(exc)) from exc
+        finally:
+            for signum, handler in previous_handlers.items():
+                signal.signal(signum, handler)
+        return result.to_payload()
+
+    method_name = str(_HOST_BRIDGE_ACTIONS[action]["owner_method"])
+    method = getattr(interface, method_name, None)
+    if not callable(method):
+        raise MissionInterfaceError(
+            "mission_operation_unavailable",
+            f"MissionInterface.{method_name} is unavailable.",
+            missing_owner_primitives=(method_name,),
         )
     if action == "execute_semantic_operation":
         result = method(
@@ -951,12 +1104,6 @@ def _dispatch_host_bridge_attempt(
     return deep_thaw(result)
 
 
-def _wait_before_sqlite_busy_replay() -> None:
-    """Yield between complete owner-operation attempts; cancellation stays external."""
-
-    time.sleep(_SQLITE_BUSY_RETRY_CADENCE_SECONDS)
-
-
 def _run_host_bridge(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
@@ -966,23 +1113,24 @@ def _run_host_bridge(
     action, payload = _parse_host_bridge_request(
         raw, project_id=project_id, mission_id=mission_id
     )
-    while True:
-        try:
-            return _dispatch_host_bridge_attempt(
-                workspace_root=workspace_root,
-                project_id=project_id,
-                mission_id=mission_id,
-                action=action,
-                payload=payload,
-            )
-        except sqlite3.OperationalError as exc:
-            error_code = getattr(exc, "sqlite_errorcode", None)
-            if (
-                not isinstance(error_code, int)
-                or error_code & 0xFF != sqlite3.SQLITE_BUSY
-            ):
-                raise
-            _wait_before_sqlite_busy_replay()
+    try:
+        return _dispatch_host_bridge_attempt(
+            workspace_root=workspace_root,
+            project_id=project_id,
+            mission_id=mission_id,
+            action=action,
+            payload=payload,
+        )
+    except sqlite3.OperationalError as exc:
+        error_code = getattr(exc, "sqlite_errorcode", None)
+        if not isinstance(error_code, int) or error_code & 0xFF != sqlite3.SQLITE_BUSY:
+            raise
+        raise MissionInterfaceError(
+            "mission_operation_unavailable",
+            "Mission Store is currently busy; no automatic replay occurred. "
+            "Refresh current owner state and explicitly reissue the operation only "
+            "if it is still warranted.",
+        ) from exc
 
 
 def _run_domain_command(

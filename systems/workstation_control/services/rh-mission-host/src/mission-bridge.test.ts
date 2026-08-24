@@ -42,12 +42,19 @@ function bridgeFixture(prefix: string): { root: string; config: MissionBridgeCon
     root,
     config: {
       repoRoot,
+      releaseSha: 'a'.repeat(40),
       missionWorkspaceRoot,
       runtimeDir,
+      codexHome: path.join(root, 'codex-home'),
       pythonPath: path.join(root, 'python'),
+      codexCliPath: path.join(root, 'codex'),
       missionScriptPath: path.join(repoRoot, 'scripts', 'tools', 'rh_mission.py'),
       projectId: 'project.rh',
       missionId: 'mission.rh',
+      pollIntervalMs: 2000,
+      permissionProfileId: 'rh-host-boundary.1',
+      trustedMcpServerIds: [],
+      trustedAppIds: [],
     },
   }
 }
@@ -61,6 +68,8 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
   fs.mkdirSync(repoRoot)
   fs.mkdirSync(workspaceRoot)
   const pythonPath = path.join(root, 'python')
+  const codexCliPath = path.join(root, 'codex')
+  const codexHome = path.join(root, 'codex-home')
   const missionScriptPath = path.join(repoRoot, 'scripts', 'tools', 'rh_mission.py')
   let capturedRequest: unknown
 
@@ -87,12 +96,19 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
   const bridge = new PythonMissionBridge(
     {
       repoRoot,
+      releaseSha: 'a'.repeat(40),
       missionWorkspaceRoot: workspaceRoot,
       runtimeDir,
+      codexHome,
       pythonPath,
+      codexCliPath,
       missionScriptPath,
       projectId: 'project.rh',
       missionId: 'mission.rh',
+      pollIntervalMs: 2000,
+      permissionProfileId: 'rh-host-boundary.1',
+      trustedMcpServerIds: ['mcp.readonly'],
+      trustedAppIds: ['app.readonly'],
     },
     runner,
   )
@@ -119,6 +135,47 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
       binding: {
         rootThreadId: 'thread.root',
         executiveEpochId: 'epoch.root',
+      },
+    },
+  })
+
+  capturedRequest = undefined
+  await bridge.executeFormalAttempt(
+    {
+      selected_bet_sha256: 'b'.repeat(64),
+      correction_basis: null,
+    },
+    {
+      rootThreadId: 'thread.root',
+      executiveEpochId: 'epoch.root',
+    },
+  )
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'execute_formal_attempt',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      request: {
+        selected_bet_sha256: 'b'.repeat(64),
+        correction_basis: null,
+      },
+      binding: {
+        rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
+      },
+      runtime: {
+        release_root: repoRoot,
+        release_commit: 'a'.repeat(40),
+        state_root: path.join(runtimeDir, 'formal-attempt'),
+        codex_executable: codexCliPath,
+        codex_home: codexHome,
+        outer_containment_id: 'rh-host-boundary.1',
+        trusted_mcp_server_ids: ['mcp.readonly'],
+        trusted_app_ids: ['app.readonly'],
+        polling_cadence_seconds: 2,
       },
     },
   })
@@ -199,12 +256,19 @@ test('Python bridge rejects a successful process with a non-owner result envelop
   const bridge = new PythonMissionBridge(
     {
       repoRoot: root,
+      releaseSha: 'a'.repeat(40),
       missionWorkspaceRoot: root,
       runtimeDir: path.join(root, 'runtime'),
+      codexHome: path.join(root, 'codex-home'),
       pythonPath: path.join(root, 'python'),
+      codexCliPath: path.join(root, 'codex'),
       missionScriptPath: path.join(root, 'rh_mission.py'),
       projectId: 'project.rh',
       missionId: 'mission.rh',
+      pollIntervalMs: 2000,
+      permissionProfileId: 'rh-host-boundary.1',
+      trustedMcpServerIds: [],
+      trustedAppIds: [],
     },
     async (_executable, args) => {
       writeResponse(args, { status: 'ok' })

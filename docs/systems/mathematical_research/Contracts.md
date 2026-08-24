@@ -2,734 +2,261 @@
 
 # Mathematical Research Contracts
 
-## Navigation
+## Navigation and authority
 
-- `docs/systems/mathematical_research/INDEX.md` — Routes contract truth through the system entrypoint.
-- `docs/systems/mathematical_research/Vocabulary.md` — Owns the canonical
-  system meanings specialized by these state, Admission, Evidence, Campaign,
-  and research-workspace contracts.
-- `systems/mathematical_research/contracts/schemas/research_state.schema.json` — JSON Schema defines the portable structural contract.
-- `systems/mathematical_research/packages/research_core/research_core/validator.py` — Code enforces cross-record and epistemic invariants.
-- `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — The RH state is the first contract-conforming instance.
-- `docs/systems/mathematical_research/Operations/Research_Protocol.md` — Protocol defines mathematical falsification, role-separated review, and Admission rules.
-- `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — The stable slot contains either one current campaign or an explicit idle boundary and cannot define claims or verdicts.
-- `docs/systems/mathematical_research/Testing.md`; `systems/mathematical_research/packages/research_core/tests/test_validator.py`; `systems/mathematical_research/packages/research_core/tests/test_campaign_validator.py` — Tests exercise valid and adversarial state and campaign mutations.
+- [Vocabulary](Vocabulary.md) owns stable Mathematical Research meanings.
+- [Architecture](Architecture.md) owns the accepted strategy and owner model.
+- [Behavior](Behavior.md) describes current observable behavior.
+- `research_state.schema.json` and `validator.py` own canonical-state structure
+  and cross-record validation.
+- `mission_operation_contract.py` owns the exact model-visible Mission request
+  and result surface.
+- The Research Workspace [Architecture](Subsystems/research_workspace/Architecture.md)
+  owns the physical noncanonical implementation.
 
-- `docs/instructions/engineering_standards/interface_readiness_standard_v1.md`;
-  `systems/mathematical_research/system.manifest.json`;
-  `systems/mathematical_research/verification.manifest.json` - The standard
-  owns Interface Readiness meaning while the manifests own the current
-  report-only declarations and exact aggregate commands.
-- [Local stdio MCP ADR](../../adr/20260810_mathematical_research_local_stdio_mcp.md)
-  owns the accepted first-slice contract, partition, exclusions, and reversal
-  rationale.
+Durable mathematical meaning is owned here and in the canonical state. Code
+and schemas establish what is implemented. Tests and runtime establish what
+works. Historical Campaign, Card 11, qualification, receipt, and aggregate
+Mission artifacts remain provenance; they are not current contract owners.
 
-## Canonical state contract
+## Canonical RH state
 
-Each project state is one JSON object with:
+The tracked project state is one JSON object with:
 
-- project identity and proof status
-- declared status vocabularies and prohibited inputs
-- canonical mathematical objects
-- active proof obligations
-- theorem DAG nodes, edges, first gap, and immediate target
-- claim records
-- counterexample/route-disposition records
-- literature and artifact sources
-- audit receipts
+- project identity and proof status;
+- declared status vocabularies and prohibited inputs;
+- canonical mathematical objects and active proof obligations;
+- theorem DAG nodes, edges, first dependency gap, and immediate target;
+- claim and scoped counterexample/route-disposition records;
+- literature and artifact sources; and
+- historical audit references.
 
-Stable IDs are globally unique. References use those IDs, not prose labels.
-The current schema version and `schema_version` value are `2`.
-Research State v2 fixes every core verdict, claim-type, DAG-role, lifecycle,
-RH-chain, counterexample-kind, route-effect, route-decision, receipt-kind, and
-prohibited-input vocabulary exactly. Adding a value or authority-bearing field
-requires an explicit future schema migration; unknown top-level families and
-record-level authority aliases are rejected.
+Stable IDs are globally unique and references use IDs rather than prose labels.
+The current canonical schema version is `2`. Unknown authority-bearing fields
+or vocabulary values are rejected. A validator pass is read-only and cannot
+change a verdict, admit a Candidate, or establish RH.
 
-## Read-only reference-model qualification contract
+## Owner separation
 
-`contracts/schemas/research_workbench.schema.json` defines the Read-Only
-Reference-Model Gate A synthetic
-workbench. It is structurally closed with `additionalProperties = false` and
-keeps the `branch.*`, `strategy.*`, `context.*`, `session.*`, and `candidate.*`
-namespaces distinct. Candidate-local domains, objects, hypotheses, statements,
-edges, obligations, and conclusions are always `candidate_only`, have no
-canonical effect, and are not admitted.
+The successor uses one owner per semantic job:
 
-The package contract has four one-way boundaries:
+- Mission owns purpose, proof standard, non-goals, execution policy, lifecycle,
+  and the identities of its Strategy heads.
+- Executive Epoch owns one period of coordinating authority and its
+  checkpoint/failure disposition.
+- Context owns a purpose-shaped selection and its known omissions,
+  restrictions, dependency notices, and optional independence treatment.
+- raw capture owns observed bytes and factual provenance only.
+- Evidence owns interpretation, exact scope, strength, limitations, and
+  significance.
+- Candidate owns one mathematical proposal, argument graph, genealogy,
+  objections, dependencies, status, and protection state.
+- Discovery Branch owns one research line, its exact failure scope, residue,
+  relations, revival conditions, and attention state.
+- Strategy owns integrated comparison, selected bets, formal requests,
+  creativity treatment, causal learning, reconsideration/reversal conditions,
+  and Mission continuation.
+- Continuation Checkpoint owns one concise reconstruction from current owner
+  heads.
+- formal Session owns a frozen Strategy-selected semantic request; Workstation
+  Control owns the concrete Attempt and provider effect.
 
-1. exact canonical/Campaign/protocol bytes become deeply immutable snapshots;
-2. snapshots produce deterministic `derived_read_only` views only;
-3. a `synthetic_fixture` workbench can undergo pure revision-checked in-memory
-   transitions but has no persistence or canonical write method; and
-4. authored context and historical replay return proof-neutral operation
-   envelopes only.
+Derived panoramas and opportunity portfolios are replaceable read-only
+projections. They never become another authority, queue, coordinator, score,
+or state machine.
 
-The authority vector binds canonical, Campaign, protocol, schema, validation,
-current-doc, workbench, record-revision, and renderer contracts as applicable.
-The workbench self-digest normalizes every embedded `workbench_sha256` to null
-before hashing, avoiding self-reference while preserving exact staleness. A
-different path cannot be laundered into `live_canonical`; historical and
-synthetic inputs remain explicitly non-authoritative.
+## Store and identity contract
 
-The public synthetic binder and validator accept only the initial fixture:
-document revision one, empty revision history and alias map, and revision-one
-records with no predecessor. A derived snapshot is valid only when its parent
-is valid and replaying the recorded transition kind and exact arguments
-reproduces the current bytes. Callers therefore cannot manufacture revision
-history, predecessor hashes, or a later snapshot and have it accepted as an
-initial fixture.
+The Research Workspace uses one SQLite semantic writer and one Evidence CAS.
+The current Store schema version is `9`. Semantic writes are immutable
+revisions plus compare-and-swap heads and project commits. The Store derives
+record IDs, revisions, digests, timestamps, command identity, source bindings,
+and current-head checks. A model or CLI caller cannot supply writer leases,
+seals, CAS paths, clocks, authority digests, or storage ordering.
 
-Session authorization is not free text: it declares
-`authority_class = non_authoritative`, `write_authority = none`, chooses only
-from the closed Read-Only Reference-Model Gate A action vocabulary, and
-contains the complete mandatory
-prohibition set. Candidate-local identities are owned by exactly one candidate;
-cross-candidate references and cycles in either a candidate or the aggregate
-candidate graph are invalid. `construction_eligibility.status = eligible`
-requires a reviewer, evidence references, and explicit non-inferences.
+Stale authority, stale heads, changed command content, conflicting idempotency,
+and broken source bindings fail the exact mutation. They do not invalidate
+unrelated owner heads. Historical rows, prior schemas, migrations, backups,
+receipts, raw outputs, Git history, and ADRs remain read-only provenance; old
+aggregate writers and compatibility coordinators are not valid current sources.
 
-Approved contexts must carry the exact current workbench, record-revision, and
-renderer binding. Revoked contexts retain the same canonical base and only
-prior revisions of their exact referenced records; they cannot render. A
-generic workbench transition never silently refreshes them. Regeneration is an
-explicit revision-checked context transition. The bounded complete-applicable
-universe, construction-eligibility result, and literal-duplicate alias are all
-closed schema records with no canonical effect.
+## Exact Mission operation contract
 
-Literal duplicate normalization changes exact typed `id` fields only; it never
-rewrites arbitrary semantic strings. Alias-aware lookup is used for future
-authored contexts after a merge, while historical contexts keep their original
-reference and revision binding. Before projections consume a captured Campaign
-snapshot, the package rereads current authority, re-extracts Campaign control
-from the exact Markdown bytes, reruns Campaign validation against the bound
-canonical state and protocol, and verifies the normalized snapshot digest.
-
-The reference-model package APIs do not replace the stable validator command,
-Campaign Contract v4, or the whole-document canonical admission transaction.
-The Workbench Activation, Admission Pilot, and Orchestration Cutover gates
-(historical Migration Gates B through D) remain deferred.
-
-## Research Workspace contract
-
-The Research Workspace extends `research_core`; it is not a second service,
-scheduler, writer, provider owner, or source of mathematical truth. Its
-persistent identities and Evidence remain non-authoritative until an exact
-Admission Decision is applied by the canonical writer.
-
-### Foundation contract
-
-One fenced SQLite writer owns immutable revisions, heads, project commits,
-writer epochs, command idempotency, auxiliary records, reservations, and
-exactly-once settlement. Typed domain layers do not receive direct SQL
-authority. Stale writers, revisions, controls, authority vectors, and
-workspace-root identities fail closed.
-
-Evidence installation and Evidence availability are distinct. Availability
-requires committed metadata and closure plus a store-issued verified-read
-handle revalidated against the same nonempty authorization mapping. Direct CAS
-reads, caller-created handles, missing closure, and missing, changed, corrupt,
-deleted, or quarantined blobs fail closed. Deduplication never merges
-provenance or independence.
-
-Backup and recovery bind the database, every CAS object represented by a
-committed Blob row in the copied SQLite snapshot, the selected Evidence
-closure as semantic metadata, the canonical authority vector,
-schema/migration history, exact source, and external reconciliation state. New
-writers emit only the complete-Blob inventory contract. Existing closure-only
-manifests remain verifier-readable but are never newly written. A rebackup
-stage keeps one stable operation-owner identity across repeated crashes and is
-recoverable only through an exact same-scope abandoned lease chain.
-Restore is
-side-by-side and read-only until an explicit takeover and never auto-resumes a
-Mission or launches an Attempt.
-
-### Mission authority contract
-
-Mission schema v6 requires:
-
-- `coordination_mode = bounded_autonomous_control`;
-- one stable `authority_source_ref`;
-- one authority mode from `owner_root`, `system_root`,
-  `owner_expansion`, `system_expansion`, or
-  `restrictive_descendant`;
-- a nonempty objective, optional expiry, providers, tools, network, filesystem,
-  interruption, and closeout fields; optional resource ceilings, where an
-  empty map means no repository-defined quota; and
-- exact source and schema compatibility bindings.
-
-Owner-root and system-root authority may establish an envelope. Owner-expansion
-and system-expansion authority may expand only from an exact valid ancestor.
-A restrictive descendant may narrow but cannot add or restore rights.
-Autonomous mathematical work inside the effective envelope requires no
-case-by-case owner approval.
-
-Mission authorization is operational, not mathematical. It cannot admit,
-promote, refute, publish, mutate canonical state, or rank a Candidate as true.
-
-### Session and Attempt contract
-
-Mathematical Research owns the closed versioned
-`research_session_execution_intent.v5` and
-`research_attempt_result_envelope.v5` semantic contracts. Workstation
-Control owns concrete Attempt identity, transport, provider lifecycle, raw
-telemetry, cancellation, timeout, retry, reconciliation, and output sealing.
-
-The concrete Codex launch configuration selects OpenAI `gpt-5.6-sol` with
-reasoning effort `ultra` for the current RH routes. That selection is applied
-at launch; it is not a separate durable cognitive-policy contract, a recursive
-descendant attestation, or post-launch proof obligation. A formal Attempt still
-binds its requested launch configuration and rejects an explicit reroute or
-runtime error, but it does not claim an unexposed backend identity.
-
-Before provider effect, one Attempt must bind:
-
-- exact Mission revision and effective `authority_source_ref`;
-- Session id, semantic work unit, role, question, and output contract;
-- exact source revision and working location;
-- provider, model profile, and reasoning effort;
-- tool, network, filesystem, and resource policy;
-- input artifact identities and digests;
-- retry lineage and provider fence.
-
-The result envelope must bind the same identities, terminal state, effect
-certainty, sealed output artifacts, resource use, and provider receipt.
-Contract-valid bytes do not prove provider origin; Workstation Control's
-journal, source verifier, fence, and seal provide that operational evidence.
-
-Unknown, late, mismatched, or unverifiable output is Evidence at most. It
-cannot settle a Session, clear a hold, authorize retry, or enter Admission as
-accepted output. Recovery never launches. Retry creates a new Attempt identity
-for the same byte-identical Session intent; a semantic change creates a new
-Session.
-
-### Strategy, Context, synthesis, and Admission contract
-
-Strategy autonomously owns Branch attention and continuation inside the
-Mission envelope. Native Context is a lossless access relationship to the
-authorized corpus through role-optimal active views. It records consequential
-grounding, restrictions, materially known omissions, exact access paths, and
-dependency-local invalidation; it does not require exhaustive inclusion,
-omission, lookup, or consumption accounting. Retrieval that deepens the same
-assignment is ordinary autonomous cognition inside effective authority.
-Selection limits require a specific relevance, independence, finite-attention,
-security, licensing, privacy, cost, provider, or effect basis.
-
-Session settlement records Evidence at its actual strength. Collision and
-synthesis may update a Candidate, Discovery Branch, open question, Exact
-Refutation proposal, No-Result, or next Strategy decision. None of those
-records writes canonical mathematics.
-
-Admission requires an exact case and role-separated autonomous review. The
-Candidate author cannot admit that Candidate. The case binds the Candidate,
-Evidence, objections, assumptions, dependencies, claimed scope, proposed
-canonical delta, and review record. Only the independent Admission Decision and
-successful canonical transaction may change mathematical truth.
-
-### Current Mission operation contract boundary
-
-`MissionInterface` is the sole semantic writer. The Host may ask it to:
-
-- open or close an Executive Epoch;
-- preserve readable native worker material;
-- record the executive's interpretation of that material;
-- record a Strategy decision and concise Continuation Checkpoint; and
-- reconstruct the current frontier for a fresh successor.
-
-The active Mission revision owns the research objective, proof standard,
-non-goals, closeout conditions, model/provider selection, selected capabilities,
-and network/filesystem policy. The Host fixes only the RH project bridge identity
-and polling cadence as transport facts and checks Mission policy compatibility
-before launch. The semantic operation projection comes from the owner. None is
-copied into a parallel runtime contract or attestation schema.
-The runtime does not assign token, elapsed-time, epoch-count, native-worker-
-count, Session/Attempt, compute-time, output-size, Context-size, objective-
-length, tool-count, owner-operation, or App Server request ceilings to an
-Executive Epoch. Local shell/code computation and provider-hosted web search
-are allowed inside the private Goal workspace. Repository writes and inherited
-service credentials remain unavailable; public outbound traffic is allowed
-while inbound, private, link-local, and metadata access is denied. Large owner
-results use private file-backed paging rather than a fixed payload-size failure.
-The pinned Codex V2 implementation receives its largest representable thread
-capacity because that release has no unbounded sentinel; it does not preallocate
-workers, and the actual provider and host capacities remain external facts.
-Legacy `.6` generic Session/Attempt authorization fields remain readable for
-historical Store integrity but are not native-Goal capability or expiry gates;
-the lean owner projection omits them. The current Mission shape has no
-unresolved-decision-bundle ceiling, and Research Control never blocks work from
-the number of unresolved bundles.
-
-The owner derives database identities and record references internally and
-returns simple owner ids. Callers provide meaningful content and ordinary
-operation identity, not payload-digest handles, event ordinals,
-semantic-review manifests, or predecessor-workspace attestations. Readable
-assignments and outputs cross the boundary directly. No separate Gate-A
-software qualifier, bootstrap receipt, or qualification-specific launch
-profile sits between a valid Mission and its bounded noncanonical research.
-
-An explicit Host process may continue through checkpointed successor epochs
-without a repository-defined research stop. Graceful stop waits for
-cancellation and owner-state reconciliation; force-stop is an explicit operator
-choice. A local invalid or stale material capture is
-reported without discarding unrelated work; a shared Store/CAS integrity
-failure remains fatal.
-
-This route has no canonical or public effect.
-
-### Card 11 assurance boundary
-
-[Private operational or separate-project material omitted.]
-
-### Current implementation boundary
-
-The current noncanonical loop is intentionally small: a contained executive may
-select workers adaptively, preserve their readable outputs, interpret what
-matters, choose a Strategy, write a concise checkpoint, and hand that frontier
-to a fresh successor. Structural tests establish only that these operations and
-the safety/effect boundaries work. They do not establish mathematical truth, Admission,
-canonical mutation, or public effect.
-## Claim contract
-
-Every claim records:
-
-- exact statement and hypotheses
-- lifecycle `status`
-- `claim_type` (mathematical evidence class)
-- `audit_verdict`
-- `dag_role`
-- `rh_chain_status`
-- dependencies and implications
-- citation and evidence references
-- proof-use restrictions
-
-These dimensions are intentionally independent. For example, an exact identity
-can be verified while remaining conditional-only after an earlier RH-facing
-gap. `duplicate_downstream_only` means a statement rewrites a desired
-conclusion but does not prove it.
-
-Any claim with `audit_verdict: false` must carry a structured refutation naming
-the exact statement and scope, either an exact counterexample or a valid proof
-of negation, evidence references, and explicit non-exclusions. A paused claim
-must carry a nonempty revival trigger. `scoped_method_counterexample` is the
-claim type for a proved method-level obstruction; the former ambiguous
-`counterexample_failed_route` label is not part of schema version 2.
-
-Every counterexample record states its kind, exact scope, proof or witness
-basis, route effect, explicit non-exclusions, and any revival trigger. Only an
-active, independently audited exact counterexample or mechanism exclusion may
-have `exclude_within_scope` route effect. Paused, superseded, archived, and
-historical non-gates have `no_inference` route effect.
-Direct self-reference is not proof evidence. False refutations and active gates
-may cite only canonical proof-evidence records; raw objects, obligations, and
-DAG bookkeeping cannot by themselves certify a refutation. Every active gate
-must anchor directly in a mathematical audit/target/campaign receipt or an
-independently audited claim. Raw/local artifacts and primary sources may
-supplement but cannot self-audit the gate. Process-only receipts and other
-counterexample labels cannot bootstrap gate validity.
-
-Campaign closeout receipts carry structured route dispositions. Each names
-`continue`, `pause`, `exclude`, or `supersede`, its scope, canonical
-`evidence_refs`, basis, truth effect, non-inferences, and any revival trigger.
-Pause requires a trigger and has no truth effect. Exclude must cite an active
-audited scoped gate or a false claim with a valid refutation; no-result,
-invalid derivation, or the containing receipt itself cannot supply that basis.
-
-## RH canonical objects and target
-
-The canonical RH objects are:
+`MISSION_OPERATION_IDS` is exactly:
 
 ```text
-h(x) = xi(1/2 + sqrt(x)) / xi(1/2)
-L(x) = h'(x) / h(x)
-m_n = (-1)^n [x^n] L(x)
+orient
+retrieve
+record_context
+interpret_material
+record_candidate
+record_branch
+synthesize
+record_strategy
+checkpoint
 ```
 
-The Stieltjes target requires both `obligation.B0` and `obligation.B1`. A
-candidate bridge that supplies only one is not a full target bridge.
+Each request is a closed object with one `schema_version`, one exact operation,
+and only that operation's readable semantic input. Read operations return
+current projections. Write operations validate their semantic payload, bind it
+to the current Executive Epoch and owner heads, and commit through the sole
+owner facade.
 
-## Campaign slot contract
+`rh_mission.py` may preview write operations, but direct CLI mutation is
+blocked. Actual mutation requires the private Mission Host bridge and its
+current Goal binding. Host lifecycle, raw-capture, reconstruction, failure,
+and formal-execution actions are operational plumbing and are not additional
+semantic operations.
 
-There is exactly one tracked RH campaign coordination slot, updated in place.
-Campaign Contract v4 is a tagged union. Its embedded `campaign-control` JSON
-object has `campaign_schema_version: 4`,
-`kind: mathematical_research_campaign_slot`, and is either active or idle.
+## Context contract
 
-The active variant uses status `draft`, `frozen`, `running`, or `synthesis` and
-owns only:
+A Context names a subject, question, and at least one selected material item
+with a reason for inclusion. It may state known omissions, restrictions,
+restricted uses, dependencies whose change matters, and an independence plan.
+It is purpose-shaped rather than globally complete.
 
-- campaign ID, revision, lifecycle, and wave;
-- byte-exact state/protocol baseline and their canonical paths;
-- references to the sole gap, target, both obligations, supporting claims, and
-  permanent counterexample gates;
-- one declared `research_posture` (`discovery` or `construction`) and, only for
-  construction, an audited conditional architecture with a finite lemma ladder;
-- one run-specific research context containing an exact branch scope, a
-  exact transfer audit, prospective predictions or an explicit no-prediction
-  reason, a complete closeout decision table, and exact route-disposition
-  semantics;
-- allowed/prohibited inputs and artifact-only worker scope;
-- unique method lanes, lane-specific required/suggestive canonical inputs,
-  budgets, stop conditions, and output paths; and
-- outcome/evidence vocabularies, cheap gates, review trigger, and research-card
-  fields.
+Context never infers relevance or applicability merely because material exists.
+Changing the question or a material semantic dependency creates a new Context
+revision. A formal Session binds one exact Context revision; later Context
+changes do not rewrite an already-created Session.
 
-The lane objects bind mathematical methods only for one frozen revision. The
-functional evidence obligations are stable, but lane count, titles, and method
-classes may change in a successor revision after serial synthesis. A discovery
-revision may therefore freeze candidate formation itself: it needs one exact
-acceptance contract, materially distinct source-construction lanes, and the
-required audit and falsification roles, but it does not need to pretend that a
-theorem candidate has already survived.
+## Raw capture and Evidence contract
 
-Lane transitions reuse the existing fields and outcome vocabulary; they do not
-create Campaign Contract v5. Retention requires a surviving candidate, an exact
-partial result with an audited composition hook, or continuation of the same
-frozen method against a concrete unresolved discriminator within its accepted
-scope and budget. Every materially distinct attack is a replacement or
-addition and requires new source leverage, a non-overlap boundary, a smallest
-discriminator, and a finite budget. Duplicate or circular work is merged or
-stopped. A scoped counterexample or structural obstruction affects only its
-audited scope. An all-lane `no_result_within_budget` closeout cannot generate
-another wave unless a new source input or materially distinct mechanism is
-identified.
+Raw capture preserves readable artifacts and factual provenance without
+mathematical interpretation. CAS availability requires committed metadata,
+closure, and verified readback. Missing, corrupt, deleted, or quarantined bytes
+block use of the exact affected material.
 
-The acceptance-contract text fixes a campaign-wide maximum wave count and
-cumulative compute, elapsed-time, and cost ceilings. Existing
-`campaign_revision` and `campaign_wave` identify progress, while every lane's
-`work_budget` states both its current allocation and the remaining cumulative
-envelope. Successor revisions consume rather than reset that envelope. These
-fields authorize research jobs only; they never authorize provider
-provisioning, resizing, credential or firewall mutation, new spending
-authority, or deletion.
+`interpret_material` either creates an Evidence meaning revision over explicit
+capture scopes or records `reviewed_no_current_semantic_delta` for one complete
+artifact. Evidence states interpretation, exact scope, strength, limitations,
+and significance. It cannot silently upgrade numerical output to a theorem,
+unknown output to a result, or a failed search to a refutation.
 
-Every active status remains bound to the declared hashes. The idle variant has
-status `idle` and contains only the common project/path/target references plus a
-nonempty `idle_reason` and `activation_rule`. It must contain no campaign id,
-revision, baseline hashes, branch, transfer audit, prediction, construction
-program, lanes, worker paths, or dispatch authority.
+## Candidate and Candidate A1 contract
 
-Completion is an atomic transition, not a persistent `complete` packet state:
-create the closeout receipt, apply any audited state promotion, and replace the
-active variant with either the next exact campaign or the idle variant in one
-change. An idle slot is absence of campaign coordination, not a dormant
-mathematical branch or a truth inference.
-The mathematical `research_state.json` schema is version 2. The campaign
-packet must not contain claim, DAG, proof-status, audit-verdict, canonical
-verdict, or RH-chain authority.
+A Candidate has one stable identity and revision chain. Each revision preserves
+its statement, claim scope, hypotheses, objects, argument edges, obligations,
+dependencies, evidence references, objections, nonclaims, limitations,
+genealogy, and current status. References are exact owner identities and
+revisions; dependency and argument graphs must remain coherent.
 
-Transfer-audit entries use exactly one role: `mandatory_input`,
-`mandatory_gate`, `suggestive_only`, `not_applicable_to_branch`, or
-`no_inference`. Their references resolve to canonical state, and their basis is
-nonempty. Every selected supporting claim and every active counterexample is
-classified exactly once. The classification controls campaign context only; it
-does not mutate the referenced record.
+Candidate A1 applies to any Candidate purporting to prove or disprove RH. The
+Store atomically retains the Candidate and its preservation hold. A complete
+label, formal output, executive assertion, green check, or later restart cannot
+bypass or clear the hold. Any future canonical admission and any public
+disclosure require their own separately authorized, independently grounded
+boundary.
 
-The branch ID is a stable semantic route identifier: campaigns reuse it only
-when their exact mathematical objects and hypotheses match. It is not a
-canonical claim, DAG node, or separate branch registry. A claim may be a
-mandatory input or gate only when canonical state marks it active, audited as
-verified or verified-with-conditions, and usable. Unproved or blocking claims
-cannot become derivation inputs through campaign metadata.
+## Branch, synthesis, and Strategy contract
 
-`supporting_claim_refs` is the retained field name for claims selected for
-transfer review; membership alone does not assert that a claim supports the
-current branch. Its transfer role supplies that campaign-relative judgment.
+Only `record_branch` changes Branch identity, genealogy, relations, attention,
+or lifecycle. Failure records preserve exact cause, affected scope, what was
+not excluded, surviving lemmas or constraints, revival conditions, and
+composition hooks. A linked successor is used for a changed mathematical bet
+whose identity should not silently overwrite its predecessor.
 
-Prospective predictions identify their canonical basis, decisive
-discriminator, and confirming, disconfirming, and inconclusive outcomes. Zero
-predictions requires an explicit reason, and the reason must be null when a
-prediction exists. Each lane assigns a structured test role to a prediction or
-uses null when the campaign has none. The closeout table maps all seven existing
-outcome IDs to route decisions. A survivor triggers review, an exact partial
-result requires an audited composition hook, a structural obstruction triggers
-meta-synthesis, a counterexample receives scope classification during serial
-synthesis, invalid or circular work is rejected, and duplicate or
-target-restating work cannot advance the route. No-result is always
-`no_mathematical_inference`.
+`synthesize` accepts multiple exact owner references and records an integrated
+semantic delta. It may identify compatibility, contradiction, composition,
+transfer, narrowing, or a new question. It does not create an aggregate
+Campaign, automatic transition, or proof verdict.
 
-## Research-card contract
+Only `record_strategy` changes the Mission-wide Strategy head. Strategy records
+integrated comparison, serious alternatives and complements, selected bets,
+qualitative opportunity cost, causal learning, creativity treatment,
+reconsideration/reversal/revival conditions, and `continue`, `pause`, or
+`closeout`. There is no numerical score, quota, fixed portfolio, mandatory
+worker choreography, or automatic continuation rule.
 
-Workers write one ignored card at their assigned path. The card binds itself to
-the committed frozen packet using its SHA-256 and dispatch commit. Outcome class
-and evidence grade are independent. Every atomic result records an exact
-statement, domain/hypotheses, derivation or gap, circularity map, the complete
-active-counterexample matrix, separate `B0`/`B1` effects, proof boundary,
-composition hooks, transfer-audit compliance, prediction result, exact
-knowledge delta, smallest next falsifier, reproduction evidence, and proposed
-disposition.
+## Formal Session and Attempt contract
 
-The last three fields are worker assertions. They cannot change a transfer
-classification, create a canonical claim, supply a proof verdict, or promote
-mathematical truth without the ordinary serial synthesis and independent-audit
-path.
+A formal Session may be created only from one current Strategy-selected
+`formal_request`, its exact selected-bet digest, and its exact Context revision.
+Zero Sessions and zero Attempts are valid. Formal execution is a separate
+narrow Host action, never a tenth semantic operation and never auto-scheduled.
 
-`no_result_within_budget` and `invalid_or_circular` have no refuting content. A
-`structural_obstruction` requires a general proof over a mechanism class defined
-before testing. `candidate_survives_initial_gates` requires independent review
-and is not a proof grade.
+The Session is deterministic and is persisted before provider effect.
+Workstation Control then persists one concrete Attempt before launch, stages
+the exact Context/CAS closure, owns provider execution and process containment,
+and returns a typed terminal or unsettled result. The repository adds no token,
+runtime, Attempt-chain, attachment-count, output-size, payload, cumulative-cost,
+or research deadline.
 
-Construction posture is accepted only when the packet identifies an exact
-conditional architecture, canonical target and composition, noncircularity
-basis, active audited usable anchors, audit receipts supporting entry, a finite
-topologically ordered lemma ladder, and exactly one current milestone. Every
-lemma states its discriminator and why it is not target-equivalent. Discovery
-posture must not smuggle in a construction program.
+Restart reconciliation never relaunches an Attempt whose effect is unknown.
+`UNKNOWN` is nonsettlement. Unknown, late, mismatched, or unverifiable output
+is preservable only as a factual raw capture until explicit interpretation. A
+corrected retry is a new Attempt linked to the same Session and includes an
+explicit correction basis; changed semantic work requires a new
+Strategy/Context/Session.
 
-The construction target equals the campaign's canonical immediate target.
-Every anchor is selected in `supporting_claim_refs` and classified
-`mandatory_input` by the transfer audit. A verified ladder item cites at least
-one active audited mathematical result: an eligible claim or scoped
-counterexample. Receipts may supplement that result; raw objects, obligations,
-sources, and DAG records do not establish lemma completion.
+## Checkpoint and recovery contract
 
-The exact `construction_program` fields are `conditional_architecture`,
-`target_ref`, `composition_derivation`, `noncircularity_basis`,
-`verified_anchor_refs`, `entry_audit_refs`, `lemma_ladder`, and
-`current_milestone_id`. Each ladder item has `lemma_id`, `statement`, `status`,
-`depends_on`, `not_target_equivalent_basis`, `discriminator`, and
-`completion_evidence`. Dependencies point only to earlier ladder items, exactly
-one item is `current`, and every `verified` item has eligible canonical
-mathematical completion evidence. The validator checks these structural
-obligations but cannot decide
-whether the architecture or composition is mathematically correct.
+A Continuation Checkpoint binds current owner heads and summarizes the frontier,
+selected Evidence, unresolved questions, risks, causal Strategy, next
+reassessment, and invalidation conditions. It is concise reconstruction, not a
+receipt inventory or transcript digest.
 
-## Remote qualification contract
+A fresh Executive Epoch receives new authority and begins undecided. Recovery
+may verify retained state, reissue current authority, and reconcile an in-flight
+Attempt. It may not invent a checkpoint, interpretation, Strategy decision,
+successful effect, or canonical admission. Ordinary stop waits for graceful
+cancellation and reconciliation without a hidden repository deadline;
+force-stop is an explicit operator action.
 
-`contracts/rh_remote_execution_qualification_profile.v1.json` freezes the
-single non-sharded four-step RH qualification sequence, exact source/hash
-bindings, Python compatibility and package pins, host-resource minimums,
-timeouts, telemetry, artifact requirements, repeated-exact comparison,
-state-integrity gates, the version-1 no-retry boundary, three fixed replica
-identities, and the finite-evidence disclaimer.
+## Admission, canonical mutation, and disclosure boundary
 
-`contracts/schemas/rh_remote_execution_qualification_receipt.schema.json`
-defines the aggregate Mathematical Research receipt. It references exactly one
-hashed Workstation Control batch-attempt receipt containing the four per-step
-execution results and requires the Workstation-owned full collection
-attestation that revalidates the prepared source, bootstrap, retained
-transport, manifest, and receipt evidence. It is not a second operational
-receipt and grants no provider or proof-state authority.
+The active noncanonical Mission has no admission writer. Candidate A1 and the
+proof constitution preserve potential proof/disproof material for independent
+review. A future canonical admission must be separately directed, must compare
+an exact Candidate and Evidence basis against canonical state, must be role-
+separated from authorship, and must apply one exact atomic canonical delta.
 
-`contracts/schemas/rh_remote_execution_qualification_set_receipt.schema.json`
-defines the closeout over exactly replicas `1`, `2`, and `3`, all at attempt
-`1`. The set opens and validates every Math aggregate and its referenced
-Workstation/bootstrap evidence, requires identical source, authority,
-environment, isolation, proof-boundary, and normalized exact semantic bindings,
-and can be `qualified` only when all three replicas qualify. It does not rerun
-work, schedule jobs, or promote mathematical state.
+Canonical admission, proof status, and public disclosure are different
+decisions. No Mission operation, MCP call, verification target, remote receipt,
+formal Attempt, or operator checkpoint authorizes any of them.
 
-The standard-library semantic validator in
-`packages/research_core/research_core/remote_execution_contract.py` rejects
-profile drift, unauthorized commands, source/environment mismatch, incomplete
-qualified receipts, invalid retries, state changes, or proof-strength
-escalation.
+## Execution-policy contract
 
-## Remote research-verification contract
-
-`contracts/rh_remote_research_verification_profile.v1.json` is the
-Mathematical Research authority for routine remote check selection. It permits
-exactly `rh_sys_ci`, `rh_numerical_diagnostics`, `rh_direct_exact`, and
-`rh_sys_full`. Each selector owns one complete non-shell argv, timeout,
-collection surface, environment binding, and proof boundary; a caller cannot
-provide or alter those fields.
-
-Workstation Control's version-2 job, receipt, artifact-manifest, and
-collection-attestation schemas carry the operational evidence. One request is
-bound to one exact pushed commit, one explicit `run_number` from `1` through
-`999999`, attempt `1`, no retry, network denial, protected proof state, and the
-same root-owned Python/package closure that passed qualification. A package
-closure change requires controlled rebootstrap rather than an unrecorded
-install.
-
-Version-2 semantic success is `passed`. The existing installed dispatcher may
-retain terminal transport status `qualified`, which is recorded separately as
-`transport_terminal_status` and has no qualification meaning. Version-1
-qualification profile, schemas, stable identities, and evidence remain frozen;
-future selector or contract changes require a new version.
-
-No version-2 receipt can promote a claim, change `audit_verdict` or the
-RH-facing theorem DAG, infer all-order Hankel positivity or the Stieltjes
-property, or prove RH. A campaign-specific checker becomes eligible only by
-entering the canonical exact/SYS-FULL closure or a separately reviewed,
-versioned profile—not by supplying its file path at runtime.
-
-## Interface Readiness contract inventory
-
-The current system profile admits exactly four logical interfaces. Three have
-kind `other_machine_interface`, kind detail `Tool Handshake CLI`, and one Tool
-Handshake v1 contract line. The fourth has kind `mcp`, kind detail
-`local_child_process_stdio`, and contract line `math.mcp.local_operator`:
-
-| Interface | Contract line | Contract artifact | Provider | Capability | Wrapper |
-|---|---|---|---|---|---|
-| `if.mathematical_research.state_validator_cli` | `math.cli.state_validator` | `artifact.mathematical_research.cli.state_validator.authority` | `provider.mathematical_research.state_validator_cli` | `cap.mathematical_research.canonical_state_validation` | `scripts/tools/validate_mathematical_research.py` |
-| `if.mathematical_research.rh_remote_qualification_cli` | `math.cli.rh_remote_qualification` | `artifact.mathematical_research.cli.rh_remote_qualification.authority` | `provider.mathematical_research.rh_remote_qualification_cli` | `cap.mathematical_research.remote_qualification_interpretation` | `scripts/tools/rh_remote_qualification.py` |
-| `if.mathematical_research.rh_remote_research_verification_cli` | `math.cli.rh_remote_research_verification` | `artifact.mathematical_research.cli.rh_remote_research_verification.authority` | `provider.mathematical_research.rh_remote_research_verification_cli` | `cap.mathematical_research.remote_research_verification` | `scripts/tools/rh_remote_research_verification.py` |
-| `if.mathematical_research.local_operator_mcp` | `math.mcp.local_operator` | `artifact.mathematical_research.mcp_contract_authority`; `artifact.mathematical_research.mcp_snapshot.local_stdio_os_user` | `provider.mathematical_research.mcp_stdio_service` | `cap.mathematical_research.canonical_state_validation`; `cap.mathematical_research.remote_research_verification` | `systems/mathematical_research/services/mathematical-research-mcp/` |
-
-The corresponding declared consumers are
-`consumer.mathematical_research.state_maintainers_and_repo_agents`,
-`consumer.mathematical_research.remote_qualification_operators_and_repo_agents`,
-and
-`consumer.mathematical_research.remote_research_verification_operators_and_repo_agents`.
-They identify current consumption classes for dependency selection; they are
-not named-host, external-client, or support claims.
-
-The MCP declarations add
-`consumer.mathematical_research.approved_local_mcp_hosts` for the bounded local
-host class and
-`consumer.mathematical_research.mcp_stdio_cli_adapters` for the provider's
-fixed existing-CLI composition. These are dependency-selection identities,
-not evidence that any named host, client version, workstation build, or
-deployment is supported.
-
-The cataloged `scripts/tools/rh_workspace_card11.py` surface is intentionally
-absent from this inventory. Its completed one-use live route and disposable
-assurance route remain bounded repository-bootstrap maintenance under Tool
-Handshake. The Card 11 runbooks, consumed authority, mandatory stop, and
-reassessment triggers remain authoritative. Exclusion from this inventory does
-not weaken its approval, confirmation, redaction, no-retry, or readback rules.
-
-## Interface Readiness authority and compatibility
-
-The wrappers' code-first `tool_usage.v1` projections and their exact entries in
-`scripts/tool_catalog.manifest.json` describe the existing launch grammar and
-effects. `research_core` remains the canonical semantic implementation owner;
-the wrappers remain adapters. The tool catalog is the maintained discovery
-surface, not a second business authority. Each catalog entry receives its own
-artifact identity above even though the entries share one catalog file.
-
-All four Interface Readiness contract lines are `experimental`, `active`, and
-`report_only`; their support-claim arrays are empty. Tool-catalog
-`stability: stable` means the cataloged Tool Handshake entrypoint is maintained
-and `native_clean` under the repository tool standard. It does not mean that
-the Interface Readiness line has an accepted stable compatibility promise or
-current FULL/support evidence. Moving a line to `stable`, adding a named
-consumer or support tuple, or declaring release/deployment support requires an
-explicit compatibility decision and every applicable `IFACE-FULL` obligation.
-
-The system-level assessments are exact:
-
-- MCP coverage is `meaningful_agent_capability` with one current MCP interface
-  reference. Its two-tool read-only projection removes only the former
-  empty-reference structural finding. Remote qualification interpretation
-  remains meaningful unprojected semantic debt, never a literal-empty or
-  supported disposition.
-- HTTP posture is `no_http_surface`. The Card 11 wrapper's outbound loopback
-  call consumes the Workstation Approval Broker and exposes no Math-owned HTTP
-  operation.
-- Durable event or message boundary is not applicable because the current
-  Session-intent/result-envelope composition is a direct internal package
-  adapter, not an independently operated asynchronous boundary.
-- Independently operated peer agent is not applicable because no independent
-  agent identity or A2A boundary is operated.
-- Externally distributed artifact is not applicable because the current
-  package and CLI outputs are repository-local and no external release is
-  offered.
-- Stable external SDK consumer need is not applicable because no named external
-  SDK consumer is supported.
-
-Assessment triggers include a new server or transport, distributed or
-event-driven Session/Attempt exchange, a real autonomous Mission, reusable
-Card 11 or later-workspace operation, MCP-host consumption, an external
-release, a named external client, or a stable compatibility/support decision.
-
-`IFACE-FAST` and `IFACE-CI` are report-only evidence aggregates for the exact
-four lines. There is no `IFACE-FULL`, stable-support, named-host, deployment,
-release, readiness, or compliance claim. A passing local aggregate remains
-nonqualifying and cannot promote phase or evidence strength. Current focused
-evidence now drives a synthetic source-bound collected-Evidence case through
-the real remote research-verification wrapper and canonical core, the child-
-process adapter, and the MCP server, while proving a minimized proof-neutral
-result and byte-identical disposable inputs. It also negotiates with the built
-stdio process through the official SDK, discovers exactly two tools, and calls
-fixed canonical authority validation. These local tests close the earlier
-positive-wrapper and process-boundary evidence gaps only; historical live
-remote acceptance, repeatable qualifying CI, and burn-in remain separate.
-
-## CLI contract
-
-All three admitted wrappers use no arguments or `usage` as a zero-risk usage
-handshake and support text or JSON Tool Handshake envelopes.
-
-State validation:
-
-- `validate --root <path>` validates the default state and campaign slot;
-- `--scope all|state|campaign` chooses the validation surface, default `all`;
-- `--state <path>` and `--campaign <path>` select exact inputs; and
-- validation failure is nonzero with all deterministic findings.
-
-Remote qualification interpretation:
-
-- `build-aggregate --workstation-receipt <path>` and `build-set --aggregate
-  <path>` build only canonical ignored Math qualification artifacts;
-- `--dry-run` fully validates and computes the canonical path and digest without
-  writing; and
-- `validate --path <path>` revalidates an aggregate or set and its bound
-  evidence.
-
-Remote research-verification interpretation:
-
-- `validate --attempt-id <rca-id>` accepts one canonical attempt identity, not
-  an arbitrary evidence path; and
-- exit `0` means valid `passed` finite evidence, exit `1` means coherent failed
-  finite evidence, and exit `2` means invalid evidence.
-
-The state validator and remote research-verification interpreter write no file
-and access no network. Qualification writes only its canonical ignored derived
-artifacts and accesses no network. No command promotes a claim, changes proof
-state, operates a provider, or establishes RH.
-
-## Local stdio MCP contract
+The fixed provider is `gpt-5.6-sol` with reasoning effort `ultra` and no model
+fallback. The repository supplies no research token budget or hidden stop rule.
+Native delegation is available without a repository worker-count ceiling.
 
 [Private operational or separate-project material omitted.]
 
-The discoverable catalog contains exactly:
+## CLI and local MCP contract
 
-- `mathematical_research.validate_authority` with optional closed `scope` =
-  `all|state|campaign`; and
-- `mathematical_research.validate_remote_attempt` with one canonical attempt
-  identity matching `rca-` plus twenty lowercase hexadecimal characters.
+Tool Handshake `usage` is always read-only. `validate_mathematical_research.py`
+is the canonical-state validator. `rh_mission.py` is the sole Mission facade.
+The remote interpreters classify exact retained finite evidence only.
 
-The first tool delegates only to
-`scripts/tools/validate_mathematical_research.py` over fixed repository-derived
-authority inputs. Its result is a closed object containing `valid`, `scope`,
-`finding_count`, `error_count`, a strict allowlisted `counts` object,
-`mathematical_effect = none`, and `may_change_proof_state = false`. Structural
-or semantic invalidity in the canonical authority is a successful
-`valid = false` result because the validation job completed.
+The local stdio MCP server exposes exactly:
 
-The second tool delegates only to
-`scripts/tools/rh_remote_research_verification.py` for already-collected
-canonical attempt evidence. A coherent passed or failed run returns a closed
-object containing the canonical attempt identity, `valid = true`,
-`verification_outcome = passed|failed`,
-`evidence_class = software_and_finite_calculations_only`,
-`mathematical_effect = none`, `may_promote_claim = false`, and
-`may_change_proof_state = false`. Coherent failed evidence is valid finite
-Evidence and is not an Exact Refutation. Invalid or unavailable evidence is a
-fixed tool error and exposes no underlying path, finding, exception, or child
-stream.
+- `mathematical_research.validate_authority` with an empty closed input; and
+- `mathematical_research.validate_remote_attempt` with one exact `rca-`
+  identity.
 
-Both adapters use the same fixed non-shell isolated-Python launch boundary,
-fixed repository working directory and argv, closed environment,
-repository-derived bounded regular non-symlink inputs, pre/post input-digest
-consistency, one in-flight request, a ten-second timeout, and a one-mebibyte
-stdout limit. They perform no retry, fallback, network access, or file write.
-No caller-controlled executable, command, path, root, environment, output,
-provider, evidence location, selector, or arbitrary CLI argument enters the
-child process.
+Both MCP tools are read-only, fixed-command adapters with a closed environment,
+no listener, no network, no file write, no retry, no repository deadline or
+payload ceiling, and minimized outputs. They provide no shell, Git, path,
+provider, Mission mutation, formal execution, qualification-write, admission,
+or public-effect authority.
 
-Remote qualification is intentionally not projected. An identifier-only
-preview may be reconsidered only after bounded referenced-Evidence handling;
-any artifact-producing qualification tool additionally requires a canonical
-digest-bound preview confirmation and proven concurrency semantics. Card 11,
-provider operation, remote execution, fetch, collection, retry, Admission,
-canonical mutation, and proof promotion remain outside the MCP contract.
+## Finite-computation evidence contract
 
-The normalized committed MCP snapshot at
-`systems/mathematical_research/contracts/mcp/mathematical-research-mcp-v1.stdio-2025-11.local-os-user.default.json`
-is derived from one code-first contract authority and binds the
-source/provenance inputs used by registration. It is contract evidence only.
-It does not establish runtime conformance, named-host acceptance, deployment,
-support, readiness, compliance, or mathematical truth.
+Exact and numerical RH checks retain only their explicitly stated finite
+meaning. The older remote execution/verification profiles and receipts are
+standalone finite-computation evidence mechanisms. Their selectors, process
+timeouts, and collection semantics do not constrain autonomous Mission work or
+Strategy-selected formal Attempts and cannot establish a theorem or RH.
+
+## Compatibility and proof-strength boundary
+
+Historical Mission bundles, aggregate projections, Campaign contracts, Card 11
+receipts, qualification sets, and old schema rows remain readable only where
+needed for provenance, migration, or retained-data recovery. They are not
+accepted current writers, coordinators, prerequisites, or fallback routes.
+
+A passing validator, test suite, interface aggregate, formal Attempt, exact
+finite checker, or numerical diagnostic proves only the proposition named by
+that evidence. It never proves that the whole research system is correct and
+never proves or disproves RH.

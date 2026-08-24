@@ -4,294 +4,166 @@
 
 ## Navigation
 
-- `docs/systems/mathematical_research/INDEX.md` — Routes data ownership through the system entrypoint.
-- `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — This tracked document owns structured RH research state.
-- `docs/systems/mathematical_research/Operations/RH_Active_Research_Campaign.md` — This tracked document owns one current campaign instance or an explicit idle boundary, not mathematical truth.
-- `systems/mathematical_research/contracts/schemas/research_state.schema.json`; `docs/systems/mathematical_research/Contracts.md` — Schema and contract define record families and versioning.
-- `docs/systems/mathematical_research/Operations/Migrations.md` — Migrations govern future state-version changes.
-- `docs/instructions/repo_organization/artifacts_policy_v1.md`; `artifacts/README.md` — Repo policy keeps generated and raw research material non-authoritative.
+- [Contracts](Contracts.md) defines the meaning of every current data owner.
+- [Architecture](Architecture.md) defines authority and preservation policy.
+- [Research Workspace Architecture](Subsystems/research_workspace/Architecture.md)
+  defines the physical noncanonical Store and Evidence CAS.
+- `research_state.json` is the tracked canonical RH instance.
+- `workspace_schema.py` and `migrations/**` own the current SQLite shape and its
+  upgrade history.
 
-## Canonical data
+## Data classes
 
-The RH project uses one tracked JSON document containing:
+Mathematical Research keeps four classes distinct:
 
-- project metadata and status vocabularies
-- canonical objects and proof obligations
-- theorem DAG nodes and edges
-- claims, counterexamples, sources, and audit receipts
+1. **canonical mathematics** — tracked RH objects, claims, scoped
+   counterexamples, theorem dependencies, proof status, and sources;
+2. **noncanonical Mission meaning** — current owner revisions for purpose,
+   Context, Evidence interpretation, Candidates, Branches, Strategy, Sessions,
+   and checkpoints;
+3. **captured bytes and operational facts** — Evidence CAS objects, raw
+   capture metadata, Attempt journals, process facts, and backup manifests; and
+4. **historical provenance** — earlier schemas, rows, receipts, Campaigns,
+   aggregate bundles, raw outputs, Git commits, and ADRs.
 
-The transaction boundary is the whole document. A dependency, verdict,
-citation, or target edit must leave every cross-reference valid in the same
-change.
+Moving data between these classes never changes its authority by implication.
+In particular, captured output is not Evidence meaning, Evidence is not an
+admitted theorem, and a historical receipt is not current research policy.
 
-## Read-Only Reference-Model Gate A qualification data
+## Canonical RH state
 
-Read-Only Reference-Model Gate A adds no live mathematical or orchestration
-datastore. Its tracked data
-is qualification evidence under the existing `research_core/tests` tree:
-
-- a 557-row preservation-parity ledger covering the document, project, status
-  model, eight objects, three obligations, six DAG nodes, five DAG edges, both
-  DAG boundary references, 163 claims, 142 counterexamples, 98 sources, 126
-  receipts, and the Campaign v4 slot;
-- exact historical fixtures for six representative semantic cases, schema v1,
-  and the complete Campaign 015 pre/post state transition; and
-- one complete synthetic workbench fixture with one branch, strategy, context,
-  session, and full-proof candidate; and
-- one evidence-only A-L scenario ledger whose executable Read-Only
-  Reference-Model Gate A portions are
-  tested while every authoritative or live-write portion is explicitly
-  deferred and every overall scenario remains `partial_deferred`.
-
-Parity and replay fixtures are migration/qualification evidence, not a second
-truth store. Historical missing fields remain unavailable rather than being
-backfilled from current semantics. The synthetic workbench is rebound in
-memory to the current authority vector and is never persisted as a live project
-workbench. Derived packets and views are disposable deterministic values.
-
-Direct binding is limited to the revision-one fixture with no history or
-aliases. Later in-memory snapshots carry a validated parent plus replayable
-transition metadata; revision history is derived evidence, not caller-authored
-authority. Literal duplicate aliases preserve historical records while routing
-future explicit resolution to the surviving same-kind identity.
-
-## Research Workspace data
-
-Research Workspace data is non-authoritative operational and evidentiary state.
-It may describe Missions, mathematical work, Candidates, and proposed
-Admission, but it cannot establish a canonical mathematical verdict.
-
-### Current workspace data route
-
-The exact current Workspace record families, fields, persistence behavior, and
-implementation limitations live in [Research Workspace Data](Subsystems/research_workspace/Data.md),
-[Contracts](Contracts.md), and [Status](Status.md). Current code still includes
-the legacy aggregate Mission bundle, Session-bound formal records, narrower
-Context and Evidence projections, model-authored checkpoint summaries, and
-resource fields whose exact current application remains owned by those
-current-truth surfaces.
-
-### Target workspace data route
-
-The accepted target data topology lives only in the [Research Workspace target
-architecture](Subsystems/research_workspace/Architecture.md), with system-wide
-meaning in [Vocabulary](Vocabulary.md). It distinguishes immutable mechanical
-raw capture from independently correctable Evidence meaning; gives Mission,
-Discovery Branch, one Mission-wide Strategy, Context, Evidence meaning, and
-Candidate independent heads; treats Mission bundles, opportunity portfolios,
-and owner-delta panoramas as rebuildable projections; uses a
-controller-constructed reference checkpoint plus one Store cut cursor; and
-retains formal Session/Attempt only for deliberately selected operational need.
-This current-horizon Data document does not duplicate that target schema, and
-none of those target changes is implemented, deployed, or active merely because
-the architecture is accepted.
-
-### Applying current records
-
-Current formal Session/Attempt bindings, Evidence closure, Candidate and
-Admission preparation, recovery, retention, Card 11 assurance, and replacement
-data remain governed by the current [Research Workspace Data](Subsystems/research_workspace/Data.md),
-[Contracts](Contracts.md), [Testing](Testing.md), and [Status](Status.md).
-Workstation Control continues to own concrete Attempt identity, provider
-effects, journals, raw telemetry, and sealed artifacts; Mathematical Research
-owns only its current semantic bindings and non-authoritative preparation
-records. Recovery remains readback-only and never launches work. The incumbent
-canonical writer remains the sole mathematical transaction owner. Target
-architecture does not silently rewrite any of these current records.
-
-## Active operational data
-
-The single tracked Campaign Contract v4 slot is a tagged union. When active it
-freezes current coordination data: baseline hashes, discovery or construction
-posture, one campaign-local branch scope, route-relative transfer judgments,
-prospective predictions or an explicit waiver, closeout semantics, method
-lanes, budgets, gates, and ignored output paths. Construction adds a finite
-lemma ladder inside this same active variant. When idle it stores only the
-project/path/target references, a reason no exact campaign exists, and the rule
-for activating one; active-only fields are forbidden. It
-references canonical IDs but does not copy or replace their mathematical
-definitions. The transfer audit is a current-campaign view over canonical
-records, not a historical evidence shelf, branch database, or second ledger.
-The slot content is replaced between completed campaigns; Git history and tracked
-receipts retain provenance.
-
-## Documentation data
-
-Canonical long-form system intent and current truth live under
-`docs/systems/mathematical_research/**`. Tracked audit receipts are
-point-in-time evidence summaries; they do not replace current state.
-
-## Non-authoritative data
-
-Raw ZIPs, extracted assistant working notes, prompts, full reports, campaign
-discovery cards, assembly logs, virtual environments, caches, and generated
-check output remain ignored under `artifacts/**` or local environment paths.
-They may be cited by a SHA-256 record but cannot be loaded as canonical state.
-Worker-reported transfer compliance, prediction results, and knowledge deltas
-remain non-authoritative card data until independently audited and promoted.
-Campaign closeout must dispose every atomic result before any independently
-audited subset is promoted into a tracked receipt or transactional state edit.
-
-The post-C-148 audit adds C-149, C-150, scoped CE-137, one primary HCIZ source
-record, one exact and directed checker, and one tracked receipt. C-149 stores
-the finite reserve matrix, incomplete-beta wall kernel, collision-normalized
-HCIZ density, reserve probability law, and uniform exterior-error theorem.
-C-150 stores collision-safe theta-label multisets, equal-color reserve bounds,
-and the exact heterogeneous-error reduction. CE-137 stores only the exact
-pointwise grouped one-`n=2` obstruction; it is not an integrated or coefficient
-counterexample.
-
-The post-C-150 audit adds C-151, one exact finite checker, and one tracked
-receipt. C-151 stores the collision-adapted center/deviation coordinates, the
-correct nodal interpolation norm, the perturbed-Chebyshev reserve box, the
-uniform `exp(-O(r^2 log r))` normalization, the explicit tube-probability
-bound, the fixed-order collision exponent, and the complete collision-stratum
-profile. It also records that the earlier tube center is not the full reserve
-saddle. No new counterexample, source authority, campaign record, or theorem-
-DAG edge is created. The selected next data-producing action is an all-order
-confluence-stability and growth bound for the collision-normalized
-heterogeneous quotient on the entire deep-collision locus.
-
-The post-C-151 audit adds C-152, one exact finite checker, and one tracked
-receipt. C-152 stores the unique two-sided divided-difference continuation of
-the heterogeneous quotient, the exact derivative-polynomial recurrence, the
-complete Gaussian theta-label majorant, the positive HCIZ denominator, and
-the uniform source-supported estimate `|R_r^het|<=r^(30r^2)` for both
-diameters at most `r^(-6)`. The record explicitly excludes arbitrary negative
-centers, adds no counterexample gate, and makes no crowding, regular-region,
-coefficient, Hankel, Stieltjes, or RH claim. The selected next data-producing
-action is an all-center reserve-crowding exponent greater than `30` at one
-C-152-licensed radius.
-
-The post-C-152 audit adds C-153, one exact finite checker, and one tracked
-receipt. C-153 stores the generalized-Vandermonde/Schur expansion of the `J`
-alternant, all four collision powers, the global HCIZ center-tail bound, the
-uniform reserve-crowding theorem, and its exact composition with C-152. At
-radius `r^(-50)`, the deep-collision probability is at most `r^(-49r^2)` and
-the weighted heterogeneous contribution is at most `r^(-19r^2)`. No new
-counterexample or source record is created. The selected next data-producing
-action is the complementary regular-region heterogeneous expectation.
-
-The post-C-153 synthesis adds C-154, scoped CE-138, one exact finite checker,
-and one tracked receipt without adding a source or campaign record. C-154
-stores the complete color-permutation ledger, the positive permanent-Gibbs
-law, the elementary theta-tail constants, and the exact one-`B_2`-column
-integral `Lambda_(r,k)`. CE-138 stores only the rank-two one-sided-collision
-failure of a uniform pointwise orbital bound; the integrated statistic remains
-finite and open. Canonical state now contains 155 claims, 138 counterexample
-records, 119 audit receipts, 90 source records, and five unchanged theorem-DAG
-edges. The selected next data-producing action is the integrated orbital
-one-defect gap with an explicit rate greater than `1/3000`. No Campaign 020
-data is created.
-
-The post-C-154 refinement adds C-155, scoped CE-139, one exact finite checker,
-and one tracked receipt without adding a source or campaign record. C-155
-stores the exact full-cube paired law, signed orientation variable,
-free-energy normal form, paired total-collision exponent, Euler and hard-wall
-ledgers, the all-r Bernstein/Pascal reduction, and the conditional consequence
-of the still-unproved radial sign. CE-139 stores only the balanced
-polynomially separated pointwise stress; it does not classify integrated
-`Lambda`. Canonical state now contains 156 claims, 139 counterexample records,
-120 audit receipts, 90 source records, and five unchanged theorem-DAG edges.
-The selected next data-producing action is the all-r Catalan Pascal/Pluecker
-derivative-minor discriminator. No Campaign 020 data is created.
-
-The post-C-155 synthesis adds C-156, scoped CE-140, one exact checker, and one
-tracked receipt without adding a source or campaign record. C-156 stores the
-common-coordinate determinant, exact coefficient identification, both
-all-r endpoint signs, the weighted Young-lattice raising law, and the Volterra
-monomial action. CE-140 stores only the local independent-color-gate and weak
-root-parameter-monotonicity mechanism obstructions. The all-r coefficient
-hierarchy remains unproved. Canonical state now contains 157 claims, 140 counterexample
-records, 121 audit receipts, 90 source records, and five unchanged theorem-DAG
-edges. The C-154 fixed-rate orbital child is dormant; one bounded full
-weighted-Pascal total-nonnegativity discriminator is selected before
-orthogonal source acquisition. No Campaign 020 data is created.
-
-The weighted-Pascal bounded closeout adds C-157, one extended exact checker,
-and one tracked receipt without adding a counterexample, source, or campaign
-record. C-157 stores the exact Pascal--bidiagonal factorization, rencontres
-initial-minor formulas, all-size pointwise total nonnegativity, and all-size
-coefficientwise total nonnegativity for every consecutive selected-column
-run. The failed product-binomial tensorization of the first separated example
-is stored only as a structural observation because no universality theorem or
-predeclared mechanism class justifies a broader gate. The full
-arbitrary-gapped coefficientwise theorem remains unproved and unrefuted.
-Canonical state now contains 158 claims, 140 counterexample records, 122 audit
-receipts, 90 source records, and five unchanged theorem-DAG edges. The
-weighted-Pascal, direct C-155, and orbital continuations are dormant; one
-bounded orthogonal theta-source acquisition and target-formation pass is
-selected. No Campaign 020 data is created.
-
-The post-C-157 theta-source acquisition adds C-158, seven primary-source
-records, one exact calibration checker, and one tracked receipt without adding
-a counterexample or campaign record. C-158 stores the all-order
-fixed-coordinate positive-index PF-infinity theorem, its exact C-56
-normalization, and the non-gating order-two obstruction to the naive symmetric
-bilateral lift. The source records preserve the exact Hutchinson,
-Pólya--Schur, Aissen--Edrei--Schoenberg--Whitney, cyclic heat-kernel, Jacobi,
-associated-kernel, and data-augmentation theorem interfaces used in the
-branch comparison. Canonical state now contains 159 claims, 140
-counterexample records, 123 audit receipts, 97 source records, and five
-unchanged theorem-DAG edges. One bounded joint
-cyclic-heat/source-differential compression discriminator is selected; no
-Campaign 020 data is created.
-
-The post-C-158 cyclic-heat discriminator adds C-159, scoped CE-141, one exact
-checker, and one tracked receipt without adding a source or campaign record.
-C-159 stores the fixed circle-heat convention, source differential, complete
-unequal-modulus C-22 map, primary cyclic-Gaussian confluence interface,
-unequal-time Haar Gram, all-pairs mismatch, determinant Leibniz correction,
-and fixed-scalar matched-index obstruction. CE-141 stores only the literal
-uncorrected entrywise or columnwise cyclic-source inheritance failures; its
-non-inferences preserve full-determinant, boundary-corrected, multi-circle,
-two-particle, and complete C-22 constructions. Canonical state now contains
-160 claims, 141 counterexample records, 124 audit receipts, 97 source records,
-and five unchanged theorem-DAG edges. The corrected one-circle child is
-dormant, and one bounded two-particle direct/exchange candidate-formation pass
-is selected. No Campaign 020 data is created.
-
-The post-C-159 two-particle discriminator adds C-160, scoped CE-142, the
-Liechty--Wang primary-source record, one exact checker, and one tracked receipt
-without creating a campaign record. C-160 stores the source-normalized
-square-root all-pairs lift, exact exchange-sector norms, complete A/B/C fiber
-representations, and positive common-total-energy `N=2` cyclic auxiliaries.
-CE-142 stores only the failure of the uncorrected free B-ray exchange
-identification `B_X=A+C`; all interacting, boundary, color, cross-ray,
-mixed-determinant, and broader multi-particle constructions remain outside its
-scope. Canonical state now contains 161 claims, 142 counterexample records,
-125 audit receipts, 98 source records, and five unchanged theorem-DAG edges.
-The free/factorized and standard common-time `N=2` children are dormant, and
-one bounded aggregate self-adjoint-semigroup candidate-formation pass is
-selected.
-No Campaign 020 data is created.
-
-Campaign 020 Wave 1 adds C-161, C-162, one exact checker, and one tracked
-closeout receipt without adding a counterexample or source record. C-161
-stores the positive-index component heat cocycle, strong-versus-norm
-continuity boundary, densely defined unbounded reverse, no-common-scalar
-homogenization theorem, and nondegenerate fixed-product counterflow
-discriminator. C-162 stores the fixed self-adjoint compression-leakage
-identity and reducing-subspace equivalence, plus the domain-corrected
-conditional constant-rate raw-heat color witness.
-
-No independently theta-defined common-space semigroup or endpoint sign
-survived. The post-hoc fixed-compression subclass creates no counterexample
-gate. Lane C's dense-core extension rule and Lane D's abstract semigroup
-equivalence merge into existing acceptance and target-equivalence guidance.
-Canonical state now contains 163 claims, 142 counterexample records, 126
-audit receipts, 98 source records, and five unchanged theorem-DAG edges. The
-campaign slot is idle and the aggregate-semigroup subtree is dormant under its
-recorded theta/Jacobi cross-index revival trigger.
-
-The initial bundle ZIP hash is:
+The canonical project instance is:
 
 ```text
-c5a952c916c664c1074c164def0383f51e38a3a286254cc45ec9b0bcf69572fc
+systems/mathematical_research/projects/riemann_hypothesis/research_state.json
 ```
 
-## Retention and privacy
+Its schema version is `2`. It contains project/proof status, vocabularies,
+prohibited inputs, canonical mathematical objects, obligations, theorem DAG,
+claims, scoped counterexamples and route dispositions, sources, and historical
+audit references. The tracked JSON and Git history are authoritative for what
+was accepted. Validation reads but does not rewrite it.
 
-Tracked state contains public mathematical claims and literature metadata, not
-secrets or personal datasets. Preserve source hashes and audit dates when raw
-artifacts are moved or aged out locally.
+## Successor Mission Store
+
+Each Mission workspace has one SQLite database and one Evidence CAS. The
+current Store schema version is `9`. It contains:
+
+- workspace identity, canonical authority binding, schema/migration history,
+  project commits, and writer ownership;
+- immutable Mission and Executive Epoch revisions/events;
+- Context, raw capture, Evidence meaning/annotation, Candidate, Discovery
+  Branch, Strategy, Continuation Checkpoint, and formal Session revisions;
+- exact current heads, source bindings, command idempotency, and recovery
+  facts; and
+- CAS metadata, closure, availability, quarantine, and Candidate A1 hold state.
+
+The owner APIs derive IDs, revisions, timestamps, digests, and storage order.
+Model-authored data is readable mathematical content plus simple owner
+references. Storage mechanics are not model fields and are not research
+receipts.
+
+Mission, Context, Evidence, Candidate, Branch, Strategy, and Session heads are
+independent. An unchanged owner does not receive a synthetic revision merely
+because another owner advanced. Read-only panoramas and opportunity portfolios
+are regenerated from current heads and are not persisted as authority.
+
+## Raw capture and Evidence CAS
+
+A raw capture contains factual provenance and one or more readable artifacts.
+Artifact bytes are content-addressed. A digest deduplicates bytes only; it does
+not merge provenance, authorship, independence, interpretation, or Candidate
+genealogy.
+
+Availability requires committed metadata, a complete closure, and verified
+readback. Missing, corrupt, deleted, or quarantined content remains represented
+but cannot be used as available Evidence. Repair or replacement creates new
+facts; it does not silently change historical bytes.
+
+Interpretation is stored separately as an Evidence meaning revision or a
+complete-artifact no-current-delta annotation. This separation lets later
+executives reinterpret preserved material without rewriting the original
+capture.
+
+## Candidate A1 data
+
+A purported complete proof or disproof Candidate and its A1 protection are
+committed atomically. The hold survives restart, checkpoint, backup/restore,
+and author claims of completeness. No old complete-route, Campaign, aggregate
+Mission, formal-result, or operator record can clear it.
+
+Any future independent admission or disclosure review must reference the exact
+Candidate revision and supporting Evidence while leaving the preserved
+noncanonical record intact.
+
+## Formal Session and Attempt data
+
+A formal Session is a deterministic Mathematical Research record bound to one
+current Strategy-selected bet and one exact Context revision. It exists before
+provider effect. Workstation Control separately stores the concrete Attempt,
+provider source, staged Context/CAS material, journal, process identity,
+terminal or unknown effect state, output, scratch custody, cancellation, and
+force-stop facts.
+
+No cumulative research-budget record or repository deadline controls these
+records. A corrected retry is a new Attempt with an explicit correction basis;
+the original Attempt and its unknown or terminal state remain immutable.
+
+## Backup, restore, and recovery data
+
+Backup binds a copied SQLite snapshot, every committed CAS object represented
+by that snapshot, the canonical authority binding, schema/migration history,
+exact source workspace, and external reconciliation facts. A repeated rebackup
+after a crash retains one stable operation-owner identity and exact abandoned
+lease history.
+
+Restore is side-by-side and read-only until an explicit takeover. It never
+auto-starts a Host, relaunches an Attempt, fabricates a checkpoint, or changes
+canonical state. Recovery reads current successor owner heads and exact
+in-flight Attempt facts; old aggregate recovery projections are not current
+writer authority.
+
+## Inactive predecessor upgrade
+
+The `.6` successor conversion is an exact inactive transition. It reads the
+retained predecessor, constructs all successor owner revisions and schema
+changes, validates the complete result, and only then replaces the inactive
+workspace under the migration owner. It preserves historical rows, raw output,
+CAS objects, backups, and prior receipts for provenance while retiring their
+old writer/coordinator meaning.
+
+Conversion, inactive upgrade, deployment, and runtime start are separate
+actions. A successful local conversion test neither changes a remote workspace
+nor starts research.
+
+## Historical and finite-computation data
+
+Historical Campaign controls, Card 11 artifacts, qualification profiles,
+aggregate receipts, old Mission bundles, and earlier workbench snapshots remain
+where retention or Git history requires them. Current code may read only the
+minimum needed for migration, recovery, or evidence interpretation. It must not
+revive their old coordinator, approval, quota, retry, or acceptance semantics.
+
+Remote exact/numerical execution receipts are finite-computation evidence.
+Their process telemetry and collection records are operational facts, not
+Mission Strategy, proof status, or autonomous-research limits.
+
+## Documentation and generated data
+
+Current durable intent lives under `docs/systems/mathematical_research/**`.
+Operations receipts and historical ADRs preserve what happened. Generated
+maps, packs, manifests, interface snapshots, and test reports support
+navigation or verification but do not own mathematical truth.
+
+## Retention, privacy, and secrets
+
+- Preserve canonical state and Git history.
+- Preserve raw mathematical output and exact failure explanations when they may
+  improve future research.
+- Preserve historical receipts as provenance without requiring new receipt
+  production.
+- Never store provider credentials, personal browser sessions, or inherited
+  secret environment values in a Mission workspace, CAS object, result,
+  checkpoint, log, backup, or documentation artifact.
+- Redaction removes sensitive data only; it must not rewrite mathematical
+  meaning or manufacture completeness.

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 import sys
 import tempfile
@@ -16,22 +15,20 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(candidate))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
-from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_interface import MissionInterface  # noqa: E402
-from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.workspace_schema import canonical_payload  # noqa: E402
 from research_core.workspace_store import (  # noqa: E402
     WorkspaceIntegrityError,
     _REVISION_DIGEST_COLUMNS,
     _row_digest,
 )
-from research_core_test_support import mission_runtime_bootstrap_document  # noqa: E402
+from test_mission_interface_direct import _direct_genesis_fixture  # noqa: E402
 
 
 class DirectRecoveryStoreTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        loaded = load_canonical_snapshot(REPO_ROOT)
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
         if not loaded.ok or loaded.value is None:
             raise AssertionError(loaded.failure)
         cls.canonical = loaded.value
@@ -39,25 +36,12 @@ class DirectRecoveryStoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        document = mission_runtime_bootstrap_document()
-        document["contexts"] = []
-        document["sessions"] = []
-        document["reservations"] = []
-        capsule = document["strategies"][0]["decision_capsule"]
-        capsule["evidence_basis"] = []
-        document["strategies"][0]["decision_capsule_sha256"] = hashlib.sha256(
-            canonical_json_bytes(capsule)
-        ).hexdigest()
-        validated = validate_mission_bundle(document)
-        self.assertTrue(validated.ok, validated.failure)
-        assert validated.value is not None
         self.interface = MissionInterface.initialize_from_owner(
             Path(self.temporary.name) / "mission",
             project_id="project.rh",
             mission_id="mission.1",
             canonical_snapshot=self.canonical,
-            mission_bundle=validated.value,
-            authority_source_ref="owner.authorization.research.1",
+            genesis_seed=_direct_genesis_fixture(),
             owner_command_id="direct-recovery.genesis",
         )
         self.store = self.interface._store
@@ -71,16 +55,13 @@ class DirectRecoveryStoreTests(unittest.TestCase):
     def test_no_cut_genesis_preserves_historical_and_current_direct_heads(self) -> None:
         facts = self._read(None)
 
-        self.assertEqual(facts["observed_project_commit"], 2)
+        self.assertEqual(facts["observed_project_commit"], 1)
         self.assertIsNone(facts["cut_project_commit"])
         self.assertEqual(facts["raw_capture_origins"], ())
         self.assertEqual(facts["terminal_epochs"], ())
         self.assertEqual(
             tuple(item["command_kind"] for item in facts["post_cut_transitions"]),
-            (
-                "persist_mission_runtime_topology",
-                "materialize_successor_genesis_frontier",
-            ),
+            ("initialize_direct_mission_genesis",),
         )
         histories = {
             (item["kind"], item["identity"]): item
@@ -88,26 +69,30 @@ class DirectRecoveryStoreTests(unittest.TestCase):
         }
         self.assertEqual(
             histories[("mission", "mission.1")]["revisions"],
-            (
-                {"revision": 1, "project_commit": 1},
-                {"revision": 2, "project_commit": 2},
-            ),
+            ({"revision": 1, "project_commit": 1},),
         )
         for key in (
             ("branch", "branch.theta"),
             ("strategy", "strategy.theta.1"),
         ):
             self.assertEqual(histories[key]["at_cut_revision"], None)
-            self.assertEqual(histories[key]["current_revision"], 2)
+            self.assertEqual(histories[key]["current_revision"], 1)
             self.assertEqual(
                 histories[key]["revisions"],
-                (
-                    {"revision": 1, "project_commit": 1},
-                    {"revision": 2, "project_commit": 2},
-                ),
+                ({"revision": 1, "project_commit": 1},),
             )
 
     def test_cut_selects_at_cut_heads_and_only_later_transition_facts(self) -> None:
+        goal_workspace = Path(self.temporary.name) / "cut-goal"
+        goal_workspace.mkdir()
+        authorized = self.interface.authorize_executive_epoch_from_owner({})
+        self.interface.bind_executive_epoch_from_owner(
+            {
+                "executiveEpochId": authorized["executive_epoch_id"],
+                "rootThreadId": "goal-thread:direct-recovery-cut",
+                "workspaceRoot": str(goal_workspace.resolve()),
+            }
+        )
         facts = self._read(1)
         histories = {
             (item["kind"], item["identity"]): item
@@ -121,7 +106,7 @@ class DirectRecoveryStoreTests(unittest.TestCase):
         )
         self.assertEqual(
             tuple(item["project_commit"] for item in facts["post_cut_transitions"]),
-            (2,),
+            (2, 3),
         )
 
     def test_scope_reuses_one_snapshot_and_rejects_nesting_and_writes(self) -> None:
@@ -183,7 +168,7 @@ class DirectRecoveryStoreTests(unittest.TestCase):
         )
         self.assertEqual(failed["state"], "failed_before_checkpoint")
 
-        facts = self._read(2)
+        facts = self._read(1)
 
         self.assertEqual(len(facts["raw_capture_origins"]), 1)
         capture = facts["raw_capture_origins"][0]
@@ -210,7 +195,7 @@ class DirectRecoveryStoreTests(unittest.TestCase):
         )
         self.assertEqual(
             post_cut_commits,
-            tuple(range(3, facts["observed_project_commit"] + 1)),
+            tuple(range(2, facts["observed_project_commit"] + 1)),
         )
         capture_transition = next(
             item
@@ -280,7 +265,7 @@ class DirectRecoveryStoreTests(unittest.TestCase):
             connection.execute(
                 "INSERT INTO context_head(object_id, revision, payload_digest, "
                 "project_commit_no) VALUES (?, ?, ?, ?)",
-                ("context.imported", 1, payload.sha256, 2),
+                ("context.imported", 1, payload.sha256, 1),
             )
             connection.commit()
         finally:

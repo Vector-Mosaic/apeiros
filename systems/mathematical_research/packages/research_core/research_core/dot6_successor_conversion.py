@@ -8,7 +8,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
-from .mission_model import successor_mission_contract
+from .mission_owner import successor_mission_contract
 
 
 CONVERSION_CONTRACT = "mathematical_research.dot6_successor_conversion.v1"

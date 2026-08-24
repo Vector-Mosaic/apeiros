@@ -9,6 +9,8 @@ export const PINNED_REASONING_EFFORT = 'ultra' as const
 export const PINNED_CODEX_CLI_VERSION = '0.144.1' as const
 export const RH_PROJECT_ID = 'project.riemann_hypothesis' as const
 export const RH_MISSION_POLL_INTERVAL_MS = 2000 as const
+export const RH_MISSION_TRUSTED_MCP_SERVER_IDS: readonly string[] = []
+export const RH_MISSION_TRUSTED_APP_IDS: readonly string[] = []
 
 const MODEL_PROJECTION_SCHEMA_VERSION = 'mathematical_research.mission_model_projection.v1'
 const MODEL_PROJECTION_NAME = '.vector-mosaic-rh-mission-model-projection.json'
@@ -30,7 +32,7 @@ const REQUIRED_OPERATIONS = [
   'checkpoint',
 ] as const
 const RELEASE_SHA = /^[0-9a-f]{40}$/
-const MISSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
+const MISSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
 const DEFAULT_WORKSPACE_ROOT = '/example/research-state/rh-mission/projects'
 const DEFAULT_GOALS_ROOT = '/example/research-state/rh-mission/goals'
 const DEFAULT_RUNTIME_ROOT = '/example/research-state/rh-mission/runtime'
@@ -71,6 +73,8 @@ export interface MissionHostConfig {
   missionId: string
   pollIntervalMs: number
   permissionProfileId: string
+  trustedMcpServerIds: readonly string[]
+  trustedAppIds: readonly string[]
   expectedCliVersion: typeof PINNED_CODEX_CLI_VERSION
   expectedModelProvider: typeof PINNED_MODEL_PROVIDER
   expectedModel: typeof PINNED_MODEL
@@ -331,6 +335,8 @@ export function readMissionHostConfig(
     missionId,
     pollIntervalMs: RH_MISSION_POLL_INTERVAL_MS,
     permissionProfileId: `rh-mission-linux-${releaseSha}-${identityDigest.slice(0, 16)}`,
+    trustedMcpServerIds: RH_MISSION_TRUSTED_MCP_SERVER_IDS,
+    trustedAppIds: RH_MISSION_TRUSTED_APP_IDS,
     expectedCliVersion: PINNED_CODEX_CLI_VERSION,
     expectedModelProvider: PINNED_MODEL_PROVIDER,
     expectedModel: PINNED_MODEL,

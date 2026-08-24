@@ -13,7 +13,6 @@ REPO_ROOT = Path(__file__).resolve().parents[5]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-from research_core.campaign_contract import extract_campaign_control  # noqa: E402
 from research_core.validator import validate_file, validate_state  # noqa: E402
 
 
@@ -101,15 +100,6 @@ class ResearchStateSchemaParityTests(unittest.TestCase):
             invalid_utf8.write_bytes(b'{"schema_version":"\xff"}')
             self.assertFalse(validate_file(invalid_utf8).ok)
             self.assertIn("unable to load JSON", validate_file(invalid_utf8).errors[0].message)
-
-        control, findings = extract_campaign_control(
-            "# RH Active Research Campaign\n"
-            "```campaign-control\n"
-            '{"campaign_schema_version": NaN}\n'
-            "```\n"
-        )
-        self.assertIsNone(control)
-        self.assertTrue(any("non-finite JSON" in item.message for item in findings))
 
     def test_schema_date_and_pattern_constraints_are_enforced(self) -> None:
         invalid_date = copy.deepcopy(self.state)

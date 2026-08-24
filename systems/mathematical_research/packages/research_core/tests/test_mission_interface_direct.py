@@ -31,23 +31,26 @@ from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
     MissionInterfaceError,
 )
-from research_core.mission_model import (  # noqa: E402
+from research_core.mission_owner import (  # noqa: E402
     SUCCESSOR_MISSION_OBJECTIVE,
     successor_mission_contract,
-    validate_mission_bundle,
 )
 from research_core.mission_operation_contract import (  # noqa: E402
     CHECKPOINT,
     INTERPRET_MATERIAL,
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
     ORIENT,
+    RECORD_BRANCH,
     RECORD_CANDIDATE,
     RECORD_CONTEXT,
     RECORD_STRATEGY,
     RETRIEVE,
+    SYNTHESIZE,
 )
 from research_core.workspace_paths import (  # noqa: E402
+    _issue_principal_attestation,
     attest_current_principal,
+    stable_principal_owner_binding,
 )
 from research_core.workspace_schema import (  # noqa: E402
     IdentityKind,
@@ -55,14 +58,74 @@ from research_core.workspace_schema import (  # noqa: E402
 )
 from research_core.workspace_store import (  # noqa: E402
     StaleCommandError,
+    StaleWriterError,
+    WorkspaceIntegrityError,
 )
-from research_core_test_support import mission_runtime_bootstrap_document  # noqa: E402
+
+
+def _direct_genesis_fixture(
+    *,
+    project_id: str = "project.rh",
+    mission_id: str = "mission.1",
+    branch_id: str = "branch.theta",
+    strategy_id: str = "strategy.theta.1",
+) -> dict[str, object]:
+    seed = json.loads(
+        (
+            REPO_ROOT
+            / "systems"
+            / "mathematical_research"
+            / "contracts"
+            / "rh_autonomous_mission_seed.v1.json"
+        ).read_text(encoding="utf-8")
+    )
+    seed["project_id"] = project_id
+    seed["authority"]["project_id"] = project_id
+    mission = seed["mission"]
+    mission["project_id"] = project_id
+    mission["mission_id"] = mission_id
+    mission["strategy_ids"] = [strategy_id]
+    branch = seed["opening_branch"]
+    branch["project_id"] = project_id
+    branch["mission_id"] = mission_id
+    branch["branch_id"] = branch_id
+    strategy = seed["strategy"]
+    strategy["project_id"] = project_id
+    strategy["mission_id"] = mission_id
+    strategy["strategy_id"] = strategy_id
+    branch_digest = hashlib.sha256(canonical_json_bytes(branch)).hexdigest()
+
+    def rebind_references(value: object) -> None:
+        if isinstance(value, dict):
+            if set(value) == {
+                "kind",
+                "identity",
+                "revision",
+                "payload_sha256",
+            }:
+                value.update(
+                    {
+                        "kind": "branch",
+                        "identity": branch_id,
+                        "revision": 1,
+                        "payload_sha256": branch_digest,
+                    }
+                )
+                return
+            for child in value.values():
+                rebind_references(child)
+        elif isinstance(value, list):
+            for child in value:
+                rebind_references(child)
+
+    rebind_references(strategy)
+    return seed
 
 
 class DirectMissionInterfaceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        loaded = load_canonical_snapshot(REPO_ROOT)
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
         if not loaded.ok or loaded.value is None:
             raise AssertionError(loaded.failure)
         cls.canonical = loaded.value
@@ -71,25 +134,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         workspace_root = Path(self.temporary.name) / "mission"
-        document = mission_runtime_bootstrap_document()
-        document["contexts"] = []
-        document["sessions"] = []
-        document["reservations"] = []
-        capsule = document["strategies"][0]["decision_capsule"]
-        capsule["evidence_basis"] = []
-        document["strategies"][0]["decision_capsule_sha256"] = hashlib.sha256(
-            canonical_json_bytes(capsule)
-        ).hexdigest()
-        validated = validate_mission_bundle(document)
-        self.assertTrue(validated.ok, validated.failure)
-        assert validated.value is not None
+        self.genesis_seed = _direct_genesis_fixture()
         self.interface = MissionInterface.initialize_from_owner(
             workspace_root,
             project_id="project.rh",
             mission_id="mission.1",
             canonical_snapshot=self.canonical,
-            mission_bundle=validated.value,
-            authority_source_ref="owner.authorization.research.1",
+            genesis_seed=self.genesis_seed,
             owner_command_id="direct-mission-interface.bootstrap",
         )
         self.store = self.interface._store
@@ -105,6 +156,33 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "operation": operation,
             "input": semantic_input,
         }
+
+    @staticmethod
+    def _linux_principal(*, uid: int = 1000):
+        return _issue_principal_attestation(
+            {
+                "host_name": "rh-remote-host-worker",
+                "principal_name": "rh-runtime",
+                "principal_sid": f"linux-uid:{uid}:effective-uid:{uid}",
+                "session_id": 41,
+                "process_id": os.getpid(),
+            },
+            platform_family="linux",
+        )
+
+    def _execute(
+        self,
+        operation: str,
+        semantic_input: dict[str, object],
+        *,
+        executive_epoch_id: str,
+    ) -> dict[str, object]:
+        return dict(
+            self.interface.execute_semantic_operation(
+                self._request(operation, semantic_input),
+                executive_epoch_id=executive_epoch_id,
+            )
+        )
 
     def _authorize(self) -> str:
         result = self.interface.authorize_executive_epoch_from_owner({})
@@ -258,11 +336,11 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         return epoch_id, exact_text, exact_binary, record
 
-    def test_fresh_genesis_appends_the_exact_mission_contract_at_commit_two(
+    def test_fresh_genesis_atomically_writes_exact_direct_revision_one_heads(
         self,
     ) -> None:
         metadata = self.store.read_metadata()
-        self.assertEqual(metadata["current_project_commit"], 2)
+        self.assertEqual(metadata["current_project_commit"], 1)
         heads = {
             kind: self.store.get_head(TypedWorkspaceId(kind, identity))
             for kind, identity in (
@@ -275,9 +353,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             {kind: head.reference.revision for kind, head in heads.items()},
             {
-                IdentityKind.MISSION: 2,
-                IdentityKind.BRANCH: 2,
-                IdentityKind.STRATEGY: 2,
+                IdentityKind.MISSION: 1,
+                IdentityKind.BRANCH: 1,
+                IdentityKind.STRATEGY: 1,
             },
         )
         mission = heads[IdentityKind.MISSION]
@@ -297,26 +375,44 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             SUCCESSOR_MISSION_OBJECTIVE,
         )
         self.assertEqual(
-            mission.payload["execution_policy"]["selected_local_roots"], ()
+            mission.payload["execution_policy"]["selected_capabilities"],
+            {
+                "local_roots": (),
+                "mcp_servers": (),
+                "apps": (),
+                "browser": None,
+            },
         )
         future = successor_mission_contract(
-            selected_local_roots=(
-                {
-                    "id": "selected-math-skill",
-                    "release_relative_path": "ai/skills/selected-math-skill",
-                },
-            )
+            selected_capabilities={
+                "local_roots": (
+                    {
+                        "kind": "skill",
+                        "id": "selected-math-skill",
+                        "release_relative_path": "ai/skills/selected-math-skill",
+                    },
+                ),
+                "mcp_servers": (),
+                "apps": (),
+                "browser": None,
+            }
         )
         self.assertEqual(successor_mission_contract(future), future)
         with self.assertRaises(ValueError):
             successor_mission_contract(
-                selected_local_roots=(
-                    {
-                        "id": "selected-math-skill",
-                        "release_relative_path": "ai/skills/selected-math-skill",
-                        "ambient_path": "forbidden",
-                    },
-                )
+                selected_capabilities={
+                    "local_roots": (
+                        {
+                            "kind": "skill",
+                            "id": "selected-math-skill",
+                            "release_relative_path": "ai/skills/selected-math-skill",
+                            "ambient_path": "forbidden",
+                        },
+                    ),
+                    "mcp_servers": (),
+                    "apps": (),
+                    "browser": None,
+                }
             )
         forbidden_field_fragments = {
             "token",
@@ -346,6 +442,283 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 if any(fragment in key.casefold() for fragment in forbidden_field_fragments)
             ]
         )
+        with self.store.snapshot_connection() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM mission_bundle_snapshot"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                tuple(
+                    row["command_kind"]
+                    for row in connection.execute(
+                        "SELECT command_kind FROM transition_journal "
+                        "ORDER BY project_commit_no"
+                    )
+                ),
+                ("initialize_direct_mission_genesis",),
+            )
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM writer_epoch").fetchone()[0],
+                1,
+            )
+
+        replay = MissionInterface.initialize_from_owner(
+            self.interface.workspace_root,
+            project_id="project.rh",
+            mission_id="mission.1",
+            canonical_snapshot=self.canonical,
+            genesis_seed=self.genesis_seed,
+            owner_command_id="direct-mission-interface.bootstrap",
+        )
+        self.assertEqual(replay.workspace_root, self.interface.workspace_root)
+        with self.store.snapshot_connection() as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM writer_epoch").fetchone()[0],
+                1,
+            )
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM command_result").fetchone()[0],
+                1,
+            )
+
+        epoch = replay.authorize_executive_epoch_from_owner({})
+        self.assertEqual(epoch["state"], "authorized")
+
+    def test_fresh_genesis_rejects_malformed_or_cross_bound_direct_seed(self) -> None:
+        for label, mutate in (
+            (
+                "extra field",
+                lambda seed: seed.update({"aggregate": {}}),
+            ),
+            (
+                "cross-bound Branch",
+                lambda seed: seed["opening_branch"].update(
+                    {"mission_id": "mission.other"}
+                ),
+            ),
+            (
+                "cross-bound authority",
+                lambda seed: seed["authority"].update(
+                    {"project_id": "project.other"}
+                ),
+            ),
+        ):
+            seed = json.loads(json.dumps(self.genesis_seed))
+            mutate(seed)
+            workspace = Path(self.temporary.name) / f"rejected-{label.replace(' ', '-')}"
+            with self.subTest(label=label), self.assertRaises(MissionInterfaceError):
+                MissionInterface.initialize_from_owner(
+                    workspace,
+                    project_id="project.rh",
+                    mission_id="mission.1",
+                    canonical_snapshot=self.canonical,
+                    genesis_seed=seed,
+                    owner_command_id=f"direct-mission-interface.rejected.{label}",
+                )
+            self.assertFalse(workspace.exists())
+
+    def test_owner_initializer_replays_exactly_and_preserves_one_writer(self) -> None:
+        root = Path(self.temporary.name) / "linux-state" / "missions" / "rh"
+        principal = self._linux_principal()
+        foreign_principal = self._linux_principal(uid=2000)
+        command_id = "direct-owner-genesis.linux.1"
+        with mock.patch(
+            "research_core.mission_interface.attest_current_principal",
+            return_value=principal,
+        ):
+            initialized = MissionInterface.initialize_from_owner(
+                root,
+                project_id="project.rh",
+                mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+                genesis_seed=self.genesis_seed,
+                owner_command_id=command_id,
+            )
+            replay = MissionInterface.initialize_from_owner(
+                root,
+                project_id="project.rh",
+                mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+                genesis_seed=self.genesis_seed,
+                owner_command_id=command_id,
+            )
+        self.assertEqual(replay.workspace_root, initialized.workspace_root)
+
+        with initialized._store.snapshot_connection() as connection:
+            writers = tuple(
+                connection.execute(
+                    "SELECT owner, creation_basis FROM writer_epoch ORDER BY epoch"
+                )
+            )
+            results = tuple(
+                connection.execute(
+                    "SELECT command_id FROM command_result ORDER BY command_id"
+                )
+            )
+        self.assertEqual(len(writers), 1)
+        self.assertEqual(writers[0]["owner"], stable_principal_owner_binding(principal))
+        self.assertEqual(
+            writers[0]["creation_basis"],
+            f"owner-authorized-rh-mission-genesis:{command_id}",
+        )
+        self.assertEqual(
+            [row["command_id"] for row in results].count(command_id),
+            1,
+        )
+
+        metadata = initialized._store.read_metadata()
+        with self.assertRaises(StaleWriterError):
+            initialized._store.claim_writer(
+                owner=stable_principal_owner_binding(principal),
+                creation_basis="concurrent-writer-must-fail",
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+                expected_current_epoch=int(metadata["current_writer_epoch"]),
+            )
+
+        with mock.patch(
+            "research_core.mission_interface.attest_current_principal",
+            return_value=foreign_principal,
+        ), self.assertRaises(StaleWriterError):
+            initialized.authorize_executive_epoch_from_owner({})
+
+        with mock.patch(
+            "research_core.mission_interface.attest_current_principal",
+            return_value=principal,
+        ):
+            authorized = initialized.authorize_executive_epoch_from_owner({})
+        self.assertEqual(authorized["state"], "authorized")
+
+        with mock.patch(
+            "research_core.mission_interface.attest_current_principal",
+            return_value=principal,
+        ), self.assertRaises(MissionInterfaceError) as changed_command:
+            MissionInterface.initialize_from_owner(
+                root,
+                project_id="project.rh",
+                mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+                genesis_seed=self.genesis_seed,
+                owner_command_id="direct-owner-genesis.different",
+            )
+        self.assertEqual(
+            changed_command.exception.code,
+            "mission_interface_workspace_collision",
+        )
+
+    def test_owner_initializer_preserves_an_unrelated_root_collision(self) -> None:
+        root = Path(self.temporary.name) / "owner-root-collision"
+        root.mkdir()
+        sentinel = root / "unrelated.txt"
+        sentinel.write_text("preserve", encoding="utf-8")
+        with self.assertRaises(MissionInterfaceError) as raised:
+            MissionInterface.initialize_from_owner(
+                root,
+                project_id="project.rh",
+                mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+                genesis_seed=self.genesis_seed,
+                owner_command_id="direct-owner-genesis.collision",
+            )
+        self.assertEqual(
+            raised.exception.code,
+            "mission_interface_workspace_collision",
+        )
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve")
+
+    def test_facade_does_not_advertise_or_retain_aggregate_operations(self) -> None:
+        removed = (
+            "capabilities",
+            "expected_state",
+            "mission_projection",
+            "status",
+            "read_evidence",
+            "open_executive_epoch_from_owner",
+            "record_failed_executive_epoch_from_owner",
+        )
+        self.assertFalse(
+            [name for name in removed if hasattr(MissionInterface, name)]
+        )
+
+    def test_semantic_validation_failures_are_scoped_and_write_nothing(self) -> None:
+        before_absent = dict(self.store.read_metadata())
+        absent = self._execute(
+            ORIENT,
+            {},
+            executive_epoch_id="epoch.absent",
+        )
+        self.assertEqual(absent["status"], "rejected")
+        self.assertEqual(absent["error"]["code"], "executive_epoch_unavailable")
+        self.assertEqual(absent["error"]["property"], "executive_authority")
+        self.assertEqual(absent["error"]["failure_scope"], "goal")
+        self.assertEqual(before_absent, dict(self.store.read_metadata()))
+
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        before_invalid = dict(self.store.read_metadata())
+        invalid = self._execute(
+            INTERPRET_MATERIAL,
+            {
+                "evidence_id": "evidence:evidence.must-not-write",
+                "capture_scopes": [
+                    {
+                        "captured_material_id": "capture:capture.must-not-write",
+                        "artifact_ordinal": 0,
+                        "exact_scope": "The complete artifact.",
+                        "coverage": "complete_artifact",
+                    }
+                ],
+                "interpretation": "Validation must reject this before persistence.",
+                "scope": "The selected artifact only.",
+                "strength": "heuristic",
+                "limitations": [],
+                "significance": "No effect is permitted.",
+                "unexpected_second_meaning": "forbidden",
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(invalid["status"], "rejected")
+        self.assertEqual(
+            invalid["error"]["code"], "mission_operation_request_invalid"
+        )
+        self.assertEqual(invalid["error"]["property"], "request_shape")
+        self.assertEqual(invalid["error"]["failure_scope"], "call")
+        self.assertEqual(before_invalid, dict(self.store.read_metadata()))
+        self.assertEqual(
+            self.store.list_mission_evidence_meaning_heads("mission.1"), ()
+        )
+
+    def test_systemic_store_integrity_failure_is_unavailable_and_write_free(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        capture_id = self._capture_pending_material(epoch_id)
+        before = dict(self.store.read_metadata())
+        with mock.patch(
+            "research_core.mission_interface.read_raw_capture_artifact",
+            side_effect=WorkspaceIntegrityError(
+                "simulated systemic direct Store/CAS corruption"
+            ),
+        ):
+            result = self._execute(
+                RETRIEVE,
+                {
+                    "mode": "read",
+                    "purpose": "Read the exact captured bytes through Store and CAS.",
+                    "ids": [f"capture-artifact:{capture_id}#0"],
+                },
+                executive_epoch_id=epoch_id,
+            )
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["error"]["code"], "mission_operation_unavailable")
+        self.assertEqual(result["error"]["property"], "interface_availability")
+        self.assertEqual(result["error"]["failure_scope"], "operation")
+        self.assertEqual(result["error"]["correction"], "repair_owner_interface")
+        self.assertEqual(before, dict(self.store.read_metadata()))
 
     def test_direct_authorization_rejects_missing_or_drifted_mission_contract(
         self,
@@ -1094,17 +1467,401 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(later_write["status"], "rejected", later_write)
         self.assertIsNotNone(later_write["error"])
 
-        captured = self.interface.capture_native_material_observation(
+        late_observation = {
+            "observationId": "observation.late-empty-after-checkpoint",
+            "materialKind": "output",
+            "content": "",
+            "rootThreadId": self.goal_thread_id,
+            "childThreadId": "child-thread:late-empty-output",
+        }
+        with mock.patch.object(
+            self.interface,
+            "_direct_epoch_authority",
+            side_effect=AssertionError(
+                "late raw capture must use historical Goal provenance"
+            ),
+        ):
+            captured = self.interface.capture_native_material_observation(
+                late_observation,
+                executive_epoch_id=epoch_id,
+            )
+            replay = self.interface.capture_native_material_observation(
+                late_observation,
+                executive_epoch_id=epoch_id,
+            )
+        self.assertEqual(replay, captured)
+        self.assertEqual(captured["custody_status"], "store_cas_verified")
+        capture_id = str(captured["material_id"]).partition(":")[2]
+        stored_capture = self.store.read_raw_capture(capture_id)
+        self.assertEqual(
+            stored_capture["record"]["executive_epoch_id"],
+            epoch_id,
+        )
+        self.assertEqual(
+            stored_capture["record"]["assignment_id"],
+            "child-thread:late-empty-output",
+        )
+        self.assertEqual(
+            stored_capture["artifacts"][0]["blob_sha256"],
+            hashlib.sha256(b"").hexdigest(),
+        )
+
+    def test_exact_nine_reissue_authority_only_from_direct_store_owners(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        capture_id = self._capture_pending_material(epoch_id)
+
+        operations = (
+            self._request(ORIENT, {}),
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "read",
+                    "purpose": "Read one exact current direct owner revision.",
+                    "ids": ["strategy:strategy.theta.1"],
+                },
+            ),
+            self._request(
+                RECORD_CONTEXT,
+                {
+                    "context_id": "context:context.direct-authority-route",
+                    "subject": "Direct owner authority routing",
+                    "question": "Which exact direct facts authorize this epoch?",
+                    "material": [
+                        {
+                            "id": "mission:mission.1",
+                            "why": "The current Mission head owns lifecycle meaning.",
+                        }
+                    ],
+                },
+            ),
+            self._request(
+                INTERPRET_MATERIAL,
+                {
+                    "evidence_id": "evidence:evidence.direct-authority-route",
+                    "capture_scopes": [
+                        {
+                            "captured_material_id": f"capture:{capture_id}",
+                            "artifact_ordinal": 0,
+                            "exact_scope": "Every byte in the captured output artifact.",
+                            "coverage": "complete_artifact",
+                        }
+                    ],
+                    "interpretation": (
+                        "The captured output states one pending factual result."
+                    ),
+                    "scope": "The exact captured artifact only.",
+                    "strength": "heuristic",
+                    "limitations": ["No mathematical generalization follows."],
+                    "significance": "The result is available for exact comparison.",
+                },
+            ),
+            self._request(
+                RECORD_CANDIDATE,
+                {
+                    "candidate_id": "candidate:candidate.direct-authority-route",
+                    "proposal_kind": "lemma",
+                    "exact_statement": (
+                        "The direct-authority fixture has one exact comparison target."
+                    ),
+                    "standing": {
+                        "status": "open",
+                        "basis": "The target remains to be tested.",
+                    },
+                },
+            ),
+            self._request(
+                RECORD_BRANCH,
+                {
+                    "branch_id": "branch:branch.direct-authority-route",
+                    "question": "Does the exact comparison target survive testing?",
+                    "leverage_fingerprint": "direct-authority-route-comparison",
+                    "target_hook": "Test the exact comparison target.",
+                    "owner_refs": [
+                        {
+                            "id": "candidate:candidate.direct-authority-route",
+                            "role": "comparison target",
+                        }
+                    ],
+                },
+            ),
+            self._request(
+                SYNTHESIZE,
+                {
+                    "relation_question": (
+                        "How does the captured fact bear on the comparison target?"
+                    ),
+                    "inputs": [
+                        {
+                            "id": "evidence:evidence.direct-authority-route",
+                            "role": "captured fact",
+                        },
+                        {
+                            "id": "candidate:candidate.direct-authority-route",
+                            "role": "comparison target",
+                        },
+                    ],
+                    "compatibility_analysis": (
+                        "Both meanings concern the same exact comparison fixture."
+                    ),
+                    "derivation_or_incompatibility": (
+                        "No stronger consequence is justified by this fixture."
+                    ),
+                    "scope": "The two selected owner revisions only.",
+                    "strength": "heuristic",
+                    "edge_survival": "The exact comparison remains open.",
+                    "consequences": [],
+                },
+            ),
+            self._request(
+                RECORD_STRATEGY,
+                {
+                    "mission_continuation": "continue",
+                    "integrated_comparison": (
+                        "The exact comparison remains the current useful discriminator."
+                    ),
+                    "reconsideration_conditions": [
+                        {
+                            "condition": "Reconsider when the comparison is resolved.",
+                            "owner_refs": [],
+                        }
+                    ],
+                },
+            ),
+            self._request(CHECKPOINT, {}),
+        )
+        mission_owner = TypedWorkspaceId(IdentityKind.MISSION, "mission.1")
+
+        with (
+            mock.patch.object(
+                self.store, "get_head", wraps=self.store.get_head
+            ) as mission_reads,
+            mock.patch.object(
+                self.store,
+                "read_active_executive_epoch",
+                wraps=self.store.read_active_executive_epoch,
+            ) as epoch_reads,
+            mock.patch.object(
+                self.store, "read_metadata", wraps=self.store.read_metadata
+            ) as metadata_reads,
+        ):
+            for request in operations:
+                with self.subTest(operation=request["operation"]):
+                    before_mission = mission_reads.call_count
+                    before_epoch = epoch_reads.call_count
+                    before_metadata = metadata_reads.call_count
+                    response = self.interface.execute_semantic_operation(
+                        request,
+                        executive_epoch_id=epoch_id,
+                    )
+                    self.assertEqual(response["status"], "completed", response)
+                    self.assertIn(
+                        mock.call(mission_owner),
+                        mission_reads.call_args_list[before_mission:],
+                    )
+                    self.assertIn(
+                        mock.call("mission.1"),
+                        epoch_reads.call_args_list[before_epoch:],
+                    )
+                    self.assertIn(
+                        mock.call(),
+                        metadata_reads.call_args_list[before_metadata:],
+                    )
+
+    def test_historical_revision_reads_and_synthesis_rejections_are_local(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        candidate_a_input = {
+            "candidate_id": "candidate:candidate.direct-history.a",
+            "proposal_kind": "lemma",
+            "exact_statement": "The direct historical fixture has exact revision one.",
+            "standing": {
+                "status": "open",
+                "basis": "The fixture is intentionally unresolved.",
+            },
+            "non_inferences": ["This does not establish RH."],
+        }
+        candidate_b_input = {
+            "candidate_id": "candidate:candidate.direct-history.b",
+            "proposal_kind": "mechanism",
+            "exact_statement": "A distinct direct mechanism remains available.",
+            "mechanism": "Test the distinct mechanism against the exact observation.",
+            "standing": {
+                "status": "open",
+                "basis": "The mechanism remains to be tested.",
+            },
+            "non_inferences": ["This does not establish the mechanism or RH."],
+        }
+        candidate_a_response = self._execute(
+            RECORD_CANDIDATE,
+            candidate_a_input,
+            executive_epoch_id=epoch_id,
+        )
+        candidate_b_response = self._execute(
+            RECORD_CANDIDATE,
+            candidate_b_input,
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(
+            candidate_a_response["status"], "completed", candidate_a_response
+        )
+        self.assertEqual(
+            candidate_b_response["status"], "completed", candidate_b_response
+        )
+        candidate_a = candidate_a_response["result"]
+        candidate_b = candidate_b_response["result"]
+        self.assertEqual(candidate_a["revision"], 1)
+        self.assertEqual(candidate_b["revision"], 1)
+
+        synthesis = self._execute(
+            SYNTHESIZE,
             {
-                "observationId": "observation.late-after-checkpoint",
-                "materialKind": "output",
-                "content": "Late factual output remains preservable after terminal state.",
-                "rootThreadId": self.goal_thread_id,
-                "childThreadId": "child-thread:late-output",
+                "relation_question": (
+                    "Does the distinct mechanism survive the revision-one observation?"
+                ),
+                "inputs": [
+                    {"id": candidate_a["record_id"], "role": "observation"},
+                    {"id": candidate_b["record_id"], "role": "mechanism"},
+                ],
+                "compatibility_analysis": (
+                    "The two exact Candidate meanings are compatible but inconclusive."
+                ),
+                "derivation_or_incompatibility": (
+                    "The observation does not exclude the distinct mechanism."
+                ),
+                "scope": "The two selected Candidate revisions only.",
+                "strength": "heuristic",
+                "edge_survival": "The distinct mechanism remains open.",
+                "consequences": [
+                    {
+                        "kind": "evidence",
+                        "evidence_id": "evidence:evidence.direct-local-consequence",
+                        "statement": (
+                            "The revision-one observation does not exclude the mechanism."
+                        ),
+                        "scope": "The two selected Candidate revisions.",
+                        "strength": "heuristic",
+                        "semantic_role": "non_exclusion",
+                        "limitations": ["No mechanism is proved."],
+                        "non_inferences": ["Do not infer success."],
+                        "decision_consequence": "The mechanism remains available.",
+                    },
+                    {
+                        "kind": "candidate",
+                        "candidate": {
+                            "candidate_id": "branch:not-a-candidate",
+                            "proposal_kind": "lemma",
+                            "exact_statement": (
+                                "This deliberately targets the wrong owner kind."
+                            ),
+                            "standing": {
+                                "status": "open",
+                                "basis": "It proves consequence-local rejection.",
+                            },
+                        },
+                    },
+                ],
             },
             executive_epoch_id=epoch_id,
         )
-        self.assertEqual(captured["custody_status"], "store_cas_verified")
+        self.assertEqual(synthesis["status"], "completed", synthesis)
+        self.assertEqual(len(synthesis["result"]["records"]), 1)
+        self.assertEqual(len(synthesis["result"]["rejections"]), 1)
+        self.assertEqual(
+            synthesis["result"]["rejections"][0]["consequence_index"],
+            1,
+        )
+        self.assertEqual(
+            synthesis["result"]["records"][0]["record_id"],
+            "evidence:evidence.direct-local-consequence",
+        )
+
+        revised_a_input = dict(candidate_a_input)
+        revised_a_input["gaps"] = [
+            "This sentence belongs only to Candidate revision two."
+        ]
+        revised_a = self._execute(
+            RECORD_CANDIDATE,
+            revised_a_input,
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(revised_a["result"]["revision"], 2)
+        historical = self._execute(
+            RETRIEVE,
+            {
+                "mode": "read",
+                "purpose": "Read the exact first Candidate revision.",
+                "ids": [candidate_a["record_id"] + "@1"],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(historical["status"], "completed", historical)
+        self.assertEqual(
+            historical["result"]["items"][0]["id"],
+            candidate_a["record_id"] + "@1",
+        )
+        self.assertNotIn(
+            "This sentence belongs only to Candidate revision two.",
+            historical["result"]["items"][0]["readable_content"],
+        )
+
+    def test_purported_complete_rh_candidate_atomically_opens_a1(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        candidate_input = {
+            "candidate_id": "candidate:candidate.direct-complete-rh",
+            "proposal_kind": "proof_architecture",
+            "exact_statement": (
+                "Every nontrivial zero of the Riemann zeta function lies on "
+                "the critical line."
+            ),
+            "mechanism": (
+                "A purported unconditional argument proves the exact statement."
+            ),
+            "scope_and_reach": "complete proof of the Riemann Hypothesis",
+            "standing": {
+                "status": "open",
+                "basis": "The purported complete argument requires adversarial review.",
+            },
+            "non_inferences": [
+                "Do not infer that the purported proof has survived review."
+            ],
+        }
+        committed = self._execute(
+            RECORD_CANDIDATE,
+            candidate_input,
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(committed["status"], "completed", committed)
+        self.assertEqual(committed["result"]["revision"], 1)
+        stored = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="candidate.direct-complete-rh",
+        )
+        binding = self.store.read_candidate_a1_binding(
+            candidate_id="candidate.direct-complete-rh",
+            candidate_revision=int(stored["revision"]),
+            candidate_digest=str(stored["payload_digest"]),
+        )
+        binding.verify_issued()
+        self.assertEqual(binding.artifact_digest, stored["payload_digest"])
+        self.assertEqual(binding.hold_lifecycle, "open")
+        self.assertEqual(binding.canonical_effect, "none")
+        self.assertEqual(binding.mathematical_effect, "none")
+
+        replay = self._execute(
+            RECORD_CANDIDATE,
+            candidate_input,
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(replay["result"]["revision"], 1)
+        replayed_binding = self.store.read_candidate_a1_binding(
+            candidate_id="candidate.direct-complete-rh",
+            candidate_revision=int(stored["revision"]),
+            candidate_digest=str(stored["payload_digest"]),
+        )
+        self.assertEqual(replayed_binding.digest_sha256, binding.digest_sha256)
+        self.store.verify_integrity()
 
     def test_failed_before_checkpoint_is_terminal_from_authorized(self) -> None:
         epoch_id = self._authorize()

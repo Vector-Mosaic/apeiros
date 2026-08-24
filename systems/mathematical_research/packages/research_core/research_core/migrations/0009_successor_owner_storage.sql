@@ -69,6 +69,12 @@ FROM workspace_metadata;
 DROP TABLE workspace_metadata;
 ALTER TABLE workspace_metadata_v9 RENAME TO workspace_metadata;
 
+-- Raw capture may preserve sealed, opaque output that is not eligible for
+-- ordinary Evidence reads.  Keep the custody reason with the Blob metadata;
+-- schema-8 could not commit quarantined Blobs, so every carried row remains
+-- NULL here until a successor raw-capture write supplies a reason.
+ALTER TABLE blob ADD COLUMN quarantine_reason TEXT;
+
 CREATE TABLE executive_epoch_event (
     executive_epoch_id TEXT NOT NULL,
     event_ordinal INTEGER NOT NULL CHECK (event_ordinal > 0),

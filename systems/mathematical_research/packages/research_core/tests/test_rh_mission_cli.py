@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import io
 import json
 import sqlite3
@@ -182,6 +183,9 @@ class RhMissionCliTests(unittest.TestCase):
                 },
                 "execute_semantic_operation": {
                     "owner_method": "execute_semantic_operation"
+                },
+                "execute_formal_attempt": {
+                    "owner_method": "formal_attempt_runtime"
                 },
                 "reconstruct": {"owner_method": "reconstruct"},
                 "capture_native_material_observation": {
@@ -628,18 +632,15 @@ class RhMissionCliTests(unittest.TestCase):
                 "project.riemann_hypothesis",
                 "mission.example.rh.fixture6",
             )
-            self.assertEqual(
-                reopened.mission_projection()["mission"]["mission_id"],
-                "mission.example.rh.fixture6",
-            )
-            reconstructed = reopened.reconstruct()
-            current_strategy = reconstructed["current_strategy"]
-            self.assertIsNotNone(current_strategy)
-            assert current_strategy is not None
-            self.assertEqual(current_strategy["reference"]["revision"], 2)
-            self.assertTrue(current_strategy["document"]["selected_bets"])
-            self.assertIsNone(reconstructed["latest_executive_epoch"])
+            self.assertEqual(reopened.current_epoch()["state"], "not_opened")
             with reopened._store.snapshot_connection() as connection:
+                mission_rows = tuple(
+                    connection.execute(
+                        "SELECT revision, payload_json FROM mission_revision "
+                        "WHERE object_id = ? ORDER BY revision",
+                        ("mission.example.rh.fixture6",),
+                    )
+                )
                 branch_rows = tuple(
                     connection.execute(
                         "SELECT revision, payload_json FROM branch_revision "
@@ -654,13 +655,53 @@ class RhMissionCliTests(unittest.TestCase):
                         ("strategy.rh.primary.6",),
                     )
                 )
-            self.assertEqual(tuple(row["revision"] for row in branch_rows), (1, 2))
+                aggregate_rows = connection.execute(
+                    "SELECT COUNT(*) FROM mission_bundle_snapshot"
+                ).fetchone()[0]
+                writer_rows = connection.execute(
+                    "SELECT COUNT(*) FROM writer_epoch"
+                ).fetchone()[0]
+                epoch_rows = connection.execute(
+                    "SELECT COUNT(*) FROM executive_epoch_event"
+                ).fetchone()[0]
+                metadata = connection.execute(
+                    "SELECT canonical_authority_json, canonical_authority_digest "
+                    "FROM workspace_metadata WHERE singleton = 1"
+                ).fetchone()
+            self.assertEqual(tuple(row["revision"] for row in mission_rows), (1,))
             self.assertEqual(
-                tuple(row["revision"] for row in strategy_rows), (1, 2)
+                json.loads(mission_rows[0]["payload_json"]), seed["mission"]
             )
-            self.assertEqual(json.loads(branch_rows[0]["payload_json"]), seed["branches"][0])
+            self.assertEqual(tuple(row["revision"] for row in branch_rows), (1,))
+            self.assertEqual(tuple(row["revision"] for row in strategy_rows), (1,))
             self.assertEqual(
-                json.loads(strategy_rows[0]["payload_json"]), seed["strategies"][0]
+                json.loads(branch_rows[0]["payload_json"]),
+                seed["opening_branch"],
+            )
+            self.assertEqual(
+                json.loads(strategy_rows[0]["payload_json"]), seed["strategy"]
+            )
+            self.assertEqual(aggregate_rows, 0)
+            self.assertEqual(writer_rows, 1)
+            self.assertEqual(epoch_rows, 0)
+            authority = json.loads(metadata["canonical_authority_json"])
+            self.assertEqual(
+                set(authority),
+                {
+                    "binding_version",
+                    "source_class",
+                    "canonical_state_path",
+                    "canonical_state_sha256",
+                    "source_commit",
+                },
+            )
+            self.assertEqual(authority["binding_version"], 2)
+            self.assertEqual(authority["source_commit"], source_commit)
+            self.assertEqual(
+                hashlib.sha256(
+                    metadata["canonical_authority_json"].encode("utf-8")
+                ).hexdigest(),
+                metadata["canonical_authority_digest"],
             )
 
     def test_request_loader_rejects_duplicate_keys_and_relative_paths(self) -> None:
@@ -1132,6 +1173,145 @@ class RhMissionCliTests(unittest.TestCase):
             ],
         )
 
+    def test_formal_host_action_keeps_runtime_facts_server_owned_and_maps_control(
+        self,
+    ) -> None:
+        epoch, epoch_handle = _epoch_projection()
+        authority = object()
+        store = object()
+        cas = object()
+        lease = object()
+        adapter = object()
+        factual_result = {
+            "schema": "mr.formal_attempt_reconciliation.v1",
+            "session_id": "session.formal.1",
+            "attempt_id": "attempt.formal.1",
+            "attempt_state": "cancelled",
+            "provider_effect_certainty": "known",
+            "result_digest_sha256": "b" * 64,
+            "raw_capture": None,
+            "session_was_terminal": False,
+            "session_is_terminal": True,
+            "result_bound_to_session": True,
+            "terminal_transition_replayed": False,
+        }
+
+        class Facade:
+            _store = store
+            _cas = cas
+
+            @staticmethod
+            def current_epoch() -> dict[str, object]:
+                return epoch
+
+            @staticmethod
+            def _direct_epoch_authority(value: str) -> object:
+                self.assertEqual(value, epoch_handle)
+                return authority
+
+            @staticmethod
+            def _writer_lease() -> object:
+                return lease
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            release_root = root / "release"
+            codex_home = root / "codex-home"
+            release_root.mkdir()
+            codex_home.mkdir()
+            runtime_payload = {
+                "release_root": str(release_root),
+                "release_commit": "a" * 40,
+                "state_root": str(root / "formal-state"),
+                "codex_executable": str(Path(sys.executable).resolve()),
+                "codex_home": str(codex_home),
+                "outer_containment_id": "rh-host-boundary.1",
+                "trusted_mcp_server_ids": ["mcp.readonly"],
+                "trusted_app_ids": ["app.readonly"],
+                "polling_cadence_seconds": 0.125,
+            }
+            payload = {
+                "request": {
+                    "selected_bet_sha256": "c" * 64,
+                    "correction_basis": None,
+                },
+                "binding": {
+                    "rootThreadId": "thread.root",
+                    "executiveEpochId": epoch_handle,
+                },
+                "runtime": runtime_payload,
+            }
+            for requested, force_signal in (("cancel", None), ("force_stop", 99)):
+                with self.subTest(requested=requested):
+                    installed: dict[int, object] = {}
+
+                    def install(signum: int, handler: object) -> None:
+                        installed[int(signum)] = handler
+
+                    def execute(*args: object, **kwargs: object) -> object:
+                        self.assertEqual(args, (store,))
+                        control = kwargs["control"]
+                        signum = (
+                            int(TOOL.signal.SIGTERM)
+                            if force_signal is None
+                            else force_signal
+                        )
+                        handler = installed[signum]
+                        assert callable(handler)
+                        handler(signum, None)
+                        self.assertEqual(control.requested, requested)
+                        runtime = kwargs["runtime"]
+                        self.assertEqual(runtime.release_root, release_root)
+                        self.assertEqual(runtime.state_root, root / "formal-state")
+                        self.assertEqual(runtime.trusted_mcp_server_ids, ("mcp.readonly",))
+                        self.assertEqual(runtime.trusted_app_ids, ("app.readonly",))
+                        self.assertEqual(kwargs["authority"], authority)
+                        self.assertEqual(kwargs["adapter"], adapter)
+                        self.assertEqual(kwargs["lease"], lease)
+                        self.assertEqual(kwargs["selected_bet_sha256"], "c" * 64)
+                        self.assertIsNone(kwargs["correction_basis"])
+                        return SimpleNamespace(to_payload=lambda: factual_result)
+
+                    signal_patch = (
+                        patch.object(TOOL.signal, "SIGUSR2", force_signal, create=True)
+                        if force_signal is not None
+                        else patch.object(TOOL.signal, "SIGUSR2", None, create=True)
+                    )
+                    with (
+                        patch.object(
+                            TOOL,
+                            "build_formal_attempt_adapter",
+                            return_value=adapter,
+                        ) as built,
+                        patch.object(
+                            TOOL,
+                            "execute_formal_attempt_operation",
+                            side_effect=execute,
+                        ),
+                        patch.object(TOOL.signal, "getsignal", return_value="prior"),
+                        patch.object(TOOL.signal, "signal", side_effect=install),
+                        signal_patch,
+                    ):
+                        exit_code, result = self._run_bridge(
+                            _bridge_request("execute_formal_attempt", payload),
+                            Facade(),
+                        )
+                    self.assertEqual(exit_code, 0, result)
+                    self.assertEqual(result["data"], factual_result)
+                    built.assert_called_once()
+
+            model_injected = json.loads(json.dumps(payload))
+            model_injected["request"]["provider_id"] = "model-selected-provider"
+            exit_code, result = self._run_bridge(
+                _bridge_request("execute_formal_attempt", model_injected),
+                Facade(),
+            )
+            self.assertEqual(exit_code, 1)
+            self.assertEqual(
+                result["errors"][0]["code"],
+                "mission_host_bridge_request_invalid",
+            )
+
     def test_host_bridge_transports_large_semantic_input_and_owner_result(self) -> None:
         epoch, epoch_handle = _epoch_projection()
         large_text = "mathematical-content:" + ("x" * (5 * 1024 * 1024))
@@ -1233,47 +1413,17 @@ class RhMissionCliTests(unittest.TestCase):
             ],
         )
 
-    def test_host_bridge_replays_complete_owner_operation_past_old_busy_deadline(
-        self,
-    ) -> None:
+    def test_host_bridge_surfaces_sqlite_busy_without_automatic_replay(self) -> None:
         request = _bridge_request("reconstruct", {})
-        busy_attempts = int(5 / TOOL._SQLITE_BUSY_RETRY_CADENCE_SECONDS) + 1
-        busy = sqlite3.OperationalError("database is busy")
-        busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
-        busy.sqlite_errorname = "SQLITE_BUSY"
-        facade = SimpleNamespace(reconstruct=lambda: {"state": "reconstructed"})
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "bridge.json"
-            path.write_text(json.dumps(request), encoding="utf-8")
-            arguments = SimpleNamespace(request=str(path.resolve()))
-            options = {
-                "workspace_root": "C:\\rh-mission\\workspace",
-                "project_id": "project.rh",
-                "mission_id": "mission.1",
-            }
-            with (
-                patch.object(
-                    TOOL.MissionInterface,
-                    "open",
-                    side_effect=([busy] * busy_attempts) + [facade],
-                ) as opened,
-                patch.object(TOOL, "_wait_before_sqlite_busy_replay") as waited,
-            ):
-                result = TOOL._run_host_bridge(arguments, options)
-        self.assertEqual(result, {"state": "reconstructed"})
-        self.assertEqual(opened.call_count, busy_attempts + 1)
-        self.assertEqual(waited.call_count, busy_attempts)
-
-    def test_host_bridge_replays_extended_sqlite_busy_codes(self) -> None:
-        request = _bridge_request("reconstruct", {})
-        for error_code in (sqlite3.SQLITE_BUSY_RECOVERY, sqlite3.SQLITE_BUSY_SNAPSHOT):
+        for error_code in (
+            sqlite3.SQLITE_BUSY,
+            sqlite3.SQLITE_BUSY_RECOVERY,
+            sqlite3.SQLITE_BUSY_SNAPSHOT,
+        ):
             with self.subTest(error_code=error_code):
                 busy = sqlite3.OperationalError("database is busy")
                 busy.sqlite_errorcode = error_code
                 busy.sqlite_errorname = "SQLITE_BUSY_EXTENDED"
-                facade = SimpleNamespace(
-                    reconstruct=lambda: {"state": "reconstructed"}
-                )
                 with tempfile.TemporaryDirectory() as temporary:
                     path = Path(temporary) / "bridge.json"
                     path.write_text(json.dumps(request), encoding="utf-8")
@@ -1287,16 +1437,16 @@ class RhMissionCliTests(unittest.TestCase):
                         patch.object(
                             TOOL.MissionInterface,
                             "open",
-                            side_effect=[busy, facade],
+                            side_effect=busy,
                         ) as opened,
-                        patch.object(
-                            TOOL, "_wait_before_sqlite_busy_replay"
-                        ) as waited,
+                        self.assertRaises(TOOL.MissionInterfaceError) as raised,
                     ):
-                        result = TOOL._run_host_bridge(arguments, options)
-                self.assertEqual(result, {"state": "reconstructed"})
-                self.assertEqual(opened.call_count, 2)
-                waited.assert_called_once_with()
+                        TOOL._run_host_bridge(arguments, options)
+                self.assertEqual(raised.exception.code, "mission_operation_unavailable")
+                self.assertIn("no automatic replay occurred", str(raised.exception))
+                opened.assert_called_once_with(
+                    "C:\\rh-mission\\workspace", "project.rh", "mission.1"
+                )
 
     def test_host_bridge_does_not_retry_sqlite_locked(self) -> None:
         request = _bridge_request("reconstruct", {})
@@ -1314,7 +1464,6 @@ class RhMissionCliTests(unittest.TestCase):
             }
             with (
                 patch.object(TOOL.MissionInterface, "open", side_effect=locked) as opened,
-                patch.object(TOOL, "_wait_before_sqlite_busy_replay") as waited,
                 self.assertRaises(sqlite3.OperationalError) as raised,
             ):
                 TOOL._run_host_bridge(arguments, options)
@@ -1322,7 +1471,6 @@ class RhMissionCliTests(unittest.TestCase):
         opened.assert_called_once_with(
             "C:\\rh-mission\\workspace", "project.rh", "mission.1"
         )
-        waited.assert_not_called()
 
     def test_host_bridge_rejects_shape_identity_and_epoch_mismatches(self) -> None:
         epoch, epoch_handle = _epoch_projection()
@@ -1476,18 +1624,13 @@ class RhMissionCliTests(unittest.TestCase):
             "reconstruct",
             {},
         )
-        with patch.object(
-            TOOL.MissionInterface,
-            "capabilities",
-            side_effect=AssertionError("bridge dispatch must not query self-description"),
-        ) as capabilities:
-            exit_code, result = self._run_bridge(
-                request,
-                SimpleNamespace(reconstruct=lambda: {"state": "reconstructed"}),
-            )
+        self.assertFalse(hasattr(TOOL.MissionInterface, "capabilities"))
+        exit_code, result = self._run_bridge(
+            request,
+            SimpleNamespace(reconstruct=lambda: {"state": "reconstructed"}),
+        )
         self.assertEqual(exit_code, 0, result)
         self.assertEqual(result["data"], {"state": "reconstructed"})
-        capabilities.assert_not_called()
 
     def test_host_bridge_requires_the_mapped_owner_method_to_be_callable(self) -> None:
         request = _bridge_request("reconstruct", {})

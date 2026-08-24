@@ -15,7 +15,7 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
-from research_core.candidate_contract import prepare_candidate_revision  # noqa: E402
+from research_core.candidate_revision import prepare_candidate_revision  # noqa: E402
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
@@ -28,19 +28,13 @@ from research_core.mission_executive import (  # noqa: E402
 )
 from research_core.mission_frontier import read_mission_strategy_head  # noqa: E402
 from research_core.mission_interface import MissionInterface  # noqa: E402
-from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import attest_current_principal  # noqa: E402
-from research_core.workspace_schema import (  # noqa: E402
-    IdentityKind,
-    RevisionRef,
-    TypedWorkspaceId,
-)
 from research_core.workspace_store import (  # noqa: E402
     StaleCommandError,
     WorkspaceIntegrityError,
 )
-from research_core_test_support import mission_runtime_bootstrap_document  # noqa: E402
+from test_mission_interface_direct import _direct_genesis_fixture  # noqa: E402
 
 
 def _digest(document: Mapping[str, Any]) -> str:
@@ -50,7 +44,7 @@ def _digest(document: Mapping[str, Any]) -> str:
 class DirectStoreGuardTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        loaded = load_canonical_snapshot(REPO_ROOT)
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
         if not loaded.ok or loaded.value is None:
             raise AssertionError(loaded.failure)
         cls.canonical = loaded.value
@@ -58,25 +52,12 @@ class DirectStoreGuardTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        document = mission_runtime_bootstrap_document()
-        document["contexts"] = []
-        document["sessions"] = []
-        document["reservations"] = []
-        capsule = document["strategies"][0]["decision_capsule"]
-        capsule["evidence_basis"] = []
-        document["strategies"][0]["decision_capsule_sha256"] = hashlib.sha256(
-            canonical_json_bytes(capsule)
-        ).hexdigest()
-        validated = validate_mission_bundle(document)
-        self.assertTrue(validated.ok, validated.failure)
-        assert validated.value is not None
         self.interface = MissionInterface.initialize_from_owner(
             Path(self.temporary.name) / "mission",
             project_id="project.rh",
             mission_id="mission.1",
             canonical_snapshot=self.canonical,
-            mission_bundle=validated.value,
-            authority_source_ref="owner.authorization.research.1",
+            genesis_seed=_direct_genesis_fixture(),
             owner_command_id="direct-store-guards.genesis",
         )
         self.store = self.interface._store
@@ -166,24 +147,13 @@ class DirectStoreGuardTests(unittest.TestCase):
                 )
 
             current_branch = checkpoint.document["transitive_owner_refs"][0]
-            historical = self.store.get_revision(
-                RevisionRef(
-                    TypedWorkspaceId(
-                        IdentityKind.BRANCH,
-                        str(current_branch["identity"]),
-                    ),
-                    1,
-                )
-            )
-            self.assertIsNotNone(historical)
-            assert historical is not None
             unreachable_document = deep_thaw(checkpoint.document)
             unreachable_document["transitive_owner_refs"].append(
                 {
                     "kind": "branch",
-                    "identity": str(current_branch["identity"]),
+                    "identity": "branch.unreachable",
                     "revision": 1,
-                    "payload_sha256": str(historical.payload_digest),
+                    "payload_sha256": str(current_branch["payload_sha256"]),
                 }
             )
             unreachable_document["transitive_owner_refs"] = sorted(

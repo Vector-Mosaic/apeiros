@@ -22,7 +22,7 @@ const PINNED_MODEL_CATALOG_SOURCE = path.resolve(
   'assets',
   `codex-model-catalog.${PINNED_CODEX_CLI_VERSION}.json`,
 )
-const PINNED_MODEL_CATALOG_SHA256 = '4fa809978297faa3e26acdf4fcdac44d711bf02da978ceef66cd503cf7064248'
+const PINNED_MODEL_CATALOG_SHA256 = 'b4a5a6e195d5344ccd20a8d8553482bbea9e375eaef709facf9b8e5ce227cc79'
 
 function modelProjection(): Record<string, unknown> {
   const inputSchema = {
@@ -158,13 +158,26 @@ test('config owns only fixed transport identity and model launch facts', () => {
   assert.equal(config.modelCatalogPath, built.modelCatalogPath)
   assert.equal(config.codexHome, built.overrides.codexHome)
   assert.equal(config.missionModelProjection.inputSchema.type, 'object')
+  assert.deepEqual(config.trustedMcpServerIds, [])
+  assert.deepEqual(config.trustedAppIds, [])
 })
 
-test('pinned model catalog is the complete Codex 0.144.1 Sol record narrowed only to Ultra', () => {
+test('config applies no repository length ceiling to a path-safe Mission identity', () => {
+  const built = fixture()
+  const missionId = `mission.${'research-lineage.'.repeat(20)}rh`
+
+  const config = readMissionHostConfig(missionId, built.overrides)
+
+  assert.equal(config.missionId, missionId)
+})
+
+test('pinned model catalog preserves Sol/Ultra and removes finite internal result truncation', () => {
   const bytes = fs.readFileSync(PINNED_MODEL_CATALOG_SOURCE)
+  const source = bytes.toString('utf8')
   assert.equal(PINNED_CODEX_CLI_VERSION, '0.144.1')
   assert.equal(createHash('sha256').update(bytes).digest('hex'), PINNED_MODEL_CATALOG_SHA256)
-  const catalog = JSON.parse(bytes.toString('utf8')) as {
+  assert.ok(source.includes('"limit": 9223372036854775807'))
+  const catalog = JSON.parse(source) as {
     models: Array<Record<string, unknown>>
   }
   assert.deepEqual(Object.keys(catalog), ['models'])
@@ -178,7 +191,10 @@ test('pinned model catalog is the complete Codex 0.144.1 Sol record narrowed onl
   ])
   assert.equal(typeof model.base_instructions, 'string')
   assert.equal(typeof model.model_messages, 'object')
-  assert.equal(typeof model.truncation_policy, 'object')
+  const truncationPolicy = model.truncation_policy as Record<string, unknown>
+  assert.equal(truncationPolicy.mode, 'tokens')
+  assert.equal(typeof truncationPolicy.limit, 'number')
+  assert.ok(Number(truncationPolicy.limit) > 1e18)
 })
 
 test('production launch derives internal contract paths from the immutable release root', () => {

@@ -1,189 +1,193 @@
-# Research Attempt Adapter
+# Formal research Attempt adapter
 
-This internal Workstation Control package owns concrete research Attempt
-identity, lifecycle, provider references, cancellation, fencing, retry, and
-restart reconciliation. It is an execution adapter, not a research scheduler,
-Mission coordinator, mathematical Evidence authority, or proof-state writer.
+This package is the Workstation Control owner for a concrete formal research
+Attempt. It stages an exact immutable input set, journals external effects,
+owns process cancellation and reconciliation, seals provider output, and
+returns verified operational facts. It does not choose research, interpret
+mathematics, create Strategy or Context, or admit an Evidence claim.
 
-Intent binding `wc.research_attempt_intent_binding.v5` freezes exact ID and
-SHA-256 pairs for the Project, Mission, Session, Context, semantic work unit,
-execution configuration, coordination authority, and authorization authority.
-Branch and Strategy ID/digest pairs are either wholly present or wholly absent,
-so Mission-support work has no fabricated Branch owner. The binding also
-freezes the provider/model/reasoning-effort profiles, sandbox, source commit/tree digest,
-requested vCPU, memory, disk, timeout and output ceilings, exact allowed-tool
-set, network policy/allowlist, cancellation policy, working directory, prompt,
-output root, issuer execution-policy digest, Context-composition-policy digest,
-provider-input-capability digest, and sorted exact source-attachment inventory.
-These values are operational bindings; the adapter does not interpret their
-research meaning.
+## Boundary
 
-The SQLite journal schema is version 6 and append-only. An Attempt is persisted
-before a provider can be called. Ambiguous launch or cancellation effects become
-`unknown`, block blind retry, and may only be inspected by reconciliation. A
-semantic retry is allowed only after a known failed or cancelled Attempt; it
-retains a byte-identical binding digest and receives a new Attempt ID and
-sequence. Earlier journal schemas fail closed and are not migrated by this
-package.
+Mathematical Research issues the Session. Workstation accepts only
+`FormalSessionBinding`, an opaque binding containing the MR-issued Session ID
+and digest plus its exact Mission, Strategy, selected-bet hash, and Context
+references. Assignment content is carried in staged files. Workstation does
+not copy the question, purpose, expected result, Branch ontology, or a
+delegation policy into a competing Session contract.
 
-After input staging, `ResearchAttemptAdapter.issue_prepared_attempt_receipt`
-may issue a process-sealed `PreparedAttemptReceipt` v2 over the exact current
-PREPARED journal-v6 projection. It binds Attempt/chain/sequence/predecessor,
-fence, intent semantic and operational digests, the complete record projection,
-the exact provider/model/reasoning effort, and the deterministic staged inventory. Public structural construction or
-alteration carries no issuer authority. The Store-facing
-`verify_issued_prepared_attempt_receipt` operation reopens the current journal,
-requires the exact active fence, complete retry lineage, durable staging event,
-and verified source/staged bytes, then rejects stale or substituted receipts.
-The receipt is observation-only: it authorizes no dispatch, retry, settlement,
-Admission, or mathematical conclusion. Its process-local seal is not persisted;
-after restart the adapter reissues from journal truth.
+`AttemptIntent` is operational. It binds one new Attempt identity to the
+Session, readiness state, coordination and authorization, exact source
+commit/tree digest, provider/model/effort, actual requested resources, baseline
+capabilities, exact selected capabilities, network boundary reference,
+immutable input files, and launch worktree. The selected-capability projection
+is the Mission/Host shape: local skill/plugin release roots, exact MCP-server
+and app tool allowlists, and an optional
+`isolated_ephemeral_unauthenticated` browser. It has no credential, command, or
+URL field.
 
-For a terminal Attempt, `issue_attempt_termination_observation` may issue a
-process-sealed `AttemptTerminationObservation` v2 over the exact current
-journal-v6 record and its complete ordered event history. The fact binds the
-Attempt chain/sequence/predecessor, fence and intent identities/digests,
-record and history digests, exact termination event, closed termination class,
-and provider-effect certainty. A primary on-time provider observation is bound
-separately from the latest terminal late observation. In particular, an
-`unknown` Attempt remains `unknown_effect` even when later terminal provider
-evidence is preserved; that evidence never becomes its primary resolution.
-Provider launch rejection and cancellation before launch are distinct
-pre-effect classes, while a known provider cancellation records whether a
-provider cancellation request crossed the durable journal boundary.
-`verify_issued_attempt_termination_observation` reopens the current journal,
-revalidates the exact retry lineage and event history, reissues the fact, and
-rejects structural forgeries, alterations, and stale observations. This value
-is observation-only and conveys no retry, operational closeout, settlement,
-Admission, dispatch, or mathematical authority. Its process-local seal is not
-persisted and must be reissued from journal truth after restart.
+There is no repository-owned token, elapsed-time, output-size, Context-size,
+attachment-size/count, cost, Attempt-count, retry-count, or tool-count ceiling.
+Physical/provider limitations are observed as provider facts; they are not
+invented here as research budgets or automatic stop conditions.
 
-`ProviderInputCapability` v3 is provider-issued technical truth, not execution
-authorization. It binds the exact provider/profile/model/reasoning-effort identity, closed
-`stdin_prompt` transport, hard prompt-byte ceiling, closed deterministic
-measurement profile, hard prompt-unit ceiling, nullable qualification-receipt
-digest, attachment count/byte ceilings, sorted media and encoding support,
-binary-encoding support, staged-input support, and a canonical digest. A
-measurement profile defines local units; it is not silently treated as an exact
-vendor tokenizer. Callers cannot supply a free capability mapping.
-`ResearchAttemptAdapter.input_capability` returns the registered provider's exact
-record. `assess_prompt_bytes` validates the provider's raw measurement and
-issues a process-sealed `PromptInputAssessment` v2 over immutable bytes before
-CAS installation, binding the capability, provider/profile/model/reasoning effort, prompt digest
-and byte length, measurement profile, measured units, and fit result. Public
-structural construction does not carry issuer authority. Creation owners can
-call `verify_issued_prompt_assessment` with the live value and exact bytes to
-verify its seal and reissue current provider truth immediately before commit;
-only the structural document and digest persist. Prepare and both dispatch
-pre-effect gates reissue and independently validate the assessment. Mission
-policy may narrow provider limits but cannot raise them.
+## Staged input
 
-For every prepared Attempt, journal v6 records the exact source descriptors and
-the deterministic Workstation-derived layout before the first copy effect. The
-adapter copies each verified regular source file into
-`.<journal-name>.research-attempt-inputs/<attempt-id>/<logical-name>`. Logical
-names are canonical portable relative paths; absolute, empty, dot, dot-dot,
-reserved, duplicate, and Windows case-fold-colliding names fail closed. Source,
-staging, provider-output, and artifact-custody boundaries must be disjoint.
-Copy and pre-launch verification reject symlink/reparse traversal, containment
-escape, hard-link identity conflicts, size/digest drift, layout collisions, and
-source or staged-copy mutation. Zero-byte files and nullable binary encoding are
-valid. Reopen reconstructs the exact journaled layout and recovery never stages,
-launches, or repairs it implicitly.
+`prepare(session, intent, fence_id=...)` copies zero or more
+`SourceAttachment` files into an Attempt-owned read-only staging directory.
+Attachment sources must be strictly beneath one of the zero-or-more trusted
+source roots independently injected into the adapter constructor. Those roots
+are exact normalized non-link directories disjoint from the protected root and
+all Attempt-owned stores; an Attempt cannot authorize its own source path. Zero
+configured roots is valid only when the Attempt has no attachments.
+Every source and copy is checked for exact size/digest, regular-file identity,
+portable collision-free logical name, and link/reparse safety. The fixed
+`bootstrap.manifest.json` contains only opaque owner bindings, the Attempt
+intent digest, and staged logical-name/digest/media facts. It contains no
+private source/CAS path and no research body.
 
-Providers never receive the full Attempt intent or CAS/source paths. The
-adapter derives one closed `ProviderExecutionSpec` v3 containing only the opaque
-Attempt binding digest, provider/profile/model/reasoning effort, operational policy and minima,
-working/output paths, prompt digest/length/assessment binding, and
-non-authoritative staged-copy layout. Immediately before launch, the adapter
-reopens and rehashes the private prompt source and passes immutable prompt bytes
-through `LaunchRequest`; its representation hides the bytes, and process
-metadata never stores them. Reconcile receives only digest/length/assessment
-bindings, never a prompt body or path. An attachment-capable provider may
-receive one staging root, not individual source paths; provider-visible copies
-may mutate and are never canonical Evidence. The Context packet itself remains
-the singular stdin prompt and is not duplicated as a staged attachment.
+The worker receives a small fixed bootstrap object pointing to that manifest
+and naming the exact output and scratch roots. Full Context is never serialized
+into a receipt or stdin prompt.
+The adapter and Codex provider both rehash the manifest and every staged file
+immediately before provider use. Extra, missing, linked, hard-linked, moved, or
+changed input fails closed.
 
-Provider observations and output are untrusted input. An observation must carry
-the frozen `provider_id`; its first legitimate `provider_ref` may bind under
-that provider and is immutable afterward. A wrong provider ID or foreign
-reference records `unknown`, evidence-only state under the original reference,
-admits no foreign artifact, and cannot clear recovery.
+## Effect lifecycle
 
-Accepted terminal or late artifacts carry an exact media type and nullable
-encoding and are copied into the adapter-owned
-journal-adjacent store
-`.<journal-name>.research-attempt-artifacts/<attempt-id>/sha256-<digest>.artifact`.
-The provider output and seal roots must be disjoint. Sealing verifies lexical
-and resolved containment, path components and files against symlink/reparse
-traversal, single-hard-link regular-file identity before/during/after copy,
-declared size and SHA-256, and collision-safe publication. The exact sealed
-inventory is journaled. `verify_sealed_artifacts` accepts only that exact
-recorded inventory and reopens and rehashes the canonical seal bytes before an
-upstream semantic owner may admit them as Evidence.
+The public lifecycle is:
 
-An injected `SourceVerifier` must prove the exact launch worktree before the
-journal records `launch_requested` or a provider is called. `GitSourceVerifier`
-defines its source digest as SHA-256 over the raw
-`git ls-tree -r -z --full-tree HEAD` bytes; callers using another canonical
-source digest must inject a verifier implementing that exact algorithm.
+- `install_fence(fence)`
+- `prepare(session, intent, fence_id=...)`
+- `dispatch(attempt_id)`
+- `reconcile(attempt_id)` or `recover()`
+- `request_cancel(attempt_id)` for graceful process-group signalling
+- `force_stop(attempt_id)` only for an explicit owned-process-tree kill
+- `retry(previous_attempt_id, corrected_intent, fence_id=...)`
+- `verify_result(attempt_id)`
 
-Providers return a typed `ResourceEnforcementReport`. Each intent carries an
-`ExecutionPolicyRequirements` value with explicit minimum enforcement for
-resources, tools, network, and sandbox. Enforcement levels are ordered
-`unsupported < best_effort < hard`; dispatch fails before provider effect when
-any reported category is below its frozen minimum. The adapter does not infer
-minimums from data sensitivity, evaluation status, or any other semantic label.
-The fixed fake provider used by tests makes its reported hard output ceiling
-falsifiable: launch persists the exact Attempt binding and requested
-`max_output_bytes`, and launch, cancellation, reconciliation, and explicit
-observation installation all reject an aggregate artifact declaration above
-that ceiling or a changed backend binding. The adapter independently reopens
-every admitted artifact and validates its actual size and digest, so failed and
-cancelled observations cannot bypass the same output bound. This synthetic
-enforcement supports disposable adapter qualification only; it is not a claim
-about Codex or another live provider.
+`dispatch` appends `launch_requested` before calling the provider, then
+re-verifies source and staged custody. Stable operation keys make effect calls
+idempotent. `CodexExecProvider` persists one immutable launch binding and
+starts one detached Attempt-owned worker. That worker owns one dedicated Codex
+App Server, records its process-birth identity and process-group/Job-Object
+binding, and writes one atomic terminal observation itself. A replacement
+provider process observes the same worker as `RUNNING` or reads that terminal
+record; it never relaunches. `UNKNOWN` is reserved for genuinely missing,
+corrupt, or dead-without-terminal supervisor facts, not ordinary provider
+restart. Late output after UNKNOWN or fencing is sealed as evidence-only and
+cannot change the trusted head.
 
-SQLite stores only bounded identifiers, safe lifecycle metadata, digests,
-attachment descriptors, deterministic staging paths, artifact media/encoding,
-and other absolute operational paths. Prompt, staged-input, and provider-output
-bodies remain outside SQLite; accepted artifact bytes live in the adapter-owned
-seal store. Restart recovery never launches work.
+Retry is contextual, not counted. It requires a known terminal failure,
+graceful cancellation, or explicit force-stop plus a new Attempt identity,
+exact same Session, an explicit correction basis, and a changed operational
+binding or readiness-state digest. An unchanged retry is rejected and UNKNOWN
+cannot retry. There is no maximum chain length.
 
-`CodexExecProvider` invokes only the noninteractive CLI boundary under the
-repository-owned RH cognitive policy: provider `openai`, model
-`gpt-5.6-sol`, and session reasoning effort `ultra`. It passes exact frozen
-`--model`, `model_provider`, `model_reasoning_effort`, and `--sandbox`
-configuration with `--strict-config`, `--ignore-user-config`, and
-`--ignore-rules`; any mismatch fails before process creation. Formal Attempts
-also disable both native multi-agent feature lanes, and JSONL validation rejects
-any child/collaboration event, so Goal-mode native delegation remains the sole
-recursive agent boundary. It also rejects exact structured model-reroute events
-and, because Codex Exec 0.144.1 projects reroutes into a lossy generic error
-item, conservatively rejects every completed runtime error item without reading
-its message text. Process metadata v4 and completion metadata v4 bind the
-requested provider/model/effort, `multi_agent_enabled: false`, and the closed
-runtime-evidence counts; they do not claim an unexposed backend response model.
-On Windows it resolves the shell-false-compatible `codex.cmd` or
-`codex.exe` executable rather than relying on a PowerShell command alias. Its
-unqualified code-versioned capability for this tranche permits at most 262,144
-UTF-8 prompt bytes and 262,144 `utf8_bytes_v1` units, with a null qualification
-receipt. Null means that no separate qualification receipt is claimed; it does
-not disable exact prompts within this conservative code-owned ceiling. The
-capability also permits UTF-8 `application/json`,
-`application/x-ndjson`, and `text/plain`; it reports zero attachment count and
-bytes, no binary encoding, and no staged-input support. Codex argv never uses
-`--add-dir`; generic staging remains qualified only through the fixed fake
-provider. No larger Codex stdin limit is advertised until a separate bounded
-exact-source qualification supplies its receipt and supports a code-versioned
-measurement profile. Codex output
-declares and strictly validates UTF-8 text, JSON, or JSONL before sealing:
-`final_message` and `stderr` are `text/plain`, `process_record` is
-`application/json`, and `codex_jsonl` is `application/x-ndjson`. Its wall-clock
-timeout and post-run output-size check are best-effort; vCPU, memory, disk, tool,
-and network enforcement are unsupported by the bare local CLI provider. Callers
-must select compatible explicit minima. It never uses Desktop/UI automation or
-the dangerous sandbox bypass. Unit tests use the fake provider or subprocess
-stubs and never launch real Codex. Nothing in this package establishes
-live-provider behavior, mathematical correctness, Admission, publication
-authority, or proof.
+`request_cancel` records a durable graceful request which the worker delivers
+as `turn/interrupt`; it never waits on a repository deadline and never
+escalates to KILL. `force_stop` is a separate durable operation. The worker
+terminates only its exact App Server process group on POSIX or named Job Object
+on Windows. Reconciliation observes the eventual terminal state. Polling
+cadence is an injected transport fact, not an elapsed-time limit.
+
+## Selected capabilities
+
+`baseline_capabilities` selects only the three built-in baseline families: shell, live
+web search, and native delegation. It is not a total semantic-tool list. The
+unbounded exact additional tool projection is `selected_capabilities`:
+
+- local skill/plugin roots are resolved strictly inside the immutable release,
+  must be non-link directories, and are passed as App Server
+  `selectedCapabilityRoots`;
+- every selected MCP server and app must match an ID from the provider's
+  server-side trusted preconfiguration, and only its named tools are enabled;
+- every trusted but unselected connector is explicitly disabled;
+- zero selections disable skills, plugins, MCP, apps, and browser;
+- browser selection enables only the isolated ephemeral unauthenticated mode;
+- automatic skill/MCP dependency installation, plugin sharing, remote plugins,
+  inherited app defaults, destructive tools, and open-world tools stay off.
+
+There is no three-tool semantic ceiling: any number of exact tools can be
+selected across the MCP/app allowlists, and local roots can expose their
+selected capabilities. The fixed model remains `openai` /
+`gpt-5.6-sol` / `ultra` with provider fallback disabled.
+Codex 0.144.1 has no null/unbounded V2 delegation-capacity value, so the process
+uses the runtime's signed-integer representational maximum to remove its default
+four-thread backpressure. This does not allocate workers or impose a repository
+quota; provider and physical capacity remain observed facts. The formal provider
+also requires the exact pinned model catalog file from inside the Host-selected
+immutable release and passes it explicitly to App Server. The provider rejects a
+relative, linked, multiply linked, non-regular, missing, or out-of-release catalog,
+so Formal Attempts cannot fall back to Codex's bundled finite internal result
+truncation. The pinned release uses the same signed-integer maximum as the
+0.144.1 compatibility representation; remove that override when a pinned Codex
+release supports a genuinely disabled or unbounded policy.
+
+## Public networking and credentials
+
+`NetworkPolicy.PUBLIC` is valid only when the Attempt carries the exact ID and
+digest of a `VerifiedOuterContainment` independently injected into the adapter.
+The Codex provider is separately constructed with that same verified fact and
+rechecks equality. An Attempt request cannot self-attest its own containment.
+The boundary fact requires public-only egress plus denial of private/internal,
+metadata, and inbound access. If the real outer sandbox cannot establish those
+facts, PUBLIC execution is rejected; Codex's own network toggle is never
+misrepresented as public-secretless containment.
+
+[Private operational or separate-project material omitted.]
+
+- `shell_environment_policy.inherit="none"`;
+- a permission profile that reads source/staged input, writes only private
+  scratch/output, and denies the protected root;
+- live web search for verified PUBLIC execution;
+- no inherited user config or repository rules;
+- fixed `openai` / `gpt-5.6-sol` / `ultra` with no fallback.
+
+The adapter adds no thread, worker, turn, token, output, Context, objective,
+RPC, shutdown, duration, or Attempt limit. Only documented top-level App Server
+envelopes and process exit classify the Attempt: top-level model reroute,
+top-level error, failed/interrupted terminal turn, and unrequested process exit
+are provider failures. Nested tool payloads and handled tool errors remain raw
+retained material and do not fail the whole Attempt. Delegation events remain
+ordinary factual runtime observations.
+
+## Output custody and result
+
+After the owned App Server tree is terminal, the worker recursively inventories
+every file under both exact Attempt output and scratch roots. It follows no
+links, streams every digest, rechecks file identity after hashing, and rejects
+symlinks/reparse points, hardlinks, special files, and scan-time mutation. There
+is no file-count, byte-size, depth, extension, or media-type ceiling. Provider
+control files live only under the disjoint provider state root, so no research
+file is silently excluded. Each artifact retains its custody root and exact
+relative path. The adapter copies the complete inventory into a disjoint
+content-addressed seal store, verifies source identity again, and journals all
+sealed entries, including distinct paths with identical bytes.
+
+`verify_result(attempt_id)` rereads the current append-only journal and freshly
+rehashes the exact staged inventory and every sealed artifact. It returns a
+typed `AttemptResult` binding the Session/Attempt, source, provider/model,
+fence/effect certainty, requested and observed resource facts, manifest and
+inventory digests, evidence-only classification, event-history digest, and
+canonical `result_digest`. It is a factual operational projection, not an
+issued receipt, HMAC attestation, settlement, or mathematical acceptance.
+
+## Tests
+
+Run:
+
+```powershell
+python -m unittest discover -s systems/workstation_control/packages/research_attempt_adapter/tests -p test_*.py
+```
+
+The suite covers zero/many/large staged files without repository caps,
+constructor-owned source authorization and protected/store disjointness,
+append-before-effect crash recovery, post-journal rehash, contextual unbounded
+retry, UNKNOWN blocking, graceful cancel versus explicit force-stop,
+constructor-bound containment, exact selected-capability projection with 100
+tools, zero-selection disablement, strict App Server configuration, top-level
+terminal classification, a real detached worker against a fake App Server,
+RUNNING and terminal reconciliation across provider replacement without
+relaunch, complete recursive output/scratch inventory, hardlink rejection,
+exact Git source verification, origin-preserving sealing, and fresh tamper
+rejection.

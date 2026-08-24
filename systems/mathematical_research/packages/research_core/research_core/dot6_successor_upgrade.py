@@ -33,7 +33,8 @@ from .migration_executor import (
     _read_only_logical_digest,
 )
 from .mission_frontier import StrategyRevision
-from .mission_model import successor_mission_contract
+from .mission_owner import successor_mission_contract
+from .research_model import CanonicalStateSnapshot
 from .workspace_paths import WorkspacePathError, WorkspacePaths
 from .workspace_recovery import (
     BackupSet,
@@ -63,6 +64,7 @@ from .workspace_store import (
     _validated_schema_v8_root_refresh,
     _validated_transition_journal_chain,
     _validated_writer_epoch_chain,
+    _verified_live_canonical_authority,
     _workspace_root_digest_for_connection,
     _writer_digest,
 )
@@ -278,6 +280,7 @@ def _request_payload(
     target_release: str,
     source: _successor_conversion.SuccessorSourceState,
     conversion: _successor_conversion.SuccessorConversionResult,
+    target_canonical_authority_digest: str,
 ) -> dict[str, object]:
     return {
         "contract": UPGRADE_CONTRACT,
@@ -293,6 +296,7 @@ def _request_payload(
         "source_digest": source.digest_sha256,
         "target_digest": conversion.target_digest,
         "conversion_digest": conversion.digest_sha256,
+        "target_canonical_authority_digest": target_canonical_authority_digest,
     }
 
 
@@ -501,6 +505,7 @@ def _apply_transaction(
     backup: BackupSet,
     source: _successor_conversion.SuccessorSourceState,
     conversion: _successor_conversion.SuccessorConversionResult,
+    target_canonical_authority: Mapping[str, Any],
     request: Mapping[str, object],
     source_logical_digest: str,
     created_at: str,
@@ -508,6 +513,7 @@ def _apply_transaction(
     fault_hook: Callable[[str, Mapping[str, Any]], None] | None,
 ) -> Dot6SuccessorUpgradeResult:
     request_value = canonical_payload(request)
+    target_authority_value = canonical_payload(target_canonical_authority)
     if connection.in_transaction:
         raise _reject("upgrade_connection_invalid", "upgrade requires autocommit")
     connection.execute("PRAGMA foreign_keys = OFF")
@@ -548,6 +554,10 @@ def _apply_transaction(
                 "target_release": request["target_release"],
                 "source_digest": conversion.source_digest,
                 "target_digest": conversion.target_digest,
+                "source_canonical_authority_digest": (
+                    backup.manifest.store.canonical_authority_digest
+                ),
+                "target_canonical_authority_digest": target_authority_value.sha256,
                 "retired_heads": [
                     item.to_payload() for item in conversion.retired_heads
                 ],
@@ -673,7 +683,7 @@ def _apply_transaction(
             "auxiliary_writes_digest": empty_value.sha256,
             "evidence_head_advances_digest": empty_value.sha256,
             "authorization_digest": authorization_value.sha256,
-            "canonical_effect": "none",
+            "canonical_effect": "exact_authorized_delta",
             "predecessor_digest": metadata["transition_head_digest"],
             "created_at": created_at,
         }
@@ -686,7 +696,7 @@ def _apply_transaction(
                 commit_no,
                 DOT6_PROJECT_ID,
                 "0" * 64,
-                str(metadata["canonical_authority_digest"]),
+                target_authority_value.sha256,
                 transition_digest,
                 UPGRADE_COMMAND_ID,
                 UPGRADE_ACTOR,
@@ -700,7 +710,7 @@ def _apply_transaction(
             "evidence_head_advances_json, evidence_head_advances_digest, "
             "authorization_json, canonical_effect, predecessor_digest, digest_sha256, "
             "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, '[]', ?, ?, "
-            "'none', ?, ?, ?)",
+            "'exact_authorized_delta', ?, ?, ?)",
             (
                 sequence_no,
                 DOT6_PROJECT_ID,
@@ -722,7 +732,7 @@ def _apply_transaction(
         root_digest = _workspace_root_digest_for_connection(
             connection,
             project_id=DOT6_PROJECT_ID,
-            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            canonical_authority_digest=target_authority_value.sha256,
             root_digest_version=5,
             operating_mode="mission_runtime",
         )
@@ -767,8 +777,17 @@ def _apply_transaction(
             "UPDATE workspace_metadata SET application_version = ?, schema_version = 9, "
             "current_project_commit = ?, current_root_digest = ?, "
             "transition_head_digest = ?, updated_at = ?, operating_mode = "
-            "'mission_runtime', root_digest_version = 5 WHERE singleton = 1",
-            (APPLICATION_VERSION, commit_no, root_digest, transition_digest, created_at),
+            "'mission_runtime', root_digest_version = 5, canonical_authority_json = ?, "
+            "canonical_authority_digest = ? WHERE singleton = 1",
+            (
+                APPLICATION_VERSION,
+                commit_no,
+                root_digest,
+                transition_digest,
+                created_at,
+                target_authority_value.text,
+                target_authority_value.sha256,
+            ),
         )
 
         if _owner_heads(connection) != conversion.resulting_heads:
@@ -813,6 +832,7 @@ def upgrade_dot6_successor_in_place(
     backup: BackupSet,
     source_release: str,
     target_release: str,
+    target_canonical_snapshot: CanonicalStateSnapshot,
     _clock: Callable[[], str] = _utc_now,
     _fault_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
 ) -> Dot6SuccessorUpgradeResult:
@@ -824,6 +844,16 @@ def upgrade_dot6_successor_in_place(
         raise _reject("source_release_invalid", "source release must be an exact Git SHA")
     if not isinstance(target_release, str) or _GIT_SHA_RE.fullmatch(target_release) is None:
         raise _reject("target_release_invalid", "target release must be an exact Git SHA")
+    try:
+        target_authority = _verified_live_canonical_authority(target_canonical_snapshot)
+    except (TypeError, WorkspaceIntegrityError) as exc:
+        raise _reject("target_canonical_authority_invalid", str(exc)) from exc
+    if target_authority["source_commit"] != target_release:
+        raise _reject(
+            "target_canonical_authority_invalid",
+            "target canonical authority is not bound to the target release",
+        )
+    target_authority_value = canonical_payload(target_authority)
     try:
         verified = _verify_backup_for_trust_transition(backup)
     except RecoveryError as exc:
@@ -860,6 +890,7 @@ def upgrade_dot6_successor_in_place(
         target_release=target_release,
         source=source,
         conversion=conversion,
+        target_canonical_authority_digest=target_authority_value.sha256,
     )
     source_database = verified.path / verified.manifest.sqlite_relative_path
     source_logical_digest = _read_only_logical_digest(source_database)
@@ -901,6 +932,7 @@ def upgrade_dot6_successor_in_place(
                         backup=fresh,
                         source=source,
                         conversion=conversion,
+                        target_canonical_authority=target_authority,
                         request=request,
                         source_logical_digest=source_logical_digest,
                         created_at=_clock(),

@@ -54,8 +54,9 @@ The terms form three connected groups:
    mathematical residue, cross-result synthesis, targeted historical recovery,
    and productive progress are subordinate roles or derived judgments carried
    by these owners rather than peer entities.
-3. **Incumbent coordination:** Native Research Campaign, whose current
-   Campaign-v4 authority remains distinct from the accepted Mission model.
+3. **Historical coordination provenance:** Native Research Campaign and its
+   Campaign-v4 records, which remain readable but hold no current execution
+   authority under the direct Mission model.
 
 ## Canonical terms
 
@@ -63,7 +64,7 @@ The terms form three connected groups:
 
 **Purpose.** Preserve one stable mathematical identity and one explicit
 audited verdict while allowing several proof programs, research approaches,
-and non-authoritative workbench objects to refer to the same mathematics.
+and non-authoritative Mission objects to refer to the same mathematics.
 
 **Definition and scope.** A Canonical Mathematical Item is a definition,
 proposition, current audited verdict, admitted dependency, implication,
@@ -151,23 +152,20 @@ or post-commit rebind cannot decide mathematical truth. A rejected case changes
 no canonical mathematics, although its Evidence may be retained.
 
 **Distinctions and relationships.** Admission is the enduring mathematical
-membrane, not an alias for the descriptive Admission Pilot Gate. The incumbent
-whole-document canonical transaction applies an authorized decision; workspace
-Admission preparation and rebind remain procedural consumers, not alternate
-writers or decision owners.
+membrane, not an alias for a Candidate, review, or potential-proof hold. The
+current successor exposes no Admission writer or whole-document canonical
+transaction. Any future writer must remain independently authorized and atomic;
+Mission, Strategy, Candidate, and review cannot substitute for it.
 
 **Applying owners.** [Architecture](Architecture.md) owns the enduring ordering,
 independence, correction, and failure model. [Research Protocol](Operations/Research_Protocol.md)
-owns the current claim-admission procedure. [Contracts](Contracts.md) owns
-current claim and preparation contracts. The
-[Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-owns preparation, pilot, and rebind application without independent verdict
-authority.
+owns research handling, potential-proof protection, and pre-admission evidence
+requirements. [Contracts](Contracts.md) owns the current no-writer boundary.
+The [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
+preserves the separately authorized future Admission boundary without claiming
+an implemented preparation, rebind, or decision route.
 
-**Intentionally deferred.** A complete autonomous Admission runtime and future
-full Admission Case schema are not current. The incumbent canonical writer
-remains authoritative until an independently grounded decision crosses that
-writer's atomic transaction.
+[Private operational or separate-project material omitted.]
 
 ### Evidence Item
 
@@ -225,15 +223,16 @@ mathematical residue remains in the owner whose future decision uses it; there
 is no Residue store.
 
 **Applying owners.** [Architecture](Architecture.md) owns Evidence's logical
-role and proof-strength boundary. [Data](Data.md) and [Contracts](Contracts.md)
-own current source/receipt records and inactive workspace Evidence/CAS
-representation. [Security](Security.md) owns sensitive-proof handling.
-[Testing](Testing.md) owns what executable Evidence can and cannot establish.
+role and proof-strength boundary. [Data](Data.md), [Contracts](Contracts.md),
+and `mission_evidence.py` own current Raw Capture custody and explicit Evidence
+interpretation in the direct workspace. [Security](Security.md) owns
+sensitive-proof handling. [Testing](Testing.md) owns what executable Evidence
+can and cannot establish.
 
-**Intentionally deferred.** Current code still has narrower raw-capture and
-interpretation projections; applying current-truth documents own their exact
-status. This entry chooses no retention/deletion policy and authorizes no mass
-migration from sources, receipts, or historical output.
+**Intentionally deferred.** Admission use, canonical promotion, and public
+disclosure remain unavailable. This entry chooses no mass retention/deletion
+policy and authorizes no migration from historical sources, receipts, or raw
+output merely to satisfy a new shape.
 
 ### Exact Refutation
 
@@ -281,9 +280,9 @@ prerequisite, non-exclusion, or other consequence may still be useful or
 productive at its own strength; the parent outcome and each consequence remain
 separate. No-Result is an honest local interpretation, not a universal Attempt
 outcome, failure class, productivity verdict, or durable record requirement.
-Current contracts may retain legacy spellings such as
-`no_result` or `no_result_within_budget`; their budget wording is current
-applying history, not accepted target meaning.
+Historical records may retain spellings such as `no_result` or
+`no_result_within_budget`; their budget wording is provenance, not current
+contract meaning.
 
 **Truth and non-claim boundary.** No-Result is mathematically neutral. It
 cannot make a proposition false, establish an Exact Refutation, create or
@@ -300,12 +299,12 @@ changed capability, or changed Context may supply a causal reason for the next
 decision; repeated No-Results count toward nothing.
 
 **Applying owners.** [Architecture](Architecture.md) owns separation of truth,
-research yield, and attention. [Research Protocol](Operations/Research_Protocol.md)
-and [Contracts](Contracts.md) own current Campaign outcome and route-decision
-application. [Status](Status.md) owns current route dispositions.
+research yield, and attention. [Research Protocol](Operations/Research_Protocol.md),
+[Contracts](Contracts.md), and current Evidence/Branch/Strategy owners govern
+its application. [Status](Status.md) owns current route dispositions.
 
-**Intentionally deferred.** Outcome enum spellings and Campaign-specific
-closeout fields remain current Contracts truth. This entry creates no universal
+**Intentionally deferred.** Historical outcome enum spellings and Campaign
+closeout fields remain provenance. This entry creates no universal
 attempt-count, retry, elapsed-time, budget, or stopping rule.
 
 ### Discovery Branch
@@ -348,11 +347,10 @@ uses a linked successor rather than silently rewriting the predecessor.
 
 **Applying owners.** [Architecture](Architecture.md) owns the general identity,
 continuation, dormancy, succession, and exclusion boundaries.
-[Contracts](Contracts.md) owns the current Campaign-v4 branch identifier.
-[Reference Model Qualification](Reference_Model_Qualification.md) owns the
-qualified synthetic Branch meaning. The
-[Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-owns the inactive persistent identity application.
+[Contracts](Contracts.md), `mission_frontier.py`, and the direct
+`record_branch` operation own current Branch persistence. [Reference Model
+Qualification](Reference_Model_Qualification.md) preserves only historical
+synthetic assurance.
 
 **Intentionally deferred.** Historical meaning is recovered only when a live
 decision hook makes it relevant and then enters its true current owner. No
@@ -372,7 +370,7 @@ alternatives, selects one or more research bets and discriminators when useful,
 assigns Branch-relative `active`, `available`, `dormant`, or `superseded`
 attention, states consequential Context or creativity treatment, and preserves
 reconsideration, reversal, and revival conditions. **Strategy** is a controlled
-shorthand in the workbench context. It references mathematical failures,
+shorthand in the Mission context. It references mathematical failures,
 residue, Candidates, and sources in their owners rather than copying them.
 
 The coordinating Codex task is the adaptive actor that authors and revises
@@ -415,15 +413,13 @@ Unchanged decision, basis, and reconsideration is a no-op. Local failures never
 become global method, model, Branch-family, or worker penalties.
 
 **Applying owners.** [Architecture](Architecture.md) owns portfolio,
-continuation, dormancy, revival, and supersession meaning.
-[Reference Model Qualification](Reference_Model_Qualification.md) owns the
-qualified synthetic Strategy subset. The
-[Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-owns inactive persistence and control application.
+continuation, dormancy, revival, and supersession meaning. [Contracts](Contracts.md),
+`mission_frontier.py`, and the direct `record_strategy` operation own current
+Strategy persistence. [Reference Model Qualification](Reference_Model_Qualification.md)
+preserves only historical synthetic assurance.
 
-**Intentionally deferred.** Current code still carries narrower per-Branch
-ready-unit and legacy attention mechanics; current-truth documents own those
-facts until implementation cutover. This entry creates no SearchPolicy entity,
+**Intentionally deferred.** Admission, canonical mutation, and public effect
+remain unavailable. This entry creates no SearchPolicy entity,
 lesson registry, transition ledger, scoring formula, proof-progress percentage,
 allocation ratio, active-slot cap, rotation rule, cooldown, or performance
 table.
@@ -462,15 +458,16 @@ not manufacture Session/Attempt ancestry merely to issue a Candidate.
 
 **Applying owners.** [Architecture](Architecture.md) owns the general Candidate
 identity and proof boundary. [Research Protocol](Operations/Research_Protocol.md)
-owns current candidate formation, review, and potential-proof handling.
-[Reference Model Qualification](Reference_Model_Qualification.md) owns the
-qualified synthetic Candidate. [Security](Security.md) owns sensitive potential
-proof handling. The [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-owns inactive persistence and closure application.
+owns candidate handling and potential-proof protection. [Contracts](Contracts.md),
+`candidate_revision.py`, and the direct `record_candidate` operation own
+current Candidate persistence, including Candidate A1. [Reference Model
+Qualification](Reference_Model_Qualification.md) preserves only historical
+synthetic assurance. [Security](Security.md) owns sensitive potential-proof
+handling.
 
-**Intentionally deferred.** No live Candidate store, automatic completeness
-classifier, complete autonomous Admission runtime, or public-release workflow
-is established by this entry.
+**Intentionally deferred.** No automatic completeness classifier, autonomous
+Admission runtime, canonical writer, or public-release workflow is established
+by this entry.
 
 ### Context
 
@@ -503,9 +500,9 @@ that relies on it unless wider contamination is established.
 **Distinctions and relationships.** Context owns consequential grounding and
 exposure judgments, not an item-by-item consumption or negative-accounting
 ledger. A packet, panorama, index, capsule, search result, page, or stream is a
-derived orientation or transport over exact retrievable material. A frozen
-Context Manifest is derived only for a selected formal Attempt, Admission
-review, reproduction, or external-review job that needs fixed input. Retrieval
+derived orientation or transport over exact retrievable material. An immutable
+file-backed Context package is staged only for an explicitly selected formal
+Attempt or another separately authorized fixed-input job. Retrieval
 that deepens the same bet is ordinary cognition; a material change to question,
 Branch, Strategy purpose, proof strength, independence design, selected bet, or
 authorized envelope returns to the executive for reframing. Historical Context
@@ -513,18 +510,15 @@ revisions remain immutable while corrections or current views narrow or restore
 applicability.
 
 **Applying owners.** [Architecture](Architecture.md) owns context authority,
-anchoring, and invalidation principles. [Reference Model Qualification](Reference_Model_Qualification.md)
-owns the current read-only rendering reference. The
-[Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-and its [Data model](Subsystems/research_workspace/Data.md) own inactive exact
-revision bindings.
+anchoring, and invalidation principles. [Contracts](Contracts.md),
+`context_revision.py`, and the direct `record_context` operation own current
+Context revisions. [Reference Model Qualification](Reference_Model_Qualification.md)
+preserves only the historical rendering assurance.
 
-**Intentionally deferred.** Current code still persists native Context judgment
-through a narrower Evidence projection, while fixed Context Manifest contracts
-remain in the conditional formal lane. Current-truth documents own those facts
-until cutover. This term chooses no exact paging, packet, index, API, or storage
-mechanism and imposes no repository token, byte, reference, attachment,
-retrieval, profile, or worker ceiling.
+**Intentionally deferred.** Admission-review and external-review packaging are
+not active. This term chooses no universal paging, packet, index, API, or
+storage mechanism and imposes no repository token, byte, reference,
+attachment, retrieval, profile, or worker ceiling.
 
 ### Research Session
 
@@ -533,65 +527,64 @@ its execution needs frozen input, isolation, exact custody, external effects,
 alternate runtime, reproduction, or recoverable process ownership, while
 keeping mathematics and operational execution in their true owners.
 
-**Definition and scope.** A Research Session is one conditional formal
-assignment with an exact question and purpose, authorization, applicable
-Mission/Branch/Strategy/Candidate/Context references, frozen input and output
-boundary where needed, invalidation conditions, and operational-result
-references. **Session** is a controlled shorthand within Mathematical Research.
-Direct executive reasoning and ordinary native delegation are not Sessions.
+**Definition and scope.** A Research Session is one deliberately selected
+formal assignment owned by Mathematical Research. The current persisted
+`formal_session` has a deterministic identity derived from the exact Mission,
+current Strategy revision, selected-bet digest, and current Context revision.
+Its open revision one contains those owner references and no operational
+receipt; its optional terminal revision binds one verified Workstation Attempt
+result and an optional paired Raw Capture reference. **Session** is a controlled
+shorthand within Mathematical Research. Direct executive reasoning and ordinary
+native delegation are not Sessions.
 
 **Truth and non-claim boundary.** A Session and everything it produces are
 non-authoritative until exact mathematics crosses Admission. Session completion,
 resource consumption, worker agreement, or operational success changes no
 canonical verdict. A worker run is not a mathematical route merely because it
 executed, and an ordinary interactive subagent call is not retroactively a
-persisted Research Session or recoverable Attempt. Material output from native
-subagent cognition is preserved as Evidence, an objection, a source reference,
-a Candidate proposal, or another exact ledger object at its actual strength;
-the delegation transcript itself does not become Mission truth.
+persisted Research Session or recoverable Attempt. Formal execution retains
+verified bytes through Raw Capture and creates no Evidence or Admission meaning;
+a later executive decision must explicitly record any mathematical use at its
+actual strength.
 
 **Distinctions and relationships.** A Session may perform Branch-relative or
 Mission-support work, but does not own the Branch, Strategy, Context, Evidence,
 Candidate, or result meaning. Workstation Control owns concrete **Attempt**
 identity, transport, cancellation, provider state, effect reconciliation, raw
-telemetry, and execution evidence. A changed mathematical assignment is a new
-semantic decision rather than a retry-counter reset. Actual provider capacity,
-custody, effect authorization, and cancellation constraints remain real; the
-Session creates no repository budget, attempt count, elapsed deadline, payload
-ceiling, or research stopping rule.
+telemetry, and sealed output custody. Formal execution is a separate explicit
+Host action, not a Mission semantic operation or automatic scheduler. A changed
+mathematical assignment is a new semantic decision rather than a retry-counter
+reset. Actual provider capacity, custody, effect authorization, and
+cancellation constraints remain real; the Session creates no repository
+budget, Attempt count, elapsed deadline, payload ceiling, or research stopping
+rule. `UNKNOWN` remains an open nonsettling fact, and restart reconciliation
+never relaunches the Attempt.
 
 **Applying owners.** [Architecture](Architecture.md) owns the semantic identity
-and authority boundary. [Reference Model Qualification](Reference_Model_Qualification.md)
-owns the qualified synthetic Session. The
-[Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-and [Data model](Subsystems/research_workspace/Data.md) own inactive binding and
-settlement application. [Worker Host Control](../workstation_control/Subsystems/worker_host_control/INDEX.md)
-owns concrete execution-evidence and Attempt meaning; no competing local
-Attempt definition is admitted here.
+and authority boundary. [Research Protocol](Operations/Research_Protocol.md)
+owns when the explicit formal action is appropriate. `research_core`'s
+`formal_session.py` and `mission_attempt_runtime.py` own the current persisted
+Session and operational bridge. [Worker Host Control](../workstation_control/Subsystems/worker_host_control/INDEX.md)
+and the Workstation Control Research Attempt adapter own concrete Attempt
+effects and custody; no competing local Attempt definition is admitted here.
 
-**Intentionally deferred.** Current formal Session/Attempt contracts and legacy
-resource fields remain current applying truth only when that lane is selected.
-This entry creates no automatic retry policy and does not make formal execution
-a prerequisite for native research.
+**Intentionally deferred.** This term creates no automatic retry or scheduling
+policy and does not make formal execution a prerequisite for native research.
 
 ### Mission
 
-**Purpose.** Bind a durable research objective across executive reasoning and
-any conditionally selected Sessions to exact owner-rooted or system-rooted
-operational authority, effect boundaries, and interruption/closeout conditions
-without creating a second proof authority.
+**Purpose.** Bind one durable research objective and execution policy across
+executive reasoning, optional formal Sessions, and replaceable Executive
+Epochs without creating a second proof authority.
 
-**Definition and scope.** A Mission is a non-authoritative workbench identity
-with one durable objective, `coordination_mode = bounded_autonomous_control`,
-one effective `authority_source_ref`, providers, permissions, effect
-boundaries, selected capabilities, delegation, interruption policy, and
-closeout conditions. A Mission may span several authorized Proof
-Programs, Discovery Branches, and Research Sessions and any number of
-checkpointed, replaceable Executive Epochs useful to the objective. At most one
-effective autonomous Mission may be active for a project and coordination
-epoch. Authority modes are
-`owner_root`, `system_root`,
-`owner_expansion`, `system_expansion`, and `restrictive_descendant`.
+**Definition and scope.** A Mission is a direct noncanonical owner of project
+and coordination identity, lifecycle, purpose, proof standard, non-goals,
+closeout conditions, fixed provider/model policy, baseline and selected
+capabilities, network/filesystem containment, and current Strategy-head
+identity. It may span several Proof Programs, Discovery Branches, optional
+formal Sessions, and any number of checkpointed Executive Epochs useful to the
+objective. At most one effective autonomous Mission may be active for a project
+and coordination epoch.
 
 **Truth and non-claim boundary.** Mission is not a scheduler, proof ledger,
 mathematical authority, Candidate-status owner, provider authority, or physical
@@ -600,16 +593,14 @@ itself refute, archive, make dormant, delete, or supersede a Branch or
 Candidate. No live Mission exists merely because its model and source semantics
 are accepted or implemented.
 
-**Distinctions and relationships.** Mission binds aggregate operational
-authorization, effect boundaries, and delegation. Its authority source may
-establish or expand an effects envelope, and a restrictive descendant may
-narrow but never restore removed rights. Mission imposes no repository token,
+**Distinctions and relationships.** Mission binds purpose, execution policy,
+effect boundaries, and delegation. It imposes no repository token,
 time, epoch, worker, attempt, Branch, Context-size, objective-length, tool-count,
 payload, RPC, or shutdown research ceiling. Strategy autonomously owns
 integrated Branch attention inside the envelope; a formal Session owns only one
 conditionally selected assignment; Workstation Control owns Attempts; Admission
-owns the promotion membrane. Campaign v4 remains the incumbent coordinator
-until an explicit exclusive cutover.
+would own any future promotion membrane. Historical Campaign v4 is not a
+current coordinator or fallback.
 
 The coordinating Codex task exercises Strategy inside the Mission envelope.
 `Mission Controller` in applying architecture prose denotes the subordinate
@@ -618,14 +609,18 @@ transitions through the writer; it is not the Mission, the Strategy function,
 an adaptive research executive, or a supervisor of Codex cognition.
 
 **Applying owners.** [Architecture](Architecture.md) owns the logical Mission
-identity and authority-source rule. The
+identity and execution-policy boundary. The
 [Research Workspace subsystem](Subsystems/research_workspace/INDEX.md) and its
 [Architecture](Subsystems/research_workspace/Architecture.md) own Mission
 application. [Status](Status.md) and the
 [workspace Status](Subsystems/research_workspace/Status.md) own current
 implementation and activation truth.
 
-[Private operational or separate-project material omitted.]
+**Current activation boundary.** The direct owner model is implemented locally
+but has not been deployed or started remotely. No live RH Mission is
+established by this term or source integration alone. Canonical admission and
+public effect remain separately unavailable. Historical Campaign/Card 11
+roots are provenance, not effective Mission roots or runtime dependencies.
 
 ### Executive Epoch
 
@@ -678,13 +673,12 @@ and continuity. The [Research Workspace blueprint](Subsystems/research_workspace
 owns identity, ledger, checkpoint, and Host application. [Status](Status.md)
 owns implementation truth.
 
-**Intentionally deferred.** The current source implements the epoch Host,
-programmatic Goal boundary, and a narrower checkpointed successor rollover, but
-its projection still omits material owner meaning required above and the
-last retained remote readback reported no live epoch. Current remote state is
-unknown pending a fresh inactive readback. Source integration and runtime
-health do not themselves activate a Mission or establish mathematical
-progress.
+**Intentionally deferred.** The local source implements the direct executive,
+Context/Evidence/Candidate/Branch/Strategy owners, exact nine-operation
+semantic surface, checkpointed successor rollover, and optional formal Session
+bridge. It is not deployed or live-proven. Current remote state is unknown
+pending a fresh inactive readback. Source integration and runtime health do not
+themselves activate a Mission or establish mathematical progress.
 
 ### Mission Host
 
@@ -737,16 +731,15 @@ destructive infrastructure effects remain outside the Mission Host.
 
 ### Native Research Campaign
 
-**Purpose.** Name the incumbent bounded coordination mechanism accurately and
-keep it distinct from mathematical authority and the accepted Mission model.
+**Purpose.** Name the retired bounded coordination mechanism accurately when
+reading historical RH records without reviving it as current authority.
 
-**Definition and scope.** A Native Research Campaign is the Campaign Contract
-v4 operational overlay that coordinates at most one active set of frozen
-method lanes beneath the current canonical immediate target, or records one
-explicit idle variant. **Campaign** is a controlled shorthand in this current
-RH coordination context. An active Campaign freezes its exact baseline,
-branch scope, transfer audit, predictions or waiver, lane contracts, budgets,
-review gates, and closeout table for one revision.
+**Definition and scope.** A Native Research Campaign was the Campaign Contract
+v4 operational overlay that coordinated at most one active set of frozen
+method lanes beneath the then-current canonical immediate target, or recorded
+an explicit idle variant. Historical Campaign records preserve their exact
+baseline, branch scope, transfer audit, predictions or waiver, lane contracts,
+budgets, review gates, and closeout table at that time.
 
 **Truth and non-claim boundary.** A Campaign is not a theorem ledger, durable
 Branch registry, runner, schema authority, or promotion authority. Campaign
@@ -756,25 +749,22 @@ idle slot means no campaign branch, lane, prediction, or dispatch authority
 exists; it is not Branch dormancy, route exclusion, or a mathematical
 inference.
 
-**Distinctions and relationships.** Campaign v4 is the sole current research
-coordinator until an explicitly approved Orchestration Cutover. Campaign and
-effective Mission coordination cannot overlap. Campaign fields do not become
-Mission ontology automatically, and historical Campaigns become Evidence
-references or derived compatibility views rather than automatic Discovery
-Branches.
+**Distinctions and relationships.** Campaign v4 is not a current research
+coordinator, Mission prerequisite, compatibility fallback, or accepted writer.
+Its fields do not become Mission ontology automatically. Historical Campaigns
+may be retrieved as provenance and interpreted into current Evidence or Branch
+meaning only through an explicit current owner decision.
 
-**Applying owners.** [Research Protocol](Operations/Research_Protocol.md) owns
-the current operating procedure and transition rules. [Contracts](Contracts.md)
-owns Campaign Contract v4 structure and exact current vocabularies.
-[Behavior](Behavior.md), [Data](Data.md), and the
-[active-or-idle Campaign slot](Operations/RH_Active_Research_Campaign.md) own
-current behavior and instance truth. The
+**Applying owners.** Historical Campaign documents, receipts, schemas, and Git
+history own what those records meant. [Data](Data.md) owns their current
+read-only provenance status. [Architecture](Architecture.md) and the
 [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-owns one-way compatibility and exclusive-cutover constraints.
+own the successor Mission model.
 
-**Intentionally deferred.** This term does not universalize Campaign v4 as the
-future research model, create Campaign v5, convert historical Campaigns, or
-authorize Workbench Activation or Orchestration Cutover.
+**Intentionally excluded.** This term does not universalize Campaign v4,
+create Campaign v5, convert historical Campaigns automatically, impose their
+budgets or lane choreography on current research, or authorize any current
+effect.
 
 ## Deliberate non-entries
 

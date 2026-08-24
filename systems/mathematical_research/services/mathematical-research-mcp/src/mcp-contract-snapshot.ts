@@ -50,9 +50,6 @@ const DIGEST_SOURCE_PATHS = [
   "systems/mathematical_research/contracts/rh_remote_execution_qualification_profile.v1.json",
   "systems/mathematical_research/contracts/rh_remote_research_verification_profile.v1.json",
   "systems/mathematical_research/contracts/schemas/research_state.schema.json",
-  "systems/mathematical_research/packages/research_core/research_core/campaign_contract.py",
-  "systems/mathematical_research/packages/research_core/research_core/campaign_discovery_validator.py",
-  "systems/mathematical_research/packages/research_core/research_core/campaign_validator.py",
   "systems/mathematical_research/packages/research_core/research_core/json_support.py",
   "systems/mathematical_research/packages/research_core/research_core/remote_research_verification_contract.py",
   "systems/mathematical_research/packages/research_core/research_core/validator.py",
@@ -68,7 +65,6 @@ const DIGEST_SOURCE_PATHS = [
   "systems/workstation_control/contracts/remote-compute-collection-attestation.v2.schema.json",
   "systems/workstation_control/contracts/remote-compute-job.v2.schema.json",
   "systems/workstation_control/contracts/remote-compute-receipt.v2.schema.json",
-  "docs/systems/mathematical_research/Operations/Research_Protocol.md",
 ] as const;
 
 const inertClient: MathematicalResearchValidationClient = {
@@ -197,9 +193,7 @@ export async function buildMcpContractSnapshot(): Promise<Record<string, unknown
       client_class: "unauthenticated_local_mcp_host",
       auth_mode: "none",
       delegation: "fixed_read_only_python_validators",
-      subprocess_concurrency: "one_in_flight_fail_fast",
-      subprocess_timeout_ms: REQUEST_TIMEOUT_FOR_SNAPSHOT,
-      subprocess_stdout_limit_bytes: STDOUT_LIMIT_FOR_SNAPSHOT,
+      subprocess_completion: "terminal_exit_without_repository_deadline",
       input_policy: "fixed_contained_regular_nonsymlink_pre_post_digest",
       mathematical_effect: "none",
       mcp_http_listener: false,
@@ -229,9 +223,6 @@ export async function buildMcpContractSnapshot(): Promise<Record<string, unknown
     },
   };
 }
-
-const REQUEST_TIMEOUT_FOR_SNAPSHOT = 10_000;
-const STDOUT_LIMIT_FOR_SNAPSHOT = 1024 * 1024;
 
 export async function renderMcpContractSnapshot(): Promise<string> {
   return canonicalBytes(await buildMcpContractSnapshot());

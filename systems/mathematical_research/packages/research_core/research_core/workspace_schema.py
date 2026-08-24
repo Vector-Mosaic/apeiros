@@ -186,6 +186,10 @@ MIGRATION_DIRECTORY = Path(__file__).with_name("migrations")
 _MIGRATION_NAME_RE = re.compile(r"^(?P<version>[0-9]{4})_(?P<name>[a-z0-9_]+)\.sql$")
 
 
+# Tables required by the live direct-owner route. Retired aggregate/Attempt/
+# Admission/Card11 tables remain physically present for offline history and are
+# still covered by the applied-migration and full schema-object digests below;
+# their presence is not a live owner prerequisite.
 REQUIRED_TABLES = frozenset(
     {
         "schema_migration",
@@ -193,7 +197,6 @@ REQUIRED_TABLES = frozenset(
         "workspace_metadata",
         "writer_epoch",
         "project_commit",
-        "mission_bundle_snapshot",
         "executive_epoch_event",
         "continuation_checkpoint",
         "raw_capture",
@@ -225,32 +228,12 @@ REQUIRED_TABLES = frozenset(
         "closure_manifest",
         "deletion_directive",
         "evidence_tombstone",
-        "reservation",
-        "reservation_revision",
-        "session_settlement",
-        "attempt_reference",
-        "outbox_intent",
-        "inbox_receipt",
-        "session_attempt_binding",
-        "session_attempt_allocation",
-        "prepared_attempt_receipt",
-        "session_attempt_disposition_transition",
-        "attempt_evidence_binding",
         "alert_event",
         "alert_scope",
         "alert_delivery_intent",
         "alert_acknowledgement",
         "hold",
         "hold_resolution",
-        "admission_case",
-        "admission_review",
-        "admission_decision",
-        "admission_canonical_transaction",
-        "card11_activation_record",
-        "card11_activation_binding",
-        "card11_campaign_observation",
-        "card11_capability_consumption",
-        "workspace_root_contract_transition",
     }
 )
 

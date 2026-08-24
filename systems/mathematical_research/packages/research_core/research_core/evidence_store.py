@@ -82,12 +82,20 @@ SECRET_PATTERNS = (
     re.compile(rb"(?:akia|asia)[0-9a-z]{16}", re.IGNORECASE),
     re.compile(rb"(?:aws_)?secret_access_key\s*[:=]", re.IGNORECASE),
     re.compile(rb"(?:azure_)?client_secret\s*[:=]", re.IGNORECASE),
-    re.compile(rb"(?:accountkey|cloudflare_api_token|hcloud_token)\s*[:=]", re.IGNORECASE),
+    re.compile(
+        rb"(?:accountkey|cloudflare_api_token|hcloud_token)\s*[:=]", re.IGNORECASE
+    ),
     re.compile(rb"railway_api_token\s*[:=]", re.IGNORECASE),
     re.compile(rb'"(?:private_key|private_key_id|client_secret)"\s*:', re.IGNORECASE),
     re.compile(rb"gh[pousr]_[0-9a-z]{20,}", re.IGNORECASE),
     re.compile(rb"sk-[0-9a-z_-]{20,}", re.IGNORECASE),
 )
+
+# Quarantine metadata crosses the durable custody boundary.  Keep it to one
+# non-sensitive classification code instead of accepting payload excerpts,
+# provider messages, or free-form operator prose.
+QUARANTINE_REASON_OPAQUE_RESTRICTED = "opaque_restricted"
+QUARANTINE_REASONS = frozenset({QUARANTINE_REASON_OPAQUE_RESTRICTED})
 
 _STAGED_BLOB_ISSUANCE_KEY = os.urandom(32)
 _CLOSURE_MANIFEST_ISSUANCE_KEY = os.urandom(32)
@@ -109,6 +117,7 @@ def _contains_secret_like(data: bytes) -> bool:
         or any(pattern.search(view) for pattern in SECRET_PATTERNS)
         for view in _secret_views(data)
     )
+
 
 CLOSURE_MEMBER_KINDS = frozenset(
     {
@@ -186,18 +195,38 @@ def _canonical_digest(value: Any) -> str:
 
 def _validate_digest(digest: str) -> str:
     if not SHA256_RE.fullmatch(digest):
-        raise EvidenceStoreError("invalid_digest", "SHA-256 must be 64 lowercase hex characters")
+        raise EvidenceStoreError(
+            "invalid_digest", "SHA-256 must be 64 lowercase hex characters"
+        )
     return digest
+
+
+def validate_quarantine_reason(reason: str | None) -> str | None:
+    """Validate the closed, non-sensitive quarantine classification."""
+
+    if reason is not None and (
+        type(reason) is not str or reason not in QUARANTINE_REASONS
+    ):
+        raise ValueError("invalid quarantine_reason classification")
+    return reason
 
 
 def _validate_logical_name(name: str) -> str:
     if not isinstance(name, str) or not name or "\x00" in name or "\\" in name:
-        raise EvidenceStoreError("unsafe_logical_path", "logical name must be nonempty portable text")
+        raise EvidenceStoreError(
+            "unsafe_logical_path", "logical name must be nonempty portable text"
+        )
     candidate = PurePosixPath(name)
-    if candidate.is_absolute() or any(part in {"", ".", ".."} for part in candidate.parts):
-        raise EvidenceStoreError("unsafe_logical_path", "logical name must be a contained relative path")
+    if candidate.is_absolute() or any(
+        part in {"", ".", ".."} for part in candidate.parts
+    ):
+        raise EvidenceStoreError(
+            "unsafe_logical_path", "logical name must be a contained relative path"
+        )
     if candidate.parts and candidate.parts[0].endswith(":"):
-        raise EvidenceStoreError("unsafe_logical_path", "drive-qualified logical paths are forbidden")
+        raise EvidenceStoreError(
+            "unsafe_logical_path", "drive-qualified logical paths are forbidden"
+        )
     return candidate.as_posix()
 
 
@@ -207,7 +236,9 @@ def _contained(root: Path, candidate: Path) -> Path:
     try:
         resolved.relative_to(root)
     except ValueError as exc:
-        raise EvidenceStoreError("path_escape", f"path escapes Evidence root: {candidate}") from exc
+        raise EvidenceStoreError(
+            "path_escape", f"path escapes Evidence root: {candidate}"
+        ) from exc
     return resolved
 
 
@@ -216,11 +247,16 @@ def _ensure_no_symlink(path: Path, stop: Path) -> None:
     current = path
     while True:
         if current.exists() and current.is_symlink():
-            raise EvidenceStoreError("symlink_forbidden", f"symlink is forbidden in Evidence custody: {current}")
+            raise EvidenceStoreError(
+                "symlink_forbidden",
+                f"symlink is forbidden in Evidence custody: {current}",
+            )
         if current.resolve(strict=False) == stop:
             return
         if current.parent == current:
-            raise EvidenceStoreError("path_escape", f"unable to prove containment for {path}")
+            raise EvidenceStoreError(
+                "path_escape", f"unable to prove containment for {path}"
+            )
         current = current.parent
 
 
@@ -278,8 +314,13 @@ class BlobRecord:
             raise ValueError("invalid availability_state")
         if self.quarantine_state not in {"clear", "quarantined"}:
             raise ValueError("invalid quarantine_state")
-        if self.quarantine_state == "quarantined" and not self.quarantine_reason:
-            raise ValueError("quarantined blobs require a reason")
+        validate_quarantine_reason(self.quarantine_reason)
+        if (self.quarantine_state == "quarantined") != (
+            self.quarantine_reason is not None
+        ):
+            raise ValueError(
+                "quarantine_state must be quarantined iff quarantine_reason is set"
+            )
 
     @property
     def ordinary_available(self) -> bool:
@@ -567,7 +608,10 @@ class EvidenceOrphan:
         _validate_digest(self.sha256)
         if self.byte_length < 0 or self.logical_path != cas_relative_path(self.sha256):
             raise ValueError("orphan identity must match one physical CAS object")
-        if self.state != "unreferenced_physical_object" or self.canonical_effect != "none":
+        if (
+            self.state != "unreferenced_physical_object"
+            or self.canonical_effect != "none"
+        ):
             raise ValueError("orphan records are proof-neutral physical observations")
 
 
@@ -703,7 +747,9 @@ class IndependenceDisclosure:
             "sources": list(self.sources),
             "implementation": self.implementation,
             "environment": self.environment,
-            "shared_intermediate_correlation": list(self.shared_intermediate_correlation),
+            "shared_intermediate_correlation": list(
+                self.shared_intermediate_correlation
+            ),
         }
 
 
@@ -889,9 +935,7 @@ class EvidenceRelation:
         ):
             scope = (
                 self.exact_scope
-                if isinstance(
-                    self.exact_scope, ResolutionRequirementSatisfactionScope
-                )
+                if isinstance(self.exact_scope, ResolutionRequirementSatisfactionScope)
                 else ResolutionRequirementSatisfactionScope.from_payload(
                     self.exact_scope
                 )
@@ -1051,7 +1095,9 @@ class ClosureMember:
         _validate_digest(self.payload_sha256)
         if self.kind == "blob":
             if self.revision is not None or self.member_id != self.payload_sha256:
-                raise ValueError("blob closure members use their digest as ID and have no revision")
+                raise ValueError(
+                    "blob closure members use their digest as ID and have no revision"
+                )
         if not isinstance(self.available, bool):
             raise ValueError("closure availability must be boolean")
         object.__setattr__(
@@ -1064,7 +1110,9 @@ class ClosureMember:
                         item.relation,
                         item.target_kind,
                         item.target_id,
-                        item.target_revision if item.target_revision is not None else -1,
+                        item.target_revision
+                        if item.target_revision is not None
+                        else -1,
                     ),
                 )
             ),
@@ -1107,16 +1155,26 @@ class DeletionDirective:
     )
 
     def __post_init__(self) -> None:
-        if not self.directive_id or not self.reason or self.lifecycle not in {"active", "closed"}:
-            raise ValueError("deletion directive identity, reason, and lifecycle are required")
+        if (
+            not self.directive_id
+            or not self.reason
+            or self.lifecycle not in {"active", "closed"}
+        ):
+            raise ValueError(
+                "deletion directive identity, reason, and lifecycle are required"
+            )
         _validate_digest(self.authorization_sha256)
         for digest in self.blob_sha256s:
             _validate_digest(digest)
         for evidence_id, revision in self.evidence_references:
             if not evidence_id or revision < 1:
-                raise ValueError("deletion Evidence references require ID and positive revision")
+                raise ValueError(
+                    "deletion Evidence references require ID and positive revision"
+                )
         object.__setattr__(self, "blob_sha256s", tuple(sorted(set(self.blob_sha256s))))
-        object.__setattr__(self, "evidence_references", tuple(sorted(set(self.evidence_references))))
+        object.__setattr__(
+            self, "evidence_references", tuple(sorted(set(self.evidence_references)))
+        )
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -1153,8 +1211,15 @@ class EvidenceTombstone:
     )
 
     def __post_init__(self) -> None:
-        if not self.tombstone_id or not self.evidence_id or self.evidence_revision < 1 or not self.directive_id:
-            raise ValueError("Evidence tombstone requires exact Evidence and directive identity")
+        if (
+            not self.tombstone_id
+            or not self.evidence_id
+            or self.evidence_revision < 1
+            or not self.directive_id
+        ):
+            raise ValueError(
+                "Evidence tombstone requires exact Evidence and directive identity"
+            )
         _validate_digest(self.reason_sha256)
 
     def to_payload(self) -> dict[str, Any]:
@@ -1199,10 +1264,8 @@ class EvidenceSecurityDisposition:
         self.tombstone.verify_issued()
         if (
             self.directive._disposition_digest is None
-            or self.directive._disposition_digest
-            != self.tombstone._disposition_digest
-            or self.authorization_sha256
-            != self.directive.authorization_sha256
+            or self.directive._disposition_digest != self.tombstone._disposition_digest
+            or self.authorization_sha256 != self.directive.authorization_sha256
             or self.directive.directive_id != self.tombstone.directive_id
             or self.directive.evidence_references
             != ((self.tombstone.evidence_id, self.tombstone.evidence_revision),)
@@ -1436,12 +1499,18 @@ class ClosureManifest:
         _validate_digest(self.manifest_sha256)
         if self.canonical_effect != "none":
             raise ValueError("closure manifests cannot claim a canonical effect")
-        object.__setattr__(self, "members", tuple(sorted(self.members, key=lambda item: item.key)))
-        object.__setattr__(self, "canonical_pre_state", deep_freeze(self.canonical_pre_state))
+        object.__setattr__(
+            self, "members", tuple(sorted(self.members, key=lambda item: item.key))
+        )
+        object.__setattr__(
+            self, "canonical_pre_state", deep_freeze(self.canonical_pre_state)
+        )
 
     @property
     def blob_sha256s(self) -> tuple[str, ...]:
-        return tuple(member.member_id for member in self.members if member.kind == "blob")
+        return tuple(
+            member.member_id for member in self.members if member.kind == "blob"
+        )
 
     def body_payload(self) -> dict[str, Any]:
         return {
@@ -1542,7 +1611,9 @@ def closure_manifest_from_payload(payload: Mapping[str, Any]) -> ClosureManifest
     root_payload = payload["root"]
     members_payload = payload["members"]
     if not isinstance(root_payload, Mapping) or not isinstance(members_payload, list):
-        raise EvidenceStoreError("evidence_closure_invalid", "persisted closure shape is invalid")
+        raise EvidenceStoreError(
+            "evidence_closure_invalid", "persisted closure shape is invalid"
+        )
     try:
         root = ClosureReference(
             relation=str(root_payload["relation"]),
@@ -1661,7 +1732,9 @@ def verify_closure_manifest(
         _closure_failure("tombstone references an absent deletion directive")
     for member in manifest.members:
         if not member.available:
-            _closure_failure(f"closure member is unavailable: {member.kind}:{member.member_id}")
+            _closure_failure(
+                f"closure member is unavailable: {member.kind}:{member.member_id}"
+            )
         if member.kind == "blob":
             if member.member_id in deleted_blobs:
                 _closure_failure("active closure references security-deleted blob")
@@ -1669,11 +1742,17 @@ def verify_closure_manifest(
             if record is None:
                 _closure_failure(f"blob metadata is absent: {member.member_id}")
             if record.quarantine_state != "clear":
-                _closure_failure("quarantined blob cannot enter an ordinary Evidence closure")
-            if record.integrity_state != "verified" or record.availability_state not in {
-                "installed_pending_metadata",
-                "verified_available",
-            }:
+                _closure_failure(
+                    "quarantined blob cannot enter an ordinary Evidence closure"
+                )
+            if (
+                record.integrity_state != "verified"
+                or record.availability_state
+                not in {
+                    "installed_pending_metadata",
+                    "verified_available",
+                }
+            ):
                 _closure_failure("blob is not physically verified for closure")
             cas.verify_record(record)
             if record.sha256 != member.payload_sha256:
@@ -1690,7 +1769,9 @@ def verify_closure_manifest(
                 )
         for reference in member.references:
             if reference.relation != reference.target_kind:
-                _closure_failure("closure reference relation and target kind must agree")
+                _closure_failure(
+                    "closure reference relation and target kind must agree"
+                )
             if reference.key not in members:
                 _closure_failure(
                     f"closure reference target is absent: {reference.target_kind}:{reference.target_id}"
@@ -1718,7 +1799,9 @@ def verify_closure_manifest(
             "closure must bind Evidence, Blob, provenance, independence, and dependency members"
         )
     if set(blobs) != set(manifest.blob_sha256s):
-        _closure_failure("Blob metadata set must exactly equal frozen closure inventory")
+        _closure_failure(
+            "Blob metadata set must exactly equal frozen closure inventory"
+        )
 
 
 def build_closure_manifest(
@@ -1845,13 +1928,19 @@ class EvidenceCAS:
         encoding: str | None = None,
         quarantine_reason: str | None = None,
     ) -> StagedBlob:
+        validate_quarantine_reason(quarantine_reason)
         self.initialize()
         logical_name = _validate_logical_name(original_name)
         suffixes = {suffix.lower() for suffix in PurePosixPath(logical_name).suffixes}
         if suffixes & ARCHIVE_SUFFIXES or media_type.lower() in ARCHIVE_MEDIA_TYPES:
-            raise EvidenceStoreError("archive_payload_forbidden", "archive containers require separate reviewed extraction")
+            raise EvidenceStoreError(
+                "archive_payload_forbidden",
+                "archive containers require separate reviewed extraction",
+            )
         ingestion_id = f"ingest-{uuid.uuid4().hex}"
-        stage_directory = _contained(self.staging_root, self.staging_root / ingestion_id)
+        stage_directory = _contained(
+            self.staging_root, self.staging_root / ingestion_id
+        )
         stage_directory.mkdir(mode=0o700)
         payload = stage_directory / "payload"
         digest = hashlib.sha256()
@@ -1868,7 +1957,9 @@ class EvidenceCAS:
                     if not chunk:
                         break
                     if not isinstance(chunk, bytes):
-                        raise EvidenceStoreError("invalid_stream", "Evidence stream must yield bytes")
+                        raise EvidenceStoreError(
+                            "invalid_stream", "Evidence stream must yield bytes"
+                        )
                     length += len(chunk)
                     if len(prefix) < 4096:
                         prefix.extend(chunk[: 4096 - len(prefix)])
@@ -1886,14 +1977,16 @@ class EvidenceCAS:
                 or bytes(prefix).startswith(b"\xfd7zXZ\x00")
                 or bytes(prefix)[257:262] == b"ustar"
             )
-            has_secret = (
-                secret_found
-                or _contains_secret_like(bytes(prefix))
-            )
+            has_secret = secret_found or _contains_secret_like(bytes(prefix))
             if is_archive:
-                raise EvidenceStoreError("archive_payload_forbidden", "archive signature is forbidden")
+                raise EvidenceStoreError(
+                    "archive_payload_forbidden", "archive signature is forbidden"
+                )
             if has_secret and quarantine_reason is None:
-                raise EvidenceStoreError("secret_payload_requires_quarantine", "secret-like bytes require explicit quarantine")
+                raise EvidenceStoreError(
+                    "secret_payload_requires_quarantine",
+                    "secret-like bytes require explicit quarantine",
+                )
             _fsync_directory(stage_directory)
             staged = _issue_staged_blob(
                 ingestion_id=ingestion_id,
@@ -1950,7 +2043,10 @@ class EvidenceCAS:
     ) -> StagedBlob:
         path = Path(source)
         if path.is_symlink() or not path.is_file():
-            raise EvidenceStoreError("selected_file_required", "only one explicit regular file may be ingested")
+            raise EvidenceStoreError(
+                "selected_file_required",
+                "only one explicit regular file may be ingested",
+            )
         with path.open("rb") as stream:
             return self.stage_stream(
                 stream,
@@ -1960,7 +2056,414 @@ class EvidenceCAS:
                 quarantine_reason=quarantine_reason,
             )
 
-    def _verify_exact(self, path: Path, expected_digest: str, expected_length: int) -> None:
+    @staticmethod
+    def _is_link_or_reparse(details: os.stat_result) -> bool:
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        file_attributes = getattr(details, "st_file_attributes", 0)
+        return stat.S_ISLNK(details.st_mode) or bool(file_attributes & reparse_flag)
+
+    @staticmethod
+    def _same_source_identity(
+        first: os.stat_result,
+        second: os.stat_result,
+    ) -> bool:
+        return (
+            first.st_dev,
+            first.st_ino,
+            first.st_mode,
+            first.st_nlink,
+            first.st_size,
+            first.st_mtime_ns,
+        ) == (
+            second.st_dev,
+            second.st_ino,
+            second.st_mode,
+            second.st_nlink,
+            second.st_size,
+            second.st_mtime_ns,
+        )
+
+    @classmethod
+    def _lstat_exact_source(cls, path: Path) -> os.stat_result:
+        try:
+            details = os.lstat(path)
+        except OSError as exc:
+            raise EvidenceStoreError(
+                "exact_file_unavailable",
+                "The exact source file is unavailable.",
+            ) from exc
+        if cls._is_link_or_reparse(details):
+            raise EvidenceStoreError(
+                "exact_file_link_unsupported",
+                "Exact source files cannot be symlinks or reparse points.",
+            )
+        if not stat.S_ISREG(details.st_mode):
+            raise EvidenceStoreError(
+                "exact_file_not_regular",
+                "An exact source must identify one regular file.",
+            )
+        if details.st_nlink != 1:
+            raise EvidenceStoreError(
+                "exact_file_link_unsupported",
+                "An exact source file cannot have multiple hard-link names.",
+            )
+        return details
+
+    @classmethod
+    def _require_exact_source_boundaries(cls, path: Path) -> None:
+        current = path
+        while True:
+            try:
+                details = os.lstat(current)
+            except OSError as exc:
+                raise EvidenceStoreError(
+                    "exact_file_unavailable",
+                    "The exact source path is unavailable.",
+                ) from exc
+            if cls._is_link_or_reparse(details):
+                raise EvidenceStoreError(
+                    "exact_file_link_unsupported",
+                    "Exact source paths cannot traverse a symlink or reparse point.",
+                )
+            if current != path and not stat.S_ISDIR(details.st_mode):
+                raise EvidenceStoreError(
+                    "exact_file_path_invalid",
+                    "An exact source path traverses a non-directory boundary.",
+                )
+            if current.parent == current:
+                return
+            current = current.parent
+
+    def _normalize_exact_source(self, source: Path | str) -> Path:
+        if not isinstance(source, (str, os.PathLike)):
+            raise TypeError("exact source must be one filesystem path")
+        path = Path(source)
+        if not path.is_absolute():
+            raise EvidenceStoreError(
+                "exact_file_path_invalid",
+                "An exact source path must be absolute.",
+            )
+        self._require_exact_source_boundaries(path)
+        self._lstat_exact_source(path)
+        try:
+            resolved = path.resolve(strict=True)
+            custody_root = self.root.resolve(strict=True)
+        except OSError as exc:
+            raise EvidenceStoreError(
+                "exact_file_unavailable",
+                "The exact source path could not be resolved.",
+            ) from exc
+        if resolved == custody_root or custody_root in resolved.parents:
+            raise EvidenceStoreError(
+                "exact_file_path_collision",
+                "An exact source file cannot overlap the receiving Evidence workspace.",
+            )
+        return resolved
+
+    @classmethod
+    def _stream_exact_source(
+        cls,
+        path: Path,
+        *,
+        expected_sha256: str,
+        expected_length: int,
+        output: BinaryIO | None = None,
+        fault_hook: Callable[[str, Path], None] | None = None,
+    ) -> tuple[bytes, bool]:
+        before = cls._lstat_exact_source(path)
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(path, flags)
+        except OSError as exc:
+            raise EvidenceStoreError(
+                "exact_file_unavailable",
+                "The exact source file could not be opened safely.",
+            ) from exc
+        digest = hashlib.sha256()
+        length = 0
+        prefix = bytearray()
+        secret_tail = b""
+        secret_found = False
+        try:
+            with os.fdopen(descriptor, "rb") as stream:
+                descriptor = -1
+                opened = os.fstat(stream.fileno())
+                if (
+                    cls._is_link_or_reparse(opened)
+                    or not stat.S_ISREG(opened.st_mode)
+                    or opened.st_nlink != 1
+                    or not cls._same_source_identity(before, opened)
+                ):
+                    raise EvidenceStoreError(
+                        "exact_file_changed",
+                        "The exact source changed while it was being opened.",
+                    )
+                if opened.st_size != expected_length:
+                    raise EvidenceStoreError(
+                        "exact_file_size_mismatch",
+                        "The exact source byte length differs from its binding.",
+                    )
+                if fault_hook is not None:
+                    fault_hook("after_source_opened", path)
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    length += len(chunk)
+                    if output is not None:
+                        output.write(chunk)
+                    if len(prefix) < 4096:
+                        prefix.extend(chunk[: 4096 - len(prefix)])
+                    secret_window = secret_tail + chunk
+                    if _contains_secret_like(secret_window):
+                        secret_found = True
+                    secret_tail = secret_window[-4096:]
+                opened_after = os.fstat(stream.fileno())
+        except OSError as exc:
+            if output is not None and _is_capacity_error(exc):
+                raise
+            raise EvidenceStoreError(
+                "exact_file_unavailable",
+                "The exact source could not be streamed completely.",
+            ) from exc
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        if fault_hook is not None:
+            fault_hook("after_source_streamed", path)
+        after = cls._lstat_exact_source(path)
+        cls._require_exact_source_boundaries(path)
+        if not (
+            cls._same_source_identity(opened, opened_after)
+            and cls._same_source_identity(opened_after, after)
+        ):
+            raise EvidenceStoreError(
+                "exact_file_changed",
+                "The exact source changed while its bytes were being streamed.",
+            )
+        if length != expected_length:
+            raise EvidenceStoreError(
+                "exact_file_size_mismatch",
+                "The exact source byte length differs from its binding.",
+            )
+        if not hmac.compare_digest(digest.hexdigest(), expected_sha256):
+            raise EvidenceStoreError(
+                "exact_file_digest_mismatch",
+                "The exact source digest differs from its binding.",
+            )
+        return bytes(prefix), secret_found
+
+    def verify_exact_file_source(
+        self,
+        source: Path | str,
+        *,
+        expected_sha256: str,
+        expected_length: int,
+    ) -> Path:
+        """Rehash one single-link regular source without taking byte custody."""
+
+        self.initialize()
+        digest_binding = _validate_digest(expected_sha256)
+        if (
+            isinstance(expected_length, bool)
+            or not isinstance(expected_length, int)
+            or expected_length < 0
+        ):
+            raise EvidenceStoreError(
+                "exact_file_size_mismatch",
+                "The exact source byte length must be a nonnegative integer.",
+            )
+        path = self._normalize_exact_source(source)
+        self._stream_exact_source(
+            path,
+            expected_sha256=digest_binding,
+            expected_length=expected_length,
+        )
+        return path
+
+    def classify_exact_file_quarantine(
+        self,
+        source: Path | str,
+        *,
+        expected_sha256: str,
+        expected_length: int,
+        original_name: str,
+        media_type: str = "application/octet-stream",
+    ) -> str | None:
+        """Return the closed custody class required for one exact sealed file.
+
+        This is a read-only preflight for a caller that must preserve every
+        output while keeping ordinary material readable.  The later custody
+        operation reopens and rehashes the file, so a mutation between this
+        classification and capture still fails closed.
+        """
+
+        self.initialize()
+        digest_binding = _validate_digest(expected_sha256)
+        if (
+            isinstance(expected_length, bool)
+            or not isinstance(expected_length, int)
+            or expected_length < 0
+        ):
+            raise EvidenceStoreError(
+                "exact_file_size_mismatch",
+                "The exact source byte length must be a nonnegative integer.",
+            )
+        path = self._normalize_exact_source(source)
+        logical_name = _validate_logical_name(original_name)
+        if not isinstance(media_type, str) or not media_type:
+            raise ValueError("media_type must be nonempty text")
+        suffixes = {suffix.lower() for suffix in PurePosixPath(logical_name).suffixes}
+        declared_archive = (
+            bool(suffixes & ARCHIVE_SUFFIXES)
+            or media_type.lower() in ARCHIVE_MEDIA_TYPES
+        )
+        prefix, secret_found = self._stream_exact_source(
+            path,
+            expected_sha256=digest_binding,
+            expected_length=expected_length,
+        )
+        archive_signature = (
+            any(prefix.startswith(magic) for magic in ARCHIVE_MAGIC)
+            or prefix.startswith(b"BZh")
+            or prefix.startswith(b"\xfd7zXZ\x00")
+            or prefix[257:262] == b"ustar"
+        )
+        if (
+            declared_archive
+            or archive_signature
+            or secret_found
+            or _contains_secret_like(prefix)
+        ):
+            return QUARANTINE_REASON_OPAQUE_RESTRICTED
+        return None
+
+    def stage_exact_file(
+        self,
+        source: Path | str,
+        *,
+        expected_sha256: str,
+        expected_length: int,
+        original_name: str,
+        media_type: str = "application/octet-stream",
+        encoding: str | None = None,
+        quarantine_reason: str | None = None,
+        fault_hook: Callable[[str, Path], None] | None = None,
+    ) -> StagedBlob:
+        """Stream one predeclared sealed file into the existing CAS staging path."""
+
+        validate_quarantine_reason(quarantine_reason)
+        self.initialize()
+        digest_binding = _validate_digest(expected_sha256)
+        if (
+            isinstance(expected_length, bool)
+            or not isinstance(expected_length, int)
+            or expected_length < 0
+        ):
+            raise EvidenceStoreError(
+                "exact_file_size_mismatch",
+                "The exact source byte length must be a nonnegative integer.",
+            )
+        path = self._normalize_exact_source(source)
+        if fault_hook is not None:
+            fault_hook("before_source_streamed", path)
+        logical_name = _validate_logical_name(original_name)
+        suffixes = {suffix.lower() for suffix in PurePosixPath(logical_name).suffixes}
+        declared_archive = (
+            bool(suffixes & ARCHIVE_SUFFIXES)
+            or media_type.lower() in ARCHIVE_MEDIA_TYPES
+        )
+        if declared_archive and quarantine_reason is None:
+            raise EvidenceStoreError(
+                "archive_payload_forbidden",
+                "archive-shaped exact files require opaque quarantine custody",
+            )
+        ingestion_id = f"ingest-{uuid.uuid4().hex}"
+        stage_directory = _contained(
+            self.staging_root, self.staging_root / ingestion_id
+        )
+        stage_directory.mkdir(mode=0o700)
+        payload = stage_directory / "payload"
+        try:
+            output_descriptor = os.open(
+                payload,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                0o600,
+            )
+            try:
+                with os.fdopen(output_descriptor, "wb") as output_stream:
+                    output_descriptor = -1
+                    prefix, secret_found = self._stream_exact_source(
+                        path,
+                        expected_sha256=digest_binding,
+                        expected_length=expected_length,
+                        output=output_stream,
+                        fault_hook=fault_hook,
+                    )
+                    output_stream.flush()
+                    os.fsync(output_stream.fileno())
+            finally:
+                if output_descriptor >= 0:
+                    os.close(output_descriptor)
+            is_archive = (
+                any(prefix.startswith(magic) for magic in ARCHIVE_MAGIC)
+                or prefix.startswith(b"BZh")
+                or prefix.startswith(b"\xfd7zXZ\x00")
+                or prefix[257:262] == b"ustar"
+            )
+            has_secret = secret_found or _contains_secret_like(prefix)
+            if is_archive and quarantine_reason is None:
+                raise EvidenceStoreError(
+                    "archive_payload_forbidden",
+                    "archive-shaped exact files require opaque quarantine custody",
+                )
+            if has_secret and quarantine_reason is None:
+                raise EvidenceStoreError(
+                    "secret_payload_requires_quarantine",
+                    "secret-like bytes require explicit quarantine",
+                )
+            _fsync_directory(stage_directory)
+            staged = _issue_staged_blob(
+                ingestion_id=ingestion_id,
+                stage_directory=stage_directory,
+                payload_path=payload,
+                sha256=digest_binding,
+                length=expected_length,
+                media_type=media_type,
+                encoding=encoding,
+                original_name=logical_name,
+                quarantine_reason=quarantine_reason,
+            )
+            self._observe_event(
+                EventKind.CAS_STAGED,
+                {
+                    "digest_sha256": staged.sha256,
+                    "byte_count": staged.length,
+                    "status": "staged",
+                },
+            )
+            return staged
+        except OSError as exc:
+            self._remove_failed_stage(stage_directory)
+            if _is_capacity_error(exc):
+                raise EvidenceStoreError(
+                    "cas_capacity_exhausted",
+                    "CAS staging capacity was exhausted before a complete blob existed",
+                ) from exc
+            raise EvidenceStoreError(
+                "exact_file_unavailable",
+                "The exact source could not be streamed into CAS staging.",
+            ) from exc
+        except Exception:
+            self._remove_failed_stage(stage_directory)
+            raise
+
+    def ingest_exact_file(self, source: Path | str, **kwargs: Any) -> InstalledBlob:
+        """Install one exact sealed file without materializing it in memory."""
+
+        return self.install(self.stage_exact_file(source, **kwargs))
+
+    def _verify_exact(
+        self, path: Path, expected_digest: str, expected_length: int
+    ) -> None:
         digest = hashlib.sha256()
         length = 0
         try:
@@ -1972,8 +2475,12 @@ class EvidenceCAS:
                     digest.update(chunk)
                     length += len(chunk)
         except OSError as exc:
-            raise EvidenceStoreError("blob_missing", f"unable to read CAS object: {exc}") from exc
-        if length != expected_length or not hmac.compare_digest(digest.hexdigest(), expected_digest):
+            raise EvidenceStoreError(
+                "blob_missing", f"unable to read CAS object: {exc}"
+            ) from exc
+        if length != expected_length or not hmac.compare_digest(
+            digest.hexdigest(), expected_digest
+        ):
             raise IntegrityFreeze(
                 "same_digest_conflict",
                 "existing digest path does not contain the exact expected bytes",
@@ -2013,9 +2520,14 @@ class EvidenceCAS:
         payload = _contained(stage_dir, staged.payload_path)
         _ensure_no_symlink(payload, self.root)
         if not payload.is_file():
-            raise EvidenceStoreError("staged_blob_missing", "staged Evidence payload is absent")
+            raise EvidenceStoreError(
+                "staged_blob_missing", "staged Evidence payload is absent"
+            )
         self._verify_exact(payload, staged.sha256, staged.length)
-        if self._contains_secret_like_file(payload) and staged.quarantine_reason is None:
+        if (
+            self._contains_secret_like_file(payload)
+            and staged.quarantine_reason is None
+        ):
             raise EvidenceStoreError(
                 "secret_payload_requires_quarantine",
                 "secret-like staged bytes require explicit quarantine at install",
@@ -2058,7 +2570,9 @@ class EvidenceCAS:
                     "cas_capacity_exhausted",
                     "CAS install capacity was exhausted; the verified staged blob remains retryable",
                 ) from exc
-            raise EvidenceStoreError("atomic_install_failed", f"no-overwrite CAS install failed: {exc}") from exc
+            raise EvidenceStoreError(
+                "atomic_install_failed", f"no-overwrite CAS install failed: {exc}"
+            ) from exc
         self._verify_exact(destination, staged.sha256, staged.length)
         # On Windows chmod applies to every hard-link name for the inode.  Drop
         # the staging name before enforcing CAS read-only custody, otherwise the
@@ -2126,15 +2640,14 @@ class EvidenceCAS:
             )
         path = self.path_for_digest(record.sha256)
         if path.is_symlink():
-            raise EvidenceStoreError("blob_corrupt", "CAS object is a forbidden symlink")
+            raise EvidenceStoreError(
+                "blob_corrupt", "CAS object is a forbidden symlink"
+            )
         try:
             self._verify_exact(path, record.sha256, record.length)
         except IntegrityFreeze as exc:
             raise EvidenceStoreError("blob_corrupt", str(exc)) from exc
-        if (
-            record.quarantine_state == "clear"
-            and self._contains_secret_like_file(path)
-        ):
+        if record.quarantine_state == "clear" and self._contains_secret_like_file(path):
             raise EvidenceStoreError(
                 "secret_payload_requires_quarantine",
                 "secret-like CAS bytes cannot be treated as clear Evidence",
@@ -2176,11 +2689,15 @@ class EvidenceCAS:
         )
         path = self.path_for_digest(record.sha256)
         if path.is_symlink():
-            raise EvidenceStoreError("blob_corrupt", "CAS object is a forbidden symlink")
+            raise EvidenceStoreError(
+                "blob_corrupt", "CAS object is a forbidden symlink"
+            )
         try:
             raw = path.read_bytes()
         except OSError as exc:
-            raise EvidenceStoreError("blob_missing", f"unable to read CAS object: {exc}") from exc
+            raise EvidenceStoreError(
+                "blob_missing", f"unable to read CAS object: {exc}"
+            ) from exc
         if len(raw) != record.length or not hmac.compare_digest(
             hashlib.sha256(raw).hexdigest(),
             record.sha256,
@@ -2196,12 +2713,18 @@ class EvidenceCAS:
         for record in records:
             try:
                 self.verify_record(record)
-                status = "quarantined" if record.quarantine_state == "quarantined" else "verified"
+                status = (
+                    "quarantined"
+                    if record.quarantine_state == "quarantined"
+                    else "verified"
+                )
                 detail = None
             except EvidenceStoreError as exc:
                 status = "failed"
                 detail = exc.code
-            results.append({"sha256": record.sha256, "status": status, "detail": detail})
+            results.append(
+                {"sha256": record.sha256, "status": status, "detail": detail}
+            )
         self._observe_event(
             EventKind.CAS_SCRUBBED,
             {
@@ -2226,11 +2749,19 @@ class EvidenceCAS:
             return ()
         discovered: set[str] = set()
         for prefix in self.cas_root.iterdir():
-            if prefix.is_symlink() or not prefix.is_dir() or not re.fullmatch(r"[0-9a-f]{2}", prefix.name):
+            if (
+                prefix.is_symlink()
+                or not prefix.is_dir()
+                or not re.fullmatch(r"[0-9a-f]{2}", prefix.name)
+            ):
                 continue
             for item in prefix.iterdir():
                 digest = prefix.name + item.name
-                if item.is_file() and not item.is_symlink() and SHA256_RE.fullmatch(digest):
+                if (
+                    item.is_file()
+                    and not item.is_symlink()
+                    and SHA256_RE.fullmatch(digest)
+                ):
                     discovered.add(digest)
         return tuple(sorted(discovered - referenced))
 
@@ -2239,7 +2770,9 @@ class EvidenceCAS:
 
         path = self.path_for_digest(digest)
         if path.is_symlink() or not path.is_file():
-            raise EvidenceStoreError("blob_missing", "orphan CAS object is absent or unsafe")
+            raise EvidenceStoreError(
+                "blob_missing", "orphan CAS object is absent or unsafe"
+            )
         length = path.stat().st_size
         self._verify_exact(path, digest, length)
         return length
@@ -2249,17 +2782,28 @@ class EvidenceCAS:
             return ()
         return tuple(
             sorted(
-                (item for item in self.staging_root.iterdir() if item.is_dir() and not item.is_symlink()),
+                (
+                    item
+                    for item in self.staging_root.iterdir()
+                    if item.is_dir() and not item.is_symlink()
+                ),
                 key=lambda item: item.name,
             )
         )
 
     def remove_unreferenced_staging(self, stage_directory: Path | str) -> None:
         candidate = _contained(self.staging_root, Path(stage_directory))
-        if candidate.parent != self.staging_root or not candidate.name.startswith("ingest-"):
-            raise EvidenceStoreError("unsafe_staging_cleanup", "only one discovered ingestion directory may be removed")
+        if candidate.parent != self.staging_root or not candidate.name.startswith(
+            "ingest-"
+        ):
+            raise EvidenceStoreError(
+                "unsafe_staging_cleanup",
+                "only one discovered ingestion directory may be removed",
+            )
         if candidate.is_symlink():
-            raise EvidenceStoreError("symlink_forbidden", "staging symlink removal is forbidden")
+            raise EvidenceStoreError(
+                "symlink_forbidden", "staging symlink removal is forbidden"
+            )
         shutil.rmtree(candidate)
 
 
@@ -2272,15 +2816,21 @@ def require_evidence_available(
     authorization: Mapping[str, Any],
 ) -> None:
     if evidence.availability_state != "verified_available":
-        raise EvidenceStoreError("evidence_unavailable", "Evidence revision is not verified available")
+        raise EvidenceStoreError(
+            "evidence_unavailable", "Evidence revision is not verified available"
+        )
     if (handle.evidence_id, handle.evidence_revision) != (
         evidence.evidence_id,
         evidence.revision,
     ):
-        raise EvidenceStoreError("evidence_handle_mismatch", "read handle names another Evidence revision")
+        raise EvidenceStoreError(
+            "evidence_handle_mismatch", "read handle names another Evidence revision"
+        )
     role_map = dict(evidence.blob_roles)
     if role_map.get(handle.role) != handle.blob_sha256:
-        raise EvidenceStoreError("evidence_handle_mismatch", "read handle names another blob role")
+        raise EvidenceStoreError(
+            "evidence_handle_mismatch", "read handle names another blob role"
+        )
     cas.read_bytes(handle, store=store, authorization=authorization)
 
 

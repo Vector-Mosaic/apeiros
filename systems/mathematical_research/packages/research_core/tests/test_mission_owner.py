@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
+
+from research_core.mission_owner import (  # noqa: E402
+    MissionFenceReason,
+    MissionOwnerError,
+    direct_mission_fence_successor,
+    successor_mission_contract,
+)
+from research_core.research_model import deep_thaw  # noqa: E402
+
+
+class MissionOwnerTests(unittest.TestCase):
+    def test_contract_has_fixed_model_and_no_repository_research_ceiling(self) -> None:
+        contract = deep_thaw(successor_mission_contract())
+
+        self.assertEqual(contract["execution_policy"]["model"], "gpt-5.6-sol")
+        self.assertEqual(contract["execution_policy"]["reasoning_effort"], "ultra")
+        self.assertFalse(contract["execution_policy"]["model_fallback"])
+        self.assertEqual(
+            contract["execution_policy"]["baseline_capabilities"],
+            ["rh_mission", "shell", "web_search", "native_delegation"],
+        )
+        serialized = repr(contract).lower()
+        for forbidden in (
+            "token_budget",
+            "timeout_seconds",
+            "max_attempts",
+            "max_concurrent",
+            "resource_ceiling",
+        ):
+            self.assertNotIn(forbidden, serialized)
+
+    def test_selected_capabilities_are_exact_and_secretless(self) -> None:
+        contract = successor_mission_contract(
+            selected_capabilities={
+                "local_roots": [
+                    {
+                        "kind": "skill",
+                        "id": "proof-library",
+                        "release_relative_path": "skills/proof-library",
+                    }
+                ],
+                "mcp_servers": [
+                    {"server_id": "arxiv", "enabled_tools": ["search", "read"]}
+                ],
+                "apps": [{"app_id": "wolfram", "enabled_tools": ["evaluate"]}],
+                "browser": "isolated_ephemeral_unauthenticated",
+            }
+        )
+
+        self.assertEqual(successor_mission_contract(contract), contract)
+        self.assertTrue(contract["execution_policy"]["network"]["secretless"])
+        self.assertFalse(
+            contract["execution_policy"]["network"]["credential_inheritance"]
+        )
+        with self.assertRaises(MissionOwnerError):
+            successor_mission_contract(
+                selected_capabilities={
+                    "local_roots": [],
+                    "mcp_servers": [],
+                    "apps": [],
+                    "browser": "signed_in_personal_profile",
+                }
+            )
+
+    def test_fence_is_one_field_only_direct_successor(self) -> None:
+        mission = {
+            "mission_id": "mission.rh",
+            "revision": 1,
+            "project_id": "project.rh",
+            "coordination_epoch": "epoch.rh",
+            "authorization_id": "authorization.rh",
+            "control_revision": 3,
+            "lifecycle": "active",
+            "fence_reason": None,
+            "fenced_at": None,
+            "autonomous": True,
+            "effective": True,
+            "strategy_ids": ["strategy.rh"],
+            **deep_thaw(successor_mission_contract()),
+        }
+
+        fenced = deep_thaw(
+            direct_mission_fence_successor(
+                mission, fenced_at="2026-08-24T12:00:00+00:00"
+            )
+        )
+
+        self.assertEqual(fenced["fence_reason"], MissionFenceReason.REVOKED.value)
+        self.assertEqual(fenced["lifecycle"], "held")
+        self.assertFalse(fenced["effective"])
+        self.assertEqual(fenced["control_revision"], 4)
+        self.assertEqual(fenced["purpose"], mission["purpose"])
+        self.assertEqual(fenced["execution_policy"], mission["execution_policy"])
+
+        legacy_ceiling = {**mission, "unresolved_decision_bundle_ceiling": 7}
+        with self.assertRaises(MissionOwnerError):
+            direct_mission_fence_successor(
+                legacy_ceiling, fenced_at="2026-08-24T12:00:00+00:00"
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

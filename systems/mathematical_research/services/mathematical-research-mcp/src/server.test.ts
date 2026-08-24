@@ -24,7 +24,6 @@ import { ExactProtocolVersionTransport } from "./transport.js";
 
 const AUTHORITY_RESULT = {
   valid: true,
-  scope: "all" as const,
   finding_count: 0,
   error_count: 0,
   counts: { claims: 3, dag_edges: 1 },
@@ -492,7 +491,7 @@ test(
       listed = await client.listTools();
       authority = await client.callTool({
         name: "mathematical_research.validate_authority",
-        arguments: { scope: "all" },
+        arguments: {},
       });
       await new Promise<void>((resolve) => setImmediate(resolve));
     } finally {
@@ -514,7 +513,6 @@ test(
     assert.equal(authority?.isError, undefined);
     const structured = authority?.structuredContent as Record<string, unknown>;
     assert.equal(structured.valid, true);
-    assert.equal(structured.scope, "all");
     assert.equal(structured.finding_count, 0);
     assert.equal(structured.error_count, 0);
     assert.equal(structured.mathematical_effect, "none");
@@ -562,7 +560,7 @@ test("both successful tool projections return strict structured content", async 
   const audits: AuditRecord[] = [];
   const validationClient: MathematicalResearchValidationClient = {
     async validateAuthority(input) {
-      assert.equal(input.scope, "all");
+      assert.deepEqual(input, {});
       return AUTHORITY_RESULT;
     },
     async validateRemoteAttempt(input) {
@@ -702,7 +700,7 @@ test("known-tool extra and null inputs are rejected before the SDK handler", asy
   await withClient(validationClient, (record) => audits.push(record), async (client) => {
     const extra = await client.callTool({
       name: "mathematical_research.validate_authority",
-      arguments: { scope: "all", SECRET_PROPERTY: "SECRET_VALUE" },
+      arguments: { SECRET_PROPERTY: "SECRET_VALUE" },
     });
     assert.equal(extra.isError, true);
     assert.match(JSON.stringify(extra), /invalid_tool_arguments/);
