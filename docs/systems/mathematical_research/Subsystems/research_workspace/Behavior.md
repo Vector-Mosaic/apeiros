@@ -125,9 +125,10 @@ The executive records interpretations, a Strategy decision, and a concise
 Continuation Checkpoint. It does not expose a second synthesis owner or a direct
 Candidate, Admission, or canonical-mutation path.
 
-The active runtime contract supplies the project identity, objective, and
-operational polling settings. Sol/Ultra is selected when
-Codex is launched, not attested after launch. One explicit Host process may
+The active Mission revision supplies the purpose and execution policy. Fixed
+Host code owns only the RH project bridge identity and polling cadence as
+transport facts. Sol/Ultra is checked when Codex is launched, not attested after
+launch. One explicit Host process may
 continue through checkpointed successor epochs and whatever native
 worker portfolio is useful until semantic stop, operator stop, provider usage
 exhaustion, or fatal failure; no repository token, elapsed-time, epoch-count,

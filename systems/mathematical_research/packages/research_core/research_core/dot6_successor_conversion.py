@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
+from .mission_model import successor_mission_contract
 
 
 CONVERSION_CONTRACT = "mathematical_research.dot6_successor_conversion.v1"
@@ -18,10 +19,9 @@ DOT6_PROJECT_ID = "project.riemann_hypothesis"
 DOT6_OBSOLETE_BRANCH_ID = "branch.rh.primary.6"
 DOT6_OBSOLETE_STRATEGY_ID = "strategy.rh.primary.6"
 DOT6_SUCCESSOR_STRATEGY_ID = "strategy.rh.mission-wide.6"
-DOT6_SUCCESSOR_STRATEGY_CONTRACT = "mission_wide_strategy.v1"
-NEUTRAL_STRATEGY_DECISION = (
-    "retrieve_and_independently_audit_authoritative_frontier_bodies_"
-    "before_selecting_a_mathematical_bet"
+NEUTRAL_STRATEGY_INTEGRATED_COMPARISON = (
+    "Retrieve and independently audit the authoritative frontier bodies before "
+    "selecting a mathematical bet."
 )
 
 _OWNER_KINDS = frozenset(
@@ -400,16 +400,29 @@ def convert_dot6_successor(
     mission_payload = _thaw_json(source.mission_payload)
     mission_payload["revision"] = mission_head.revision + 1
     mission_payload["strategy_ids"] = [DOT6_SUCCESSOR_STRATEGY_ID]
+    mission_payload.update(_thaw_json(successor_mission_contract()))
     mission_payload = _freeze_json(mission_payload, "successor.mission_payload")
+    strategy_document = {
+        "schema_version": 1,
+        "kind": "mission_strategy",
+        "project_id": DOT6_PROJECT_ID,
+        "mission_id": DOT6_MISSION_ID,
+        "strategy_id": DOT6_SUCCESSOR_STRATEGY_ID,
+        "mission_continuation": "continue",
+        "integrated_comparison": NEUTRAL_STRATEGY_INTEGRATED_COMPARISON,
+        "causal_inputs": [],
+        "serious_opportunities": [],
+        "selected_bets": [],
+        "attention_actions": [],
+        "context_treatment": [],
+        "creativity_treatment": [],
+        "reconsideration_conditions": [],
+        "reversal_conditions": [],
+        "revival_conditions": [],
+        "owner_refs": [],
+    }
     strategy_payload = _freeze_json(
-        {
-            "contract": DOT6_SUCCESSOR_STRATEGY_CONTRACT,
-            "kind": "mission_wide_strategy",
-            "strategy_id": DOT6_SUCCESSOR_STRATEGY_ID,
-            "mission_id": DOT6_MISSION_ID,
-            "revision": 1,
-            "causal_decision": NEUTRAL_STRATEGY_DECISION,
-        },
+        strategy_document,
         "successor.strategy_payload",
     )
     appended = (
@@ -481,10 +494,9 @@ __all__ = [
     "DOT6_OBSOLETE_STRATEGY_ID",
     "DOT6_PROJECT_ID",
     "DOT6_SOURCE_CONTRACT",
-    "DOT6_SUCCESSOR_STRATEGY_CONTRACT",
     "DOT6_SUCCESSOR_STRATEGY_ID",
     "DOT6_TARGET_CONTRACT",
-    "NEUTRAL_STRATEGY_DECISION",
+    "NEUTRAL_STRATEGY_INTEGRATED_COMPARISON",
     "OwnerRevisionRef",
     "SuccessorConversionError",
     "SuccessorConversionResult",

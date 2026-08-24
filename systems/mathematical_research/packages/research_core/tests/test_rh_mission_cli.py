@@ -69,18 +69,22 @@ def _bridge_request(
 
 
 def _epoch_projection(
-    *, root_thread_id: str = "thread.root", successor: bool = False
+    *,
+    root_thread_id: str | None = "thread.root",
+    state: str = "open",
 ) -> tuple[dict[str, object], str]:
     epoch_id = "epoch.1"
     return (
         {
-            "state": "open",
+            "state": state,
             "entry": {
-                "document": {
-                    "opening_disposition": "undecided" if successor else "initial",
-                    "goal_thread_id": root_thread_id,
-                    "executive_epoch_id": epoch_id,
-                },
+                "executive_epoch_id": epoch_id,
+                "goal_thread_id": root_thread_id,
+                "workspace_root": (
+                    None
+                    if root_thread_id is None
+                    else "C:\\rh-mission\\workspace"
+                ),
             },
         },
         epoch_id,
@@ -167,6 +171,32 @@ class RhMissionCliTests(unittest.TestCase):
             [item["name"] for item in payload["verbs"]],
         )
         self.assertFalse(payload["host_bridge"]["model_visible"])
+        self.assertEqual(
+            payload["host_bridge"]["actions"],
+            {
+                "authorize_executive_epoch": {
+                    "owner_method": "authorize_executive_epoch_from_owner"
+                },
+                "bind_executive_epoch": {
+                    "owner_method": "bind_executive_epoch_from_owner"
+                },
+                "execute_semantic_operation": {
+                    "owner_method": "execute_semantic_operation"
+                },
+                "reconstruct": {"owner_method": "reconstruct"},
+                "capture_native_material_observation": {
+                    "owner_method": "capture_native_material_observation"
+                },
+                "fence_mission": {
+                    "owner_method": "fence_mission_from_owner"
+                },
+                "record_direct_failed_executive_epoch": {
+                    "owner_method": (
+                        "record_direct_failed_executive_epoch_from_owner"
+                    )
+                },
+            },
+        )
         expected_operations = [
             "orient",
             "retrieve",
@@ -244,30 +274,285 @@ class RhMissionCliTests(unittest.TestCase):
             ):
                 TOOL.validate_semantic_request(_request("checkpoint", obsolete))
 
-    def test_host_binding_maps_open_successor_dispositions(self) -> None:
-        for disposition in ("undecided", "adopt", "revise"):
-            epoch, epoch_id = _epoch_projection(successor=True)
-            epoch["entry"]["document"]["opening_disposition"] = disposition
-            binding = TOOL._current_epoch_binding(
-                SimpleNamespace(current_epoch=lambda: epoch)
-            )
-            self.assertEqual(
-                binding,
-                {
-                    "role": "fresh_successor",
-                    "rootThreadId": "thread.root",
-                    "executiveEpochId": epoch_id,
-                },
-            )
+    def test_host_bridge_transports_empty_checkpoint_and_owner_result_unchanged(
+        self,
+    ) -> None:
+        epoch, epoch_id = _epoch_projection()
+        request = _request("checkpoint", {})
+        expected = {
+            "schema_version": TOOL.MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": "checkpoint",
+            "status": "completed",
+            "result": {
+                "checkpoint_id": "checkpoint:abc",
+                "executive_epoch_id": epoch_id,
+                "state": "checkpointed",
+            },
+            "error": None,
+        }
+        calls: list[object] = []
 
-        stopped, _handle = _epoch_projection(successor=True)
-        stopped["state"] = "closed"
-        stopped["entry"]["document"]["opening_disposition"] = "stop"
+        def checkpoint(
+            value: object,
+            *,
+            executive_epoch_id: str,
+        ) -> dict[str, object]:
+            calls.append(
+                {
+                    "request": value,
+                    "executive_epoch_id": executive_epoch_id,
+                }
+            )
+            return expected
+
+        facade = SimpleNamespace(
+            current_epoch=lambda: epoch,
+            execute_semantic_operation=checkpoint,
+        )
+        payload = {
+            "request": request,
+            "binding": {
+                "rootThreadId": "thread.root",
+                "executiveEpochId": epoch_id,
+            },
+        }
+        exit_code, result = self._run_bridge(
+            _bridge_request("execute_semantic_operation", payload),
+            facade,
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"], expected)
+        self.assertEqual(
+            calls,
+            [{"request": request, "executive_epoch_id": epoch_id}],
+        )
+
+        epoch["state"] = "closed"
+        exit_code, result = self._run_bridge(
+            _bridge_request("execute_semantic_operation", payload),
+            facade,
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"], expected)
+        self.assertEqual(len(calls), 2)
+
+        epoch["state"] = "mission_fenced"
+        exit_code, result = self._run_bridge(
+            _bridge_request("execute_semantic_operation", payload),
+            facade,
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"], expected)
+        self.assertEqual(len(calls), 3)
+
+        non_checkpoint = {
+            **payload,
+            "request": _request("orient", {}),
+        }
+        exit_code, result = self._run_bridge(
+            _bridge_request("execute_semantic_operation", non_checkpoint),
+            facade,
+        )
+        self.assertEqual(exit_code, 1, result)
+        self.assertEqual(
+            result["errors"][0]["code"],
+            "mission_host_bridge_binding_mismatch",
+        )
+        self.assertEqual(len(calls), 3)
+
+        payload_with_host_authored_pending = {
+            **payload,
+            "pendingCaptureLocators": [],
+        }
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "execute_semantic_operation",
+                payload_with_host_authored_pending,
+            ),
+            facade,
+        )
+        self.assertEqual(exit_code, 1, result)
+        self.assertEqual(
+            result["errors"][0]["code"],
+            "mission_host_bridge_request_invalid",
+        )
+        self.assertEqual(len(calls), 3)
+
+    def test_host_binding_reads_only_direct_current_epoch_facts(self) -> None:
+        epoch, epoch_id = _epoch_projection()
+        binding = TOOL._current_epoch_binding(
+            SimpleNamespace(current_epoch=lambda: epoch)
+        )
+        self.assertEqual(
+            binding,
+            {
+                "state": "open",
+                "rootThreadId": "thread.root",
+                "executiveEpochId": epoch_id,
+                "workspaceRoot": "C:\\rh-mission\\workspace",
+            },
+        )
+
+        stopped, _handle = _epoch_projection(state="closed")
         with self.assertRaisesRegex(
             TOOL.MissionInterfaceError,
-            "not bound to one open executive epoch",
+            "not bound to an allowed current executive epoch",
         ):
             TOOL._current_epoch_binding(SimpleNamespace(current_epoch=lambda: stopped))
+
+    def test_direct_lifecycle_actions_reject_legacy_aliases_and_open_shapes(
+        self,
+    ) -> None:
+        facade = SimpleNamespace()
+        invalid_requests = (
+            _bridge_request(
+                "open_executive_epoch",
+                {
+                    "role": "predecessor",
+                    "openingDisposition": "initial",
+                    "rootThreadId": "thread.root",
+                    "objective": "Legacy opening prose.",
+                    "workspaceRoot": "C:\\rh-mission\\workspace",
+                },
+            ),
+            _bridge_request("authorize_executive_epoch", {"role": "host"}),
+            _bridge_request(
+                "bind_executive_epoch",
+                {
+                    "executiveEpochId": "epoch.1",
+                    "rootThreadId": "thread.root",
+                },
+            ),
+            _bridge_request(
+                "record_failed_executive_epoch",
+                {
+                    "context": {"reason": "legacy"},
+                    "binding": {
+                        "role": "predecessor",
+                        "executiveEpochId": "epoch.1",
+                    },
+                },
+            ),
+            _bridge_request(
+                "record_direct_failed_executive_epoch",
+                {
+                    "executiveEpochId": "epoch.1",
+                    "reconciliation": {},
+                },
+            ),
+        )
+        for request in invalid_requests:
+            with self.subTest(action=request["action"]):
+                exit_code, result = self._run_bridge(request, facade)
+                self.assertEqual(exit_code, 1, result)
+                self.assertEqual(
+                    result["errors"][0]["code"],
+                    "mission_host_bridge_request_invalid",
+                )
+
+    def test_direct_failure_remains_dispatchable_after_mission_fence(
+        self,
+    ) -> None:
+        epoch, epoch_id = _epoch_projection(state="mission_fenced")
+        reconciliation = {
+            "stage": "goal_runtime",
+            "failure_reason": "goal ended without a checkpoint",
+        }
+        calls: list[object] = []
+        facade = SimpleNamespace(
+            current_epoch=lambda: epoch,
+            record_direct_failed_executive_epoch_from_owner=lambda value: (
+                calls.append(value)
+                or {
+                    "executive_epoch_id": epoch_id,
+                    "state": "failed_before_checkpoint",
+                }
+            ),
+            execute_semantic_operation=lambda _request, *, executive_epoch_id: {},
+        )
+        failed_payload = {
+            "executiveEpochId": epoch_id,
+            "reconciliation": reconciliation,
+        }
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "record_direct_failed_executive_epoch",
+                failed_payload,
+            ),
+            facade,
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(calls, [failed_payload])
+        self.assertEqual(
+            result["data"],
+            {
+                "executive_epoch_id": epoch_id,
+                "state": "failed_before_checkpoint",
+            },
+        )
+
+        semantic_payload = {
+            "request": _request("orient", {}),
+            "binding": {
+                "rootThreadId": "thread.root",
+                "executiveEpochId": epoch_id,
+            },
+        }
+        exit_code, result = self._run_bridge(
+            _bridge_request("execute_semantic_operation", semantic_payload),
+            facade,
+        )
+        self.assertEqual(exit_code, 1, result)
+        self.assertEqual(
+            result["errors"][0]["code"],
+            "mission_host_bridge_binding_mismatch",
+        )
+
+    def test_mission_fence_lost_response_remains_dispatchable(self) -> None:
+        epoch, epoch_id = _epoch_projection(state="mission_fenced")
+        calls: list[object] = []
+
+        def fence(
+            value: object,
+            *,
+            executive_epoch_id: str,
+        ) -> dict[str, object]:
+            calls.append(
+                {
+                    "context": value,
+                    "executive_epoch_id": executive_epoch_id,
+                }
+            )
+            return {"mission_id": "mission.1", "state": "fenced"}
+
+        context = {
+            "threadId": "thread.root",
+            "reason": "unknown_effect",
+            "containmentScope": "mission_fence",
+        }
+        facade = SimpleNamespace(
+            current_epoch=lambda: epoch,
+            fence_mission_from_owner=fence,
+        )
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "fence_mission",
+                {
+                    "context": context,
+                    "binding": {"executiveEpochId": epoch_id},
+                },
+            ),
+            facade,
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(
+            result["data"],
+            {"mission_id": "mission.1", "state": "fenced"},
+        )
+        self.assertEqual(
+            calls,
+            [{"context": context, "executive_epoch_id": epoch_id}],
+        )
 
     def test_owner_genesis_accepts_one_valid_productive_seed(self) -> None:
         source_commit = "a" * 40
@@ -347,6 +632,36 @@ class RhMissionCliTests(unittest.TestCase):
                 reopened.mission_projection()["mission"]["mission_id"],
                 "mission.example.rh.fixture6",
             )
+            reconstructed = reopened.reconstruct()
+            current_strategy = reconstructed["current_strategy"]
+            self.assertIsNotNone(current_strategy)
+            assert current_strategy is not None
+            self.assertEqual(current_strategy["reference"]["revision"], 2)
+            self.assertTrue(current_strategy["document"]["selected_bets"])
+            self.assertIsNone(reconstructed["latest_executive_epoch"])
+            with reopened._store.snapshot_connection() as connection:
+                branch_rows = tuple(
+                    connection.execute(
+                        "SELECT revision, payload_json FROM branch_revision "
+                        "WHERE object_id = ? ORDER BY revision",
+                        ("branch.rh.primary.6",),
+                    )
+                )
+                strategy_rows = tuple(
+                    connection.execute(
+                        "SELECT revision, payload_json FROM strategy_revision "
+                        "WHERE object_id = ? ORDER BY revision",
+                        ("strategy.rh.primary.6",),
+                    )
+                )
+            self.assertEqual(tuple(row["revision"] for row in branch_rows), (1, 2))
+            self.assertEqual(
+                tuple(row["revision"] for row in strategy_rows), (1, 2)
+            )
+            self.assertEqual(json.loads(branch_rows[0]["payload_json"]), seed["branches"][0])
+            self.assertEqual(
+                json.loads(strategy_rows[0]["payload_json"]), seed["strategies"][0]
+            )
 
     def test_request_loader_rejects_duplicate_keys_and_relative_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -378,7 +693,7 @@ class RhMissionCliTests(unittest.TestCase):
 
         facade = SimpleNamespace(reconstruct=fail_reconstruct)
         exit_code, payload = self._run_bridge(
-            _bridge_request("reconstruct", {"role": "host"}),
+            _bridge_request("reconstruct", {}),
             facade,
         )
         self.assertEqual(exit_code, 2)
@@ -615,13 +930,36 @@ class RhMissionCliTests(unittest.TestCase):
                 return epoch
 
             @staticmethod
-            def open_executive_epoch_from_owner(value: object) -> dict[str, object]:
-                calls.append(("open", value))
-                return {"status": "opened"}
+            def authorize_executive_epoch_from_owner(
+                value: object,
+            ) -> dict[str, object]:
+                calls.append(("authorize", value))
+                return {
+                    "executive_epoch_id": epoch_handle,
+                    "state": "authorized",
+                }
 
             @staticmethod
-            def execute_semantic_operation(value: object) -> dict[str, object]:
-                calls.append(("execute", value))
+            def bind_executive_epoch_from_owner(value: object) -> dict[str, object]:
+                calls.append(("bind", value))
+                return {
+                    "executive_epoch_id": epoch_handle,
+                    "state": "bound",
+                }
+
+            @staticmethod
+            def execute_semantic_operation(
+                value: object, *, executive_epoch_id: str
+            ) -> dict[str, object]:
+                calls.append(
+                    (
+                        "execute",
+                        {
+                            "request": value,
+                            "executive_epoch_id": executive_epoch_id,
+                        },
+                    )
+                )
                 return orient_result
 
             @staticmethod
@@ -630,39 +968,56 @@ class RhMissionCliTests(unittest.TestCase):
                 return {"state": "reconstructed"}
 
             @staticmethod
-            def capture_native_material_observation(value: object) -> dict[str, object]:
-                calls.append(("capture", value))
+            def capture_native_material_observation(
+                value: object, *, executive_epoch_id: str
+            ) -> dict[str, object]:
+                calls.append(
+                    (
+                        "capture",
+                        {
+                            "observation": value,
+                            "executive_epoch_id": executive_epoch_id,
+                        },
+                    )
+                )
                 return {"status": "captured"}
 
             @staticmethod
-            def terminate_goal_from_owner(value: object) -> dict[str, object]:
-                calls.append(("terminate", value))
-                return {"status": "terminated"}
-
-            @staticmethod
-            def fence_mission_from_owner(value: object) -> dict[str, object]:
-                calls.append(("fence", value))
+            def fence_mission_from_owner(
+                value: object, *, executive_epoch_id: str
+            ) -> dict[str, object]:
+                calls.append(
+                    (
+                        "fence",
+                        {
+                            "context": value,
+                            "executive_epoch_id": executive_epoch_id,
+                        },
+                    )
+                )
                 return {"status": "fenced"}
 
             @staticmethod
-            def record_failed_executive_epoch_from_owner(
+            def record_direct_failed_executive_epoch_from_owner(
                 value: object,
             ) -> dict[str, object]:
                 calls.append(("failed", value))
-                return {"status": "failed_recorded"}
+                return {
+                    "executive_epoch_id": epoch_handle,
+                    "state": "failed_before_checkpoint",
+                }
 
         facade = Facade()
-        open_payload: dict[str, object] = {
-            "role": "predecessor",
-            "openingDisposition": "initial",
+        authorize_payload: dict[str, object] = {}
+        bind_payload: dict[str, object] = {
+            "executiveEpochId": epoch_handle,
             "rootThreadId": "thread.root",
-            "objective": "Investigate one exact RH obstruction.",
             "workspaceRoot": "C:\\rh-mission\\workspace",
         }
         semantic_request = _request("orient", {})
         semantic_binding: dict[str, object] = {
-            "role": "predecessor",
             "rootThreadId": "thread.root",
+            "executiveEpochId": epoch_handle,
         }
         observation: dict[str, object] = {
             "observationId": "observation.1",
@@ -672,7 +1027,6 @@ class RhMissionCliTests(unittest.TestCase):
             "childThreadId": "thread.child.1",
         }
         epoch_binding: dict[str, object] = {
-            "role": "predecessor",
             "rootThreadId": "thread.root",
             "executiveEpochId": epoch_handle,
         }
@@ -681,8 +1035,7 @@ class RhMissionCliTests(unittest.TestCase):
             "reason": "goal_failed",
             "containmentScope": "goal_local",
         }
-        stop_binding: dict[str, object] = {
-            "role": "predecessor",
+        fence_binding: dict[str, object] = {
             "executiveEpochId": epoch_handle,
         }
         fence_context = {
@@ -690,8 +1043,27 @@ class RhMissionCliTests(unittest.TestCase):
             "reason": "unknown_effect",
             "containmentScope": "mission_fence",
         }
+        failed_payload: dict[str, object] = {
+            "executiveEpochId": epoch_handle,
+            "reconciliation": {
+                "stage": "goal_runtime",
+                "failure_reason": "goal ended without a checkpoint",
+            },
+        }
         cases = [
-            ("open_executive_epoch", open_payload, {"status": "opened"}),
+            (
+                "authorize_executive_epoch",
+                authorize_payload,
+                {
+                    "executive_epoch_id": epoch_handle,
+                    "state": "authorized",
+                },
+            ),
+            (
+                "bind_executive_epoch",
+                bind_payload,
+                {"executive_epoch_id": epoch_handle, "state": "bound"},
+            ),
             (
                 "execute_semantic_operation",
                 {"request": semantic_request, "binding": semantic_binding},
@@ -699,7 +1071,7 @@ class RhMissionCliTests(unittest.TestCase):
             ),
             (
                 "reconstruct",
-                {"role": "host"},
+                {},
                 {"state": "reconstructed"},
             ),
             (
@@ -708,19 +1080,17 @@ class RhMissionCliTests(unittest.TestCase):
                 {"status": "captured"},
             ),
             (
-                "terminate_goal",
-                {"context": context, "binding": stop_binding},
-                {"status": "terminated"},
-            ),
-            (
                 "fence_mission",
-                {"context": fence_context, "binding": stop_binding},
+                {"context": fence_context, "binding": fence_binding},
                 {"status": "fenced"},
             ),
             (
-                "record_failed_executive_epoch",
-                {"context": context, "binding": stop_binding},
-                {"status": "failed_recorded"},
+                "record_direct_failed_executive_epoch",
+                failed_payload,
+                {
+                    "executive_epoch_id": epoch_handle,
+                    "state": "failed_before_checkpoint",
+                },
             ),
         ]
         for action, action_payload, expected in cases:
@@ -734,13 +1104,31 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                ("open", open_payload),
-                ("execute", semantic_request),
+                ("authorize", authorize_payload),
+                ("bind", bind_payload),
+                (
+                    "execute",
+                    {
+                        "request": semantic_request,
+                        "executive_epoch_id": epoch_handle,
+                    },
+                ),
                 ("reconstruct", None),
-                ("capture", observation),
-                ("terminate", context),
-                ("fence", fence_context),
-                ("failed", context),
+                (
+                    "capture",
+                    {
+                        "observation": observation,
+                        "executive_epoch_id": epoch_handle,
+                    },
+                ),
+                (
+                    "fence",
+                    {
+                        "context": fence_context,
+                        "executive_epoch_id": epoch_handle,
+                    },
+                ),
+                ("failed", failed_payload),
             ],
         )
 
@@ -755,7 +1143,10 @@ class RhMissionCliTests(unittest.TestCase):
                 return epoch
 
             @staticmethod
-            def capture_native_material_observation(value: object) -> dict[str, object]:
+            def capture_native_material_observation(
+                value: object, *, executive_epoch_id: str
+            ) -> dict[str, object]:
+                self.assertEqual(executive_epoch_id, epoch_handle)
                 captured.append(value)
                 return {"status": "captured"}
 
@@ -771,7 +1162,6 @@ class RhMissionCliTests(unittest.TestCase):
             "childThreadId": "thread.child.large",
         }
         binding = {
-            "role": "predecessor",
             "rootThreadId": "thread.root",
             "executiveEpochId": epoch_handle,
         }
@@ -786,16 +1176,67 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(captured, [observation])
 
         exit_code, result = self._run_bridge(
-            _bridge_request("reconstruct", {"role": "host"}),
+            _bridge_request("reconstruct", {}),
             Facade(),
         )
         self.assertEqual(exit_code, 0, result)
         self.assertEqual(result["data"]["ordinary_large_read"], large_text)
 
+    def test_native_capture_uses_historical_epoch_binding_not_current_authority(
+        self,
+    ) -> None:
+        observation = {
+            "observationId": "observation.late",
+            "materialKind": "output",
+            "content": "Late immutable material from a completed predecessor.",
+            "rootThreadId": "thread.predecessor",
+            "childThreadId": "thread.child.late",
+        }
+        captured: list[object] = []
+
+        def capture(
+            value: object, *, executive_epoch_id: str
+        ) -> dict[str, object]:
+            captured.append(
+                {
+                    "observation": value,
+                    "executive_epoch_id": executive_epoch_id,
+                }
+            )
+            return {"status": "captured", "canonical_effect": "none"}
+
+        facade = SimpleNamespace(
+            current_epoch=lambda: (_ for _ in ()).throw(
+                AssertionError("historical capture must not query current authority")
+            ),
+            capture_native_material_observation=capture,
+        )
+        binding = {
+            "rootThreadId": "thread.predecessor",
+            "executiveEpochId": "epoch.predecessor",
+        }
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "capture_native_material_observation",
+                {"observation": observation, "binding": binding},
+            ),
+            facade,
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(
+            captured,
+            [
+                {
+                    "observation": observation,
+                    "executive_epoch_id": "epoch.predecessor",
+                }
+            ],
+        )
+
     def test_host_bridge_replays_complete_owner_operation_past_old_busy_deadline(
         self,
     ) -> None:
-        request = _bridge_request("reconstruct", {"role": "host"})
+        request = _bridge_request("reconstruct", {})
         busy_attempts = int(5 / TOOL._SQLITE_BUSY_RETRY_CADENCE_SECONDS) + 1
         busy = sqlite3.OperationalError("database is busy")
         busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
@@ -824,7 +1265,7 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(waited.call_count, busy_attempts)
 
     def test_host_bridge_replays_extended_sqlite_busy_codes(self) -> None:
-        request = _bridge_request("reconstruct", {"role": "host"})
+        request = _bridge_request("reconstruct", {})
         for error_code in (sqlite3.SQLITE_BUSY_RECOVERY, sqlite3.SQLITE_BUSY_SNAPSHOT):
             with self.subTest(error_code=error_code):
                 busy = sqlite3.OperationalError("database is busy")
@@ -858,7 +1299,7 @@ class RhMissionCliTests(unittest.TestCase):
                 waited.assert_called_once_with()
 
     def test_host_bridge_does_not_retry_sqlite_locked(self) -> None:
-        request = _bridge_request("reconstruct", {"role": "host"})
+        request = _bridge_request("reconstruct", {})
         locked = sqlite3.OperationalError("database table is locked")
         locked.sqlite_errorcode = sqlite3.SQLITE_LOCKED
         locked.sqlite_errorname = "SQLITE_LOCKED"
@@ -884,20 +1325,33 @@ class RhMissionCliTests(unittest.TestCase):
         waited.assert_not_called()
 
     def test_host_bridge_rejects_shape_identity_and_epoch_mismatches(self) -> None:
-        epoch, _handle = _epoch_projection()
+        epoch, epoch_handle = _epoch_projection()
         facade = SimpleNamespace(
             current_epoch=lambda: epoch,
-            execute_semantic_operation=lambda _request: {},
+            execute_semantic_operation=lambda _request, *, executive_epoch_id: {},
         )
         valid_payload = {
             "request": _request("orient", {}),
             "binding": {
-                "role": "predecessor",
-                "rootThreadId": "thread.other",
+                "rootThreadId": "thread.root",
+                "executiveEpochId": epoch_handle,
             },
         }
+        mismatched_root_payload = json.loads(json.dumps(valid_payload))
+        mismatched_root_payload["binding"]["rootThreadId"] = "thread.other"
+        mismatched_root = _bridge_request(
+            "execute_semantic_operation", mismatched_root_payload
+        )
+        exit_code, result = self._run_bridge(mismatched_root, facade)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            result["errors"][0]["code"], "mission_host_bridge_binding_mismatch"
+        )
+
+        mismatched_epoch_payload = json.loads(json.dumps(valid_payload))
+        mismatched_epoch_payload["binding"]["executiveEpochId"] = "epoch.other"
         mismatched_epoch = _bridge_request(
-            "execute_semantic_operation", valid_payload
+            "execute_semantic_operation", mismatched_epoch_payload
         )
         exit_code, result = self._run_bridge(mismatched_epoch, facade)
         self.assertEqual(exit_code, 1)
@@ -911,6 +1365,28 @@ class RhMissionCliTests(unittest.TestCase):
             "execute_semantic_operation", missing_root_payload
         )
         exit_code, result = self._run_bridge(missing_root, facade)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            result["errors"][0]["code"], "mission_host_bridge_request_invalid"
+        )
+
+        missing_epoch_payload = json.loads(json.dumps(valid_payload))
+        missing_epoch_payload["binding"].pop("executiveEpochId")
+        missing_epoch = _bridge_request(
+            "execute_semantic_operation", missing_epoch_payload
+        )
+        exit_code, result = self._run_bridge(missing_epoch, facade)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            result["errors"][0]["code"], "mission_host_bridge_request_invalid"
+        )
+
+        obsolete_role_payload = json.loads(json.dumps(valid_payload))
+        obsolete_role_payload["binding"]["role"] = "predecessor"
+        obsolete_role = _bridge_request(
+            "execute_semantic_operation", obsolete_role_payload
+        )
+        exit_code, result = self._run_bridge(obsolete_role, facade)
         self.assertEqual(exit_code, 1)
         self.assertEqual(
             result["errors"][0]["code"], "mission_host_bridge_request_invalid"
@@ -963,7 +1439,10 @@ class RhMissionCliTests(unittest.TestCase):
             "childThreadId": "thread.child.1",
         }
 
-        def reject_owner(_observation: object) -> dict[str, object]:
+        def reject_owner(
+            _observation: object, *, executive_epoch_id: str
+        ) -> dict[str, object]:
+            self.assertEqual(executive_epoch_id, epoch_handle)
             raise TOOL.MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
                 "native observation has an unsupported owner material kind.",
@@ -978,7 +1457,6 @@ class RhMissionCliTests(unittest.TestCase):
             {
                 "observation": observation,
                 "binding": {
-                    "role": "predecessor",
                     "rootThreadId": "thread.root",
                     "executiveEpochId": epoch_handle,
                 },
@@ -996,7 +1474,7 @@ class RhMissionCliTests(unittest.TestCase):
     ) -> None:
         request = _bridge_request(
             "reconstruct",
-            {"role": "host"},
+            {},
         )
         with patch.object(
             TOOL.MissionInterface,
@@ -1012,7 +1490,7 @@ class RhMissionCliTests(unittest.TestCase):
         capabilities.assert_not_called()
 
     def test_host_bridge_requires_the_mapped_owner_method_to_be_callable(self) -> None:
-        request = _bridge_request("reconstruct", {"role": "host"})
+        request = _bridge_request("reconstruct", {})
         exit_code, result = self._run_bridge(request, SimpleNamespace())
         self.assertEqual(exit_code, 1)
         self.assertEqual(result["errors"][0]["code"], "mission_operation_unavailable")

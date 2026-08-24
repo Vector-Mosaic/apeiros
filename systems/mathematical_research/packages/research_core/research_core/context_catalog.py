@@ -47,6 +47,7 @@ from .mission_semantic_output import (
     SemanticOutputContract,
 )
 from .mission_executive import (
+    DirectExecutiveEpochAuthority,
     ExecutiveEpochAuthority,
     assert_executive_epoch_authority_current,
     prepare_checkpoint_reference,
@@ -1332,10 +1333,8 @@ def _issue_context_revision_record(
 
 
 def issue_context_revision(
-    store: Any,
     *,
-    cas: EvidenceCAS,
-    authority: ExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority,
     context_id: str,
     purpose: str,
     question: str,
@@ -1349,11 +1348,9 @@ def issue_context_revision(
 ) -> ContextRevisionRecord:
     """Issue one first-class Context meaning under the current Executive Epoch."""
 
-    snapshot = assert_executive_epoch_authority_current(
-        store,
-        cas=cas,
-        authority=authority,
-    )
+    if type(authority) is not DirectExecutiveEpochAuthority:
+        raise TypeError("first-class Context requires direct Executive Epoch authority")
+    authority.verify_integrity()
 
     def ordered_mapping_sequence(
         values: Sequence[Mapping[str, Any]], label: str
@@ -1372,7 +1369,7 @@ def issue_context_revision(
     document = {
         "schema_version": CONTEXT_REVISION_SCHEMA_VERSION,
         "kind": "first_class_context",
-        "project_id": snapshot.project_id,
+        "project_id": authority.project_id,
         "mission_id": authority.mission_id,
         "context_id": _require_text(context_id, "context_id"),
         "purpose": _require_text(purpose, "purpose"),
@@ -1425,7 +1422,7 @@ def _context_store_dependency_heads(
 def commit_context_revision(
     store: Any,
     *,
-    authority: ExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority,
     record: ContextRevisionRecord,
     lease: Any,
     actor: str,
@@ -1438,9 +1435,11 @@ def commit_context_revision(
     if type(record) is not ContextRevisionRecord:
         raise TypeError("commit_context_revision requires ContextRevisionRecord")
     record.verify_issued()
-    authority.verify_issued()
+    if type(authority) is not DirectExecutiveEpochAuthority:
+        raise TypeError("Context commit requires direct Executive Epoch authority")
+    authority.verify_integrity()
     if (
-        record.document["project_id"] != authority.entry.project_id
+        record.document["project_id"] != authority.project_id
         or record.document["mission_id"] != authority.mission_id
     ):
         raise ValueError("Context revision belongs to another current Mission")
@@ -1458,18 +1457,8 @@ def commit_context_revision(
         key: (int(value[0]), str(value[1]))
         for key, value in _context_store_dependency_heads(record).items()
     }
-    executive_head_key = f"evidence:{authority.entry.evidence_id}"
-    executive_head = (
-        authority.entry.evidence_revision,
-        authority.entry.evidence_payload_digest,
-    )
-    if (
-        executive_head_key in dependency_heads
-        and tuple(dependency_heads[executive_head_key]) != executive_head
-    ):
-        raise ValueError("Context dependency conflicts with Executive Epoch authority")
-    dependency_heads[executive_head_key] = executive_head
     return store.commit_context_revision(
+        executive_epoch_id=authority.executive_epoch_id,
         context_id=str(record.document["context_id"]),
         payload=record.document,
         expected_head_revision=expected_head_revision,
@@ -1481,9 +1470,7 @@ def commit_context_revision(
             or f"context:{record.document['context_id']}:{record.digest_sha256}"
         ),
         actor=_require_text(actor, "Context actor"),
-        expected_canonical_authority_digest=(
-            authority.entry.canonical_authority_digest
-        ),
+        expected_canonical_authority_digest=authority.canonical_authority_digest,
     )
 
 

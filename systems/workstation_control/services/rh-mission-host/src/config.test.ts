@@ -23,18 +23,6 @@ const PINNED_MODEL_CATALOG_SOURCE = path.resolve(
   `codex-model-catalog.${PINNED_CODEX_CLI_VERSION}.json`,
 )
 const PINNED_MODEL_CATALOG_SHA256 = '4fa809978297faa3e26acdf4fcdac44d711bf02da978ceef66cd503cf7064248'
-const OBJECTIVE =
-  'Advance the current Riemann Hypothesis frontier by selecting the highest-value credible work, using workers adaptively when useful, preserving and interpreting valuable material, updating Strategy, and committing a truthful checkpoint.'
-function runtimeContract(): Record<string, unknown> {
-  return {
-    schema_version: 'mathematical_research.rh_autonomous_mission_runtime.v1',
-    project_id: 'project.riemann_hypothesis',
-    objective: OBJECTIVE,
-    runtime_settings: {
-      poll_interval_ms: 2000,
-    },
-  }
-}
 
 function modelProjection(): Record<string, unknown> {
   const inputSchema = {
@@ -80,7 +68,6 @@ type Fixture = {
   root: string
   repoRoot: string
   overrides: MissionHostPathOverrides
-  runtimeContractPath: string
   projectionPath: string
   modelCatalogPath: string
 }
@@ -103,13 +90,6 @@ function fixture(): Fixture {
     'dist',
     'main.js',
   )
-  const runtimeContractPath = path.join(
-    repoRoot,
-    'systems',
-    'mathematical_research',
-    'contracts',
-    'rh_autonomous_mission_runtime.v1.json',
-  )
   const missionSeedPath = path.join(
     repoRoot,
     'systems',
@@ -124,7 +104,6 @@ function fixture(): Fixture {
   for (const filePath of [
     missionScriptPath,
     entrypointPath,
-    runtimeContractPath,
     missionSeedPath,
     projectionPath,
     modelCatalogPath,
@@ -137,7 +116,6 @@ function fixture(): Fixture {
   fs.mkdirSync(codexHome, { recursive: true })
   fs.writeFileSync(missionScriptPath, '# owner bridge\n')
   fs.writeFileSync(entrypointPath, '// built host\n')
-  fs.writeFileSync(runtimeContractPath, `${JSON.stringify(runtimeContract())}\n`)
   fs.writeFileSync(missionSeedPath, '{}\n')
   fs.writeFileSync(projectionPath, `${JSON.stringify(modelProjection())}\n`)
   fs.writeFileSync(modelCatalogPath, fs.readFileSync(PINNED_MODEL_CATALOG_SOURCE))
@@ -146,7 +124,6 @@ function fixture(): Fixture {
   return {
     root,
     repoRoot,
-    runtimeContractPath,
     projectionPath,
     modelCatalogPath,
     overrides: {
@@ -162,12 +139,15 @@ function fixture(): Fixture {
   }
 }
 
-test('config consumes the lean operational contract without a release proof graph', () => {
+test('config owns only fixed transport identity and model launch facts', () => {
   const built = fixture()
   const config = readMissionHostConfig('mission.rh', built.overrides)
 
   assert.equal(config.releaseSha, RELEASE_SHA)
-  assert.equal(config.objective, OBJECTIVE)
+  assert.equal(config.projectId, 'project.riemann_hypothesis')
+  assert.equal(config.pollIntervalMs, 2000)
+  assert.equal('objective' in config, false)
+  assert.equal('runtimeContractPath' in config, false)
   assert.equal('bridgeTimeoutMs' in config, false)
   assert.equal('wallClockMs' in config, false)
   assert.equal('maxConcurrentSubagents' in config, false)
@@ -271,25 +251,6 @@ test('config rejects model-catalog policy drift before starting Codex', () => {
     () => readMissionHostConfig('mission.rh', built.overrides),
     /exact Sol\/Ultra policy/,
   )
-})
-
-test('config rejects removed quota fields plus prior role choreography', () => {
-  const built = fixture()
-  const old = runtimeContract()
-  old.runtime_settings = {
-    token_budget: 200000,
-    wall_clock_ms: 21600000,
-    max_concurrent_subagents: 2,
-    max_epochs_per_run: 2,
-    poll_interval_ms: 2000,
-  }
-  old.delegation = {
-    required_native_roles: ['constructive', 'hostile'],
-    required_count: 2,
-    capture_assignment_and_output_before_completion: true,
-  }
-  fs.writeFileSync(built.runtimeContractPath, JSON.stringify(old))
-  assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /wrong closed shape/)
 })
 
 test('config validates model-facing owner structure directly', () => {

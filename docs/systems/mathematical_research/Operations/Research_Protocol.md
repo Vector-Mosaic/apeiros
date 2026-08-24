@@ -34,9 +34,9 @@ and Context judgment, interpret already preserved material, and checkpoint.
 Owner-derived identity, state, time, digest, encoding, and custody facts remain
 mechanical support rather than model work or research evidence.
 
-The active runtime contract supplies the research objective and operational
-polling settings. The Host selects the preferred
-Sol/Ultra launch configuration; the
+The current Mission revision supplies the research purpose and execution
+policy. The Host checks the fixed Sol/Ultra/no-fallback launch boundary and owns
+only the RH project bridge identity and polling cadence as transport facts; the
 epoch does not prove or attest that configuration after launch. Owner-facing
 research records use simple ids and readable material.
 

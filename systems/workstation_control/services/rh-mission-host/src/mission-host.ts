@@ -22,14 +22,13 @@ import type { MissionHostConfig } from './config.js'
 import {
   MissionBridgeCancelledError,
   MissionBridgeError,
+  type DirectFailedEpochReconciliation,
   type ExecutiveEpochBinding,
-  type ExecutiveRole,
   type JsonObject,
   type MissionOwnerBridge,
-  type OpenExecutiveEpochInput,
 } from './mission-bridge.js'
 
-export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v3'
+export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v4'
 const MISSION_TOOL_NAME = 'rh_mission'
 const MISSION_PAGE_TOOL_NAME = 'rh_mission_page'
 const INLINE_TOOL_RESULT_BYTES = 512 * 1024
@@ -38,10 +37,23 @@ const TOOL_RESULT_DIRECTORY = '.rh-mission-owner-results'
 const TOOL_RESULT_FILE = /^result\.[0-9a-f]{8}-[0-9a-f]{4}-[4-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/
 const USAGE_LIMITED_REASON = 'usageLimited'
 const USAGE_LIMITED_STOP = 'usage_limited' as GoalEpochStopReason
+const GOAL_STOP_REASONS = new Set<string>([
+  'usage_limited',
+  'operator_stop',
+  'boundary_shutdown',
+  'turn_start_failure',
+  'model_contract_violation',
+  'boundary_failure',
+  'shared_authority_loss',
+  'unknown_effect',
+  'mission_consistency_failure',
+  'dead_runner_recovery',
+])
 
 export interface CodexEpochBoundary {
   start(signal?: AbortSignal): Promise<void>
   stop(): Promise<void>
+  findMaterializedGoalEpoch(signal?: AbortSignal): Promise<BoundedGoalEpochIdentity | null>
   startBoundedGoalEpoch(
     request: BoundedGoalEpochRequest,
     signal?: AbortSignal,
@@ -77,29 +89,18 @@ export interface CodexEpochBoundaryFactory {
 }
 
 export interface ActiveGoalState {
-  role: ExecutiveRole
-  phase: 'pending' | 'registered'
-  threadId: string
+  phase: 'planned' | 'authorized' | 'pending' | 'registered'
+  threadId: string | null
   objective: string
   workspaceRoot: string
-  openingDisposition: 'initial' | 'undecided'
   executiveEpochId: string | null
   failureReason: string | null
-}
-
-export interface ContinuityState {
-  kind: 'checkpoint' | 'executive_epoch' | 'failed_epoch'
-  ownerId: string
-  disposition: string | null
-  failureReason: string | null
-  epochThreadId: string
 }
 
 export interface MissionHostState {
   schemaVersion: typeof HOST_STATE_SCHEMA_VERSION
   missionId: string
   activeGoal: ActiveGoalState | null
-  continuity: ContinuityState | null
   updatedAt: string
 }
 
@@ -113,23 +114,23 @@ export interface MissionHostRunResult {
     | 'stopped_semantically'
     | 'usage_limited'
     | 'operator_stopped'
-  completedEpochs: number
-  finalContinuity: ContinuityState | null
 }
-
-type PendingEpochStart = Readonly<{
-  role: ExecutiveRole
-  objective: string
-  workspaceRoot: string
-}>
 
 type Sleep = (milliseconds: number) => Promise<void>
 type GoalWorkspaceAllocator = () => Promise<string>
 export type MissionOwnerBridgeFactory = () => MissionOwnerBridge
 type EpochMonitorResult =
-  | Readonly<{ status: 'completed'; continuity: ContinuityState; reconstruction: JsonObject }>
+  | Readonly<{ status: 'completed'; reconstruction: JsonObject }>
   | Readonly<{ status: 'usage_limited' }>
   | Readonly<{ status: 'operator_stop' }>
+
+type ReconstructedEpoch = Readonly<{
+  executiveEpochId: string
+  state: 'authorized' | 'bound' | 'checkpointed' | 'failed_before_checkpoint'
+  epochThreadId: string | null
+  checkpointId: string | null
+  failureReason: string | null
+}>
 
 type PagedToolResult = Readonly<{
   threadId: string
@@ -141,6 +142,11 @@ type PagedToolResult = Readonly<{
   validOffsets: Set<number>
 }>
 
+type MissionLaunchContract = Readonly<{
+  objective: string
+  selectedCapabilityRoots: NonNullable<BoundedGoalEpochRequest['selectedCapabilityRoots']>
+}>
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -150,6 +156,12 @@ function requiredText(value: unknown, label: string): string {
     throw new Error(`${label} must be one non-empty trimmed string`)
   }
   return value
+}
+
+function goalStopReason(value: string | null): GoalEpochStopReason {
+  return value !== null && GOAL_STOP_REASONS.has(value)
+    ? value as GoalEpochStopReason
+    : 'boundary_failure'
 }
 
 function exactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
@@ -173,33 +185,7 @@ function defaultState(config: MissionHostConfig): MissionHostState {
     schemaVersion: HOST_STATE_SCHEMA_VERSION,
     missionId: config.missionId,
     activeGoal: null,
-    continuity: null,
     updatedAt: new Date().toISOString(),
-  }
-}
-
-function assertContinuity(value: unknown): asserts value is ContinuityState {
-  if (
-    !isRecord(value) ||
-    !exactKeys(value, ['kind', 'ownerId', 'disposition', 'failureReason', 'epochThreadId']) ||
-    !['checkpoint', 'executive_epoch', 'failed_epoch'].includes(String(value.kind))
-  ) {
-    throw new Error('RH Mission Host continuity has the wrong lean shape')
-  }
-  requiredText(value.ownerId, 'continuity ownerId')
-  requiredText(value.epochThreadId, 'continuity epochThreadId')
-  if (value.disposition !== null && (typeof value.disposition !== 'string' || !value.disposition)) {
-    throw new Error('RH Mission Host continuity disposition is invalid')
-  }
-  if (value.failureReason !== null && (typeof value.failureReason !== 'string' || !value.failureReason)) {
-    throw new Error('RH Mission Host continuity failureReason is invalid')
-  }
-  if (
-    (value.kind === 'failed_epoch') !== (value.failureReason !== null) ||
-    (value.kind === 'executive_epoch' && value.disposition !== 'stop') ||
-    (value.kind === 'failed_epoch' && value.disposition !== null)
-  ) {
-    throw new Error('RH Mission Host continuity fields disagree with its kind')
   }
 }
 
@@ -207,21 +193,24 @@ function assertActiveGoal(value: unknown, config: MissionHostConfig): asserts va
   if (
     !isRecord(value) ||
     !exactKeys(value, [
-      'role',
       'phase',
       'threadId',
       'objective',
       'workspaceRoot',
-      'openingDisposition',
       'executiveEpochId',
       'failureReason',
     ]) ||
-    !['predecessor', 'fresh_successor'].includes(String(value.role)) ||
-    !['pending', 'registered'].includes(String(value.phase))
+    !['planned', 'authorized', 'pending', 'registered'].includes(String(value.phase))
   ) {
     throw new Error('RH Mission Host active Goal has the wrong lean shape')
   }
-  requiredText(value.threadId, 'active Goal threadId')
+  if (value.phase === 'planned' || value.phase === 'authorized') {
+    if (value.threadId !== null) {
+      throw new Error('authorized Executive Epoch cannot already name a Goal thread')
+    }
+  } else {
+    requiredText(value.threadId, 'active Goal threadId')
+  }
   requiredText(value.objective, 'active Goal objective')
   const workspaceRoot = requiredText(value.workspaceRoot, 'active Goal workspaceRoot')
   if (
@@ -231,20 +220,23 @@ function assertActiveGoal(value: unknown, config: MissionHostConfig): asserts va
   ) {
     throw new Error('RH Mission Host active Goal workspace is outside the configured Goal root')
   }
-  const opening = value.openingDisposition
-  if (
-    (value.role === 'predecessor' && opening !== 'initial') ||
-    (value.role === 'fresh_successor' && opening !== 'undecided')
-  ) {
-    throw new Error('RH Mission Host active Goal opening disposition differs from its role')
-  }
-  const id = value.executiveEpochId
-  if (id !== null) {
-    requiredText(id, 'active Goal executiveEpochId')
+  if (value.phase === 'planned') {
+    if (value.executiveEpochId !== null) {
+      throw new Error('planned Host start cannot already name an Executive Epoch')
+    }
+  } else {
+    requiredText(value.executiveEpochId, 'active Goal executiveEpochId')
   }
   if (value.failureReason !== null) {
     requiredText(value.failureReason, 'active Goal failureReason')
   }
+}
+
+function boundThreadId(active: ActiveGoalState): string {
+  if (active.phase === 'planned' || active.phase === 'authorized' || active.threadId === null) {
+    throw new Error('Executive Epoch is not bound to a materialized Goal thread')
+  }
+  return active.threadId
 }
 
 function assertMissionHostState(value: unknown, config: MissionHostConfig): asserts value is MissionHostState {
@@ -254,7 +246,6 @@ function assertMissionHostState(value: unknown, config: MissionHostConfig): asse
       'schemaVersion',
       'missionId',
       'activeGoal',
-      'continuity',
       'updatedAt',
     ]) ||
     value.schemaVersion !== HOST_STATE_SCHEMA_VERSION ||
@@ -266,17 +257,6 @@ function assertMissionHostState(value: unknown, config: MissionHostConfig): asse
   }
   if (value.activeGoal !== null) {
     assertActiveGoal(value.activeGoal, config)
-  }
-  if (value.continuity !== null) {
-    assertContinuity(value.continuity)
-  }
-  if (
-    value.activeGoal !== null &&
-    value.continuity !== null &&
-    value.continuity.epochThreadId === value.activeGoal.threadId &&
-    value.continuity.kind === 'failed_epoch'
-  ) {
-    throw new Error('RH Mission Host cannot retain a failed continuity as the same active Goal')
   }
 }
 
@@ -390,95 +370,547 @@ function isLocalMaterialCaptureRejection(error: unknown): boolean {
   )
 }
 
-function checkpointFromCall(request: unknown, result: JsonObject, threadId: string): ContinuityState | null {
+function checkpointFromCall(
+  request: unknown,
+  result: JsonObject,
+  active: ActiveGoalState,
+): void {
+  if (!isRecord(request) || request.operation !== 'checkpoint') {
+    return
+  }
   if (
-    !isRecord(request) ||
-    request.operation !== 'checkpoint' ||
+    !exactKeys(request, ['schema_version', 'operation', 'input']) ||
+    request.schema_version !== 'mathematical_research.mission_semantic_request.v1' ||
     !isRecord(request.input) ||
-    result.status !== 'completed' ||
-    result.operation !== 'checkpoint' ||
-    !isRecord(result.result)
+    !exactKeys(request.input, [])
   ) {
+    throw new Error('checkpoint request must carry exact empty model input')
+  }
+  if (result.status !== 'completed') {
+    return
+  }
+  if (result.operation !== 'checkpoint' || !isRecord(result.result)) {
+    throw new Error('checkpoint result differs from the direct owner result envelope')
+  }
+  const checkpoint = result.result
+  if (
+    !exactKeys(checkpoint, ['checkpoint_id', 'executive_epoch_id', 'state']) ||
+    checkpoint.state !== 'checkpointed'
+  ) {
+    throw new Error('checkpoint result has the wrong direct owner shape')
+  }
+  const executiveEpochId = requiredText(
+    checkpoint.executive_epoch_id,
+    'checkpoint result.executive_epoch_id',
+  )
+  const activeEpochId = requiredText(
+    active.executiveEpochId,
+    'active executiveEpochId',
+  )
+  if (executiveEpochId !== activeEpochId) {
+    throw new Error('checkpoint result belongs to a different Executive Epoch')
+  }
+  requiredText(checkpoint.checkpoint_id, 'checkpoint result.checkpoint_id')
+  boundThreadId(active)
+}
+
+type MissionContinuation = 'continue' | 'pause' | 'closeout'
+
+function projectCommit(value: unknown, label: string): number {
+  if (!Number.isSafeInteger(value) || Number(value) < 0) {
+    throw new Error(`${label} must be one nonnegative safe integer`)
+  }
+  return Number(value)
+}
+
+function requireOwnerReference(value: unknown, label: string): JsonObject {
+  if (
+    !isRecord(value) ||
+    !exactKeys(value, ['kind', 'identity', 'revision', 'payload_sha256']) ||
+    !Number.isSafeInteger(value.revision) ||
+    Number(value.revision) < 1
+  ) {
+    throw new Error(`${label} has the wrong exact owner-reference shape`)
+  }
+  requiredText(value.kind, `${label}.kind`)
+  requiredText(value.identity, `${label}.identity`)
+  requiredText(value.payload_sha256, `${label}.payload_sha256`)
+  return value
+}
+
+function exactOwnerRetrievalHandle(reference: JsonObject): string {
+  return `${String(reference.kind)}:${String(reference.identity)}@${String(reference.revision)}`
+}
+
+function requireCheckpointReference(value: unknown, label: string): JsonObject {
+  if (!isRecord(value) || !exactKeys(value, ['checkpoint_id', 'payload_sha256'])) {
+    throw new Error(`${label} has the wrong exact checkpoint-reference shape`)
+  }
+  requiredText(value.checkpoint_id, `${label}.checkpoint_id`)
+  requiredText(value.payload_sha256, `${label}.payload_sha256`)
+  return value
+}
+
+function requireDirectCut(
+  value: unknown,
+  observedProjectCommit: number,
+): JsonObject | null {
+  if (value === null) {
     return null
   }
-  return {
-    kind: 'checkpoint',
-    ownerId: requiredText(result.result.record_id, 'checkpoint result.record_id'),
-    disposition: requiredText(request.input.disposition, 'checkpoint input.disposition'),
-    failureReason: null,
-    epochThreadId: threadId,
+  if (!isRecord(value) || !exactKeys(value, ['reference', 'document'])) {
+    throw new Error('recovery opening cut has the wrong direct shape')
   }
+  const reference = requireCheckpointReference(value.reference, 'recovery cut.reference')
+  const document = value.document
+  if (!isRecord(document)) {
+    throw new Error('recovery opening cut document must be one owner checkpoint')
+  }
+  const checkpointId = requiredText(
+    document.checkpoint_id,
+    'recovery cut document checkpoint_id',
+  )
+  if (checkpointId !== reference.checkpoint_id) {
+    throw new Error('recovery cut document differs from its checkpoint reference')
+  }
+  requiredText(document.authoring_epoch_id, 'recovery cut document authoring_epoch_id')
+  const cutCommit = projectCommit(document.project_commit, 'recovery cut project_commit')
+  if (cutCommit > observedProjectCommit) {
+    throw new Error('recovery cut is later than the observed project commit')
+  }
+  return value
 }
 
-function continuityFromReconstruction(
+function requireOwnerDelta(value: unknown, label: string): JsonObject {
+  if (
+    !isRecord(value) ||
+    !exactKeys(value, [
+      'before_reference',
+      'current_reference',
+      'relation',
+      'retrieval_handle',
+      'decision_connections',
+      'summary',
+    ])
+  ) {
+    throw new Error(`${label} has the wrong direct owner-delta shape`)
+  }
+  const current = requireOwnerReference(value.current_reference, `${label}.current_reference`)
+  if (value.retrieval_handle !== exactOwnerRetrievalHandle(current)) {
+    throw new Error(`${label} does not expose its exact current retrieval handle`)
+  }
+  return value
+}
+
+function requireRecoveryOpening(
+  value: unknown,
+  expectedMissionId: string,
+  observedProjectCommit: number,
+): JsonObject {
+  if (
+    !isRecord(value) ||
+    !exactKeys(value, [
+      'cut',
+      'owner_deltas',
+      'hooks',
+      'opportunity_portfolio',
+      'raw_captures',
+      'post_cut_transitions',
+    ]) ||
+    !Array.isArray(value.owner_deltas) ||
+    !isRecord(value.hooks) ||
+    !Array.isArray(value.raw_captures) ||
+    !Array.isArray(value.post_cut_transitions) ||
+    (value.opportunity_portfolio !== null && !isRecord(value.opportunity_portfolio))
+  ) {
+    throw new Error('Mission owner recovery opening has the wrong direct shape')
+  }
+  requireDirectCut(value.cut, observedProjectCommit)
+  let missionCount = 0
+  let strategyCount = 0
+  for (const [index, item] of value.owner_deltas.entries()) {
+    const delta = requireOwnerDelta(item, `owner_deltas[${index}]`)
+    const current = delta.current_reference as JsonObject
+    if (current.kind === 'mission') {
+      missionCount += 1
+      if (current.identity !== expectedMissionId) {
+        throw new Error('recovery opening contains another Mission owner')
+      }
+      const summary = delta.summary
+      if (
+        !isRecord(summary) ||
+        typeof summary.effective !== 'boolean' ||
+        typeof summary.lifecycle !== 'string' ||
+        summary.lifecycle.length === 0
+      ) {
+        throw new Error('current Mission delta has no factual lifecycle/effective summary')
+      }
+    } else if (current.kind === 'strategy') {
+      strategyCount += 1
+      const summary = delta.summary
+      if (
+        !isRecord(summary) ||
+        !['continue', 'pause', 'closeout']
+          .includes(String(summary.mission_continuation))
+      ) {
+        throw new Error('current Strategy delta has no valid continuation summary')
+      }
+    }
+  }
+  if (missionCount !== 1 || strategyCount > 1) {
+    throw new Error('recovery opening does not contain unique current Mission/Strategy owners')
+  }
+  return value
+}
+
+function requireCompactEpoch(
+  value: unknown,
+  cut: JsonObject | null,
+  observedProjectCommit: number,
+): void {
+  if (value === null) {
+    if (cut !== null) {
+      throw new Error('recovery cut has no owning Executive Epoch')
+    }
+    return
+  }
+  if (
+    !isRecord(value) ||
+    !exactKeys(value, [
+      'executive_epoch_id',
+      'state',
+      'goal_thread_id',
+      'last_event_project_commit',
+      'checkpoint_ref',
+      'reconciliation',
+    ]) ||
+    !['authorized', 'bound', 'checkpointed', 'failed_before_checkpoint']
+      .includes(String(value.state))
+  ) {
+    throw new Error('latest Executive Epoch reconstruction has the wrong compact shape')
+  }
+  requiredText(value.executive_epoch_id, 'reconstructed executive_epoch_id')
+  const lastCommit = projectCommit(
+    value.last_event_project_commit,
+    'latest Executive Epoch last_event_project_commit',
+  )
+  if (lastCommit > observedProjectCommit) {
+    throw new Error('latest Executive Epoch is later than the observed project commit')
+  }
+  const threadId = value.goal_thread_id === null
+    ? null
+    : requiredText(value.goal_thread_id, 'reconstructed goal_thread_id')
+  const checkpoint = value.checkpoint_ref === null
+    ? null
+    : requireCheckpointReference(value.checkpoint_ref, 'latest Executive Epoch checkpoint_ref')
+  const reconciliation = value.reconciliation
+  if (value.state === 'authorized') {
+    if (threadId !== null || checkpoint !== null || reconciliation !== null) {
+      throw new Error('authorized Executive Epoch compact facts are inconsistent')
+    }
+    return
+  }
+  if (value.state === 'bound') {
+    if (threadId === null || checkpoint !== null || reconciliation !== null) {
+      throw new Error('bound Executive Epoch compact facts are inconsistent')
+    }
+    return
+  }
+  if (value.state === 'checkpointed') {
+    if (threadId === null || checkpoint === null || reconciliation !== null || cut === null) {
+      throw new Error('checkpointed Executive Epoch compact facts are inconsistent')
+    }
+    const cutReference = cut.reference as JsonObject
+    const cutDocument = cut.document as JsonObject
+    if (
+      !sameCheckpointReference(checkpoint, cutReference) ||
+      cutDocument.authoring_epoch_id !== value.executive_epoch_id ||
+      cutDocument.project_commit !== lastCommit
+    ) {
+      throw new Error('checkpointed Executive Epoch differs from the recovery cut')
+    }
+    return
+  }
+  if (
+    checkpoint !== null ||
+    !isRecord(reconciliation) ||
+    !exactKeys(reconciliation, ['stage', 'failure_reason']) ||
+    !['authorization_only', 'goal_runtime'].includes(String(reconciliation.stage))
+  ) {
+    throw new Error('failed Executive Epoch has no exact factual reconciliation')
+  }
+  requiredText(reconciliation.failure_reason, 'failed Executive Epoch failure_reason')
+}
+
+function sameCheckpointReference(left: JsonObject, right: JsonObject): boolean {
+  return left.checkpoint_id === right.checkpoint_id &&
+    left.payload_sha256 === right.payload_sha256
+}
+
+function requireDirectReconstruction(
   reconstruction: JsonObject,
-  epochThreadId: string,
-  active?: ActiveGoalState,
-): ContinuityState | null {
-  if (reconstruction.canonical_effect !== 'none') {
-    throw new Error('Mission owner reconstruction reported a canonical effect')
+  expectedProjectId: string,
+  expectedMissionId: string,
+): void {
+  if (
+    !exactKeys(reconstruction, [
+      'schema_version',
+      'project_id',
+      'mission_id',
+      'observed_project_commit',
+      'recovery_opening',
+      'latest_executive_epoch',
+    ]) ||
+    reconstruction.schema_version !== 'mathematical_research.direct_mission_reconstruction.v2' ||
+    reconstruction.project_id !== expectedProjectId ||
+    reconstruction.mission_id !== expectedMissionId
+  ) {
+    throw new Error('Mission owner reconstruction has the wrong direct shape')
   }
-  const headKind = isRecord(reconstruction.continuity_head)
-    ? reconstruction.continuity_head.kind
-    : null
-  const checkpoint = reconstruction.current_checkpoint
-  if (headKind === 'continuation_checkpoint' && isRecord(checkpoint) && isRecord(checkpoint.document)) {
-    const terminalFact = checkpoint.document.terminal_fact
-    const executiveEpochId = checkpoint.document.executive_epoch_id
-    if (
-      isRecord(terminalFact) &&
-      isRecord(checkpoint.reference) &&
-      typeof checkpoint.reference.id === 'string' &&
-      checkpoint.reference.id &&
-      typeof executiveEpochId === 'string' &&
-      executiveEpochId &&
-      (!active?.executiveEpochId || executiveEpochId === active.executiveEpochId)
-    ) {
-      return {
-        kind: 'checkpoint',
-        ownerId: checkpoint.reference.id,
-        disposition: requiredText(terminalFact.disposition, 'checkpoint terminal disposition'),
-        failureReason: null,
-        epochThreadId,
-      }
-    }
-  }
-  const failed = reconstruction.failed_epoch_interval
-  if (headKind === 'failed_executive_epoch' && isRecord(failed) && isRecord(failed.document)) {
-    const executiveEpochId = failed.document.executive_epoch_id
-    const failureReason = failed.document.failure_reason
-    if (
-      typeof executiveEpochId === 'string' &&
-      executiveEpochId &&
-      typeof failureReason === 'string' &&
-      failureReason &&
-      (!active?.executiveEpochId || executiveEpochId === active.executiveEpochId)
-    ) {
-      return {
-        kind: 'failed_epoch',
-        ownerId: executiveEpochId,
-        disposition: null,
-        failureReason,
-        epochThreadId,
-      }
-    }
-  }
-  return null
-}
-
-function sameContinuity(left: ContinuityState, right: ContinuityState): boolean {
-  return (
-    left.kind === right.kind &&
-    left.ownerId === right.ownerId &&
-    left.disposition === right.disposition &&
-    left.failureReason === right.failureReason
+  const observed = projectCommit(
+    reconstruction.observed_project_commit,
+    'reconstruction observed_project_commit',
+  )
+  const opening = requireRecoveryOpening(
+    reconstruction.recovery_opening,
+    expectedMissionId,
+    observed,
+  )
+  requireCompactEpoch(
+    reconstruction.latest_executive_epoch,
+    opening.cut === null ? null : opening.cut as JsonObject,
+    observed,
   )
 }
 
-function objectiveForRole(config: MissionHostConfig, role: ExecutiveRole): string {
-  return role === 'predecessor'
-    ? config.objective
-    : `${config.objective} Continue from the reconstructed durable frontier using independent mathematical judgment.`
+function recoveryOpening(reconstruction: JsonObject): JsonObject {
+  if (!isRecord(reconstruction.recovery_opening)) {
+    throw new Error('Mission reconstruction has no recovery opening')
+  }
+  return reconstruction.recovery_opening
+}
+
+function uniqueOwnerDelta(reconstruction: JsonObject, kind: 'mission' | 'strategy'): JsonObject {
+  const opening = recoveryOpening(reconstruction)
+  const deltas = opening.owner_deltas
+  const matches = Array.isArray(deltas)
+    ? deltas.filter((item) =>
+        isRecord(item) &&
+        isRecord(item.current_reference) &&
+        item.current_reference.kind === kind)
+    : []
+  if (matches.length !== 1) {
+    throw new Error(`recovery opening has no unique current ${kind} owner delta`)
+  }
+  return matches[0] as JsonObject
+}
+
+function missionIsEffective(reconstruction: JsonObject): boolean {
+  const summary = uniqueOwnerDelta(reconstruction, 'mission').summary
+  if (
+    !isRecord(summary) ||
+    typeof summary.effective !== 'boolean' ||
+    typeof summary.lifecycle !== 'string'
+  ) {
+    throw new Error('current Mission has no factual lifecycle/effective state')
+  }
+  return summary.lifecycle === 'active' && summary.effective
+}
+
+function missionLaunchContract(
+  reconstruction: JsonObject,
+  config: MissionHostConfig,
+): MissionLaunchContract {
+  const summary = uniqueOwnerDelta(reconstruction, 'mission').summary
+  if (!isRecord(summary) || !isRecord(summary.purpose) || !isRecord(summary.execution_policy)) {
+    throw new Error('current Mission has no purpose/execution policy')
+  }
+  const purpose = summary.purpose
+  const policy = summary.execution_policy
+  if (
+    !exactKeys(purpose, ['objective', 'proof_standard', 'non_goals', 'closeout_conditions']) ||
+    !Array.isArray(purpose.non_goals) ||
+    purpose.non_goals.some((item) => typeof item !== 'string' || !item || item.trim() !== item) ||
+    !isRecord(purpose.closeout_conditions) ||
+    !exactKeys(purpose.closeout_conditions, ['strategy_mission_continuation', 'semantic_effect']) ||
+    purpose.closeout_conditions.strategy_mission_continuation !== 'closeout'
+  ) {
+    throw new Error('current Mission purpose has the wrong closed launch shape')
+  }
+  const objective = requiredText(purpose.objective, 'Mission purpose objective')
+  requiredText(purpose.proof_standard, 'Mission purpose proof_standard')
+  requiredText(purpose.closeout_conditions.semantic_effect, 'Mission closeout semantic_effect')
+  if (
+    !exactKeys(policy, [
+      'provider',
+      'model',
+      'reasoning_effort',
+      'model_fallback',
+      'baseline_capabilities',
+      'selected_local_roots',
+      'network',
+      'filesystem',
+      'automatic_installation',
+    ]) ||
+    policy.provider !== config.expectedModelProvider ||
+    policy.model !== config.expectedModel ||
+    policy.reasoning_effort !== config.reasoningEffort ||
+    policy.model_fallback !== false ||
+    policy.automatic_installation !== false ||
+    !Array.isArray(policy.baseline_capabilities) ||
+    JSON.stringify(policy.baseline_capabilities) !==
+      JSON.stringify(['rh_mission', 'shell', 'web_search', 'native_delegation']) ||
+    !Array.isArray(policy.selected_local_roots) ||
+    !isRecord(policy.network) ||
+    !exactKeys(policy.network, [
+      'public_egress',
+      'secretless',
+      'credential_inheritance',
+      'denied_destinations',
+    ]) ||
+    policy.network.public_egress !== true ||
+    policy.network.secretless !== true ||
+    policy.network.credential_inheritance !== false ||
+    !Array.isArray(policy.network.denied_destinations) ||
+    JSON.stringify(policy.network.denied_destinations) !==
+      JSON.stringify(['loopback', 'private_internal', 'link_local', 'cloud_metadata']) ||
+    !isRecord(policy.filesystem) ||
+    !exactKeys(policy.filesystem, [
+      'release_access',
+      'goal_workspace',
+      'protected_credentials_access',
+    ]) ||
+    policy.filesystem.release_access !== 'read_only' ||
+    policy.filesystem.goal_workspace !== 'fresh_private_writable' ||
+    policy.filesystem.protected_credentials_access !== 'denied'
+  ) {
+    throw new Error('current Mission execution policy is incompatible with the fixed Host boundary')
+  }
+  const ids = new Set<string>()
+  const resolvedPaths = new Set<string>()
+  const selectedCapabilityRoots = policy.selected_local_roots.map((item, index) => {
+    if (!isRecord(item) || !exactKeys(item, ['id', 'release_relative_path'])) {
+      throw new Error(`Mission selected_local_roots[${index}] has the wrong closed shape`)
+    }
+    const id = requiredText(item.id, `Mission selected_local_roots[${index}].id`)
+    const relativePath = requiredText(
+      item.release_relative_path,
+      `Mission selected_local_roots[${index}].release_relative_path`,
+    )
+    if (
+      path.isAbsolute(relativePath) ||
+      relativePath.includes('\\') ||
+      relativePath.split('/').some((part) => !part || part === '.' || part === '..')
+    ) {
+      throw new Error('Mission selected local root must be one canonical release-relative path')
+    }
+    const resolved = path.resolve(config.repoRoot, ...relativePath.split('/'))
+    if (!pathIsStrictlyWithin(resolved, config.repoRoot)) {
+      throw new Error('Mission selected local root escapes the immutable release')
+    }
+    const resolvedKey = pathKey(resolved)
+    if (ids.has(id) || resolvedPaths.has(resolvedKey)) {
+      throw new Error('Mission selected local roots contain a duplicate id or path')
+    }
+    ids.add(id)
+    resolvedPaths.add(resolvedKey)
+    return {
+      id,
+      location: {
+        type: 'environment' as const,
+        environmentId: 'local',
+        path: resolved,
+      },
+    }
+  })
+  return { objective, selectedCapabilityRoots }
+}
+
+function missionContinuationFromReconstruction(reconstruction: JsonObject): MissionContinuation {
+  const summary = uniqueOwnerDelta(reconstruction, 'strategy').summary
+  const continuation = isRecord(summary) ? summary.mission_continuation : null
+  if (!['continue', 'pause', 'closeout'].includes(String(continuation))) {
+    throw new Error('current Strategy has no valid mission_continuation')
+  }
+  return continuation as MissionContinuation
+}
+
+function epochFromReconstruction(reconstruction: JsonObject): ReconstructedEpoch | null {
+  const latest = reconstruction.latest_executive_epoch
+  if (latest === null) {
+    return null
+  }
+  if (
+    !isRecord(latest) ||
+    !exactKeys(latest, [
+      'executive_epoch_id',
+      'state',
+      'goal_thread_id',
+      'last_event_project_commit',
+      'checkpoint_ref',
+      'reconciliation',
+    ])
+  ) {
+    throw new Error('latest Executive Epoch reconstruction has the wrong compact shape')
+  }
+  const executiveEpochId = requiredText(
+    latest.executive_epoch_id,
+    'reconstructed executive_epoch_id',
+  )
+  const reconstructedThreadId =
+    latest.goal_thread_id === null
+      ? null
+      : requiredText(latest.goal_thread_id, 'reconstructed goal_thread_id')
+  if (latest.state === 'checkpointed') {
+    const opening = recoveryOpening(reconstruction)
+    const cut = opening.cut
+    const checkpoint = latest.checkpoint_ref
+    if (
+      !isRecord(cut) ||
+      !isRecord(cut.reference) ||
+      !isRecord(checkpoint) ||
+      !sameCheckpointReference(checkpoint, cut.reference)
+    ) {
+      throw new Error('checkpoint reconstruction has the wrong direct shape')
+    }
+    return {
+      executiveEpochId,
+      state: 'checkpointed',
+      checkpointId: requiredText(checkpoint.checkpoint_id, 'checkpoint_id'),
+      epochThreadId: reconstructedThreadId,
+      failureReason: null,
+    }
+  }
+  if (latest.state === 'failed_before_checkpoint') {
+    const reconciliation = latest.reconciliation
+    if (
+      !isRecord(reconciliation) ||
+      !exactKeys(reconciliation, ['stage', 'failure_reason']) ||
+      !['authorization_only', 'goal_runtime'].includes(String(reconciliation.stage))
+    ) {
+      throw new Error('failed Executive Epoch has no factual reconciliation')
+    }
+    return {
+      executiveEpochId,
+      state: 'failed_before_checkpoint',
+      checkpointId: null,
+      failureReason: requiredText(
+        reconciliation.failure_reason,
+        'failed Executive Epoch reconciliation failure_reason',
+      ),
+      epochThreadId: reconstructedThreadId,
+    }
+  }
+  if (!['authorized', 'bound'].includes(String(latest.state))) {
+    throw new Error('latest Executive Epoch has an unknown lifecycle state')
+  }
+  return {
+    executiveEpochId,
+    state: latest.state as 'authorized' | 'bound',
+    checkpointId: null,
+    failureReason: null,
+    epochThreadId: reconstructedThreadId,
+  }
 }
 
 function operationSignal(
@@ -491,16 +923,30 @@ function operationSignal(
   return AbortSignal.any([operatorSignal, context.signal])
 }
 
+function containedGoalReconciliation(
+  failureReason: string,
+): DirectFailedEpochReconciliation {
+  return {
+    stage: 'goal_runtime',
+    failure_reason: failureReason,
+  }
+}
+
+function authorizationOnlyReconciliation(failureReason: string): DirectFailedEpochReconciliation {
+  return {
+    stage: 'authorization_only',
+    failure_reason: failureReason,
+  }
+}
+
 export class MissionHost {
   private state: MissionHostState | null = null
   private bridge: MissionOwnerBridge | null = null
-  private pendingStart: PendingEpochStart | null = null
   private activeGoal: ActiveGoalState | null = null
   private activeBoundary: CodexEpochBoundary | null = null
   private operatorSignal: AbortSignal | undefined
   private readonly pagedToolResults = new Map<string, PagedToolResult>()
-  private recovering = false
-  private completedEpochsThisRun = 0
+  private readonly historicalEpochBindings = new Map<string, string>()
 
   constructor(
     private readonly config: MissionHostConfig,
@@ -525,6 +971,16 @@ export class MissionHost {
     return this.bridge
   }
 
+  private async reconstruct(signal?: AbortSignal): Promise<JsonObject> {
+    const reconstruction = await this.requireBridge().reconstruct(signal)
+    requireDirectReconstruction(
+      reconstruction,
+      this.config.projectId,
+      this.config.missionId,
+    )
+    return reconstruction
+  }
+
   private requireActive(): ActiveGoalState {
     if (!this.activeGoal) {
       throw new Error('RH Mission Host has no active Goal')
@@ -533,14 +989,39 @@ export class MissionHost {
   }
 
   private activeBinding(active = this.requireActive()): ExecutiveEpochBinding {
-    if (!active.executiveEpochId) {
-      throw new Error('RH Mission owner Executive Epoch is not open')
+    if (
+      active.phase === 'planned' ||
+      active.phase === 'authorized' ||
+      active.threadId === null ||
+      active.executiveEpochId === null
+    ) {
+      throw new Error('RH Mission owner Executive Epoch is not bound to a Goal')
     }
     return {
-      role: active.role,
       rootThreadId: active.threadId,
       executiveEpochId: active.executiveEpochId,
     }
+  }
+
+  private materialCaptureBinding(rootThreadId: string): ExecutiveEpochBinding {
+    const active = this.activeGoal
+    if (
+      active &&
+      active.phase !== 'planned' &&
+      active.phase !== 'authorized' &&
+      active.threadId === rootThreadId &&
+      active.executiveEpochId !== null
+    ) {
+      return this.activeBinding(active)
+    }
+    const executiveEpochId = this.historicalEpochBindings.get(rootThreadId)
+    if (executiveEpochId) {
+      return {
+        rootThreadId,
+        executiveEpochId,
+      }
+    }
+    throw new Error('native material has no retained direct Executive Epoch binding')
   }
 
   private async saveState(): Promise<void> {
@@ -668,7 +1149,7 @@ export class MissionHost {
       throw new Error('result page offset must be one non-negative integer')
     }
     const result = this.pagedToolResults.get(handle)
-    if (!result || result.threadId !== active.threadId) {
+    if (!result || result.threadId !== boundThreadId(active)) {
       throw new Error('result page handle is not owned by the active Goal')
     }
     if (!result.validOffsets.has(offset as number)) {
@@ -770,7 +1251,7 @@ export class MissionHost {
       throw new Error('RH Mission result transport did not create an ordinary private file')
     }
     this.pagedToolResults.set(handle, {
-      threadId: active.threadId,
+      threadId: boundThreadId(active),
       filePath,
       totalBytes: stored.size,
       device: stored.dev,
@@ -815,59 +1296,93 @@ export class MissionHost {
     }
   }
 
-  private openInput(active: ActiveGoalState): OpenExecutiveEpochInput {
-    return {
-      role: active.role,
-      openingDisposition: active.openingDisposition,
-      rootThreadId: active.threadId,
-      objective: active.objective,
-      workspaceRoot: active.workspaceRoot,
-    }
-  }
-
-  private async openActiveEpoch(active: ActiveGoalState, signal?: AbortSignal): Promise<JsonObject> {
-    const opened = await this.requireBridge().openExecutiveEpoch(this.openInput(active), signal)
-    const id = requiredText(opened.executive_epoch_id, 'owner executive_epoch_id')
-    if (opened.opening_disposition !== active.openingDisposition || opened.canonical_effect !== 'none') {
-      throw new Error('Mission owner returned a different Executive Epoch opening or canonical effect')
-    }
-    if (active.executiveEpochId && active.executiveEpochId !== id) {
-      throw new Error('Mission owner replay returned a different Executive Epoch identity')
-    }
-    const priorId = active.executiveEpochId
-    active.executiveEpochId = id
-    try {
-      await this.saveState()
-    } catch (error) {
-      active.executiveEpochId = priorId
-      throw error
-    }
-    return opened
-  }
-
-  async onEpochIdentityMaterialized(identity: GoalEpochMaterializedIdentity): Promise<void> {
-    const pending = this.pendingStart
-    const state = this.requireState()
-    if (!pending || state.activeGoal || this.activeGoal) {
-      throw new Error('Codex materialized a Goal outside one pending Host start')
-    }
-    if (pathKey(identity.workspaceRoot) !== pathKey(pending.workspaceRoot)) {
-      throw new Error('Codex materialized the Goal in the wrong workspace')
-    }
+  private async planEpoch(
+    objective: string,
+    workspaceRoot: string,
+  ): Promise<ActiveGoalState> {
     const active: ActiveGoalState = {
-      role: pending.role,
-      phase: 'pending',
-      threadId: identity.threadId,
-      objective: pending.objective,
-      workspaceRoot: pending.workspaceRoot,
-      openingDisposition: pending.role === 'predecessor' ? 'initial' : 'undecided',
+      phase: 'planned',
+      threadId: null,
+      objective,
+      workspaceRoot,
       executiveEpochId: null,
       failureReason: null,
+    }
+    const state = this.requireState()
+    if (state.activeGoal || this.activeGoal) {
+      throw new Error('Mission Host cannot plan over another active epoch')
     }
     state.activeGoal = active
     this.activeGoal = active
     await this.saveState()
-    await this.openActiveEpoch(active, this.operatorSignal)
+    return active
+  }
+
+  private async authorizeEpoch(
+    active: ActiveGoalState,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (active.phase !== 'planned' || active.executiveEpochId !== null) {
+      throw new Error('Mission Host can authorize only its exact planned epoch')
+    }
+    const authorized = await this.requireBridge().authorizeExecutiveEpoch(signal)
+    if (
+      !exactKeys(authorized, [
+        'executive_epoch_id',
+        'state',
+      ]) ||
+      authorized.state !== 'authorized'
+    ) {
+      throw new Error('Mission owner returned the wrong direct epoch authorization')
+    }
+    active.executiveEpochId = requiredText(
+      authorized.executive_epoch_id,
+      'authorized executive_epoch_id',
+    )
+    active.phase = 'authorized'
+    await this.saveState()
+  }
+
+  async onEpochIdentityMaterialized(identity: GoalEpochMaterializedIdentity): Promise<void> {
+    const active = this.requireActive()
+    const state = this.requireState()
+    if (
+      active.phase !== 'authorized' ||
+      active.threadId !== null ||
+      state.activeGoal?.executiveEpochId !== active.executiveEpochId
+    ) {
+      throw new Error('Codex materialized a Goal outside one pending Host start')
+    }
+    if (pathKey(identity.workspaceRoot) !== pathKey(active.workspaceRoot)) {
+      throw new Error('Codex materialized the Goal in the wrong workspace')
+    }
+    active.threadId = requiredText(identity.threadId, 'materialized Goal threadId')
+    active.phase = 'pending'
+    await this.saveState()
+    const executiveEpochId = requiredText(
+      active.executiveEpochId,
+      'bound executiveEpochId',
+    )
+    const rootThreadId = boundThreadId(active)
+    this.historicalEpochBindings.set(rootThreadId, executiveEpochId)
+    const bound = await this.requireBridge().bindExecutiveEpoch(
+      {
+        executiveEpochId,
+        rootThreadId,
+        workspaceRoot: active.workspaceRoot,
+      },
+      this.operatorSignal,
+    )
+    if (
+      !exactKeys(bound, [
+        'executive_epoch_id',
+        'state',
+      ]) ||
+      bound.executive_epoch_id !== executiveEpochId ||
+      bound.state !== 'bound'
+    ) {
+      throw new Error('Mission owner returned the wrong direct epoch binding')
+    }
   }
 
   async onDynamicToolCall(
@@ -879,6 +1394,7 @@ export class MissionHost {
       if (active.phase !== 'registered' || call.threadId !== active.threadId) {
         throw new Error('dynamic tool call is outside the registered Executive Epoch')
       }
+      const rootThreadId = boundThreadId(active)
       if (call.tool === MISSION_PAGE_TOOL_NAME) {
         const page = await this.readToolResultPage(active, call.arguments)
         return {
@@ -889,22 +1405,15 @@ export class MissionHost {
       if (call.tool !== MISSION_TOOL_NAME) {
         throw new Error('unknown RH Mission Host dynamic tool')
       }
-      if (!active.executiveEpochId) {
-        throw new Error('Mission semantic call arrived before owner Executive Epoch authority')
-      }
+      const executiveEpochId = requiredText(
+        active.executiveEpochId,
+        'active executiveEpochId',
+      )
       const result = await this.requireBridge().executeSemanticOperation(call.arguments, {
-        role: active.role,
-        rootThreadId: active.threadId,
+        rootThreadId,
+        executiveEpochId,
       }, operationSignal(this.operatorSignal, context))
-      const checkpoint = checkpointFromCall(call.arguments, result, active.threadId)
-      if (checkpoint) {
-        const prior = this.requireState().continuity
-        if (prior?.epochThreadId === active.threadId && !sameContinuity(prior, checkpoint)) {
-          throw new Error('owner checkpoint replay changed terminal continuity')
-        }
-        this.requireState().continuity = checkpoint
-        await this.saveState()
-      }
+      checkpointFromCall(call.arguments, result, active)
       return this.projectDynamicToolResult(active, result, true)
     } catch (error) {
       const active = this.activeGoal
@@ -922,10 +1431,7 @@ export class MissionHost {
     observation: GoalEpochNativeMaterialObservation,
     context: GoalEpochOperationContext,
   ): Promise<void> {
-    const active = this.requireActive()
-    if (observation.rootThreadId !== active.threadId || !active.executiveEpochId) {
-      throw new Error('native material arrived outside an owner-open Executive Epoch')
-    }
+    const binding = this.materialCaptureBinding(observation.rootThreadId)
     try {
       await this.requireBridge().captureNativeMaterialObservation(
         {
@@ -935,7 +1441,7 @@ export class MissionHost {
           rootThreadId: observation.rootThreadId,
           childThreadId: observation.childThreadId,
         },
-        this.activeBinding(active),
+        binding,
         operationSignal(this.operatorSignal, context),
       )
     } catch (error) {
@@ -968,21 +1474,6 @@ export class MissionHost {
       active.failureReason = resourceFailureReason
       await this.saveState()
     }
-    if (
-      this.recovering ||
-      !active.executiveEpochId ||
-      this.requireState().continuity?.epochThreadId === active.threadId
-    ) {
-      return
-    }
-    await this.requireBridge().terminateGoal(
-      {
-        threadId: context.threadId,
-        reason: context.reason,
-        containmentScope: context.containmentScope,
-      },
-      this.activeBinding(active),
-    )
   }
 
   async onMissionFence(context: CodexGoalStopContext): Promise<void> {
@@ -991,8 +1482,12 @@ export class MissionHost {
       throw new Error('Mission fence callback differs from the active Executive Epoch')
     }
     await this.requireBridge().cancelOutstanding(context.reason)
-    if (!this.recovering && active.executiveEpochId) {
-      await this.requireBridge().fenceMission(
+    if (active.failureReason === null) {
+      active.failureReason = context.reason
+      await this.saveState()
+    }
+    if (active.executiveEpochId !== null) {
+      const fenced = await this.requireBridge().fenceMission(
         {
           threadId: context.threadId,
           reason: context.reason,
@@ -1000,74 +1495,168 @@ export class MissionHost {
         },
         this.activeBinding(active),
       )
+      if (
+        !exactKeys(fenced, ['mission_id', 'state']) ||
+        fenced.mission_id !== this.config.missionId ||
+        fenced.state !== 'fenced'
+      ) {
+        throw new Error('Mission owner returned the wrong direct fence result')
+      }
     }
   }
 
   private async recordFailedEpoch(
-    active: ActiveGoalState,
-    reason: string,
+    executiveEpochId: string,
+    reconciliation: DirectFailedEpochReconciliation,
     signal?: AbortSignal,
-  ): Promise<ContinuityState> {
-    await this.requireBridge().recordFailedExecutiveEpoch(
+  ): Promise<void> {
+    if (
+      !exactKeys(reconciliation, ['stage', 'failure_reason']) ||
+      !['authorization_only', 'goal_runtime'].includes(reconciliation.stage) ||
+      !reconciliation.failure_reason
+    ) {
+      throw new Error('direct failed Executive Epoch requires factual reconciliation')
+    }
+    requiredText(executiveEpochId, 'failed Executive Epoch id')
+    const failed = await this.requireBridge().recordDirectFailedExecutiveEpoch(
       {
-        threadId: active.threadId,
-        reason,
-        containmentScope: 'goal_local',
+        executiveEpochId,
+        reconciliation,
       },
-      this.activeBinding(active),
       signal,
     )
-    const reconstruction = await this.requireBridge().reconstruct('host', signal)
-    const continuity = continuityFromReconstruction(reconstruction, active.threadId, active)
-    if (!continuity || continuity.kind !== 'failed_epoch' || continuity.failureReason !== reason) {
-      throw new Error('Mission owner did not expose the recorded failed Executive Epoch')
+    if (
+      !exactKeys(failed, [
+        'executive_epoch_id',
+        'state',
+      ]) ||
+      failed.executive_epoch_id !== executiveEpochId ||
+      failed.state !== 'failed_before_checkpoint'
+    ) {
+      throw new Error('Mission owner returned the wrong direct failed-epoch result')
     }
-    return continuity
   }
 
   private async containActive(
     boundary: CodexEpochBoundary,
     stopReason: GoalEpochStopReason,
     ownerFailureReason: string,
-  ): Promise<void> {
+    recovery?: Readonly<{
+      phase: 'pending' | 'registered'
+      expectedObjective: string
+    }>,
+  ): Promise<Readonly<{ reconstruction: JsonObject; terminal: ReconstructedEpoch }>> {
     const active = this.requireActive()
+    if (active.threadId === null || active.phase === 'authorized') {
+      throw new Error('cannot reconcile an Executive Epoch before Goal identity materializes')
+    }
     await this.requireBridge().cancelOutstanding(stopReason)
-    await boundary.stopBoundedGoalEpoch(active.threadId, stopReason)
-    let continuity = this.requireState().continuity
-    if (!active.executiveEpochId) {
-      await this.openActiveEpoch(active)
+    const stopped = await boundary.stopBoundedGoalEpoch(active.threadId, stopReason, recovery)
+    const factualFailureReason =
+      stopped.goal?.status === 'usageLimited' ? USAGE_LIMITED_REASON : ownerFailureReason
+    const reconciliation = containedGoalReconciliation(factualFailureReason)
+    let reconstruction = await this.reconstruct()
+    let epoch = epochFromReconstruction(reconstruction)
+    const exactTerminal =
+      epoch !== null &&
+      ['checkpointed', 'failed_before_checkpoint'].includes(epoch.state) &&
+      epoch.executiveEpochId === active.executiveEpochId &&
+      (
+        epoch.epochThreadId === active.threadId ||
+        (epoch.state === 'failed_before_checkpoint' && epoch.epochThreadId === null)
+      )
+    if (!exactTerminal) {
+      if (
+        epoch === null ||
+        epoch.executiveEpochId !== active.executiveEpochId ||
+        (epoch.epochThreadId !== null && epoch.epochThreadId !== active.threadId)
+      ) {
+        throw new Error('owner reconstruction cannot identify the active epoch during containment')
+      }
+      await this.recordFailedEpoch(
+        requiredText(active.executiveEpochId, 'failed Executive Epoch id'),
+        reconciliation,
+      )
+      reconstruction = await this.reconstruct()
+      epoch = epochFromReconstruction(reconstruction)
+      if (
+        epoch?.state !== 'failed_before_checkpoint' ||
+        epoch.executiveEpochId !== active.executiveEpochId ||
+        ![null, active.threadId].includes(epoch.epochThreadId)
+      ) {
+        throw new Error('owner reconstruction did not retain the direct failed terminal')
+      }
     }
-    const reconstruction = await this.requireBridge().reconstruct('host')
-    const ownerContinuity = continuityFromReconstruction(reconstruction, active.threadId, active)
-    if (
-      continuity?.epochThreadId === active.threadId &&
-      ownerContinuity &&
-      !sameContinuity(continuity, ownerContinuity)
-    ) {
-      throw new Error('owner continuity changed while containing the active Goal')
-    }
-    if (ownerContinuity) {
-      continuity = ownerContinuity
-    }
-    if (continuity?.epochThreadId !== active.threadId) {
-      continuity = await this.recordFailedEpoch(active, ownerFailureReason)
-    }
-    this.requireState().continuity = continuity
     this.requireState().activeGoal = null
     await this.cleanupPagedToolResults(active.threadId)
     this.activeGoal = null
     await this.saveState()
+    return { reconstruction, terminal: epoch! }
+  }
+
+  private async reconcileUnmaterializedStart(
+    active: ActiveGoalState,
+    failureReason: string,
+  ): Promise<Readonly<{ reconstruction: JsonObject; terminalized: boolean }>> {
+    if (active.threadId !== null || !['planned', 'authorized'].includes(active.phase)) {
+      throw new Error('unmaterialized-start reconciliation received a bound Goal')
+    }
+    const reconstruction = await this.reconstruct()
+    const epoch = epochFromReconstruction(reconstruction)
+    if (
+      epoch === null ||
+      (
+        active.executiveEpochId === null &&
+        epoch.state !== 'authorized'
+      )
+    ) {
+      if (active.executiveEpochId !== null) {
+        throw new Error('owner authorization disappeared during start reconciliation')
+      }
+      this.requireState().activeGoal = null
+      this.activeGoal = null
+      await this.saveState()
+      return { reconstruction, terminalized: false }
+    }
+    if (active.executiveEpochId !== null && active.executiveEpochId !== epoch.executiveEpochId) {
+      throw new Error('Host planned start differs from owner authorization')
+    }
+    if (['checkpointed', 'failed_before_checkpoint'].includes(epoch.state)) {
+      this.requireState().activeGoal = null
+      this.activeGoal = null
+      await this.saveState()
+      return { reconstruction, terminalized: true }
+    }
+    if (epoch.state !== 'authorized' || epoch.epochThreadId !== null) {
+      throw new Error('unmaterialized Host start has a non-authorized owner lifecycle')
+    }
+    active.executiveEpochId = epoch.executiveEpochId
+    active.phase = 'authorized'
+    await this.saveState()
+    await this.recordFailedEpoch(
+      epoch.executiveEpochId,
+      authorizationOnlyReconciliation(failureReason),
+    )
+    const terminalReconstruction = await this.reconstruct()
+    const terminal = epochFromReconstruction(terminalReconstruction)
+    if (
+      terminal?.state !== 'failed_before_checkpoint' ||
+      terminal.executiveEpochId !== active.executiveEpochId ||
+      terminal.epochThreadId !== null
+    ) {
+      throw new Error('owner reconstruction did not retain the authorization-only failure')
+    }
+    this.requireState().activeGoal = null
+    this.activeGoal = null
+    await this.saveState()
+    return { reconstruction: terminalReconstruction, terminalized: true }
   }
 
   private goalRequest(
-    role: ExecutiveRole,
-    objective: string,
-    successorReconstruction: JsonObject | null,
+    contract: MissionLaunchContract,
+    reconstruction: JsonObject,
     workspaceRoot: string,
   ): BoundedGoalEpochRequest {
-    if (role === 'fresh_successor' && successorReconstruction === null) {
-      throw new Error('fresh successor requires owner reconstruction')
-    }
     const dynamicTools: BoundedGoalEpochRequest['dynamicTools'] = [
       {
         type: 'function' as const,
@@ -1090,35 +1679,33 @@ export class MissionHost {
         },
       },
     ]
-    const successorInstruction =
-      role === 'fresh_successor'
-        ? [
-            'Use the read-only owner reconstruction below to understand the durable frontier.',
-            'Exercise independent mathematical judgment through ordinary research, Strategy, and Continuation Checkpoint semantics; adopt, revise, redirect, or stop only as warranted by the work.',
-            `Read-only owner reconstruction:\n${JSON.stringify(successorReconstruction)}`,
-          ]
-        : []
+    const ownerOrientation = [
+      'Begin undecided from the purpose-shaped recovery opening below rather than inheriting an earlier epoch conclusion.',
+      'Use orient and lossless retrieve routes for any exact owner material needed beyond this compact opening.',
+      'Exercise independent mathematical judgment through ordinary research, Strategy, and Continuation Checkpoint semantics.',
+      `Current owner recovery opening:\n${JSON.stringify({
+        recovery_opening: recoveryOpening(reconstruction),
+      })}`,
+    ]
     return {
-      objective,
+      objective: contract.objective,
       developerInstructions: [
         'Act as the sole coordinating mathematical executive for this noncanonical research epoch.',
-        'Prioritize useful RH progress: a credible lemma, a precise obstruction, a falsified route, a resolved dependency, or a concrete next experiment.',
+        'Honor the current Mission-owned purpose, proof standard, non-goals, and closeout conditions supplied in the recovery opening.',
         'Choose whether workers help, how many to use, and what roles or questions are productive.',
         'Worker assignments and readable outputs are preserved automatically. Interpret material you rely on through the owner before using it in Strategy.',
         'Use rh_mission as the only Mission semantic console. Retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
         'When a large owner result uses host_private_json_pages, continue with rh_mission_page at each exact next_offset until complete; concatenate content in order as one JSON result.',
-        'At a natural terminal point, commit a truthful Continuation Checkpoint that preserves the useful mathematical frontier.',
-        'Do not claim that finite work, agreement, or this noncanonical Mission establishes RH.',
-        ...successorInstruction,
+        'At a natural terminal point, ensure the current Strategy and its mission_continuation are truthful; revise Strategy only when owner meaning changed, then checkpoint with exact empty input. Strategy alone chooses whether the Mission continues, pauses, or closes out.',
+        ...ownerOrientation,
       ].join('\n'),
       dynamicTools,
       environments: [{ environmentId: 'local', cwd: workspaceRoot }],
-      selectedCapabilityRoots: [],
+      selectedCapabilityRoots: contract.selectedCapabilityRoots,
     } as BoundedGoalEpochRequest
   }
 
   private async monitorEpoch(
-    role: ExecutiveRole,
     identity: BoundedGoalEpochIdentity,
     boundary: CodexEpochBoundary,
     signal?: AbortSignal,
@@ -1130,30 +1717,30 @@ export class MissionHost {
       }
       const observed = await boundary.readGoalEpochState(identity.threadId, signal)
       const active = this.requireActive()
-      const continuity = this.requireState().continuity
-      const hasTerminalOwnerContinuity =
-        continuity?.epochThreadId === active.threadId && continuity.kind !== 'failed_epoch'
+      const rootThreadId = boundThreadId(active)
       if (
-        hasTerminalOwnerContinuity &&
         observed.activeTurnId === null &&
         (observed.goal?.status === 'complete' || observed.goal?.status === 'blocked')
       ) {
-        await boundary.finalizeCompletedGoalEpoch(identity.threadId)
-        const reconstruction = await this.requireBridge().reconstruct(role, this.operatorSignal)
-        const ownerContinuity = continuityFromReconstruction(reconstruction, active.threadId, active)
-        if (!ownerContinuity || !sameContinuity(ownerContinuity, continuity)) {
-          throw new Error('Mission owner reconstruction differs from terminal Host continuity')
+        const reconstruction = await this.reconstruct(this.operatorSignal)
+        const epoch = epochFromReconstruction(reconstruction)
+        if (
+          epoch !== null &&
+          ['checkpointed', 'failed_before_checkpoint'].includes(epoch.state) &&
+          epoch.executiveEpochId === active.executiveEpochId &&
+          epoch.epochThreadId === rootThreadId
+        ) {
+          await boundary.finalizeCompletedGoalEpoch(identity.threadId)
+          const state = this.requireState()
+          state.activeGoal = null
+          await this.cleanupPagedToolResults(rootThreadId)
+          this.activeGoal = null
+          await this.saveState()
+          return { status: 'completed', reconstruction }
         }
-        const state = this.requireState()
-        state.activeGoal = null
-        this.completedEpochsThisRun += 1
-        await this.cleanupPagedToolResults(active.threadId)
-        this.activeGoal = null
-        await this.saveState()
-        return { status: 'completed', continuity, reconstruction }
       }
       if (observed.goal?.status === 'complete' && observed.activeTurnId === null) {
-        throw new Error('Executive Epoch completed without truthful terminal owner continuity')
+        throw new Error('Executive Epoch completed without truthful terminal owner state')
       }
       if (observed.goal?.status === 'usageLimited' || active.failureReason === USAGE_LIMITED_REASON) {
         active.failureReason = USAGE_LIMITED_REASON
@@ -1169,33 +1756,57 @@ export class MissionHost {
   }
 
   private async runEpoch(
-    role: ExecutiveRole,
-    successorReconstruction: JsonObject | null,
+    reconstruction: JsonObject,
     signal?: AbortSignal,
   ): Promise<EpochMonitorResult> {
-    const objective = objectiveForRole(this.config, role)
+    const launchContract = missionLaunchContract(reconstruction, this.config)
+    const objective = launchContract.objective
     const workspaceRoot = await this.allocateGoalWorkspace()
     await requireFreshGoalWorkspace(this.config, workspaceRoot)
     return this.withBoundary(workspaceRoot, async (boundary) => {
-      this.pendingStart = { role, objective, workspaceRoot }
+      const planned = await this.planEpoch(objective, workspaceRoot)
       let identity: BoundedGoalEpochIdentity
       try {
+        await this.authorizeEpoch(planned, signal)
         identity = await boundary.startBoundedGoalEpoch(
-          this.goalRequest(role, objective, successorReconstruction, workspaceRoot),
+          this.goalRequest(launchContract, reconstruction, workspaceRoot),
           signal,
         )
       } catch (error) {
-        if (this.activeGoal) {
+        if (this.activeGoal?.threadId !== null && this.activeGoal?.phase !== 'authorized') {
           try {
             const reason = signal?.aborted ? 'operator_stop' : 'turn_start_failure'
-            await this.containActive(boundary, reason, reason)
+            const terminalReconstruction = await this.containActive(boundary, reason, reason)
+            return signal?.aborted
+              ? { status: 'operator_stop' }
+              : { status: 'completed', reconstruction: terminalReconstruction.reconstruction }
           } catch (containmentError) {
             throw new AggregateError([error, containmentError], 'Goal start failed and containment failed')
           }
+        } else if (
+          this.activeGoal?.phase === 'planned' ||
+          this.activeGoal?.phase === 'authorized'
+        ) {
+          const active = this.activeGoal
+          const reason = signal?.aborted ? 'operator_stop' : 'turn_start_failure'
+          try {
+            const reconciled = await this.reconcileUnmaterializedStart(active, reason)
+            if (reconciled.terminalized) {
+              return signal?.aborted
+                ? { status: 'operator_stop' }
+                : { status: 'completed', reconstruction: reconciled.reconstruction }
+            }
+            if (!missionIsEffective(reconciled.reconstruction)) {
+              return { status: 'completed', reconstruction: reconciled.reconstruction }
+            }
+          } catch (reconciliationError) {
+            throw new AggregateError(
+              [error, reconciliationError],
+              'Goal start failed before identity materialization and reconciliation failed',
+            )
+          }
         }
         throw error
-      } finally {
-        this.pendingStart = null
       }
       const active = this.requireActive()
       if (active.threadId !== identity.threadId || active.phase !== 'pending') {
@@ -1204,7 +1815,7 @@ export class MissionHost {
       active.phase = 'registered'
       await this.saveState()
       try {
-        return await this.monitorEpoch(role, identity, boundary, signal)
+        return await this.monitorEpoch(identity, boundary, signal)
       } catch (error) {
         if (this.activeGoal) {
           try {
@@ -1213,11 +1824,13 @@ export class MissionHost {
               return { status: 'operator_stop' }
             }
             const retainedReason = this.requireActive().failureReason
-            const failureReason =
-              retainedReason === 'model_contract_violation'
-                ? retainedReason
-                : 'boundary_failure'
-            await this.containActive(boundary, failureReason, failureReason)
+            const failureReason = retainedReason ?? 'boundary_failure'
+            const contained = await this.containActive(
+              boundary,
+              goalStopReason(retainedReason),
+              failureReason,
+            )
+            return { status: 'completed', reconstruction: contained.reconstruction }
           } catch (containmentError) {
             throw new AggregateError([error, containmentError], 'Executive Epoch failed and containment failed')
           }
@@ -1227,142 +1840,135 @@ export class MissionHost {
     }, signal)
   }
 
-  private reconstructionMatches(continuity: ContinuityState, reconstruction: JsonObject): boolean {
-    if (reconstruction.canonical_effect !== 'none') {
-      throw new Error('Mission owner reconstruction reported a canonical effect')
-    }
-    if (continuity.kind === 'executive_epoch') {
-      return isRecord(reconstruction.continuity_head) && reconstruction.continuity_head.kind === 'executive_epoch'
-    }
-    const projected = continuityFromReconstruction(reconstruction, continuity.epochThreadId)
-    return projected !== null && sameContinuity(projected, continuity)
-  }
-
   private async recoverActiveGoal(
     reconstruction: JsonObject,
     signal?: AbortSignal,
-  ): Promise<'ready' | 'usage_limited'> {
+  ): Promise<Readonly<{ reconstruction: JsonObject; usageLimited: boolean }>> {
     const active = this.requireState().activeGoal
     if (!active) {
-      return 'ready'
+      return { reconstruction, usageLimited: false }
     }
     this.activeGoal = active
-    if (!active.executiveEpochId) {
-      await this.openActiveEpoch(active, signal)
-      reconstruction = await this.requireBridge().reconstruct('host', signal)
-    }
-    let terminal =
-      this.requireState().continuity?.epochThreadId === active.threadId
-        ? this.requireState().continuity
-        : continuityFromReconstruction(reconstruction, active.threadId, active)
-    let recoveredFailureReason = active.failureReason
-
-    await this.withBoundary(active.workspaceRoot, async (boundary) => {
-      this.recovering = true
-      try {
-        const stopped = await boundary.stopBoundedGoalEpoch(active.threadId, 'dead_runner_recovery', {
-          phase: active.phase,
-          expectedObjective: active.objective,
-        })
-        if (!stopped.goalCleared) {
-          throw new Error('dead Goal recovery did not clear the Goal')
-        }
-        if (stopped.goal?.status === 'usageLimited') {
-          recoveredFailureReason = USAGE_LIMITED_REASON
-        }
-      } finally {
-        this.recovering = false
+    if (active.phase === 'planned') {
+      const reconciled = await this.reconcileUnmaterializedStart(
+        active,
+        active.failureReason ?? 'dead_runner_recovery',
+      )
+      const terminal = epochFromReconstruction(reconciled.reconstruction)
+      return {
+        reconstruction: reconciled.reconstruction,
+        usageLimited: terminal?.failureReason === USAGE_LIMITED_REASON,
       }
-    }, signal)
-
-    if (terminal && !this.reconstructionMatches(terminal, reconstruction)) {
-      throw new Error('recovered owner continuity differs from persisted Host continuity')
     }
-    if (!terminal && active.executiveEpochId) {
-      terminal = await this.recordFailedEpoch(active, recoveredFailureReason ?? 'dead_runner_recovery', signal)
+    if (active.phase === 'authorized' || active.threadId === null) {
+      return this.withBoundary(active.workspaceRoot, async (boundary) => {
+        const materialized = await boundary.findMaterializedGoalEpoch(signal)
+        if (!materialized) {
+          const reconciled = await this.reconcileUnmaterializedStart(
+            active,
+            active.failureReason ?? 'dead_runner_recovery',
+          )
+          const terminal = epochFromReconstruction(reconciled.reconstruction)
+          return {
+            reconstruction: reconciled.reconstruction,
+            usageLimited: terminal?.failureReason === USAGE_LIMITED_REASON,
+          }
+        }
+        await this.onEpochIdentityMaterialized({
+          threadId: materialized.threadId,
+          workspaceRoot: active.workspaceRoot,
+        })
+        const contained = await this.containActive(
+          boundary,
+          'dead_runner_recovery',
+          active.failureReason ?? 'dead_runner_recovery',
+          {
+            phase: 'pending',
+            expectedObjective: active.objective,
+          },
+        )
+        return {
+          reconstruction: contained.reconstruction,
+          usageLimited: contained.terminal.failureReason === USAGE_LIMITED_REASON,
+        }
+      }, signal)
     }
-    if (terminal && terminal.kind !== 'failed_epoch') {
-      this.completedEpochsThisRun += 1
+    const rootThreadId = active.threadId
+    const executiveEpochId = requiredText(active.executiveEpochId, 'recovered executiveEpochId')
+    this.historicalEpochBindings.set(rootThreadId, executiveEpochId)
+    const recoveryPhase = active.phase === 'registered' ? 'registered' : 'pending'
+    const observed = epochFromReconstruction(reconstruction)
+    if (
+      observed === null ||
+      observed.executiveEpochId !== executiveEpochId ||
+      (observed.epochThreadId !== null && observed.epochThreadId !== rootThreadId)
+    ) {
+      throw new Error('owner reconstruction cannot identify the persisted active Goal')
     }
-    this.requireState().continuity = terminal ?? this.requireState().continuity
-    this.requireState().activeGoal = null
-    await this.cleanupPagedToolResults(active.threadId)
-    this.activeGoal = null
-    await this.saveState()
-    if (terminal?.failureReason === USAGE_LIMITED_REASON || recoveredFailureReason === USAGE_LIMITED_REASON) {
-      return 'usage_limited'
+    const contained = await this.withBoundary(
+      active.workspaceRoot,
+      (boundary) => this.containActive(
+        boundary,
+        'dead_runner_recovery',
+        active.failureReason ?? 'dead_runner_recovery',
+        {
+          phase: recoveryPhase,
+          expectedObjective: active.objective,
+        },
+      ),
+      signal,
+    )
+    return {
+      reconstruction: contained.reconstruction,
+      usageLimited: contained.terminal.failureReason === USAGE_LIMITED_REASON,
     }
-    return 'ready'
   }
 
   private async runLoop(signal?: AbortSignal): Promise<MissionHostRunResult> {
-    this.completedEpochsThisRun = 0
     this.state = await this.stateStore.load()
     await this.cleanupStalePagedToolResults()
     this.bridge = this.bridgeFactory()
-    const hadActiveGoal = this.requireState().activeGoal !== null
-    let reconstruction = await this.requireBridge().reconstruct('host', signal)
+    let reconstruction = await this.reconstruct(signal)
     const recovered = await this.recoverActiveGoal(reconstruction, signal)
-    if (recovered === 'usage_limited') {
-      return {
-        status: 'usage_limited',
-        completedEpochs: this.completedEpochsThisRun,
-        finalContinuity: this.requireState().continuity,
-      }
+    reconstruction = recovered.reconstruction
+    if (recovered.usageLimited) {
+      return { status: 'usage_limited' }
     }
-    if (hadActiveGoal) {
-      reconstruction = await this.requireBridge().reconstruct('host', signal)
+    let currentEpoch = epochFromReconstruction(reconstruction)
+    if (currentEpoch?.state === 'authorized' && currentEpoch.epochThreadId === null) {
+      await this.recordFailedEpoch(
+        currentEpoch.executiveEpochId,
+        authorizationOnlyReconciliation('host_state_missing'),
+      )
+      reconstruction = await this.reconstruct()
+      currentEpoch = epochFromReconstruction(reconstruction)
     }
-    const state = this.requireState()
-    if (state.continuity) {
-      if (!this.reconstructionMatches(state.continuity, reconstruction)) {
-        throw new Error('Mission owner and Host continuity disagree')
-      }
-    } else if (reconstruction.continuity_head !== null && reconstruction.continuity_head !== undefined) {
-      throw new Error('Mission owner has continuity absent from the fresh Host state')
+    if (currentEpoch?.state === 'bound') {
+      throw new Error('Mission owner has a live epoch absent from Host pending state')
     }
-    if (
-      state.continuity?.disposition === 'stop' &&
-      ['checkpoint', 'executive_epoch'].includes(state.continuity.kind)
-    ) {
-      return {
-        status: 'stopped_semantically',
-        completedEpochs: this.completedEpochsThisRun,
-        finalContinuity: state.continuity,
-      }
+    if (!missionIsEffective(reconstruction)) {
+      return { status: 'stopped_semantically' }
     }
-    let role: ExecutiveRole = state.continuity ? 'fresh_successor' : 'predecessor'
+    if (missionContinuationFromReconstruction(reconstruction) !== 'continue') {
+      return { status: 'stopped_semantically' }
+    }
     while (!signal?.aborted) {
-      const result = await this.runEpoch(role, role === 'fresh_successor' ? reconstruction : null, signal)
+      const result = await this.runEpoch(reconstruction, signal)
       if (result.status === 'operator_stop') {
-        return {
-          status: 'operator_stopped',
-          completedEpochs: this.completedEpochsThisRun,
-          finalContinuity: this.requireState().continuity,
-        }
+        return { status: 'operator_stopped' }
       }
       if (result.status === 'usage_limited') {
-        return {
-          status: 'usage_limited',
-          completedEpochs: this.completedEpochsThisRun,
-          finalContinuity: this.requireState().continuity,
-        }
+        return { status: 'usage_limited' }
       }
       reconstruction = result.reconstruction
-      if (result.continuity.disposition === 'stop') {
-        return {
-          status: 'stopped_semantically',
-          completedEpochs: this.completedEpochsThisRun,
-          finalContinuity: result.continuity,
-        }
+      if (!missionIsEffective(reconstruction)) {
+        return { status: 'stopped_semantically' }
       }
-      role = 'fresh_successor'
+      if (missionContinuationFromReconstruction(reconstruction) !== 'continue') {
+        return { status: 'stopped_semantically' }
+      }
     }
-    return {
-      status: 'operator_stopped',
-      completedEpochs: this.completedEpochsThisRun,
-      finalContinuity: this.requireState().continuity,
-    }
+    return { status: 'operator_stopped' }
   }
 
   async run(signal?: AbortSignal): Promise<MissionHostRunResult> {
@@ -1382,8 +1988,6 @@ export class MissionHost {
       ) {
         return {
           status: 'operator_stopped',
-          completedEpochs: this.completedEpochsThisRun,
-          finalContinuity: this.state?.continuity ?? null,
         }
       }
       throw error

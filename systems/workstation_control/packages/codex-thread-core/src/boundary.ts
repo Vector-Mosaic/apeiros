@@ -213,6 +213,7 @@ export type GoalEpochMaterializedIdentity = Readonly<{
 }>
 
 export interface CodexGoalEpochBoundary {
+  findMaterializedGoalEpoch(signal?: AbortSignal): Promise<BoundedGoalEpochIdentity | null>
   startBoundedGoalEpoch(
     request: BoundedGoalEpochRequest,
     signal?: AbortSignal,
@@ -2077,6 +2078,77 @@ export class CodexAppServerBoundary
       }
       throw error
     }
+  }
+
+  async findMaterializedGoalEpoch(
+    signal?: AbortSignal,
+  ): Promise<BoundedGoalEpochIdentity | null> {
+    if (this.activeGoals.size !== 0) {
+      throw new Error('materialized Goal discovery requires an empty local boundary')
+    }
+    await this.ensureReady(signal)
+    const workspaceRoot = path.resolve(this.workspaceRoot)
+    const matches = new Set<string>()
+    let cursor: string | null = null
+    const seenNextCursors = new Set<string>()
+    while (true) {
+      const response = await this.request(
+        'thread/list',
+        {
+          archived: false,
+          limit: 100,
+          sourceKinds: THREAD_SOURCE_KINDS,
+          ...(cursor === null ? {} : { cursor }),
+        },
+        signal,
+        'materialized Goal discovery',
+      )
+      const page = coerceThreadListPage(response)
+      if (
+        page.nextCursor !== null &&
+        (page.nextCursor === cursor || seenNextCursors.has(page.nextCursor))
+      ) {
+        throw new Error('thread/list pagination cursor did not advance')
+      }
+      for (const row of page.data) {
+        const thread = asThreadSummary(row)
+        if (!thread) {
+          throw new Error('thread/list returned an invalid root thread entry')
+        }
+        if (typeof row?.parentThreadId === 'string' && row.parentThreadId.length > 0) {
+          continue
+        }
+        let candidateCwd = thread.cwd
+        if (typeof candidateCwd !== 'string' || candidateCwd.length === 0) {
+          const read = coerceThreadReadResult(
+            await this.request(
+              'thread/read',
+              { threadId: thread.id, includeTurns: false },
+              signal,
+              'materialized Goal discovery',
+            ),
+          )
+          candidateCwd = read.thread.cwd
+        }
+        if (
+          typeof candidateCwd === 'string' &&
+          pathIsWithin(workspaceRoot, candidateCwd) &&
+          pathIsWithin(candidateCwd, workspaceRoot)
+        ) {
+          matches.add(thread.id)
+        }
+      }
+      if (page.nextCursor === null) {
+        break
+      }
+      seenNextCursors.add(page.nextCursor)
+      cursor = page.nextCursor
+    }
+    if (matches.size > 1) {
+      throw new Error('Goal workspace identifies more than one materialized root thread')
+    }
+    const [threadId] = matches
+    return threadId ? { threadId } : null
   }
 
   async getThreadGoal(threadId: string): Promise<ThreadGoal | null> {

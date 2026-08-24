@@ -123,6 +123,18 @@ _CAPTURE_SCOPE = _closed(
         "captured_material_id": _TEXT,
         "artifact_ordinal": {"type": "integer", "minimum": 0},
         "exact_scope": _TEXT,
+        "coverage": _enum("partial_artifact", "complete_artifact"),
+    }
+)
+_CAPTURE_ANNOTATION_INPUT = _closed(
+    {
+        "judgment": {"const": "reviewed_no_current_semantic_delta"},
+        "annotation_id": _TEXT,
+        "captured_material_id": _TEXT,
+        "artifact_ordinal": {"type": "integer", "minimum": 0},
+        "exact_scope": _TEXT,
+        "coverage": {"const": "complete_artifact"},
+        "lifecycle": _enum("active", "removed"),
     }
 )
 _SELECTOR = _closed(
@@ -401,28 +413,33 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
         },
         required=("context_id", "subject", "question", "material"),
     ),
-    INTERPRET_MATERIAL: _closed(
-        {
-            "evidence_id": _TEXT,
-            "capture_scopes": _array(_CAPTURE_SCOPE, nonempty=True),
-            "interpretation": _TEXT,
-            "scope": _TEXT,
-            "strength": _enum(
-                "heuristic",
-                "numerical_diagnostic",
-                "exact_finite_identity",
-                "rigorous_bounded_result",
-                "conditional_theorem",
-                "general_theorem",
-                "formal_certificate",
-                "exact_counterexample",
-                "source",
-                "objection",
+    INTERPRET_MATERIAL: {
+        "oneOf": [
+            _closed(
+                {
+                    "evidence_id": _TEXT,
+                    "capture_scopes": _array(_CAPTURE_SCOPE, nonempty=True),
+                    "interpretation": _TEXT,
+                    "scope": _TEXT,
+                    "strength": _enum(
+                        "heuristic",
+                        "numerical_diagnostic",
+                        "exact_finite_identity",
+                        "rigorous_bounded_result",
+                        "conditional_theorem",
+                        "general_theorem",
+                        "formal_certificate",
+                        "exact_counterexample",
+                        "source",
+                        "objection",
+                    ),
+                    "limitations": _TEXTS,
+                    "significance": _TEXT,
+                }
             ),
-            "limitations": _TEXTS,
-            "significance": _TEXT,
-        }
-    ),
+            _CAPTURE_ANNOTATION_INPUT,
+        ]
+    },
     RECORD_CANDIDATE: _CANDIDATE_INPUT,
     RECORD_BRANCH: _BRANCH_INPUT,
     SYNTHESIZE: _closed(
@@ -500,10 +517,18 @@ _SYNTHESIS_RESULT = _closed(
         "semantic_summary": _TEXT,
     }
 )
+_CHECKPOINT_RESULT = _closed(
+    {
+        "checkpoint_id": _TEXT,
+        "executive_epoch_id": _TEXT,
+        "state": _enum("checkpointed"),
+    }
+)
 _RESULT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     **_READ_RESULTS,
     INTERPRET_MATERIAL: _INTERPRET_RESULT,
     SYNTHESIZE: _SYNTHESIS_RESULT,
+    CHECKPOINT: _CHECKPOINT_RESULT,
 }
 
 _COMMON_ERRORS = (

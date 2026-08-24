@@ -136,6 +136,11 @@ class MissionInterfaceTests(unittest.TestCase):
         source["contexts"] = []
         source["sessions"] = []
         source["reservations"] = []
+        capsule = source["strategies"][0]["decision_capsule"]
+        capsule["evidence_basis"] = []
+        source["strategies"][0]["decision_capsule_sha256"] = hashlib.sha256(
+            canonical_json_bytes(capsule)
+        ).hexdigest()
         validated = validate_mission_bundle(source)
         self.assertTrue(validated.ok, validated.failure)
         assert validated.value is not None
@@ -1449,13 +1454,6 @@ class MissionInterfaceTests(unittest.TestCase):
                 expected_current_epoch=int(metadata["current_writer_epoch"]),
             )
 
-        binding = {
-            "role": "predecessor",
-            "openingDisposition": "initial",
-            "rootThreadId": "thread.owner.linux",
-            "objective": "Exercise one owner-authorized Mission mutation.",
-            "workspaceRoot": str(root.resolve()),
-        }
         with patch(
             "research_core.mission_interface.attest_current_principal",
             return_value=foreign_principal,
@@ -1464,13 +1462,20 @@ class MissionInterfaceTests(unittest.TestCase):
                 StaleWriterError,
                 "another stable OS principal",
             ):
-                initialized.open_executive_epoch_from_owner(binding)
+                initialized.authorize_executive_epoch_from_owner({})
         with patch(
             "research_core.mission_interface.attest_current_principal",
             return_value=principal,
         ):
-            opened = initialized.open_executive_epoch_from_owner(binding)
-        self.assertFalse(opened["replayed"])
+            authorized = initialized.authorize_executive_epoch_from_owner({})
+            opened = initialized.bind_executive_epoch_from_owner(
+                {
+                    "executiveEpochId": authorized["executive_epoch_id"],
+                    "rootThreadId": "thread.owner.linux",
+                    "workspaceRoot": str(root.resolve()),
+                }
+            )
+        self.assertEqual(opened["state"], "bound")
         self.assertEqual(initialized.current_epoch()["state"], "open")
 
     def test_owner_initializer_refuses_existing_or_duplicate_workspace_root(self) -> None:

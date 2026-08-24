@@ -9,9 +9,6 @@ const BRIDGE_REQUEST_SCHEMA_VERSION = 'mathematical_research.mission_host_bridge
 const TOOL_RESULT_SCHEMA_VERSION = 'tool_result.v1'
 const TOOL_ID = 'tool.mathematical_research.rh_mission'
 
-export type ExecutiveRole = 'predecessor' | 'fresh_successor'
-export type MissionHostRole = ExecutiveRole | 'host'
-
 export type JsonObject = Record<string, unknown>
 
 export interface MissionBridgeConfig {
@@ -45,23 +42,30 @@ export type BridgeCommandRunner = (
   options: BridgeCommandOptions,
 ) => Promise<BridgeCommandResult>
 
-export interface OpenExecutiveEpochInput {
-  role: ExecutiveRole
-  openingDisposition: 'initial' | 'undecided'
-  rootThreadId: string
-  objective: string
-  workspaceRoot: string
-}
-
 export interface ExecutiveEpochBinding {
-  role: ExecutiveRole
   rootThreadId: string
   executiveEpochId: string
 }
 
-export interface SemanticOperationBinding {
-  role: ExecutiveRole
+export interface BindExecutiveEpochInput {
+  executiveEpochId: string
   rootThreadId: string
+  workspaceRoot: string
+}
+
+export interface DirectFailedEpochReconciliation extends JsonObject {
+  stage: 'authorization_only' | 'goal_runtime'
+  failure_reason: string
+}
+
+export interface DirectFailedExecutiveEpochInput {
+  executiveEpochId: string
+  reconciliation: DirectFailedEpochReconciliation
+}
+
+export interface SemanticOperationBinding {
+  rootThreadId: string
+  executiveEpochId: string
 }
 
 export interface GoalStopContext {
@@ -90,8 +94,9 @@ export class MissionBridgeCancelledError extends Error {
 
 export interface MissionOwnerBridge {
   cancelOutstanding(reason?: unknown): Promise<void>
-  reconstruct(role: MissionHostRole, signal?: AbortSignal): Promise<JsonObject>
-  openExecutiveEpoch(input: OpenExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject>
+  reconstruct(signal?: AbortSignal): Promise<JsonObject>
+  authorizeExecutiveEpoch(signal?: AbortSignal): Promise<JsonObject>
+  bindExecutiveEpoch(input: BindExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject>
   executeSemanticOperation(
     request: unknown,
     binding: SemanticOperationBinding,
@@ -102,11 +107,9 @@ export interface MissionOwnerBridge {
     binding: ExecutiveEpochBinding,
     signal?: AbortSignal,
   ): Promise<JsonObject>
-  terminateGoal(context: GoalStopContext, binding: ExecutiveEpochBinding, signal?: AbortSignal): Promise<JsonObject>
   fenceMission(context: GoalStopContext, binding: ExecutiveEpochBinding, signal?: AbortSignal): Promise<JsonObject>
-  recordFailedExecutiveEpoch(
-    context: GoalStopContext,
-    binding: ExecutiveEpochBinding,
+  recordDirectFailedExecutiveEpoch(
+    input: DirectFailedExecutiveEpochInput,
     signal?: AbortSignal,
   ): Promise<JsonObject>
 }
@@ -275,16 +278,18 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     }
   }
 
-  reconstruct(role: MissionHostRole, signal?: AbortSignal): Promise<JsonObject> {
-    return this.invoke('reconstruct', { role }, signal)
+  reconstruct(signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('reconstruct', {}, signal)
   }
 
-  openExecutiveEpoch(input: OpenExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject> {
-    return this.invoke('open_executive_epoch', {
-      role: input.role,
-      openingDisposition: input.openingDisposition,
+  authorizeExecutiveEpoch(signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('authorize_executive_epoch', {}, signal)
+  }
+
+  bindExecutiveEpoch(input: BindExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('bind_executive_epoch', {
+      executiveEpochId: input.executiveEpochId,
       rootThreadId: input.rootThreadId,
-      objective: input.objective,
       workspaceRoot: input.workspaceRoot,
     }, signal)
   }
@@ -297,8 +302,8 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     return this.invoke('execute_semantic_operation', {
       request,
       binding: {
-        role: binding.role,
         rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
       },
     }, signal)
   }
@@ -311,22 +316,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     return this.invoke('capture_native_material_observation', {
       observation,
       binding: {
-        role: binding.role,
         rootThreadId: binding.rootThreadId,
-        executiveEpochId: binding.executiveEpochId,
-      },
-    }, signal)
-  }
-
-  terminateGoal(
-    context: GoalStopContext,
-    binding: ExecutiveEpochBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject> {
-    return this.invoke('terminate_goal', {
-      context,
-      binding: {
-        role: binding.role,
         executiveEpochId: binding.executiveEpochId,
       },
     }, signal)
@@ -340,23 +330,18 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     return this.invoke('fence_mission', {
       context,
       binding: {
-        role: binding.role,
         executiveEpochId: binding.executiveEpochId,
       },
     }, signal)
   }
 
-  recordFailedExecutiveEpoch(
-    context: GoalStopContext,
-    binding: ExecutiveEpochBinding,
+  recordDirectFailedExecutiveEpoch(
+    input: DirectFailedExecutiveEpochInput,
     signal?: AbortSignal,
   ): Promise<JsonObject> {
-    return this.invoke('record_failed_executive_epoch', {
-      context,
-      binding: {
-        role: binding.role,
-        executiveEpochId: binding.executiveEpochId,
-      },
+    return this.invoke('record_direct_failed_executive_epoch', {
+      executiveEpochId: input.executiveEpochId,
+      reconciliation: input.reconciliation,
     }, signal)
   }
 }

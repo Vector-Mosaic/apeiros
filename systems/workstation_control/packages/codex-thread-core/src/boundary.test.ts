@@ -748,6 +748,52 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
+test('recovery discovers the one unarchived root bound to the exact Goal workspace across pages', async () => {
+  const boundary = new FakeGoalBoundary()
+  boundary.threadListPageOverride = (params) => {
+    if (params.cursor === undefined) {
+      return {
+        data: [
+          { id: 'thread.unrelated', cwd: path.dirname(WORKSPACE) },
+          { id: 'thread.child', cwd: WORKSPACE, parentThreadId: 'thread.parent' },
+        ],
+        nextCursor: 'page.2',
+      }
+    }
+    assert.equal(params.cursor, 'page.2')
+    return {
+      data: [{ id: ROOT_THREAD_ID, cwd: WORKSPACE, parentThreadId: null }],
+      nextCursor: null,
+    }
+  }
+
+  assert.deepEqual(
+    await boundary.findMaterializedGoalEpoch(),
+    { threadId: ROOT_THREAD_ID },
+  )
+  assert.equal(
+    boundary.requests.filter(({ method }) => method === 'thread/list').length,
+    2,
+  )
+  assert.equal(boundary.requests.some(({ method }) => method === 'thread/start'), false)
+})
+
+test('recovery refuses ambiguous materialized roots in one Goal workspace', async () => {
+  const boundary = new FakeGoalBoundary()
+  boundary.threadListPageOverride = () => ({
+    data: [
+      { id: 'thread.first', cwd: WORKSPACE, parentThreadId: null },
+      { id: 'thread.second', cwd: WORKSPACE, parentThreadId: null },
+    ],
+    nextCursor: null,
+  })
+
+  await assert.rejects(
+    boundary.findMaterializedGoalEpoch(),
+    /more than one materialized root thread/,
+  )
+})
+
 test('cancellation before thread/start creates no root thread', async () => {
   const boundary = new FakeGoalBoundary()
   const controller = new AbortController()

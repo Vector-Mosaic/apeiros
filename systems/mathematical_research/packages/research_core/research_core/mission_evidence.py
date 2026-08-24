@@ -25,6 +25,7 @@ from .evidence_store import (
 )
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .mission_executive import (
+    DirectExecutiveEpochAuthority,
     ExecutiveEpochAuthority,
     assert_executive_epoch_authority_current,
     read_current_executive_epoch_authority,
@@ -1029,6 +1030,33 @@ class RawCaptureArtifactDescriptor:
 
 
 @dataclass(frozen=True, slots=True)
+class RawCaptureArtifactContent:
+    """One lossless raw artifact read from committed factual custody."""
+
+    capture_id: str
+    mission_id: str
+    artifact: RawCaptureArtifactDescriptor
+    media_type: str
+    encoding: str | None
+    content_bytes: bytes = field(repr=False)
+
+    def __post_init__(self) -> None:
+        _require_text(self.capture_id, "capture_id")
+        _require_text(self.mission_id, "mission_id")
+        if type(self.artifact) is not RawCaptureArtifactDescriptor:
+            raise TypeError("raw artifact content requires its exact descriptor")
+        _require_text(self.media_type, "media_type")
+        if self.encoding is not None:
+            _require_text(self.encoding, "encoding")
+        if type(self.content_bytes) is not bytes:
+            raise TypeError("raw artifact content must be exact bytes")
+        if _sha256(self.content_bytes) != self.artifact.blob_sha256:
+            raise WorkspaceIntegrityError(
+                "raw artifact bytes differ from their committed descriptor"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class RawCaptureRecord:
     """One observation-derived capture with zero semantic interpretation."""
 
@@ -1293,6 +1321,61 @@ def read_raw_capture(
     )
 
 
+def read_raw_capture_artifact(
+    store: WorkspaceStore,
+    *,
+    cas: EvidenceCAS,
+    mission_id: str,
+    capture_id: str,
+    artifact_ordinal: int,
+) -> RawCaptureArtifactContent:
+    """Read exact raw bytes without requiring or creating Evidence meaning."""
+
+    if type(store) is not WorkspaceStore:
+        raise TypeError("read_raw_capture_artifact requires the owning WorkspaceStore")
+    if type(cas) is not EvidenceCAS:
+        raise TypeError("read_raw_capture_artifact requires the owning EvidenceCAS")
+    descriptor, content_bytes = store.read_raw_capture_artifact_bytes(
+        cas=cas,
+        mission_id=_require_text(mission_id, "mission_id"),
+        capture_id=_require_text(capture_id, "capture_id"),
+        artifact_ordinal=_require_nonnegative_int(
+            artifact_ordinal, "artifact_ordinal"
+        ),
+    )
+    if set(descriptor) != {
+        "capture_id",
+        "mission_id",
+        "artifact_ordinal",
+        "role",
+        "logical_name",
+        "blob_sha256",
+        "media_type",
+        "encoding",
+    }:
+        raise WorkspaceIntegrityError(
+            "raw artifact read returned a noncanonical custody descriptor"
+        )
+    artifact = RawCaptureArtifactDescriptor(
+        ordinal=int(descriptor["artifact_ordinal"]),
+        role=str(descriptor["role"]),
+        logical_name=str(descriptor["logical_name"]),
+        blob_sha256=str(descriptor["blob_sha256"]),
+    )
+    return RawCaptureArtifactContent(
+        capture_id=str(descriptor["capture_id"]),
+        mission_id=str(descriptor["mission_id"]),
+        artifact=artifact,
+        media_type=str(descriptor["media_type"]),
+        encoding=(
+            str(descriptor["encoding"])
+            if descriptor["encoding"] is not None
+            else None
+        ),
+        content_bytes=content_bytes,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CaptureScope:
     """One ordered exact locator into a captured artifact."""
@@ -1382,7 +1465,7 @@ class EvidenceMeaningRecord:
     expected_head_revision: int | None
     expected_head_payload_digest: str | None
     expected_dependency_heads: Mapping[str, tuple[int, str]]
-    _authority: ExecutiveEpochAuthority | None = field(
+    _authority: DirectExecutiveEpochAuthority | None = field(
         default=None, repr=False, compare=False
     )
 
@@ -1446,7 +1529,11 @@ class EvidenceMeaningRecord:
         if self.payload_digest != _sha256(self.evidence.to_payload()):
             raise ValueError("Evidence meaning payload digest is stale")
         if self._authority is not None:
-            self._authority.verify_issued()
+            if type(self._authority) is not DirectExecutiveEpochAuthority:
+                raise TypeError(
+                    "Evidence meaning requires direct Executive Epoch authority"
+                )
+            self._authority.verify_integrity()
 
     @property
     def evidence_id(self) -> str:
@@ -1486,34 +1573,13 @@ def _normalize_dependency_heads(
     return deep_freeze(dict(sorted(normalized.items())))
 
 
-def _bind_executive_epoch_dependency(
-    heads: Mapping[str, tuple[int, str]] | None,
-    authority: ExecutiveEpochAuthority,
-) -> Mapping[str, tuple[int, str]]:
-    """Bind a semantic write to the exact current Executive continuity head."""
-
-    authority.verify_issued()
-    normalized = deep_thaw(_normalize_dependency_heads(heads))
-    head_key = f"evidence:{authority.entry.evidence_id}"
-    head_value = (
-        authority.entry.evidence_revision,
-        authority.entry.evidence_payload_digest,
-    )
-    if head_key in normalized and tuple(normalized[head_key]) != head_value:
-        raise ValueError("dependency conflicts with Executive Epoch authority")
-    normalized[head_key] = head_value
-    return _normalize_dependency_heads(normalized)
-
-
 def _optional_strings(values: Sequence[str], label: str) -> tuple[str, ...]:
     return _require_strings(values, label, nonempty=False)
 
 
 def prepare_evidence_meaning(
-    store: WorkspaceStore,
     *,
-    cas: EvidenceCAS,
-    authority: ExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority,
     evidence_id: str,
     statement: str,
     exact_scope: str,
@@ -1541,7 +1607,9 @@ def prepare_evidence_meaning(
 ) -> EvidenceMeaningRecord:
     """Prepare one sparse Evidence meaning under current executive authority."""
 
-    assert_executive_epoch_authority_current(store, cas=cas, authority=authority)
+    if type(authority) is not DirectExecutiveEpochAuthority:
+        raise TypeError("Evidence meaning requires direct Executive Epoch authority")
+    authority.verify_integrity()
     if (expected_head_revision is None) != (expected_head_payload_digest is None):
         raise ValueError("expected Evidence head revision and digest travel together")
     revision = 1 if expected_head_revision is None else expected_head_revision + 1
@@ -1619,10 +1687,7 @@ def prepare_evidence_meaning(
         availability_state="verified_available",
     )
     payload_digest = _sha256(evidence.to_payload())
-    normalized_heads = _bind_executive_epoch_dependency(
-        expected_dependency_heads,
-        authority,
-    )
+    normalized_heads = _normalize_dependency_heads(expected_dependency_heads)
     return EvidenceMeaningRecord(
         evidence=evidence,
         sources=source_records,
@@ -1650,6 +1715,7 @@ def commit_evidence_meaning(
     record.verify_prepared()
     assert record._authority is not None
     return store.commit_evidence_meaning_revision(
+        executive_epoch_id=record._authority.executive_epoch_id,
         record=record.evidence,
         sources=tuple(
             source.to_payload(ordinal)
@@ -1671,7 +1737,7 @@ def commit_evidence_meaning(
         ),
         actor=_require_text(actor, "actor"),
         expected_canonical_authority_digest=(
-            record._authority.entry.canonical_authority_digest
+            record._authority.canonical_authority_digest
         ),
     )
 
@@ -1757,7 +1823,7 @@ class CaptureScopeAnnotationRecord:
     created_actor: str | None = None
     created_epoch_id: str | None = None
     created_at: str | None = None
-    _authority: ExecutiveEpochAuthority | None = field(
+    _authority: DirectExecutiveEpochAuthority | None = field(
         default=None, repr=False, compare=False
     )
 
@@ -1798,7 +1864,11 @@ class CaptureScopeAnnotationRecord:
             )
             if self.revision != expected_revision:
                 raise ValueError("capture annotation revision authority is stale")
-            self._authority.verify_issued()
+            if type(self._authority) is not DirectExecutiveEpochAuthority:
+                raise TypeError(
+                    "capture annotation requires direct Executive Epoch authority"
+                )
+            self._authority.verify_integrity()
 
     def semantic_payload(self) -> dict[str, Any]:
         return {
@@ -1821,10 +1891,8 @@ class CaptureScopeAnnotationRecord:
 
 
 def prepare_capture_scope_annotation(
-    store: WorkspaceStore,
     *,
-    cas: EvidenceCAS,
-    authority: ExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority,
     annotation_id: str,
     capture_id: str,
     exact_scope: Mapping[str, Any],
@@ -1835,7 +1903,9 @@ def prepare_capture_scope_annotation(
 ) -> CaptureScopeAnnotationRecord:
     """Prepare the optional exact-scope neutral-material annotation."""
 
-    assert_executive_epoch_authority_current(store, cas=cas, authority=authority)
+    if type(authority) is not DirectExecutiveEpochAuthority:
+        raise TypeError("capture annotation requires direct Executive Epoch authority")
+    authority.verify_integrity()
     scope = _require_json_mapping(exact_scope, "annotation exact_scope")
     semantic_payload = {
         "annotation_id": _require_text(annotation_id, "annotation_id"),
@@ -1876,6 +1946,7 @@ def commit_capture_scope_annotation(
     record.verify_prepared()
     assert record._authority is not None
     return store.commit_capture_scope_annotation_revision(
+        executive_epoch_id=record._authority.executive_epoch_id,
         annotation_id=record.annotation_id,
         capture_id=record.capture_id,
         exact_scope=deep_thaw(record.exact_scope),
@@ -1883,10 +1954,7 @@ def commit_capture_scope_annotation(
         created_epoch_id=record._authority.executive_epoch_id,
         expected_head_revision=record.expected_head_revision,
         expected_head_payload_digest=record.expected_head_payload_digest,
-        dependency_heads=_bind_executive_epoch_dependency(
-            record.dependency_heads,
-            record._authority,
-        ),
+        dependency_heads=record.dependency_heads,
         lease=lease,
         command_id=(
             command_id
@@ -1894,7 +1962,7 @@ def commit_capture_scope_annotation(
         ),
         actor=_require_text(actor, "actor"),
         expected_canonical_authority_digest=(
-            record._authority.entry.canonical_authority_digest
+            record._authority.canonical_authority_digest
         ),
     )
 
@@ -1939,6 +2007,7 @@ __all__ = [
     "NativeMaterialEvidenceCommit",
     "NativeMaterialInterpretation",
     "NativeMaterialLineage",
+    "RawCaptureArtifactContent",
     "RawCaptureArtifactDescriptor",
     "RawCaptureArtifactInput",
     "RawCaptureRecord",
@@ -1956,5 +2025,6 @@ __all__ = [
     "read_evidence_meaning",
     "read_capture_scope_annotation",
     "read_raw_capture",
+    "read_raw_capture_artifact",
     "read_native_material_lineage",
 ]

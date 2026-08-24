@@ -2595,6 +2595,8 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             }
             connection.execute("BEGIN EXCLUSIVE")
             for table_name in (
+                "continuation_checkpoint",
+                "executive_epoch_event",
                 "capture_scope_annotation_head",
                 "evidence_capture_source",
                 "capture_scope_annotation_revision",

@@ -31,14 +31,22 @@ from research_core.mission_evidence import (  # noqa: E402
     read_raw_capture,
 )
 from research_core.mission_executive import (  # noqa: E402
+    DirectExecutiveEpochAuthority,
+    OwnerRevisionRef,
     commit_executive_epoch,
+    prepare_direct_executive_epoch_authorized_event,
+    prepare_direct_executive_epoch_bound_event,
+    prepare_direct_executive_epoch_failed_before_checkpoint_event,
     prepare_executive_epoch_record,
     read_current_executive_epoch_authority,
+    reissue_direct_executive_epoch_authority,
 )
 from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_store import (  # noqa: E402
+    IdentityKind,
     StaleCommandError,
+    TypedWorkspaceId,
     WorkspaceIntegrityError,
     WorkspaceStore,
 )
@@ -128,6 +136,62 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             mission_id="mission.1",
         )
 
+    def _open_direct_epoch(self) -> DirectExecutiveEpochAuthority:
+        mission_head = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, "mission.1")
+        )
+        self.assertIsNotNone(mission_head)
+        assert mission_head is not None
+        epoch_id = "epoch.direct-native-evidence.1"
+        authorized = prepare_direct_executive_epoch_authorized_event(
+            executive_epoch_id=epoch_id,
+            mission_root=OwnerRevisionRef(
+                "mission",
+                "mission.1",
+                mission_head.reference.revision,
+                mission_head.payload_digest,
+            ),
+            predecessor_checkpoint=None,
+        )
+        bound = prepare_direct_executive_epoch_bound_event(
+            executive_epoch_id=epoch_id,
+            mission_id="mission.1",
+            goal_thread_id="goal-thread:direct-native-evidence-test",
+            workspace_root="C:/work/rh",
+        )
+        metadata = self.store.read_metadata()
+        authority_digest = str(metadata["canonical_authority_digest"])
+        self.store.authorize_executive_epoch(
+            mission_id="mission.1",
+            executive_epoch_id=epoch_id,
+            event=authorized,
+            lease=self.lease,
+            command_id="native-evidence.direct.authorize",
+            actor="coordinating-codex",
+            expected_canonical_authority_digest=authority_digest,
+        )
+        self.store.bind_executive_epoch(
+            mission_id="mission.1",
+            executive_epoch_id=epoch_id,
+            event=bound,
+            expected_event_ordinal=1,
+            expected_event_digest=authorized.digest_sha256,
+            lease=self.lease,
+            command_id="native-evidence.direct.bind",
+            actor="coordinating-codex",
+            expected_canonical_authority_digest=authority_digest,
+        )
+
+        event_readbacks = self.store.read_active_executive_epoch("mission.1")
+        self.assertIsNotNone(event_readbacks)
+        assert event_readbacks is not None
+        return reissue_direct_executive_epoch_authority(
+            event_readbacks=event_readbacks,
+            project_id="project.rh",
+            root_identity=self.store.paths.root_identity,
+            canonical_authority_digest=authority_digest,
+        )
+
     def test_schema9_root5_rejects_capture_as_evidence_lineage(self) -> None:
         output = b"Returned native material: the two normalizations differ by a sign."
         observation = {
@@ -189,6 +253,28 @@ class MissionNativeEvidenceTests(unittest.TestCase):
     def test_successor_capture_preserves_empty_binary_multi_artifact_and_late_output(
         self,
     ) -> None:
+        authority = self._open_direct_epoch()
+        failed = prepare_direct_executive_epoch_failed_before_checkpoint_event(
+            executive_epoch_id=authority.executive_epoch_id,
+            mission_id=authority.mission_id,
+            reconciliation={
+                "stage": "goal_runtime",
+                "failure_reason": "Goal ended before a continuation checkpoint.",
+            },
+        )
+        self.store.fail_executive_epoch_before_checkpoint(
+            mission_id=authority.mission_id,
+            executive_epoch_id=authority.executive_epoch_id,
+            event=failed,
+            expected_event_ordinal=authority.bound_event_ordinal,
+            expected_event_digest=authority.bound_event_digest,
+            lease=self.lease,
+            command_id="native-evidence.direct.fail-before-late-capture",
+            actor="coordinating-codex",
+            expected_canonical_authority_digest=(
+                authority.canonical_authority_digest
+            ),
+        )
         artifacts = (
             RawCaptureArtifactInput(
                 role="stdout",
@@ -204,7 +290,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
         capture = prepare_raw_capture(
             self.store,
             mission_id="mission.1",
-            executive_epoch_id="epoch.predecessor.closed",
+            executive_epoch_id=authority.executive_epoch_id,
             capture_kind="output",
             observation_id="native-output-observation.17",
             assignment_id="native-assignment.17",
@@ -237,7 +323,10 @@ class MissionNativeEvidenceTests(unittest.TestCase):
 
         readback = read_raw_capture(self.store, capture_id=capture.capture_id)
         self.assertEqual(readback.capture_id, capture.capture_id)
-        self.assertEqual(readback.executive_epoch_id, "epoch.predecessor.closed")
+        self.assertEqual(
+            readback.executive_epoch_id,
+            authority.executive_epoch_id,
+        )
         self.assertEqual(
             tuple(item.role for item in readback.artifacts), ("stdout", "result")
         )
@@ -252,7 +341,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
         changed_facts = prepare_raw_capture(
             self.store,
             mission_id="mission.1",
-            executive_epoch_id="epoch.predecessor.closed",
+            executive_epoch_id=authority.executive_epoch_id,
             capture_kind="output",
             observation_id="native-output-observation.17",
             assignment_id="native-assignment.17",
@@ -284,10 +373,11 @@ class MissionNativeEvidenceTests(unittest.TestCase):
     def test_successor_evidence_meanings_are_independent_and_scope_capture_bytes(
         self,
     ) -> None:
+        authority = self._open_direct_epoch()
         capture = prepare_raw_capture(
             self.store,
             mission_id="mission.1",
-            executive_epoch_id=self.authority.executive_epoch_id,
+            executive_epoch_id=authority.executive_epoch_id,
             capture_kind="output",
             observation_id="native-output-observation.meanings",
             assignment_id="native-assignment.meanings",
@@ -315,16 +405,11 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             lease=self.lease,
             actor="native-capture-boundary",
         )
-        authority = read_current_executive_epoch_authority(
-            self.store, cas=self.cas, mission_id="mission.1"
-        )
         scopes = (
             CaptureScope(capture.capture_id, 0, {"lines": [1, 1]}),
             CaptureScope(capture.capture_id, 1, "the complete exact calculation"),
         )
         first = prepare_evidence_meaning(
-            self.store,
-            cas=self.cas,
             authority=authority,
             evidence_id="evidence.meaning.sign-objection",
             statement="The returned normalization has an unresolved sign mismatch.",
@@ -352,12 +437,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
         self.assertEqual(read_first.sources, scopes)
         self.assertEqual(read_first.evidence.blob_roles, ())
 
-        authority = read_current_executive_epoch_authority(
-            self.store, cas=self.cas, mission_id="mission.1"
-        )
         sibling = prepare_evidence_meaning(
-            self.store,
-            cas=self.cas,
             authority=authority,
             evidence_id="evidence.meaning.finite-identity",
             statement="The captured finite calculation is exact at its stated scope.",
@@ -375,15 +455,10 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             lease=self.lease,
             actor="coordinating-codex",
         )
-        authority = read_current_executive_epoch_authority(
-            self.store, cas=self.cas, mission_id="mission.1"
-        )
         read_sibling = read_evidence_meaning(
             self.store, evidence_id=sibling.evidence_id
         )
         correction = prepare_evidence_meaning(
-            self.store,
-            cas=self.cas,
             authority=authority,
             evidence_id=first.evidence_id,
             statement="The sign mismatch is confined to the first normalization.",
@@ -439,10 +514,11 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             )
 
     def test_capture_scope_annotation_is_revisable_and_never_evidence(self) -> None:
+        authority = self._open_direct_epoch()
         capture = prepare_raw_capture(
             self.store,
             mission_id="mission.1",
-            executive_epoch_id=self.authority.executive_epoch_id,
+            executive_epoch_id=authority.executive_epoch_id,
             capture_kind="output",
             observation_id="native-output-observation.neutral",
             assignment_id="native-assignment.neutral",
@@ -465,27 +541,17 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             lease=self.lease,
             actor="native-capture-boundary",
         )
-        authority = read_current_executive_epoch_authority(
-            self.store, cas=self.cas, mission_id="mission.1"
-        )
         with self.store.snapshot_connection() as connection:
             evidence_before = connection.execute(
                 "SELECT COUNT(*) FROM evidence_item_revision"
             ).fetchone()[0]
         active = prepare_capture_scope_annotation(
-            self.store,
-            cas=self.cas,
             authority=authority,
             annotation_id="capture-annotation.neutral.1",
             capture_id=capture.capture_id,
             exact_scope={"artifact_ordinal": 0, "coverage": "complete artifact"},
             lifecycle="active",
-            dependency_heads={
-                f"evidence:{authority.entry.evidence_id}": (
-                    authority.entry.evidence_revision,
-                    authority.entry.evidence_payload_digest,
-                )
-            },
+            dependency_heads={},
         )
         commit_capture_scope_annotation(
             self.store,
@@ -502,12 +568,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
         )
         self.assertEqual(read_active.lifecycle, "active")
 
-        authority = read_current_executive_epoch_authority(
-            self.store, cas=self.cas, mission_id="mission.1"
-        )
         removed = prepare_capture_scope_annotation(
-            self.store,
-            cas=self.cas,
             authority=authority,
             annotation_id=active.annotation_id,
             capture_id=capture.capture_id,
@@ -543,10 +604,11 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             )
 
     def test_derived_evidence_uses_two_exact_interpreted_inputs_without_capture(self) -> None:
+        authority = self._open_direct_epoch()
         capture = prepare_raw_capture(
             self.store,
             mission_id="mission.1",
-            executive_epoch_id=self.authority.executive_epoch_id,
+            executive_epoch_id=authority.executive_epoch_id,
             capture_kind="output",
             observation_id="native-output-observation.synthesis-inputs",
             assignment_id="native-assignment.synthesis-inputs",
@@ -579,12 +641,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
 
         inputs = []
         for ordinal, evidence_id in enumerate(("evidence.synthesis.a", "evidence.synthesis.b")):
-            authority = read_current_executive_epoch_authority(
-                self.store, cas=self.cas, mission_id="mission.1"
-            )
             prepared = prepare_evidence_meaning(
-                self.store,
-                cas=self.cas,
                 authority=authority,
                 evidence_id=evidence_id,
                 statement=f"Interpreted premise {ordinal}.",
@@ -611,16 +668,11 @@ class MissionNativeEvidenceTests(unittest.TestCase):
                 )
             )
 
-        authority = read_current_executive_epoch_authority(
-            self.store, cas=self.cas, mission_id="mission.1"
-        )
         dependencies = {
             f"evidence:{item.identity}": (item.revision, item.payload_sha256)
             for item in inputs
         }
         derived = prepare_evidence_meaning(
-            self.store,
-            cas=self.cas,
             authority=authority,
             evidence_id="evidence.synthesis.derived",
             statement="Premise A composes with compatibility condition B.",
@@ -658,12 +710,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             )
 
         before_noop = int(self.store.read_metadata()["current_project_commit"])
-        authority = read_current_executive_epoch_authority(
-            self.store, cas=self.cas, mission_id="mission.1"
-        )
         no_op = prepare_evidence_meaning(
-            self.store,
-            cas=self.cas,
             authority=authority,
             evidence_id=derived.evidence_id,
             statement="Premise A composes with compatibility condition B.",
@@ -697,8 +744,6 @@ class MissionNativeEvidenceTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "at least two distinct"):
             prepare_evidence_meaning(
-                self.store,
-                cas=self.cas,
                 authority=authority,
                 evidence_id="evidence.synthesis.invalid",
                 statement="One premise cannot establish a synthesis.",

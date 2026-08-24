@@ -236,10 +236,12 @@ successful canonical transaction may change mathematical truth.
 - record a Strategy decision and concise Continuation Checkpoint; and
 - reconstruct the current frontier for a fresh successor.
 
-The active RH runtime contract contains only the project identity, research
-objective, and operational polling settings. Model/provider selection is Host launch
-configuration, and the semantic operation projection comes from the owner;
-neither is copied into the runtime contract as an attestation schema.
+The active Mission revision owns the research objective, proof standard,
+non-goals, closeout conditions, model/provider selection, selected capabilities,
+and network/filesystem policy. The Host fixes only the RH project bridge identity
+and polling cadence as transport facts and checks Mission policy compatibility
+before launch. The semantic operation projection comes from the owner. None is
+copied into a parallel runtime contract or attestation schema.
 The runtime does not assign token, elapsed-time, epoch-count, native-worker-
 count, Session/Attempt, compute-time, output-size, Context-size, objective-
 length, tool-count, owner-operation, or App Server request ceilings to an

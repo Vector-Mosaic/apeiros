@@ -1064,8 +1064,9 @@ semantic-review manifest, model-attestation inventory, exact descendant
 projection checks, completed-epoch receipts, and release-transition recovery
 graph.
 
-The active runtime contract contains only the project identity, objective, and
-operational polling setting. An explicitly started Host process may continue
+The active Mission revision owns the purpose and execution policy; fixed Host
+code owns only the RH project bridge identity and polling cadence as transport
+facts. An explicitly started Host process may continue
 through checkpointed successor epochs and whatever native worker portfolio is
 useful without a repository research ceiling. Local shell/code computation and
 provider-hosted web search are available in the private Goal workspace; the
@@ -1078,7 +1079,7 @@ the Host. Current source configures the service disabled with `Restart=no` and
 requires an explicit operator start; current remote state remains unknown until
 fresh inactive readback.
 
-The current lean implementation is materially narrower than this target. Its
+The predecessor lean implementation is materially narrower than this target. Its
 whole `MissionBundle` and bundle digest still act as aggregate transition
 authority; Branch and Strategy revise together; native Context is projected
 through Evidence and formal Context remains Session-bound; Candidate creation

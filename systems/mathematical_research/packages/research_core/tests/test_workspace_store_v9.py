@@ -40,6 +40,11 @@ from research_core.workspace_store import (  # noqa: E402
     _ROOT4_AUXILIARY_SPECS,
     _ROOT5_EXECUTION_CONTRACT,
     _load_current_mission_bundle_snapshot,
+    _prepare_auxiliary_write,
+    _prepare_continuation_checkpoint_auxiliary,
+    _prepare_executive_epoch_event_auxiliary,
+    _read_continuation_checkpoint_from_connection,
+    _read_executive_epoch_events_from_connection,
     _row_digest,
     _verify_historical_schema8_snapshot,
     _workspace_root_digest_for_connection,
@@ -60,6 +65,8 @@ _LEGACY_MIGRATION_DIGESTS = {
 
 _SUCCESSOR_TABLES = frozenset(
     {
+        "executive_epoch_event",
+        "continuation_checkpoint",
         "raw_capture",
         "raw_capture_artifact",
         "evidence_capture_source",
@@ -139,7 +146,23 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
             str(row[2]) for row in connection.execute(f"PRAGMA index_info({index})")
         )
 
-    def test_schema9_adds_only_the_five_factual_tables_and_exact_fks(self) -> None:
+    @staticmethod
+    def _insert_prepared_auxiliary(
+        connection: sqlite3.Connection,
+        prepared: object,
+    ) -> None:
+        spec = _AUXILIARY_SPECS[prepared.table]
+        columns = spec.columns + (("row_digest",) if spec.stored_row_digest else ())
+        values = tuple(prepared.values[column] for column in spec.columns) + (
+            ((prepared.row_digest,) if spec.stored_row_digest else ())
+        )
+        connection.execute(
+            f"INSERT INTO {prepared.table.value}({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            values,
+        )
+
+    def test_schema9_adds_only_the_seven_factual_tables_and_exact_fks(self) -> None:
         schema8 = self._apply_through(8)
         self.addCleanup(schema8.close)
         schema9 = self._apply_through(9)
@@ -150,6 +173,31 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
         self.assertEqual(self._tables(schema9) - self._tables(schema8), _SUCCESSOR_TABLES)
 
         expected_columns = {
+            "executive_epoch_event": (
+                "executive_epoch_id",
+                "event_ordinal",
+                "mission_id",
+                "project_commit_no",
+                "event_kind",
+                "event_json",
+                "event_digest",
+                "predecessor_event_ordinal",
+                "predecessor_event_digest",
+                "created_actor",
+                "created_at",
+                "row_digest",
+            ),
+            "continuation_checkpoint": (
+                "checkpoint_id",
+                "mission_id",
+                "executive_epoch_id",
+                "project_commit_no",
+                "document_json",
+                "payload_digest",
+                "created_actor",
+                "created_at",
+                "row_digest",
+            ),
             "raw_capture": (
                 "capture_id",
                 "project_id",
@@ -207,6 +255,22 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
                 )
 
         expected_fks = {
+            "executive_epoch_event": frozenset(
+                {
+                    (
+                        "executive_epoch_event",
+                        (
+                            ("executive_epoch_id", "executive_epoch_id"),
+                            ("predecessor_event_ordinal", "event_ordinal"),
+                            ("predecessor_event_digest", "event_digest"),
+                        ),
+                    ),
+                    ("project_commit", (("project_commit_no", "commit_no"),)),
+                }
+            ),
+            "continuation_checkpoint": frozenset(
+                {("project_commit", (("project_commit_no", "commit_no"),))}
+            ),
             "raw_capture": frozenset(
                 {("workspace_metadata", (("project_id", "project_id"),))}
             ),
@@ -259,6 +323,22 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
             with self.subTest(table=table):
                 self.assertEqual(self._foreign_key_groups(schema9, table), foreign_keys)
 
+        self.assertEqual(
+            self._index_columns(schema9, "executive_epoch_event_mission_order"),
+            ("mission_id", "executive_epoch_id", "event_ordinal"),
+        )
+        self.assertEqual(
+            self._index_columns(schema9, "executive_epoch_event_one_bound"),
+            ("executive_epoch_id",),
+        )
+        self.assertEqual(
+            self._index_columns(schema9, "executive_epoch_event_one_terminal"),
+            ("executive_epoch_id",),
+        )
+        self.assertEqual(
+            self._index_columns(schema9, "continuation_checkpoint_mission"),
+            ("mission_id", "checkpoint_id"),
+        )
         self.assertEqual(
             self._index_columns(schema9, "raw_capture_mission_epoch_order"),
             ("mission_id", "executive_epoch_id", "created_at", "capture_id"),
@@ -329,6 +409,8 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
         self.assertEqual(
             successor_specs,
             {
+                AuxiliaryTable.EXECUTIVE_EPOCH_EVENT,
+                AuxiliaryTable.CONTINUATION_CHECKPOINT,
                 AuxiliaryTable.RAW_CAPTURE,
                 AuxiliaryTable.RAW_CAPTURE_ARTIFACT,
                 AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE,
@@ -353,7 +435,7 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
         self.assertEqual(_ROOT5_EXECUTION_CONTRACT, "mission_independent_owners.v1")
         self.assertEqual(
             root5_before_snapshot,
-            "cf9d72921ac3800ba9c3aa159705ffd00f93eadae03e8e556cff091691ba6179",
+            "3bdf2161d7705e64cb5ee0d051b858642296bda027790bca2bcd1835a5cefa46",
         )
         root4_before_snapshot = root(4)
         schema9.execute(
@@ -438,6 +520,390 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
             ("capture-annotation.1", annotation_values["payload_digest"]),
         )
         self.assertNotEqual(root(5), current)
+
+    def test_lifecycle_rows_prepare_read_constrain_and_detect_tamper(self) -> None:
+        schema9 = self._apply_through(9)
+        self.addCleanup(schema9.close)
+        schema9.execute("PRAGMA foreign_keys = ON")
+        schema9.execute(
+            "INSERT INTO workspace_metadata("
+            "singleton, project_id, application_version, schema_version, "
+            "root_identity, lifecycle, canonical_authority_json, "
+            "canonical_authority_digest, current_writer_epoch, "
+            "current_project_commit, current_root_digest, "
+            "transition_head_digest, created_at, updated_at, operating_mode, "
+            "root_digest_version"
+            ") VALUES (1, 'project.rh', ?, 9, ?, 'offline', '{}', ?, NULL, "
+            "7, ?, NULL, ?, ?, 'mission_runtime', 5)",
+            (
+                APPLICATION_VERSION,
+                "f" * 64,
+                "a" * 64,
+                "0" * 64,
+                "2026-08-23T00:00:00Z",
+                "2026-08-23T00:00:00Z",
+            ),
+        )
+        schema9.execute(
+            "INSERT INTO project_commit("
+            "commit_no, project_id, root_digest, canonical_authority_digest, "
+            "transition_head_digest, command_id, created_by, created_at"
+            ") VALUES (7, 'project.rh', ?, ?, NULL, ?, ?, ?)",
+            (
+                "0" * 64,
+                "a" * 64,
+                "lifecycle.fixture.commit",
+                "test.schema9-root5",
+                "2026-08-23T00:00:00Z",
+            ),
+        )
+        root5_before = _workspace_root_digest_for_connection(
+            schema9,
+            project_id="project.rh",
+            canonical_authority_digest="a" * 64,
+            root_digest_version=5,
+            operating_mode="mission_runtime",
+        )
+        root4_before = _workspace_root_digest_for_connection(
+            schema9,
+            project_id="project.rh",
+            canonical_authority_digest="a" * 64,
+            root_digest_version=4,
+            operating_mode="mission_runtime",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = WorkspacePaths.from_root(Path(temporary) / "workspace")
+
+            def prepare(write: object, created_at: str):
+                return _prepare_auxiliary_write(
+                    write,
+                    paths=paths,
+                    created_at=created_at,
+                    project_commit_no=7,
+                )
+
+            mission_id = "mission.example.rh.fixture6"
+
+            def event_document(
+                event_kind: str,
+                executive_epoch_id: str,
+                *,
+                checkpoint_ref: dict[str, str] | None = None,
+            ) -> dict[str, object]:
+                common: dict[str, object] = {
+                    "schema_version": 1,
+                    "kind": event_kind,
+                    "executive_epoch_id": executive_epoch_id,
+                    "mission_id": mission_id,
+                }
+                specific: dict[str, object]
+                if event_kind == "authorized":
+                    specific = {
+                        "mission_root": {
+                            "kind": "mission",
+                            "identity": mission_id,
+                            "revision": 1,
+                            "payload_sha256": "b" * 64,
+                        },
+                        "predecessor_checkpoint": None,
+                    }
+                elif event_kind == "bound":
+                    specific = {
+                        "goal_thread_id": "goal-thread:physical-v9",
+                        "workspace_root": str(paths.root),
+                    }
+                elif event_kind == "checkpointed":
+                    specific = {
+                        "checkpoint_ref": checkpoint_ref
+                        or {
+                            "checkpoint_id": "checkpoint.placeholder",
+                            "payload_sha256": "c" * 64,
+                        }
+                    }
+                else:
+                    specific = {
+                        "reconciliation": {
+                            "stage": "goal_runtime",
+                            "failure_reason": "goal ended without a checkpoint",
+                        }
+                    }
+                return {**common, **specific}
+
+            checkpoint_document = {
+                "frontier": {"strategy_id": "strategy.theta.1"}
+            }
+            checkpoint_ref = {
+                "checkpoint_id": "checkpoint.direct.1",
+                "payload_sha256": hashlib.sha256(
+                    canonical_json_bytes(checkpoint_document)
+                ).hexdigest(),
+            }
+
+            authorized = prepare(
+                _prepare_executive_epoch_event_auxiliary(
+                    executive_epoch_id="epoch.direct.1",
+                    event_ordinal=1,
+                    mission_id=mission_id,
+                    event_kind="authorized",
+                    event=event_document("authorized", "epoch.direct.1"),
+                    predecessor_event_ordinal=None,
+                    predecessor_event_digest=None,
+                    created_actor="executive.owner",
+                ),
+                "2026-08-23T00:00:00Z",
+            )
+            self._insert_prepared_auxiliary(schema9, authorized)
+            self.assertEqual(authorized.values["project_commit_no"], 7)
+            root5_after_event = _workspace_root_digest_for_connection(
+                schema9,
+                project_id="project.rh",
+                canonical_authority_digest="a" * 64,
+                root_digest_version=5,
+                operating_mode="mission_runtime",
+            )
+            self.assertNotEqual(root5_after_event, root5_before)
+            self.assertEqual(
+                _workspace_root_digest_for_connection(
+                    schema9,
+                    project_id="project.rh",
+                    canonical_authority_digest="a" * 64,
+                    root_digest_version=4,
+                    operating_mode="mission_runtime",
+                ),
+                root4_before,
+            )
+            bound = prepare(
+                _prepare_executive_epoch_event_auxiliary(
+                    executive_epoch_id="epoch.direct.1",
+                    event_ordinal=2,
+                    mission_id=mission_id,
+                    event_kind="bound",
+                    event=event_document("bound", "epoch.direct.1"),
+                    predecessor_event_ordinal=1,
+                    predecessor_event_digest=authorized.values["event_digest"],
+                    created_actor="executive.owner",
+                ),
+                "2026-08-23T00:00:01Z",
+            )
+            self._insert_prepared_auxiliary(schema9, bound)
+
+            duplicate_bound = prepare(
+                _prepare_executive_epoch_event_auxiliary(
+                    executive_epoch_id="epoch.direct.1",
+                    event_ordinal=3,
+                    mission_id=mission_id,
+                    event_kind="bound",
+                    event=event_document("bound", "epoch.direct.1"),
+                    predecessor_event_ordinal=2,
+                    predecessor_event_digest=bound.values["event_digest"],
+                    created_actor="executive.owner",
+                ),
+                "2026-08-23T00:00:02Z",
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                self._insert_prepared_auxiliary(schema9, duplicate_bound)
+
+            checkpointed = prepare(
+                _prepare_executive_epoch_event_auxiliary(
+                    executive_epoch_id="epoch.direct.1",
+                    event_ordinal=3,
+                    mission_id=mission_id,
+                    event_kind="checkpointed",
+                    event=event_document(
+                        "checkpointed",
+                        "epoch.direct.1",
+                        checkpoint_ref=checkpoint_ref,
+                    ),
+                    predecessor_event_ordinal=2,
+                    predecessor_event_digest=bound.values["event_digest"],
+                    created_actor="executive.owner",
+                ),
+                "2026-08-23T00:00:03Z",
+            )
+            self._insert_prepared_auxiliary(schema9, checkpointed)
+
+            duplicate_terminal = prepare(
+                _prepare_executive_epoch_event_auxiliary(
+                    executive_epoch_id="epoch.direct.1",
+                    event_ordinal=4,
+                    mission_id=mission_id,
+                    event_kind="failed_before_checkpoint",
+                    event=event_document(
+                        "failed_before_checkpoint", "epoch.direct.1"
+                    ),
+                    predecessor_event_ordinal=3,
+                    predecessor_event_digest=checkpointed.values["event_digest"],
+                    created_actor="executive.owner",
+                ),
+                "2026-08-23T00:00:04Z",
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                self._insert_prepared_auxiliary(schema9, duplicate_terminal)
+
+            checkpoint = prepare(
+                _prepare_continuation_checkpoint_auxiliary(
+                    checkpoint_id="checkpoint.direct.1",
+                    mission_id=mission_id,
+                    executive_epoch_id="epoch.direct.1",
+                    document=checkpoint_document,
+                    created_actor="executive.owner",
+                ),
+                "2026-08-23T00:00:03Z",
+            )
+            self._insert_prepared_auxiliary(schema9, checkpoint)
+            self.assertEqual(checkpoint.values["project_commit_no"], 7)
+            root5_after_checkpoint = _workspace_root_digest_for_connection(
+                schema9,
+                project_id="project.rh",
+                canonical_authority_digest="a" * 64,
+                root_digest_version=5,
+                operating_mode="mission_runtime",
+            )
+            self.assertNotEqual(root5_after_checkpoint, root5_after_event)
+            self.assertEqual(
+                _workspace_root_digest_for_connection(
+                    schema9,
+                    project_id="project.rh",
+                    canonical_authority_digest="a" * 64,
+                    root_digest_version=4,
+                    operating_mode="mission_runtime",
+                ),
+                root4_before,
+            )
+            duplicate_checkpoint = prepare(
+                _prepare_continuation_checkpoint_auxiliary(
+                    checkpoint_id="checkpoint.direct.duplicate",
+                    mission_id=mission_id,
+                    executive_epoch_id="epoch.direct.1",
+                    document={"frontier": {"strategy_id": "strategy.theta.2"}},
+                    created_actor="executive.owner",
+                ),
+                "2026-08-23T00:00:05Z",
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                self._insert_prepared_auxiliary(schema9, duplicate_checkpoint)
+
+            events = _read_executive_epoch_events_from_connection(
+                schema9,
+                executive_epoch_id="epoch.direct.1",
+                mission_id=mission_id,
+            )
+            self.assertEqual(
+                tuple(item["event_kind"] for item in events),
+                ("authorized", "bound", "checkpointed"),
+            )
+            self.assertEqual(
+                events[0]["event"],
+                event_document("authorized", "epoch.direct.1"),
+            )
+            self.assertEqual(events[0]["project_commit_no"], 7)
+            self.assertEqual(events[2]["predecessor_event_digest"], events[1]["event_digest"])
+            by_id = _read_continuation_checkpoint_from_connection(
+                schema9,
+                checkpoint_id="checkpoint.direct.1",
+                mission_id=mission_id,
+            )
+            by_epoch = _read_continuation_checkpoint_from_connection(
+                schema9,
+                executive_epoch_id="epoch.direct.1",
+            )
+            self.assertEqual(by_id, by_epoch)
+            assert by_id is not None
+            self.assertEqual(
+                by_id["document"],
+                {"frontier": {"strategy_id": "strategy.theta.1"}},
+            )
+            self.assertEqual(by_id["project_commit_no"], 7)
+
+            def insert_event_chain(
+                executive_epoch_id: str,
+                event_kinds: tuple[str, ...],
+            ) -> None:
+                predecessor_digest = None
+                for ordinal, event_kind in enumerate(event_kinds, start=1):
+                    item = prepare(
+                        _prepare_executive_epoch_event_auxiliary(
+                            executive_epoch_id=executive_epoch_id,
+                            event_ordinal=ordinal,
+                            mission_id=mission_id,
+                            event_kind=event_kind,
+                            event=event_document(event_kind, executive_epoch_id),
+                            predecessor_event_ordinal=(
+                                None if ordinal == 1 else ordinal - 1
+                            ),
+                            predecessor_event_digest=predecessor_digest,
+                            created_actor="executive.owner",
+                        ),
+                        f"2026-08-23T00:01:{ordinal:02d}Z",
+                    )
+                    self._insert_prepared_auxiliary(schema9, item)
+                    predecessor_digest = item.values["event_digest"]
+
+            legal_prefixes = (
+                ("authorized",),
+                ("authorized", "bound"),
+                ("authorized", "failed_before_checkpoint"),
+                ("authorized", "bound", "checkpointed"),
+                ("authorized", "bound", "failed_before_checkpoint"),
+            )
+            for index, event_kinds in enumerate(legal_prefixes, start=1):
+                epoch_id = f"epoch.legal.{index}"
+                insert_event_chain(epoch_id, event_kinds)
+                self.assertEqual(
+                    tuple(
+                        item["event_kind"]
+                        for item in _read_executive_epoch_events_from_connection(
+                            schema9,
+                            executive_epoch_id=epoch_id,
+                        )
+                    ),
+                    event_kinds,
+                )
+
+            illegal_prefixes = (
+                ("bound",),
+                ("authorized", "authorized"),
+                ("authorized", "checkpointed"),
+                ("authorized", "failed_before_checkpoint", "bound"),
+                ("authorized", "bound", "authorized"),
+                ("authorized", "bound", "checkpointed", "authorized"),
+            )
+            for index, event_kinds in enumerate(illegal_prefixes, start=1):
+                epoch_id = f"epoch.illegal.{index}"
+                insert_event_chain(epoch_id, event_kinds)
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "legal factual lifecycle prefix",
+                ):
+                    _read_executive_epoch_events_from_connection(
+                        schema9,
+                        executive_epoch_id=epoch_id,
+                    )
+
+            schema9.execute(
+                "UPDATE executive_epoch_event SET event_json = '{}' "
+                "WHERE executive_epoch_id = 'epoch.direct.1' AND event_ordinal = 2"
+            )
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "strict JSON or has invalid universal facts",
+            ):
+                _read_executive_epoch_events_from_connection(
+                    schema9,
+                    executive_epoch_id="epoch.direct.1",
+                )
+            schema9.execute(
+                "UPDATE continuation_checkpoint SET document_json = '{}' "
+                "WHERE checkpoint_id = 'checkpoint.direct.1'"
+            )
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "checkpoint payload or row digest",
+            ):
+                _read_continuation_checkpoint_from_connection(
+                    schema9,
+                    checkpoint_id="checkpoint.direct.1",
+                )
 
     def test_historical_schema8_and_snapshot_bytes_remain_validated(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

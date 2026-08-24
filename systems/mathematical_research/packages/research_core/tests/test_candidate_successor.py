@@ -5,7 +5,6 @@ import hashlib
 import json
 import sys
 import unittest
-from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -31,33 +30,86 @@ from research_core.candidate_contract import (  # noqa: E402
     validate_candidate_revision_v2,
 )
 from research_core.json_support import canonical_json_bytes  # noqa: E402
+from research_core.mission_executive import (  # noqa: E402
+    DirectExecutiveEpochAuthority,
+    OwnerRevisionRef,
+    prepare_direct_executive_epoch_authorized_event,
+    prepare_direct_executive_epoch_bound_event,
+    reissue_direct_executive_epoch_authority,
+)
 from research_core.research_model import deep_thaw  # noqa: E402
 
 
-@dataclass(frozen=True)
-class _AuthorityEntry:
-    evidence_id: str = "evidence.executive-epoch.1"
-    evidence_revision: int = 1
-    evidence_payload_digest: str = "b" * 64
-    canonical_authority_digest: str = "c" * 64
+def _active_epoch_readbacks(
+    *, epoch_id: str = "epoch.candidate.1"
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    authorized = prepare_direct_executive_epoch_authorized_event(
+        executive_epoch_id=epoch_id,
+        mission_root=OwnerRevisionRef("mission", "mission.1", 1, "1" * 64),
+        predecessor_checkpoint=None,
+    )
+    bound = prepare_direct_executive_epoch_bound_event(
+        executive_epoch_id=epoch_id,
+        mission_id="mission.1",
+        goal_thread_id=f"thread:{epoch_id}",
+        workspace_root="C:/work/rh",
+    )
+
+    def readback(event, ordinal: int, predecessor) -> dict[str, Any]:
+        return {
+            "executive_epoch_id": event.executive_epoch_id,
+            "event_ordinal": ordinal,
+            "mission_id": event.mission_id,
+            "project_commit_no": ordinal,
+            "event_kind": event.event_kind,
+            "event": deep_thaw(event.document),
+            "event_digest": event.digest_sha256,
+            "predecessor_event_ordinal": None if predecessor is None else 1,
+            "predecessor_event_digest": (
+                None if predecessor is None else predecessor.digest_sha256
+            ),
+            "created_actor": "coordinating-codex",
+            "created_at": f"2026-08-23T12:00:0{ordinal}Z",
+            "row_digest": str(ordinal) * 64,
+        }
+
+    return (
+        readback(authorized, 1, None),
+        readback(bound, 2, authorized),
+    )
 
 
-class _Authority:
-    def __init__(self, *, epoch_id: str = "epoch.candidate.1") -> None:
-        self.mission_id = "mission.1"
-        self.executive_epoch_id = epoch_id
-        self.authority_sha256 = "a" * 64
-        self.entry = _AuthorityEntry()
-        self.verify_count = 0
-
-    def verify_issued(self) -> None:
-        self.verify_count += 1
+def _authority(
+    *, epoch_id: str = "epoch.candidate.1"
+) -> DirectExecutiveEpochAuthority:
+    return reissue_direct_executive_epoch_authority(
+        event_readbacks=_active_epoch_readbacks(epoch_id=epoch_id),
+        project_id="project.rh",
+        root_identity="root.rh",
+        canonical_authority_digest="c" * 64,
+    )
 
 
 class _CandidateStoreFake:
     def __init__(self) -> None:
         self.commit_calls: list[dict[str, Any]] = []
         self.rows: dict[str, list[dict[str, Any]]] = {}
+        self.active_event_readbacks = _active_epoch_readbacks()
+
+    def read_active_executive_epoch(
+        self,
+        mission_id: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        if mission_id != "mission.1":
+            return None
+        return copy.deepcopy(self.active_event_readbacks)
+
+    def read_metadata(self) -> dict[str, Any]:
+        return {
+            "project_id": "project.rh",
+            "root_identity": "root.rh",
+            "canonical_authority_digest": "c" * 64,
+        }
 
     def commit_candidate_revision(self, **kwargs: Any) -> Any:
         self.commit_calls.append(kwargs)
@@ -95,7 +147,7 @@ def _persisted(
 
 
 def _base_candidate(
-    authority: _Authority,
+    authority: DirectExecutiveEpochAuthority,
     **overrides: Any,
 ) -> CandidateRevisionV2:
     values: dict[str, Any] = {
@@ -146,7 +198,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
         ]
         self.assertEqual(registered, ["contracts/schemas/candidate_revision.v2.schema.json"])
 
-        candidate = _base_candidate(_Authority())
+        candidate = _base_candidate(_authority())
         self.assertTrue(
             validate_candidate_revision_v2(
                 candidate.document,
@@ -175,7 +227,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
         self.assertNotIn("formal_provenance", candidate.document)
 
     def test_reference_order_and_new_epoch_do_not_create_meaning(self) -> None:
-        first_authority = _Authority(epoch_id="epoch.candidate.1")
+        first_authority = _authority(epoch_id="epoch.candidate.1")
         evidence_ref = {
             "kind": "evidence",
             "id": "evidence.transfer.1",
@@ -223,7 +275,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
         self.assertEqual(first.digest_sha256, reordered.digest_sha256)
 
         persisted = _persisted(first)
-        successor_epoch = _Authority(epoch_id="epoch.candidate.2")
+        successor_epoch = _authority(epoch_id="epoch.candidate.2")
         same = _base_candidate(
             successor_epoch,
             predecessor=persisted,
@@ -247,7 +299,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
     def test_same_identity_rejects_core_change_and_new_identity_requires_link(
         self,
     ) -> None:
-        authority = _Authority()
+        authority = _authority()
         first = _base_candidate(authority)
         persisted = _persisted(first)
         changes = {
@@ -305,7 +357,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
     def test_branch_citations_are_zero_or_many_and_formal_provenance_is_selected(
         self,
     ) -> None:
-        authority = _Authority()
+        authority = _authority()
         branch_refs = (
             {
                 "kind": "branch",
@@ -348,7 +400,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
         self.assertNotIn("executive_epoch_id", formal.document["provenance"])
 
     def test_commit_forwards_exact_a1_requirement_and_read_reissues_v2(self) -> None:
-        authority = _Authority()
+        authority = _authority()
         store = _CandidateStoreFake()
         ordinary = _base_candidate(authority)
         commit_candidate_revision(
@@ -362,13 +414,13 @@ class CandidateSuccessorContractTests(unittest.TestCase):
         self.assertIsNone(ordinary_call["a1_requirement"])
         self.assertEqual(
             ordinary_call["expected_canonical_authority_digest"],
-            authority.entry.canonical_authority_digest,
+            authority.canonical_authority_digest,
         )
         self.assertEqual(ordinary_call["mission_id"], authority.mission_id)
         self.assertEqual(
-            ordinary_call["dependency_heads"]["evidence:evidence.executive-epoch.1"],
-            (1, "b" * 64),
+            ordinary_call["executive_epoch_id"], authority.executive_epoch_id
         )
+        self.assertEqual(ordinary_call["dependency_heads"], {})
 
         purported_complete = prepare_candidate_revision(
             authority=authority,
@@ -448,6 +500,34 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             canonical_json_bytes(ordinary.document),
         )
         self.assertTrue(readback.is_current_head)
+
+    def test_commit_rejects_forged_native_epoch_provenance_before_store_write(
+        self,
+    ) -> None:
+        authority = _authority()
+        store = _CandidateStoreFake()
+        forged = _base_candidate(
+            authority,
+            candidate_id="candidate.forged-provenance.1",
+            provenance={
+                "kind": "native_executive_epoch",
+                "executive_epoch_id": authority.executive_epoch_id,
+                "executive_epoch_authority_sha256": "f" * 64,
+            },
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "native provenance differs from the active Store epoch binding",
+        ):
+            commit_candidate_revision(
+                store,
+                authority=authority,
+                record=forged,
+                lease="lease.1",
+                actor="coordinating-codex",
+            )
+        self.assertEqual(store.commit_calls, [])
 
 
 if __name__ == "__main__":

@@ -14,6 +14,14 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
+from research_core.mission_executive import (  # noqa: E402
+    DirectExecutiveEpochAuthority,
+    OwnerRevisionRef,
+    prepare_direct_executive_epoch_authorized_event,
+    prepare_direct_executive_epoch_bound_event,
+    reissue_direct_executive_epoch_authority,
+)
+from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.mission_frontier import (  # noqa: E402
     FRONTIER_SCHEMA_VERSION,
     StrategyRevision,
@@ -29,15 +37,72 @@ from research_core.mission_frontier import (  # noqa: E402
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
-from research_core.workspace_store import WorkspaceStore  # noqa: E402
+from research_core.workspace_store import (  # noqa: E402
+    IdentityKind,
+    TypedWorkspaceId,
+    WorkspaceStore,
+)
+from research_core_test_support import mission_runtime_bootstrap_document  # noqa: E402
 
 
-AUTHORITY_DIGEST = "f" * 64
 REPO_ROOT = Path(__file__).resolve().parents[5]
 
 
 def _digest(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def _authority(
+    *,
+    epoch_id: str = "epoch.frontier.1",
+    mission_id: str = "mission.rh",
+    mission_revision: int = 1,
+    mission_digest: str = "1" * 64,
+    project_id: str = "project.rh",
+    root_identity: str = "root.rh",
+    canonical_authority_digest: str = "f" * 64,
+) -> DirectExecutiveEpochAuthority:
+    authorized = prepare_direct_executive_epoch_authorized_event(
+        executive_epoch_id=epoch_id,
+        mission_root=OwnerRevisionRef(
+            "mission", mission_id, mission_revision, mission_digest
+        ),
+        predecessor_checkpoint=None,
+    )
+    bound = prepare_direct_executive_epoch_bound_event(
+        executive_epoch_id=epoch_id,
+        mission_id=mission_id,
+        goal_thread_id=f"thread:{epoch_id}",
+        workspace_root="C:/work/rh",
+    )
+
+    def readback(event, ordinal: int, predecessor) -> Mapping[str, Any]:
+        return {
+            "executive_epoch_id": event.executive_epoch_id,
+            "event_ordinal": ordinal,
+            "mission_id": event.mission_id,
+            "project_commit_no": ordinal,
+            "event_kind": event.event_kind,
+            "event": deep_thaw(event.document),
+            "event_digest": event.digest_sha256,
+            "predecessor_event_ordinal": None if predecessor is None else 1,
+            "predecessor_event_digest": (
+                None if predecessor is None else predecessor.digest_sha256
+            ),
+            "created_actor": "coordinating-codex",
+            "created_at": f"2026-08-23T12:00:0{ordinal}Z",
+            "row_digest": str(ordinal) * 64,
+        }
+
+    return reissue_direct_executive_epoch_authority(
+        event_readbacks=(
+            readback(authorized, 1, None),
+            readback(bound, 2, authorized),
+        ),
+        project_id=project_id,
+        root_identity=root_identity,
+        canonical_authority_digest=canonical_authority_digest,
+    )
 
 
 def _ref(
@@ -164,6 +229,7 @@ class FakeFrontierStore:
     def commit_branch_revision(
         self,
         *,
+        executive_epoch_id: str,
         mission_id: str,
         branch_id: str,
         payload: Mapping[str, Any],
@@ -176,6 +242,8 @@ class FakeFrontierStore:
         expected_canonical_authority_digest: str,
     ) -> Mapping[str, Any]:
         del lease, command_id, expected_canonical_authority_digest
+        if executive_epoch_id != "epoch.frontier.1":
+            raise ValueError("wrong Executive Epoch")
         self.last_branch_dependencies = dependency_heads
         history = self.branches.setdefault((mission_id, branch_id), [])
         return self._commit(
@@ -207,6 +275,7 @@ class FakeFrontierStore:
     def commit_strategy_revision(
         self,
         *,
+        executive_epoch_id: str,
         mission_id: str,
         strategy_id: str,
         payload: Mapping[str, Any],
@@ -219,6 +288,8 @@ class FakeFrontierStore:
         expected_canonical_authority_digest: str,
     ) -> Mapping[str, Any]:
         del lease, command_id, expected_canonical_authority_digest
+        if executive_epoch_id != "epoch.frontier.1":
+            raise ValueError("wrong Executive Epoch")
         self.last_strategy_dependencies = dependency_heads
         history = self.strategies[(mission_id, strategy_id)]
         return self._commit(
@@ -253,6 +324,7 @@ class MissionFrontierTests(unittest.TestCase):
     def setUp(self) -> None:
         self.store = FakeFrontierStore()
         self.store.seed_strategy(_neutral_strategy_payload())
+        self.authority = _authority()
 
     def _branch(
         self,
@@ -315,10 +387,10 @@ class MissionFrontierTests(unittest.TestCase):
         )
         commit_branch_revision(
             self.store,
+            authority=self.authority,
             prepared=prepared,
             lease=object(),
             actor="executive",
-            expected_canonical_authority_digest=AUTHORITY_DIGEST,
         )
         return read_branch_revision(
             self.store,
@@ -361,10 +433,10 @@ class MissionFrontierTests(unittest.TestCase):
         )
         outcome = commit_branch_revision(
             self.store,
+            authority=self.authority,
             prepared=prepared,
             lease=object(),
             actor="executive",
-            expected_canonical_authority_digest=AUTHORITY_DIGEST,
         )
         self.assertEqual(outcome, {"status": "no_op", "revision": 1})
         self.assertEqual(len(self.store.branches[("mission.rh", "branch.theta")]), 1)
@@ -492,10 +564,10 @@ class MissionFrontierTests(unittest.TestCase):
         )
         outcome = commit_strategy_revision(
             self.store,
+            authority=self.authority,
             prepared=prepared,
             lease=object(),
             actor="executive",
-            expected_canonical_authority_digest=AUTHORITY_DIGEST,
         )
         self.assertEqual(outcome, {"status": "committed", "revision": 2})
         current = read_mission_strategy_head(self.store, mission_id="mission.rh")
@@ -600,10 +672,10 @@ class MissionFrontierTests(unittest.TestCase):
         first = prepare_strategy_revision(self.store, **kwargs)
         commit_strategy_revision(
             self.store,
+            authority=self.authority,
             prepared=first,
             lease=object(),
             actor="executive",
-            expected_canonical_authority_digest=AUTHORITY_DIGEST,
         )
         self.assertEqual(
             (self.store.last_strategy_dependencies or {})[
@@ -638,10 +710,10 @@ class MissionFrontierTests(unittest.TestCase):
         self.assertEqual(first.record.payload_sha256, second.record.payload_sha256)
         outcome = commit_strategy_revision(
             self.store,
+            authority=self.authority,
             prepared=second,
             lease=object(),
             actor="executive",
-            expected_canonical_authority_digest=AUTHORITY_DIGEST,
         )
         self.assertEqual(outcome, {"status": "no_op", "revision": 2})
 
@@ -718,10 +790,10 @@ class MissionFrontierTests(unittest.TestCase):
         )
         commit_strategy_revision(
             self.store,
+            authority=self.authority,
             prepared=prepared,
             lease=object(),
             actor="executive",
-            expected_canonical_authority_digest=AUTHORITY_DIGEST,
         )
         strategy = read_mission_strategy_head(self.store, mission_id="mission.rh")
         synthesis_hooks = (
@@ -796,13 +868,90 @@ class MissionFrontierTests(unittest.TestCase):
                 expected_root_digest=str(metadata["current_root_digest"]),
                 expected_canonical_authority_digest=authority_digest,
             )
-            initial_strategy = _neutral_strategy_payload()
+            bootstrap_document = mission_runtime_bootstrap_document()
+            bootstrap_document["contexts"] = []
+            bootstrap_document["sessions"] = []
+            bootstrap_document["reservations"] = []
+            bootstrap = validate_mission_bundle(bootstrap_document)
+            self.assertTrue(bootstrap.ok, bootstrap.failure)
+            assert bootstrap.value is not None
+            metadata = store.read_metadata()
+            store.persist_mission_runtime_bundle(
+                bootstrap.value,
+                lease=lease,
+                command_id="frontier.bootstrap",
+                actor="frontier-domain-test",
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=authority_digest,
+            )
+            mission_head = store.get_head(
+                TypedWorkspaceId(IdentityKind.MISSION, "mission.1")
+            )
+            self.assertIsNotNone(mission_head)
+            assert mission_head is not None
+            mission_root = OwnerRevisionRef(
+                "mission",
+                "mission.1",
+                mission_head.reference.revision,
+                mission_head.payload_digest,
+            )
+            epoch_id = "epoch.frontier.real-store.1"
+            authorized = prepare_direct_executive_epoch_authorized_event(
+                executive_epoch_id=epoch_id,
+                mission_root=mission_root,
+                predecessor_checkpoint=None,
+            )
+            bound = prepare_direct_executive_epoch_bound_event(
+                executive_epoch_id=epoch_id,
+                mission_id="mission.1",
+                goal_thread_id=f"thread:{epoch_id}",
+                workspace_root="C:/work/rh",
+            )
+            store.authorize_executive_epoch(
+                mission_id="mission.1",
+                executive_epoch_id=epoch_id,
+                event=authorized,
+                lease=lease,
+                command_id="frontier.epoch.authorize",
+                actor="frontier-domain-test",
+                expected_canonical_authority_digest=authority_digest,
+            )
+            store.bind_executive_epoch(
+                mission_id="mission.1",
+                executive_epoch_id=epoch_id,
+                event=bound,
+                expected_event_ordinal=1,
+                expected_event_digest=authorized.digest_sha256,
+                lease=lease,
+                command_id="frontier.epoch.bind",
+                actor="frontier-domain-test",
+                expected_canonical_authority_digest=authority_digest,
+            )
+            event_readbacks = store.read_active_executive_epoch("mission.1")
+            self.assertIsNotNone(event_readbacks)
+            assert event_readbacks is not None
+            authority = reissue_direct_executive_epoch_authority(
+                event_readbacks=event_readbacks,
+                project_id="project.rh",
+                root_identity=store.paths.root_identity,
+                canonical_authority_digest=authority_digest,
+            )
+            initial_strategy = _neutral_strategy_payload(
+                mission_id="mission.1", strategy_id="strategy.theta.1"
+            )
+            strategy_head = store.get_head(
+                TypedWorkspaceId(IdentityKind.STRATEGY, "strategy.theta.1")
+            )
+            self.assertIsNotNone(strategy_head)
+            assert strategy_head is not None
             store.commit_strategy_revision(
-                mission_id="mission.rh",
-                strategy_id="strategy.rh",
+                executive_epoch_id=epoch_id,
+                mission_id="mission.1",
+                strategy_id="strategy.theta.1",
                 payload=initial_strategy,
-                expected_head_revision=None,
-                expected_head_payload_digest=None,
+                expected_head_revision=strategy_head.reference.revision,
+                expected_head_payload_digest=strategy_head.payload_digest,
                 dependency_heads=None,
                 lease=lease,
                 command_id="strategy.genesis",
@@ -812,7 +961,7 @@ class MissionFrontierTests(unittest.TestCase):
             branch_write = prepare_branch_revision(
                 store,
                 project_id="project.rh",
-                mission_id="mission.rh",
+                mission_id="mission.1",
                 branch_id="branch.real-store",
                 question="Can the exact local obstruction be transferred?",
                 leverage_fingerprint="local-obstruction-transfer",
@@ -826,21 +975,21 @@ class MissionFrontierTests(unittest.TestCase):
             )
             commit_branch_revision(
                 store,
+                authority=authority,
                 prepared=branch_write,
                 lease=lease,
                 actor="frontier-domain-test",
-                expected_canonical_authority_digest=authority_digest,
             )
             branch = read_branch_revision(
                 store,
-                mission_id="mission.rh",
+                mission_id="mission.1",
                 branch_id="branch.real-store",
             )
             strategy_write = prepare_strategy_revision(
                 store,
                 project_id="project.rh",
-                mission_id="mission.rh",
-                strategy_id="strategy.rh",
+                mission_id="mission.1",
+                strategy_id="strategy.theta.1",
                 mission_continuation="continue",
                 integrated_comparison=(
                     "The transfer discriminator is the only presently selected bet."
@@ -862,13 +1011,13 @@ class MissionFrontierTests(unittest.TestCase):
             )
             commit_strategy_revision(
                 store,
+                authority=authority,
                 prepared=strategy_write,
                 lease=lease,
                 actor="frontier-domain-test",
-                expected_canonical_authority_digest=authority_digest,
             )
-            strategy = read_mission_strategy_head(store, mission_id="mission.rh")
-            self.assertEqual(strategy.revision, 2)
+            strategy = read_mission_strategy_head(store, mission_id="mission.1")
+            self.assertEqual(strategy.revision, 3)
             self.assertEqual(
                 strategy.record.document["attention_actions"][0]["branch_ref"],
                 branch.to_reference(),

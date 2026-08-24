@@ -320,6 +320,26 @@ class MissionOperationContractTests(unittest.TestCase):
                     caught.exception.code, "mission_operation_request_invalid"
                 )
 
+    def test_checkpoint_result_is_only_identity_and_factual_epoch_closure(self) -> None:
+        result = {
+            "schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": CHECKPOINT,
+            "status": "completed",
+            "result": {
+                "checkpoint_id": "checkpoint:abc",
+                "executive_epoch_id": "epoch:abc",
+                "state": "checkpointed",
+            },
+            "error": None,
+        }
+        self.assertEqual(
+            deep_thaw(validate_semantic_result(CHECKPOINT, result)), result
+        )
+        copied_meaning = deep_thaw(result)
+        copied_meaning["result"]["semantic_summary"] = "receipt prose"
+        with self.assertRaises(MissionOperationContractError):
+            validate_semantic_result(CHECKPOINT, copied_meaning)
+
     def test_subset_can_omit_but_cannot_redefine_or_reorder_branches(self) -> None:
         selected = (CHECKPOINT, ORIENT, RECORD_CONTEXT)
         subset_model = deep_thaw(project_model_operations(selected))
@@ -436,11 +456,21 @@ class MissionOperationContractTests(unittest.TestCase):
         self,
     ) -> None:
         schema = deep_thaw(semantic_request_schema(INTERPRET_MATERIAL))
-        properties = schema["properties"]["input"]["properties"]
+        variants = schema["properties"]["input"]["oneOf"]
+        properties = variants[0]["properties"]
         self.assertIn("evidence_id", properties)
         self.assertIn("capture_scopes", properties)
         self.assertNotIn("captured_material_id", properties)
         self.assertNotIn("captured_material_ids", properties)
+        annotation_properties = variants[1]["properties"]
+        self.assertEqual(
+            annotation_properties["judgment"]["const"],
+            "reviewed_no_current_semantic_delta",
+        )
+        self.assertEqual(
+            annotation_properties["coverage"]["const"],
+            "complete_artifact",
+        )
         request = _request(
             INTERPRET_MATERIAL,
             {
@@ -450,11 +480,13 @@ class MissionOperationContractTests(unittest.TestCase):
                         "captured_material_id": "capture:capture.first",
                         "artifact_ordinal": 0,
                         "exact_scope": "the complete first artifact",
+                        "coverage": "complete_artifact",
                     },
                     {
                         "captured_material_id": "capture:capture.second",
                         "artifact_ordinal": 2,
                         "exact_scope": "lines 8 through 13",
+                        "coverage": "partial_artifact",
                     },
                 ],
                 "interpretation": "The worker isolated a usable obstruction.",
@@ -465,6 +497,21 @@ class MissionOperationContractTests(unittest.TestCase):
             },
         )
         self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+        annotation = _request(
+            INTERPRET_MATERIAL,
+            {
+                "judgment": "reviewed_no_current_semantic_delta",
+                "annotation_id": "capture-annotation:neutral-output",
+                "captured_material_id": "capture:capture.first",
+                "artifact_ordinal": 0,
+                "exact_scope": "The complete first artifact.",
+                "coverage": "complete_artifact",
+                "lifecycle": "active",
+            },
+        )
+        self.assertEqual(
+            deep_thaw(validate_semantic_request(annotation)), annotation
+        )
         plural = _request(
             INTERPRET_MATERIAL,
             {
@@ -474,6 +521,7 @@ class MissionOperationContractTests(unittest.TestCase):
                         "captured_material_id": "capture:capture.first",
                         "artifact_ordinal": 0,
                         "exact_scope": "the complete first artifact",
+                        "coverage": "complete_artifact",
                     }
                 ],
                 "captured_material_ids": [

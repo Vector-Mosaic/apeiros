@@ -76,13 +76,15 @@ _MUTATING_COMMANDS = frozenset(
 )
 
 _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
-    "open_executive_epoch": {
-        "owner_method": "open_executive_epoch_from_owner",
+    "authorize_executive_epoch": {
+        "owner_method": "authorize_executive_epoch_from_owner",
+        "payload_keys": set(),
+    },
+    "bind_executive_epoch": {
+        "owner_method": "bind_executive_epoch_from_owner",
         "payload_keys": {
-            "role",
-            "openingDisposition",
+            "executiveEpochId",
             "rootThreadId",
-            "objective",
             "workspaceRoot",
         },
     },
@@ -90,37 +92,30 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
         "owner_method": "execute_semantic_operation",
         "payload_keys": {"request", "binding"},
         "binding_keys": {
-            "role",
             "rootThreadId",
+            "executiveEpochId",
         },
     },
     "reconstruct": {
         "owner_method": "reconstruct",
-        "payload_keys": {"role"},
+        "payload_keys": set(),
     },
     "capture_native_material_observation": {
         "owner_method": "capture_native_material_observation",
         "payload_keys": {"observation", "binding"},
         "binding_keys": {
-            "role",
             "rootThreadId",
             "executiveEpochId",
         },
     },
-    "terminate_goal": {
-        "owner_method": "terminate_goal_from_owner",
-        "payload_keys": {"context", "binding"},
-        "binding_keys": {"role", "executiveEpochId"},
-    },
     "fence_mission": {
         "owner_method": "fence_mission_from_owner",
         "payload_keys": {"context", "binding"},
-        "binding_keys": {"role", "executiveEpochId"},
+        "binding_keys": {"executiveEpochId"},
     },
-    "record_failed_executive_epoch": {
-        "owner_method": "record_failed_executive_epoch_from_owner",
-        "payload_keys": {"context", "binding"},
-        "binding_keys": {"role", "executiveEpochId"},
+    "record_direct_failed_executive_epoch": {
+        "owner_method": "record_direct_failed_executive_epoch_from_owner",
+        "payload_keys": {"executiveEpochId", "reconciliation"},
     },
 }
 
@@ -129,9 +124,6 @@ _HOST_BRIDGE_OUTER_BINDING_KEYS = {
     "project_id",
     "mission_id",
 }
-_HOST_EXECUTIVE_ROLES = {"predecessor", "fresh_successor"}
-_HOST_NONEXECUTIVE_ROLES = {"host"}
-_HOST_ROLES = _HOST_EXECUTIVE_ROLES | _HOST_NONEXECUTIVE_ROLES
 _SQLITE_BUSY_RETRY_CADENCE_SECONDS = 0.05
 
 
@@ -620,17 +612,6 @@ def _require_host_text(value: Any, *, location: str) -> str:
     return value
 
 
-def _require_host_role(value: Any, *, location: str, executive: bool = False) -> str:
-    role = _require_host_text(value, location=location)
-    allowed = _HOST_EXECUTIVE_ROLES if executive else _HOST_ROLES
-    if role not in allowed:
-        raise MissionInterfaceError(
-            "mission_host_bridge_request_invalid",
-            f"{location} is not an allowed Host role.",
-        )
-    return role
-
-
 def _validate_host_binding(
     binding: Any,
     *,
@@ -644,21 +625,9 @@ def _validate_host_binding(
             f"{action} does not accept a nested causal binding.",
         )
     value = _require_closed_mapping(binding, keys, location=f"payload.{action}.binding")
-    _require_host_role(
-        value["role"],
-        location="payload.binding.role",
-        executive=action
-        in {
-            "execute_semantic_operation",
-            "capture_native_material_observation",
-            "fence_mission",
-            "record_failed_executive_epoch",
-        },
-    )
     if action == "execute_semantic_operation":
-        _require_host_text(
-            value["rootThreadId"], location="payload.binding.rootThreadId"
-        )
+        for key in ("rootThreadId", "executiveEpochId"):
+            _require_host_text(value[key], location=f"payload.binding.{key}")
     elif action == "capture_native_material_observation":
         for key in ("rootThreadId", "executiveEpochId"):
             _require_host_text(value[key], location=f"payload.binding.{key}")
@@ -670,7 +639,11 @@ def _validate_host_binding(
     return value
 
 
-def _current_epoch_binding(interface: Any) -> Mapping[str, Any]:
+def _current_epoch_binding(
+    interface: Any,
+    *,
+    allowed_states: frozenset[str] = frozenset({"open"}),
+) -> Mapping[str, Any]:
     method = getattr(interface, "current_epoch", None)
     if not callable(method):
         raise MissionInterfaceError(
@@ -679,43 +652,47 @@ def _current_epoch_binding(interface: Any) -> Mapping[str, Any]:
             missing_owner_primitives=("current_epoch",),
         )
     current = method()
-    if not isinstance(current, Mapping) or current.get("state") != "open":
+    if (
+        not isinstance(current, Mapping)
+        or current.get("state") not in allowed_states
+    ):
         raise MissionInterfaceError(
             "mission_host_bridge_binding_mismatch",
-            "The Host action is not bound to one open executive epoch.",
+            "The Host action is not bound to an allowed current executive epoch.",
         )
     entry = current.get("entry")
     if not isinstance(entry, Mapping):
         raise MissionInterfaceError(
             "mission_host_bridge_binding_mismatch",
-            "The open executive epoch has no owner entry projection.",
+            "The current executive epoch has no owner entry projection.",
         )
-    document = entry.get("document")
-    if not isinstance(document, Mapping):
-        raise MissionInterfaceError(
-            "mission_host_bridge_binding_mismatch",
-            "The open executive epoch has no owner document projection.",
-        )
-    executive_epoch_id = document.get("executive_epoch_id")
+    executive_epoch_id = entry.get("executive_epoch_id")
     if not isinstance(executive_epoch_id, str) or not executive_epoch_id:
         raise MissionInterfaceError(
             "mission_host_bridge_binding_mismatch",
-            "The open executive epoch has no owner identity.",
+            "The current executive epoch has no owner identity.",
         )
-    disposition = document.get("opening_disposition")
-    if disposition == "initial":
-        role = "predecessor"
-    elif disposition in {"undecided", "adopt", "revise"}:
-        role = "fresh_successor"
-    else:
+    root_thread_id = entry.get("goal_thread_id")
+    if root_thread_id is not None and (
+        not isinstance(root_thread_id, str) or not root_thread_id
+    ):
         raise MissionInterfaceError(
             "mission_host_bridge_binding_mismatch",
-            "The open executive epoch has no supported semantic authority.",
+            "The current executive epoch has an invalid Goal thread binding.",
+        )
+    workspace_root = entry.get("workspace_root")
+    if workspace_root is not None and (
+        not isinstance(workspace_root, str) or not workspace_root
+    ):
+        raise MissionInterfaceError(
+            "mission_host_bridge_binding_mismatch",
+            "The current executive epoch has an invalid workspace binding.",
         )
     return {
-        "role": role,
-        "rootThreadId": document.get("goal_thread_id"),
+        "state": current["state"],
+        "rootThreadId": root_thread_id,
         "executiveEpochId": executive_epoch_id,
+        "workspaceRoot": workspace_root,
     }
 
 
@@ -724,14 +701,26 @@ def _validate_current_epoch_causality(
     *,
     action: str,
     binding: Mapping[str, Any],
+    semantic_operation: str | None = None,
 ) -> None:
-    current = _current_epoch_binding(interface)
-    if binding["role"] != current["role"]:
-        raise MissionInterfaceError(
-            "mission_host_bridge_binding_mismatch",
-            "Host role differs from the current owner epoch.",
+    if action == "bind_executive_epoch":
+        allowed_states = frozenset({"authorized", "open"})
+    elif action == "record_direct_failed_executive_epoch":
+        allowed_states = frozenset(
+            {"authorized", "open", "closed", "mission_fenced"}
         )
-    if "rootThreadId" in binding and binding["rootThreadId"] != current["rootThreadId"]:
+    elif action == "execute_semantic_operation" and semantic_operation == "checkpoint":
+        allowed_states = frozenset({"open", "closed", "mission_fenced"})
+    elif action == "fence_mission":
+        allowed_states = frozenset({"open", "mission_fenced"})
+    else:
+        allowed_states = frozenset({"open"})
+    current = _current_epoch_binding(interface, allowed_states=allowed_states)
+    if (
+        "rootThreadId" in binding
+        and current["rootThreadId"] is not None
+        and binding["rootThreadId"] != current["rootThreadId"]
+    ):
         raise MissionInterfaceError(
             "mission_host_bridge_binding_mismatch",
             "Host root thread differs from the current owner epoch.",
@@ -743,6 +732,15 @@ def _validate_current_epoch_causality(
         raise MissionInterfaceError(
             "mission_host_bridge_binding_mismatch",
             "Host epoch identity differs from the current owner epoch.",
+        )
+    if (
+        "workspaceRoot" in binding
+        and current["workspaceRoot"] is not None
+        and binding["workspaceRoot"] != current["workspaceRoot"]
+    ):
+        raise MissionInterfaceError(
+            "mission_host_bridge_binding_mismatch",
+            "Host workspace differs from the current owner epoch.",
         )
 
 
@@ -831,14 +829,35 @@ def _parse_host_bridge_request(
             f"payload for {action} has the wrong closed shape.",
         )
     payload = deep_thaw(raw_payload)
-    if action == "execute_semantic_operation":
+    if action == "authorize_executive_epoch":
+        pass
+    elif action == "bind_executive_epoch":
+        for key in ("executiveEpochId", "rootThreadId", "workspaceRoot"):
+            _require_host_text(payload[key], location=f"payload.{key}")
+    elif action == "record_direct_failed_executive_epoch":
+        _require_host_text(
+            payload["executiveEpochId"], location="payload.executiveEpochId"
+        )
+        reconciliation = payload["reconciliation"]
+        if (
+            not isinstance(reconciliation, Mapping)
+            or set(reconciliation) != {"stage", "failure_reason"}
+            or reconciliation["stage"] not in {"authorization_only", "goal_runtime"}
+        ):
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "payload.reconciliation must contain only the factual failure stage and reason.",
+            )
+        _require_host_text(
+            reconciliation["failure_reason"],
+            location="payload.reconciliation.failure_reason",
+        )
+    elif action == "execute_semantic_operation":
         causal = _validate_host_binding(
             payload["binding"], action=action
         )
         payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
         payload["binding"] = deep_thaw(causal)
-    elif action == "reconstruct":
-        _require_host_role(payload["role"], location="payload.role")
     elif action == "capture_native_material_observation":
         causal = _validate_host_binding(
             payload["binding"], action=action
@@ -848,9 +867,7 @@ def _parse_host_bridge_request(
         )
         payload["binding"] = deep_thaw(causal)
     elif action in {
-        "terminate_goal",
         "fence_mission",
-        "record_failed_executive_epoch",
     }:
         causal = _validate_host_binding(
             payload["binding"], action=action
@@ -885,16 +902,39 @@ def _dispatch_host_bridge_attempt(
             missing_owner_primitives=(method_name,),
         )
     binding = attempt_payload.get("binding")
-    if isinstance(binding, Mapping):
+    if isinstance(binding, Mapping) and action != "capture_native_material_observation":
         _validate_current_epoch_causality(
-            interface, action=action, binding=binding
+            interface,
+            action=action,
+            binding=binding,
+            semantic_operation=(
+                attempt_payload["request"]["operation"]
+                if action == "execute_semantic_operation"
+                else None
+            ),
+        )
+    elif action in {
+        "bind_executive_epoch",
+        "record_direct_failed_executive_epoch",
+    }:
+        _validate_current_epoch_causality(
+            interface, action=action, binding=attempt_payload
         )
     if action == "execute_semantic_operation":
-        result = method(attempt_payload["request"])
+        result = method(
+            attempt_payload["request"],
+            executive_epoch_id=binding["executiveEpochId"],
+        )
     elif action == "capture_native_material_observation":
-        result = method(attempt_payload["observation"])
-    elif action in {"terminate_goal", "fence_mission", "record_failed_executive_epoch"}:
-        result = method(attempt_payload["context"])
+        result = method(
+            attempt_payload["observation"],
+            executive_epoch_id=binding["executiveEpochId"],
+        )
+    elif action == "fence_mission":
+        result = method(
+            attempt_payload["context"],
+            executive_epoch_id=binding["executiveEpochId"],
+        )
     elif action == "reconstruct":
         result = method()
     else:

@@ -52,10 +52,14 @@ from research_core.context_projection import (  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
+    DirectExecutiveEpochAuthority,
     ExecutiveEpochAuthority,
+    OwnerRevisionRef,
     commit_executive_epoch,
+    prepare_direct_executive_epoch_authorized_event,
+    prepare_direct_executive_epoch_bound_event,
     prepare_executive_epoch_record,
-    read_current_executive_epoch_authority,
+    reissue_direct_executive_epoch_authority,
 )
 from research_core.mission_model import MissionBundle, validate_mission_bundle  # noqa: E402
 from research_core.mission_semantic_output import (  # noqa: E402
@@ -68,6 +72,8 @@ from research_core.research_projections import (  # noqa: E402
 )
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_store import (  # noqa: E402
+    IdentityKind,
+    TypedWorkspaceId,
     WorkspaceIntegrityError,
     WorkspaceStore,
 )
@@ -137,6 +143,63 @@ class ContextManifestTests(unittest.TestCase):
             self.cas,
             epoch_id="epoch.context.1",
             command_id="context.epoch.open.1",
+        )
+
+    def _open_direct_epoch(self) -> DirectExecutiveEpochAuthority:
+        mission_head = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, "mission.1")
+        )
+        self.assertIsNotNone(mission_head)
+        assert mission_head is not None
+        epoch_id = "epoch.direct-context.1"
+        authorized = prepare_direct_executive_epoch_authorized_event(
+            executive_epoch_id=epoch_id,
+            mission_root=OwnerRevisionRef(
+                "mission",
+                "mission.1",
+                mission_head.reference.revision,
+                mission_head.payload_digest,
+            ),
+            predecessor_checkpoint=None,
+        )
+        bound = prepare_direct_executive_epoch_bound_event(
+            executive_epoch_id=epoch_id,
+            mission_id="mission.1",
+            goal_thread_id="goal-thread:direct-context-test",
+            workspace_root="C:/work/rh",
+        )
+        authority_digest = str(
+            self.store.read_metadata()["canonical_authority_digest"]
+        )
+        self.store.authorize_executive_epoch(
+            mission_id="mission.1",
+            executive_epoch_id=epoch_id,
+            event=authorized,
+            lease=self.lease,
+            command_id="context.direct.authorize",
+            actor="coordinating-codex",
+            expected_canonical_authority_digest=authority_digest,
+        )
+        self.store.bind_executive_epoch(
+            mission_id="mission.1",
+            executive_epoch_id=epoch_id,
+            event=bound,
+            expected_event_ordinal=1,
+            expected_event_digest=authorized.digest_sha256,
+            lease=self.lease,
+            command_id="context.direct.bind",
+            actor="coordinating-codex",
+            expected_canonical_authority_digest=authority_digest,
+        )
+
+        event_readbacks = self.store.read_active_executive_epoch("mission.1")
+        self.assertIsNotNone(event_readbacks)
+        assert event_readbacks is not None
+        return reissue_direct_executive_epoch_authority(
+            event_readbacks=event_readbacks,
+            project_id="project.rh",
+            root_identity=self.store.paths.root_identity,
+            canonical_authority_digest=authority_digest,
         )
 
     def _initialize_runtime(self, name: str, bundle: MissionBundle):
@@ -633,6 +696,7 @@ class ContextManifestTests(unittest.TestCase):
             )
 
     def test_first_class_context_owns_meaning_not_session_or_rendering_state(self) -> None:
+        direct_authority = self._open_direct_epoch()
         _source, catalog, _assignment, _policy = self._native_catalog()
         reference = deep_thaw(
             next(
@@ -642,9 +706,7 @@ class ContextManifestTests(unittest.TestCase):
             )
         )
         record = issue_context_revision(
-            self.store,
-            cas=self.cas,
-            authority=self.authority,
+            authority=direct_authority,
             context_id="context.rh.obstruction.1",
             purpose="Choose the next falsifiable attack on the active obstruction.",
             question="Which mechanism can distinguish a real route from a local analogy?",
@@ -692,21 +754,21 @@ class ContextManifestTests(unittest.TestCase):
 
         committed = commit_context_revision(
             self.store,
-            authority=self.authority,
+            authority=direct_authority,
             record=record,
             lease=self.lease,
             actor="coordinating-codex",
         )
         replayed = commit_context_revision(
             self.store,
-            authority=self.authority,
+            authority=direct_authority,
             record=record,
             lease=self.lease,
             actor="coordinating-codex",
         )
         semantic_noop = commit_context_revision(
             self.store,
-            authority=self.authority,
+            authority=direct_authority,
             record=record,
             lease=self.lease,
             actor="coordinating-codex",
@@ -726,14 +788,8 @@ class ContextManifestTests(unittest.TestCase):
         self.assertTrue(persisted.is_current_head)
         self.assertEqual(persisted.record.document, record.document)
 
-        current_authority = read_current_executive_epoch_authority(
-            self.store,
-            cas=self.cas,
-            mission_id="mission.1",
-        )
+        current_authority = direct_authority
         corrected = issue_context_revision(
-            self.store,
-            cas=self.cas,
             authority=current_authority,
             context_id="context.rh.obstruction.1",
             purpose=record.document["purpose"],

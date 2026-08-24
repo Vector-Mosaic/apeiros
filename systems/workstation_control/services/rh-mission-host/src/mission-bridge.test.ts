@@ -102,8 +102,8 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     input: {},
   }
   const result = await bridge.executeSemanticOperation(request, {
-    role: 'predecessor',
     rootThreadId: 'thread.root',
+    executiveEpochId: 'epoch.root',
   })
 
   assert.deepEqual(result, { accepted: true })
@@ -117,33 +117,77 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     payload: {
       request,
       binding: {
-        role: 'predecessor',
         rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
       },
     },
   })
 
   capturedRequest = undefined
-  await bridge.openExecutiveEpoch({
-    role: 'fresh_successor',
-    openingDisposition: 'undecided',
+  await bridge.reconstruct()
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'reconstruct',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {},
+  })
+
+  capturedRequest = undefined
+  await bridge.authorizeExecutiveEpoch()
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'authorize_executive_epoch',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {},
+  })
+
+  capturedRequest = undefined
+  await bridge.bindExecutiveEpoch({
+    executiveEpochId: 'epoch.successor',
     rootThreadId: 'thread.successor',
-    objective: 'Advance RH.',
     workspaceRoot,
   })
   assert.deepEqual(capturedRequest, {
     schema_version: 'mathematical_research.mission_host_bridge_request.v1',
-    action: 'open_executive_epoch',
+    action: 'bind_executive_epoch',
     binding: {
       project_id: 'project.rh',
       mission_id: 'mission.rh',
     },
     payload: {
-      role: 'fresh_successor',
-      openingDisposition: 'undecided',
+      executiveEpochId: 'epoch.successor',
       rootThreadId: 'thread.successor',
-      objective: 'Advance RH.',
       workspaceRoot,
+    },
+  })
+
+  capturedRequest = undefined
+  await bridge.recordDirectFailedExecutiveEpoch({
+    executiveEpochId: 'epoch.successor',
+    reconciliation: {
+      stage: 'goal_runtime',
+      failure_reason: 'operator_stop',
+    },
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'record_direct_failed_executive_epoch',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      executiveEpochId: 'epoch.successor',
+      reconciliation: {
+        stage: 'goal_runtime',
+        failure_reason: 'operator_stop',
+      },
     },
   })
   assert.deepEqual(fs.readdirSync(runtimeDir), [])
@@ -168,7 +212,7 @@ test('Python bridge rejects a successful process with a non-owner result envelop
     },
   )
 
-  await assert.rejects(() => bridge.reconstruct('host'), /wrong closed result envelope/)
+  await assert.rejects(() => bridge.reconstruct(), /wrong closed result envelope/)
 })
 
 test('Python bridge has no hidden deadline beyond the former 120 second boundary', async () => {
@@ -191,7 +235,7 @@ test('Python bridge has no hidden deadline beyond the former 120 second boundary
     return { exitCode: 0, stdout: '', stderr: '' }
   })
 
-  const pending = bridge.reconstruct('host')
+  const pending = bridge.reconstruct()
   await didStart
   simulatedElapsedMs = 120_001
   release()
@@ -228,7 +272,10 @@ test('Python bridge transports request, response, and streamed stdout beyond fou
 
   const result = await bridge.executeSemanticOperation(
     { operation: 'retrieve', input: { query: large } },
-    { role: 'predecessor', rootThreadId: 'thread.root' },
+    {
+      rootThreadId: 'thread.root',
+      executiveEpochId: 'epoch.root',
+    },
   )
 
   assert.equal((result.result as Record<string, unknown>).content, large)
@@ -249,7 +296,7 @@ test('Python bridge explicit cancellation terminates and drains every outstandin
     return { exitCode: 1, stdout: '', stderr: '' }
   })
 
-  const pending = bridge.reconstruct('host')
+  const pending = bridge.reconstruct()
   const rejected = assert.rejects(pending, MissionBridgeCancelledError)
   await didStart
   await bridge.cancelOutstanding('operator_stop')

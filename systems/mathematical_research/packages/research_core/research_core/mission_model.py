@@ -42,6 +42,13 @@ from .research_semantics import (
 
 
 MISSION_MODEL_SCHEMA_VERSION = 6
+SUCCESSOR_MISSION_OBJECTIVE = (
+    "Advance the Riemann Hypothesis frontier through the highest-value "
+    "mathematically credible work available: select the next question, "
+    "delegate adaptively when independent work helps, preserve and interpret "
+    "useful results, revise Strategy from what was learned, and commit a "
+    "concise truthful Continuation Checkpoint."
+)
 _SQLITE_INTEGER_MAX = (1 << 63) - 1
 _MISSION_TRANSITION_ISSUER_TOKEN = object()
 _MISSION_TRANSITION_ISSUER_SECRET = os.urandom(32)
@@ -184,6 +191,45 @@ _MISSION_KEYS = {
     "strategy_ids",
 }
 _LEGACY_MISSION_KEYS = _MISSION_KEYS | {"unresolved_decision_bundle_ceiling"}
+_SUCCESSOR_MISSION_KEYS = _MISSION_KEYS | {"purpose", "execution_policy"}
+_LEGACY_SUCCESSOR_MISSION_KEYS = _LEGACY_MISSION_KEYS | {
+    "purpose",
+    "execution_policy",
+}
+_SUCCESSOR_MISSION_CONTRACT_KEYS = {"purpose", "execution_policy"}
+_SUCCESSOR_MISSION_PURPOSE_KEYS = {
+    "objective",
+    "proof_standard",
+    "non_goals",
+    "closeout_conditions",
+}
+_SUCCESSOR_MISSION_CLOSEOUT_KEYS = {
+    "strategy_mission_continuation",
+    "semantic_effect",
+}
+_SUCCESSOR_MISSION_EXECUTION_POLICY_KEYS = {
+    "provider",
+    "model",
+    "reasoning_effort",
+    "model_fallback",
+    "baseline_capabilities",
+    "selected_local_roots",
+    "network",
+    "filesystem",
+    "automatic_installation",
+}
+_SUCCESSOR_MISSION_NETWORK_KEYS = {
+    "public_egress",
+    "secretless",
+    "credential_inheritance",
+    "denied_destinations",
+}
+_SUCCESSOR_MISSION_FILESYSTEM_KEYS = {
+    "release_access",
+    "goal_workspace",
+    "protected_credentials_access",
+}
+_SUCCESSOR_MISSION_LOCAL_ROOT_KEYS = {"id", "release_relative_path"}
 _BRANCH_KEYS = {
     "branch_id",
     "revision",
@@ -766,6 +812,205 @@ def _unique_strings(value: Any, location: str) -> tuple[str, ...]:
     return items
 
 
+def successor_mission_contract(
+    contract: Mapping[str, Any] | None = None,
+    *,
+    selected_local_roots: Sequence[Mapping[str, Any]] = (),
+) -> Mapping[str, Any]:
+    """Build or validate the one direct successor Mission-owned contract.
+
+    The durable purpose and fixed baseline execution policy are exact.  A later
+    Mission revision may deliberately select local, read-only capability roots,
+    but each selection remains a closed release-relative value rather than an
+    ambient skill/plugin discovery path.  Calling with no ``contract`` builds
+    the current contract; calling with one validates and canonicalizes it.
+    """
+
+    if contract is None:
+        roots_input: Any = selected_local_roots
+    else:
+        if selected_local_roots:
+            raise _error(
+                "successor_mission_contract_invalid",
+                "selected_local_roots",
+                "cannot override roots while validating a persisted contract",
+            )
+        persisted = _mapping(contract, "successor_mission_contract")
+        _exact(
+            persisted,
+            _SUCCESSOR_MISSION_CONTRACT_KEYS,
+            "successor_mission_contract",
+        )
+        purpose = _mapping(
+            persisted["purpose"],
+            "successor_mission_contract.purpose",
+        )
+        _exact(
+            purpose,
+            _SUCCESSOR_MISSION_PURPOSE_KEYS,
+            "successor_mission_contract.purpose",
+        )
+        closeout = _mapping(
+            purpose["closeout_conditions"],
+            "successor_mission_contract.purpose.closeout_conditions",
+        )
+        _exact(
+            closeout,
+            _SUCCESSOR_MISSION_CLOSEOUT_KEYS,
+            "successor_mission_contract.purpose.closeout_conditions",
+        )
+        policy = _mapping(
+            persisted["execution_policy"],
+            "successor_mission_contract.execution_policy",
+        )
+        _exact(
+            policy,
+            _SUCCESSOR_MISSION_EXECUTION_POLICY_KEYS,
+            "successor_mission_contract.execution_policy",
+        )
+        network = _mapping(
+            policy["network"],
+            "successor_mission_contract.execution_policy.network",
+        )
+        _exact(
+            network,
+            _SUCCESSOR_MISSION_NETWORK_KEYS,
+            "successor_mission_contract.execution_policy.network",
+        )
+        filesystem = _mapping(
+            policy["filesystem"],
+            "successor_mission_contract.execution_policy.filesystem",
+        )
+        _exact(
+            filesystem,
+            _SUCCESSOR_MISSION_FILESYSTEM_KEYS,
+            "successor_mission_contract.execution_policy.filesystem",
+        )
+        roots_input = policy["selected_local_roots"]
+
+    normalized_roots: list[Mapping[str, str]] = []
+    root_ids: set[str] = set()
+    root_paths: set[str] = set()
+    for index, raw_root in enumerate(
+        _sequence(roots_input, "successor_mission_contract.execution_policy.selected_local_roots")
+    ):
+        location = (
+            "successor_mission_contract.execution_policy."
+            f"selected_local_roots[{index}]"
+        )
+        root = _mapping(raw_root, location)
+        _exact(root, _SUCCESSOR_MISSION_LOCAL_ROOT_KEYS, location)
+        root_id = _string(root["id"], f"{location}.id")
+        relative_path = _string(
+            root["release_relative_path"],
+            f"{location}.release_relative_path",
+        )
+        path_parts = relative_path.split("/")
+        if (
+            relative_path.startswith("/")
+            or "\\" in relative_path
+            or any(part in {"", ".", ".."} for part in path_parts)
+        ):
+            raise _error(
+                "successor_mission_contract_invalid",
+                f"{location}.release_relative_path",
+                "must be one canonical path strictly relative to the immutable release",
+            )
+        if root_id in root_ids or relative_path in root_paths:
+            raise _error(
+                "successor_mission_contract_invalid",
+                location,
+                "selected local root ids and release-relative paths must be unique",
+            )
+        root_ids.add(root_id)
+        root_paths.add(relative_path)
+        normalized_roots.append(
+            {"id": root_id, "release_relative_path": relative_path}
+        )
+
+    expected = {
+        "purpose": {
+            "objective": SUCCESSOR_MISSION_OBJECTIVE,
+            "proof_standard": (
+                "A genuinely correct, novel, self-contained, independently "
+                "checkable proof or disproof of the Riemann Hypothesis whose "
+                "exact statement, dependencies, derivation, assumptions, and "
+                "verification package withstand independent reconstruction; "
+                "computation, model confidence, repeated agreement, or system "
+                "state cannot establish it."
+            ),
+            "non_goals": [
+                (
+                    "Claiming a theorem from finite moments, bounded-degree "
+                    "tests, floating-point evidence, model agreement, or a "
+                    "green verification target."
+                ),
+                "Reusing PatchProof's code-patch semantics.",
+                (
+                    "Owning public answer synthesis, repo retrieval, or "
+                    "Protocol Runner execution."
+                ),
+                "Treating the system as an automated theorem prover.",
+                (
+                    "Requiring research operator to act as the mathematical strategist or "
+                    "routine proof reviewer, or treating AI agreement as a "
+                    "substitute for checkable mathematics."
+                ),
+                (
+                    "Treating an immortal process, unattended daemon, completed "
+                    "Goal, worker count, artifact count, or infrastructure "
+                    "qualification as research success."
+                ),
+            ],
+            "closeout_conditions": {
+                "strategy_mission_continuation": "closeout",
+                "semantic_effect": (
+                    "Closeout is a Strategy-owned coordination decision; it "
+                    "does not establish proof, disproof, Admission, or research "
+                    "success."
+                ),
+            },
+        },
+        "execution_policy": {
+            "provider": "openai",
+            "model": "gpt-5.6-sol",
+            "reasoning_effort": "ultra",
+            "model_fallback": False,
+            "baseline_capabilities": [
+                "rh_mission",
+                "shell",
+                "web_search",
+                "native_delegation",
+            ],
+            "selected_local_roots": normalized_roots,
+            "network": {
+                "public_egress": True,
+                "secretless": True,
+                "credential_inheritance": False,
+                "denied_destinations": [
+                    "loopback",
+                    "private_internal",
+                    "link_local",
+                    "cloud_metadata",
+                ],
+            },
+            "filesystem": {
+                "release_access": "read_only",
+                "goal_workspace": "fresh_private_writable",
+                "protected_credentials_access": "denied",
+            },
+            "automatic_installation": False,
+        },
+    }
+    if contract is not None and canonical_json_bytes(persisted) != canonical_json_bytes(expected):
+        raise _error(
+            "successor_mission_contract_invalid",
+            "successor_mission_contract",
+            "persisted purpose or execution policy differs from the successor Mission contract",
+        )
+    return deep_freeze(expected)
+
+
 def _unique_records(
     value: Any, *, location: str, keys: set[str], identity_key: str
 ) -> tuple[Mapping[str, Any], ...]:
@@ -785,7 +1030,7 @@ def _unique_records(
 def _unique_mission_records(
     value: Any, *, location: str
 ) -> tuple[Mapping[str, Any], ...]:
-    """Accept the quota-free Mission shape and inert legacy ceiling metadata."""
+    """Accept historical Mission shapes plus the direct successor extension."""
 
     records: list[Mapping[str, Any]] = []
     identities: set[str] = set()
@@ -793,14 +1038,27 @@ def _unique_mission_records(
         item_location = f"{location}[{index}]"
         record = _mapping(item, item_location)
         keys = set(record)
-        if keys != _MISSION_KEYS and keys != _LEGACY_MISSION_KEYS:
+        allowed_shapes = (
+            _MISSION_KEYS,
+            _LEGACY_MISSION_KEYS,
+            _SUCCESSOR_MISSION_KEYS,
+            _LEGACY_SUCCESSOR_MISSION_KEYS,
+        )
+        if keys not in allowed_shapes:
             missing = sorted(_MISSION_KEYS - keys)
-            extra = sorted(keys - _LEGACY_MISSION_KEYS)
+            extra = sorted(keys - _LEGACY_SUCCESSOR_MISSION_KEYS)
             raise _error(
                 "mission_contract_invalid",
                 item_location,
-                "Mission is neither the quota-free nor inert legacy closed shape; "
+                "Mission is neither a historical nor direct successor closed shape; "
                 f"missing={missing}, extra={extra}",
+            )
+        if keys in (_SUCCESSOR_MISSION_KEYS, _LEGACY_SUCCESSOR_MISSION_KEYS):
+            successor_mission_contract(
+                {
+                    "purpose": record["purpose"],
+                    "execution_policy": record["execution_policy"],
+                }
             )
         identity = _string(record.get("mission_id"), f"{item_location}.mission_id")
         if identity in identities:
@@ -5594,6 +5852,68 @@ def executive_strategy_transition_parameters(
             ),
         }
     )
+
+
+def direct_mission_fence_successor(
+    mission: Mapping[str, Any],
+    *,
+    fenced_at: str,
+) -> Mapping[str, Any]:
+    """Derive the sole field-only revoked successor of one direct Mission owner."""
+
+    record = _mapping(mission, "mission")
+    keys = set(record)
+    if keys not in (
+        _MISSION_KEYS,
+        _LEGACY_MISSION_KEYS,
+        _SUCCESSOR_MISSION_KEYS,
+        _LEGACY_SUCCESSOR_MISSION_KEYS,
+    ):
+        raise _error(
+            "mission_contract_invalid",
+            "mission",
+            "direct Mission owner has the wrong closed shape",
+        )
+    if keys in (_SUCCESSOR_MISSION_KEYS, _LEGACY_SUCCESSOR_MISSION_KEYS):
+        successor_mission_contract(
+            {
+                "purpose": record["purpose"],
+                "execution_policy": record["execution_policy"],
+            }
+        )
+    _string(record["mission_id"], "mission.mission_id")
+    if (
+        record["lifecycle"] != "active"
+        or record["effective"] is not True
+        or record["fence_reason"] is not None
+        or record["fenced_at"] is not None
+    ):
+        raise _error(
+            "mission_lifecycle_invalid",
+            "mission",
+            "only one current effective unfenced Mission may be directly fenced",
+        )
+    control_revision = _positive_int(
+        record["control_revision"],
+        "mission.control_revision",
+    )
+    if _iso(fenced_at, "fenced_at") is None:
+        raise _error(
+            "mission_fence_invalid",
+            "fenced_at",
+            "must not be null",
+        )
+    successor = deep_thaw(record)
+    successor.update(
+        {
+            "lifecycle": "held",
+            "effective": False,
+            "fence_reason": MissionFenceReason.REVOKED.value,
+            "fenced_at": fenced_at,
+            "control_revision": control_revision + 1,
+        }
+    )
+    return deep_freeze(successor)
 
 
 def fence_mission(

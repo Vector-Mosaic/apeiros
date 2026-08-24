@@ -7,12 +7,11 @@ export const PINNED_MODEL_PROVIDER = 'openai' as const
 export const PINNED_MODEL = 'gpt-5.6-sol' as const
 export const PINNED_REASONING_EFFORT = 'ultra' as const
 export const PINNED_CODEX_CLI_VERSION = '0.144.1' as const
+export const RH_PROJECT_ID = 'project.riemann_hypothesis' as const
+export const RH_MISSION_POLL_INTERVAL_MS = 2000 as const
 
 const MODEL_PROJECTION_SCHEMA_VERSION = 'mathematical_research.mission_model_projection.v1'
-const RUNTIME_CONTRACT_SCHEMA_VERSION = 'mathematical_research.rh_autonomous_mission_runtime.v1'
 const MODEL_PROJECTION_NAME = '.vector-mosaic-rh-mission-model-projection.json'
-const RUNTIME_CONTRACT_RELATIVE_PATH =
-  'systems/mathematical_research/contracts/rh_autonomous_mission_runtime.v1.json'
 const MISSION_SEED_RELATIVE_PATH =
   'systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json'
 const SERVICE_ENTRYPOINT_RELATIVE_PATH =
@@ -48,17 +47,6 @@ const DEFAULT_REPO_ROOT = path.resolve(
   '..',
 )
 
-const EXPECTED_RUNTIME_SETTINGS = {
-  poll_interval_ms: 2000,
-} as const
-
-interface RuntimeContract {
-  schema_version: typeof RUNTIME_CONTRACT_SCHEMA_VERSION
-  project_id: 'project.riemann_hypothesis'
-  objective: string
-  runtime_settings: typeof EXPECTED_RUNTIME_SETTINGS
-}
-
 export interface MissionModelProjection {
   inputSchema: Record<string, unknown>
 }
@@ -67,7 +55,6 @@ export interface MissionHostConfig {
   repoRoot: string
   releaseSha: string
   serviceEntrypointPath: string
-  runtimeContractPath: string
   missionWorkspaceRoot: string
   goalsRoot: string
   runtimeDir: string
@@ -82,7 +69,6 @@ export interface MissionHostConfig {
   missionModelProjection: MissionModelProjection
   projectId: string
   missionId: string
-  objective: string
   pollIntervalMs: number
   permissionProfileId: string
   expectedCliVersion: typeof PINNED_CODEX_CLI_VERSION
@@ -209,32 +195,6 @@ function readJsonFile(filePath: string, label: string): unknown {
   }
 }
 
-function loadRuntimeContract(contractPath: string): RuntimeContract {
-  requireRootOwnedImmutablePath(contractPath, 'file', 'RH autonomous Mission runtime contract')
-  const value = readJsonFile(contractPath, 'RH autonomous Mission runtime contract')
-  if (!isRecord(value)) {
-    throw new Error('RH autonomous Mission runtime contract must be one object')
-  }
-  requireExactKeys(
-    value,
-    ['schema_version', 'project_id', 'objective', 'runtime_settings'],
-    'RH autonomous Mission runtime contract',
-  )
-  if (!isRecord(value.runtime_settings)) {
-    throw new Error('RH autonomous Mission runtime contract has invalid resource limits')
-  }
-  requireExactKeys(value.runtime_settings, Object.keys(EXPECTED_RUNTIME_SETTINGS), 'runtime settings')
-  if (
-    value.schema_version !== RUNTIME_CONTRACT_SCHEMA_VERSION ||
-    value.project_id !== 'project.riemann_hypothesis' ||
-    requiredText(value.objective, 'runtime objective') !== value.objective ||
-    canonicalJson(value.runtime_settings) !== canonicalJson(EXPECTED_RUNTIME_SETTINGS)
-  ) {
-    throw new Error('RH autonomous Mission runtime contract differs from the lean operational shape or values')
-  }
-  return value as unknown as RuntimeContract
-}
-
 function loadMissionModelProjection(projectionPath: string): MissionModelProjection {
   requireRootOwnedImmutablePath(projectionPath, 'file', 'RH Mission model projection')
   const value = readJsonFile(projectionPath, 'RH Mission model projection')
@@ -317,7 +277,6 @@ export function readMissionHostConfig(
   }
   const missionScriptPath = path.join(repoRoot, 'scripts', 'tools', 'rh_mission.py')
   const serviceEntrypointPath = path.join(repoRoot, ...SERVICE_ENTRYPOINT_RELATIVE_PATH.split('/'))
-  const runtimeContractPath = path.join(repoRoot, ...RUNTIME_CONTRACT_RELATIVE_PATH.split('/'))
   const missionSeedPath = path.join(repoRoot, ...MISSION_SEED_RELATIVE_PATH.split('/'))
   const missionModelProjectionPath = path.join(repoRoot, MODEL_PROJECTION_NAME)
   const modelCatalogPath = path.join(repoRoot, ...PINNED_MODEL_CATALOG_RELATIVE_PATH.split('/'))
@@ -332,11 +291,9 @@ export function readMissionHostConfig(
   requireExisting(codexCliPath, 'file', 'Codex executable')
   requireRootOwnedImmutablePath(missionScriptPath, 'file', 'RH Mission bridge')
   requireRootOwnedImmutablePath(serviceEntrypointPath, 'file', 'RH Mission Host entrypoint')
-  requireRootOwnedImmutablePath(runtimeContractPath, 'file', 'RH autonomous Mission runtime contract')
   requireRootOwnedImmutablePath(missionSeedPath, 'file', 'RH autonomous Mission genesis seed')
   requireRootOwnedImmutablePath(missionModelProjectionPath, 'file', 'RH Mission model projection')
   loadPinnedCodexModelCatalog(modelCatalogPath)
-  const runtimeContract = loadRuntimeContract(runtimeContractPath)
   const missionModelProjection = loadMissionModelProjection(missionModelProjectionPath)
   if (
     pathsOverlap(goalsRoot, missionWorkspaceRoot) ||
@@ -358,7 +315,6 @@ export function readMissionHostConfig(
     repoRoot,
     releaseSha,
     serviceEntrypointPath,
-    runtimeContractPath,
     missionWorkspaceRoot,
     goalsRoot,
     runtimeDir,
@@ -371,10 +327,9 @@ export function readMissionHostConfig(
     missionScriptPath,
     missionModelProjectionPath,
     missionModelProjection,
-    projectId: runtimeContract.project_id,
+    projectId: RH_PROJECT_ID,
     missionId,
-    objective: runtimeContract.objective,
-    pollIntervalMs: runtimeContract.runtime_settings.poll_interval_ms,
+    pollIntervalMs: RH_MISSION_POLL_INTERVAL_MS,
     permissionProfileId: `rh-mission-linux-${releaseSha}-${identityDigest.slice(0, 16)}`,
     expectedCliVersion: PINNED_CODEX_CLI_VERSION,
     expectedModelProvider: PINNED_MODEL_PROVIDER,

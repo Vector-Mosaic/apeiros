@@ -1,0 +1,512 @@
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
+
+import research_core.dot6_successor_upgrade as upgrade_module  # noqa: E402
+from research_core.dot6_successor_conversion import (  # noqa: E402
+    DOT6_MISSION_ID,
+    DOT6_OBSOLETE_BRANCH_ID,
+    DOT6_OBSOLETE_STRATEGY_ID,
+    DOT6_PROJECT_ID,
+    DOT6_SOURCE_CONTRACT,
+    DOT6_SUCCESSOR_STRATEGY_ID,
+    DOT6_TARGET_CONTRACT,
+)
+from research_core.mission_frontier import StrategyRevision  # noqa: E402
+from research_core.json_support import canonical_json_bytes  # noqa: E402
+from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.workspace_recovery import BackupSet  # noqa: E402
+from research_core.workspace_schema import (  # noqa: E402
+    LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
+    _OfflineMigrationExecution,
+    _apply_offline_migration_plan,
+    _connect_workspace,
+    _iter_statements,
+    _offline_migration_capability,
+    canonical_payload,
+    load_migrations,
+)
+from research_core.workspace_store import (  # noqa: E402
+    _REVISION_DIGEST_COLUMNS,
+    _row_digest,
+    _workspace_root_digest_for_connection,
+)
+
+
+SOURCE_RELEASE = "a" * 40
+TARGET_RELEASE = "b" * 40
+OTHER_TARGET_RELEASE = "c" * 40
+CREATED_AT = "2026-08-24T00:00:00Z"
+
+
+def _digest(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _history_digest(connection: sqlite3.Connection) -> str:
+    payload = [
+        {
+            "version": int(row["version"]),
+            "name": str(row["name"]),
+            "digest_sha256": str(row["digest_sha256"]),
+            "applied_at": str(row["applied_at"]),
+        }
+        for row in connection.execute(
+            "SELECT version, name, digest_sha256, applied_at "
+            "FROM schema_migration ORDER BY version"
+        )
+    ]
+    return _digest(canonical_json_bytes(payload))
+
+
+class Dot6SuccessorUpgradeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.paths = WorkspacePaths.from_root(
+            Path(self.temporary.name) / "workspace"
+        )
+        self.paths.root.mkdir()
+        for directory in (
+            self.paths.cas_sha256,
+            self.paths.staging,
+            self.paths.backups,
+            self.paths.recovery,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+        self.paths = WorkspacePaths.from_root(self.paths.root)
+        self._create_schema8_source()
+        self.backup = self._copy_fake_verified_backup()
+
+    def _insert_owner_revision(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        kind: str,
+        object_id: str,
+        payload: dict[str, object],
+    ) -> None:
+        payload_value = canonical_payload(payload)
+        values = {
+            "object_id": object_id,
+            "revision": 1,
+            "payload_json": payload_value.text,
+            "payload_digest": payload_value.sha256,
+            "predecessor_revision": None,
+            "created_actor": "test.dot6.source",
+            "created_session_id": None,
+            "created_evidence_id": None,
+            "authorization_json": "{}",
+            "terminal_history_json": "{}",
+            "created_at": CREATED_AT,
+        }
+        table = f"{kind}_revision"
+        connection.execute(
+            f"INSERT INTO {table}("
+            + ", ".join(_REVISION_DIGEST_COLUMNS)
+            + ", row_digest) VALUES ("
+            + ", ".join("?" for _ in range(len(_REVISION_DIGEST_COLUMNS) + 1))
+            + ")",
+            (
+                *(values[column] for column in _REVISION_DIGEST_COLUMNS),
+                _row_digest(table, values),
+            ),
+        )
+        connection.execute(
+            f"INSERT INTO {kind}_head(object_id, revision, payload_digest, "
+            "project_commit_no) VALUES (?, 1, ?, 0)",
+            (object_id, payload_value.sha256),
+        )
+
+    def _create_schema8_source(self) -> None:
+        connection = _connect_workspace(self.paths.database)
+        try:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            for migration in load_migrations()[:6]:
+                for statement in _iter_statements(migration.sql):
+                    connection.execute(statement)
+                connection.execute(
+                    "INSERT INTO schema_migration(version, name, digest_sha256, applied_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        migration.version,
+                        migration.name,
+                        migration.digest_sha256,
+                        CREATED_AT,
+                    ),
+                )
+            authority_digest = _digest(b"{}")
+            connection.execute(
+                "INSERT INTO workspace_metadata(singleton, project_id, "
+                "application_version, schema_version, root_identity, lifecycle, "
+                "canonical_authority_json, canonical_authority_digest, "
+                "current_writer_epoch, current_project_commit, current_root_digest, "
+                "transition_head_digest, created_at, updated_at, operating_mode, "
+                "root_digest_version) VALUES (1, ?, ?, 6, ?, 'quiesced', '{}', ?, "
+                "NULL, 0, ?, NULL, ?, ?, 'mission_runtime', 3)",
+                (
+                    DOT6_PROJECT_ID,
+                    LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
+                    self.paths.root_identity,
+                    authority_digest,
+                    "0" * 64,
+                    CREATED_AT,
+                    CREATED_AT,
+                ),
+            )
+            # This source deliberately lacks successor purpose/policy fields.
+            # Their target meaning belongs to the converter's shared Mission
+            # contract builder, never to this storage path.
+            self._insert_owner_revision(
+                connection,
+                kind="mission",
+                object_id=DOT6_MISSION_ID,
+                payload={
+                    "mission_id": DOT6_MISSION_ID,
+                    "revision": 1,
+                    "project_id": DOT6_PROJECT_ID,
+                    "coordination_epoch": "epoch.rh.autonomous.6",
+                    "authorization_id": "authorization.rh.runtime.6",
+                    "control_revision": 2,
+                    "lifecycle": "active",
+                    "fence_reason": None,
+                    "fenced_at": None,
+                    "autonomous": True,
+                    "effective": True,
+                    "strategy_ids": [DOT6_OBSOLETE_STRATEGY_ID],
+                },
+            )
+            self._insert_owner_revision(
+                connection,
+                kind="branch",
+                object_id=DOT6_OBSOLETE_BRANCH_ID,
+                payload={
+                    "branch_id": DOT6_OBSOLETE_BRANCH_ID,
+                    "mission_id": DOT6_MISSION_ID,
+                    "revision": 1,
+                    "placeholder": True,
+                },
+            )
+            self._insert_owner_revision(
+                connection,
+                kind="strategy",
+                object_id=DOT6_OBSOLETE_STRATEGY_ID,
+                payload={
+                    "strategy_id": DOT6_OBSOLETE_STRATEGY_ID,
+                    "mission_id": DOT6_MISSION_ID,
+                    "revision": 1,
+                    "placeholder": True,
+                },
+            )
+            root = _workspace_root_digest_for_connection(
+                connection,
+                project_id=DOT6_PROJECT_ID,
+                canonical_authority_digest=authority_digest,
+                root_digest_version=3,
+                operating_mode="mission_runtime",
+            )
+            connection.execute(
+                "UPDATE workspace_metadata SET current_root_digest = ? WHERE singleton = 1",
+                (root,),
+            )
+            connection.execute(
+                "INSERT INTO project_commit(commit_no, project_id, root_digest, "
+                "canonical_authority_digest, transition_head_digest, command_id, "
+                "created_by, created_at) VALUES (0, ?, ?, ?, NULL, NULL, ?, ?)",
+                (DOT6_PROJECT_ID, root, authority_digest, "test.dot6.source", CREATED_AT),
+            )
+            connection.execute("PRAGMA user_version = 6")
+            connection.execute("PRAGMA foreign_keys = ON")
+
+            self._migrate_one(connection, source=6, target=7)
+            self._migrate_one(connection, source=7, target=8)
+        finally:
+            connection.close()
+
+    def _migrate_one(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        source: int,
+        target: int,
+    ) -> None:
+        migration = load_migrations()[target - 1]
+        execution = _OfflineMigrationExecution(
+            execution_id=f"migration.dot6-fixture.{source}-to-{target}",
+            attempt_id=f"dot6-fixture.{source}-to-{target}.attempt.1",
+            source_schema_version=source,
+            target_schema_version=target,
+            verified_backup_manifest_sha256=_digest(
+                f"backup.{source}".encode("utf-8")
+            ),
+            applied_history_sha256=_history_digest(connection),
+            plan_sha256=_digest(f"plan.{source}-to-{target}".encode("utf-8")),
+            started_at=CREATED_AT,
+            completed_at=CREATED_AT,
+        )
+        capability = _offline_migration_capability(
+            self.paths.database,
+            root_identity=self.paths.root_identity,
+        )
+        _apply_offline_migration_plan(
+            connection,
+            pending_migrations=(
+                (migration.version, migration.name, migration.digest_sha256),
+            ),
+            execution=execution,
+            capability=capability,
+        )
+
+    def _copy_fake_verified_backup(self) -> BackupSet:
+        backup_path = self.paths.backups / "dot6-source"
+        backup_path.mkdir()
+        backup_database = backup_path / "workspace.sqlite3"
+        source = sqlite3.connect(self.paths.database)
+        target = sqlite3.connect(backup_database)
+        try:
+            source.backup(target)
+        finally:
+            target.close()
+            source.close()
+        connection = sqlite3.connect(self.paths.database)
+        connection.row_factory = sqlite3.Row
+        try:
+            metadata = connection.execute(
+                "SELECT * FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            assert metadata is not None
+            binding = SimpleNamespace(
+                project_id=str(metadata["project_id"]),
+                root_identity=str(metadata["root_identity"]),
+                schema_version=int(metadata["schema_version"]),
+                operating_mode=str(metadata["operating_mode"]),
+                root_digest_version=int(metadata["root_digest_version"]),
+                current_writer_epoch=metadata["current_writer_epoch"],
+                writer_lifecycle=str(metadata["lifecycle"]),
+                project_commit_id=int(metadata["current_project_commit"]),
+                project_root_digest=str(metadata["current_root_digest"]),
+                transition_head=(
+                    None
+                    if metadata["transition_head_digest"] is None
+                    else str(metadata["transition_head_digest"])
+                ),
+                canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            )
+        finally:
+            connection.close()
+        manifest = SimpleNamespace(
+            sqlite_relative_path="workspace.sqlite3",
+            store=binding,
+            canonical=SimpleNamespace(source_commit=SOURCE_RELEASE),
+            manifest_sha256=_digest(b"dot6-source-backup"),
+            evidence_inventory=(),
+        )
+        return BackupSet(path=backup_path, manifest=manifest)
+
+    def _upgrade(self, *, target_release: str = TARGET_RELEASE, fault_hook=None):
+        with patch.object(
+            upgrade_module,
+            "_verify_backup_for_trust_transition",
+            side_effect=lambda backup: backup,
+        ):
+            return upgrade_module.upgrade_dot6_successor_in_place(
+                backup=self.backup,
+                source_release=SOURCE_RELEASE,
+                target_release=target_release,
+                _clock=lambda: "2026-08-24T01:00:00Z",
+                _fault_hook=fault_hook,
+            )
+
+    def test_atomic_upgrade_preserves_history_and_replays_exact_result(self) -> None:
+        result = self._upgrade()
+        replay = self._upgrade()
+        self.assertEqual(replay, result)
+
+        connection = sqlite3.connect(self.paths.database)
+        connection.row_factory = sqlite3.Row
+        try:
+            metadata = connection.execute(
+                "SELECT * FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            self.assertEqual(int(connection.execute("PRAGMA user_version").fetchone()[0]), 9)
+            self.assertEqual(int(metadata["schema_version"]), 9)
+            self.assertEqual(int(metadata["root_digest_version"]), 5)
+            self.assertIsNone(metadata["current_writer_epoch"])
+            self.assertEqual(int(metadata["current_project_commit"]), result.project_commit)
+
+            journal = connection.execute(
+                "SELECT changed_heads_json, authorization_json FROM transition_journal "
+                "WHERE command_id = ?",
+                (upgrade_module.UPGRADE_COMMAND_ID,),
+            ).fetchone()
+            authorization = upgrade_module.loads_strict_json_object(
+                str(journal["authorization_json"])
+            )
+            self.assertEqual(authorization["source_contract"], DOT6_SOURCE_CONTRACT)
+            self.assertEqual(authorization["target_contract"], DOT6_TARGET_CONTRACT)
+            self.assertEqual(
+                {
+                    (item["kind"], item["object_id"])
+                    for item in authorization["retired_heads"]
+                },
+                {
+                    ("branch", DOT6_OBSOLETE_BRANCH_ID),
+                    ("strategy", DOT6_OBSOLETE_STRATEGY_ID),
+                },
+            )
+            changed_heads = upgrade_module.loads_strict_json_object(
+                '{"items":' + str(journal["changed_heads_json"]) + "}"
+            )["items"]
+            self.assertEqual(
+                changed_heads,
+                [
+                    f"mission:{DOT6_MISSION_ID}@2",
+                    f"strategy:{DOT6_SUCCESSOR_STRATEGY_ID}@1",
+                ],
+            )
+
+            mission_rows = tuple(
+                connection.execute(
+                    "SELECT revision, payload_json FROM mission_revision "
+                    "WHERE object_id = ? ORDER BY revision",
+                    (DOT6_MISSION_ID,),
+                )
+            )
+            self.assertEqual(tuple(int(row["revision"]) for row in mission_rows), (1, 2))
+            self.assertNotIn("purpose", upgrade_module.loads_strict_json_object(mission_rows[0]["payload_json"]))
+            strategy_rows = tuple(
+                connection.execute(
+                    "SELECT object_id, revision, payload_json FROM strategy_revision "
+                    "ORDER BY object_id, revision"
+                )
+            )
+            self.assertEqual(
+                {(str(row["object_id"]), int(row["revision"])) for row in strategy_rows},
+                {
+                    (DOT6_OBSOLETE_STRATEGY_ID, 1),
+                    (DOT6_SUCCESSOR_STRATEGY_ID, 1),
+                },
+            )
+            successor = next(
+                row for row in strategy_rows if row["object_id"] == DOT6_SUCCESSOR_STRATEGY_ID
+            )
+            successor_payload = upgrade_module.loads_strict_json_object(
+                str(successor["payload_json"])
+            )
+            StrategyRevision(successor_payload, canonical_payload(successor_payload).sha256)
+            self.assertEqual(
+                tuple(
+                    connection.execute(
+                        "SELECT object_id FROM branch_head ORDER BY object_id"
+                    )
+                ),
+                (),
+            )
+            self.assertEqual(
+                tuple(
+                    str(row[0])
+                    for row in connection.execute(
+                        "SELECT object_id FROM strategy_head ORDER BY object_id"
+                    )
+                ),
+                (DOT6_SUCCESSOR_STRATEGY_ID,),
+            )
+            self.assertEqual(
+                int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM branch_revision WHERE object_id = ?",
+                        (DOT6_OBSOLETE_BRANCH_ID,),
+                    ).fetchone()[0]
+                ),
+                1,
+            )
+            for table in (
+                "executive_epoch_event",
+                "continuation_checkpoint",
+                "raw_capture",
+                "capture_scope_annotation_revision",
+                "context_revision",
+                "candidate_revision",
+            ):
+                self.assertEqual(
+                    int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]),
+                    0,
+                    table,
+                )
+            self.assertEqual(
+                int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM migration_execution "
+                        "WHERE target_schema_version = 9"
+                    ).fetchone()[0]
+                ),
+                0,
+            )
+        finally:
+            connection.close()
+
+    def test_fault_before_commit_restores_exact_schema8_source(self) -> None:
+        before = upgrade_module._read_only_logical_digest(self.paths.database)
+
+        def fail(point, _details):
+            if point == "before_upgrade_commit":
+                raise RuntimeError("injected pre-commit failure")
+
+        with self.assertRaisesRegex(RuntimeError, "injected pre-commit failure"):
+            self._upgrade(fault_hook=fail)
+        self.assertEqual(upgrade_module._read_only_logical_digest(self.paths.database), before)
+        connection = sqlite3.connect(self.paths.database)
+        try:
+            self.assertEqual(int(connection.execute("PRAGMA user_version").fetchone()[0]), 8)
+            self.assertEqual(
+                int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM command_result WHERE command_id = ?",
+                        (upgrade_module.UPGRADE_COMMAND_ID,),
+                    ).fetchone()[0]
+                ),
+                0,
+            )
+        finally:
+            connection.close()
+        self._upgrade()
+
+    def test_changed_target_release_conflicts_with_stable_command(self) -> None:
+        self._upgrade()
+        with self.assertRaises(upgrade_module.Dot6SuccessorUpgradeError) as error:
+            self._upgrade(target_release=OTHER_TARGET_RELEASE)
+        self.assertEqual(error.exception.code, "command_conflict")
+
+    def test_live_source_change_after_backup_is_stale(self) -> None:
+        connection = sqlite3.connect(self.paths.database, isolation_level=None)
+        try:
+            connection.execute(
+                "UPDATE workspace_metadata SET updated_at = ? WHERE singleton = 1",
+                ("2026-08-24T00:30:00Z",),
+            )
+        finally:
+            connection.close()
+        with self.assertRaises(upgrade_module.Dot6SuccessorUpgradeError) as error:
+            self._upgrade()
+        self.assertEqual(error.exception.code, "source_stale")
+        connection = sqlite3.connect(self.paths.database)
+        try:
+            self.assertEqual(int(connection.execute("PRAGMA user_version").fetchone()[0]), 8)
+        finally:
+            connection.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

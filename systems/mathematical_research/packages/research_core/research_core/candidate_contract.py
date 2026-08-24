@@ -24,7 +24,10 @@ from .mission_semantic_output import (
     ResearchSynthesisOutcome,
     VerifiedSessionSemanticOutput,
 )
-from .mission_executive import ExecutiveEpochAuthority
+from .mission_executive import (
+    DirectExecutiveEpochAuthority,
+    reissue_direct_executive_epoch_authority,
+)
 from .research_model import OperationFailure, OperationResult, deep_freeze, deep_thaw
 from .validator import _schema_violations
 
@@ -1038,7 +1041,7 @@ def _persisted_candidate_v2_reference(
 
 def prepare_candidate_revision(
     *,
-    authority: ExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority,
     candidate_id: str,
     proposal_kind: str,
     exact_statement: str,
@@ -1067,7 +1070,9 @@ def prepare_candidate_revision(
 ) -> CandidateRevisionV2:
     """Prepare one sparse Candidate without fabricating formal ancestry."""
 
-    authority.verify_issued()
+    if type(authority) is not DirectExecutiveEpochAuthority:
+        raise TypeError("Candidate-v2 requires direct Executive Epoch authority")
+    authority.verify_integrity()
     candidate_id = _require_v2_text(candidate_id, "candidate_id")
     proposal_kind = _require_v2_text(proposal_kind, "proposal_kind")
     exact_statement = _require_v2_text(exact_statement, "exact_statement")
@@ -1221,7 +1226,7 @@ def _candidate_v2_store_dependency_heads(
 def commit_candidate_revision(
     store: Any,
     *,
-    authority: ExecutiveEpochAuthority,
+    authority: DirectExecutiveEpochAuthority,
     record: CandidateRevisionV2,
     lease: Any,
     actor: str,
@@ -1235,9 +1240,37 @@ def commit_candidate_revision(
     if type(record) is not CandidateRevisionV2:
         raise TypeError("commit_candidate_revision requires CandidateRevisionV2")
     record.verify_issued()
-    authority.verify_issued()
+    if type(authority) is not DirectExecutiveEpochAuthority:
+        raise TypeError("Candidate-v2 commit requires direct Executive Epoch authority")
+    authority.verify_integrity()
     if record.document["mission_id"] != authority.mission_id:
         raise ValueError("Candidate-v2 revision belongs to another Mission")
+    event_readbacks = store.read_active_executive_epoch(authority.mission_id)
+    if event_readbacks is None:
+        raise ValueError("Candidate-v2 commit requires one active Executive Epoch")
+    metadata = store.read_metadata()
+    active_authority = reissue_direct_executive_epoch_authority(
+        event_readbacks=event_readbacks,
+        project_id=_require_v2_text(metadata["project_id"], "project_id"),
+        root_identity=_require_v2_text(metadata["root_identity"], "root_identity"),
+        canonical_authority_digest=_require_v2_sha256(
+            metadata["canonical_authority_digest"],
+            "canonical_authority_digest",
+        ),
+    )
+    if authority.authority_sha256 != active_authority.authority_sha256:
+        raise ValueError(
+            "Candidate-v2 authority differs from the active Store epoch binding"
+        )
+    provenance = record.document["provenance"]
+    if provenance["kind"] == "native_executive_epoch" and (
+        provenance["executive_epoch_id"] != active_authority.executive_epoch_id
+        or provenance["executive_epoch_authority_sha256"]
+        != active_authority.authority_sha256
+    ):
+        raise ValueError(
+            "Candidate-v2 native provenance differs from the active Store epoch binding"
+        )
     if (expected_head_revision is None) != (
         expected_head_payload_digest is None
     ):
@@ -1260,18 +1293,8 @@ def commit_candidate_revision(
         str(key): (int(value[0]), str(value[1]))
         for key, value in selected_dependencies.items()
     }
-    executive_head_key = f"evidence:{authority.entry.evidence_id}"
-    executive_head = (
-        authority.entry.evidence_revision,
-        authority.entry.evidence_payload_digest,
-    )
-    if (
-        executive_head_key in dependency_heads
-        and tuple(dependency_heads[executive_head_key]) != executive_head
-    ):
-        raise ValueError("Candidate dependency conflicts with Executive authority")
-    dependency_heads[executive_head_key] = executive_head
     return store.commit_candidate_revision(
+        executive_epoch_id=active_authority.executive_epoch_id,
         mission_id=str(record.document["mission_id"]),
         candidate_id=str(record.document["candidate_id"]),
         payload=record.document,
@@ -1285,7 +1308,7 @@ def commit_candidate_revision(
         ),
         actor=_require_v2_text(actor, "Candidate actor"),
         expected_canonical_authority_digest=(
-            authority.entry.canonical_authority_digest
+            active_authority.canonical_authority_digest
         ),
         a1_requirement=candidate_a1_requirement(record.document),
     )

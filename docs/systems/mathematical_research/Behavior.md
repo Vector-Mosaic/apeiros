@@ -285,9 +285,11 @@ semantic console. The executive can orient, retrieve relevant material,
 interpret preserved worker output, record Strategy, checkpoint the frontier,
 and choose successor disposition. The owner derives storage identities and
 returns simple record ids; the model supplies mathematical meaning, strength,
-limitations, rationale, and next action. The active runtime contract contains
-the objective plus operational polling settings, not
-model attestations, receipt fields, or research quotas.
+limitations, rationale, and next action. The active Mission revision supplies
+the objective, proof standard, non-goals,
+closeout conditions, and execution policy. Fixed Host code owns only the RH
+project bridge identity and polling cadence; no parallel runtime contract,
+model-attestation record, receipt field set, or research quota exists.
 OpenAI `gpt-5.6-sol` with reasoning effort `ultra` is selected when the Host
 launches Codex.
 

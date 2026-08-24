@@ -1,7 +1,8 @@
 -- Schema 9 establishes the successor physical owner cut.  Existing semantic
 -- revision/head tables remain the sole Mission, Branch, Strategy, Context,
--- Session, and Candidate stores.  These five tables add only immutable
--- capture custody, Evidence source location, and revisable capture-scope facts.
+-- Session, and Candidate stores.  These seven tables add only immutable
+-- capture custody, Evidence source location, revisable capture-scope facts,
+-- append-only Executive Epoch events, and immutable continuation checkpoints.
 
 CREATE TABLE migration_v9_guard (
     violation_count INTEGER NOT NULL CHECK (violation_count = 0)
@@ -67,6 +68,74 @@ FROM workspace_metadata;
 
 DROP TABLE workspace_metadata;
 ALTER TABLE workspace_metadata_v9 RENAME TO workspace_metadata;
+
+CREATE TABLE executive_epoch_event (
+    executive_epoch_id TEXT NOT NULL,
+    event_ordinal INTEGER NOT NULL CHECK (event_ordinal > 0),
+    mission_id TEXT NOT NULL,
+    project_commit_no INTEGER NOT NULL,
+    event_kind TEXT NOT NULL CHECK (event_kind IN (
+        'authorized', 'bound', 'checkpointed', 'failed_before_checkpoint'
+    )),
+    event_json TEXT NOT NULL,
+    event_digest TEXT NOT NULL CHECK (length(event_digest) = 64),
+    predecessor_event_ordinal INTEGER,
+    predecessor_event_digest TEXT,
+    created_actor TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    row_digest TEXT NOT NULL CHECK (length(row_digest) = 64),
+    PRIMARY KEY (executive_epoch_id, event_ordinal),
+    UNIQUE (executive_epoch_id, event_ordinal, event_digest),
+    FOREIGN KEY (
+        executive_epoch_id,
+        predecessor_event_ordinal,
+        predecessor_event_digest
+    ) REFERENCES executive_epoch_event(
+        executive_epoch_id,
+        event_ordinal,
+        event_digest
+    ),
+    FOREIGN KEY (project_commit_no) REFERENCES project_commit(commit_no),
+    CHECK (
+        (
+            event_ordinal = 1
+            AND predecessor_event_ordinal IS NULL
+            AND predecessor_event_digest IS NULL
+        )
+        OR (
+            event_ordinal > 1
+            AND predecessor_event_ordinal = event_ordinal - 1
+            AND predecessor_event_digest IS NOT NULL
+        )
+    )
+);
+
+CREATE INDEX executive_epoch_event_mission_order
+ON executive_epoch_event(mission_id, executive_epoch_id, event_ordinal);
+
+CREATE UNIQUE INDEX executive_epoch_event_one_bound
+ON executive_epoch_event(executive_epoch_id)
+WHERE event_kind = 'bound';
+
+CREATE UNIQUE INDEX executive_epoch_event_one_terminal
+ON executive_epoch_event(executive_epoch_id)
+WHERE event_kind IN ('checkpointed', 'failed_before_checkpoint');
+
+CREATE TABLE continuation_checkpoint (
+    checkpoint_id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL,
+    executive_epoch_id TEXT NOT NULL UNIQUE,
+    project_commit_no INTEGER NOT NULL,
+    document_json TEXT NOT NULL,
+    payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64),
+    created_actor TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    row_digest TEXT NOT NULL CHECK (length(row_digest) = 64),
+    FOREIGN KEY (project_commit_no) REFERENCES project_commit(commit_no)
+);
+
+CREATE INDEX continuation_checkpoint_mission
+ON continuation_checkpoint(mission_id, checkpoint_id);
 
 CREATE TABLE raw_capture (
     capture_id TEXT PRIMARY KEY,

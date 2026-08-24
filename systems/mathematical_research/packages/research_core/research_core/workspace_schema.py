@@ -194,6 +194,8 @@ REQUIRED_TABLES = frozenset(
         "writer_epoch",
         "project_commit",
         "mission_bundle_snapshot",
+        "executive_epoch_event",
+        "continuation_checkpoint",
         "raw_capture",
         "raw_capture_artifact",
         "evidence_capture_source",
