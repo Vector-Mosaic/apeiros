@@ -274,11 +274,18 @@ _SERIOUS_ALTERNATIVE = _closed(
         "qualitative_opportunity_cost",
     ),
 )
+_FORMAL_REQUEST = _closed(
+    {
+        "purpose": _enum("targeted_falsification", "targeted_verification"),
+        "context": _SELECTOR,
+    }
+)
 _SELECTED_BET = _closed(
     {
         "bet": _TEXT,
         "discriminator": _TEXT,
         "owner_refs": _array(_SELECTOR),
+        "formal_request": _FORMAL_REQUEST,
     },
     required=("bet", "discriminator"),
 )

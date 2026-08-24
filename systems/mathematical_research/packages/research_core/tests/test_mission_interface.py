@@ -1675,6 +1675,23 @@ class MissionInterfaceTests(unittest.TestCase):
                 ],
             },
         )
+        formal_context = self._execute_semantic(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:context.interface.formal-check",
+                "subject": "The nonlocal kernel needs one targeted formal check.",
+                "question": "Which exact Context should constrain that check?",
+                "material": [
+                    {
+                        "id": branch["record_id"],
+                        "why": "It owns the exact mechanism and discriminator.",
+                    }
+                ],
+                "restricted_uses": [
+                    "Use only for the selected targeted verification."
+                ],
+            },
+        )
         strategy = self._execute_semantic(
             RECORD_STRATEGY,
             {
@@ -1711,6 +1728,13 @@ class MissionInterfaceTests(unittest.TestCase):
                         "owner_refs": [
                             {"id": branch["record_id"], "role": "selected Branch"}
                         ],
+                        "formal_request": {
+                            "purpose": "targeted_verification",
+                            "context": {
+                                "id": formal_context["record_id"],
+                                "role": "exact formal assignment Context",
+                            },
+                        },
                     }
                 ],
                 "attention_actions": [
@@ -1732,6 +1756,25 @@ class MissionInterfaceTests(unittest.TestCase):
             },
         )
         self.assertEqual(strategy["revision"], 3)
+        persisted_context = self.store.read_context_revision(
+            "context.interface.formal-check"
+        )
+        strategy_id = str(strategy["record_id"]).partition(":")[2]
+        persisted_strategy = self.store.read_strategy_revision(
+            mission_id="mission.1", strategy_id=strategy_id
+        )
+        self.assertEqual(
+            persisted_strategy["payload"]["selected_bets"][0]["formal_request"],
+            {
+                "purpose": "targeted_verification",
+                "context_ref": {
+                    "kind": "context",
+                    "identity": "context.interface.formal-check",
+                    "revision": persisted_context["revision"],
+                    "payload_sha256": persisted_context["payload_digest"],
+                },
+            },
+        )
 
         synthesis_input = {
             "relation_question": (

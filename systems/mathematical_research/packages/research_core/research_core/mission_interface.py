@@ -1740,7 +1740,7 @@ class MissionInterface:
                     mission_id=self._mission_id,
                 )
                 source = None
-            elif operation in {ORIENT, RETRIEVE}:
+            elif operation in {ORIENT, RETRIEVE, RECORD_CONTEXT}:
                 authority = read_current_executive_epoch_authority(
                     self._store,
                     cas=self._cas,
@@ -1887,17 +1887,62 @@ class MissionInterface:
                 )
             if operation == RECORD_CONTEXT:
                 material = list(semantic_input.get("material", ()))
-                dependencies = list(semantic_input.get("dependencies", ()))
-                record_ids = [item["id"] for item in material] + [
-                    item["id"] for item in dependencies
-                ]
-                resolved = (
-                    self._native_references_for_record_ids(source, record_ids)
-                    if record_ids
-                    else []
+                context_dependencies = list(
+                    semantic_input.get("dependencies", ())
                 )
-                material_references = resolved[: len(material)]
-                dependency_references = resolved[len(material) :]
+                record_ids = [item["id"] for item in material] + [
+                    item["id"] for item in context_dependencies
+                ]
+                resolved: list[Mapping[str, Any] | None] = [
+                    None for _item in record_ids
+                ]
+                legacy_positions: list[int] = []
+                legacy_ids: list[Any] = []
+                direct_kinds = {
+                    "mission",
+                    "strategy",
+                    "branch",
+                    "candidate",
+                    "context",
+                    "evidence",
+                }
+                for index, record_id in enumerate(record_ids):
+                    kind, _identity = self._parse_record_id(record_id)
+                    if kind in direct_kinds:
+                        try:
+                            resolved[index], _dependency = (
+                                self._resolve_owner_selector({"id": record_id})
+                            )
+                        except (
+                            StaleCommandError,
+                            WorkspaceIntegrityError,
+                            ValueError,
+                        ):
+                            pass
+                    if resolved[index] is None:
+                        legacy_positions.append(index)
+                        legacy_ids.append(record_id)
+                if legacy_ids:
+                    if source is None:
+                        raise ValueError(
+                            "requested legacy material is unavailable from current owners"
+                        )
+                    legacy_references = self._native_references_for_record_ids(
+                        source, legacy_ids
+                    )
+                    for index, reference in zip(
+                        legacy_positions, legacy_references
+                    ):
+                        resolved[index] = reference
+                if any(reference is None for reference in resolved):
+                    raise WorkspaceIntegrityError(
+                        "Context material resolution did not produce exact owner references"
+                    )
+                exact_references = [
+                    reference for reference in resolved if reference is not None
+                ]
+                material_references = exact_references[: len(material)]
+                dependency_references = exact_references[len(material) :]
                 context_kind, context_id = self._parse_record_id(
                     semantic_input["context_id"]
                 )
@@ -1906,7 +1951,7 @@ class MissionInterface:
 
                 reference_inputs = list(
                     zip(
-                        material + dependencies,
+                        material + context_dependencies,
                         material_references + dependency_references,
                     )
                 )
@@ -1918,7 +1963,7 @@ class MissionInterface:
                         {
                             "reference": reference,
                             "retrieval": str(item["id"]),
-                            "provenance": "current owner Context catalog",
+                            "provenance": "current owner resolution",
                         },
                     )
 
@@ -1972,7 +2017,7 @@ class MissionInterface:
                             ),
                         }
                         for item, reference in zip(
-                            dependencies, dependency_references
+                            context_dependencies, dependency_references
                         )
                     ],
                 )
@@ -2519,12 +2564,21 @@ class MissionInterface:
                 dependencies = self._merge_dependency_heads(
                     dependencies, row_dependencies
                 )
-                result.append(
-                    {
-                        **{key: value for key, value in row.items() if key != "owner_refs"},
-                        "owner_refs": refs,
+                projected = {
+                    key: value
+                    for key, value in row.items()
+                    if key not in {"owner_refs", "formal_request"}
+                }
+                if "formal_request" in row:
+                    formal_request = row["formal_request"]
+                    projected["formal_request"] = {
+                        "purpose": formal_request["purpose"],
+                        "context_ref": exact(
+                            formal_request["context"], kind="context"
+                        ),
                     }
-                )
+                projected["owner_refs"] = refs
+                result.append(projected)
             return result
 
         causal_inputs = [

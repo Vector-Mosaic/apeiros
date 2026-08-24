@@ -116,6 +116,15 @@ class MissionOperationContractTests(unittest.TestCase):
                 "reconsideration_conditions",
             },
         )
+        selected_bet = strategy["properties"]["selected_bets"]["items"]
+        self.assertNotIn("formal_request", selected_bet["required"])
+        formal_request = selected_bet["properties"]["formal_request"]
+        self.assertEqual(
+            set(formal_request["properties"]), {"purpose", "context"}
+        )
+        self.assertEqual(
+            set(formal_request["required"]), {"purpose", "context"}
+        )
         serialized = json.dumps(strategy, sort_keys=True)
         for owner_fact in (
             "strategy_id",
@@ -139,9 +148,57 @@ class MissionOperationContractTests(unittest.TestCase):
                     )
                 }
             ],
+            "selected_bets": [
+                {
+                    "bet": "falsify the normalized local-kernel route",
+                    "discriminator": "find one exact sign-changing input",
+                    "formal_request": {
+                        "purpose": "targeted_falsification",
+                        "context": {
+                            "id": "context:normalized-local-kernel",
+                            "role": "formal_attempt_context",
+                        },
+                    },
+                }
+            ],
         }
         request = _request(RECORD_STRATEGY, semantic_input)
         self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+        without_formal_request = json.loads(json.dumps(semantic_input))
+        del without_formal_request["selected_bets"][0]["formal_request"]
+        self.assertEqual(
+            deep_thaw(
+                validate_semantic_request(
+                    _request(RECORD_STRATEGY, without_formal_request)
+                )
+            ),
+            _request(RECORD_STRATEGY, without_formal_request),
+        )
+        for invalid_request in (
+            {
+                "purpose": "open_ended_research",
+                "context": {
+                    "id": "context:normalized-local-kernel",
+                    "role": "formal_attempt_context",
+                },
+            },
+            {
+                "purpose": "targeted_verification",
+                "context": {
+                    "id": "context:normalized-local-kernel",
+                    "role": "formal_attempt_context",
+                },
+                "timeout": 60,
+            },
+        ):
+            invalid = json.loads(json.dumps(semantic_input))
+            invalid["selected_bets"][0]["formal_request"] = invalid_request
+            with self.subTest(formal_request=invalid_request):
+                with self.assertRaises(MissionOperationContractError) as rejected:
+                    validate_semantic_request(_request(RECORD_STRATEGY, invalid))
+                self.assertEqual(
+                    rejected.exception.code, "mission_operation_request_invalid"
+                )
         semantic_input["mission_continuation"] = "later"
         with self.assertRaises(MissionOperationContractError) as continuation:
             validate_semantic_request(_request(RECORD_STRATEGY, semantic_input))

@@ -557,6 +557,9 @@ class MissionFrontierTests(unittest.TestCase):
     def test_strategy_semantic_reordering_is_store_noop(self) -> None:
         branch_a = self._branch(branch_id="branch.a", revival=False)
         branch_b = self._branch(branch_id="branch.b", revival=False)
+        formal_context = _ref(
+            "context", "context.formal-a", revision=2, digest="c" * 64
+        )
         kwargs = {
             "project_id": "project.rh",
             "mission_id": "mission.rh",
@@ -575,6 +578,10 @@ class MissionFrontierTests(unittest.TestCase):
                     "bet": "bet a",
                     "discriminator": "test a",
                     "owner_refs": (branch_a.to_reference(),),
+                    "formal_request": {
+                        "purpose": "targeted_verification",
+                        "context_ref": formal_context,
+                    },
                 },
             ),
             "attention_actions": (
@@ -598,6 +605,30 @@ class MissionFrontierTests(unittest.TestCase):
             actor="executive",
             expected_canonical_authority_digest=AUTHORITY_DIGEST,
         )
+        self.assertEqual(
+            (self.store.last_strategy_dependencies or {})[
+                "context:context.formal-a"
+            ],
+            (2, "c" * 64),
+        )
+        formal_bet = next(
+            item
+            for item in first.record.document["selected_bets"]
+            if "formal_request" in item
+        )
+        self.assertEqual(
+            formal_bet["formal_request"],
+            {
+                "purpose": "targeted_verification",
+                "context_ref": formal_context,
+            },
+        )
+        ordinary_bet = next(
+            item
+            for item in first.record.document["selected_bets"]
+            if item["bet"] == "bet b"
+        )
+        self.assertNotIn("formal_request", ordinary_bet)
         reordered = dict(kwargs)
         reordered["selected_bets"] = tuple(reversed(kwargs["selected_bets"]))
         reordered["attention_actions"] = tuple(
@@ -613,6 +644,45 @@ class MissionFrontierTests(unittest.TestCase):
             expected_canonical_authority_digest=AUTHORITY_DIGEST,
         )
         self.assertEqual(outcome, {"status": "no_op", "revision": 2})
+
+    def test_formal_request_rejects_wrong_purpose_kind_and_extra_fields(self) -> None:
+        base = {
+            "project_id": "project.rh",
+            "mission_id": "mission.rh",
+            "strategy_id": "strategy.rh",
+            "mission_continuation": "continue",
+            "integrated_comparison": "One exact discriminator warrants a formal check.",
+        }
+        invalid_requests = (
+            {
+                "purpose": "open_ended_research",
+                "context_ref": _ref("context", "context.formal"),
+            },
+            {
+                "purpose": "targeted_falsification",
+                "context_ref": _ref("candidate", "candidate.not-context"),
+            },
+            {
+                "purpose": "targeted_verification",
+                "context_ref": _ref("context", "context.formal"),
+                "max_attempts": 1,
+            },
+        )
+        for formal_request in invalid_requests:
+            with self.subTest(formal_request=formal_request):
+                with self.assertRaisesRegex(ValueError, "unsupported|context|closed"):
+                    prepare_strategy_revision(
+                        self.store,
+                        **base,
+                        selected_bets=(
+                            {
+                                "bet": "test one exact discriminator",
+                                "discriminator": "derive or falsify the identity",
+                                "owner_refs": (),
+                                "formal_request": formal_request,
+                            },
+                        ),
+                    )
 
     def test_opportunity_portfolio_is_pure_explicit_and_order_neutral(self) -> None:
         branch_a = self._branch(branch_id="branch.a")

@@ -82,6 +82,9 @@ _GENEALOGY = {"split_from", "merge_of", "successor_of", "supersedes"}
 _ATTENTION = {"active", "available", "dormant", "superseded"}
 _OPPORTUNITY_RELATION = {"alternative", "complement"}
 _MISSION_CONTINUATION = {"continue", "pause", "closeout"}
+_FORMAL_REQUEST_PURPOSE = {"targeted_falsification", "targeted_verification"}
+_FORMAL_REQUEST_KEYS = {"purpose", "context_ref"}
+_SELECTED_BET_KEYS = {"bet", "discriminator", "owner_refs"}
 _DEPENDENCY_PREFIX = {
     "mission": "mission",
     "branch": "branch",
@@ -242,6 +245,49 @@ def _records(
     return tuple(item for _, item in sorted(zip(encoded, result), key=lambda pair: pair[0]))
 
 
+def _selected_bets(values: Any) -> tuple[Mapping[str, Any], ...]:
+    """Normalize Strategy bets; an optional formal request binds one Context."""
+
+    result: list[Mapping[str, Any]] = []
+    for index, raw in enumerate(_sequence(values, "selected_bets")):
+        label = f"selected_bets[{index}]"
+        item = _mapping(raw, label)
+        if not _SELECTED_BET_KEYS.issubset(item) or set(item) - (
+            _SELECTED_BET_KEYS | {"formal_request"}
+        ):
+            raise ValueError(f"{label} has the wrong closed shape")
+        normalized: dict[str, Any] = {
+            "bet": _text(item["bet"], f"{label}.bet"),
+            "discriminator": _text(
+                item["discriminator"], f"{label}.discriminator"
+            ),
+            "owner_refs": list(_refs(item["owner_refs"], f"{label}.owner_refs")),
+        }
+        if "formal_request" in item:
+            request = _mapping(item["formal_request"], f"{label}.formal_request")
+            if set(request) != _FORMAL_REQUEST_KEYS:
+                raise ValueError(f"{label}.formal_request has the wrong closed shape")
+            normalized["formal_request"] = {
+                "purpose": _enum(
+                    request["purpose"],
+                    f"{label}.formal_request.purpose",
+                    _FORMAL_REQUEST_PURPOSE,
+                ),
+                "context_ref": _ref(
+                    request["context_ref"],
+                    f"{label}.formal_request.context_ref",
+                    required_kind="context",
+                ),
+            }
+        result.append(deep_freeze(normalized))
+    encoded = tuple(canonical_json_bytes(item) for item in result)
+    if len(encoded) != len(set(encoded)):
+        raise ValueError("selected_bets must not contain duplicate meanings")
+    return tuple(
+        item for _, item in sorted(zip(encoded, result), key=lambda pair: pair[0])
+    )
+
+
 def _normalize_branch(document: Mapping[str, Any]) -> Mapping[str, Any]:
     document = _mapping(document, "Discovery Branch")
     if set(document) != _BRANCH_KEYS:
@@ -364,13 +410,7 @@ def _normalize_strategy(document: Mapping[str, Any]) -> Mapping[str, Any]:
                 enums={"relationship": frozenset(_OPPORTUNITY_RELATION)},
             )
         ),
-        "selected_bets": list(
-            _records(
-                document["selected_bets"],
-                "selected_bets",
-                fields={"bet": "text", "discriminator": "text", "owner_refs": "refs"},
-            )
-        ),
+        "selected_bets": list(_selected_bets(document["selected_bets"])),
         "attention_actions": list(attention),
         "context_treatment": list(
             _records(
