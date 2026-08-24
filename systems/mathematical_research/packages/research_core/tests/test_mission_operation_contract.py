@@ -19,9 +19,12 @@ from research_core.mission_operation_contract import (  # noqa: E402
     MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
     MissionOperationContractError,
     ORIENT,
+    RECORD_BRANCH,
+    RECORD_CANDIDATE,
     RECORD_CONTEXT,
     RECORD_STRATEGY,
     RETRIEVE,
+    SYNTHESIZE,
     mission_operation,
     mission_operation_contract,
     parse_semantic_request_bytes,
@@ -44,15 +47,18 @@ def _request(operation: str, input_value: dict[str, object]) -> dict[str, object
 
 
 class MissionOperationContractTests(unittest.TestCase):
-    def test_one_owner_has_exactly_six_distinct_capabilities(self) -> None:
+    def test_one_owner_has_exactly_nine_distinct_capabilities(self) -> None:
         self.assertEqual(
             MISSION_OPERATION_ORDER,
             (
                 ORIENT,
                 RETRIEVE,
-                RECORD_STRATEGY,
                 RECORD_CONTEXT,
                 INTERPRET_MATERIAL,
+                RECORD_CANDIDATE,
+                RECORD_BRANCH,
+                SYNTHESIZE,
+                RECORD_STRATEGY,
                 CHECKPOINT,
             ),
         )
@@ -88,14 +94,27 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             set(strategy["properties"]),
             {
-                "decision",
-                "rationale",
-                "next_action",
-                "selected_evidence",
+                "mission_continuation",
+                "integrated_comparison",
+                "causal_inputs",
+                "serious_opportunities",
+                "selected_bets",
+                "attention_actions",
+                "context_treatment",
+                "creativity_treatment",
+                "reconsideration_conditions",
+                "reversal_conditions",
+                "revival_conditions",
+                "owner_refs",
             },
         )
         self.assertEqual(
-            set(strategy["required"]), {"decision", "rationale", "next_action"}
+            set(strategy["required"]),
+            {
+                "mission_continuation",
+                "integrated_comparison",
+                "reconsideration_conditions",
+            },
         )
         serialized = json.dumps(strategy, sort_keys=True)
         for owner_fact in (
@@ -108,17 +127,141 @@ class MissionOperationContractTests(unittest.TestCase):
             self.assertNotIn(owner_fact, serialized)
 
         semantic_input = {
-            "decision": "Test the next discriminating implication.",
-            "rationale": "It is the current mathematical frontier.",
-            "next_action": "Normalize the candidate implication and try to falsify it.",
-            "selected_evidence": ["evidence:current-obstruction"],
+            "mission_continuation": "continue",
+            "integrated_comparison": (
+                "The obstruction branch has a sharper discriminator than the "
+                "available contour-transfer branch."
+            ),
+            "reconsideration_conditions": [
+                {
+                    "condition": (
+                        "Reconsider when the obstruction survives the normalized test."
+                    )
+                }
+            ],
         }
         request = _request(RECORD_STRATEGY, semantic_input)
         self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
-        del semantic_input["decision"]
+        semantic_input["mission_continuation"] = "later"
+        with self.assertRaises(MissionOperationContractError) as continuation:
+            validate_semantic_request(_request(RECORD_STRATEGY, semantic_input))
+        self.assertEqual(
+            continuation.exception.code, "mission_operation_request_invalid"
+        )
+        semantic_input["mission_continuation"] = "continue"
+        del semantic_input["integrated_comparison"]
         with self.assertRaises(MissionOperationContractError) as missing:
             validate_semantic_request(_request(RECORD_STRATEGY, semantic_input))
         self.assertEqual(missing.exception.code, "mission_operation_request_invalid")
+
+    def test_productive_owner_inputs_are_sparse_and_have_no_research_budgets(self) -> None:
+        candidate = {
+            "candidate_id": "candidate:local-obstruction",
+            "proposal_kind": "lemma",
+            "exact_statement": "The normalized obstruction is positive at n=3.",
+            "standing": {
+                "status": "open",
+                "basis": "The exact finite calculation has not been generalized.",
+            },
+        }
+        branch = {
+            "branch_id": "branch:normalized-obstruction",
+            "question": "Does the sign obstruction persist after normalization?",
+            "leverage_fingerprint": "A surviving sign defect rules out this route.",
+            "target_hook": "candidate:local-obstruction",
+        }
+        self.assertEqual(
+            deep_thaw(
+                validate_semantic_request(_request(RECORD_CANDIDATE, candidate))
+            ),
+            _request(RECORD_CANDIDATE, candidate),
+        )
+        self.assertEqual(
+            deep_thaw(validate_semantic_request(_request(RECORD_BRANCH, branch))),
+            _request(RECORD_BRANCH, branch),
+        )
+
+        serialized = json.dumps(
+            {
+                operation: deep_thaw(semantic_request_schema(operation))
+                for operation in MISSION_OPERATION_ORDER
+            },
+            sort_keys=True,
+        )
+        for arbitrary_limit in (
+            "token_budget",
+            "time_budget",
+            "max_workers",
+            "worker_quota",
+            "tool_cap",
+            "objective_cap",
+            "payload_cap",
+            "timeout",
+            "deadline",
+            '"score"',
+            '"rank"',
+        ):
+            self.assertNotIn(arbitrary_limit, serialized)
+
+    def test_synthesis_can_record_zero_or_partially_accepted_consequences(self) -> None:
+        semantic_input = {
+            "relation_question": "Do these two obstructions compose?",
+            "inputs": [
+                {"id": "evidence:first", "role": "premise"},
+                {"id": "candidate:second", "role": "comparison"},
+            ],
+            "compatibility_analysis": "They share the same normalization.",
+            "derivation_or_incompatibility": "No further consequence is justified yet.",
+            "scope": "The two exact interpreted inputs only.",
+            "strength": "heuristic",
+            "edge_survival": "The shared normalization edge survives.",
+            "consequences": [],
+        }
+        request = _request(SYNTHESIZE, semantic_input)
+        self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+
+        one_input = json.loads(json.dumps(request))
+        one_input["input"]["inputs"] = one_input["input"]["inputs"][:1]
+        with self.assertRaises(MissionOperationContractError) as caught:
+            validate_semantic_request(one_input)
+        self.assertEqual(caught.exception.code, "mission_operation_request_invalid")
+
+        result = {
+            "schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": SYNTHESIZE,
+            "status": "completed",
+            "result": {
+                "records": [
+                    {
+                        "record_id": "evidence:derived",
+                        "revision": 1,
+                        "semantic_summary": "One consequence survived.",
+                    }
+                ],
+                "rejections": [
+                    {
+                        "consequence_index": 1,
+                        "message": "The candidate consequence overclaimed its scope.",
+                    }
+                ],
+                "semantic_summary": "Each stated consequence was handled independently.",
+            },
+            "error": None,
+        }
+        self.assertEqual(deep_thaw(validate_semantic_result(SYNTHESIZE, result)), result)
+
+    def test_checkpoint_has_no_model_authored_disposition(self) -> None:
+        request = _request(CHECKPOINT, {})
+        self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+        for removed_field in ("disposition", "summary", "carried", "next_focus"):
+            with self.subTest(removed_field=removed_field):
+                with self.assertRaises(MissionOperationContractError) as caught:
+                    validate_semantic_request(
+                        _request(CHECKPOINT, {removed_field: "model-authored control"})
+                    )
+                self.assertEqual(
+                    caught.exception.code, "mission_operation_request_invalid"
+                )
 
     def test_subset_can_omit_but_cannot_redefine_or_reorder_branches(self) -> None:
         selected = (CHECKPOINT, ORIENT, RECORD_CONTEXT)

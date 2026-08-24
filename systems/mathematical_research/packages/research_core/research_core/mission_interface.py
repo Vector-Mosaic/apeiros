@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .canonical_snapshot import load_canonical_snapshot
+from .candidate_contract import (
+    commit_candidate_revision,
+    prepare_candidate_revision,
+    read_candidate_revision,
+)
 from .context_catalog import (
     commit_context_revision,
     issue_context_catalog,
@@ -45,6 +50,7 @@ from .mission_executive import (
 )
 from .mission_evidence import (
     CaptureScope,
+    InterpretedOwnerReference,
     RawCaptureArtifactInput,
     commit_evidence_meaning,
     commit_raw_capture,
@@ -52,6 +58,17 @@ from .mission_evidence import (
     prepare_raw_capture,
     read_evidence_meaning,
     read_raw_capture,
+)
+from .mission_frontier import (
+    commit_branch_revision,
+    commit_strategy_revision,
+    derive_opportunity_portfolio,
+    list_mission_branch_heads,
+    prepare_branch_revision,
+    prepare_strategy_revision,
+    read_branch_revision,
+    read_mission_strategy_head,
+    read_strategy_revision,
 )
 from .mission_model import (
     MissionBundle,
@@ -68,9 +85,12 @@ from .mission_operation_contract import (
     INTERPRET_MATERIAL,
     MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
     ORIENT,
+    RECORD_BRANCH,
+    RECORD_CANDIDATE,
     RECORD_CONTEXT,
     RECORD_STRATEGY,
     RETRIEVE,
+    SYNTHESIZE,
     MissionOperationContractError,
     mission_operation,
     project_operation_capabilities,
@@ -91,6 +111,7 @@ from .workspace_store import (
     WorkspaceIntegrityError,
     WorkspaceStore,
 )
+from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
 
 
 MISSION_INTERFACE_STABILITY = "noncanonical_runtime"
@@ -318,6 +339,20 @@ def _readable_content(value: Any) -> str:
     return canonical_json_bytes(_readable_research_value(value)).decode("utf-8")
 
 
+def _same_evidence_meaning(left: Any, right: Any) -> bool:
+    """Compare Evidence meaning while ignoring only its revision ordinal."""
+
+    left_payload = deep_thaw(left.evidence.to_payload())
+    right_payload = deep_thaw(right.evidence.to_payload())
+    left_payload.pop("revision", None)
+    right_payload.pop("revision", None)
+    return (
+        canonical_json_bytes(left_payload) == canonical_json_bytes(right_payload)
+        and left.sources == right.sources
+        and left.interpreted_inputs == right.interpreted_inputs
+    )
+
+
 def _semantic_owner_failure_code(operation: str, exc: BaseException) -> str:
     if isinstance(exc, MissionOperationContractError):
         return exc.code
@@ -341,6 +376,9 @@ def _semantic_owner_failure_code(operation: str, exc: BaseException) -> str:
     if operation == RETRIEVE and isinstance(exc, (KeyError, TypeError, ValueError)):
         return "mission_material_not_found"
     return {
+        RECORD_CANDIDATE: "mission_candidate_rejected",
+        RECORD_BRANCH: "mission_branch_rejected",
+        SYNTHESIZE: "mission_synthesis_rejected",
         RECORD_STRATEGY: "mission_strategy_rejected",
         RECORD_CONTEXT: "mission_context_rejected",
         INTERPRET_MATERIAL: "mission_material_not_preserved",
@@ -1302,6 +1340,344 @@ class MissionInterface:
             )
         )
 
+    def _resolve_owner_selector(
+        self,
+        value: Mapping[str, Any],
+        *,
+        allowed_kinds: frozenset[str] | None = None,
+    ) -> tuple[Mapping[str, Any], tuple[str, tuple[int, str]] | None]:
+        """Resolve one model selector to an exact direct-owner revision.
+
+        Omitting ``revision`` selects and dependency-binds the current head.
+        Supplying ``revision`` deliberately selects immutable historical meaning
+        and therefore does not pretend that revision is the current head.
+        """
+
+        if not isinstance(value, Mapping):
+            raise ValueError("owner selector must be an object")
+        kind, identity = self._parse_record_id(value["id"])
+        if allowed_kinds is not None and kind not in allowed_kinds:
+            raise ValueError(
+                f"record {kind}:{identity} is not an allowed owner kind here"
+            )
+        revision = value.get("revision")
+        if revision is not None:
+            revision = _require_int_or_none(revision, "owner selector revision")
+
+        if kind == "context":
+            persisted = read_context_revision(
+                self._store, context_id=identity, revision=revision
+            )
+            if persisted.record.document["mission_id"] != self._mission_id:
+                raise ValueError("Context belongs to another Mission")
+            selected_revision = persisted.revision
+            payload_digest = persisted.payload_digest
+        elif kind == "evidence":
+            persisted_evidence = read_evidence_meaning(
+                self._store, evidence_id=identity, revision=revision
+            )
+            if persisted_evidence.evidence.subject.get("mission_id") != self._mission_id:
+                raise ValueError("Evidence belongs to another Mission")
+            selected_revision = persisted_evidence.revision
+            payload_digest = persisted_evidence.payload_digest
+        elif kind == "candidate":
+            persisted_candidate = read_candidate_revision(
+                self._store,
+                mission_id=self._mission_id,
+                candidate_id=identity,
+                revision=revision,
+            )
+            selected_revision = persisted_candidate.revision
+            payload_digest = persisted_candidate.payload_digest
+        elif kind == "branch":
+            persisted_branch = read_branch_revision(
+                self._store,
+                mission_id=self._mission_id,
+                branch_id=identity,
+                revision=revision,
+            )
+            selected_revision = persisted_branch.revision
+            payload_digest = persisted_branch.record.payload_sha256
+        elif kind == "strategy":
+            persisted_strategy = read_strategy_revision(
+                self._store,
+                mission_id=self._mission_id,
+                strategy_id=identity,
+                revision=revision,
+            )
+            selected_revision = persisted_strategy.revision
+            payload_digest = persisted_strategy.record.payload_sha256
+        elif kind == "mission":
+            if identity != self._mission_id:
+                raise ValueError("Mission selector identifies another Mission")
+            object_id = TypedWorkspaceId(IdentityKind.MISSION, identity)
+            stored = (
+                self._store.get_head(object_id)
+                if revision is None
+                else self._store.get_revision(RevisionRef(object_id, revision))
+            )
+            if stored is None:
+                raise StaleCommandError(
+                    f"Mission revision is absent: {identity}"
+                    + ("" if revision is None else f"@{revision}")
+                )
+            selected_revision = stored.reference.revision
+            payload_digest = stored.payload_digest
+        else:
+            raise ValueError(f"record kind {kind!r} is not a direct semantic owner")
+
+        exact = {
+            "kind": kind,
+            "identity": identity,
+            "revision": selected_revision,
+            "payload_sha256": payload_digest,
+        }
+        dependency = (
+            (f"{kind}:{identity}", (selected_revision, payload_digest))
+            if revision is None
+            else None
+        )
+        return exact, dependency
+
+    def _resolve_owner_selectors(
+        self,
+        values: list[Mapping[str, Any]],
+        *,
+        allowed_kinds: frozenset[str] | None = None,
+    ) -> tuple[list[Mapping[str, Any]], dict[str, tuple[int, str]]]:
+        references: list[Mapping[str, Any]] = []
+        dependencies: dict[str, tuple[int, str]] = {}
+        for value in values:
+            reference, dependency = self._resolve_owner_selector(
+                value, allowed_kinds=allowed_kinds
+            )
+            references.append(reference)
+            if dependency is not None:
+                key, head = dependency
+                previous = dependencies.get(key)
+                if previous is not None and previous != head:
+                    raise ValueError(f"selector set cites conflicting current heads for {key}")
+                dependencies[key] = head
+        return references, dependencies
+
+    @staticmethod
+    def _candidate_owner_reference(reference: Mapping[str, Any]) -> Mapping[str, Any]:
+        if reference["kind"] not in {"evidence", "context", "branch", "candidate"}:
+            raise ValueError("Candidate references must identify an interpreted owner")
+        return {
+            "kind": reference["kind"],
+            "id": reference["identity"],
+            "revision": reference["revision"],
+            "digest_sha256": reference["payload_sha256"],
+        }
+
+    @staticmethod
+    def _candidate_genealogy_reference(
+        reference: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        if reference["kind"] != "candidate":
+            raise ValueError("Candidate genealogy must identify another Candidate")
+        return {
+            "candidate_id": reference["identity"],
+            "revision": reference["revision"],
+            "digest_sha256": reference["payload_sha256"],
+        }
+
+    @staticmethod
+    def _merge_dependency_heads(
+        *values: Mapping[str, tuple[int, str]],
+    ) -> dict[str, tuple[int, str]]:
+        merged: dict[str, tuple[int, str]] = {}
+        for value in values:
+            for key, head in value.items():
+                if key in merged and merged[key] != tuple(head):
+                    raise ValueError(f"semantic input cites conflicting current heads for {key}")
+                merged[key] = (int(head[0]), str(head[1]))
+        return merged
+
+    @classmethod
+    def _parse_retrieval_id(cls, value: Any) -> tuple[str, str, int | None]:
+        kind, identity_with_revision = cls._parse_record_id(value)
+        identity, marker, suffix = identity_with_revision.rpartition("@")
+        if not marker:
+            return kind, identity_with_revision, None
+        if not identity or not suffix.isdecimal() or int(suffix) < 1:
+            raise ValueError(
+                "historical record ids must have the form <kind>:<identity>@<revision>"
+            )
+        return kind, identity, int(suffix)
+
+    def _direct_readable_item(self, value: Any) -> Mapping[str, Any] | None:
+        kind, identity, revision = self._parse_retrieval_id(value)
+        if kind == "candidate":
+            persisted = read_candidate_revision(
+                self._store,
+                mission_id=self._mission_id,
+                candidate_id=identity,
+                revision=revision,
+            )
+            document = persisted.record.document
+            selected_revision = persisted.revision
+        elif kind == "branch":
+            persisted_branch = read_branch_revision(
+                self._store,
+                mission_id=self._mission_id,
+                branch_id=identity,
+                revision=revision,
+            )
+            document = persisted_branch.record.document
+            selected_revision = persisted_branch.revision
+        elif kind == "strategy":
+            persisted_strategy = read_strategy_revision(
+                self._store,
+                mission_id=self._mission_id,
+                strategy_id=identity,
+                revision=revision,
+            )
+            document = persisted_strategy.record.document
+            selected_revision = persisted_strategy.revision
+        elif kind == "context":
+            persisted_context = read_context_revision(
+                self._store, context_id=identity, revision=revision
+            )
+            if persisted_context.record.document["mission_id"] != self._mission_id:
+                raise ValueError("Context belongs to another Mission")
+            document = persisted_context.record.document
+            selected_revision = persisted_context.revision
+        elif kind == "evidence":
+            persisted_evidence = read_evidence_meaning(
+                self._store, evidence_id=identity, revision=revision
+            )
+            if persisted_evidence.evidence.subject.get("mission_id") != self._mission_id:
+                raise ValueError("Evidence belongs to another Mission")
+            document = persisted_evidence.evidence.to_payload()
+            selected_revision = persisted_evidence.revision
+        elif kind == "capture":
+            if revision is not None:
+                raise ValueError("immutable raw Capture has no revision selector")
+            capture = read_raw_capture(self._store, capture_id=identity)
+            if capture.mission_id != self._mission_id:
+                raise ValueError("raw Capture belongs to another Mission")
+            document = capture.to_payload()
+            selected_revision = None
+        else:
+            return None
+        outward_id = self._record_id(kind, identity)
+        if selected_revision is not None:
+            outward_id += f"@{selected_revision}"
+        return {
+            "id": outward_id,
+            "kind": kind,
+            "title": identity,
+            "readable_content": _readable_content(document),
+            "completeness": "complete",
+        }
+
+    @staticmethod
+    def _exact_references_in(value: Any) -> tuple[Mapping[str, Any], ...]:
+        found: dict[bytes, Mapping[str, Any]] = {}
+
+        def visit(item: Any) -> None:
+            if isinstance(item, Mapping):
+                if set(item) == {
+                    "kind",
+                    "identity",
+                    "revision",
+                    "payload_sha256",
+                }:
+                    found.setdefault(canonical_json_bytes(item), item)
+                else:
+                    for nested in item.values():
+                        visit(nested)
+            elif isinstance(item, (list, tuple)):
+                for nested in item:
+                    visit(nested)
+
+        visit(value)
+        return tuple(found[key] for key in sorted(found))
+
+    def _direct_frontier_panorama_items(self) -> list[Mapping[str, Any]]:
+        """Read direct current frontier owners and the pure portfolio view."""
+
+        try:
+            strategy = read_mission_strategy_head(
+                self._store, mission_id=self._mission_id
+            )
+        except (StaleCommandError, ValueError):
+            return []
+        branches = list_mission_branch_heads(
+            self._store, mission_id=self._mission_id
+        )
+        candidate_rows = self._store.list_mission_candidate_heads(self._mission_id)
+        items: list[Mapping[str, Any]] = [
+            {
+                "id": self._record_id(
+                    "strategy", strategy.record.document["strategy_id"]
+                ),
+                "kind": "strategy",
+                "title": str(strategy.record.document["strategy_id"]),
+                "readable_content": _readable_content(strategy.record.document),
+                "completeness": "structured_view",
+            }
+        ]
+        items.extend(
+            {
+                "id": self._record_id(
+                    "branch", branch.record.document["branch_id"]
+                ),
+                "kind": "branch",
+                "title": str(branch.record.document["branch_id"]),
+                "readable_content": _readable_content(branch.record.document),
+                "completeness": "structured_view",
+            }
+            for branch in branches
+        )
+        candidate_refs: list[Mapping[str, Any]] = []
+        for row in candidate_rows:
+            document = row["payload"]
+            candidate_refs.append(
+                {
+                    "kind": "candidate",
+                    "identity": row["candidate_id"],
+                    "revision": row["revision"],
+                    "payload_sha256": row["payload_digest"],
+                }
+            )
+            items.append(
+                {
+                    "id": self._record_id("candidate", row["candidate_id"]),
+                    "kind": "candidate",
+                    "title": str(row["candidate_id"]),
+                    "readable_content": _readable_content(document),
+                    "completeness": "structured_view",
+                }
+            )
+        incorporated = {
+            canonical_json_bytes(item)
+            for item in self._exact_references_in(strategy.record.document)
+        }
+        frontier_refs = [branch.to_reference() for branch in branches] + candidate_refs
+        unincorporated = [
+            item
+            for item in frontier_refs
+            if canonical_json_bytes(item) not in incorporated
+        ]
+        portfolio = derive_opportunity_portfolio(
+            strategy=strategy,
+            branch_heads=branches,
+            unincorporated_owner_refs=unincorporated,
+        )
+        items.append(
+            {
+                "id": "view:opportunity-portfolio",
+                "kind": "opportunity_portfolio_view",
+                "title": "Current opportunity portfolio",
+                "readable_content": _readable_content(portfolio),
+                "completeness": "structured_view",
+            }
+        )
+        return items
+
     def preview_semantic_operation(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         parsed = deep_thaw(validate_semantic_request(request))
         operation = str(parsed["operation"])
@@ -1347,33 +1723,62 @@ class MissionInterface:
                     "executive_epoch_unavailable",
                     "No current Executive Epoch authorizes semantic work.",
                 )
-            if operation == INTERPRET_MATERIAL:
-                # Interpretation reads exact Capture owners directly.  Building the
-                # legacy catalog here would incorrectly require an already-committed
-                # successor Evidence head to have a legacy own-root closure on replay.
+            if operation in {
+                INTERPRET_MATERIAL,
+                RECORD_CANDIDATE,
+                RECORD_BRANCH,
+                SYNTHESIZE,
+                RECORD_STRATEGY,
+                CHECKPOINT,
+            }:
+                # Successor writes resolve their exact direct owners. Building the
+                # legacy catalog here would incorrectly restore aggregate/closure
+                # authority over independent heads.
                 authority = read_current_executive_epoch_authority(
                     self._store,
                     cas=self._cas,
                     mission_id=self._mission_id,
                 )
                 source = None
+            elif operation in {ORIENT, RETRIEVE}:
+                authority = read_current_executive_epoch_authority(
+                    self._store,
+                    cas=self._cas,
+                    mission_id=self._mission_id,
+                )
+                try:
+                    source = self._executive_context_source(authority)
+                except (StaleCommandError, WorkspaceIntegrityError, ValueError):
+                    source = None
             else:
                 authority, source = self._semantic_authority_and_source()
             if operation == ORIENT:
-                panorama = _require_operation_value(
-                    issue_native_context_panorama(source), operation
-                )
-                items = self._readable_panorama_items(panorama.document)
+                direct_items = self._direct_frontier_panorama_items()
+                if source is None:
+                    items = list(direct_items)
+                    routes: Mapping[str, Any] = {}
+                    uncertainty = [
+                        "Legacy aggregate material is not a current owner route; "
+                        "direct successor heads remain available."
+                    ]
+                else:
+                    panorama = _require_operation_value(
+                        issue_native_context_panorama(source), operation
+                    )
+                    legacy_items = self._readable_panorama_items(panorama.document)
+                    items_by_id = {item["id"]: item for item in legacy_items}
+                    items_by_id.update({item["id"]: item for item in direct_items})
+                    items = [items_by_id[key] for key in sorted(items_by_id)]
+                    routes = panorama.document["retrieval_routes"]
+                    uncertainty = [
+                        f"{item['record_family']}: {item['available_count']} available; retrieve only as relevant."
+                        for item in panorama.document["families"]
+                        if int(item["available_count"]) > 0
+                    ]
                 if not items:
                     raise WorkspaceIntegrityError(
                         "Owner panorama contains no handled current material"
                     )
-                routes = panorama.document["retrieval_routes"]
-                uncertainty = [
-                    f"{item['record_family']}: {item['available_count']} available; retrieve only as relevant."
-                    for item in panorama.document["families"]
-                    if int(item["available_count"]) > 0
-                ]
                 return _semantic_result(
                     operation,
                     result={
@@ -1387,52 +1792,96 @@ class MissionInterface:
             if operation == RETRIEVE:
                 purpose = str(semantic_input["purpose"])
                 if semantic_input["mode"] == "search":
-                    searched = _require_operation_value(
-                        search_native_context(source, query=semantic_input["query"]),
-                        operation,
-                    )
-                    items = [
-                        {
-                            "id": self._record_id(
-                                str(parse_native_context_handle(item["handle"])["kind"]),
-                                str(parse_native_context_handle(item["handle"])["identity"]),
+                    items = []
+                    if source is not None:
+                        searched = _require_operation_value(
+                            search_native_context(
+                                source, query=semantic_input["query"]
                             ),
-                            "kind": item["capsule"]["kind"],
-                            "title": item["capsule"]["identity"],
-                            "readable_content": _readable_content(item["capsule"]),
-                            "completeness": "structured_view",
-                        }
-                        for item in searched["matches"]
-                    ]
+                            operation,
+                        )
+                        items.extend(
+                            {
+                                "id": self._record_id(
+                                    str(
+                                        parse_native_context_handle(item["handle"])[
+                                            "kind"
+                                        ]
+                                    ),
+                                    str(
+                                        parse_native_context_handle(item["handle"])[
+                                            "identity"
+                                        ]
+                                    ),
+                                ),
+                                "kind": item["capsule"]["kind"],
+                                "title": item["capsule"]["identity"],
+                                "readable_content": _readable_content(item["capsule"]),
+                                "completeness": "structured_view",
+                            }
+                            for item in searched["matches"]
+                        )
+                    query = str(semantic_input["query"]).casefold()
+                    items.extend(
+                        item
+                        for item in self._direct_frontier_panorama_items()
+                        if query
+                        in (
+                            str(item["title"])
+                            + "\n"
+                            + str(item["readable_content"])
+                        ).casefold()
+                    )
+                    items = list({item["id"]: item for item in items}.values())
                 else:
-                    references = self._native_references_for_record_ids(
-                        source, list(semantic_input["ids"])
-                    )
-                    retrieved = _require_operation_value(
-                        retrieve_native_context(
-                            source,
-                            references=[
-                                render_native_context_handle(reference)
-                                for reference in references
-                            ],
-                        ),
-                        operation,
-                    )
-                    items = [
-                        {
-                            "id": self._record_id(
-                                str(item["reference"]["kind"]),
-                                str(item["reference"]["identity"]),
+                    items = []
+                    legacy_ids: list[Any] = []
+                    for record_id in semantic_input["ids"]:
+                        try:
+                            direct = self._direct_readable_item(record_id)
+                        except (
+                            StaleCommandError,
+                            WorkspaceIntegrityError,
+                            ValueError,
+                        ):
+                            direct = None
+                        if direct is None:
+                            legacy_ids.append(record_id)
+                        else:
+                            items.append(direct)
+                    if legacy_ids:
+                        if source is None:
+                            raise ValueError(
+                                "requested legacy material is unavailable from current owners"
+                            )
+                        references = self._native_references_for_record_ids(
+                            source, legacy_ids
+                        )
+                        retrieved = _require_operation_value(
+                            retrieve_native_context(
+                                source,
+                                references=[
+                                    render_native_context_handle(reference)
+                                    for reference in references
+                                ],
                             ),
-                            "kind": item["reference"]["kind"],
-                            "title": item["reference"]["identity"],
-                            "readable_content": _readable_content(
-                                item["canonical_utf8"]
-                            ),
-                            "completeness": "complete",
-                        }
-                        for item in retrieved.document["items"]
-                    ]
+                            operation,
+                        )
+                        items.extend(
+                            {
+                                "id": self._record_id(
+                                    str(item["reference"]["kind"]),
+                                    str(item["reference"]["identity"]),
+                                ),
+                                "kind": item["reference"]["kind"],
+                                "title": item["reference"]["identity"],
+                                "readable_content": _readable_content(
+                                    item["canonical_utf8"]
+                                ),
+                                "completeness": "complete",
+                            }
+                            for item in retrieved.document["items"]
+                        )
                 return _semantic_result(
                     operation, result={"purpose": purpose, "items": items}
                 )
@@ -1557,10 +2006,16 @@ class MissionInterface:
                         "semantic_summary": str(semantic_input["subject"]),
                     },
                 )
-            if operation == RECORD_STRATEGY:
-                return self._execute_semantic_strategy(parsed, authority)
             if operation == INTERPRET_MATERIAL:
                 return self._execute_semantic_interpretation(parsed, authority)
+            if operation == RECORD_CANDIDATE:
+                return self._execute_semantic_candidate(parsed, authority)
+            if operation == RECORD_BRANCH:
+                return self._execute_semantic_branch(parsed, authority)
+            if operation == SYNTHESIZE:
+                return self._execute_semantic_synthesis(parsed, authority)
+            if operation == RECORD_STRATEGY:
+                return self._execute_semantic_strategy(parsed, authority)
             if operation == CHECKPOINT:
                 return self._execute_semantic_checkpoint(parsed, authority)
             raise MissionInterfaceError(
@@ -1576,7 +2031,595 @@ class MissionInterface:
                 unavailable=code == "mission_operation_unavailable",
             )
 
+    def _commit_candidate_input(
+        self,
+        semantic_input: Mapping[str, Any],
+        authority: Any,
+        *,
+        command_id: str,
+        extra_owner_refs: tuple[Mapping[str, Any], ...] = (),
+        extra_dependency_heads: Mapping[str, tuple[int, str]] | None = None,
+    ) -> Any:
+        candidate_kind, candidate_id = self._parse_record_id(
+            semantic_input["candidate_id"]
+        )
+        if candidate_kind != "candidate":
+            raise ValueError("candidate_id must identify a Candidate owner")
+        try:
+            current = read_candidate_revision(
+                self._store,
+                mission_id=self._mission_id,
+                candidate_id=candidate_id,
+            )
+        except StaleCommandError:
+            current = None
+
+        dependencies: dict[str, tuple[int, str]] = dict(
+            extra_dependency_heads or {}
+        )
+        supporting, selected_dependencies = self._resolve_owner_selectors(
+            list(semantic_input.get("supporting_refs", ())),
+            allowed_kinds=frozenset({"evidence", "context", "branch", "candidate"}),
+        )
+        dependencies = self._merge_dependency_heads(
+            dependencies, selected_dependencies
+        )
+        supporting.extend(extra_owner_refs)
+        supporting = [
+            loads_strict_json(item.decode("utf-8"))
+            for item in sorted(
+                {canonical_json_bytes(item) for item in supporting}
+            )
+        ]
+
+        argument_edges: list[Mapping[str, Any]] = []
+        for edge in semantic_input.get("argument_edges", ()):
+            edge_refs, edge_dependencies = self._resolve_owner_selectors(
+                list(edge["authority"].get("refs", ())),
+                allowed_kinds=frozenset(
+                    {"evidence", "context", "branch", "candidate"}
+                ),
+            )
+            dependencies = self._merge_dependency_heads(
+                dependencies, edge_dependencies
+            )
+            edge_authority = {"class": edge["authority"]["class"]}
+            if edge_refs:
+                edge_authority["refs"] = [
+                    self._candidate_owner_reference(item) for item in edge_refs
+                ]
+            argument_edges.append(
+                {
+                    "edge_id": edge["edge_id"],
+                    "edge_kind": edge["edge_kind"],
+                    "premises": edge["premises"],
+                    "conclusion": edge["conclusion"],
+                    "authority": edge_authority,
+                }
+            )
+
+        genealogy: list[Mapping[str, Any]] = []
+        for link in semantic_input.get("genealogy", ()):
+            linked, linked_dependency = self._resolve_owner_selector(
+                link["candidate"], allowed_kinds=frozenset({"candidate"})
+            )
+            if linked_dependency is not None:
+                dependencies = self._merge_dependency_heads(
+                    dependencies, {linked_dependency[0]: linked_dependency[1]}
+                )
+            genealogy.append(
+                {
+                    "relation": link["relation"],
+                    "candidate_ref": self._candidate_genealogy_reference(linked),
+                }
+            )
+
+        predecessor = current
+        predecessor_selector = semantic_input.get("predecessor")
+        if predecessor_selector is not None:
+            predecessor_ref, predecessor_dependency = self._resolve_owner_selector(
+                predecessor_selector, allowed_kinds=frozenset({"candidate"})
+            )
+            selected_predecessor = read_candidate_revision(
+                self._store,
+                mission_id=self._mission_id,
+                candidate_id=str(predecessor_ref["identity"]),
+                revision=int(predecessor_ref["revision"]),
+            )
+            if not selected_predecessor.is_current_head:
+                raise ValueError("Candidate predecessor must be its current head")
+            if current is not None and (
+                selected_predecessor.record.document["candidate_id"] != candidate_id
+                or selected_predecessor.revision != current.revision
+                or selected_predecessor.payload_digest != current.payload_digest
+            ):
+                raise ValueError(
+                    "an existing Candidate can revise only its own current head"
+                )
+            predecessor = selected_predecessor
+            if predecessor_dependency is not None:
+                dependencies = self._merge_dependency_heads(
+                    dependencies,
+                    {predecessor_dependency[0]: predecessor_dependency[1]},
+                )
+
+        optional_fields = (
+            "mechanism",
+            "scope_and_reach",
+            "objects",
+            "hypotheses",
+            "domain",
+            "quantifiers",
+            "normalization",
+            "obligations",
+            "gaps",
+            "objections",
+            "circularity_risks",
+            "falsifiers",
+            "discriminators",
+            "limitations",
+            "non_inferences",
+        )
+        candidate_kwargs = {
+            key: semantic_input[key]
+            for key in optional_fields
+            if key in semantic_input
+        }
+        if argument_edges:
+            candidate_kwargs["argument_edges"] = argument_edges
+        if supporting:
+            candidate_kwargs["supporting_refs"] = [
+                self._candidate_owner_reference(item) for item in supporting
+            ]
+        if genealogy:
+            candidate_kwargs["genealogy"] = genealogy
+        record = prepare_candidate_revision(
+            authority=authority,
+            candidate_id=candidate_id,
+            proposal_kind=semantic_input["proposal_kind"],
+            exact_statement=semantic_input["exact_statement"],
+            standing=semantic_input["standing"],
+            predecessor=predecessor,
+            repo_root=_REPO_ROOT,
+            **candidate_kwargs,
+        )
+        if current is not None and current.payload_digest == record.digest_sha256:
+            return current
+        commit_candidate_revision(
+            self._store,
+            authority=authority,
+            record=record,
+            lease=self._writer_lease(),
+            actor=_ACTOR,
+            expected_head_revision=None if current is None else current.revision,
+            expected_head_payload_digest=(
+                None if current is None else current.payload_digest
+            ),
+            expected_dependency_heads=dependencies,
+            command_id=command_id,
+        )
+        return read_candidate_revision(
+            self._store,
+            mission_id=self._mission_id,
+            candidate_id=candidate_id,
+        )
+
+    def _execute_semantic_candidate(
+        self, parsed: Mapping[str, Any], authority: Any
+    ) -> Mapping[str, Any]:
+        persisted = self._commit_candidate_input(
+            parsed["input"],
+            authority,
+            command_id="semantic-candidate:"
+            + hashlib.sha256(canonical_json_bytes(parsed)).hexdigest(),
+        )
+        return _semantic_result(
+            RECORD_CANDIDATE,
+            result={
+                "record_id": self._record_id(
+                    "candidate", persisted.record.document["candidate_id"]
+                ),
+                "revision": persisted.revision,
+                "semantic_summary": str(persisted.record.document["exact_statement"]),
+            },
+        )
+
+    def _execute_semantic_branch(
+        self, parsed: Mapping[str, Any], authority: Any
+    ) -> Mapping[str, Any]:
+        semantic_input = parsed["input"]
+        branch_kind, branch_id = self._parse_record_id(semantic_input["branch_id"])
+        if branch_kind != "branch":
+            raise ValueError("branch_id must identify a Discovery Branch owner")
+        dependencies: dict[str, tuple[int, str]] = {}
+
+        def resolved_rows(
+            rows: Any,
+            *,
+            reference_field: str = "owner_refs",
+        ) -> list[Mapping[str, Any]]:
+            nonlocal dependencies
+            result: list[Mapping[str, Any]] = []
+            for row in rows:
+                references, row_dependencies = self._resolve_owner_selectors(
+                    list(row.get(reference_field, ()))
+                )
+                dependencies = self._merge_dependency_heads(
+                    dependencies, row_dependencies
+                )
+                projected = {
+                    key: value
+                    for key, value in row.items()
+                    if key != reference_field
+                }
+                if references:
+                    projected[reference_field] = references
+                else:
+                    projected[reference_field] = []
+                result.append(projected)
+            return result
+
+        genealogy: list[Mapping[str, Any]] = []
+        for link in semantic_input.get("genealogy", ()):
+            reference, dependency = self._resolve_owner_selector(
+                link["branch"], allowed_kinds=frozenset({"branch"})
+            )
+            if dependency is not None:
+                dependencies = self._merge_dependency_heads(
+                    dependencies, {dependency[0]: dependency[1]}
+                )
+            genealogy.append(
+                {"relationship": link["relationship"], "branch": reference}
+            )
+        owner_refs, owner_dependencies = self._resolve_owner_selectors(
+            list(semantic_input.get("owner_refs", ()))
+        )
+        dependencies = self._merge_dependency_heads(
+            dependencies, owner_dependencies
+        )
+        prepared = prepare_branch_revision(
+            self._store,
+            project_id=self._store.project_id,
+            mission_id=self._mission_id,
+            branch_id=branch_id,
+            question=semantic_input["question"],
+            leverage_fingerprint=semantic_input["leverage_fingerprint"],
+            target_hook=semantic_input["target_hook"],
+            genealogy=genealogy,
+            scoped_failures=resolved_rows(
+                semantic_input.get("scoped_failures", ())
+            ),
+            non_exclusions=resolved_rows(
+                semantic_input.get("non_exclusions", ())
+            ),
+            retained_residue=resolved_rows(
+                semantic_input.get("retained_residue", ())
+            ),
+            composition_interfaces=resolved_rows(
+                semantic_input.get("composition_interfaces", ())
+            ),
+            recombination_interfaces=resolved_rows(
+                semantic_input.get("recombination_interfaces", ())
+            ),
+            revival_conditions=resolved_rows(
+                semantic_input.get("revival_conditions", ())
+            ),
+            nonclaims=semantic_input.get("nonclaims", ()),
+            owner_refs=owner_refs,
+        )
+        commit_branch_revision(
+            self._store,
+            prepared=prepared,
+            lease=self._writer_lease(),
+            actor=_ACTOR,
+            expected_canonical_authority_digest=(
+                authority.entry.canonical_authority_digest
+            ),
+            expected_dependency_heads=dependencies,
+            command_id="semantic-branch:"
+            + hashlib.sha256(canonical_json_bytes(parsed)).hexdigest(),
+        )
+        persisted = read_branch_revision(
+            self._store, mission_id=self._mission_id, branch_id=branch_id
+        )
+        return _semantic_result(
+            RECORD_BRANCH,
+            result={
+                "record_id": self._record_id("branch", branch_id),
+                "revision": persisted.revision,
+                "semantic_summary": str(persisted.record.document["question"]),
+            },
+        )
+
+    def _execute_semantic_synthesis(
+        self, parsed: Mapping[str, Any], authority: Any
+    ) -> Mapping[str, Any]:
+        semantic_input = parsed["input"]
+        exact_inputs, dependency_heads = self._resolve_owner_selectors(
+            list(semantic_input["inputs"]),
+            allowed_kinds=frozenset({"evidence", "candidate"}),
+        )
+        exact_keys = {canonical_json_bytes(item) for item in exact_inputs}
+        if len(exact_keys) < 2:
+            raise ValueError(
+                "synthesis requires two distinct interpreted owner revisions"
+            )
+        interpreted_inputs = tuple(
+            InterpretedOwnerReference(
+                kind=str(item["kind"]),
+                identity=str(item["identity"]),
+                revision=int(item["revision"]),
+                payload_sha256=str(item["payload_sha256"]),
+            )
+            for item in exact_inputs
+        )
+        relation = {
+            "relation_question": semantic_input["relation_question"],
+            "input_roles": [
+                {"reference": reference, "role": selected["role"]}
+                for selected, reference in zip(
+                    semantic_input["inputs"], exact_inputs, strict=True
+                )
+            ],
+            "compatibility_analysis": semantic_input["compatibility_analysis"],
+            "derivation_or_incompatibility": semantic_input[
+                "derivation_or_incompatibility"
+            ],
+            "scope": semantic_input["scope"],
+            "strength": semantic_input["strength"],
+            "edge_survival": semantic_input["edge_survival"],
+            "non_inferences": semantic_input.get("non_inferences", ()),
+        }
+        records: list[Mapping[str, Any]] = []
+        rejections: list[Mapping[str, Any]] = []
+        request_digest = hashlib.sha256(canonical_json_bytes(parsed)).hexdigest()
+        for index, consequence in enumerate(
+            semantic_input.get("consequences", ())
+        ):
+            try:
+                if consequence["kind"] == "evidence":
+                    evidence_kind, evidence_id = self._parse_record_id(
+                        consequence["evidence_id"]
+                    )
+                    if evidence_kind != "evidence":
+                        raise ValueError(
+                            "synthesis Evidence consequence must identify Evidence"
+                        )
+                    try:
+                        current = read_evidence_meaning(
+                            self._store, evidence_id=evidence_id
+                        )
+                    except StaleCommandError:
+                        current = None
+                    prepared = prepare_evidence_meaning(
+                        self._store,
+                        cas=self._cas,
+                        authority=authority,
+                        evidence_id=evidence_id,
+                        statement=consequence["statement"],
+                        exact_scope=consequence["scope"],
+                        strength=consequence["strength"],
+                        semantic_role=consequence["semantic_role"],
+                        authority_basis=(
+                            "executive synthesis of exact interpreted owner meanings"
+                        ),
+                        sources=(),
+                        interpreted_inputs=interpreted_inputs,
+                        dependencies=(relation,),
+                        limitations=consequence.get("limitations", ()),
+                        non_inferences=consequence["non_inferences"],
+                        decision_consequence=consequence.get(
+                            "decision_consequence"
+                        ),
+                        expected_head_revision=(
+                            None if current is None else current.revision
+                        ),
+                        expected_head_payload_digest=(
+                            None if current is None else current.payload_digest
+                        ),
+                        expected_dependency_heads=dependency_heads,
+                    )
+                    if current is not None and _same_evidence_meaning(
+                        current, prepared
+                    ):
+                        persisted = current
+                    else:
+                        commit_evidence_meaning(
+                            self._store,
+                            record=prepared,
+                            lease=self._writer_lease(),
+                            actor=_ACTOR,
+                            command_id=(
+                                f"semantic-synthesis:{request_digest}:{index}"
+                            ),
+                        )
+                        persisted = read_evidence_meaning(
+                            self._store, evidence_id=evidence_id
+                        )
+                    records.append(
+                        {
+                            "record_id": self._record_id("evidence", evidence_id),
+                            "revision": persisted.revision,
+                            "semantic_summary": str(consequence["statement"]),
+                        }
+                    )
+                elif consequence["kind"] == "candidate":
+                    persisted_candidate = self._commit_candidate_input(
+                        consequence["candidate"],
+                        authority,
+                        command_id=f"semantic-synthesis:{request_digest}:{index}",
+                        extra_owner_refs=tuple(exact_inputs),
+                        extra_dependency_heads=dependency_heads,
+                    )
+                    records.append(
+                        {
+                            "record_id": self._record_id(
+                                "candidate",
+                                persisted_candidate.record.document["candidate_id"],
+                            ),
+                            "revision": persisted_candidate.revision,
+                            "semantic_summary": str(
+                                persisted_candidate.record.document["exact_statement"]
+                            ),
+                        }
+                    )
+                else:
+                    raise ValueError("synthesis consequence kind is unsupported")
+            except (
+                MissionInterfaceError,
+                StaleCommandError,
+                WorkspaceIntegrityError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as exc:
+                rejections.append(
+                    {
+                        "consequence_index": index,
+                        "message": str(exc) or type(exc).__name__,
+                    }
+                )
+        return _semantic_result(
+            SYNTHESIZE,
+            result={
+                "records": records,
+                "rejections": rejections,
+                "semantic_summary": str(semantic_input["relation_question"]),
+            },
+        )
+
     def _execute_semantic_strategy(
+        self, parsed: Mapping[str, Any], authority: Any
+    ) -> Mapping[str, Any]:
+        semantic_input = parsed["input"]
+        current = read_mission_strategy_head(
+            self._store, mission_id=self._mission_id
+        )
+        dependencies: dict[str, tuple[int, str]] = {}
+
+        def exact(selector: Mapping[str, Any], *, kind: str | None = None) -> Any:
+            nonlocal dependencies
+            reference, dependency = self._resolve_owner_selector(
+                selector,
+                allowed_kinds=None if kind is None else frozenset({kind}),
+            )
+            if dependency is not None:
+                dependencies = self._merge_dependency_heads(
+                    dependencies, {dependency[0]: dependency[1]}
+                )
+            return reference
+
+        def with_refs(rows: Any) -> list[Mapping[str, Any]]:
+            nonlocal dependencies
+            result: list[Mapping[str, Any]] = []
+            for row in rows:
+                refs, row_dependencies = self._resolve_owner_selectors(
+                    list(row.get("owner_refs", ()))
+                )
+                dependencies = self._merge_dependency_heads(
+                    dependencies, row_dependencies
+                )
+                result.append(
+                    {
+                        **{key: value for key, value in row.items() if key != "owner_refs"},
+                        "owner_refs": refs,
+                    }
+                )
+            return result
+
+        causal_inputs = [
+            {
+                "source_ref": exact(item["source"]),
+                "decision_consequence": item["decision_consequence"],
+            }
+            for item in semantic_input.get("causal_inputs", ())
+        ]
+        serious_opportunities = [
+            {
+                "relationship": item["relationship"],
+                "opportunity_ref": exact(item["opportunity"]),
+                "qualitative_opportunity_cost": item[
+                    "qualitative_opportunity_cost"
+                ],
+            }
+            for item in semantic_input.get("serious_opportunities", ())
+        ]
+        attention_actions = [
+            {
+                "branch_ref": exact(item["branch"], kind="branch"),
+                "attention": item["attention"],
+                "consequence": item["consequence"],
+            }
+            for item in semantic_input.get("attention_actions", ())
+        ]
+        context_treatment = [
+            {
+                "context_ref": exact(item["context"], kind="context"),
+                "treatment": item["treatment"],
+            }
+            for item in semantic_input.get("context_treatment", ())
+        ]
+        owner_refs, owner_dependencies = self._resolve_owner_selectors(
+            list(semantic_input.get("owner_refs", ()))
+        )
+        dependencies = self._merge_dependency_heads(
+            dependencies, owner_dependencies
+        )
+        prepared = prepare_strategy_revision(
+            self._store,
+            project_id=self._store.project_id,
+            mission_id=self._mission_id,
+            strategy_id=str(current.record.document["strategy_id"]),
+            mission_continuation=semantic_input["mission_continuation"],
+            integrated_comparison=semantic_input["integrated_comparison"],
+            causal_inputs=causal_inputs,
+            serious_opportunities=serious_opportunities,
+            selected_bets=with_refs(semantic_input.get("selected_bets", ())),
+            attention_actions=attention_actions,
+            context_treatment=context_treatment,
+            creativity_treatment=with_refs(
+                semantic_input.get("creativity_treatment", ())
+            ),
+            reconsideration_conditions=with_refs(
+                semantic_input["reconsideration_conditions"]
+            ),
+            reversal_conditions=with_refs(
+                semantic_input.get("reversal_conditions", ())
+            ),
+            revival_conditions=with_refs(
+                semantic_input.get("revival_conditions", ())
+            ),
+            owner_refs=owner_refs,
+        )
+        commit_strategy_revision(
+            self._store,
+            prepared=prepared,
+            lease=self._writer_lease(),
+            actor=_ACTOR,
+            expected_canonical_authority_digest=(
+                authority.entry.canonical_authority_digest
+            ),
+            expected_dependency_heads=dependencies,
+            command_id="semantic-strategy:"
+            + hashlib.sha256(canonical_json_bytes(parsed)).hexdigest(),
+        )
+        persisted = read_mission_strategy_head(
+            self._store, mission_id=self._mission_id
+        )
+        return _semantic_result(
+            RECORD_STRATEGY,
+            result={
+                "record_id": self._record_id(
+                    "strategy", persisted.record.document["strategy_id"]
+                ),
+                "revision": persisted.revision,
+                "semantic_summary": str(
+                    persisted.record.document["integrated_comparison"]
+                ),
+            },
+        )
+
+    def _execute_legacy_semantic_strategy(
         self, parsed: Mapping[str, Any], authority: Any
     ) -> Mapping[str, Any]:
         semantic_input = parsed["input"]

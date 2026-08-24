@@ -16,6 +16,7 @@ from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E4
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.mission_evidence import (  # noqa: E402
     CaptureScope,
+    InterpretedOwnerReference,
     RawCaptureArtifactInput,
     commit_capture_scope_annotation,
     commit_evidence_meaning,
@@ -539,6 +540,175 @@ class MissionNativeEvidenceTests(unittest.TestCase):
                     "SELECT COUNT(*) FROM evidence_item_revision"
                 ).fetchone()[0],
                 evidence_before,
+            )
+
+    def test_derived_evidence_uses_two_exact_interpreted_inputs_without_capture(self) -> None:
+        capture = prepare_raw_capture(
+            self.store,
+            mission_id="mission.1",
+            executive_epoch_id=self.authority.executive_epoch_id,
+            capture_kind="output",
+            observation_id="native-output-observation.synthesis-inputs",
+            assignment_id="native-assignment.synthesis-inputs",
+            provenance={"kind": "native_subagent_output", "child": "worker.synthesis"},
+            completion={"lifecycle": "completed"},
+            artifacts=(
+                RawCaptureArtifactInput(
+                    role="output",
+                    logical_name="lemma-a.txt",
+                    content_bytes=b"Exact finite identity A.",
+                    media_type="text/plain",
+                    encoding="utf-8",
+                ),
+                RawCaptureArtifactInput(
+                    role="output",
+                    logical_name="lemma-b.txt",
+                    content_bytes=b"Exact compatibility condition B.",
+                    media_type="text/plain",
+                    encoding="utf-8",
+                ),
+            ),
+        )
+        commit_raw_capture(
+            self.store,
+            cas=self.cas,
+            record=capture,
+            lease=self.lease,
+            actor="native-capture-boundary",
+        )
+
+        inputs = []
+        for ordinal, evidence_id in enumerate(("evidence.synthesis.a", "evidence.synthesis.b")):
+            authority = read_current_executive_epoch_authority(
+                self.store, cas=self.cas, mission_id="mission.1"
+            )
+            prepared = prepare_evidence_meaning(
+                self.store,
+                cas=self.cas,
+                authority=authority,
+                evidence_id=evidence_id,
+                statement=f"Interpreted premise {ordinal}.",
+                exact_scope=f"exact premise scope {ordinal}",
+                strength="exact_finite_identity",
+                semantic_role="result",
+                authority_basis="executive interpretation of exact captured material",
+                sources=(CaptureScope(capture.capture_id, ordinal, "complete artifact"),),
+                non_inferences=("does not establish RH",),
+            )
+            commit_evidence_meaning(
+                self.store,
+                record=prepared,
+                lease=self.lease,
+                actor="coordinating-codex",
+            )
+            persisted = read_evidence_meaning(self.store, evidence_id=evidence_id)
+            inputs.append(
+                InterpretedOwnerReference(
+                    kind="evidence",
+                    identity=evidence_id,
+                    revision=persisted.revision,
+                    payload_sha256=persisted.payload_digest,
+                )
+            )
+
+        authority = read_current_executive_epoch_authority(
+            self.store, cas=self.cas, mission_id="mission.1"
+        )
+        dependencies = {
+            f"evidence:{item.identity}": (item.revision, item.payload_sha256)
+            for item in inputs
+        }
+        derived = prepare_evidence_meaning(
+            self.store,
+            cas=self.cas,
+            authority=authority,
+            evidence_id="evidence.synthesis.derived",
+            statement="Premise A composes with compatibility condition B.",
+            exact_scope="the exact stated finite composition",
+            strength="rigorous_bounded_result",
+            semantic_role="derivation",
+            authority_basis="executive synthesis of two exact interpreted meanings",
+            sources=(),
+            interpreted_inputs=tuple(reversed(inputs)),
+            non_inferences=("does not extend beyond the stated finite scope",),
+            expected_dependency_heads=dependencies,
+        )
+        committed = commit_evidence_meaning(
+            self.store,
+            record=derived,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        self.assertFalse(committed.replayed)
+        persisted = read_evidence_meaning(
+            self.store, evidence_id=derived.evidence_id
+        )
+        self.assertEqual(persisted.sources, ())
+        self.assertEqual(
+            persisted.interpreted_inputs,
+            tuple(sorted(inputs, key=lambda item: item.identity)),
+        )
+        with self.store.snapshot_connection() as connection:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM evidence_capture_source WHERE evidence_id = ?",
+                    (derived.evidence_id,),
+                ).fetchone()[0],
+                0,
+            )
+
+        before_noop = int(self.store.read_metadata()["current_project_commit"])
+        authority = read_current_executive_epoch_authority(
+            self.store, cas=self.cas, mission_id="mission.1"
+        )
+        no_op = prepare_evidence_meaning(
+            self.store,
+            cas=self.cas,
+            authority=authority,
+            evidence_id=derived.evidence_id,
+            statement="Premise A composes with compatibility condition B.",
+            exact_scope="the exact stated finite composition",
+            strength="rigorous_bounded_result",
+            semantic_role="derivation",
+            authority_basis="executive synthesis of two exact interpreted meanings",
+            sources=(),
+            interpreted_inputs=tuple(inputs),
+            non_inferences=("does not extend beyond the stated finite scope",),
+            expected_head_revision=persisted.revision,
+            expected_head_payload_digest=persisted.payload_digest,
+            expected_dependency_heads=dependencies,
+        )
+        replayed = commit_evidence_meaning(
+            self.store,
+            record=no_op,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        self.assertTrue(replayed.replayed)
+        self.assertEqual(
+            int(self.store.read_metadata()["current_project_commit"]), before_noop
+        )
+        self.assertEqual(
+            read_evidence_meaning(
+                self.store, evidence_id=derived.evidence_id
+            ).revision,
+            1,
+        )
+
+        with self.assertRaisesRegex(ValueError, "at least two distinct"):
+            prepare_evidence_meaning(
+                self.store,
+                cas=self.cas,
+                authority=authority,
+                evidence_id="evidence.synthesis.invalid",
+                statement="One premise cannot establish a synthesis.",
+                exact_scope="one premise only",
+                strength="heuristic",
+                semantic_role="derivation",
+                authority_basis="invalid synthesis fixture",
+                sources=(),
+                interpreted_inputs=(inputs[0],),
+                non_inferences=("no conclusion",),
             )
 
 

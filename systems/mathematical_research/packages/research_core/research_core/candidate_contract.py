@@ -17,13 +17,14 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from .mission_semantic_output import (
     ResearchSynthesisOutcome,
     VerifiedSessionSemanticOutput,
 )
+from .mission_executive import ExecutiveEpochAuthority
 from .research_model import OperationFailure, OperationResult, deep_freeze, deep_thaw
 from .validator import _schema_violations
 
@@ -32,6 +33,11 @@ CANDIDATE_CONTRACT_VERSION = 1
 CANDIDATE_REVISION_SCHEMA_REPO_PATH = (
     "systems/mathematical_research/contracts/schemas/"
     "candidate_revision.v1.schema.json"
+)
+CANDIDATE_REVISION_V2_SCHEMA_VERSION = 2
+CANDIDATE_REVISION_V2_SCHEMA_REPO_PATH = (
+    "systems/mathematical_research/contracts/schemas/"
+    "candidate_revision.v2.schema.json"
 )
 
 _RH_DIRECT_ASSERTION_RE = re.compile(
@@ -49,6 +55,36 @@ _RH_COMPLETE_SCOPE_RE = re.compile(
 
 _CANDIDATE_ISSUER_TOKEN = object()
 _CANDIDATE_ISSUER_SECRET = os.urandom(32)
+_CANDIDATE_V2_ISSUER_TOKEN = object()
+
+_CANDIDATE_V2_IDENTITY_FIELDS = (
+    "proposal_kind",
+    "exact_statement",
+    "mechanism",
+    "scope_and_reach",
+    "hypotheses",
+    "domain",
+    "normalization",
+)
+_CANDIDATE_V2_UNORDERED_TEXT_FIELDS = (
+    "objects",
+    "hypotheses",
+    "quantifiers",
+    "normalization",
+    "obligations",
+    "gaps",
+    "objections",
+    "circularity_risks",
+    "falsifiers",
+    "discriminators",
+    "limitations",
+    "non_inferences",
+)
+_CANDIDATE_V2_A1_REQUIREMENT = {
+    "kind": "candidate_a1_requirement",
+    "classification": "purported_complete_rh_proof_or_disproof",
+    "required_atomic_effect": "open_preservation_first_a1_hold",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +173,32 @@ def candidate_schema_digest(repo_root: Path | str | None = None) -> str:
     """Return the digest of the exact Candidate schema bytes."""
 
     _, digest, failed = _schema(repo_root)
+    if failed is not None or digest is None:
+        assert failed is not None and failed.failure is not None
+        raise ValueError(failed.failure.message)
+    return digest
+
+
+def _candidate_v2_schema(
+    repo_root: Path | str | None,
+) -> tuple[Mapping[str, Any] | None, str | None, OperationResult[Any] | None]:
+    root = _default_repo_root() if repo_root is None else Path(repo_root).resolve()
+    path = (root / CANDIDATE_REVISION_V2_SCHEMA_REPO_PATH).resolve()
+    try:
+        path.relative_to(root)
+        raw = path.read_bytes()
+        schema = loads_strict_json_object(raw)
+    except (OSError, UnicodeDecodeError, TypeError, ValueError) as exc:
+        return None, None, _failure(
+            "candidate_v2_contract_schema_invalid", str(path), str(exc)
+        )
+    return schema, _sha256(raw), None
+
+
+def candidate_v2_schema_digest(repo_root: Path | str | None = None) -> str:
+    """Return the digest of the exact sparse Candidate-v2 schema bytes."""
+
+    _, digest, failed = _candidate_v2_schema(repo_root)
     if failed is not None or digest is None:
         assert failed is not None and failed.failure is not None
         raise ValueError(failed.failure.message)
@@ -606,6 +668,679 @@ def _reissue_candidate_revision_from_store(
     )
 
 
+def _require_v2_text(value: object, location: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{location} must be a nonempty string")
+    return value
+
+
+def _require_v2_positive_int(value: object, location: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{location} must be a positive integer")
+    return value
+
+
+def _require_v2_sha256(value: object, location: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError(f"{location} must be lowercase SHA-256")
+    return value
+
+
+def _normalize_v2_texts(
+    values: Sequence[str] | None,
+    location: str,
+) -> list[str]:
+    if values is None:
+        return []
+    if isinstance(values, (str, bytes, bytearray)):
+        raise ValueError(f"{location} must be an array")
+    normalized = [_require_v2_text(value, location) for value in values]
+    if len(normalized) != len(set(normalized)):
+        raise ValueError(f"{location} must not contain duplicates")
+    return sorted(normalized)
+
+
+def _normalize_v2_mappings(
+    values: Sequence[Mapping[str, Any]] | None,
+    location: str,
+) -> list[Mapping[str, Any]]:
+    if values is None:
+        return []
+    if isinstance(values, (str, bytes, bytearray)):
+        raise ValueError(f"{location} must be an array")
+    normalized: list[Mapping[str, Any]] = []
+    for value in values:
+        if not isinstance(value, Mapping):
+            raise ValueError(f"{location} entries must be objects")
+        normalized.append(deep_thaw(value))
+    keys = [canonical_json_bytes(value) for value in normalized]
+    if len(keys) != len(set(keys)):
+        raise ValueError(f"{location} must not contain duplicates")
+    return sorted(normalized, key=canonical_json_bytes)
+
+
+def _normalize_v2_argument_edges(
+    values: Sequence[Mapping[str, Any]] | None,
+) -> list[Mapping[str, Any]]:
+    result: list[Mapping[str, Any]] = []
+    for index, value in enumerate(
+        _normalize_v2_mappings(values, "argument_edges")
+    ):
+        edge = deep_thaw(value)
+        if "premises" in edge:
+            edge["premises"] = _normalize_v2_texts(
+                edge["premises"],
+                f"argument_edges[{index}].premises",
+            )
+        authority = edge.get("authority")
+        if isinstance(authority, Mapping) and "refs" in authority:
+            normalized_authority = deep_thaw(authority)
+            normalized_authority["refs"] = _normalize_v2_mappings(
+                normalized_authority["refs"],
+                f"argument_edges[{index}].authority.refs",
+            )
+            edge["authority"] = normalized_authority
+        result.append(edge)
+    keys = [canonical_json_bytes(value) for value in result]
+    if len(keys) != len(set(keys)):
+        raise ValueError("argument_edges must not contain duplicates")
+    return sorted(result, key=canonical_json_bytes)
+
+
+def _candidate_v2_reference_rows(
+    document: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], ...]:
+    rows: list[Mapping[str, Any]] = [
+        deep_thaw(value) for value in document.get("supporting_refs", ())
+    ]
+    for edge in document.get("argument_edges", ()):
+        authority = edge["authority"]
+        rows.extend(deep_thaw(value) for value in authority.get("refs", ()))
+    for edge in document.get("genealogy", ()):
+        reference = edge["candidate_ref"]
+        rows.append(
+            {
+                "kind": "candidate",
+                "id": reference["candidate_id"],
+                "revision": reference["revision"],
+                "digest_sha256": reference["digest_sha256"],
+            }
+        )
+    unique = {canonical_json_bytes(value): value for value in rows}
+    return tuple(deep_freeze(unique[key]) for key in sorted(unique))
+
+
+def _candidate_v2_dependency_heads(
+    document: Mapping[str, Any],
+) -> tuple[Mapping[str, Any], ...]:
+    return _candidate_v2_reference_rows(document)
+
+
+def validate_candidate_revision_v2(
+    document: Mapping[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+) -> OperationResult[Mapping[str, Any]]:
+    """Validate sparse executive-authored Candidate meaning without issuing it."""
+
+    if not isinstance(document, Mapping):
+        return _failure(
+            "candidate_v2_contract_invalid",
+            "candidate_revision_v2",
+            "must be an object",
+        )
+    schema, schema_digest, failed = _candidate_v2_schema(repo_root)
+    if failed is not None or schema is None or schema_digest is None:
+        return failed or _failure(
+            "candidate_v2_contract_schema_invalid",
+            "candidate_revision_v2",
+            "schema could not be loaded",
+        )
+    violations = _schema_violations(document, schema, schema, "$")
+    if violations:
+        location, message = violations[0]
+        return _failure(
+            "candidate_v2_contract_invalid",
+            f"candidate_revision_v2.{location}",
+            message,
+        )
+    if document["contract_schema_sha256"] != schema_digest:
+        return _failure(
+            "candidate_v2_contract_schema_stale",
+            "candidate_revision_v2.contract_schema_sha256",
+            "does not bind the current Candidate-v2 schema bytes",
+        )
+
+    for field_name in _CANDIDATE_V2_UNORDERED_TEXT_FIELDS:
+        if field_name not in document:
+            continue
+        values = list(document[field_name])
+        if values != sorted(values):
+            return _failure(
+                "candidate_v2_noncanonical_order",
+                f"candidate_revision_v2.{field_name}",
+                "unordered semantic values must use canonical order",
+            )
+    for field_name in ("supporting_refs", "genealogy", "argument_edges"):
+        if field_name not in document:
+            continue
+        values = [deep_thaw(value) for value in document[field_name]]
+        if values != sorted(values, key=canonical_json_bytes):
+            return _failure(
+                "candidate_v2_noncanonical_order",
+                f"candidate_revision_v2.{field_name}",
+                "unordered semantic references must use canonical order",
+            )
+
+    edge_ids: set[str] = set()
+    for index, edge in enumerate(document.get("argument_edges", ())):
+        if list(edge["premises"]) != sorted(edge["premises"]):
+            return _failure(
+                "candidate_v2_noncanonical_order",
+                f"candidate_revision_v2.argument_edges[{index}].premises",
+                "premises must use canonical order",
+            )
+        edge_id = str(edge["edge_id"])
+        if edge_id in edge_ids:
+            return _failure(
+                "candidate_v2_edge_collision",
+                f"candidate_revision_v2.argument_edges[{index}].edge_id",
+                "duplicates an existing Candidate edge identity",
+            )
+        edge_ids.add(edge_id)
+        authority_refs = list(edge["authority"].get("refs", ()))
+        if authority_refs != sorted(authority_refs, key=canonical_json_bytes):
+            return _failure(
+                "candidate_v2_noncanonical_order",
+                f"candidate_revision_v2.argument_edges[{index}].authority.refs",
+                "edge authority references must use canonical order",
+            )
+
+    references_by_owner: dict[tuple[str, str], tuple[int, str]] = {}
+    for index, reference in enumerate(_candidate_v2_reference_rows(document)):
+        if (
+            reference["kind"] == "candidate"
+            and reference["id"] == document["candidate_id"]
+        ):
+            return _failure(
+                "candidate_v2_self_reference",
+                f"candidate_revision_v2.references[{index}]",
+                "a Candidate revision must not depend on its own prior payload",
+            )
+        owner = (str(reference["kind"]), str(reference["id"]))
+        version = (int(reference["revision"]), str(reference["digest_sha256"]))
+        existing = references_by_owner.get(owner)
+        if existing is not None and existing != version:
+            return _failure(
+                "candidate_v2_reference_collision",
+                f"candidate_revision_v2.references[{index}]",
+                "one owner identity is bound to multiple revisions or digests",
+            )
+        references_by_owner[owner] = version
+
+    if document["proposal_kind"] in {
+        "mechanism",
+        "construction",
+        "proof_architecture",
+    } and "mechanism" not in document:
+        return _failure(
+            "candidate_v2_mechanism_missing",
+            "candidate_revision_v2.mechanism",
+            "this Candidate kind requires its exact mechanism or architecture",
+        )
+    return OperationResult(value=deep_freeze(deep_thaw(document)))
+
+
+def _candidate_v2_seal_material(record: "CandidateRevisionV2") -> Mapping[str, Any]:
+    return {
+        "document": record.document,
+        "digest_sha256": record.digest_sha256,
+        "dependency_heads": record.dependency_heads,
+    }
+
+
+def _candidate_v2_seal(record: "CandidateRevisionV2") -> str:
+    return hmac.new(
+        _CANDIDATE_ISSUER_SECRET,
+        canonical_json_bytes(_candidate_v2_seal_material(record)),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateRevisionV2:
+    """One sparse, issuer-sealed executive-authored Candidate meaning."""
+
+    document: Mapping[str, Any]
+    digest_sha256: str
+    dependency_heads: tuple[Mapping[str, Any], ...]
+    _issuer_token: object | None = field(default=None, repr=False, compare=False)
+    _issuer_seal: str = field(default="", repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "document", deep_freeze(self.document))
+        object.__setattr__(
+            self,
+            "dependency_heads",
+            tuple(deep_freeze(value) for value in self.dependency_heads),
+        )
+        if self._issuer_token is not _CANDIDATE_V2_ISSUER_TOKEN:
+            raise ValueError("Candidate-v2 revisions require executive issuance")
+        validated = validate_candidate_revision_v2(self.document)
+        if not validated.ok:
+            assert validated.failure is not None
+            raise ValueError(validated.failure.message)
+        if self.digest_sha256 != _sha256(canonical_json_bytes(self.document)):
+            raise ValueError("Candidate-v2 revision digest is stale")
+        if self.dependency_heads != _candidate_v2_dependency_heads(self.document):
+            raise ValueError("Candidate-v2 dependency heads are stale")
+        if not hmac.compare_digest(self._issuer_seal, _candidate_v2_seal(self)):
+            raise ValueError("Candidate-v2 issuer seal is stale")
+
+    def verify_issued(self) -> None:
+        if type(self) is not CandidateRevisionV2:
+            raise ValueError("Candidate-v2 subclasses have no authority")
+        self.__post_init__()
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedCandidateRevisionV2:
+    """One Store-owned Candidate-v2 revision and target-local head metadata."""
+
+    record: CandidateRevisionV2
+    revision: int
+    payload_digest: str
+    predecessor_revision: int | None
+    created_actor: str
+    created_at: str
+    is_current_head: bool
+
+    def __post_init__(self) -> None:
+        if type(self.record) is not CandidateRevisionV2:
+            raise TypeError("persisted Candidate-v2 requires its exact issued value")
+        self.record.verify_issued()
+        _require_v2_positive_int(self.revision, "Candidate-v2 revision")
+        if self.predecessor_revision is None:
+            if self.revision != 1:
+                raise ValueError("only the first Candidate-v2 revision lacks a predecessor")
+        else:
+            _require_v2_positive_int(
+                self.predecessor_revision,
+                "Candidate-v2 predecessor revision",
+            )
+            if self.predecessor_revision != self.revision - 1:
+                raise ValueError("Candidate-v2 predecessor revision is not contiguous")
+        if _require_v2_sha256(
+            self.payload_digest, "Candidate-v2 payload digest"
+        ) != self.record.digest_sha256:
+            raise ValueError("persisted Candidate-v2 payload digest is stale")
+        _require_v2_text(self.created_actor, "Candidate-v2 created actor")
+        _require_v2_text(self.created_at, "Candidate-v2 created at")
+        if not isinstance(self.is_current_head, bool):
+            raise TypeError("Candidate-v2 current-head state must be boolean")
+
+
+def _issue_candidate_revision_v2(
+    document: Mapping[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+) -> CandidateRevisionV2:
+    validated = validate_candidate_revision_v2(document, repo_root=repo_root)
+    if not validated.ok or validated.value is None:
+        assert validated.failure is not None
+        raise ValueError(validated.failure.message)
+    frozen = deep_thaw(validated.value)
+    draft = object.__new__(CandidateRevisionV2)
+    object.__setattr__(draft, "document", deep_freeze(frozen))
+    object.__setattr__(
+        draft,
+        "digest_sha256",
+        _sha256(canonical_json_bytes(frozen)),
+    )
+    object.__setattr__(
+        draft,
+        "dependency_heads",
+        _candidate_v2_dependency_heads(frozen),
+    )
+    object.__setattr__(draft, "_issuer_token", _CANDIDATE_V2_ISSUER_TOKEN)
+    object.__setattr__(draft, "_issuer_seal", "")
+    return CandidateRevisionV2(
+        document=frozen,
+        digest_sha256=draft.digest_sha256,
+        dependency_heads=draft.dependency_heads,
+        _issuer_token=_CANDIDATE_V2_ISSUER_TOKEN,
+        _issuer_seal=_candidate_v2_seal(draft),
+    )
+
+
+def _candidate_v2_identity_material(
+    document: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    return deep_freeze(
+        {
+            key: deep_thaw(document[key]) if key in document else None
+            for key in _CANDIDATE_V2_IDENTITY_FIELDS
+        }
+    )
+
+
+def _persisted_candidate_v2_reference(
+    value: PersistedCandidateRevisionV2,
+) -> Mapping[str, Any]:
+    return deep_freeze(
+        {
+            "candidate_id": value.record.document["candidate_id"],
+            "revision": value.revision,
+            "digest_sha256": value.payload_digest,
+        }
+    )
+
+
+def prepare_candidate_revision(
+    *,
+    authority: ExecutiveEpochAuthority,
+    candidate_id: str,
+    proposal_kind: str,
+    exact_statement: str,
+    standing: Mapping[str, Any],
+    predecessor: PersistedCandidateRevisionV2 | None = None,
+    mechanism: str | None = None,
+    scope_and_reach: str | None = None,
+    objects: Sequence[str] | None = None,
+    hypotheses: Sequence[str] | None = None,
+    domain: str | None = None,
+    quantifiers: Sequence[str] | None = None,
+    normalization: Sequence[str] | None = None,
+    argument_edges: Sequence[Mapping[str, Any]] | None = None,
+    supporting_refs: Sequence[Mapping[str, Any]] | None = None,
+    obligations: Sequence[str] | None = None,
+    gaps: Sequence[str] | None = None,
+    objections: Sequence[str] | None = None,
+    circularity_risks: Sequence[str] | None = None,
+    falsifiers: Sequence[str] | None = None,
+    discriminators: Sequence[str] | None = None,
+    limitations: Sequence[str] | None = None,
+    non_inferences: Sequence[str] | None = None,
+    genealogy: Sequence[Mapping[str, Any]] | None = None,
+    provenance: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+) -> CandidateRevisionV2:
+    """Prepare one sparse Candidate without fabricating formal ancestry."""
+
+    authority.verify_issued()
+    candidate_id = _require_v2_text(candidate_id, "candidate_id")
+    proposal_kind = _require_v2_text(proposal_kind, "proposal_kind")
+    exact_statement = _require_v2_text(exact_statement, "exact_statement")
+    if not isinstance(standing, Mapping):
+        raise ValueError("standing must be an object")
+    if predecessor is not None:
+        if type(predecessor) is not PersistedCandidateRevisionV2:
+            raise TypeError("predecessor must be a persisted Candidate-v2 revision")
+        predecessor.__post_init__()
+        if not predecessor.is_current_head:
+            raise ValueError("Candidate-v2 predecessor must be the current head")
+        if predecessor.record.document["mission_id"] != authority.mission_id:
+            raise ValueError("Candidate-v2 predecessor belongs to another Mission")
+
+    if provenance is None:
+        if (
+            predecessor is not None
+            and predecessor.record.document["candidate_id"] == candidate_id
+        ):
+            selected_provenance = deep_thaw(
+                predecessor.record.document["provenance"]
+            )
+        else:
+            selected_provenance = {
+                "kind": "native_executive_epoch",
+                "executive_epoch_id": authority.executive_epoch_id,
+                "executive_epoch_authority_sha256": authority.authority_sha256,
+            }
+    else:
+        if not isinstance(provenance, Mapping):
+            raise ValueError("provenance must be an object")
+        selected_provenance = deep_thaw(provenance)
+
+    document: dict[str, Any] = {
+        "schema_version": CANDIDATE_REVISION_V2_SCHEMA_VERSION,
+        "kind": "candidate_revision",
+        "contract_schema_sha256": candidate_v2_schema_digest(repo_root),
+        "candidate_id": candidate_id,
+        "mission_id": _require_v2_text(authority.mission_id, "mission_id"),
+        "proposal_kind": proposal_kind,
+        "exact_statement": exact_statement,
+        "standing": deep_thaw(standing),
+        "provenance": selected_provenance,
+        "authority_class": "candidate_only",
+        "canonical_effect": "none",
+    }
+    for field_name, value in (
+        ("mechanism", mechanism),
+        ("scope_and_reach", scope_and_reach),
+        ("domain", domain),
+    ):
+        if value is not None:
+            document[field_name] = _require_v2_text(value, field_name)
+    for field_name, values in (
+        ("objects", objects),
+        ("hypotheses", hypotheses),
+        ("quantifiers", quantifiers),
+        ("normalization", normalization),
+        ("obligations", obligations),
+        ("gaps", gaps),
+        ("objections", objections),
+        ("circularity_risks", circularity_risks),
+        ("falsifiers", falsifiers),
+        ("discriminators", discriminators),
+        ("limitations", limitations),
+        ("non_inferences", non_inferences),
+    ):
+        normalized = _normalize_v2_texts(values, field_name)
+        if normalized:
+            document[field_name] = normalized
+    normalized_edges = _normalize_v2_argument_edges(argument_edges)
+    if normalized_edges:
+        document["argument_edges"] = normalized_edges
+    normalized_refs = _normalize_v2_mappings(supporting_refs, "supporting_refs")
+    if normalized_refs:
+        document["supporting_refs"] = normalized_refs
+    normalized_genealogy = _normalize_v2_mappings(genealogy, "genealogy")
+    if normalized_genealogy:
+        document["genealogy"] = normalized_genealogy
+
+    candidate = _issue_candidate_revision_v2(document, repo_root=repo_root)
+    if predecessor is None:
+        return candidate
+    predecessor_id = str(predecessor.record.document["candidate_id"])
+    if predecessor_id == candidate_id:
+        if _candidate_v2_identity_material(candidate.document) != (
+            _candidate_v2_identity_material(predecessor.record.document)
+        ):
+            raise ValueError(
+                "identity-defining Candidate change requires a linked new identity"
+            )
+        return candidate
+
+    expected_link = _persisted_candidate_v2_reference(predecessor)
+    linked = any(
+        deep_thaw(edge["candidate_ref"]) == deep_thaw(expected_link)
+        for edge in candidate.document.get("genealogy", ())
+    )
+    if not linked:
+        raise ValueError(
+            "new Candidate identity requires an exact genealogy link to its predecessor"
+        )
+    return candidate
+
+
+def candidate_requires_a1_v2(document: Mapping[str, Any]) -> bool:
+    """Apply the incumbent conservative RH-completion classifier to v2 meaning."""
+
+    statement_parts = [document.get("exact_statement"), document.get("mechanism")]
+    statement = " ".join(
+        value for value in statement_parts if isinstance(value, str) and value
+    )
+    scope = document.get("scope_and_reach")
+    return candidate_requires_a1(
+        {
+            "exact_statement": statement,
+            "claimed_scope": scope if isinstance(scope, str) else "",
+        }
+    )
+
+
+def candidate_a1_requirement(
+    document: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    """Return the exact inseparable Store requirement for a complete RH claim."""
+
+    if not candidate_requires_a1_v2(document):
+        return None
+    return deep_freeze(_CANDIDATE_V2_A1_REQUIREMENT)
+
+
+def _candidate_v2_store_dependency_heads(
+    record: CandidateRevisionV2,
+) -> Mapping[str, tuple[int, str]]:
+    prefixes = {
+        "evidence": "evidence",
+        "context": "context",
+        "branch": "branch",
+        "candidate": "candidate",
+    }
+    dependencies: dict[str, tuple[int, str]] = {}
+    for reference in record.dependency_heads:
+        prefix = prefixes[str(reference["kind"])]
+        dependencies[f"{prefix}:{reference['id']}"] = (
+            int(reference["revision"]),
+            str(reference["digest_sha256"]),
+        )
+    return deep_freeze(dict(sorted(dependencies.items())))
+
+
+def commit_candidate_revision(
+    store: Any,
+    *,
+    authority: ExecutiveEpochAuthority,
+    record: CandidateRevisionV2,
+    lease: Any,
+    actor: str,
+    expected_head_revision: int | None = None,
+    expected_head_payload_digest: str | None = None,
+    expected_dependency_heads: Mapping[str, tuple[int, str]] | None = None,
+    command_id: str | None = None,
+) -> Any:
+    """Commit one Candidate and any required A1 hold in one Store operation."""
+
+    if type(record) is not CandidateRevisionV2:
+        raise TypeError("commit_candidate_revision requires CandidateRevisionV2")
+    record.verify_issued()
+    authority.verify_issued()
+    if record.document["mission_id"] != authority.mission_id:
+        raise ValueError("Candidate-v2 revision belongs to another Mission")
+    if (expected_head_revision is None) != (
+        expected_head_payload_digest is None
+    ):
+        raise ValueError("expected Candidate head revision and digest travel together")
+    if expected_head_revision is not None:
+        _require_v2_positive_int(
+            expected_head_revision,
+            "expected Candidate head revision",
+        )
+        _require_v2_sha256(
+            expected_head_payload_digest,
+            "expected Candidate head payload digest",
+        )
+    selected_dependencies = (
+        _candidate_v2_store_dependency_heads(record)
+        if expected_dependency_heads is None
+        else expected_dependency_heads
+    )
+    dependency_heads = {
+        str(key): (int(value[0]), str(value[1]))
+        for key, value in selected_dependencies.items()
+    }
+    executive_head_key = f"evidence:{authority.entry.evidence_id}"
+    executive_head = (
+        authority.entry.evidence_revision,
+        authority.entry.evidence_payload_digest,
+    )
+    if (
+        executive_head_key in dependency_heads
+        and tuple(dependency_heads[executive_head_key]) != executive_head
+    ):
+        raise ValueError("Candidate dependency conflicts with Executive authority")
+    dependency_heads[executive_head_key] = executive_head
+    return store.commit_candidate_revision(
+        mission_id=str(record.document["mission_id"]),
+        candidate_id=str(record.document["candidate_id"]),
+        payload=record.document,
+        expected_head_revision=expected_head_revision,
+        expected_head_payload_digest=expected_head_payload_digest,
+        dependency_heads=dependency_heads,
+        lease=lease,
+        command_id=(
+            command_id
+            or f"candidate:{record.document['candidate_id']}:{record.digest_sha256}"
+        ),
+        actor=_require_v2_text(actor, "Candidate actor"),
+        expected_canonical_authority_digest=(
+            authority.entry.canonical_authority_digest
+        ),
+        a1_requirement=candidate_a1_requirement(record.document),
+    )
+
+
+def read_candidate_revision(
+    store: Any,
+    *,
+    mission_id: str,
+    candidate_id: str,
+    revision: int | None = None,
+) -> PersistedCandidateRevisionV2:
+    """Read one current or historical sparse Candidate owner revision."""
+
+    mission_id = _require_v2_text(mission_id, "mission_id")
+    candidate_id = _require_v2_text(candidate_id, "candidate_id")
+    if revision is not None:
+        _require_v2_positive_int(revision, "Candidate revision")
+    stored = store.read_candidate_revision(
+        candidate_id=candidate_id,
+        mission_id=mission_id,
+        revision=revision,
+    )
+    record = _issue_candidate_revision_v2(stored["payload"])
+    if (
+        record.document["candidate_id"] != candidate_id
+        or record.document["mission_id"] != mission_id
+    ):
+        raise ValueError("stored Candidate payload identity differs from its owner key")
+    current = (
+        stored
+        if revision is None
+        else store.read_candidate_revision(
+            candidate_id=candidate_id,
+            mission_id=mission_id,
+        )
+    )
+    return PersistedCandidateRevisionV2(
+        record=record,
+        revision=int(stored["revision"]),
+        payload_digest=str(stored["payload_digest"]),
+        predecessor_revision=(
+            None
+            if stored["predecessor_revision"] is None
+            else int(stored["predecessor_revision"])
+        ),
+        created_actor=str(stored["created_actor"]),
+        created_at=str(stored["created_at"]),
+        is_current_head=(
+            int(current["revision"]) == int(stored["revision"])
+            and str(current["payload_digest"]) == str(stored["payload_digest"])
+        ),
+    )
+
+
 def verify_candidate_revision(
     candidate: CandidateRevision, *, repo_root: Path | str | None = None
 ) -> bool:
@@ -627,10 +1362,21 @@ def verify_candidate_revision(
 __all__ = [
     "CANDIDATE_CONTRACT_VERSION",
     "CANDIDATE_REVISION_SCHEMA_REPO_PATH",
+    "CANDIDATE_REVISION_V2_SCHEMA_REPO_PATH",
+    "CANDIDATE_REVISION_V2_SCHEMA_VERSION",
     "CandidateRevision",
+    "CandidateRevisionV2",
+    "PersistedCandidateRevisionV2",
+    "candidate_a1_requirement",
     "candidate_requires_a1",
+    "candidate_requires_a1_v2",
     "candidate_schema_digest",
+    "candidate_v2_schema_digest",
+    "commit_candidate_revision",
     "issue_candidate_revision_from_verified_output",
+    "prepare_candidate_revision",
+    "read_candidate_revision",
     "validate_candidate_revision",
+    "validate_candidate_revision_v2",
     "verify_candidate_revision",
 ]

@@ -460,6 +460,9 @@ class RevisionCommandFamily(str, Enum):
     MISSION = "mission_controller"
     CAPTURE = "capture"
     CONTEXT = "context"
+    CANDIDATE = "candidate"
+    BRANCH = "branch"
+    STRATEGY = "strategy"
     EVIDENCE = "evidence"
     ATTEMPT = "attempt"
     ADMISSION = "admission"
@@ -662,6 +665,31 @@ _SUCCESSOR_STORAGE_COMMAND_KINDS = frozenset(
         "commit_evidence_meaning_revision",
         "commit_capture_scope_annotation_revision",
         "commit_context_revision",
+        "commit_candidate_revision",
+        "commit_branch_revision",
+        "commit_strategy_revision",
+    }
+)
+_SUCCESSOR_DIRECT_OWNER_SPECS: Mapping[
+    IdentityKind,
+    tuple[RevisionCommandFamily, str, str],
+] = MappingProxyType(
+    {
+        IdentityKind.CANDIDATE: (
+            RevisionCommandFamily.CANDIDATE,
+            "commit_candidate_revision",
+            "candidate_id",
+        ),
+        IdentityKind.BRANCH: (
+            RevisionCommandFamily.BRANCH,
+            "commit_branch_revision",
+            "branch_id",
+        ),
+        IdentityKind.STRATEGY: (
+            RevisionCommandFamily.STRATEGY,
+            "commit_strategy_revision",
+            "strategy_id",
+        ),
     }
 )
 
@@ -722,6 +750,9 @@ class _SuccessorStorageCommandSource:
         if self.family not in {
             RevisionCommandFamily.CAPTURE,
             RevisionCommandFamily.CONTEXT,
+            RevisionCommandFamily.CANDIDATE,
+            RevisionCommandFamily.BRANCH,
+            RevisionCommandFamily.STRATEGY,
             RevisionCommandFamily.EVIDENCE,
         }:
             raise ValueError("successor storage command has the wrong owner family")
@@ -3468,6 +3499,13 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
                 }
             ),
             RevisionCommandFamily.CONTEXT: frozenset({"commit_context_revision"}),
+            RevisionCommandFamily.CANDIDATE: frozenset(
+                {"commit_candidate_revision"}
+            ),
+            RevisionCommandFamily.BRANCH: frozenset({"commit_branch_revision"}),
+            RevisionCommandFamily.STRATEGY: frozenset(
+                {"commit_strategy_revision"}
+            ),
             RevisionCommandFamily.EVIDENCE: frozenset(
                 {
                     "commit_verified_evidence_bundle",
@@ -3544,6 +3582,9 @@ _FAMILY_IDENTITY_KINDS: Mapping[
         RevisionCommandFamily.MISSION: frozenset(IdentityKind),
         RevisionCommandFamily.CAPTURE: frozenset(),
         RevisionCommandFamily.CONTEXT: frozenset({IdentityKind.CONTEXT}),
+        RevisionCommandFamily.CANDIDATE: frozenset({IdentityKind.CANDIDATE}),
+        RevisionCommandFamily.BRANCH: frozenset({IdentityKind.BRANCH}),
+        RevisionCommandFamily.STRATEGY: frozenset({IdentityKind.STRATEGY}),
         RevisionCommandFamily.EVIDENCE: frozenset(),
         RevisionCommandFamily.ATTEMPT: frozenset(
             {IdentityKind.MISSION, IdentityKind.SESSION}
@@ -3595,6 +3636,20 @@ _OPERATOR_AUXILIARY_TABLES = frozenset(
         AuxiliaryTable.HOLD_RESOLUTION,
     }
 )
+_CANDIDATE_A1_AUXILIARY_TABLES = frozenset(
+    {
+        AuxiliaryTable.BLOB,
+        AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+        AuxiliaryTable.EVIDENCE_BLOB,
+        AuxiliaryTable.PROVENANCE_EVENT,
+        AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
+        AuxiliaryTable.CLOSURE_MANIFEST,
+        AuxiliaryTable.ALERT_EVENT,
+        AuxiliaryTable.ALERT_SCOPE,
+        AuxiliaryTable.ALERT_DELIVERY_INTENT,
+        AuxiliaryTable.HOLD,
+    }
+)
 _ADMISSION_AUXILIARY_TABLES = frozenset(
     {
         AuxiliaryTable.ADMISSION_CASE,
@@ -3619,6 +3674,9 @@ _FAMILY_AUXILIARY_TABLES: Mapping[
             }
         ),
         RevisionCommandFamily.CONTEXT: frozenset(),
+        RevisionCommandFamily.CANDIDATE: _CANDIDATE_A1_AUXILIARY_TABLES,
+        RevisionCommandFamily.BRANCH: frozenset(),
+        RevisionCommandFamily.STRATEGY: frozenset(),
         RevisionCommandFamily.EVIDENCE: _EVIDENCE_AUXILIARY_TABLES,
         RevisionCommandFamily.ATTEMPT: _ATTEMPT_AUXILIARY_TABLES,
         RevisionCommandFamily.ADMISSION: _ADMISSION_AUXILIARY_TABLES,
@@ -4265,7 +4323,21 @@ def _successor_evidence_payload_from_connection(
             (evidence_id, revision),
         )
     ]
-    return {"record": record, "sources": sources}
+    subject = record.get("subject")
+    interpreted_inputs = (
+        subject.get("interpreted_owner_inputs", [])
+        if isinstance(subject, Mapping)
+        else []
+    )
+    if not isinstance(interpreted_inputs, (list, tuple)):
+        raise WorkspaceIntegrityError(
+            "Evidence interpreted-owner inputs are not an ordered reference sequence"
+        )
+    return {
+        "record": record,
+        "sources": sources,
+        "interpreted_inputs": list(interpreted_inputs),
+    }
 
 
 def _successor_annotation_payload_from_connection(
@@ -4296,7 +4368,12 @@ def _resolve_successor_auxiliary_semantics(
     *,
     source: _SuccessorStorageCommandSource | None,
 ) -> tuple[tuple[_PreparedAuxiliary, ...], bool]:
-    if source is None or source.command_kind == "commit_context_revision":
+    if source is None or source.command_kind in {
+        "commit_context_revision",
+        "commit_candidate_revision",
+        "commit_branch_revision",
+        "commit_strategy_revision",
+    }:
         return tuple(prepared), False
     if source.command_kind == "commit_raw_capture":
         normalized_prepared: list[_PreparedAuxiliary] = []
@@ -4973,6 +5050,77 @@ def _normalize_successor_dependency_heads(
     return tuple(sorted(normalized))
 
 
+def _validate_interpreted_evidence_inputs(
+    connection: sqlite3.Connection,
+    source: _SuccessorStorageCommandSource,
+) -> None:
+    """Resolve every derived-Evidence premise to one exact persisted owner revision."""
+
+    if source.command_kind != "commit_evidence_meaning_revision":
+        return
+    raw_inputs = source.semantic_payload.get("interpreted_inputs", ())
+    if not raw_inputs:
+        return
+    record = source.semantic_payload.get("record")
+    subject = record.get("subject") if isinstance(record, Mapping) else None
+    if (
+        not isinstance(subject, Mapping)
+        or canonical_json_bytes(subject.get("interpreted_owner_inputs"))
+        != canonical_json_bytes(raw_inputs)
+    ):
+        raise WorkspaceIntegrityError(
+            "derived Evidence inputs differ from its persisted subject payload"
+        )
+    bound_dependencies = {
+        key: (revision, digest)
+        for key, revision, digest in source.dependency_heads
+    }
+    for reference in raw_inputs:
+        kind = str(reference["kind"])
+        identity = str(reference["identity"])
+        revision = int(reference["revision"])
+        digest = str(reference["payload_sha256"])
+        if kind == "candidate":
+            revision_table = "candidate_revision"
+            head_table = "candidate_head"
+            head_key = TypedWorkspaceId(IdentityKind.CANDIDATE, identity).key
+        elif kind == "evidence":
+            revision_table = "evidence_item_revision"
+            head_table = "evidence_item_head"
+            head_key = f"evidence:{identity}"
+        else:  # Structural validation rejects this before command issuance.
+            raise WorkspaceIntegrityError(
+                "derived Evidence has a non-interpreted owner premise"
+            )
+        identity_column = (
+            "object_id" if kind == "candidate" else "evidence_id"
+        )
+        persisted = connection.execute(
+            f"SELECT payload_digest FROM {revision_table} "
+            f"WHERE {identity_column} = ? AND revision = ?",
+            (identity, revision),
+        ).fetchone()
+        if persisted is None or str(persisted["payload_digest"]) != digest:
+            raise StaleCommandError(
+                f"derived Evidence premise is absent or stale: "
+                f"{kind}:{identity}@{revision}"
+            )
+        head = connection.execute(
+            f"SELECT revision, payload_digest FROM {head_table} "
+            f"WHERE {identity_column} = ?",
+            (identity,),
+        ).fetchone()
+        if head is None:
+            raise WorkspaceIntegrityError(
+                f"derived Evidence premise has no current owner head: {head_key}"
+            )
+        current = (int(head["revision"]), str(head["payload_digest"]))
+        if current == (revision, digest) and bound_dependencies.get(head_key) != current:
+            raise StaleCommandError(
+                f"current derived Evidence premise is not dependency-bound: {head_key}"
+            )
+
+
 def _typed_command_source_binding(
     family: RevisionCommandFamily,
     source: object,
@@ -5545,10 +5693,16 @@ def _validate_family_scope(
         raise ValueError(
             f"{family.value} cannot write auxiliary tables: {', '.join(forbidden_tables)}"
         )
+    candidate_a1_projection = (
+        source_kind == "successor_storage_command"
+        and family is RevisionCommandFamily.CANDIDATE
+        and command_kind == "commit_candidate_revision"
+        and bool(auxiliary_writes)
+    )
     if evidence_head_advances and family not in {
         RevisionCommandFamily.EVIDENCE,
         RevisionCommandFamily.CARD11,
-    }:
+    } and not candidate_a1_projection:
         raise ValueError("only Evidence-owning commands may advance Evidence heads")
     if source_kind == "successor_storage_command":
         if family is RevisionCommandFamily.CAPTURE:
@@ -5581,6 +5735,51 @@ def _validate_family_scope(
                 or evidence_head_advances
             ):
                 raise ValueError("Context command exceeds its exact owner projection")
+        elif family in {
+            RevisionCommandFamily.CANDIDATE,
+            RevisionCommandFamily.BRANCH,
+            RevisionCommandFamily.STRATEGY,
+        }:
+            expected = {
+                RevisionCommandFamily.CANDIDATE: (
+                    "commit_candidate_revision",
+                    IdentityKind.CANDIDATE,
+                ),
+                RevisionCommandFamily.BRANCH: (
+                    "commit_branch_revision",
+                    IdentityKind.BRANCH,
+                ),
+                RevisionCommandFamily.STRATEGY: (
+                    "commit_strategy_revision",
+                    IdentityKind.STRATEGY,
+                ),
+            }[family]
+            direct_owner_shape_invalid = (
+                command_kind != expected[0]
+                or len(writes) != 1
+                or writes[0].object_id.kind is not expected[1]
+            )
+            if family is RevisionCommandFamily.CANDIDATE:
+                has_a1_rows = bool(auxiliary_writes or evidence_head_advances)
+                a1_projection_invalid = has_a1_rows and (
+                    {item.table for item in auxiliary_writes}
+                    != _CANDIDATE_A1_AUXILIARY_TABLES
+                    or len(evidence_head_advances) != 1
+                )
+                projection_invalid = (
+                    direct_owner_shape_invalid
+                    or a1_projection_invalid
+                )
+            else:
+                projection_invalid = (
+                    direct_owner_shape_invalid
+                    or bool(auxiliary_writes)
+                    or bool(evidence_head_advances)
+                )
+            if projection_invalid:
+                raise ValueError(
+                    f"{expected[1].value.title()} command exceeds its exact owner projection"
+                )
         elif family is RevisionCommandFamily.EVIDENCE:
             if (
                 command_kind != "commit_evidence_meaning_revision"
@@ -6300,7 +6499,7 @@ def _mission_aggregate_head_revisions(
         ):
             object_key = TypedWorkspaceId(kind, str(row["object_id"])).key
             current_head_keys.add(object_key)
-            if object_key in records:
+            if object_key in records and not allow_successor_heads:
                 aggregate_head_revisions.append(
                     (object_key, int(row["revision"]))
                 )
@@ -6316,6 +6515,35 @@ def _mission_aggregate_head_revisions(
         raise WorkspaceIntegrityError(
             "Mission runtime snapshot does not match its retained head set"
         )
+    if allow_successor_heads:
+        for object_key, record in records.items():
+            object_id = TypedWorkspaceId.parse(object_key)
+            revision = record.get("revision")
+            if (
+                isinstance(revision, bool)
+                or not isinstance(revision, int)
+                or revision < 1
+            ):
+                raise WorkspaceIntegrityError(
+                    "retained Mission aggregate record has no historical typed revision"
+                )
+            revision_table, _head_table = _REVISION_TABLES[object_id.kind]
+            historical = connection.execute(
+                f"SELECT payload_json, payload_digest FROM {revision_table} "
+                "WHERE object_id = ? AND revision = ?",
+                (object_id.value, revision),
+            ).fetchone()
+            payload = canonical_payload(record)
+            if historical is None or (
+                str(historical["payload_json"]) != payload.text
+                or str(historical["payload_digest"]) != payload.sha256
+            ):
+                raise WorkspaceIntegrityError(
+                    "Mission runtime aggregate differs from its retained historical "
+                    "typed revisions"
+                )
+            aggregate_head_revisions.append((object_key, revision))
+        return tuple(sorted(aggregate_head_revisions))
     if any(
         aggregate_head_digests.get(object_key)
         != canonical_payload(record).sha256
@@ -6581,6 +6809,13 @@ def _research_control_relation_records(
 _PURPORTED_COMPLETE_EVIDENCE_PREFIX = "evidence:purported-complete:"
 _PURPORTED_COMPLETE_ALERT_PREFIX = "alert:purported-complete:"
 _PURPORTED_COMPLETE_ARTIFACT_ROLE = "purported_complete_route_artifact"
+_SUCCESSOR_CANDIDATE_A1_REQUIREMENT = MappingProxyType(
+    {
+        "kind": "candidate_a1_requirement",
+        "classification": "purported_complete_rh_proof_or_disproof",
+        "required_atomic_effect": "open_preservation_first_a1_hold",
+    }
+)
 _PURPORTED_COMPLETE_SUBJECT_KEYS = frozenset(
     {
         "kind",
@@ -6795,6 +7030,7 @@ def _candidate_a1_material(
     connection: sqlite3.Connection,
     *,
     candidate: Mapping[str, Any],
+    candidate_revision: int,
     candidate_digest: str,
     metadata: sqlite3.Row,
     require_open: bool,
@@ -6803,6 +7039,13 @@ def _candidate_a1_material(
     physical_closure_ids: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Reconstruct one exact Candidate artifact -> incumbent A1 chain."""
+
+    if (
+        isinstance(candidate_revision, bool)
+        or not isinstance(candidate_revision, int)
+        or candidate_revision < 1
+    ):
+        raise ValueError("Candidate A1 revision must be positive")
 
     matches: list[dict[str, Any]] = []
     for row in connection.execute(
@@ -6973,12 +7216,12 @@ def _candidate_a1_material(
             != str(decision_row["document_digest"])
             or str(decision_row["document_digest"]) != decision_digest
             or str(decision_row["candidate_id"]) != candidate["candidate_id"]
-            or int(decision_row["candidate_revision"]) != candidate["revision"]
+            or int(decision_row["candidate_revision"]) != candidate_revision
             or str(decision_row["candidate_digest"]) != candidate_digest
             or decision_document.get("candidate_ref")
             != {
                 "candidate_id": candidate["candidate_id"],
-                "revision": candidate["revision"],
+                "revision": candidate_revision,
                 "digest_sha256": candidate_digest,
             }
             or open_binding_digest is None
@@ -7084,6 +7327,69 @@ def _validate_durable_candidate_document(
     physical_closure_ids: frozenset[str] | None = None,
 ) -> dict[str, Any] | None:
     """Rebuild Candidate producer/Evidence authority solely from durable state."""
+
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("workspace metadata is absent")
+    successor_candidate_v2 = (
+        int(metadata["schema_version"]) == 9
+        and int(metadata["root_digest_version"]) == 5
+        and str(metadata["operating_mode"]) == "mission_runtime"
+        and candidate.get("schema_version") == 2
+    )
+    if successor_candidate_v2:
+        from .candidate_contract import (
+            candidate_a1_requirement,
+            validate_candidate_revision_v2,
+        )
+
+        validation = validate_candidate_revision_v2(candidate)
+        if not validation.ok or validation.value is None:
+            assert validation.failure is not None
+            raise WorkspaceIntegrityError(
+                "durable Candidate-v2 contract is invalid: "
+                f"{validation.failure.location}: {validation.failure.message}"
+            )
+        if (
+            candidate.get("authority_class") != "candidate_only"
+            or candidate.get("canonical_effect") != "none"
+        ):
+            raise WorkspaceIntegrityError(
+                "durable Candidate-v2 is not native and proof-neutral"
+            )
+        candidate_digest = canonical_payload(candidate).sha256
+        persisted = tuple(
+            connection.execute(
+                "SELECT revision, payload_json, payload_digest "
+                "FROM candidate_revision WHERE object_id = ? "
+                "AND payload_digest = ? ORDER BY revision",
+                (candidate["candidate_id"], candidate_digest),
+            )
+        )
+        if len(persisted) != 1 or (
+            str(persisted[0]["payload_json"])
+            != canonical_payload(candidate).text
+            or str(persisted[0]["payload_digest"]) != candidate_digest
+        ):
+            raise WorkspaceIntegrityError(
+                "durable Candidate-v2 does not bind one exact Store revision"
+            )
+        if candidate_a1_requirement(candidate) is None:
+            return None
+        return _candidate_a1_material(
+            store,
+            connection,
+            candidate=candidate,
+            candidate_revision=int(persisted[0]["revision"]),
+            candidate_digest=candidate_digest,
+            metadata=metadata,
+            require_open=require_open_a1,
+            cas=cas,
+            auxiliary_specs=auxiliary_specs,
+            physical_closure_ids=physical_closure_ids,
+        )
 
     from .attempt_contract import AttemptEvidenceBinding
     from .candidate_contract import (
@@ -7212,11 +7518,6 @@ def _validate_durable_candidate_document(
         binding,
         auxiliary_specs=auxiliary_specs,
     )
-    metadata = connection.execute(
-        "SELECT * FROM workspace_metadata WHERE singleton = 1"
-    ).fetchone()
-    if metadata is None:
-        raise WorkspaceIntegrityError("workspace metadata is absent")
     if physical_closure_ids is None or binding.closure_id in physical_closure_ids:
         closure_digest = store._load_verified_closure_bundle_from_connection(
             connection,
@@ -7259,6 +7560,7 @@ def _validate_durable_candidate_document(
             store,
             connection,
             candidate=candidate,
+            candidate_revision=int(candidate["revision"]),
             candidate_digest=candidate_digest,
             metadata=metadata,
             require_open=require_open_a1,
@@ -17608,6 +17910,7 @@ class WorkspaceStore:
         *,
         record: EvidenceItemRevision,
         sources: Sequence[Mapping[str, Any]],
+        interpreted_inputs: Sequence[Mapping[str, Any]] = (),
         expected_head_revision: int | None,
         expected_head_payload_digest: str | None,
         expected_dependency_heads: Mapping[str, tuple[int, str]] | None = None,
@@ -17622,7 +17925,7 @@ class WorkspaceStore:
             raise TypeError("Evidence meaning requires an exact EvidenceItemRevision")
         if record.availability_state != "verified_available" or record.blob_roles:
             raise ValueError(
-                "Evidence meaning must be available through capture sources, not private Blob roles"
+                "Evidence meaning must be available through exact owner inputs, not private Blob roles"
             )
         if (expected_head_revision is None) != (
             expected_head_payload_digest is None
@@ -17634,8 +17937,15 @@ class WorkspaceStore:
         if record.revision != expected_revision:
             raise ValueError("Evidence meaning revision must be contiguous with its expected head")
         source_rows = tuple(deep_thaw(item) for item in sources)
-        if not source_rows:
-            raise ValueError("Evidence meaning requires at least one exact capture source")
+        input_rows = tuple(deep_thaw(item) for item in interpreted_inputs)
+        if source_rows and input_rows:
+            raise ValueError(
+                "capture interpretation and derived Evidence are separate owner routes"
+            )
+        if not source_rows and len(input_rows) < 2:
+            raise ValueError(
+                "derived Evidence requires at least two exact interpreted-owner inputs"
+            )
         for item in source_rows:
             if not isinstance(item, Mapping) or set(item) != {
                 "source_ordinal",
@@ -17661,7 +17971,59 @@ class WorkspaceStore:
             raise ValueError(
                 "Evidence source ordinals must be contiguous and artifact ordinals non-negative"
             )
+        input_keys: list[tuple[str, str, int]] = []
+        for item in input_rows:
+            if not isinstance(item, Mapping) or set(item) != {
+                "kind",
+                "identity",
+                "revision",
+                "payload_sha256",
+            }:
+                raise ValueError("interpreted Evidence input has the wrong closed shape")
+            kind = _require_text(item["kind"], "interpreted Evidence input kind")
+            identity = _require_text(
+                item["identity"],
+                "interpreted Evidence input identity",
+            )
+            if kind not in {"candidate", "evidence"}:
+                raise ValueError(
+                    "derived Evidence accepts only Candidate or Evidence revisions"
+                )
+            TypedWorkspaceId(
+                IdentityKind.CANDIDATE if kind == "candidate" else IdentityKind.CONTEXT,
+                identity,
+            )
+            revision = item["revision"]
+            payload_sha256 = item["payload_sha256"]
+            if (
+                isinstance(revision, bool)
+                or not isinstance(revision, int)
+                or revision < 1
+                or not isinstance(payload_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", payload_sha256) is None
+            ):
+                raise ValueError(
+                    "interpreted Evidence input requires an exact revision and payload SHA-256"
+                )
+            input_keys.append((kind, identity, revision))
+        if len(set(input_keys)) != len(input_keys):
+            raise ValueError("derived Evidence inputs must be distinct exact owner revisions")
         evidence_payload = record.to_payload()
+        evidence_subject = deep_thaw(evidence_payload["subject"])
+        embedded_inputs = evidence_subject.get("interpreted_owner_inputs")
+        if input_rows:
+            if embedded_inputs is not None and canonical_json_bytes(
+                embedded_inputs
+            ) != canonical_json_bytes(input_rows):
+                raise ValueError(
+                    "Evidence subject interpreted-owner inputs differ from the command inputs"
+                )
+            evidence_subject["interpreted_owner_inputs"] = list(input_rows)
+        elif embedded_inputs is not None:
+            raise ValueError(
+                "capture interpretation cannot carry derived interpreted-owner inputs"
+            )
+        evidence_payload["subject"] = evidence_subject
         evidence_digest = canonical_payload(evidence_payload).sha256
         auxiliary: list[AuxiliaryWrite] = [
             AuxiliaryWrite(
@@ -17670,7 +18032,7 @@ class WorkspaceStore:
                     "evidence_id": record.evidence_id,
                     "revision": record.revision,
                     "subtype": record.subtype,
-                    "subject_json": deep_thaw(record.subject),
+                    "subject_json": evidence_subject,
                     "exact_scope_json": {"scope": record.exact_scope},
                     "rigor": record.rigor,
                     "limitations_json": list(record.limitations),
@@ -17703,6 +18065,7 @@ class WorkspaceStore:
         semantic_payload = {
             "record": semantic_record,
             "sources": list(ordered_sources),
+            "interpreted_inputs": list(input_rows),
         }
         advance = EvidenceHeadAdvance(
             evidence_id=record.evidence_id,
@@ -17988,6 +18351,809 @@ class WorkspaceStore:
                 "created_at": stored.created_at,
             }
         )
+
+    def _commit_successor_direct_owner_revision(
+        self,
+        *,
+        kind: IdentityKind,
+        mission_id: str,
+        identity: str,
+        payload: Mapping[str, Any],
+        expected_head_revision: int | None,
+        expected_head_payload_digest: str | None,
+        dependency_heads: Mapping[str, tuple[int, str]] | None,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+        request_extension: Mapping[str, Any] | None = None,
+        auxiliary_writes: Sequence[AuxiliaryWrite] = (),
+        evidence_head_advances: Sequence[EvidenceHeadAdvance] = (),
+    ) -> CommandOutcome:
+        family, command_kind, identity_field = _SUCCESSOR_DIRECT_OWNER_SPECS[kind]
+        mission_id = _require_text(mission_id, "mission_id")
+        identity = _require_text(identity, identity_field)
+        if not isinstance(payload, Mapping) or not payload:
+            raise ValueError(
+                f"{kind.value.title()} payload must be a non-empty semantic object"
+            )
+        semantic_payload = deep_thaw(payload)
+        if semantic_payload.get("mission_id") != mission_id:
+            raise ValueError(
+                f"{kind.value.title()} payload mission_id differs from its Mission query"
+            )
+        if semantic_payload.get(identity_field) != identity:
+            raise ValueError(
+                f"{kind.value.title()} payload {identity_field} differs from its owner identity"
+            )
+        if (expected_head_revision is None) != (
+            expected_head_payload_digest is None
+        ):
+            raise ValueError(
+                f"{kind.value.title()} target revision and digest must be supplied together"
+            )
+        write = RevisionWrite(
+            object_id=TypedWorkspaceId(kind, identity),
+            payload=semantic_payload,
+            expected_revision=expected_head_revision,
+        )
+        request = {
+            "mission_id": mission_id,
+            identity_field: identity,
+            "semantic_payload_digest": canonical_payload(semantic_payload).sha256,
+        }
+        if request_extension is not None:
+            request.update(deep_thaw(request_extension))
+        return self._apply_successor_storage_command(
+            family=family,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            command_kind=command_kind,
+            request=request,
+            semantic_payload=semantic_payload,
+            writes=(write,),
+            auxiliary_writes=auxiliary_writes,
+            evidence_head_advances=evidence_head_advances,
+            target_head_key=write.object_id.key,
+            expected_target_revision=expected_head_revision,
+            expected_target_payload_digest=expected_head_payload_digest,
+            dependency_heads=dependency_heads,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def _prepare_successor_candidate_a1_projection(
+        self,
+        *,
+        candidate_id: str,
+        candidate_payload: Mapping[str, Any],
+        candidate_digest: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> tuple[tuple[AuxiliaryWrite, ...], tuple[EvidenceHeadAdvance, ...]]:
+        """Install bytes and prepare the exact preservation-first A1 projection."""
+
+        from .complete_route_intake import (
+            PurportedCompleteArtifactStatus,
+            PurportedCompleteRouteA1Plan,
+            package_purported_complete_route,
+            plan_purported_complete_route_intake,
+            prepare_purported_complete_route_a1_bundle,
+        )
+        from .evidence_store import (
+            ClosureMember,
+            ClosureReference,
+            build_closure_manifest,
+        )
+
+        candidate_bytes = canonical_json_bytes(candidate_payload)
+        if _digest(candidate_bytes) != candidate_digest:
+            raise WorkspaceIntegrityError(
+                "Candidate canonical bytes changed before atomic A1 preparation"
+            )
+        metadata = self.read_metadata()
+        if (
+            int(metadata["schema_version"]) != 9
+            or int(metadata["root_digest_version"]) != 5
+            or str(metadata["operating_mode"]) != "mission_runtime"
+        ):
+            raise WorkspaceIntegrityError(
+                "atomic direct-owner Candidate A1 requires schema9/root5 Mission mode"
+            )
+        if (
+            str(metadata["canonical_authority_digest"])
+            != expected_canonical_authority_digest
+        ):
+            raise StaleCommandError(
+                "Candidate A1 canonical authority is stale before CAS installation"
+            )
+
+        package = package_purported_complete_route(
+            project_id=self.project_id,
+            canonical_authority_digest=expected_canonical_authority_digest,
+            artifact_digest=candidate_digest,
+            artifact_byte_length=len(candidate_bytes),
+            media_type="application/octet-stream",
+            claimed_scope=("claim.rh.complete",),
+            candidate_id=candidate_id,
+            uncertainty_code="unverified_candidate",
+        )
+        intake = plan_purported_complete_route_intake(
+            package,
+            artifact_status=(
+                PurportedCompleteArtifactStatus.AVAILABLE_FOR_PRESERVATION
+            ),
+        )
+        ids = package.ids
+        if (
+            intake.ids != ids
+            or intake.ordered_steps
+            != (
+                "install_artifact",
+                "commit_minimal_evidence_closure",
+                "persist_a1_alert_hold",
+            )
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate A1 intake no longer preserves the incumbent ordering"
+            )
+
+        cas = EvidenceCAS(self.paths)
+        installed = cas.ingest_bytes(
+            candidate_bytes,
+            original_name=f"{candidate_id}.json",
+            media_type="application/octet-stream",
+            encoding=None,
+        )
+        with self._connection(read_only=True) as connection:
+            existing_blob = connection.execute(
+                "SELECT first_verified_at, last_verified_at FROM blob "
+                "WHERE sha256 = ?",
+                (candidate_digest,),
+            ).fetchone()
+        first_verified_at = (
+            str(existing_blob["first_verified_at"])
+            if existing_blob is not None
+            else installed.record.first_verified_at
+        )
+        last_verified_at = (
+            str(existing_blob["last_verified_at"])
+            if existing_blob is not None
+            else installed.record.last_verified_at
+        )
+        blob = BlobRecord(
+            sha256=installed.record.sha256,
+            length=installed.record.length,
+            media_type=installed.record.media_type,
+            encoding=installed.record.encoding,
+            logical_path=installed.record.logical_path,
+            integrity_state="verified",
+            availability_state="verified_available",
+            quarantine_state="clear",
+            first_verified_at=first_verified_at,
+            last_verified_at=last_verified_at,
+        )
+        evidence = EvidenceItemRevision(
+            evidence_id=ids.evidence_id,
+            revision=1,
+            subtype="purported_complete_route",
+            subject=package.evidence_subject(),
+            exact_scope="unverified purported-complete Candidate preservation",
+            rigor="unverified_claim",
+            limitations=("not independently admitted",),
+            non_inferences=("does not establish or canonically admit RH",),
+            security_classification="sensitive",
+            retention="retain",
+            blob_roles=((_PURPORTED_COMPLETE_ARTIFACT_ROLE, blob.sha256),),
+            availability_state="verified_available",
+        )
+        evidence_digest = _digest(canonical_json_bytes(evidence.to_payload()))
+        provenance_id = f"provenance:purported-complete:{package.package_digest}"
+        provenance = {
+            "provenance_id": provenance_id,
+            "evidence_id": evidence.evidence_id,
+            "evidence_revision": 1,
+            "origin": {"source": "issued_candidate_revision_v2"},
+            "activity": {"kind": "preserve_before_atomic_a1"},
+            "agent": {"id": actor},
+            "tool": {"id": "workspace-store"},
+            "input": {"digest": candidate_digest},
+            "transformation": {"kind": "canonical_json_bytes"},
+            "custody": {"state": "sealed"},
+        }
+        disclosure_id = (
+            f"independence:purported-complete:{package.package_digest}"
+        )
+        disclosure = {
+            "disclosure_id": disclosure_id,
+            "evidence_id": evidence.evidence_id,
+            "evidence_revision": 1,
+            "model": {"model": "candidate-author"},
+            "exposure": {"context": "producing-executive-epoch"},
+            "method": {"method": "exact-candidate-preservation"},
+            "sources": [],
+            "implementation": {"shared": True},
+            "environment": {"kind": "mission-workspace"},
+            "correlation": {"known": ["candidate-author"]},
+        }
+        dependency_id = f"dependency:purported-complete:{package.package_digest}"
+        members = (
+            ClosureMember(
+                "evidence",
+                evidence.evidence_id,
+                1,
+                evidence_digest,
+                references=(
+                    ClosureReference("blob", "blob", blob.sha256),
+                    ClosureReference(
+                        "provenance", "provenance", provenance_id, 1
+                    ),
+                    ClosureReference(
+                        "independence_disclosure",
+                        "independence_disclosure",
+                        disclosure_id,
+                        1,
+                    ),
+                    ClosureReference(
+                        "dependency", "dependency", dependency_id, 1
+                    ),
+                ),
+            ),
+            ClosureMember("blob", blob.sha256, None, blob.sha256),
+            ClosureMember(
+                "provenance",
+                provenance_id,
+                1,
+                _digest(canonical_json_bytes(provenance)),
+            ),
+            ClosureMember(
+                "independence_disclosure",
+                disclosure_id,
+                1,
+                _digest(canonical_json_bytes(disclosure)),
+            ),
+            ClosureMember(
+                "dependency",
+                dependency_id,
+                1,
+                _digest(dependency_id.encode("utf-8")),
+            ),
+        )
+        closure = build_closure_manifest(
+            closure_id=ids.closure_id,
+            root=ClosureReference(
+                "evidence", "evidence", evidence.evidence_id, 1
+            ),
+            members=members,
+            blobs={blob.sha256: blob},
+            cas=cas,
+            canonical_pre_state=loads_strict_json_object(
+                str(metadata["canonical_authority_json"])
+            ),
+        )
+
+        scope = tuple(
+            dict.fromkeys(
+                (
+                    ids.intake_id,
+                    ids.evidence_id,
+                    *package.claimed_scope,
+                    candidate_id,
+                )
+            )
+        )
+        plan_body = {
+            "kind": "purported_complete_route_a1_plan",
+            "package_digest": package.package_digest,
+            "ids": ids.to_mapping(),
+            "closure_digest": closure.manifest_sha256,
+            "artifact_digest": candidate_digest,
+            "evidence_revision": 1,
+            "scope": list(scope),
+            "alert_class": "A1",
+            "summary_code": "candidate_review_required",
+            "delivery_channel": "task_only",
+            "sensitive_reference": {
+                "reference_id": ids.evidence_id,
+                "content_digest": candidate_digest,
+                "closure_digest": closure.manifest_sha256,
+            },
+            "truth_validated": False,
+            "admission_invoked": False,
+            "canonical_effect": "none",
+        }
+        a1_plan = PurportedCompleteRouteA1Plan(
+            package_digest=package.package_digest,
+            ids=ids,
+            closure_digest=closure.manifest_sha256,
+            artifact_digest=candidate_digest,
+            evidence_revision=1,
+            scope=scope,
+            plan_digest=_digest(canonical_json_bytes(plan_body)),
+        )
+        alert_bundle = prepare_purported_complete_route_a1_bundle(
+            project_id=self.project_id,
+            plan=a1_plan,
+        )
+        if alert_bundle.hold is None:
+            raise WorkspaceIntegrityError(
+                "complete Candidate did not prepare its required OPEN A1 hold"
+            )
+
+        auxiliary_writes = (
+            AuxiliaryWrite(
+                AuxiliaryTable.BLOB,
+                {
+                    "sha256": blob.sha256,
+                    "byte_length": blob.length,
+                    "media_type": blob.media_type,
+                    "encoding": blob.encoding,
+                    "integrity_state": "verified",
+                    "availability_state": "verified_available",
+                    "logical_cas_path": blob.logical_path,
+                    "first_verified_at": blob.first_verified_at,
+                    "last_verified_at": blob.last_verified_at,
+                    "quarantine_state": "clear",
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                {
+                    "evidence_id": evidence.evidence_id,
+                    "revision": 1,
+                    "subtype": evidence.subtype,
+                    "subject_json": dict(evidence.subject),
+                    "exact_scope_json": {"scope": evidence.exact_scope},
+                    "rigor": evidence.rigor,
+                    "limitations_json": list(evidence.limitations),
+                    "non_inferences_json": list(evidence.non_inferences),
+                    "security_json": {
+                        "classification": evidence.security_classification
+                    },
+                    "retention_json": {"policy": evidence.retention},
+                    "availability_state": "verified_available",
+                    "payload_digest": evidence_digest,
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_BLOB,
+                {
+                    "evidence_id": evidence.evidence_id,
+                    "evidence_revision": 1,
+                    "ordinal": 0,
+                    "role": _PURPORTED_COMPLETE_ARTIFACT_ROLE,
+                    "blob_sha256": blob.sha256,
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.PROVENANCE_EVENT,
+                {
+                    "provenance_id": provenance_id,
+                    "evidence_id": evidence.evidence_id,
+                    "evidence_revision": 1,
+                    **{
+                        f"{key}_json": value
+                        for key, value in provenance.items()
+                        if key
+                        not in {
+                            "provenance_id",
+                            "evidence_id",
+                            "evidence_revision",
+                        }
+                    },
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.INDEPENDENCE_DISCLOSURE,
+                {
+                    "disclosure_id": disclosure_id,
+                    "evidence_id": evidence.evidence_id,
+                    "evidence_revision": 1,
+                    **{
+                        f"{key}_json": value
+                        for key, value in disclosure.items()
+                        if key
+                        not in {
+                            "disclosure_id",
+                            "evidence_id",
+                            "evidence_revision",
+                        }
+                    },
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.CLOSURE_MANIFEST,
+                {
+                    "closure_id": closure.closure_id,
+                    "root_kind": closure.root.target_kind,
+                    "root_digest": closure.manifest_sha256,
+                    "members_json": [
+                        member.to_payload() for member in closure.members
+                    ],
+                    "contract_json": closure.to_payload(),
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.ALERT_EVENT,
+                {
+                    "alert_id": alert_bundle.event.alert_id,
+                    "severity": alert_bundle.event.alert_class.value,
+                    "summary_json": {
+                        "summary_code": alert_bundle.event.summary_code.value,
+                        "trigger_digest": alert_bundle.event.trigger_digest,
+                        "closure_digest": alert_bundle.event.closure_digest,
+                    },
+                },
+            ),
+            *(
+                AuxiliaryWrite(
+                    AuxiliaryTable.ALERT_SCOPE,
+                    {
+                        "alert_id": alert_bundle.event.alert_id,
+                        "ordinal": ordinal,
+                        "scope_kind": "typed_reference",
+                        "scope_id": scope_id,
+                    },
+                )
+                for ordinal, scope_id in enumerate(alert_bundle.event.scope)
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.ALERT_DELIVERY_INTENT,
+                {
+                    "delivery_intent_id": (
+                        alert_bundle.delivery_intent.delivery_intent_id
+                    ),
+                    "alert_id": alert_bundle.event.alert_id,
+                    "transport_kind": alert_bundle.delivery_intent.channel,
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.HOLD,
+                {
+                    "hold_id": alert_bundle.hold.hold_id,
+                    "alert_id": alert_bundle.hold.alert_id,
+                    "exact_scope_json": list(alert_bundle.hold.scope),
+                    "lifecycle": "open",
+                },
+            ),
+        )
+        return (
+            auxiliary_writes,
+            (
+                EvidenceHeadAdvance(
+                    evidence.evidence_id,
+                    1,
+                    evidence_digest,
+                ),
+            ),
+        )
+
+    def commit_candidate_revision(
+        self,
+        *,
+        mission_id: str,
+        candidate_id: str,
+        payload: Mapping[str, Any],
+        expected_head_revision: int | None,
+        expected_head_payload_digest: str | None,
+        dependency_heads: Mapping[str, tuple[int, str]] | None = None,
+        a1_requirement: Mapping[str, Any] | None = None,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Commit one Candidate revision without a Mission aggregate transition."""
+
+        from .candidate_contract import (
+            candidate_a1_requirement as required_candidate_a1,
+            validate_candidate_revision_v2,
+        )
+
+        material = deep_thaw(payload)
+        required_a1: Mapping[str, Any] | None = None
+        if material.get("schema_version") == 2:
+            validation = validate_candidate_revision_v2(material)
+            if not validation.ok:
+                assert validation.failure is not None
+                raise WorkspaceIntegrityError(
+                    "Candidate-v2 payload is invalid at the Store boundary: "
+                    f"{validation.failure.location}: {validation.failure.message}"
+                )
+            required_a1 = required_candidate_a1(material)
+        if a1_requirement is not None:
+            if (
+                required_a1 is None
+                or deep_thaw(a1_requirement)
+                != dict(_SUCCESSOR_CANDIDATE_A1_REQUIREMENT)
+                or deep_thaw(a1_requirement) != deep_thaw(required_a1)
+            ):
+                raise WorkspaceIntegrityError(
+                    "Candidate A1 requirement is not the exact closed successor contract"
+                )
+        elif required_a1 is not None:
+            raise WorkspaceIntegrityError(
+                "purported-complete Candidate requires atomic preservation and OPEN A1"
+            )
+
+        auxiliary_writes: tuple[AuxiliaryWrite, ...] = ()
+        evidence_head_advances: tuple[EvidenceHeadAdvance, ...] = ()
+        if required_a1 is not None:
+            candidate_digest = canonical_payload(material).sha256
+            (
+                auxiliary_writes,
+                evidence_head_advances,
+            ) = self._prepare_successor_candidate_a1_projection(
+                candidate_id=candidate_id,
+                candidate_payload=material,
+                candidate_digest=candidate_digest,
+                actor=actor,
+                expected_canonical_authority_digest=(
+                    expected_canonical_authority_digest
+                ),
+            )
+        return self._commit_successor_direct_owner_revision(
+            kind=IdentityKind.CANDIDATE,
+            mission_id=mission_id,
+            identity=candidate_id,
+            payload=payload,
+            expected_head_revision=expected_head_revision,
+            expected_head_payload_digest=expected_head_payload_digest,
+            dependency_heads=dependency_heads,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+            request_extension={
+                "a1_requirement": (
+                    None if required_a1 is None else deep_thaw(required_a1)
+                )
+            },
+            auxiliary_writes=auxiliary_writes,
+            evidence_head_advances=evidence_head_advances,
+        )
+
+    def commit_branch_revision(
+        self,
+        *,
+        mission_id: str,
+        branch_id: str,
+        payload: Mapping[str, Any],
+        expected_head_revision: int | None,
+        expected_head_payload_digest: str | None,
+        dependency_heads: Mapping[str, tuple[int, str]] | None = None,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Commit one Branch revision without changing Candidate or Strategy."""
+
+        return self._commit_successor_direct_owner_revision(
+            kind=IdentityKind.BRANCH,
+            mission_id=mission_id,
+            identity=branch_id,
+            payload=payload,
+            expected_head_revision=expected_head_revision,
+            expected_head_payload_digest=expected_head_payload_digest,
+            dependency_heads=dependency_heads,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def commit_strategy_revision(
+        self,
+        *,
+        mission_id: str,
+        strategy_id: str,
+        payload: Mapping[str, Any],
+        expected_head_revision: int | None,
+        expected_head_payload_digest: str | None,
+        dependency_heads: Mapping[str, tuple[int, str]] | None = None,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Commit the Mission-wide Strategy owner without changing any Branch."""
+
+        return self._commit_successor_direct_owner_revision(
+            kind=IdentityKind.STRATEGY,
+            mission_id=mission_id,
+            identity=strategy_id,
+            payload=payload,
+            expected_head_revision=expected_head_revision,
+            expected_head_payload_digest=expected_head_payload_digest,
+            dependency_heads=dependency_heads,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            expected_canonical_authority_digest=(
+                expected_canonical_authority_digest
+            ),
+        )
+
+    def _successor_direct_owner_mapping(
+        self,
+        *,
+        kind: IdentityKind,
+        mission_id: str,
+        identity: str,
+        stored: StoredRevision,
+    ) -> Mapping[str, Any]:
+        _family, _command_kind, identity_field = _SUCCESSOR_DIRECT_OWNER_SPECS[
+            kind
+        ]
+        if canonical_payload(stored.payload).sha256 != stored.payload_digest:
+            raise WorkspaceIntegrityError(
+                f"{kind.value.title()} revision payload digest is corrupt"
+            )
+        if stored.payload.get(identity_field) != identity:
+            raise WorkspaceIntegrityError(
+                f"{kind.value.title()} revision payload has another owner identity"
+            )
+        if stored.payload.get("mission_id") != mission_id:
+            raise StaleCommandError(
+                f"{kind.value.title()} {identity} is absent from Mission {mission_id}"
+            )
+        return deep_freeze(
+            {
+                identity_field: identity,
+                "mission_id": mission_id,
+                "revision": stored.reference.revision,
+                "payload": stored.payload,
+                "payload_digest": stored.payload_digest,
+                "predecessor_revision": stored.predecessor_revision,
+                "created_actor": stored.created_actor,
+                "created_at": stored.created_at,
+            }
+        )
+
+    def _read_successor_direct_owner_revision(
+        self,
+        *,
+        kind: IdentityKind,
+        mission_id: str,
+        identity: str,
+        revision: int | None,
+    ) -> Mapping[str, Any]:
+        _family, _command_kind, identity_field = _SUCCESSOR_DIRECT_OWNER_SPECS[
+            kind
+        ]
+        mission_id = _require_text(mission_id, "mission_id")
+        identity = _require_text(identity, identity_field)
+        object_id = TypedWorkspaceId(kind, identity)
+        stored = (
+            self.get_head(object_id)
+            if revision is None
+            else self.get_revision(RevisionRef(object_id, revision))
+        )
+        if stored is None:
+            suffix = "" if revision is None else f"@{revision}"
+            raise StaleCommandError(
+                f"{kind.value.title()} revision is absent: {identity}{suffix}"
+            )
+        return self._successor_direct_owner_mapping(
+            kind=kind,
+            mission_id=mission_id,
+            identity=identity,
+            stored=stored,
+        )
+
+    def read_branch_revision(
+        self,
+        *,
+        mission_id: str,
+        branch_id: str,
+        revision: int | None = None,
+    ) -> Mapping[str, Any]:
+        """Read one exact current or historical Branch revision."""
+
+        return self._read_successor_direct_owner_revision(
+            kind=IdentityKind.BRANCH,
+            mission_id=mission_id,
+            identity=branch_id,
+            revision=revision,
+        )
+
+    def read_strategy_revision(
+        self,
+        *,
+        mission_id: str,
+        strategy_id: str,
+        revision: int | None = None,
+    ) -> Mapping[str, Any]:
+        """Read one exact current or historical Mission-wide Strategy revision."""
+
+        return self._read_successor_direct_owner_revision(
+            kind=IdentityKind.STRATEGY,
+            mission_id=mission_id,
+            identity=strategy_id,
+            revision=revision,
+        )
+
+    def _list_mission_direct_owner_heads(
+        self,
+        *,
+        kind: IdentityKind,
+        mission_id: str,
+    ) -> tuple[Mapping[str, Any], ...]:
+        mission_id = _require_text(mission_id, "mission_id")
+        revision_table, head_table = _REVISION_TABLES[kind]
+        with self._connection(read_only=True) as connection:
+            self._reject_card11_ordinary_access(
+                connection,
+                operation=f"Mission-scoped {kind.value} reads",
+            )
+            rows = tuple(
+                connection.execute(
+                    f"SELECT r.* FROM {head_table} h JOIN {revision_table} r "
+                    "ON r.object_id = h.object_id AND r.revision = h.revision "
+                    "ORDER BY r.object_id"
+                )
+            )
+        matched: list[Mapping[str, Any]] = []
+        for row in rows:
+            identity = str(row["object_id"])
+            stored = self._stored_revision(TypedWorkspaceId(kind, identity), row)
+            if stored.payload.get("mission_id") != mission_id:
+                continue
+            matched.append(
+                self._successor_direct_owner_mapping(
+                    kind=kind,
+                    mission_id=mission_id,
+                    identity=identity,
+                    stored=stored,
+                )
+            )
+        return tuple(matched)
+
+    def list_mission_candidate_heads(
+        self,
+        mission_id: str,
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Enumerate current Candidate heads belonging to one Mission."""
+
+        return self._list_mission_direct_owner_heads(
+            kind=IdentityKind.CANDIDATE,
+            mission_id=mission_id,
+        )
+
+    def list_mission_branch_heads(
+        self,
+        mission_id: str,
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Enumerate current Branch heads belonging to one Mission."""
+
+        return self._list_mission_direct_owner_heads(
+            kind=IdentityKind.BRANCH,
+            mission_id=mission_id,
+        )
+
+    def read_mission_strategy_head(self, mission_id: str) -> Mapping[str, Any]:
+        """Read the exactly one current Mission-wide Strategy head."""
+
+        heads = self._list_mission_direct_owner_heads(
+            kind=IdentityKind.STRATEGY,
+            mission_id=mission_id,
+        )
+        if not heads:
+            raise StaleCommandError(
+                f"Mission-wide Strategy head is absent for Mission {mission_id}"
+            )
+        if len(heads) != 1:
+            raise WorkspaceIntegrityError(
+                f"Mission {mission_id} has ambiguous current Strategy heads"
+            )
+        return heads[0]
 
     def commit_verified_attempt_evidence_binding(
         self,
@@ -19437,6 +20603,15 @@ class WorkspaceStore:
         if _digest(candidate_bytes) != candidate.digest_sha256:
             raise WorkspaceIntegrityError("Candidate canonical bytes changed before A1")
         metadata = self.read_metadata()
+        if (
+            int(metadata["schema_version"]) == 9
+            and int(metadata["root_digest_version"]) == 5
+            and str(metadata["operating_mode"]) == "mission_runtime"
+        ):
+            raise WorkspaceIntegrityError(
+                "schema9/root5 requires Candidate and A1 through one atomic "
+                "commit_candidate_revision command"
+            )
         authority_digest = str(metadata["canonical_authority_digest"])
         package = package_purported_complete_route(
             project_id=self.project_id,
@@ -19925,6 +21100,7 @@ class WorkspaceStore:
                     self,
                     connection,
                     candidate=candidate.document,
+                    candidate_revision=candidate_revision,
                     candidate_digest=candidate.digest_sha256,
                     metadata=current_metadata,
                     require_open=True,
@@ -21113,6 +22289,17 @@ class WorkspaceStore:
                         for write in frozen_auxiliary
                     )
                 )
+                obsolete_frontier_transition = (
+                    command_authority.source_kind
+                    == "mission_state_transition_certificate"
+                    and command_authority.source.transition_kind.value
+                    in {"register_candidate_revision", "revise_strategy"}
+                )
+                if successor_root and obsolete_frontier_transition:
+                    raise WorkspaceIntegrityError(
+                        "schema9/root5 rejects obsolete formal-only Candidate "
+                        "registration and coupled Branch/Strategy transitions"
+                    )
                 if successor_root and (
                     command_kind
                     in {
@@ -21337,6 +22524,10 @@ class WorkspaceStore:
                             raise StaleCommandError(
                                 f"successor dependency head is stale: {dependency_key}"
                             )
+                    _validate_interpreted_evidence_inputs(
+                        connection,
+                        successor_source,
+                    )
                 if command_authority.family is RevisionCommandFamily.MISSION:
                     _validate_mission_session_prompt_assessment_persistence(
                         self,
@@ -21367,11 +22558,17 @@ class WorkspaceStore:
                     )
                     if (
                         successor_source is not None
-                        and successor_source.command_kind == "commit_context_revision"
+                        and successor_source.command_kind
+                        in {
+                            "commit_context_revision",
+                            "commit_candidate_revision",
+                            "commit_branch_revision",
+                            "commit_strategy_revision",
+                        }
                     ):
                         if successor_source.target_head_key != write.object_id.key:
                             raise WorkspaceIntegrityError(
-                                "successor Context target differs from its write identity"
+                                "successor direct-owner target differs from its write identity"
                             )
                         if actual_payload_digest == payload.sha256:
                             successor_semantic_noop = True
@@ -21424,6 +22621,13 @@ class WorkspaceStore:
                     successor_semantic_noop or auxiliary_semantic_noop
                 )
                 if successor_semantic_noop:
+                    self._validate_current_successor_candidate_a1(
+                        connection,
+                        source=successor_source,
+                        projection_required=False,
+                        auxiliary_writes=(),
+                        evidence_head_advances=(),
+                    )
                     transition_digest = metadata["transition_head_digest"]
                     if transition_digest is None:
                         transition_digest = _SUCCESSOR_LOCAL_ROOT_DIGEST_SENTINEL
@@ -21871,6 +23075,7 @@ class WorkspaceStore:
                 self._validate_evidence_commit_boundary(
                     connection,
                     prepared_auxiliary=prepared_auxiliary,
+                    successor_source=successor_source,
                 )
 
                 _insert_mission_bundle_snapshot(
@@ -21961,6 +23166,13 @@ class WorkspaceStore:
                         now,
                     ),
                 )
+                self._validate_current_successor_candidate_a1(
+                    connection,
+                    source=successor_source,
+                    projection_required=True,
+                    auxiliary_writes=frozen_auxiliary,
+                    evidence_head_advances=evidence_head_advances,
+                )
                 connection.execute("COMMIT")
             except BaseException:
                 if connection.in_transaction:
@@ -22018,6 +23230,132 @@ class WorkspaceStore:
         # therefore does not mislabel the durable commit as rejected.
         self._after_commit(command_id)
         return outcome
+
+    def _validate_current_successor_candidate_a1(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        source: _SuccessorStorageCommandSource | None,
+        projection_required: bool,
+        auxiliary_writes: Sequence[AuxiliaryWrite],
+        evidence_head_advances: Sequence[EvidenceHeadAdvance],
+    ) -> None:
+        """Require one complete Candidate-v2 A1 chain in the current transaction."""
+
+        if (
+            source is None
+            or source.family is not RevisionCommandFamily.CANDIDATE
+            or source.command_kind != "commit_candidate_revision"
+        ):
+            return
+        if source.target_head_key is None or not source.target_head_key.startswith(
+            "candidate:"
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate successor A1 validation has no exact target owner"
+            )
+        candidate_id = source.target_head_key.removeprefix("candidate:")
+        row = connection.execute(
+            "SELECT h.revision, h.payload_digest AS head_payload_digest, "
+            "r.payload_json, r.payload_digest FROM candidate_head h "
+            "JOIN candidate_revision r ON r.object_id = h.object_id "
+            "AND r.revision = h.revision WHERE h.object_id = ?",
+            (candidate_id,),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceIntegrityError(
+                "Candidate successor A1 validation has no current Candidate head"
+            )
+        candidate = loads_strict_json_object(str(row["payload_json"]))
+        candidate_digest = canonical_payload(candidate).sha256
+        if (
+            candidate.get("candidate_id") != candidate_id
+            or candidate_digest != str(row["payload_digest"])
+            or candidate_digest != str(row["head_payload_digest"])
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate successor A1 validation found stale Candidate bytes"
+            )
+
+        from .candidate_contract import (
+            candidate_a1_requirement,
+            validate_candidate_revision_v2,
+        )
+
+        required_a1: Mapping[str, Any] | None = None
+        if candidate.get("schema_version") == 2:
+            validation = validate_candidate_revision_v2(candidate)
+            if not validation.ok:
+                assert validation.failure is not None
+                raise WorkspaceIntegrityError(
+                    "current Candidate-v2 is invalid during A1 validation: "
+                    f"{validation.failure.location}: {validation.failure.message}"
+                )
+            required_a1 = candidate_a1_requirement(candidate)
+        has_projection = bool(auxiliary_writes or evidence_head_advances)
+        if required_a1 is None:
+            if has_projection:
+                raise WorkspaceIntegrityError(
+                    "ordinary Candidate cannot persist an A1 auxiliary projection"
+                )
+            return
+        if deep_thaw(required_a1) != dict(_SUCCESSOR_CANDIDATE_A1_REQUIREMENT):
+            raise WorkspaceIntegrityError(
+                "current Candidate-v2 A1 classification is outside the closed contract"
+            )
+
+        if projection_required:
+            counts = {
+                table: sum(item.table is table for item in auxiliary_writes)
+                for table in _CANDIDATE_A1_AUXILIARY_TABLES
+            }
+            singular_tables = _CANDIDATE_A1_AUXILIARY_TABLES - {
+                AuxiliaryTable.ALERT_SCOPE
+            }
+            if (
+                any(counts[table] != 1 for table in singular_tables)
+                or counts[AuxiliaryTable.ALERT_SCOPE] < 1
+                or len(evidence_head_advances) != 1
+            ):
+                raise WorkspaceIntegrityError(
+                    "Candidate A1 command is not the exact singular auxiliary projection"
+                )
+            self._validate_purported_complete_a1_persistence(
+                connection,
+                command_kind="persist_alert_bundle",
+                auxiliary_writes=auxiliary_writes,
+            )
+
+        material = _candidate_a1_material(
+            self,
+            connection,
+            candidate=candidate,
+            candidate_revision=int(row["revision"]),
+            candidate_digest=candidate_digest,
+            metadata=self._metadata(connection),
+            require_open=True,
+        )
+        if (
+            material["artifact_digest"] != candidate_digest
+            or material["hold_lifecycle"] != "open"
+            or material["resolution_id"] is not None
+        ):
+            raise WorkspaceIntegrityError(
+                "Candidate successor A1 chain is not exact, OPEN, and proof-neutral"
+            )
+        if projection_required:
+            advance = evidence_head_advances[0]
+            if (
+                advance.evidence_id != material["evidence_id"]
+                or advance.target_revision != material["evidence_revision"]
+                or advance.target_payload_digest
+                != material["evidence_payload_digest"]
+                or advance.expected_revision is not None
+                or advance.expected_payload_digest is not None
+            ):
+                raise WorkspaceIntegrityError(
+                    "Candidate A1 Evidence head advance differs from its exact preservation"
+                )
 
     def _validate_purported_complete_a1_persistence(
         self,
@@ -22148,12 +23486,14 @@ class WorkspaceStore:
         connection: sqlite3.Connection,
         *,
         prepared_auxiliary: Sequence[_PreparedAuxiliary],
+        successor_source: _SuccessorStorageCommandSource | None = None,
     ) -> None:
         """Fail the writer transaction unless verified availability is real."""
 
         cas = EvidenceCAS(self.paths)
         verified_evidence: set[tuple[str, int]] = set()
         closureless_native_evidence: set[tuple[str, int]] = set()
+        closureless_derived_evidence: set[tuple[str, int]] = set()
         capture_backed_evidence: set[tuple[str, int]] = set()
         closure_ids: list[str] = []
         closure_evidence: set[tuple[str, int]] = set()
@@ -22213,6 +23553,15 @@ class WorkspaceStore:
                     verified_evidence.add(identity)
                     if str(item.values["subtype"]) == "native_material":
                         closureless_native_evidence.add(identity)
+                    if (
+                        successor_source is not None
+                        and successor_source.command_kind
+                        == "commit_evidence_meaning_revision"
+                        and successor_source.semantic_payload.get(
+                            "interpreted_inputs"
+                        )
+                    ):
+                        closureless_derived_evidence.add(identity)
             elif item.table is AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE:
                 identity = (
                     str(item.values["evidence_id"]),
@@ -22277,6 +23626,7 @@ class WorkspaceStore:
         if not (
             verified_evidence
             - closureless_native_evidence
+            - closureless_derived_evidence
             - capture_backed_evidence
         ).issubset(
             closure_evidence
@@ -24999,6 +26349,70 @@ class WorkspaceStore:
             raise WorkspaceIntegrityError(
                 "Candidate A1 binding requires mission_runtime mode"
             )
+        if (
+            int(metadata["schema_version"]) == 9
+            and int(metadata["root_digest_version"]) == 5
+        ):
+            row = connection.execute(
+                "SELECT h.revision, h.payload_digest AS head_payload_digest, "
+                "r.payload_json, r.payload_digest FROM candidate_head h "
+                "JOIN candidate_revision r ON r.object_id = h.object_id "
+                "AND r.revision = h.revision WHERE h.object_id = ?",
+                (candidate_id,),
+            ).fetchone()
+            if row is None or (
+                int(row["revision"]) != candidate_revision
+                or str(row["head_payload_digest"]) != candidate_digest
+                or str(row["payload_digest"]) != candidate_digest
+            ):
+                raise StaleCommandError(
+                    "Candidate A1 request does not bind the current exact direct-owner Candidate"
+                )
+            candidate = loads_strict_json_object(str(row["payload_json"]))
+            if canonical_payload(candidate).sha256 != candidate_digest:
+                raise WorkspaceIntegrityError(
+                    "direct-owner Candidate A1 payload digest is stale"
+                )
+            from .candidate_contract import (
+                candidate_a1_requirement,
+                validate_candidate_revision_v2,
+            )
+
+            validation = validate_candidate_revision_v2(candidate)
+            if not validation.ok:
+                assert validation.failure is not None
+                raise WorkspaceIntegrityError(
+                    "direct-owner Candidate-v2 A1 payload is invalid: "
+                    f"{validation.failure.location}: {validation.failure.message}"
+                )
+            if candidate_a1_requirement(candidate) is None:
+                raise ValueError(
+                    "ordinary partial Candidate has no Candidate A1 binding"
+                )
+            material = _candidate_a1_material(
+                self,
+                connection,
+                candidate=candidate,
+                candidate_revision=candidate_revision,
+                candidate_digest=candidate_digest,
+                metadata=metadata,
+                require_open=False,
+            )
+            if require_resolved and material["hold_lifecycle"] != "resolved":
+                raise StaleCommandError("Candidate A1 hold is not durably resolved")
+            return _issue_candidate_a1_store_binding(
+                project_id=str(metadata["project_id"]),
+                root_identity=self.paths.root_identity,
+                project_commit=int(metadata["current_project_commit"]),
+                root_digest=str(metadata["current_root_digest"]),
+                canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+                candidate_id=candidate_id,
+                candidate_revision=candidate_revision,
+                candidate_digest=candidate_digest,
+                **material,
+            )
         mission, _mission_digest = _load_current_mission_bundle_snapshot(
             connection,
             project_id=self.project_id,
@@ -25153,13 +26567,32 @@ class WorkspaceStore:
         self,
         *,
         candidate_id: str,
-        candidate_revision: int,
+        mission_id: str | None = None,
+        revision: int | None = None,
+        candidate_revision: int | None = None,
         candidate_digest: str | None = None,
         repo_root: Path | str | None = None,
     ) -> object:
-        """Reissue one exact current Candidate only from reconstructed durable state."""
+        """Read a successor Candidate, or reissue one exact historical formal Candidate."""
 
         candidate_id = _require_text(candidate_id, "candidate_id")
+        if mission_id is not None:
+            if (
+                candidate_revision is not None
+                or candidate_digest is not None
+                or repo_root is not None
+            ):
+                raise ValueError(
+                    "successor Candidate reads cannot request formal reissuance fields"
+                )
+            return self._read_successor_direct_owner_revision(
+                kind=IdentityKind.CANDIDATE,
+                mission_id=mission_id,
+                identity=candidate_id,
+                revision=revision,
+            )
+        if revision is not None:
+            raise ValueError("successor Candidate revision reads require mission_id")
         if (
             isinstance(candidate_revision, bool)
             or not isinstance(candidate_revision, int)

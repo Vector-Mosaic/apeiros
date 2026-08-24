@@ -35,10 +35,16 @@ def _strategy_request() -> dict[str, object]:
     return _request(
         "record_strategy",
         {
-            "decision": "Localize the sign gap.",
-            "rationale": "It controls the current RH connection.",
-            "next_action": "Test the exact sign-gap obstruction.",
-            "selected_evidence": [],
+            "integrated_comparison": (
+                "The sign-gap obstruction currently dominates the credible alternatives."
+            ),
+            "reconsideration_conditions": [
+                {
+                    "condition": (
+                        "Reconsider when exact Evidence changes the obstruction."
+                    )
+                }
+            ],
         },
     )
 
@@ -146,9 +152,12 @@ class RhMissionCliTests(unittest.TestCase):
                 "host-bridge",
                 "orient",
                 "retrieve",
-                "record-strategy",
                 "record-context",
                 "interpret-material",
+                "record-candidate",
+                "record-branch",
+                "synthesize",
+                "record-strategy",
                 "checkpoint",
             ],
         )
@@ -157,7 +166,29 @@ class RhMissionCliTests(unittest.TestCase):
             [item["name"] for item in payload["verbs"]],
         )
         self.assertFalse(payload["host_bridge"]["model_visible"])
-        self.assertEqual(len(payload["model_projection"]["allowed_operations"]), 6)
+        expected_operations = [
+            "orient",
+            "retrieve",
+            "record_context",
+            "interpret_material",
+            "record_candidate",
+            "record_branch",
+            "synthesize",
+            "record_strategy",
+            "checkpoint",
+        ]
+        self.assertEqual(
+            payload["model_projection"],
+            TOOL.deep_thaw(TOOL.project_model_operations()),
+        )
+        self.assertEqual(
+            payload["cli_projection"],
+            TOOL.deep_thaw(TOOL.project_cli_operations()),
+        )
+        self.assertEqual(
+            payload["model_projection"]["allowed_operations"],
+            expected_operations,
+        )
         self.assertFalse(payload["restrictions"]["direct_semantic_mutation"])
         mutating_usage = {
             item["name"]: item["side_effects"]
@@ -173,17 +204,44 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(capabilities.returncode, 0, capabilities.stderr)
         result = json.loads(capabilities.stdout)
         self.assertEqual(
-            list(result["data"]["operations"]),
-            [
-                "checkpoint",
-                "interpret_material",
-                "orient",
-                "record_context",
-                "record_strategy",
-                "retrieve",
-            ],
+            set(result["data"]["operations"]),
+            set(expected_operations),
+        )
+        self.assertEqual(
+            result["data"],
+            TOOL.deep_thaw(TOOL.project_operation_capabilities()),
         )
         self.assertEqual(result["data"]["canonical_effect"], "none")
+
+    def test_checkpoint_has_no_model_authored_owner_or_disposition_arguments(
+        self,
+    ) -> None:
+        accepted = TOOL.validate_semantic_request(_request("checkpoint", {}))
+        self.assertEqual(accepted["input"], {})
+        model_projection = TOOL.deep_thaw(TOOL.project_model_operations())
+        checkpoint_schema = next(
+            schema
+            for schema in model_projection["input_schema"]["oneOf"]
+            if schema["properties"]["operation"].get("const") == "checkpoint"
+        )
+        self.assertEqual(
+            checkpoint_schema["properties"]["input"],
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {},
+                "required": [],
+            },
+        )
+        for obsolete in (
+            {"disposition": "stop"},
+            {"strongest_evidence": "evidence.1"},
+            {"next_epoch_objective": "continue the strongest route"},
+        ):
+            with self.subTest(obsolete=obsolete), self.assertRaises(
+                TOOL.MissionOperationContractError
+            ):
+                TOOL.validate_semantic_request(_request("checkpoint", obsolete))
 
     def test_host_binding_maps_open_successor_dispositions(self) -> None:
         for disposition in ("undecided", "adopt", "revise"):

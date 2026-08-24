@@ -1341,11 +1341,43 @@ class CaptureScope:
 
 
 @dataclass(frozen=True, slots=True)
+class InterpretedOwnerReference:
+    """One exact Evidence or Candidate revision used as a synthesis premise."""
+
+    kind: str
+    identity: str
+    revision: int
+    payload_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.kind not in {"evidence", "candidate"}:
+            raise ValueError(
+                "interpreted synthesis inputs must be Evidence or Candidate revisions"
+            )
+        _require_text(self.identity, "interpreted_owner_reference.identity")
+        _require_positive_int(
+            self.revision, "interpreted_owner_reference.revision"
+        )
+        _require_digest(
+            self.payload_sha256, "interpreted_owner_reference.payload_sha256"
+        )
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "identity": self.identity,
+            "revision": self.revision,
+            "payload_sha256": self.payload_sha256,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceMeaningRecord:
     """One independently correctable Evidence revision and exact sources."""
 
     evidence: EvidenceItemRevision
     sources: tuple[CaptureScope, ...]
+    interpreted_inputs: tuple[InterpretedOwnerReference, ...]
     payload_digest: str
     expected_head_revision: int | None
     expected_head_payload_digest: str | None
@@ -1363,14 +1395,32 @@ class EvidenceMeaningRecord:
             raise ValueError("Evidence meaning must reference capture scopes, not copy blobs")
         if self.evidence.availability_state != "verified_available":
             raise ValueError("Evidence meaning revision must be readable")
-        if not self.sources:
-            raise ValueError("Evidence meaning requires at least one capture source")
+        if bool(self.sources) == bool(self.interpreted_inputs):
+            raise ValueError(
+                "Evidence meaning requires exactly one source route: capture scopes "
+                "or interpreted synthesis inputs"
+            )
         source_payloads = tuple(
             source.to_payload(ordinal) for ordinal, source in enumerate(self.sources)
         )
         source_keys = tuple(canonical_json_bytes(item) for item in source_payloads)
         if len(source_keys) != len(set(source_keys)):
             raise ValueError("Evidence capture sources must be exact and unique")
+        if any(
+            type(item) is not InterpretedOwnerReference
+            for item in self.interpreted_inputs
+        ):
+            raise TypeError(
+                "derived Evidence inputs require exact InterpretedOwnerReference values"
+            )
+        input_payloads = tuple(item.to_payload() for item in self.interpreted_inputs)
+        input_keys = tuple(canonical_json_bytes(item) for item in input_payloads)
+        if self.interpreted_inputs and (
+            len(self.interpreted_inputs) < 2 or len(input_keys) != len(set(input_keys))
+        ):
+            raise ValueError(
+                "derived Evidence requires at least two distinct interpreted owner inputs"
+            )
         if (self.expected_head_revision is None) != (
             self.expected_head_payload_digest is None
         ):
@@ -1472,6 +1522,7 @@ def prepare_evidence_meaning(
     authority_basis: str,
     sources: Sequence[CaptureScope],
     non_inferences: Sequence[str],
+    interpreted_inputs: Sequence[InterpretedOwnerReference] = (),
     objects: Sequence[str] = (),
     hypotheses: Sequence[str] = (),
     domain: str | None = None,
@@ -1527,6 +1578,30 @@ def prepare_evidence_meaning(
     source_records = tuple(sources)
     if any(type(item) is not CaptureScope for item in source_records):
         raise TypeError("sources require exact CaptureScope values")
+    supplied_interpreted_inputs = tuple(interpreted_inputs)
+    if any(
+        type(item) is not InterpretedOwnerReference
+        for item in supplied_interpreted_inputs
+    ):
+        raise TypeError(
+            "interpreted_inputs require exact InterpretedOwnerReference values"
+        )
+    interpreted_records = tuple(
+        sorted(
+            supplied_interpreted_inputs,
+            key=lambda item: (
+                item.kind,
+                item.identity,
+                item.revision,
+                item.payload_sha256,
+            ),
+        )
+    )
+    if interpreted_records:
+        subject["interpreted_owner_inputs"] = [
+            item.to_payload()
+            for item in interpreted_records
+        ]
     evidence = EvidenceItemRevision(
         evidence_id=_require_text(evidence_id, "evidence_id"),
         revision=revision,
@@ -1551,6 +1626,7 @@ def prepare_evidence_meaning(
     return EvidenceMeaningRecord(
         evidence=evidence,
         sources=source_records,
+        interpreted_inputs=interpreted_records,
         payload_digest=payload_digest,
         expected_head_revision=expected_head_revision,
         expected_head_payload_digest=expected_head_payload_digest,
@@ -1578,6 +1654,9 @@ def commit_evidence_meaning(
         sources=tuple(
             source.to_payload(ordinal)
             for ordinal, source in enumerate(record.sources)
+        ),
+        interpreted_inputs=tuple(
+            item.to_payload() for item in record.interpreted_inputs
         ),
         expected_head_revision=record.expected_head_revision,
         expected_head_payload_digest=record.expected_head_payload_digest,
@@ -1642,9 +1721,19 @@ def read_evidence_meaning(
         for ordinal, item in enumerate(stored["sources"])
     ):
         raise WorkspaceIntegrityError("Evidence capture sources are not contiguous")
+    interpreted_inputs = tuple(
+        InterpretedOwnerReference(
+            kind=str(item["kind"]),
+            identity=str(item["identity"]),
+            revision=int(item["revision"]),
+            payload_sha256=str(item["payload_sha256"]),
+        )
+        for item in stored.get("interpreted_inputs", ())
+    )
     return EvidenceMeaningRecord(
         evidence=evidence,
         sources=sources,
+        interpreted_inputs=interpreted_inputs,
         payload_digest=str(stored["payload_digest"]),
         expected_head_revision=None,
         expected_head_payload_digest=None,
@@ -1845,6 +1934,7 @@ __all__ = [
     "CaptureScopeAnnotationRecord",
     "CapturedNativeMaterial",
     "EvidenceMeaningRecord",
+    "InterpretedOwnerReference",
     "NativeMaterialEvidence",
     "NativeMaterialEvidenceCommit",
     "NativeMaterialInterpretation",

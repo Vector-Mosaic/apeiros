@@ -203,7 +203,7 @@ def _usage_contract() -> dict[str, Any]:
             },
             {
                 "name": "--request",
-                "required": "all six semantic operations and host-bridge",
+                "required": "all canonical semantic operations and host-bridge",
                 "summary": (
                     "Strict JSON file using the semantic request or trusted "
                     "Host bridge schema for the selected verb."

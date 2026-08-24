@@ -38,9 +38,12 @@ from research_core.mission_operation_contract import (  # noqa: E402
     INTERPRET_MATERIAL,
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
     ORIENT,
+    RECORD_BRANCH,
+    RECORD_CANDIDATE,
     RECORD_CONTEXT,
     RECORD_STRATEGY,
     RETRIEVE,
+    SYNTHESIZE,
 )
 from research_core.mission_model import validate_mission_bundle  # noqa: E402
 from research_core.workspace_paths import (  # noqa: E402
@@ -248,6 +251,56 @@ class MissionInterfaceTests(unittest.TestCase):
             "objective": "Independently disposition the exact predecessor frontier.",
             "workspaceRoot": str(self.store.paths.root),
         }
+
+    def _activate_successor_strategy_owner(self) -> str:
+        snapshot = self.store.read_mission_runtime_snapshot()
+        current = [
+            item
+            for item in snapshot.mission_bundle.document["strategies"]
+            if item["mission_id"] == "mission.1" and item["is_current"] is True
+        ]
+        self.assertEqual(len(current), 1)
+        strategy_id = str(current[0]["strategy_id"])
+        stored = self.store.read_strategy_revision(
+            mission_id="mission.1", strategy_id=strategy_id
+        )
+        neutral = {
+            "schema_version": 1,
+            "kind": "mission_strategy",
+            "project_id": "project.rh",
+            "mission_id": "mission.1",
+            "strategy_id": strategy_id,
+            "mission_continuation": "continue",
+            "integrated_comparison": (
+                "No successor-native research bet has yet displaced another."
+            ),
+            "causal_inputs": [],
+            "serious_opportunities": [],
+            "selected_bets": [],
+            "attention_actions": [],
+            "context_treatment": [],
+            "creativity_treatment": [],
+            "reconsideration_conditions": [],
+            "reversal_conditions": [],
+            "revival_conditions": [],
+            "owner_refs": [],
+        }
+        metadata = self.store.read_metadata()
+        self.store.commit_strategy_revision(
+            mission_id="mission.1",
+            strategy_id=strategy_id,
+            payload=neutral,
+            expected_head_revision=int(stored["revision"]),
+            expected_head_payload_digest=str(stored["payload_digest"]),
+            dependency_heads={},
+            lease=self.lease,
+            command_id="mission-interface.successor-strategy",
+            actor="mission-interface-test",
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+        )
+        return strategy_id
 
     def test_open_authenticates_exact_project_and_mission(self) -> None:
         self.assertEqual(self.interface.project_id, "project.rh")
@@ -1571,6 +1624,246 @@ class MissionInterfaceTests(unittest.TestCase):
                 )
         self.assertEqual(raised.exception.code, "mission_authorization_expired")
         self.assertFalse(root.exists())
+
+    def test_successor_direct_owners_synthesize_and_retrieve_history(self) -> None:
+        self.interface.open_executive_epoch_from_owner(
+            self._host_predecessor_binding()
+        )
+        self._activate_successor_strategy_owner()
+
+        candidate_a_input = {
+            "candidate_id": "candidate:candidate.interface.a",
+            "proposal_kind": "lemma",
+            "exact_statement": "The normalized local obstruction is positive at n=3.",
+            "standing": {
+                "status": "open",
+                "basis": "The finite identity is exact but not yet generalized.",
+            },
+            "non_inferences": ["This does not establish RH."],
+        }
+        candidate_b_input = {
+            "candidate_id": "candidate:candidate.interface.b",
+            "proposal_kind": "mechanism",
+            "exact_statement": "A nonlocal transform may avoid the local sign defect.",
+            "standing": {
+                "status": "open",
+                "basis": "The transform remains a definite unproved mechanism.",
+            },
+            "mechanism": "Transfer the obstruction through a nonlocal kernel.",
+            "non_inferences": ["This does not establish the transform or RH."],
+        }
+        candidate_a = self._execute_semantic(RECORD_CANDIDATE, candidate_a_input)
+        candidate_b = self._execute_semantic(RECORD_CANDIDATE, candidate_b_input)
+        self.assertEqual(candidate_a["revision"], 1)
+        self.assertEqual(candidate_b["revision"], 1)
+
+        branch = self._execute_semantic(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.interface.nonlocal",
+                "question": "Can a nonlocal kernel avoid the exact local sign defect?",
+                "leverage_fingerprint": "nonlocal-kernel-versus-local-sign",
+                "target_hook": "Construct or falsify one normalized kernel identity.",
+                "owner_refs": [
+                    {"id": candidate_b["record_id"], "role": "target mechanism"}
+                ],
+                "revival_conditions": [
+                    {
+                        "condition": "A source yields the missing normalized transform.",
+                        "owner_refs": [],
+                    }
+                ],
+            },
+        )
+        strategy = self._execute_semantic(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "The exact local obstruction displaces another local pass, while "
+                    "the nonlocal Branch remains a genuinely different mechanism."
+                ),
+                "causal_inputs": [
+                    {
+                        "source": {
+                            "id": candidate_a["record_id"],
+                            "role": "displacing obstruction",
+                        },
+                        "decision_consequence": "Do not repeat the local construction.",
+                    }
+                ],
+                "serious_opportunities": [
+                    {
+                        "relationship": "alternative",
+                        "opportunity": {
+                            "id": branch["record_id"],
+                            "role": "different mechanism",
+                        },
+                        "qualitative_opportunity_cost": (
+                            "It postpones a direct source-transfer check."
+                        ),
+                    }
+                ],
+                "selected_bets": [
+                    {
+                        "bet": "Construct the normalized nonlocal kernel identity.",
+                        "discriminator": "Either derive it or isolate its exact defect.",
+                        "owner_refs": [
+                            {"id": branch["record_id"], "role": "selected Branch"}
+                        ],
+                    }
+                ],
+                "attention_actions": [
+                    {
+                        "branch": {
+                            "id": branch["record_id"],
+                            "role": "selected Branch",
+                        },
+                        "attention": "active",
+                        "consequence": "Test its exact discriminator next.",
+                    }
+                ],
+                "reconsideration_conditions": [
+                    {
+                        "condition": "The normalized kernel identity is resolved.",
+                        "owner_refs": [],
+                    }
+                ],
+            },
+        )
+        self.assertEqual(strategy["revision"], 3)
+
+        synthesis_input = {
+            "relation_question": (
+                "Does the nonlocal mechanism remain compatible with the local obstruction?"
+            ),
+            "inputs": [
+                {"id": candidate_a["record_id"], "role": "obstruction"},
+                {"id": candidate_b["record_id"], "role": "mechanism"},
+            ],
+            "compatibility_analysis": (
+                "The mechanism changes locality but preserves the normalization."
+            ),
+            "derivation_or_incompatibility": (
+                "The local result does not yet exclude the nonlocal mechanism."
+            ),
+            "scope": "The two exact Candidate meanings only.",
+            "strength": "heuristic",
+            "edge_survival": "The normalization edge survives; locality does not.",
+            "consequences": [
+                {
+                    "kind": "evidence",
+                    "evidence_id": "evidence:evidence.interface.synthesis",
+                    "statement": (
+                        "The exact local obstruction does not by itself exclude the "
+                        "nonlocal mechanism."
+                    ),
+                    "scope": "The two selected Candidate revisions.",
+                    "strength": "heuristic",
+                    "semantic_role": "non_exclusion",
+                    "limitations": ["No nonlocal construction is proved."],
+                    "non_inferences": ["Do not infer that the mechanism succeeds."],
+                    "decision_consequence": "The nonlocal Branch remains available.",
+                },
+                {
+                    "kind": "candidate",
+                    "candidate": {
+                        "candidate_id": "branch:not-a-candidate",
+                        "proposal_kind": "lemma",
+                        "exact_statement": "This deliberately targets the wrong owner.",
+                        "standing": {
+                            "status": "open",
+                            "basis": "Used to prove consequence-local rejection.",
+                        },
+                    },
+                },
+            ],
+        }
+        synthesis = self._execute_semantic(SYNTHESIZE, synthesis_input)
+        self.assertEqual(len(synthesis["records"]), 1)
+        self.assertEqual(len(synthesis["rejections"]), 1)
+        self.assertEqual(synthesis["rejections"][0]["consequence_index"], 1)
+        replay = self._execute_semantic(SYNTHESIZE, synthesis_input)
+        self.assertEqual(replay["records"][0]["revision"], 1)
+
+        revised_a = dict(candidate_a_input)
+        revised_a["gaps"] = ["Extend the exact finite sign calculation uniformly."]
+        candidate_a_revision_2 = self._execute_semantic(
+            RECORD_CANDIDATE, revised_a
+        )
+        self.assertEqual(candidate_a_revision_2["revision"], 2)
+        historical = self._execute_semantic(
+            RETRIEVE,
+            {
+                "mode": "read",
+                "purpose": "Read the exact first Candidate revision.",
+                "ids": [candidate_a["record_id"] + "@1"],
+            },
+        )
+        self.assertEqual(historical["items"][0]["id"], candidate_a["record_id"] + "@1")
+        self.assertNotIn(
+            "Extend the exact finite sign calculation uniformly",
+            historical["items"][0]["readable_content"],
+        )
+        orientation = self._execute_semantic(ORIENT, {})
+        ids = {item["id"] for item in orientation["panorama"]}
+        self.assertIn("view:opportunity-portfolio", ids)
+        self.assertIn(branch["record_id"], ids)
+        self.assertIn(candidate_a["record_id"], ids)
+
+    def test_successor_complete_rh_candidate_atomically_opens_a1_preservation(self) -> None:
+        self.interface.open_executive_epoch_from_owner(
+            self._host_predecessor_binding()
+        )
+        self._activate_successor_strategy_owner()
+        candidate_input = {
+            "candidate_id": "candidate:candidate.interface.complete-rh",
+            "proposal_kind": "proof_architecture",
+            "exact_statement": (
+                "Every nontrivial zero of the Riemann zeta function lies on "
+                "the critical line."
+            ),
+            "mechanism": (
+                "A purported unconditional argument proves the exact statement."
+            ),
+            "scope_and_reach": "complete proof of the Riemann Hypothesis",
+            "standing": {
+                "status": "open",
+                "basis": (
+                    "The purported complete argument requires adversarial review."
+                ),
+            },
+            "non_inferences": [
+                "Do not infer that the purported proof has survived review."
+            ],
+        }
+
+        committed = self._execute_semantic(RECORD_CANDIDATE, candidate_input)
+        self.assertEqual(committed["revision"], 1)
+        stored = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="candidate.interface.complete-rh",
+        )
+        binding = self.store.read_candidate_a1_binding(
+            candidate_id="candidate.interface.complete-rh",
+            candidate_revision=int(stored["revision"]),
+            candidate_digest=str(stored["payload_digest"]),
+        )
+        binding.verify_issued()
+        self.assertEqual(binding.artifact_digest, stored["payload_digest"])
+        self.assertEqual(binding.hold_lifecycle, "open")
+        self.assertEqual(binding.canonical_effect, "none")
+        self.assertEqual(binding.mathematical_effect, "none")
+
+        replay = self._execute_semantic(RECORD_CANDIDATE, candidate_input)
+        self.assertEqual(replay["revision"], 1)
+        replayed_binding = self.store.read_candidate_a1_binding(
+            candidate_id="candidate.interface.complete-rh",
+            candidate_revision=int(stored["revision"]),
+            candidate_digest=str(stored["payload_digest"]),
+        )
+        self.assertEqual(replayed_binding.digest_sha256, binding.digest_sha256)
+        self.store.verify_integrity()
 
 
 if __name__ == "__main__":

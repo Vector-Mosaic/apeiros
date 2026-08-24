@@ -1,6 +1,6 @@
 """Canonical compact contract for the RH Mission semantic console.
 
-The six operations below are the only executive-facing Mission capabilities.
+The nine operations below are the only executive-facing Mission capabilities.
 Model and CLI surfaces project this owner; they may omit
 operations but cannot redefine a branch.  Requests carry mathematical meaning
 only.  MissionInterface injects all identity, authority, state, clock, byte,
@@ -37,16 +37,22 @@ MISSION_INTERFACE_PREVIEW_METHOD = "preview_semantic_operation"
 
 ORIENT = "orient"
 RETRIEVE = "retrieve"
-RECORD_STRATEGY = "record_strategy"
 RECORD_CONTEXT = "record_context"
 INTERPRET_MATERIAL = "interpret_material"
+RECORD_CANDIDATE = "record_candidate"
+RECORD_BRANCH = "record_branch"
+SYNTHESIZE = "synthesize"
+RECORD_STRATEGY = "record_strategy"
 CHECKPOINT = "checkpoint"
 MISSION_OPERATION_ORDER = (
     ORIENT,
     RETRIEVE,
-    RECORD_STRATEGY,
     RECORD_CONTEXT,
     INTERPRET_MATERIAL,
+    RECORD_CANDIDATE,
+    RECORD_BRANCH,
+    SYNTHESIZE,
+    RECORD_STRATEGY,
     CHECKPOINT,
 )
 
@@ -66,12 +72,16 @@ def _text() -> dict[str, Any]:
 
 
 def _array(
-    item: Mapping[str, Any], *, nonempty: bool = False, maximum: int | None = None
+    item: Mapping[str, Any],
+    *,
+    nonempty: bool = False,
+    minimum: int | None = None,
+    maximum: int | None = None,
 ) -> dict[str, Any]:
     schema = {
         "type": "array",
         "items": deep_thaw(item),
-        "minItems": 1 if nonempty else 0,
+        "minItems": minimum if minimum is not None else (1 if nonempty else 0),
         "uniqueItems": True,
     }
     if maximum is not None:
@@ -115,6 +125,245 @@ _CAPTURE_SCOPE = _closed(
         "exact_scope": _TEXT,
     }
 )
+_SELECTOR = _closed(
+    {
+        "id": _TEXT,
+        "role": _TEXT,
+        "revision": {"type": "integer", "minimum": 1},
+    },
+    required=("id", "role"),
+)
+_CANDIDATE_STANDING = _closed(
+    {
+        "status": _enum("open", "withdrawn", "failed", "refuted_at_scope"),
+        "basis": _TEXT,
+        "scope": _TEXT,
+    },
+    required=("status", "basis"),
+)
+_ARGUMENT_AUTHORITY = _closed(
+    {
+        "class": _enum(
+            "candidate_only",
+            "evidence_interpretation",
+            "canonical_mathematics",
+            "formal_verification",
+        ),
+        "refs": _array(_SELECTOR),
+    },
+    required=("class",),
+)
+_ARGUMENT_EDGE = _closed(
+    {
+        "edge_id": _TEXT,
+        "edge_kind": _enum("argument", "composition"),
+        "premises": _array(_TEXT, nonempty=True),
+        "conclusion": _TEXT,
+        "authority": _ARGUMENT_AUTHORITY,
+    }
+)
+_CANDIDATE_GENEALOGY = _closed(
+    {
+        "relation": _enum(
+            "successor_of",
+            "alternative_to",
+            "recombines",
+            "split_from",
+            "repair_of",
+            "derived_from",
+        ),
+        "candidate": _SELECTOR,
+    }
+)
+_CANDIDATE_INPUT = _closed(
+    {
+        "candidate_id": _TEXT,
+        "predecessor": _SELECTOR,
+        "proposal_kind": _enum(
+            "mathematical_statement",
+            "lemma",
+            "mechanism",
+            "construction",
+            "proof_architecture",
+        ),
+        "exact_statement": _TEXT,
+        "standing": _CANDIDATE_STANDING,
+        "mechanism": _TEXT,
+        "scope_and_reach": _TEXT,
+        "objects": _TEXTS,
+        "hypotheses": _TEXTS,
+        "domain": _TEXT,
+        "quantifiers": _TEXTS,
+        "normalization": _TEXTS,
+        "argument_edges": _array(_ARGUMENT_EDGE),
+        "supporting_refs": _array(_SELECTOR),
+        "obligations": _TEXTS,
+        "gaps": _TEXTS,
+        "objections": _TEXTS,
+        "circularity_risks": _TEXTS,
+        "falsifiers": _TEXTS,
+        "discriminators": _TEXTS,
+        "limitations": _TEXTS,
+        "non_inferences": _TEXTS,
+        "genealogy": _array(_CANDIDATE_GENEALOGY),
+    },
+    required=("candidate_id", "proposal_kind", "exact_statement", "standing"),
+)
+_BRANCH_RELATION = _closed(
+    {
+        "relationship": _enum(
+            "split_from", "successor_of", "supersedes", "merge_of"
+        ),
+        "branch": _SELECTOR,
+    }
+)
+_BRANCH_FAILURE = _closed(
+    {"scope": _TEXT, "finding": _TEXT, "owner_refs": _array(_SELECTOR)},
+    required=("scope", "finding"),
+)
+_BRANCH_NON_EXCLUSION = _closed(
+    {"scope": _TEXT, "statement": _TEXT, "owner_refs": _array(_SELECTOR)},
+    required=("scope", "statement"),
+)
+_BRANCH_RESIDUE = _closed(
+    {"residue": _TEXT, "owner_refs": _array(_SELECTOR)},
+    required=("residue",),
+)
+_BRANCH_INTERFACE = _closed(
+    {"interface": _TEXT, "owner_refs": _array(_SELECTOR)},
+    required=("interface",),
+)
+_BRANCH_REVIVAL = _closed(
+    {"condition": _TEXT, "owner_refs": _array(_SELECTOR)},
+    required=("condition",),
+)
+_BRANCH_INPUT = _closed(
+    {
+        "branch_id": _TEXT,
+        "question": _TEXT,
+        "leverage_fingerprint": _TEXT,
+        "target_hook": _TEXT,
+        "genealogy": _array(_BRANCH_RELATION),
+        "scoped_failures": _array(_BRANCH_FAILURE),
+        "non_exclusions": _array(_BRANCH_NON_EXCLUSION),
+        "retained_residue": _array(_BRANCH_RESIDUE),
+        "composition_interfaces": _array(_BRANCH_INTERFACE),
+        "recombination_interfaces": _array(_BRANCH_INTERFACE),
+        "revival_conditions": _array(_BRANCH_REVIVAL),
+        "nonclaims": _TEXTS,
+        "owner_refs": _array(_SELECTOR),
+    },
+    required=("branch_id", "question", "leverage_fingerprint", "target_hook"),
+)
+_CAUSAL_INPUT = _closed(
+    {
+        "source": _SELECTOR,
+        "decision_consequence": _TEXT,
+    },
+    required=("source", "decision_consequence"),
+)
+_SERIOUS_ALTERNATIVE = _closed(
+    {
+        "relationship": _enum("alternative", "complement"),
+        "opportunity": _SELECTOR,
+        "qualitative_opportunity_cost": _TEXT,
+    },
+    required=(
+        "relationship",
+        "opportunity",
+        "qualitative_opportunity_cost",
+    ),
+)
+_SELECTED_BET = _closed(
+    {
+        "bet": _TEXT,
+        "discriminator": _TEXT,
+        "owner_refs": _array(_SELECTOR),
+    },
+    required=("bet", "discriminator"),
+)
+_BRANCH_ATTENTION = _closed(
+    {
+        "branch": _SELECTOR,
+        "attention": _enum("active", "available", "dormant", "superseded"),
+        "consequence": _TEXT,
+    }
+)
+_CONTEXT_TREATMENT = _closed({"context": _SELECTOR, "treatment": _TEXT})
+_CREATIVITY_TREATMENT = _closed(
+    {
+        "treatment": _TEXT,
+        "decision_consequence": _TEXT,
+        "owner_refs": _array(_SELECTOR),
+    },
+    required=("treatment", "decision_consequence"),
+)
+_STRATEGY_CONDITION = _closed(
+    {"condition": _TEXT, "owner_refs": _array(_SELECTOR)},
+    required=("condition",),
+)
+_STRATEGY_INPUT = _closed(
+    {
+        "mission_continuation": {
+            "type": "string",
+            "enum": ["continue", "pause", "closeout"],
+        },
+        "integrated_comparison": _TEXT,
+        "causal_inputs": _array(_CAUSAL_INPUT),
+        "serious_opportunities": _array(_SERIOUS_ALTERNATIVE),
+        "selected_bets": _array(_SELECTED_BET),
+        "attention_actions": _array(_BRANCH_ATTENTION),
+        "context_treatment": _array(_CONTEXT_TREATMENT),
+        "creativity_treatment": _array(_CREATIVITY_TREATMENT),
+        "reconsideration_conditions": _array(
+            _STRATEGY_CONDITION, nonempty=True
+        ),
+        "reversal_conditions": _array(_STRATEGY_CONDITION),
+        "revival_conditions": _array(_STRATEGY_CONDITION),
+        "owner_refs": _array(_SELECTOR),
+    },
+    required=(
+        "mission_continuation",
+        "integrated_comparison",
+        "reconsideration_conditions",
+    ),
+)
+_SYNTHESIS_INPUT = _closed(
+    {
+        "id": _TEXT,
+        "role": _TEXT,
+        "revision": {"type": "integer", "minimum": 1},
+    },
+    required=("id", "role"),
+)
+_EVIDENCE_CONSEQUENCE = _closed(
+    {
+        "kind": {"const": "evidence"},
+        "evidence_id": _TEXT,
+        "statement": _TEXT,
+        "scope": _TEXT,
+        "strength": _TEXT,
+        "semantic_role": _TEXT,
+        "limitations": _TEXTS,
+        "non_inferences": _array(_TEXT, nonempty=True),
+        "decision_consequence": _TEXT,
+    },
+    required=(
+        "kind",
+        "evidence_id",
+        "statement",
+        "scope",
+        "strength",
+        "semantic_role",
+        "non_inferences",
+    ),
+)
+_CANDIDATE_CONSEQUENCE = _closed(
+    {"kind": {"const": "candidate"}, "candidate": _CANDIDATE_INPUT}
+)
+_SYNTHESIS_CONSEQUENCE = {
+    "oneOf": [deep_thaw(_EVIDENCE_CONSEQUENCE), deep_thaw(_CANDIDATE_CONSEQUENCE)]
+}
 _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     ORIENT: _closed({}),
     RETRIEVE: {
@@ -131,15 +380,6 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
             ),
         ]
     },
-    RECORD_STRATEGY: _closed(
-        {
-            "decision": _TEXT,
-            "rationale": _TEXT,
-            "next_action": _TEXT,
-            "selected_evidence": _TEXTS,
-        },
-        required=("decision", "rationale", "next_action"),
-    ),
     RECORD_CONTEXT: _closed(
         {
             "context_id": _TEXT,
@@ -176,25 +416,34 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
             "significance": _TEXT,
         }
     ),
-    CHECKPOINT: _closed(
+    RECORD_CANDIDATE: _CANDIDATE_INPUT,
+    RECORD_BRANCH: _BRANCH_INPUT,
+    SYNTHESIZE: _closed(
         {
-            "disposition": _enum(
-                "continue", "redirect", "pause", "close", "adopt", "revise", "stop"
-            ),
-            "frontier": _TEXT,
-            "strategy": _TEXT,
-            "selected_evidence": _TEXTS,
-            "open_questions": _TEXTS,
-            "next_reassessment": _TEXT,
+            "relation_question": _TEXT,
+            "inputs": _array(_SYNTHESIS_INPUT, minimum=2),
+            "compatibility_analysis": _TEXT,
+            "derivation_or_incompatibility": _TEXT,
+            "scope": _TEXT,
+            "strength": _TEXT,
+            "dependencies": _array(_SELECTOR),
+            "limitations": _TEXTS,
+            "non_inferences": _TEXTS,
+            "edge_survival": _TEXT,
+            "consequences": _array(_SYNTHESIS_CONSEQUENCE),
         },
         required=(
-            "disposition",
-            "frontier",
-            "strategy",
-            "open_questions",
-            "next_reassessment",
+            "relation_question",
+            "inputs",
+            "compatibility_analysis",
+            "derivation_or_incompatibility",
+            "scope",
+            "strength",
+            "edge_survival",
         ),
     ),
+    RECORD_STRATEGY: _STRATEGY_INPUT,
+    CHECKPOINT: _closed({}),
 }
 
 _READABLE_ITEM = _closed(
@@ -231,6 +480,24 @@ _INTERPRET_RESULT = _closed(
         "semantic_summary": _TEXT,
     }
 )
+_SYNTHESIS_REJECTION = _closed(
+    {
+        "consequence_index": {"type": "integer", "minimum": 0},
+        "message": _TEXT,
+    }
+)
+_SYNTHESIS_RESULT = _closed(
+    {
+        "records": _array(_WRITE_RESULT),
+        "rejections": _array(_SYNTHESIS_REJECTION),
+        "semantic_summary": _TEXT,
+    }
+)
+_RESULT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
+    **_READ_RESULTS,
+    INTERPRET_MATERIAL: _INTERPRET_RESULT,
+    SYNTHESIZE: _SYNTHESIS_RESULT,
+}
 
 _COMMON_ERRORS = (
     {
@@ -297,7 +564,6 @@ _FACTS = {
         "resolved_reference_and_custody_facts",
         "host_time",
         "writer_lease",
-        "measured_resources",
     ),
 }
 
@@ -328,10 +594,7 @@ def _operation(
         "semantic_input_schema": deep_thaw(_INPUT_SCHEMAS[operation]),
         "owner_fact_injection": list(_FACTS["read" if read_only else "write"]),
         "result_content_schema": deep_thaw(
-            _READ_RESULTS.get(
-                operation,
-                _INTERPRET_RESULT if operation == INTERPRET_MATERIAL else _WRITE_RESULT,
-            )
+            _RESULT_SCHEMAS.get(operation, _WRITE_RESULT)
         ),
         "errors": [deep_thaw(item) for item in (*_COMMON_ERRORS, *extra_errors)],
         "interface_dispatch": {
@@ -364,22 +627,6 @@ _OPERATIONS = (
                 "property": "selected_material",
                 "failure_scope": "call",
                 "correction": "revise_selector_or_search",
-            },
-        ),
-    ),
-    _operation(
-        RECORD_STRATEGY,
-        "record-strategy",
-        "Record or revise executive-authored mathematical direction.",
-        "noncanonical_mission_state",
-        False,
-        ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),
-        (
-            {
-                "code": "mission_strategy_rejected",
-                "property": "strategy_domain_invariants",
-                "failure_scope": "call",
-                "correction": "revise_strategy_judgment",
             },
         ),
     ),
@@ -421,9 +668,73 @@ _OPERATIONS = (
         ),
     ),
     _operation(
+        RECORD_CANDIDATE,
+        "record-candidate",
+        "Record one definite executive-authored mathematical proposal.",
+        "noncanonical_candidate_state",
+        False,
+        ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),
+        (
+            {
+                "code": "mission_candidate_rejected",
+                "property": "candidate_domain_invariants",
+                "failure_scope": "call",
+                "correction": "revise_candidate_judgment",
+            },
+        ),
+    ),
+    _operation(
+        RECORD_BRANCH,
+        "record-branch",
+        "Form or revise one independent mathematical Discovery Branch.",
+        "noncanonical_branch_state",
+        False,
+        ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),
+        (
+            {
+                "code": "mission_branch_rejected",
+                "property": "branch_domain_invariants",
+                "failure_scope": "call",
+                "correction": "revise_branch_judgment",
+            },
+        ),
+    ),
+    _operation(
+        SYNTHESIZE,
+        "synthesize",
+        "Relate exact interpreted meanings and write only explicit ordinary consequences.",
+        "noncanonical_research_state",
+        False,
+        ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),
+        (
+            {
+                "code": "mission_synthesis_rejected",
+                "property": "synthesis_domain_invariants",
+                "failure_scope": "call",
+                "correction": "revise_synthesis_judgment",
+            },
+        ),
+    ),
+    _operation(
+        RECORD_STRATEGY,
+        "record-strategy",
+        "Revise the single Mission-wide causal research Strategy.",
+        "noncanonical_mission_state",
+        False,
+        ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),
+        (
+            {
+                "code": "mission_strategy_rejected",
+                "property": "strategy_domain_invariants",
+                "failure_scope": "call",
+                "correction": "revise_strategy_judgment",
+            },
+        ),
+    ),
+    _operation(
         CHECKPOINT,
         "checkpoint",
-        "Write the concise semantic frontier and continuation disposition.",
+        "Cut one proof-neutral owner-resolved continuation checkpoint.",
         "noncanonical_mission_state",
         False,
         ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),
@@ -789,9 +1100,12 @@ __all__ = [
     "MISSION_SEMANTIC_RESULT_SCHEMA_VERSION",
     "MissionOperationContractError",
     "ORIENT",
+    "RECORD_BRANCH",
+    "RECORD_CANDIDATE",
     "RECORD_CONTEXT",
     "RECORD_STRATEGY",
     "RETRIEVE",
+    "SYNTHESIZE",
     "mission_operation",
     "mission_operation_contract",
     "mission_operation_ids",

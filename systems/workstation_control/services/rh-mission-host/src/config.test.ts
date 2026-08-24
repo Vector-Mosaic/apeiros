@@ -42,7 +42,17 @@ function modelProjection(): Record<string, unknown> {
     properties: {
       operation: {
         type: 'string',
-        enum: ['orient', 'retrieve', 'record_strategy', 'record_context', 'interpret_material', 'checkpoint'],
+        enum: [
+          'orient',
+          'retrieve',
+          'record_context',
+          'interpret_material',
+          'record_candidate',
+          'record_branch',
+          'synthesize',
+          'record_strategy',
+          'checkpoint',
+        ],
       },
       input: { type: 'object' },
     },
@@ -54,9 +64,12 @@ function modelProjection(): Record<string, unknown> {
     allowed_operations: [
       'orient',
       'retrieve',
-      'record_strategy',
       'record_context',
       'interpret_material',
+      'record_candidate',
+      'record_branch',
+      'synthesize',
+      'record_strategy',
       'checkpoint',
     ],
     input_schema: inputSchema,
@@ -283,6 +296,21 @@ test('config validates model-facing owner structure directly', () => {
   const built = fixture()
   const projection = modelProjection()
   delete projection.input_schema
+  fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
+  assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /pinned owner contract/)
+})
+
+test('config rejects the obsolete six-operation model projection', () => {
+  const built = fixture()
+  const projection = modelProjection()
+  projection.allowed_operations = [
+    'orient',
+    'retrieve',
+    'record_strategy',
+    'record_context',
+    'interpret_material',
+    'checkpoint',
+  ]
   fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
   assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /pinned owner contract/)
 })

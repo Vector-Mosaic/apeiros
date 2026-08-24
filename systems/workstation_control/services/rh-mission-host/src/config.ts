@@ -22,9 +22,12 @@ export const PINNED_MODEL_CATALOG_RELATIVE_PATH =
 const REQUIRED_OPERATIONS = [
   'orient',
   'retrieve',
-  'record_strategy',
   'record_context',
   'interpret_material',
+  'record_candidate',
+  'record_branch',
+  'synthesize',
+  'record_strategy',
   'checkpoint',
 ] as const
 const RELEASE_SHA = /^[0-9a-f]{40}$/

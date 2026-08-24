@@ -607,7 +607,7 @@ class EvidenceItemRevision:
     evidence_id: str
     revision: int
     subtype: str
-    subject: Mapping[str, str]
+    subject: Mapping[str, Any]
     exact_scope: str
     rigor: str
     limitations: tuple[str, ...]
