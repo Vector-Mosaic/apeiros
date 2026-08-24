@@ -35,6 +35,7 @@ def _strategy_request() -> dict[str, object]:
     return _request(
         "record_strategy",
         {
+            "mission_continuation": "continue",
             "integrated_comparison": (
                 "The sign-gap obstruction currently dominates the credible alternatives."
             ),
