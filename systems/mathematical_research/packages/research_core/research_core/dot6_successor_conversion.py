@@ -20,8 +20,30 @@ DOT6_OBSOLETE_BRANCH_ID = "branch.rh.primary.6"
 DOT6_OBSOLETE_STRATEGY_ID = "strategy.rh.primary.6"
 DOT6_SUCCESSOR_STRATEGY_ID = "strategy.rh.mission-wide.6"
 NEUTRAL_STRATEGY_INTEGRATED_COMPARISON = (
-    "Retrieve and independently audit the authoritative frontier bodies before "
-    "selecting a mathematical bet."
+    "Run one genuine source-grounded opening investigation of a current unresolved "
+    "RH frontier question. Use a real public mathematical source, a useful "
+    "deterministic computation, and an independent delegated check as distinct "
+    "inputs; interpret and synthesize only the exact decision consequences and "
+    "limitations they support."
+)
+OPENING_SMOKE_SELECTED_BET = (
+    "Investigate one current unresolved RH frontier question through a real public "
+    "source lookup, a deterministic computation that can materially change the "
+    "assessment, and an independent delegated check of the source applicability, "
+    "calculation, or inference. Preserve the actual material, interpret it without "
+    "inventing Evidence, and synthesize the joint consequence for the frontier."
+)
+OPENING_SMOKE_DISCRIMINATOR = (
+    "The source, computation, and independent check have each produced inspectable "
+    "material whose exact scope and limitations are interpreted together into a "
+    "truthful next mathematical decision, whether the result advances, redirects, "
+    "or leaves the frontier unchanged."
+)
+OPENING_SMOKE_STOP_CONDITION = (
+    "After the opening investigation is interpreted and synthesized, or after a "
+    "truthful finding that it cannot be completed, record the current Strategy with "
+    "mission_continuation=pause and then checkpoint. This is the semantic end of the "
+    "opening smoke, not a token, time, epoch, worker, or activity quota."
 )
 
 _OWNER_KINDS = frozenset(
@@ -412,11 +434,22 @@ def convert_dot6_successor(
         "integrated_comparison": NEUTRAL_STRATEGY_INTEGRATED_COMPARISON,
         "causal_inputs": [],
         "serious_opportunities": [],
-        "selected_bets": [],
+        "selected_bets": [
+            {
+                "bet": OPENING_SMOKE_SELECTED_BET,
+                "discriminator": OPENING_SMOKE_DISCRIMINATOR,
+                "owner_refs": [],
+            }
+        ],
         "attention_actions": [],
         "context_treatment": [],
         "creativity_treatment": [],
-        "reconsideration_conditions": [],
+        "reconsideration_conditions": [
+            {
+                "condition": OPENING_SMOKE_STOP_CONDITION,
+                "owner_refs": [],
+            }
+        ],
         "reversal_conditions": [],
         "revival_conditions": [],
         "owner_refs": [],
@@ -497,6 +530,9 @@ __all__ = [
     "DOT6_SUCCESSOR_STRATEGY_ID",
     "DOT6_TARGET_CONTRACT",
     "NEUTRAL_STRATEGY_INTEGRATED_COMPARISON",
+    "OPENING_SMOKE_DISCRIMINATOR",
+    "OPENING_SMOKE_SELECTED_BET",
+    "OPENING_SMOKE_STOP_CONDITION",
     "OwnerRevisionRef",
     "SuccessorConversionError",
     "SuccessorConversionResult",

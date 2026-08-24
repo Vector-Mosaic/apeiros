@@ -24,6 +24,15 @@ for package_root in (PACKAGE_ROOT, WORKSTATION_PACKAGES_ROOT):
         sys.path.insert(0, str(package_root))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.dot6_successor_conversion import (  # noqa: E402
+    DOT6_MISSION_ID,
+    DOT6_PROJECT_ID,
+)
+from research_core.dot6_successor_upgrade import (  # noqa: E402
+    Dot6SuccessorUpgradeError,
+    inspect_exact_live_dot6_successor_source,
+    upgrade_dot6_successor_in_place,
+)
 from research_core.json_support import (  # noqa: E402
     loads_strict_json_object,
 )
@@ -51,6 +60,13 @@ from research_core.mission_attempt_runtime import (  # noqa: E402
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.validator import _schema_violations  # noqa: E402
+from research_core.workspace_paths import WorkspacePathError, WorkspacePaths  # noqa: E402
+from research_core.workspace_recovery import (  # noqa: E402
+    BACKUP_ID_RE,
+    RecoveryError,
+    RecoveryLifecycle,
+    verify_backup_set,
+)
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
     StaleCommandError,
@@ -68,6 +84,15 @@ MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION = (
 )
 MISSION_OWNER_GENESIS_REQUEST_SCHEMA_VERSION = (
     "mathematical_research.mission_owner_genesis_request.v1"
+)
+DOT6_SUCCESSOR_OWNER_STATUS_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.dot6_successor_owner_status_request.v1"
+)
+DOT6_SUCCESSOR_OWNER_STATUS_SCHEMA_VERSION = (
+    "mathematical_research.dot6_successor_owner_status.v1"
+)
+DOT6_SUCCESSOR_OWNER_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.dot6_successor_owner_request.v1"
 )
 MISSION_RELEASE_RECORD_SCHEMA_VERSION = "wc.rh_mission_host_release.v1"
 MISSION_RELEASE_RECORD_PATH = REPO_ROOT / ".vector-mosaic-rh-mission-release.json"
@@ -118,6 +143,7 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "reconstruct": {
         "owner_method": "reconstruct",
         "payload_keys": set(),
+        "optional_payload_keys": {"selected_readback_handles"},
     },
     "capture_native_material_observation": {
         "owner_method": "capture_native_material_observation",
@@ -185,6 +211,19 @@ def _usage_contract() -> dict[str, Any]:
                 "side_effects": (
                     "create one absent noncanonical Mission workspace from one "
                     "exact owner request"
+                ),
+            },
+            {
+                "name": "owner-upgrade-dot6-status",
+                "side_effects": (
+                    "none; inspect exact verified inactive .6 backup candidates"
+                ),
+            },
+            {
+                "name": "owner-upgrade-dot6-successor",
+                "side_effects": (
+                    "apply or reconcile the one exact inactive .6 schema9/root5 "
+                    "owner upgrade"
                 ),
             },
             {
@@ -380,6 +419,10 @@ def _parser() -> argparse.ArgumentParser:
     subparsers.add_parser("capabilities")
     genesis = subparsers.add_parser("owner-genesis")
     genesis.add_argument("--request", required=True)
+    upgrade_status = subparsers.add_parser("owner-upgrade-dot6-status")
+    upgrade_status.add_argument("--request", required=True)
+    upgrade = subparsers.add_parser("owner-upgrade-dot6-successor")
+    upgrade.add_argument("--request", required=True)
     bridge = subparsers.add_parser("host-bridge")
     bridge.add_argument("--request", required=True)
     bridge.add_argument("--response", required=True)
@@ -609,6 +652,265 @@ def _run_owner_genesis(
         "workspace_root": str(interface.workspace_root),
         "source_commit": source_commit,
     }
+
+
+def _dot6_owner_request(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+    *,
+    execute: bool,
+) -> tuple[Path, str, str | None, str | None]:
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    if project_id != DOT6_PROJECT_ID or mission_id != DOT6_MISSION_ID:
+        raise MissionInterfaceError(
+            "dot6_successor_binding_mismatch",
+            "The specialized successor owner accepts only the retained .6 Mission.",
+        )
+    request = _read_request(arguments.request)
+    expected_keys = {
+        "schema_version",
+        "mission_id",
+        "workspace_root",
+        "target_release",
+    }
+    if execute:
+        expected_keys.add("backup_id")
+        expected_keys.add("backup_manifest_sha256")
+    if set(request) != expected_keys:
+        raise MissionInterfaceError(
+            "dot6_successor_request_invalid",
+            "The specialized successor owner request has the wrong closed shape.",
+        )
+    expected_schema = (
+        DOT6_SUCCESSOR_OWNER_REQUEST_SCHEMA_VERSION
+        if execute
+        else DOT6_SUCCESSOR_OWNER_STATUS_REQUEST_SCHEMA_VERSION
+    )
+    if request["schema_version"] != expected_schema:
+        raise MissionInterfaceError(
+            "dot6_successor_request_invalid",
+            "The specialized successor owner request schema is not current.",
+        )
+    requested_mission = _require_exact_text(
+        request["mission_id"], location="request.mission_id"
+    )
+    requested_workspace = _require_exact_text(
+        request["workspace_root"], location="request.workspace_root"
+    )
+    target_release = _require_exact_text(
+        request["target_release"], location="request.target_release"
+    )
+    if requested_mission != mission_id:
+        raise MissionInterfaceError(
+            "dot6_successor_binding_mismatch",
+            "The specialized successor request names another Mission.",
+        )
+    selected_root = Path(workspace_root)
+    requested_root = Path(requested_workspace)
+    if (
+        not selected_root.is_absolute()
+        or not requested_root.is_absolute()
+        or selected_root.resolve(strict=True) != requested_root.resolve(strict=True)
+    ):
+        raise MissionInterfaceError(
+            "dot6_successor_binding_mismatch",
+            "The specialized successor request names another Workspace root.",
+        )
+    if _FULL_GIT_COMMIT.fullmatch(target_release) is None:
+        raise MissionInterfaceError(
+            "target_release_invalid",
+            "The target release must be one lowercase Git commit.",
+        )
+    if _read_owner_release_commit() != target_release:
+        raise MissionInterfaceError(
+            "target_release_invalid",
+            "The target release differs from the executing installed release.",
+        )
+    backup_id: str | None = None
+    backup_manifest_sha256: str | None = None
+    if execute:
+        backup_id = _require_exact_text(
+            request["backup_id"], location="request.backup_id"
+        )
+        if BACKUP_ID_RE.fullmatch(backup_id) is None:
+            raise MissionInterfaceError(
+                "invalid_backup_id",
+                "The selected backup ID is not portable.",
+            )
+        backup_manifest_sha256 = _require_exact_text(
+            request["backup_manifest_sha256"],
+            location="request.backup_manifest_sha256",
+        )
+        if _SHA256.fullmatch(backup_manifest_sha256) is None:
+            raise MissionInterfaceError(
+                "backup_manifest_invalid",
+                "The selected backup manifest digest must be lowercase SHA-256.",
+            )
+    return selected_root, target_release, backup_id, backup_manifest_sha256
+
+
+def _dot6_backup_candidate(backup: Any) -> dict[str, Any] | None:
+    manifest = backup.manifest
+    store = manifest.store
+    source_release = manifest.canonical.source_commit
+    if (
+        store.project_id != DOT6_PROJECT_ID
+        or store.schema_version != 8
+        or store.root_digest_version != 4
+        or store.operating_mode != "mission_runtime"
+        or store.current_writer_epoch is not None
+        or store.writer_lifecycle
+        not in {RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value}
+        or _FULL_GIT_COMMIT.fullmatch(source_release) is None
+    ):
+        return None
+    return {
+        "backup_id": manifest.backup_id,
+        "manifest_sha256": manifest.manifest_sha256,
+        "source_release": source_release,
+        "schema_version": store.schema_version,
+        "root_digest_version": store.root_digest_version,
+        "project_commit": store.project_commit_id,
+        "project_root_digest": store.project_root_digest,
+        "lifecycle": store.writer_lifecycle,
+        "operating_mode": store.operating_mode,
+        "complete": manifest.complete,
+        "restore_status": manifest.restore_test.status,
+    }
+
+
+def _verified_dot6_candidates(
+    workspace_root: Path,
+) -> list[tuple[Any, dict[str, Any]]]:
+    try:
+        paths = WorkspacePaths.from_root(workspace_root)
+        paths.revalidate_physical(require_root=True, require_database=True)
+        backup_root = paths.backups
+        if not backup_root.is_dir() or backup_root.is_symlink():
+            raise WorkspacePathError("Workspace backups root is unavailable or unsafe")
+    except (OSError, WorkspacePathError) as exc:
+        raise MissionInterfaceError(
+            "dot6_successor_workspace_invalid", str(exc)
+        ) from exc
+
+    candidates: list[tuple[Any, dict[str, Any]]] = []
+    for item in sorted(backup_root.iterdir(), key=lambda value: value.name):
+        if item.name.startswith("."):
+            continue
+        if item.is_symlink() or not item.is_dir():
+            raise MissionInterfaceError(
+                "dot6_successor_backup_inventory_invalid",
+                "The Workspace backup inventory contains a linked or non-directory entry.",
+            )
+        try:
+            backup = verify_backup_set(item)
+        except RecoveryError:
+            continue
+        projection = _dot6_backup_candidate(backup)
+        if projection is not None:
+            candidates.append((backup, projection))
+    return candidates
+
+
+def _run_owner_upgrade_dot6_status(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, target_release, _backup_id, _manifest_sha256 = _dot6_owner_request(
+        arguments,
+        options,
+        execute=False,
+    )
+    candidates: list[dict[str, Any]] = []
+    for backup, projection in _verified_dot6_candidates(workspace_root):
+        try:
+            inspection = inspect_exact_live_dot6_successor_source(
+                backup=backup,
+                source_release=str(projection["source_release"]),
+            )
+        except Dot6SuccessorUpgradeError:
+            continue
+        if (
+            inspection.get("backup_manifest_sha256")
+            != projection["manifest_sha256"]
+            or inspection.get("source_release") != projection["source_release"]
+            or inspection.get("schema_version") != projection["schema_version"]
+            or inspection.get("root_digest_version")
+            != projection["root_digest_version"]
+            or inspection.get("project_commit") != projection["project_commit"]
+            or inspection.get("project_root_digest")
+            != projection["project_root_digest"]
+        ):
+            raise MissionInterfaceError(
+                "dot6_successor_source_inspection_invalid",
+                "The exact-live source inspection differs from its verified BackupSet projection.",
+            )
+        candidates.append(
+            {
+                **projection,
+                "match": inspection["match"],
+                "source_digest": inspection["source_digest"],
+            }
+        )
+    return {
+        "schema_version": DOT6_SUCCESSOR_OWNER_STATUS_SCHEMA_VERSION,
+        "mission_id": DOT6_MISSION_ID,
+        "workspace_root": str(workspace_root.resolve(strict=True)),
+        "target_release": target_release,
+        "candidates": candidates,
+    }
+
+
+def _run_owner_upgrade_dot6_successor(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, target_release, backup_id, backup_manifest_sha256 = _dot6_owner_request(
+        arguments,
+        options,
+        execute=True,
+    )
+    assert backup_id is not None
+    assert backup_manifest_sha256 is not None
+    matches = [
+        (backup, projection)
+        for backup, projection in _verified_dot6_candidates(workspace_root)
+        if projection["backup_id"] == backup_id
+        and projection["manifest_sha256"] == backup_manifest_sha256
+    ]
+    if len(matches) != 1:
+        raise MissionInterfaceError(
+            "verified_backup_required",
+            "The selected backup ID does not name one exact verified schema8/root4 .6 BackupSet.",
+        )
+    backup, projection = matches[0]
+    source_release = str(projection["source_release"])
+    if source_release == target_release:
+        raise MissionInterfaceError(
+            "target_release_invalid",
+            "The successor target release must differ from its verified predecessor source.",
+        )
+    canonical = load_canonical_snapshot(REPO_ROOT, source_commit=target_release)
+    if not canonical.ok or canonical.value is None:
+        message = (
+            canonical.failure.message
+            if canonical.failure is not None
+            else "unknown failure"
+        )
+        raise MissionInterfaceError(
+            "target_canonical_authority_invalid",
+            f"Canonical RH state could not be loaded from the target release: {message}",
+        )
+    try:
+        result = upgrade_dot6_successor_in_place(
+            backup=backup,
+            source_release=source_release,
+            target_release=target_release,
+            target_canonical_snapshot=canonical.value,
+        )
+    except (Dot6SuccessorUpgradeError, RecoveryError) as exc:
+        raise MissionInterfaceError(exc.code, str(exc)) from exc
+    return result.to_payload()
 
 
 def _require_host_text(value: Any, *, location: str) -> str:
@@ -946,6 +1248,22 @@ def _parse_host_bridge_request(
         )
         payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
         payload["binding"] = deep_thaw(causal)
+    elif action == "reconstruct" and "selected_readback_handles" in payload:
+        handles = payload["selected_readback_handles"]
+        if (
+            not isinstance(handles, list)
+            or any(
+                not isinstance(handle, str)
+                or not handle.strip()
+                or handle != handle.strip()
+                for handle in handles
+            )
+            or len(handles) != len(set(handles))
+        ):
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "reconstruct selected_readback_handles must be unique exact strings.",
+            )
     elif action == "execute_formal_attempt":
         causal = _validate_host_binding(payload["binding"], action=action)
         payload["binding"] = deep_thaw(causal)
@@ -1089,7 +1407,14 @@ def _dispatch_host_bridge_attempt(
             executive_epoch_id=binding["executiveEpochId"],
         )
     elif action == "reconstruct":
-        result = method()
+        if "selected_readback_handles" in attempt_payload:
+            result = method(
+                selected_readback_handles=attempt_payload[
+                    "selected_readback_handles"
+                ]
+            )
+        else:
+            result = method()
     else:
         result = method(attempt_payload)
     if not isinstance(result, Mapping):
@@ -1212,6 +1537,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if verb == "owner-genesis":
             data = _run_owner_genesis(arguments, options)
+        elif verb == "owner-upgrade-dot6-status":
+            data = _run_owner_upgrade_dot6_status(arguments, options)
+        elif verb == "owner-upgrade-dot6-successor":
+            data = _run_owner_upgrade_dot6_successor(arguments, options)
         elif verb == "host-bridge":
             data = _run_host_bridge(arguments, options)
         else:

@@ -25,7 +25,11 @@ from research_core.dot6_successor_conversion import (  # noqa: E402
     DOT6_SOURCE_CONTRACT,
     DOT6_SUCCESSOR_STRATEGY_ID,
     DOT6_TARGET_CONTRACT,
+    OPENING_SMOKE_DISCRIMINATOR,
+    OPENING_SMOKE_SELECTED_BET,
+    OPENING_SMOKE_STOP_CONDITION,
 )
+from research_core.evidence_store import BlobRecord, cas_relative_path  # noqa: E402
 from research_core.mission_frontier import StrategyRevision  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
@@ -379,6 +383,96 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                 _fault_hook=fault_hook,
             )
 
+    def test_read_only_source_inspection_returns_only_an_exact_live_match(
+        self,
+    ) -> None:
+        with (
+            patch.object(
+                upgrade_module,
+                "_verify_backup_for_trust_transition",
+                side_effect=lambda backup: backup,
+            ),
+            patch.object(
+                upgrade_module,
+                "_acquire_migration_lease",
+                side_effect=AssertionError("inspection must not acquire a lease"),
+            ),
+        ):
+            result = upgrade_module.inspect_exact_live_dot6_successor_source(
+                backup=self.backup,
+                source_release=SOURCE_RELEASE,
+            )
+
+        self.assertEqual(result["match"], "exact_live_schema8_source")
+        self.assertEqual(result["mission_id"], DOT6_MISSION_ID)
+        self.assertEqual(result["source_release"], SOURCE_RELEASE)
+        self.assertEqual(
+            result["backup_manifest_sha256"],
+            self.backup.manifest.manifest_sha256,
+        )
+        self.assertEqual(result["schema_version"], 8)
+        self.assertEqual(result["root_digest_version"], 4)
+        self.assertEqual(
+            result["project_root_digest"],
+            self.backup.manifest.store.project_root_digest,
+        )
+
+    def test_read_only_source_inspection_rejects_live_database_drift(self) -> None:
+        connection = sqlite3.connect(self.paths.database)
+        try:
+            connection.execute(
+                "UPDATE workspace_metadata SET current_project_commit = "
+                "current_project_commit + 1 WHERE singleton = 1"
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        with (
+            patch.object(
+                upgrade_module,
+                "_verify_backup_for_trust_transition",
+                side_effect=lambda backup: backup,
+            ),
+            self.assertRaises(upgrade_module.Dot6SuccessorUpgradeError) as raised,
+        ):
+            upgrade_module.inspect_exact_live_dot6_successor_source(
+                backup=self.backup,
+                source_release=SOURCE_RELEASE,
+            )
+        self.assertEqual(raised.exception.code, "source_stale")
+
+    def test_read_only_source_inspection_rejects_live_cas_drift(self) -> None:
+        missing_digest = hashlib.sha256(b"missing-live-cas").hexdigest()
+        missing_record = BlobRecord(
+            sha256=missing_digest,
+            length=len(b"missing-live-cas"),
+            media_type="application/octet-stream",
+            encoding=None,
+            logical_path=cas_relative_path(missing_digest),
+            availability_state="verified_available",
+        )
+        manifest_values = vars(self.backup.manifest).copy()
+        manifest_values["evidence_inventory"] = (missing_record,)
+        missing_cas_backup = BackupSet(
+            path=self.backup.path,
+            manifest=SimpleNamespace(**manifest_values),
+        )
+
+        with (
+            patch.object(
+                upgrade_module,
+                "_verify_backup_for_trust_transition",
+                side_effect=lambda backup: backup,
+            ),
+            self.assertRaises(upgrade_module.Dot6SuccessorUpgradeError) as raised,
+        ):
+            upgrade_module.inspect_exact_live_dot6_successor_source(
+                backup=missing_cas_backup,
+                source_release=SOURCE_RELEASE,
+            )
+        self.assertEqual(raised.exception.code, "source_cas_changed")
+
     def test_atomic_upgrade_preserves_history_and_replays_exact_result(self) -> None:
         result = self._upgrade()
         replay = self._upgrade()
@@ -482,6 +576,26 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                 str(successor["payload_json"])
             )
             StrategyRevision(successor_payload, canonical_payload(successor_payload).sha256)
+            self.assertEqual(successor_payload["mission_continuation"], "continue")
+            self.assertEqual(
+                successor_payload["selected_bets"],
+                [
+                    {
+                        "bet": OPENING_SMOKE_SELECTED_BET,
+                        "discriminator": OPENING_SMOKE_DISCRIMINATOR,
+                        "owner_refs": [],
+                    }
+                ],
+            )
+            self.assertEqual(
+                successor_payload["reconsideration_conditions"],
+                [
+                    {
+                        "condition": OPENING_SMOKE_STOP_CONDITION,
+                        "owner_refs": [],
+                    }
+                ],
+            )
             self.assertEqual(
                 tuple(
                     connection.execute(

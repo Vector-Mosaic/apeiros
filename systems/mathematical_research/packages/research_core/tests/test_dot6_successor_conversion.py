@@ -116,7 +116,9 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             first.appended_revisions[0].payload["revision"] = 99
 
-    def test_real_seed_gains_mission_contract_and_one_valid_neutral_strategy(self) -> None:
+    def test_real_seed_gains_mission_contract_and_one_genuine_opening_strategy(
+        self,
+    ) -> None:
         source = _source()
         result = conversion_module.convert_dot6_successor(source, _target(source))
 
@@ -163,11 +165,24 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
                 ),
                 "causal_inputs": [],
                 "serious_opportunities": [],
-                "selected_bets": [],
+                "selected_bets": [
+                    {
+                        "bet": conversion_module.OPENING_SMOKE_SELECTED_BET,
+                        "discriminator": (
+                            conversion_module.OPENING_SMOKE_DISCRIMINATOR
+                        ),
+                        "owner_refs": [],
+                    }
+                ],
                 "attention_actions": [],
                 "context_treatment": [],
                 "creativity_treatment": [],
-                "reconsideration_conditions": [],
+                "reconsideration_conditions": [
+                    {
+                        "condition": conversion_module.OPENING_SMOKE_STOP_CONDITION,
+                        "owner_refs": [],
+                    }
+                ],
                 "reversal_conditions": [],
                 "revival_conditions": [],
                 "owner_refs": [],
@@ -178,6 +193,28 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
             conversion_module.canonical_json_bytes(normalized.document),
             conversion_module.canonical_json_bytes(strategy),
         )
+        opening_text = conversion_module.canonical_json_bytes(strategy).decode(
+            "utf-8"
+        )
+        for required_meaning in (
+            "real public",
+            "deterministic computation",
+            "independent delegated check",
+            "interpret",
+            "synthesize",
+            "mission_continuation=pause",
+            "checkpoint",
+        ):
+            self.assertIn(required_meaning, opening_text)
+        for forbidden_ceiling in (
+            "token budget",
+            "time budget",
+            "epoch budget",
+            "worker budget",
+            "maximum workers",
+            "deadline",
+        ):
+            self.assertNotIn(forbidden_ceiling, opening_text)
         resulting = {item.identity for item in result.resulting_heads}
         self.assertNotIn(
             ("branch", conversion_module.DOT6_OBSOLETE_BRANCH_ID), resulting

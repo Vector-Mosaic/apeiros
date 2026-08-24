@@ -1276,6 +1276,94 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             self.store.list_mission_evidence_meaning_heads("mission.1"), ()
         )
 
+    def test_reconstruct_selected_readback_is_complete_and_lossless(self) -> None:
+        _epoch_id, exact_text, exact_binary, record = (
+            self._prepare_exact_retrieval_fixture()
+        )
+        compact = self.interface.reconstruct()
+        self.assertNotIn("selected_readback", compact)
+        strategy_delta = next(
+            item
+            for item in compact["recovery_opening"]["owner_deltas"]
+            if item["current_reference"]["kind"] == "strategy"
+        )
+        capture_id = record.capture_id
+        handles = (
+            strategy_delta["retrieval_handle"],
+            f"capture-artifact:{capture_id}#0",
+            f"capture-artifact:{capture_id}#1",
+        )
+
+        reconstruction = self.interface.reconstruct(
+            selected_readback_handles=handles
+        )
+        selected = reconstruction["selected_readback"]
+        self.assertEqual(
+            [item["retrieval_handle"] for item in selected],
+            list(handles),
+        )
+        strategy = selected[0]
+        self.assertEqual(strategy["readback_kind"], "current_owner_document")
+        self.assertEqual(
+            strategy["current_reference"],
+            strategy_delta["current_reference"],
+        )
+        self.assertEqual(strategy["document"]["kind"], "mission_strategy")
+        self.assertEqual(
+            strategy["document"]["mission_continuation"],
+            strategy_delta["summary"]["mission_continuation"],
+        )
+        self.assertIn("selected_bets", strategy["document"])
+
+        text_readback, binary_readback = selected[1:]
+        for item, ordinal, exact_bytes in (
+            (text_readback, 0, exact_text),
+            (binary_readback, 1, exact_binary),
+        ):
+            self.assertEqual(item["readback_kind"], "raw_capture_artifact")
+            self.assertEqual(item["capture_document"]["capture_id"], capture_id)
+            self.assertEqual(item["capture_document"]["mission_id"], "mission.1")
+            self.assertIsNotNone(item["capture_document"]["created_at"])
+            self.assertEqual(item["artifact_metadata"]["ordinal"], ordinal)
+            self.assertEqual(item["artifact_metadata"]["byte_length"], len(exact_bytes))
+            self.assertEqual(
+                item["artifact_metadata"]["blob_sha256"],
+                hashlib.sha256(exact_bytes).hexdigest(),
+            )
+        self.assertEqual(
+            text_readback["content"],
+            {
+                "representation": "text",
+                "media_type": "application/x-ndjson",
+                "text_encoding": "utf-8",
+                "content": exact_text.decode("utf-8"),
+            },
+        )
+        self.assertEqual(
+            base64.b64decode(binary_readback["content"]["content"], validate=True),
+            exact_binary,
+        )
+        self.assertEqual(
+            binary_readback["content"]["representation"],
+            "base64_rfc4648",
+        )
+        self.assertEqual(
+            self.store.list_mission_evidence_meaning_heads("mission.1"), ()
+        )
+
+        with self.assertRaises(MissionInterfaceError) as inexact:
+            self.interface.reconstruct(
+                selected_readback_handles=("strategy:strategy.theta.1",)
+            )
+        self.assertEqual(
+            inexact.exception.code,
+            "mission_interface_request_invalid",
+        )
+        with self.assertRaises(StaleCommandError):
+            self.interface.reconstruct(
+                selected_readback_handles=("strategy:strategy.theta.1@99",)
+            )
+
     def test_direct_epoch_orients_checkpoints_replays_and_fences_semantics(self) -> None:
         epoch_id = self._authorize()
         orient_request = self._request(ORIENT, {})

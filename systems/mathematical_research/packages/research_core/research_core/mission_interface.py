@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -1026,8 +1027,8 @@ class MissionInterface:
         return capture_id, int(ordinal_text)
 
     @staticmethod
-    def _lossless_raw_artifact_content(artifact: Any) -> str:
-        """Render bytes reversibly without turning custody into Evidence meaning."""
+    def _lossless_raw_artifact_transfer(artifact: Any) -> Mapping[str, Any]:
+        """Represent bytes reversibly without turning custody into Evidence meaning."""
 
         raw = artifact.content_bytes
         decoded: str | None = None
@@ -1051,7 +1052,15 @@ class MissionInterface:
                 "media_type": artifact.media_type,
                 "content": base64.b64encode(raw).decode("ascii"),
             }
-        return canonical_json_bytes(transfer).decode("utf-8")
+        return transfer
+
+    @classmethod
+    def _lossless_raw_artifact_content(cls, artifact: Any) -> str:
+        """Render one lossless transfer as readable JSON for semantic retrieval."""
+
+        return canonical_json_bytes(
+            cls._lossless_raw_artifact_transfer(artifact)
+        ).decode("utf-8")
 
     def _direct_readable_item(self, value: Any) -> Mapping[str, Any] | None:
         kind, identity, revision = self._parse_retrieval_id(value)
@@ -3039,6 +3048,128 @@ class MissionInterface:
         return deduplicated
 
     @staticmethod
+    def _normalize_recovery_readback_handles(value: Any) -> tuple[str, ...]:
+        if isinstance(value, (str, bytes, bytearray)) or not isinstance(
+            value, Sequence
+        ):
+            raise MissionInterfaceError(
+                "mission_interface_request_invalid",
+                "selected_readback_handles must be an array of exact retrieval handles.",
+            )
+        handles = tuple(
+            _require_text(item, f"selected_readback_handles[{index}]")
+            for index, item in enumerate(value)
+        )
+        if len(handles) != len(set(handles)):
+            raise MissionInterfaceError(
+                "mission_interface_request_invalid",
+                "selected_readback_handles must not repeat an exact retrieval handle.",
+            )
+        return handles
+
+    def _complete_selected_recovery_readback(
+        self,
+        *,
+        handles: tuple[str, ...],
+        current_owners: Mapping[tuple[str, str], Mapping[str, Any]],
+        raw_captures: Sequence[Mapping[str, Any]],
+    ) -> list[Mapping[str, Any]]:
+        """Read requested current owner documents or raw artifacts losslessly."""
+
+        artifact_inventory: dict[
+            tuple[str, int], tuple[Mapping[str, Any], Mapping[str, Any]]
+        ] = {}
+        for capture in raw_captures:
+            capture_id = str(capture["record"]["capture_id"])
+            for artifact in capture["artifacts"]:
+                key = (capture_id, int(artifact["ordinal"]))
+                if key in artifact_inventory:
+                    raise WorkspaceIntegrityError(
+                        "selected recovery readback found duplicate raw artifact custody"
+                    )
+                artifact_inventory[key] = (capture, artifact)
+
+        selected: list[Mapping[str, Any]] = []
+        for handle in handles:
+            kind, identity, revision = self._parse_retrieval_id(handle)
+            if kind in _RECOVERY_OWNER_SUMMARY_FIELDS:
+                if revision is None:
+                    raise MissionInterfaceError(
+                        "mission_interface_request_invalid",
+                        "selected owner readback requires the exact current revision handle.",
+                    )
+                owner = current_owners.get((kind, identity))
+                if owner is None or int(owner["reference"]["revision"]) != revision:
+                    raise StaleCommandError(
+                        f"selected owner is not current: {kind}:{identity}@{revision}"
+                    )
+                selected.append(
+                    {
+                        "retrieval_handle": handle,
+                        "readback_kind": "current_owner_document",
+                        "current_reference": deep_thaw(owner["reference"]),
+                        "document": deep_thaw(owner["document"]),
+                    }
+                )
+                continue
+
+            if kind != "capture-artifact" or revision is not None:
+                raise MissionInterfaceError(
+                    "mission_interface_request_invalid",
+                    "selected recovery readback accepts current owner or raw artifact handles only.",
+                )
+            capture_id, artifact_ordinal = (
+                self._parse_raw_capture_artifact_identity(identity)
+            )
+            inventory = artifact_inventory.get((capture_id, artifact_ordinal))
+            if inventory is None:
+                raise StaleCommandError(
+                    "selected raw Capture artifact is absent from current Mission custody"
+                )
+            _capture_row, artifact_row = inventory
+            artifact = read_raw_capture_artifact(
+                self._store,
+                cas=self._cas,
+                mission_id=self._mission_id,
+                capture_id=capture_id,
+                artifact_ordinal=artifact_ordinal,
+            )
+            expected_descriptor = {
+                "ordinal": artifact_ordinal,
+                "role": str(artifact_row["role"]),
+                "logical_name": str(artifact_row["logical_name"]),
+                "blob_sha256": str(artifact_row["blob_sha256"]),
+            }
+            if artifact.artifact.to_payload() != expected_descriptor:
+                raise WorkspaceIntegrityError(
+                    "selected recovery readback artifact descriptor drifted"
+                )
+            capture = read_raw_capture(self._store, capture_id=capture_id)
+            if capture.mission_id != self._mission_id:
+                raise WorkspaceIntegrityError(
+                    "selected recovery readback crossed its Mission boundary"
+                )
+            capture_document = capture.to_payload()
+            capture_document["created_at"] = capture.created_at
+            selected.append(
+                {
+                    "retrieval_handle": handle,
+                    "readback_kind": "raw_capture_artifact",
+                    "capture_document": capture_document,
+                    "artifact_metadata": {
+                        **expected_descriptor,
+                        "media_type": artifact.media_type,
+                        "encoding": artifact.encoding,
+                        "byte_length": len(artifact.content_bytes),
+                    },
+                    "content": deep_thaw(
+                        self._lossless_raw_artifact_transfer(artifact)
+                    ),
+                }
+            )
+        return selected
+
+    @staticmethod
     def _compact_latest_executive_epoch(
         epoch_chain: Any,
     ) -> Mapping[str, Any] | None:
@@ -3076,8 +3207,21 @@ class MissionInterface:
             ),
         }
 
-    def reconstruct(self) -> Mapping[str, Any]:
-        """Compose one factual, purpose-shaped recovery opening from one snapshot."""
+    def reconstruct(
+        self,
+        *,
+        selected_readback_handles: Any = None,
+    ) -> Mapping[str, Any]:
+        """Compose recovery and optional exact readback from one Store snapshot."""
+
+        selection_requested = selected_readback_handles is not None
+        handles = (
+            ()
+            if selected_readback_handles is None
+            else self._normalize_recovery_readback_handles(
+                selected_readback_handles
+            )
+        )
 
         with self._store.direct_recovery_read_scope():
             checkpoint_row = self._store.read_continuation_checkpoint(
@@ -3427,7 +3571,7 @@ class MissionInterface:
                 self._mission_id
             )
 
-            return {
+            reconstruction = {
                 "schema_version": (
                     "mathematical_research.direct_mission_reconstruction.v2"
                 ),
@@ -3449,6 +3593,15 @@ class MissionInterface:
                     self._compact_latest_executive_epoch(epoch_chain)
                 ),
             }
+            if selection_requested:
+                reconstruction["selected_readback"] = (
+                    self._complete_selected_recovery_readback(
+                        handles=handles,
+                        current_owners=current_owners,
+                        raw_captures=capture_rows,
+                    )
+                )
+            return reconstruction
 
     def authorize_executive_epoch_from_owner(
         self,

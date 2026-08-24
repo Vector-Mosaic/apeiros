@@ -153,6 +153,13 @@ reconsideration conditions, and the checkpoint—not the predecessor's entire
 transcript. It begins undecided and may continue, revise, redirect, pause, or
 close out through ordinary Strategy and checkpoint semantics.
 
+The default reconstruction remains compact. The same reconstruction owner can
+also receive exact handles from that opening and append complete selected
+current owner documents plus lossless text-or-base64 raw artifact content and
+its factual metadata. Selection does not create another readback system,
+interpret raw material, or turn a full Mission dump into every successor's
+prompt.
+
 Crash recovery verifies the Store, Evidence custody, writer ownership, and
 durable in-flight Attempt state. It reissues authority from retained facts; it
 does not fabricate research meaning, a missing checkpoint, a successful

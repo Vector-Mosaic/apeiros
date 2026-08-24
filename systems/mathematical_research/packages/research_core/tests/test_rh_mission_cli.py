@@ -155,6 +155,8 @@ class RhMissionCliTests(unittest.TestCase):
                 "usage",
                 "capabilities",
                 "owner-genesis",
+                "owner-upgrade-dot6-status",
+                "owner-upgrade-dot6-successor",
                 "host-bridge",
                 "orient",
                 "retrieve",
@@ -232,7 +234,10 @@ class RhMissionCliTests(unittest.TestCase):
         }
         self.assertEqual(set(mutating_usage), set(TOOL._MUTATING_COMMANDS))
         self.assertTrue(
-            all("direct execution is blocked" in value for value in mutating_usage.values())
+            all(
+                "direct execution is blocked" in value
+                for value in mutating_usage.values()
+            )
         )
 
         capabilities = self._run("--format", "json", "capabilities")
@@ -247,6 +252,283 @@ class RhMissionCliTests(unittest.TestCase):
             TOOL.deep_thaw(TOOL.project_operation_capabilities()),
         )
         self.assertEqual(result["data"]["canonical_effect"], "none")
+
+    def test_hidden_dot6_owner_status_returns_only_verified_candidate_bindings(
+        self,
+    ) -> None:
+        target_release = "b" * 40
+        projection = {
+            "backup_id": "dot6-source",
+            "manifest_sha256": "c" * 64,
+            "source_release": "a" * 40,
+            "schema_version": 8,
+            "root_digest_version": 4,
+            "project_commit": 12,
+            "project_root_digest": "d" * 64,
+            "lifecycle": "offline",
+            "operating_mode": "mission_runtime",
+            "complete": True,
+            "restore_status": "passed",
+        }
+        inspection = {
+            "match": "exact_live_schema8_source",
+            "mission_id": TOOL.DOT6_MISSION_ID,
+            "source_release": projection["source_release"],
+            "backup_manifest_sha256": projection["manifest_sha256"],
+            "source_digest": "e" * 64,
+            "schema_version": projection["schema_version"],
+            "root_digest_version": projection["root_digest_version"],
+            "project_commit": projection["project_commit"],
+            "project_root_digest": projection["project_root_digest"],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            request_path = root / "status-request.json"
+            request_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": (
+                            TOOL.DOT6_SUCCESSOR_OWNER_STATUS_REQUEST_SCHEMA_VERSION
+                        ),
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "workspace_root": str(root),
+                        "target_release": target_release,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            options = {
+                "workspace_root": str(root),
+                "project_id": TOOL.DOT6_PROJECT_ID,
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "format": "json",
+            }
+            with (
+                patch.object(TOOL, "_read_owner_release_commit", return_value=target_release),
+                patch.object(
+                    TOOL,
+                    "_verified_dot6_candidates",
+                    return_value=[(object(), projection)],
+                ),
+                patch.object(
+                    TOOL,
+                    "inspect_exact_live_dot6_successor_source",
+                    return_value=inspection,
+                ),
+            ):
+                result = TOOL._run_owner_upgrade_dot6_status(
+                    SimpleNamespace(request=str(request_path)),
+                    options,
+                )
+        self.assertEqual(
+            result,
+            {
+                "schema_version": TOOL.DOT6_SUCCESSOR_OWNER_STATUS_SCHEMA_VERSION,
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "workspace_root": str(root),
+                "target_release": target_release,
+                "candidates": [
+                    {
+                        **projection,
+                        "match": "exact_live_schema8_source",
+                        "source_digest": "e" * 64,
+                    }
+                ],
+            },
+        )
+
+    def test_hidden_dot6_owner_upgrade_binds_exact_backup_manifest(self) -> None:
+        source_release = "a" * 40
+        target_release = "b" * 40
+        manifest_sha256 = "c" * 64
+        projection = {
+            "backup_id": "dot6-source",
+            "manifest_sha256": manifest_sha256,
+            "source_release": source_release,
+        }
+        payload = {
+            "command_id": "dot6-successor-upgrade.mission.example.rh.fixture6.v1",
+            "source_digest": "d" * 64,
+            "target_digest": "e" * 64,
+            "conversion_digest": "f" * 64,
+            "mission_id": TOOL.DOT6_MISSION_ID,
+            "mission_revision": 2,
+            "strategy_id": "strategy.rh.mission.6.successor",
+            "strategy_revision": 1,
+            "project_commit": 13,
+            "root_digest": "1" * 64,
+            "transition_digest": "2" * 64,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            request_path = root / "upgrade-request.json"
+            request_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": TOOL.DOT6_SUCCESSOR_OWNER_REQUEST_SCHEMA_VERSION,
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "workspace_root": str(root),
+                        "target_release": target_release,
+                        "backup_id": "dot6-source",
+                        "backup_manifest_sha256": manifest_sha256,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            options = {
+                "workspace_root": str(root),
+                "project_id": TOOL.DOT6_PROJECT_ID,
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "format": "json",
+            }
+            backup = object()
+            canonical_snapshot = object()
+            upgrade_result = SimpleNamespace(to_payload=lambda: payload)
+            with (
+                patch.object(TOOL, "_read_owner_release_commit", return_value=target_release),
+                patch.object(
+                    TOOL,
+                    "_verified_dot6_candidates",
+                    return_value=[(backup, projection)],
+                ),
+                patch.object(
+                    TOOL,
+                    "load_canonical_snapshot",
+                    return_value=SimpleNamespace(
+                        ok=True,
+                        value=canonical_snapshot,
+                        failure=None,
+                    ),
+                ),
+                patch.object(
+                    TOOL,
+                    "upgrade_dot6_successor_in_place",
+                    return_value=upgrade_result,
+                ) as upgrade,
+            ):
+                result = TOOL._run_owner_upgrade_dot6_successor(
+                    SimpleNamespace(request=str(request_path)),
+                    options,
+                )
+        self.assertEqual(result, payload)
+        upgrade.assert_called_once_with(
+            backup=backup,
+            source_release=source_release,
+            target_release=target_release,
+            target_canonical_snapshot=canonical_snapshot,
+        )
+
+    def test_hidden_dot6_owner_status_excludes_stale_live_source(self) -> None:
+        target_release = "b" * 40
+        projection = {
+            "backup_id": "dot6-source",
+            "manifest_sha256": "c" * 64,
+            "source_release": "a" * 40,
+            "schema_version": 8,
+            "root_digest_version": 4,
+            "project_commit": 12,
+            "project_root_digest": "d" * 64,
+            "lifecycle": "offline",
+            "operating_mode": "mission_runtime",
+            "complete": True,
+            "restore_status": "passed",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            request_path = root / "status-request.json"
+            request_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": (
+                            TOOL.DOT6_SUCCESSOR_OWNER_STATUS_REQUEST_SCHEMA_VERSION
+                        ),
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "workspace_root": str(root),
+                        "target_release": target_release,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            options = {
+                "workspace_root": str(root),
+                "project_id": TOOL.DOT6_PROJECT_ID,
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "format": "json",
+            }
+            with (
+                patch.object(
+                    TOOL,
+                    "_read_owner_release_commit",
+                    return_value=target_release,
+                ),
+                patch.object(
+                    TOOL,
+                    "_verified_dot6_candidates",
+                    return_value=[(object(), projection)],
+                ),
+                patch.object(
+                    TOOL,
+                    "inspect_exact_live_dot6_successor_source",
+                    side_effect=TOOL.Dot6SuccessorUpgradeError(
+                        "source_stale",
+                        "live source changed",
+                    ),
+                ),
+            ):
+                result = TOOL._run_owner_upgrade_dot6_status(
+                    SimpleNamespace(request=str(request_path)),
+                    options,
+                )
+
+        self.assertEqual(result["candidates"], [])
+
+    def test_hidden_dot6_owner_upgrade_rejects_changed_manifest_bytes(self) -> None:
+        target_release = "b" * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            request_path = root / "upgrade-request.json"
+            request_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": TOOL.DOT6_SUCCESSOR_OWNER_REQUEST_SCHEMA_VERSION,
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "workspace_root": str(root),
+                        "target_release": target_release,
+                        "backup_id": "dot6-source",
+                        "backup_manifest_sha256": "c" * 64,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            options = {
+                "workspace_root": str(root),
+                "project_id": TOOL.DOT6_PROJECT_ID,
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "format": "json",
+            }
+            with (
+                patch.object(TOOL, "_read_owner_release_commit", return_value=target_release),
+                patch.object(
+                    TOOL,
+                    "_verified_dot6_candidates",
+                    return_value=[
+                        (
+                            object(),
+                            {
+                                "backup_id": "dot6-source",
+                                "manifest_sha256": "d" * 64,
+                                "source_release": "a" * 40,
+                            },
+                        )
+                    ],
+                ),
+            ):
+                with self.assertRaises(TOOL.MissionInterfaceError) as captured:
+                    TOOL._run_owner_upgrade_dot6_successor(
+                        SimpleNamespace(request=str(request_path)),
+                        options,
+                    )
+        self.assertEqual(captured.exception.code, "verified_backup_required")
 
     def test_checkpoint_has_no_model_authored_owner_or_disposition_arguments(
         self,
@@ -1631,6 +1913,28 @@ class RhMissionCliTests(unittest.TestCase):
         )
         self.assertEqual(exit_code, 0, result)
         self.assertEqual(result["data"], {"state": "reconstructed"})
+
+    def test_host_bridge_reconstructs_exact_selected_readback_handles(self) -> None:
+        handles = [
+            "strategy:strategy.rh.mission-wide.6@1",
+            "capture-artifact:capture.output.1:0",
+        ]
+        observed: list[list[str]] = []
+
+        def reconstruct(*, selected_readback_handles: list[str]) -> dict[str, object]:
+            observed.append(selected_readback_handles)
+            return {"selected_readback": selected_readback_handles}
+
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "reconstruct",
+                {"selected_readback_handles": handles},
+            ),
+            SimpleNamespace(reconstruct=reconstruct),
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(observed, [handles])
+        self.assertEqual(result["data"]["selected_readback"], handles)
 
     def test_host_bridge_requires_the_mapped_owner_method_to_be_callable(self) -> None:
         request = _bridge_request("reconstruct", {})

@@ -231,17 +231,7 @@ def _conversion_from_backup(
     _successor_conversion.SuccessorSourceState,
     _successor_conversion.SuccessorConversionResult,
 ]:
-    database = backup.path / backup.manifest.sqlite_relative_path
-    uri = f"{database.resolve(strict=True).as_uri()}?mode=ro"
-    connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0)
-    connection.row_factory = sqlite3.Row
-    try:
-        source = _source_state_from_connection(
-            connection,
-            source_release=source_release,
-        )
-    finally:
-        connection.close()
+    source = _source_from_backup(backup, source_release=source_release)
     by_identity = {item.identity: item for item in source.owner_heads}
     try:
         target = _successor_conversion.SuccessorTargetSpec(
@@ -271,6 +261,27 @@ def _conversion_from_backup(
         return source, conversion
     except (KeyError, TypeError, ValueError) as exc:
         raise _reject("target_state_invalid", str(exc)) from exc
+
+
+def _source_from_backup(
+    backup: BackupSet,
+    *,
+    source_release: str,
+) -> _successor_conversion.SuccessorSourceState:
+    """Read the exact predecessor owner state from one verified BackupSet."""
+
+    database = backup.path / backup.manifest.sqlite_relative_path
+    uri = f"{database.resolve(strict=True).as_uri()}?mode=ro"
+    connection = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0)
+    connection.row_factory = sqlite3.Row
+    try:
+        source = _source_state_from_connection(
+            connection,
+            source_release=source_release,
+        )
+    finally:
+        connection.close()
+    return source
 
 
 def _request_payload(
@@ -353,6 +364,105 @@ def _require_exact_source_envelope(
             "external_effects_unresolved",
             "schema8 source retains an unresolved external effect or reservation",
         )
+
+
+def inspect_exact_live_dot6_successor_source(
+    *,
+    backup: BackupSet,
+    source_release: str,
+) -> Mapping[str, object]:
+    """Prove one verified predecessor BackupSet still equals its live source.
+
+    This inspection is read-only.  It acquires no migration lease, changes no
+    Workspace or CAS bytes, and returns only after the exact inactive schema8
+    envelope, logical database, source release, and referenced CAS custody all
+    match.
+    """
+
+    if type(backup) is not BackupSet:
+        raise _reject(
+            "verified_backup_required",
+            "source inspection requires an exact BackupSet",
+        )
+    if not isinstance(source_release, str) or _GIT_SHA_RE.fullmatch(
+        source_release
+    ) is None:
+        raise _reject(
+            "source_release_invalid",
+            "source release must be an exact Git SHA",
+        )
+    try:
+        verified = _verify_backup_for_trust_transition(backup)
+    except RecoveryError as exc:
+        raise _reject(exc.code, str(exc)) from exc
+    if verified != backup:
+        raise _reject(
+            "stale_backup",
+            "BackupSet differs from current verified bytes",
+        )
+    binding = verified.manifest.store
+    if (
+        binding.project_id != DOT6_PROJECT_ID
+        or binding.schema_version != 8
+        or binding.operating_mode != "mission_runtime"
+        or binding.root_digest_version != 4
+        or binding.current_writer_epoch is not None
+        or binding.writer_lifecycle
+        not in {RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value}
+        or verified.manifest.canonical.source_commit != source_release
+    ):
+        raise _reject(
+            "source_envelope_invalid",
+            "BackupSet is not the exact quiesced .6 schema8/root4 source release",
+        )
+    paths = _owning_paths(verified)
+    if paths.root_identity != binding.root_identity:
+        raise _reject(
+            "source_envelope_invalid",
+            "BackupSet names another Workspace root",
+        )
+
+    source = _source_from_backup(verified, source_release=source_release)
+    backup_database = verified.path / verified.manifest.sqlite_relative_path
+    backup_logical_digest = _read_only_logical_digest(backup_database)
+    try:
+        live_uri = f"{paths.database.resolve(strict=True).as_uri()}?mode=ro"
+        connection = sqlite3.connect(
+            live_uri,
+            uri=True,
+            isolation_level=None,
+            timeout=0,
+        )
+        connection.row_factory = sqlite3.Row
+        try:
+            _require_exact_source_envelope(
+                connection,
+                backup=verified,
+                source=source,
+            )
+            if _logical_database_digest(connection) != backup_logical_digest:
+                raise _reject(
+                    "source_stale",
+                    "live Workspace rows or schema differ from the verified BackupSet",
+                )
+        finally:
+            connection.close()
+    except Dot6SuccessorUpgradeError:
+        raise
+    except (OSError, sqlite3.Error, WorkspaceIntegrityError) as exc:
+        raise _reject("source_inspection_failed", str(exc)) from exc
+    _verify_live_cas(paths, verified)
+    return {
+        "match": "exact_live_schema8_source",
+        "mission_id": DOT6_MISSION_ID,
+        "source_release": source_release,
+        "backup_manifest_sha256": verified.manifest.manifest_sha256,
+        "source_digest": source.digest_sha256,
+        "schema_version": binding.schema_version,
+        "root_digest_version": binding.root_digest_version,
+        "project_commit": binding.project_commit_id,
+        "project_root_digest": binding.project_root_digest,
+    }
 
 
 def _insert_revision(
@@ -963,5 +1073,6 @@ __all__ = [
     "Dot6SuccessorUpgradeResult",
     "UPGRADE_COMMAND_ID",
     "UPGRADE_CONTRACT",
+    "inspect_exact_live_dot6_successor_source",
     "upgrade_dot6_successor_in_place",
 ]

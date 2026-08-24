@@ -80,6 +80,13 @@ readback. Missing, corrupt, deleted, or quarantined content remains represented
 but cannot be used as available Evidence. Repair or replacement creates new
 facts; it does not silently change historical bytes.
 
+Recovery readback is compact by default. An exact retrieval handle emitted by
+that reconstruction can select a complete current owner document or one
+complete raw-capture artifact. Selected artifact readback carries the Capture
+document, logical and media metadata, byte length, and a reversible text or
+base64 representation of every committed byte; it does not add Evidence
+meaning or an output-size acceptance threshold.
+
 Interpretation is stored separately as an Evidence meaning revision or a
 complete-artifact no-current-delta annotation. This separation lets later
 executives reinterpret preserved material without rewriting the original
@@ -132,9 +139,22 @@ workspace under the migration owner. It preserves historical rows, raw output,
 CAS objects, backups, and prior receipts for provenance while retiring their
 old writer/coordinator meaning.
 
+The successor Strategy begins launchable and selects one genuine opening
+investigation: a real public source lookup, a useful deterministic computation,
+and an independent delegated check must be interpreted and synthesized. Its
+semantic terminal condition is then to record Strategy with
+`mission_continuation=pause` and checkpoint. Those are parts of one research
+bet and stop meaning, not token, time, epoch, worker, or activity budgets.
+
 Conversion, inactive upgrade, deployment, and runtime start are separate
 actions. A successful local conversion test neither changes a remote workspace
 nor starts research.
+
+Before upgrade selection, the read-only owner preflight strongly reverifies a
+candidate BackupSet and returns it only when its source release, inactive
+schema8/root4 envelope, current owner heads, complete logical database, and
+referenced CAS bytes still equal the live Workspace. It acquires no migration
+lease and writes nothing; the mutating upgrade repeats its own fenced checks.
 
 ## Historical and finite-computation data
 
