@@ -303,6 +303,7 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertIn('shell_environment_policy.inherit="none"', joined)
         self.assertIn('web_search="live"', joined)
         self.assertIn("features.skill_mcp_dependency_install=false", joined)
+        self.assertIn("features.plugins=false", joined)
         self.assertIn(
             "features.multi_agent_v2.max_concurrent_threads_per_session=9223372036854775807",
             joined,

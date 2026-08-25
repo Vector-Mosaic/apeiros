@@ -204,6 +204,7 @@ class CodexExecProvider:
             "features.multi_agent_v2.max_concurrent_threads_per_session="
             + _UNBOUNDED_V2_THREAD_CAPACITY,
             "features.plugin_sharing=false",
+            "features.plugins=false",
             "features.remote_plugin=false",
             "features.remote_models=false",
             "features.rollout_budget=false",
