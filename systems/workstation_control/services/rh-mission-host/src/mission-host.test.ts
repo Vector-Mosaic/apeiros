@@ -1208,7 +1208,12 @@ test('productive epoch preserves useful worker material without prescribing work
     assert.match(prompt, /Choose whether workers help/)
     assert.match(prompt, /Honor the current Mission-owned purpose/)
     assert.match(prompt, /Retrieve only the exact backing material needed/)
-    assert.match(prompt, /natural terminal point/)
+    assert.match(prompt, /Every call executes immediately/)
+    assert.match(prompt, /never call an operation to probe/)
+    assert.match(prompt, /selected bets, discriminators, and reconsideration conditions as active research direction/)
+    assert.match(prompt, /Checkpoint is a terminal handoff/)
+    assert.match(prompt, /never a probe or a substitute for research or owner writes/)
+    assert.match(prompt, /continue in the same Goal and correct/)
     assert.doesNotMatch(prompt, /first substantive|synthesize before|delegation, or wait cycle/i)
     assert.doesNotMatch(prompt, /exactly two|RH_ROLE|citation|attestation|receipt|token budget|token limit/i)
     assert.doesNotMatch(prompt, /concurrency limit/i)
@@ -1247,6 +1252,15 @@ test('productive epoch preserves useful worker material without prescribing work
       (successorRequest.dynamicTools as Array<{ name: string }>).map(({ name }) => name),
       ['rh_mission', 'rh_formal_attempt', 'rh_mission_page'],
     )
+    const missionTool = (successorRequest.dynamicTools as Array<{
+      name: string
+      description: string
+    }>).find(({ name }) => name === 'rh_mission')
+    assert.ok(missionTool)
+    assert.match(missionTool.description, /Every call executes immediately/)
+    assert.match(missionTool.description, /current Strategy is active direction/)
+    assert.match(missionTool.description, /Checkpoint is a terminal handoff/)
+    assert.match(missionTool.description, /never a substitute/)
     const successorInstructions = String(successorRequest.developerInstructions)
     assert.match(successorInstructions, /Begin undecided/i)
     const openingMarker = 'Current owner recovery opening:\n'

@@ -2688,6 +2688,28 @@ class MissionInterface:
         if parsed["input"] != {}:
             raise ValueError("checkpoint carries no model-authored semantic fields")
         authority.verify_integrity()
+        event_chain = self._store.read_executive_epoch_events(
+            executive_epoch_id=authority.executive_epoch_id,
+            mission_id=self._mission_id,
+        )
+        if (
+            len(event_chain) != 2
+            or event_chain[-1]["event_kind"] != "bound"
+            or event_chain[-1]["event_ordinal"] != authority.bound_event_ordinal
+            or event_chain[-1]["event_digest"] != authority.bound_event_digest
+        ):
+            raise StaleCommandError(
+                "checkpoint Executive Epoch event head differs from its bound authority"
+            )
+        metadata = self._store.read_metadata()
+        if int(metadata["current_project_commit"]) <= int(
+            event_chain[-1]["project_commit_no"]
+        ):
+            raise ValueError(
+                "checkpoint is a terminal handoff, not an executable probe: "
+                "continue this Executive Epoch and first preserve durable work or "
+                "author a truthful Strategy decision"
+            )
         mission_mapping, _mission_dependency = self._resolve_owner_selector(
             {"id": self._record_id("mission", self._mission_id)}
         )
@@ -2711,7 +2733,6 @@ class MissionInterface:
                 strategy.record.document,
             )
         )
-        metadata = self._store.read_metadata()
         checkpoint = prepare_direct_continuation_checkpoint(
             mission_root=mission_root,
             strategy_root=strategy_root,

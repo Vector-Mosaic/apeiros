@@ -65,13 +65,19 @@ The model-visible semantic surface has exactly nine operations:
 | `record_branch` | Create, revise, split, merge, revive, link, or supersede one Discovery Branch. |
 | `synthesize` | Record a multi-input owner delta without inventing an aggregate lifecycle. |
 | `record_strategy` | Compare opportunities, select or reject bets, request formal work when useful, and decide continuation. |
-| `checkpoint` | Preserve a concise reconstruction of current owner heads and unresolved decisions. |
+| `checkpoint` | End the current Executive Epoch with a concise handoff over current owner heads and unresolved decisions. |
 
 There is no tenth semantic lifecycle, campaign coordinator, task-path
 qualification, completed-epoch receipt, worker-attestation inventory, score,
 quota, or progress percentage. Storage commits and Host actions are
 implementation effects beneath these semantic owners, not additional research
 operations.
+
+The model projection describes every operation separately. Every `rh_mission`
+call executes the selected operation immediately; a call is not a probe or
+preview. The current Strategy's selected bets, discriminators, and
+reconsideration conditions are active direction until the executive executes,
+challenges, or truthfully revises them.
 
 ## Adaptive research and learning
 
@@ -152,6 +158,17 @@ current owner heads, selected Evidence, Strategy, unresolved questions,
 reconsideration conditions, and the checkpoint—not the predecessor's entire
 transcript. It begins undecided and may continue, revise, redirect, pause, or
 close out through ordinary Strategy and checkpoint semantics.
+
+Checkpoint input remains exactly empty and proof-neutral. Inside the existing
+atomic checkpoint write scope, the owner rereads the exact bound event and
+current Store metadata. If no durable project commit exists after that bound
+event, it rejects the checkpoint without mutation and leaves the Executive
+Epoch and Goal open for correction. A later durable owner write, raw capture,
+or truthful Strategy pause, redirect, or closeout decision can support the
+handoff. This causal no-op guard prevents an executable checkpoint probe from
+ending an untouched epoch; it is not progress scoring, a minimum-work count, a
+completeness test, or a receipt. A permitted checkpoint may still represent
+zero RH progress.
 
 The default reconstruction remains compact. The same reconstruction owner can
 also receive exact handles from that opening and append complete selected

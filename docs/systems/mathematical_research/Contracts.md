@@ -100,7 +100,9 @@ Each request is a closed object with one `schema_version`, one exact operation,
 and only that operation's readable semantic input. Read operations return
 current projections. Write operations validate their semantic payload, bind it
 to the current Executive Epoch and owner heads, and commit through the sole
-owner facade.
+owner facade. The model schema carries a description for every operation.
+Model-facing calls execute immediately and must not be used as probes or
+previews.
 
 `rh_mission.py` may preview write operations, but direct CLI mutation is
 blocked. Actual mutation requires the private Mission Host bridge and its
@@ -195,6 +197,16 @@ A Continuation Checkpoint binds current owner heads and summarizes the frontier,
 selected Evidence, unresolved questions, risks, causal Strategy, next
 reassessment, and invalidation conditions. It is concise reconstruction, not a
 receipt inventory or transcript digest.
+
+Its model input is exactly empty and carries no proof or progress judgment. The
+owner accepts it only when exact Store readback shows at least one durable
+project commit after the Executive Epoch's bound event. Rejection changes no
+owner, event, or checkpoint row and leaves the bound epoch open so the same
+Goal can do or preserve work, or author a truthful Strategy pause, redirect, or
+closeout decision, before retrying. This is a causal guard against using an
+immediate no-op checkpoint call as a terminal probe. It is not a research
+score, activity quota, required choreography, semantic-completeness validator,
+or receipt; it assigns no mathematical value to the intervening commit.
 
 A fresh Executive Epoch receives new authority and begins undecided. Recovery
 may verify retained state, reissue current authority, and reconcile an in-flight

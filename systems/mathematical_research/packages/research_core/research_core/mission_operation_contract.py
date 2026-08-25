@@ -762,7 +762,10 @@ _OPERATIONS = (
     _operation(
         CHECKPOINT,
         "checkpoint",
-        "Cut one proof-neutral owner-resolved continuation checkpoint.",
+        (
+            "End the bound Executive Epoch with one proof-neutral owner-resolved "
+            "handoff, only after durable work or a truthful Strategy decision."
+        ),
         "noncanonical_mission_state",
         False,
         ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),
@@ -771,7 +774,7 @@ _OPERATIONS = (
                 "code": "mission_checkpoint_rejected",
                 "property": "checkpoint_domain_invariants",
                 "failure_scope": "call",
-                "correction": "revise_checkpoint_judgment",
+                "correction": "continue_epoch_before_checkpoint",
             },
         ),
     ),
@@ -846,15 +849,15 @@ def _subset(allowed_operations: Iterable[str] | None) -> tuple[str, ...]:
 
 def semantic_request_schema(operation: str) -> Mapping[str, Any]:
     item = mission_operation(operation)
-    return deep_freeze(
-        _closed(
-            {
-                "schema_version": {"const": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION},
-                "operation": {"const": operation},
-                "input": item["semantic_input_schema"],
-            }
-        )
+    schema = _closed(
+        {
+            "schema_version": {"const": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION},
+            "operation": {"const": operation},
+            "input": item["semantic_input_schema"],
+        }
     )
+    schema["description"] = str(item["purpose"])
+    return deep_freeze(schema)
 
 
 def semantic_result_schema(operation: str) -> Mapping[str, Any]:
@@ -904,8 +907,12 @@ def project_model_operations(
     input_schema = {
         "type": "object",
         "description": (
-            "RH Mission semantic console. Choose one executive judgment; trusted "
-            "owners derive identity, authority, state, time, custody, and resources."
+            "RH Mission semantic console. Every call executes immediately; never "
+            "call an operation merely to probe it. Choose one intended executive "
+            "judgment from the per-operation descriptions; trusted owners derive "
+            "identity, authority, state, time, custody, and resources. Checkpoint "
+            "is a terminal handoff after durable work or a truthful Strategy "
+            "decision, not a substitute for either."
         ),
         "oneOf": [deep_thaw(semantic_request_schema(item)) for item in allowed],
     }

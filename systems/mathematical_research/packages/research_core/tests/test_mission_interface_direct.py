@@ -2074,9 +2074,66 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self._assert_checkpoint_rejected(epoch_id)
 
-    def test_checkpoint_accepts_an_exact_empty_pending_capture_set(self) -> None:
+    def test_empty_checkpoint_requires_epoch_work_then_accepts_strategy_pause(
+        self,
+    ) -> None:
         epoch_id = self._authorize()
         self._bind(epoch_id)
+        metadata_before = dict(self.store.read_metadata())
+        events_before = self.store.read_executive_epoch_events(
+            executive_epoch_id=epoch_id,
+            mission_id="mission.1",
+        )
+
+        rejected = self.interface.execute_semantic_operation(
+            self._request(CHECKPOINT, {}),
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(rejected["status"], "rejected", rejected)
+        self.assertEqual(rejected["error"]["code"], "mission_checkpoint_rejected")
+        self.assertEqual(
+            rejected["error"]["correction"], "continue_epoch_before_checkpoint"
+        )
+        self.assertIn("terminal handoff", rejected["error"]["message"])
+        self.assertEqual(metadata_before, dict(self.store.read_metadata()))
+        self.assertEqual(
+            events_before,
+            self.store.read_executive_epoch_events(
+                executive_epoch_id=epoch_id,
+                mission_id="mission.1",
+            ),
+        )
+        self.assertIsNone(
+            self.store.read_continuation_checkpoint(executive_epoch_id=epoch_id)
+        )
+        self.assertEqual(self.interface.current_epoch()["state"], "open")
+
+        paused = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "pause",
+                "integrated_comparison": (
+                    "No durable research result is yet available; pause truthfully "
+                    "instead of treating an empty checkpoint as progress."
+                ),
+                "reconsideration_conditions": [
+                    {
+                        "condition": (
+                            "Resume when a materially grounded research direction "
+                            "is ready to execute."
+                        ),
+                        "owner_refs": [],
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(paused["status"], "completed", paused)
+        self.assertGreater(
+            int(self.store.read_metadata()["current_project_commit"]),
+            int(events_before[-1]["project_commit_no"]),
+        )
+
         result = self.interface.execute_semantic_operation(
             self._request(CHECKPOINT, {}),
             executive_epoch_id=epoch_id,
@@ -2088,6 +2145,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertIsNotNone(stored)
         assert stored is not None
         self.assertEqual(stored["document"]["pending_capture_locators"], [])
+        self.assertEqual(self.interface.current_epoch()["state"], "closed")
 
     def test_complete_neutral_capture_annotation_removes_only_its_artifact_from_pending(self) -> None:
         epoch_id = self._authorize()

@@ -1861,7 +1861,12 @@ export class MissionHost {
       {
         type: 'function' as const,
         name: MISSION_TOOL_NAME,
-        description: 'Owner-projected RH Mission semantic console.',
+        description: (
+          'Execute the owner-projected RH Mission semantic console. Every call executes '
+          + 'immediately; never call it merely to probe. The current Strategy is active '
+          + 'direction. Checkpoint is a terminal handoff after durable work or a truthful '
+          + 'Strategy decision, never a substitute for either.'
+        ),
         inputSchema: this.config.missionModelProjection.inputSchema,
       },
       {
@@ -1919,10 +1924,11 @@ export class MissionHost {
         'Honor the current Mission-owned purpose, proof standard, non-goals, and closeout conditions supplied in the recovery opening.',
         'Choose whether workers help, how many to use, and what roles or questions are productive.',
         'Worker assignments and readable outputs are preserved automatically. Interpret material you rely on through the owner before using it in Strategy.',
-        'Use rh_mission as the only Mission semantic console. Retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
+        'Use rh_mission as the only Mission semantic console. Every call executes immediately: never call an operation to probe, test availability, or discover what it would do. Use its per-operation schema descriptions to choose, and call orient or retrieve only when you intend that read. Retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
+        'Treat the current Strategy selected bets, discriminators, and reconsideration conditions as active research direction. Execute, challenge, or truthfully revise that direction based on the work; do not treat it as passive history.',
         'Use rh_formal_attempt only when you explicitly choose to execute the exact formal_request selected by the current Strategy. Supply its selected_bet_sha256 and null for the first Attempt; supply a non-empty correction_basis only for an explicit corrected retry. It is operational execution, never another Mission semantic operation.',
         'When a large owner result uses host_private_json_pages, continue with rh_mission_page at each exact next_offset until complete; concatenate content in order as one JSON result.',
-        'At a natural terminal point, ensure the current Strategy and its mission_continuation are truthful; revise Strategy only when owner meaning changed, then checkpoint with exact empty input. Strategy alone chooses whether the Mission continues, pauses, or closes out.',
+        'Checkpoint is a terminal handoff after this epoch has durably preserved work or authored a truthful Strategy pause, redirect, or closeout decision. Its input is exactly empty; it is never a probe or a substitute for research or owner writes. If the owner rejects it, continue in the same Goal and correct the missing work or Strategy decision. Strategy alone chooses whether the Mission continues, pauses, or closes out.',
         ...ownerOrientation,
       ].join('\n'),
       dynamicTools,

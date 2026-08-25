@@ -521,12 +521,19 @@ Checkpoint validity never depends on filling a narrative dossier. The
 model-facing result is only checkpoint identity and factual epoch closure.
 
 Checkpoint command identity includes the authoring epoch. Exact replay returns
-the same cut and cannot collide across epochs. A checkpoint with no
-mathematical delta is valid continuity and zero RH progress. There is no
-checkpoint cadence, quota, elapsed-time trigger, completeness validator, or
-completed-epoch receipt. Missing or corrupt material affects only its exact
-references and demonstrated dependents unless evidence establishes a shared
-Mission-wide integrity or authority failure.
+the same cut and cannot collide across epochs. Before the first cut, the owner
+rereads the exact Executive Epoch event chain and Store metadata within that
+same write transaction. It rejects the call without mutation when the current
+project commit has not advanced beyond the exact bound event, leaving the Goal
+and epoch open for self-correction. Any later durable project commit can satisfy
+that causal precondition; the guard does not classify whether the commit is
+mathematical progress. Thus a checkpoint with no mathematical delta remains
+valid continuity and zero RH progress after, for example, factual capture or a
+truthful Strategy pause or redirect. There is no checkpoint cadence, score,
+minimum result or activity count, required choreography, quota, elapsed-time
+trigger, completeness validator, or completed-epoch receipt. Missing or corrupt
+material affects only its exact references and demonstrated dependents unless
+evidence establishes a shared Mission-wide integrity or authority failure.
 
 A conditionally selected formal Research Session binds at least:
 

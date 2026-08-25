@@ -84,9 +84,15 @@ class MissionOperationContractTests(unittest.TestCase):
         ):
             self.assertEqual(model_branch, deep_thaw(semantic_request_schema(operation)))
             self.assertEqual(
+                model_branch["description"], mission_operation(operation)["purpose"]
+            )
+            self.assertEqual(
                 capabilities["operations"][operation]["effect_class"],
                 mission_operation(operation)["effect"]["class"],
             )
+        self.assertIn("Every call executes immediately", model["input_schema"]["description"])
+        self.assertIn("never call an operation merely to probe", model["input_schema"]["description"])
+        self.assertIn("Checkpoint is a terminal handoff", model["input_schema"]["description"])
 
     def test_record_strategy_projection_carries_executive_semantics_only(self) -> None:
         branch = deep_thaw(semantic_request_schema(RECORD_STRATEGY))
