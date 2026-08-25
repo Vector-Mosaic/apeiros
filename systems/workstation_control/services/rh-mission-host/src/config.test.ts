@@ -270,7 +270,7 @@ test('config rejects model-catalog policy drift before starting Codex', () => {
   )
 })
 
-test('config rejects a model catalog that re-enables transitive Multi-Agent V2', () => {
+test('config rejects a model catalog that switches static V1 to Multi-Agent V2', () => {
   const built = fixture()
   const catalog = JSON.parse(fs.readFileSync(built.modelCatalogPath, 'utf8')) as {
     models: Array<Record<string, unknown>>

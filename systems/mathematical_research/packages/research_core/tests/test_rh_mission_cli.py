@@ -1624,6 +1624,7 @@ class RhMissionCliTests(unittest.TestCase):
             "materialKind": "output",
             "content": "Exact investigator output.",
             "rootThreadId": "thread.root",
+            "parentThreadId": "thread.root",
             "childThreadId": "thread.child.1",
         }
         epoch_binding: dict[str, object] = {
@@ -1898,6 +1899,7 @@ class RhMissionCliTests(unittest.TestCase):
             "materialKind": "output",
             "content": large_text,
             "rootThreadId": "thread.root",
+            "parentThreadId": "thread.root",
             "childThreadId": "thread.child.large",
         }
         binding = {
@@ -1929,6 +1931,7 @@ class RhMissionCliTests(unittest.TestCase):
             "materialKind": "output",
             "content": "Late immutable material from a completed predecessor.",
             "rootThreadId": "thread.predecessor",
+            "parentThreadId": "thread.predecessor",
             "childThreadId": "thread.child.late",
         }
         captured: list[object] = []
@@ -2142,6 +2145,7 @@ class RhMissionCliTests(unittest.TestCase):
             "materialKind": "not-an-owner-kind",
             "content": "Exact observed material.",
             "rootThreadId": "thread.root",
+            "parentThreadId": "thread.root",
             "childThreadId": "thread.child.1",
         }
 

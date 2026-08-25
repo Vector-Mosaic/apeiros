@@ -504,28 +504,55 @@ function nestedSpawnItem(parentThreadId: string, childThreadId: string): Record<
         tool: 'spawnAgent',
         senderThreadId: parentThreadId,
         receiverThreadIds: [childThreadId],
-        prompt: 'Attempt an unauthorized nested research spawn.',
+        prompt: 'Investigate one helper route for the parent research branch.',
       },
     },
   }
 }
 
-function waitItem(childThreadId: string, message: string): Record<string, unknown> {
+function waitItem(
+  childThreadId: string,
+  message: string,
+  parentThreadId = ROOT_THREAD_ID,
+): Record<string, unknown> {
   return {
     method: 'item/completed',
     params: {
-      threadId: ROOT_THREAD_ID,
-      turnId: ROOT_TURN_ID,
+      threadId: parentThreadId,
+      turnId: parentThreadId === ROOT_THREAD_ID ? ROOT_TURN_ID : `turn.${parentThreadId}`,
       completedAtMs: 1_800_000_000_100,
       item: {
         type: 'collabAgentToolCall',
         id: 'wait-call-' + childThreadId,
         tool: 'wait',
-        senderThreadId: ROOT_THREAD_ID,
+        senderThreadId: parentThreadId,
         receiverThreadIds: [childThreadId],
         agentsStates: {
           [childThreadId]: { status: 'completed', message },
         },
+      },
+    },
+  }
+}
+
+function sendInputItem(
+  childThreadId: string,
+  prompt: string,
+  parentThreadId = ROOT_THREAD_ID,
+): Record<string, unknown> {
+  return {
+    method: 'item/completed',
+    params: {
+      threadId: parentThreadId,
+      turnId: parentThreadId === ROOT_THREAD_ID ? ROOT_TURN_ID : `turn.${parentThreadId}`,
+      completedAtMs: 1_800_000_000_100,
+      item: {
+        type: 'collabAgentToolCall',
+        id: 'send-input-call-' + childThreadId,
+        tool: 'sendInput',
+        senderThreadId: parentThreadId,
+        receiverThreadIds: [childThreadId],
+        prompt,
       },
     },
   }
@@ -640,7 +667,7 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /orchestrator\.skills\.enabled=true/)
   assert.match(joined, /features\.multi_agent=true/)
   assert.match(joined, /features\.multi_agent_v2\.enabled=false/)
-  assert.match(joined, /agents\.max_depth=1/)
+  assert.match(joined, /agents\.max_depth=2/)
   assert.match(joined, /agents\.max_threads=9223372036854775807/)
   assert.doesNotMatch(joined, /features\.multi_agent_v2\.hide_spawn_agent_metadata/)
   assert.doesNotMatch(joined, /features\.multi_agent_v2\.max_concurrent_threads_per_session/)
@@ -806,7 +833,7 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   const startConfig = startCall.params.config as Record<string, unknown>
   assert.equal(startConfig['features.multi_agent'], true)
   assert.equal(startConfig['features.multi_agent_v2.enabled'], false)
-  assert.equal(startConfig['agents.max_depth'], 1)
+  assert.equal(startConfig['agents.max_depth'], 2)
   assert.equal('agents.max_threads' in startConfig, false)
   assert.equal('features.multi_agent_v2.max_concurrent_threads_per_session' in startConfig, false)
   assert.equal('features.multi_agent_v2.hide_spawn_agent_metadata' in startConfig, false)
@@ -1860,7 +1887,103 @@ test('unexpected legacy V2 encrypted envelopes are not misrepresented as readabl
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('a descendant spawn request triggers exact Mission containment before registering a grandchild', async () => {
+test('a researcher may create a leaf helper and receives its output without root relay', async () => {
+  const observed: GoalEpochNativeMaterialObservation[] = []
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => {
+      observed.push(material)
+    },
+    onMissionFence: async (context) => {
+      stopContexts.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('branch-researcher'))
+  await boundary.deliver(nestedSpawnItem('branch-researcher', 'leaf-helper'))
+  await boundary.deliver(subAgentActivity('branch-researcher', '/root/branch_researcher'))
+  await boundary.deliver(
+    subAgentActivity(
+      'leaf-helper',
+      '/root/branch_researcher/hostile_checker',
+      'branch-researcher',
+    ),
+  )
+  const helperOutput = 'The proposed continuation fails at the stated uniformity step.'
+  await boundary.deliver(
+    rawAgentMessage(
+      '/root/branch_researcher/hostile_checker',
+      '/root/branch_researcher',
+      [{
+        type: 'input_text',
+        text: (
+          'Message Type: FINAL_ANSWER\n'
+          + 'Task name: /root/branch_researcher\n'
+          + 'Sender: /root/branch_researcher/hostile_checker\n'
+          + 'Payload:\n'
+          + helperOutput
+        ),
+      }],
+      'branch-researcher',
+    ),
+  )
+  await boundary.deliver(waitItem('leaf-helper', helperOutput, 'branch-researcher'))
+  const researcherSynthesis = (
+    'The branch synthesis rejects the continuation because the helper located '
+    + 'a uniformity failure.'
+  )
+  await boundary.deliver(
+    rawAgentMessage('/root/branch_researcher', '/root', [{
+      type: 'input_text',
+      text: (
+        'Message Type: FINAL_ANSWER\n'
+        + 'Task name: /root\n'
+        + 'Sender: /root/branch_researcher\n'
+        + 'Payload:\n'
+        + researcherSynthesis
+      ),
+    }]),
+  )
+  await boundary.deliver(waitItem('branch-researcher', researcherSynthesis))
+
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+
+  assert.deepEqual(
+    state.descendants.map((entry) => [entry.threadId, entry.parentThreadId]),
+    [
+      ['branch-researcher', ROOT_THREAD_ID],
+      ['leaf-helper', 'branch-researcher'],
+    ],
+  )
+  assert.deepEqual(
+    observed.map((entry) => [
+      entry.materialKind,
+      entry.parentThreadId,
+      entry.childThreadId,
+      entry.content,
+    ]),
+    [
+      [
+        'assignment',
+        ROOT_THREAD_ID,
+        'branch-researcher',
+        'Investigate the assigned mathematical route.',
+      ],
+      [
+        'assignment',
+        'branch-researcher',
+        'leaf-helper',
+        'Investigate one helper route for the parent research branch.',
+      ],
+      ['output', 'branch-researcher', 'leaf-helper', helperOutput],
+      ['output', ROOT_THREAD_ID, 'branch-researcher', researcherSynthesis],
+    ],
+  )
+  assert.equal(stopContexts.length, 0)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('a leaf helper spawn request triggers exact Mission containment before registering depth three', async () => {
   const stopContexts: GoalEpochStopContext[] = []
   const boundary = new FakeGoalBoundary({
     onMissionFence: async (context) => {
@@ -1868,22 +1991,61 @@ test('a descendant spawn request triggers exact Mission containment before regis
     },
   })
   await boundary.startBoundedGoalEpoch(request())
-  await boundary.deliver(spawnItem('child-parent'))
-  await boundary.deliver(nestedSpawnItem('child-parent', 'child-grandchild'))
+  await boundary.deliver(spawnItem('branch-researcher'))
+  await boundary.deliver(nestedSpawnItem('branch-researcher', 'leaf-helper'))
+  await boundary.deliver(nestedSpawnItem('leaf-helper', 'depth-three'))
   await boundary.waitForFatalBoundaryFence()
+
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
 
   assert.equal(stopContexts[0]?.reason, 'mission_consistency_failure')
   assert.equal(stopContexts[0]?.containmentScope, 'mission_fence')
+  assert.equal(state.descendants.some(({ threadId }) => threadId === 'depth-three'), false)
   assert.equal(
     boundary.requests.some(
-      ({ method, params }) => method === 'thread/archive' && params.threadId === 'child-parent',
+      ({ method, params }) => method === 'thread/archive' && params.threadId === 'leaf-helper',
     ),
     true,
   )
-  assert.match(boundary.getReadyReason() ?? '', /nested descendant/)
+  assert.match(boundary.getReadyReason() ?? '', /maximum depth 2/)
 })
 
-test('a nested thread-start event fails closed even without a collaboration completion item', async () => {
+test('cross-parent helper traffic fences instead of recording false branch lineage', async () => {
+  const cases = [
+    {
+      content: 'Root bypasses the researcher with a direct helper assignment.',
+      event: (content: string) => sendInputItem('leaf-helper', content),
+    },
+    {
+      content: 'Root bypasses the researcher by consuming its helper output.',
+      event: (content: string) => waitItem('leaf-helper', content),
+    },
+  ]
+  for (const item of cases) {
+    const observed: GoalEpochNativeMaterialObservation[] = []
+    const stopContexts: GoalEpochStopContext[] = []
+    const boundary = new FakeGoalBoundary({
+      onNativeMaterialObserved: async (material) => {
+        observed.push(material)
+      },
+      onMissionFence: async (context) => {
+        stopContexts.push(context)
+      },
+    })
+    await boundary.startBoundedGoalEpoch(request())
+    await boundary.deliver(spawnItem('branch-researcher'))
+    await boundary.deliver(nestedSpawnItem('branch-researcher', 'leaf-helper'))
+
+    await boundary.deliver(item.event(item.content))
+    await boundary.waitForFatalBoundaryFence()
+
+    assert.equal(stopContexts[0]?.reason, 'mission_consistency_failure')
+    assert.equal(observed.some(({ content }) => content === item.content), false)
+    assert.match(boundary.getReadyReason() ?? '', /cross-parent descendant traffic/)
+  }
+})
+
+test('a depth-three thread-start event fails closed even without a collaboration completion item', async () => {
   const stopContexts: GoalEpochStopContext[] = []
   const boundary = new FakeGoalBoundary({
     onMissionFence: async (context) => {
@@ -1891,21 +2053,22 @@ test('a nested thread-start event fails closed even without a collaboration comp
     },
   })
   await boundary.startBoundedGoalEpoch(request())
-  await boundary.deliver(spawnItem('child-parent'))
+  await boundary.deliver(spawnItem('branch-researcher'))
+  await boundary.deliver(nestedSpawnItem('branch-researcher', 'leaf-helper'))
 
   await assert.rejects(
     boundary.deliver({
       method: 'thread/started',
       params: {
-        thread: { id: 'child-grandchild', parentThreadId: 'child-parent' },
+        thread: { id: 'depth-three', parentThreadId: 'leaf-helper' },
       },
     }),
-    /nested descendant/,
+    /maximum depth 2/,
   )
   await boundary.waitForFatalBoundaryFence()
 
   assert.equal(stopContexts[0]?.reason, 'mission_consistency_failure')
-  assert.match(boundary.getReadyReason() ?? '', /nested descendant/)
+  assert.match(boundary.getReadyReason() ?? '', /maximum depth 2/)
 })
 
 test('unexpected legacy V2 malformed envelopes do not create custody or reparent children', async () => {
@@ -2630,11 +2793,11 @@ test('token usage is telemetry and does not stop an active Goal', async () => {
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('stop fails closed through process containment when discovery finds a nested descendant', async () => {
+test('stop contains an allowed researcher and leaf-helper subtree deepest first', async () => {
   const boundary = new FakeGoalBoundary()
-  boundary.childTree.set(ROOT_THREAD_ID, ['child'])
-  boundary.childTree.set('child', ['grandchild'])
-  boundary.childTree.set('grandchild', [])
+  boundary.childTree.set(ROOT_THREAD_ID, ['branch-researcher'])
+  boundary.childTree.set('branch-researcher', ['leaf-helper'])
+  boundary.childTree.set('leaf-helper', [])
   await boundary.startBoundedGoalEpoch(request())
 
   const result = await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
@@ -2643,16 +2806,36 @@ test('stop fails closed through process containment when discovery finds a neste
     .map((entry) => String(entry.params.threadId))
   const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
 
-  assert.equal(result.descendantsContained, 1)
-  assert.equal(result.appServerTerminated, true)
-  assert.deepEqual(archives.slice(0, 2), ['child', ROOT_THREAD_ID])
+  assert.equal(result.descendantsContained, 2)
+  assert.equal(result.appServerTerminated, false)
+  assert.deepEqual(archives.slice(0, 3), ['leaf-helper', 'branch-researcher', ROOT_THREAD_ID])
   assert.deepEqual(
-    state.descendants.map((entry) => [entry.threadId, entry.status]),
-    [['child', 'archived']],
+    state.descendants.map((entry) => [entry.threadId, entry.parentThreadId, entry.status]),
+    [
+      ['branch-researcher', ROOT_THREAD_ID, 'archived'],
+      ['leaf-helper', 'branch-researcher', 'archived'],
+    ],
   )
   assert.equal('subtreeVerifiedAbsent' in result, false)
   assert.equal('recoveryDisposition' in result, false)
   assert.equal('receipt' in result, false)
+})
+
+test('stop fails closed through process containment when discovery finds depth three', async () => {
+  const boundary = new FakeGoalBoundary()
+  boundary.childTree.set(ROOT_THREAD_ID, ['branch-researcher'])
+  boundary.childTree.set('branch-researcher', ['leaf-helper'])
+  boundary.childTree.set('leaf-helper', ['depth-three'])
+  await boundary.startBoundedGoalEpoch(request())
+
+  const result = await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  const archives = boundary.requests
+    .filter((entry) => entry.method === 'thread/archive')
+    .map((entry) => String(entry.params.threadId))
+
+  assert.equal(result.descendantsContained, 2)
+  assert.equal(result.appServerTerminated, true)
+  assert.deepEqual(archives.slice(0, 3), ['leaf-helper', 'branch-researcher', ROOT_THREAD_ID])
 })
 
 test('dead-runner recovery paginates and contains more than 100 direct descendants', async () => {

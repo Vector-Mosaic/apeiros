@@ -81,17 +81,17 @@ challenges, or truthfully revises them.
 
 ## Adaptive research and learning
 
-The coordinating executive may do useful work itself or select whatever
-root-brokered, depth-one worker portfolio serves the current mathematical
-frontier. Zero workers is valid; multiple sibling workers are valid. For a
-serious branch, one lead plus an alternative constructor and hostile checker is
-the ordinary functional pod, not a quota. Every worker is a leaf; it proposes
-follow-on roles to the root, and the Mission boundary independently contains
-any nested spawn/thread event. The root relays helper results to a delegated lead
-for synthesis before expanding that branch, or synthesizes them itself when it
-is the branch lead. The repository imposes no lifetime worker count, epoch count,
-Attempt count, token, elapsed-time, Context, objective, tool, output, or
-cumulative-compute stopping rule.
+The coordinating executive may do useful work itself or create whatever branch
+researcher portfolio serves the current mathematical frontier. Zero workers is
+valid; multiple branch researchers are valid. For a serious branch, one
+researcher plus an alternative constructor and hostile checker that it creates
+as leaf helpers is the ordinary functional pod, not a quota. The researcher may
+adapt that helper portfolio, receives helper results directly, and synthesizes
+them before returning its branch conclusion. A leaf helper cannot spawn, and
+the Mission boundary independently contains any depth-three spawn/thread event.
+The repository imposes no lifetime worker count, epoch count, Attempt count,
+token, elapsed-time, Context, objective, tool, output, or cumulative-compute
+stopping rule.
 
 Assignments are deliberately different research bets rather than fixed roles
 or a mandatory choreography. Workers may construct, transfer, compute,

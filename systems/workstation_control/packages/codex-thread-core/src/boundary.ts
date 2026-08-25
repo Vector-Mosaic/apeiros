@@ -178,6 +178,7 @@ export type GoalEpochNativeMaterialObservation = Readonly<{
   materialKind: 'assignment' | 'output'
   content: string
   rootThreadId: string
+  parentThreadId: string
   childThreadId: string
 }>
 
@@ -931,11 +932,12 @@ function goalCapabilityThreadConfig(
 // maximum removes the product's default six-thread ceiling without allocating
 // workers in advance. Provider and finite host capacity remain the real bounds.
 const CODEX_V1_THREAD_CAPACITY_TOML = '9223372036854775807'
+const GOAL_DELEGATION_MAX_DEPTH = 2
 
 function goalDelegationThreadConfig(): Record<string, boolean | number> {
   return {
     'features.multi_agent_v2.enabled': false,
-    'agents.max_depth': 1,
+    'agents.max_depth': GOAL_DELEGATION_MAX_DEPTH,
   }
 }
 
@@ -1070,7 +1072,7 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'orchestrator.skills.enabled=true',
     'tools.experimental_request_user_input.enabled=false',
     'features.multi_agent_v2.enabled=false',
-    'agents.max_depth=1',
+    'agents.max_depth=' + GOAL_DELEGATION_MAX_DEPTH,
     'agents.max_threads=' + CODEX_V1_THREAD_CAPACITY_TOML,
     'features.network_proxy.enabled=true',
     ...Object.entries(goalProcessFeatureConfig()).map(([name, enabled]) => 'features.' + name + '=' + enabled),
@@ -1313,10 +1315,17 @@ class JsonRpcResponseError extends Error {
   }
 }
 
-class NestedGoalDescendantError extends Error {
+class GoalDelegationDepthError extends Error {
   constructor() {
-    super('root-brokered Goal delegation rejected a nested descendant')
-    this.name = 'NestedGoalDescendantError'
+    super('Goal delegation rejected a descendant beyond maximum depth 2')
+    this.name = 'GoalDelegationDepthError'
+  }
+}
+
+class GoalDelegationParentError extends Error {
+  constructor() {
+    super('Goal delegation rejected cross-parent descendant traffic')
+    this.name = 'GoalDelegationParentError'
   }
 }
 
@@ -1555,7 +1564,7 @@ export class CodexAppServerBoundary
         message: error instanceof Error ? error.message : String(error),
       })
       this.triggerFatalContainment(
-        error instanceof NestedGoalDescendantError
+        error instanceof GoalDelegationDepthError
           ? 'mission_consistency_failure'
           : 'boundary_failure',
         error,
@@ -1666,8 +1675,8 @@ export class CodexAppServerBoundary
       return null
     }
     const depth = (parent.descendant?.depth ?? 0) + 1
-    if (depth > 1) {
-      throw new NestedGoalDescendantError()
+    if (depth > GOAL_DELEGATION_MAX_DEPTH) {
+      throw new GoalDelegationDepthError()
     }
     const descendant: DescendantRuntime = {
       threadId,
@@ -1758,6 +1767,7 @@ export class CodexAppServerBoundary
       materialKind: 'output',
       content: message.content,
       rootThreadId: runtime.threadId,
+      parentThreadId: author.parentThreadId,
       childThreadId: author.threadId,
     })
     return true
@@ -1836,6 +1846,7 @@ export class CodexAppServerBoundary
           materialKind: 'output',
           content,
           rootThreadId: binding.rootThreadId,
+          parentThreadId: binding.descendant.parentThreadId,
           childThreadId: binding.descendant.threadId,
         })
       }
@@ -1890,23 +1901,29 @@ export class CodexAppServerBoundary
     const receiverThreadIds = Array.isArray(item.receiverThreadIds)
       ? item.receiverThreadIds.filter((value: unknown): value is string => typeof value === 'string')
       : []
-    if (item.tool === 'spawnAgent' && binding.descendant) {
-      this.triggerFatalContainment(
-        'mission_consistency_failure',
-        new NestedGoalDescendantError(),
-      )
-      return
-    }
     if (!senderThreadId) {
       return
     }
     if (item.tool === 'spawnAgent') {
       const sender = this.findBinding(senderThreadId)
-      if (sender?.rootThreadId === binding.rootThreadId && sender.descendant) {
+      if (
+        (binding.descendant?.depth ?? 0) >= GOAL_DELEGATION_MAX_DEPTH ||
+        (
+          sender?.rootThreadId === binding.rootThreadId &&
+          (sender.descendant?.depth ?? 0) >= GOAL_DELEGATION_MAX_DEPTH
+        )
+      ) {
         this.triggerFatalContainment(
           'mission_consistency_failure',
-          new NestedGoalDescendantError(),
+          new GoalDelegationDepthError(),
         )
+        return
+      }
+      if (
+        !sender ||
+        sender.rootThreadId !== binding.rootThreadId ||
+        senderThreadId !== message?.params?.threadId
+      ) {
         return
       }
       if (receiverThreadIds.length !== 1 || typeof item.prompt !== 'string') {
@@ -1920,6 +1937,7 @@ export class CodexAppServerBoundary
         materialKind: 'assignment',
         content: item.prompt,
         rootThreadId: binding.rootThreadId,
+        parentThreadId: child.descendant.parentThreadId,
         childThreadId: receiverThreadIds[0],
       })
       return
@@ -1930,10 +1948,21 @@ export class CodexAppServerBoundary
         if (!child?.descendant || child.rootThreadId !== binding.rootThreadId) {
           continue
         }
+        if (
+          senderThreadId !== message?.params?.threadId ||
+          child.descendant.parentThreadId !== senderThreadId
+        ) {
+          this.triggerFatalContainment(
+            'mission_consistency_failure',
+            new GoalDelegationParentError(),
+          )
+          return
+        }
         await this.observeMaterial(binding.runtime, {
           materialKind: 'assignment',
           content: item.prompt,
           rootThreadId: binding.rootThreadId,
+          parentThreadId: child.descendant.parentThreadId,
           childThreadId,
         })
       }
@@ -1943,11 +1972,20 @@ export class CodexAppServerBoundary
       for (const childThreadId of receiverThreadIds) {
         const state = item.agentsStates[childThreadId]
         const child = this.findBinding(childThreadId)
+        if (!child?.descendant || child.rootThreadId !== binding.rootThreadId) {
+          continue
+        }
         if (
-          !child?.descendant ||
-          child.rootThreadId !== binding.rootThreadId ||
-          typeof state?.message !== 'string'
+          senderThreadId !== message?.params?.threadId ||
+          child.descendant.parentThreadId !== senderThreadId
         ) {
+          this.triggerFatalContainment(
+            'mission_consistency_failure',
+            new GoalDelegationParentError(),
+          )
+          return
+        }
+        if (typeof state?.message !== 'string') {
           continue
         }
         child.descendant.status =
@@ -1961,6 +1999,7 @@ export class CodexAppServerBoundary
           materialKind: 'output',
           content: state.message,
           rootThreadId: binding.rootThreadId,
+          parentThreadId: child.descendant.parentThreadId,
           childThreadId,
         })
       }

@@ -782,6 +782,7 @@ class ScriptedBoundary {
         materialKind: 'output',
         content: 'large native result whose owner capture is still running',
         rootThreadId: this.threadId,
+        parentThreadId: this.threadId,
         childThreadId: `${this.threadId}.child.cancelled`,
       }, { signal: controller.signal })
       controller.abort('core_fatal_fence')
@@ -929,6 +930,7 @@ class ScriptedBoundary {
         materialKind: 'assignment',
         content: `Investigate useful RH route ${index}`,
         rootThreadId: this.threadId,
+        parentThreadId: this.threadId,
         childThreadId,
       }, { signal: this.operationController.signal })
       await this.callbacks.onNativeMaterialObserved({
@@ -936,6 +938,7 @@ class ScriptedBoundary {
         materialKind: 'output',
         content: `Mathematically useful result ${index}`,
         rootThreadId: this.threadId,
+        parentThreadId: this.threadId,
         childThreadId,
       }, { signal: this.operationController.signal })
     }
@@ -1343,7 +1346,7 @@ async function cleanup(harness: Harness): Promise<void> {
   await fs.promises.rm(harness.root, { recursive: true, force: true })
 }
 
-test('productive epoch uses bounded functional pods and preserves useful worker material', async () => {
+test('productive epoch uses adaptive functional pods and preserves useful worker material', async () => {
   const harness = await createHarness([
     { kind: 'checkpoint', workerCount: 1, missionContinuation: 'continue' },
     { kind: 'semantic_stop' },
@@ -1369,6 +1372,7 @@ test('productive epoch uses bounded functional pods and preserves useful worker 
       'content',
       'materialKind',
       'observationId',
+      'parentThreadId',
       'rootThreadId',
     ])
     assert.deepEqual(
@@ -1425,22 +1429,27 @@ test('productive epoch uses bounded functional pods and preserves useful worker 
     const prompt = String(harness.boundaryFactory.requests[0]?.developerInstructions)
     assert.match(prompt, /noncanonical research epoch/)
     assert.doesNotMatch(prompt, /bounded epoch/)
-    assert.match(prompt, /root executive alone creates workers/)
-    assert.match(prompt, /one branch lead plus two other root-created sibling leaves/)
+    assert.match(prompt, /root executive creates branch researchers/)
+    assert.match(prompt, /branch researcher may create leaf helpers/)
+    assert.match(prompt, /receives their results directly/)
+    assert.match(prompt, /root does not relay helper traffic/)
+    assert.match(prompt, /one branch researcher plus two leaf helpers it creates/)
     assert.match(prompt, /alternative constructor and a hostile checker/)
     assert.match(prompt, /functional default, not a quota/)
     assert.match(prompt, /skip, reuse, or explicitly enlarge it whenever the mathematics warrants/)
-    assert.match(prompt, /A leaf cannot create descendants/)
-    assert.match(prompt, /return the mathematical reason to this root/)
-    assert.match(prompt, /send their exact relevant content back to the branch lead for a synthesis pass/)
-    assert.match(prompt, /if this root leads the branch directly, synthesize them here/)
+    assert.match(prompt, /A leaf helper cannot create descendants/)
+    assert.match(prompt, /branch researcher chooses its own helper roles/)
+    assert.match(prompt, /returns a synthesis rather than a transcript bundle/)
+    assert.match(prompt, /compare their synthesized conclusions against the Mission-wide Strategy/)
+    assert.match(prompt, /preserve useful composition hooks and exact conflicts across branches/)
     assert.match(prompt, /Honor the current Mission-owned purpose/)
     assert.match(prompt, /every Mission owner-console operation in this root executive/)
     assert.match(prompt, /Worker threads cannot access rh_mission/)
     assert.match(prompt, /complete nine-operation schema is already present/)
     assert.match(prompt, /preserve one shared mathematical question and its indispensable owner ground in Context/)
-    assert.match(prompt, /pinned V1 depth-one boundary makes every worker a leaf/)
-    assert.match(prompt, /readable assignment and attributable returned plaintext output/)
+    assert.match(prompt, /pinned V1 depth-two boundary permits executive to researcher to leaf-helper delegation/)
+    assert.match(prompt, /forbids a leaf helper from spawning/)
+    assert.match(prompt, /readable assignments and attributable returned plaintext output from both worker levels/)
     assert.match(prompt, /exact returned child thread id/)
     assert.match(prompt, /one intentional orient refresh can expose several capture descriptors/)
     assert.match(prompt, /one Evidence meaning may cover several captured worker outputs/)
@@ -1962,6 +1971,7 @@ test('late native material uses the retained historical direct epoch binding', a
         materialKind: 'output',
         content: 'Late but authentic mathematical material.',
         rootThreadId: 'thread.0',
+        parentThreadId: 'thread.0',
         childThreadId: 'thread.0.child.late',
       } as any,
       { signal: new AbortController().signal },

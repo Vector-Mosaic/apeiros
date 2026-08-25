@@ -1094,6 +1094,26 @@ class MissionInterface:
             cls._lossless_raw_artifact_transfer(artifact)
         ).decode("utf-8")
 
+    @staticmethod
+    def _native_capture_lineage(
+        record: Mapping[str, Any],
+    ) -> Mapping[str, str] | None:
+        """Project exact native parentage when the existing capture owns it."""
+
+        provenance = record.get("provenance")
+        if not isinstance(provenance, Mapping):
+            return None
+        parent_thread_id = provenance.get("parent_thread_id")
+        child_thread_id = provenance.get("child_thread_id")
+        if not isinstance(parent_thread_id, str) or not parent_thread_id:
+            return None
+        if not isinstance(child_thread_id, str) or not child_thread_id:
+            return None
+        return {
+            "parent_thread_id": parent_thread_id,
+            "child_thread_id": child_thread_id,
+        }
+
     def _direct_readable_item(self, value: Any) -> Mapping[str, Any] | None:
         kind, identity, revision = self._parse_retrieval_id(value)
         title = identity
@@ -1186,6 +1206,9 @@ class MissionInterface:
             if capture.mission_id != self._mission_id:
                 raise ValueError("raw Capture belongs to another Mission")
             document = capture.to_payload()
+            native_lineage = self._native_capture_lineage(document)
+            if native_lineage is not None:
+                document["native_lineage"] = native_lineage
             selected_revision = None
         else:
             return None
@@ -1554,12 +1577,16 @@ class MissionInterface:
             )
         for row in self._store.list_mission_raw_captures(self._mission_id):
             capture_id = str(row["record"]["capture_id"])
+            readable_capture = deep_thaw(row)
+            native_lineage = self._native_capture_lineage(row["record"])
+            if native_lineage is not None:
+                readable_capture["native_lineage"] = native_lineage
             items.append(
                 {
                     "id": self._record_id("capture", capture_id),
                     "kind": "capture",
                     "title": capture_id,
-                    "readable_content": _readable_content(row),
+                    "readable_content": _readable_content(readable_capture),
                     "completeness": "complete",
                 }
             )
@@ -3677,19 +3704,21 @@ class MissionInterface:
                             "pending_current": key in current_pending,
                         }
                     )
-                raw_captures.append(
-                    {
-                        "capture_id": capture_id,
-                        "capture_kind": str(record["capture_kind"]),
-                        "executive_epoch_id": record["executive_epoch_id"],
-                        "observation_id": str(record["observation_id"]),
-                        "assignment_id": str(record["assignment_id"]),
-                        "project_commit": origin_commit,
-                        "retrieval_handle": f"capture:{capture_id}",
-                        "late_classification": late_classification,
-                        "artifacts": projected_artifacts,
-                    }
-                )
+                capture_descriptor = {
+                    "capture_id": capture_id,
+                    "capture_kind": str(record["capture_kind"]),
+                    "executive_epoch_id": record["executive_epoch_id"],
+                    "observation_id": str(record["observation_id"]),
+                    "assignment_id": str(record["assignment_id"]),
+                    "project_commit": origin_commit,
+                    "retrieval_handle": f"capture:{capture_id}",
+                    "late_classification": late_classification,
+                    "artifacts": projected_artifacts,
+                }
+                native_lineage = self._native_capture_lineage(record)
+                if native_lineage is not None:
+                    capture_descriptor["native_lineage"] = native_lineage
+                raw_captures.append(capture_descriptor)
             if (
                 not checkpoint_pending.issubset(artifacts_at_cut)
                 or not current_pending.issubset(artifact_keys)
@@ -4021,6 +4050,7 @@ class MissionInterface:
             "materialKind",
             "content",
             "rootThreadId",
+            "parentThreadId",
             "childThreadId",
         }
         if not isinstance(observation, Mapping) or set(observation) != keys:
@@ -4041,6 +4071,9 @@ class MissionInterface:
             )
         observation_id = _require_text(observation["observationId"], "observationId")
         material_kind = _require_text(observation["materialKind"], "materialKind")
+        parent_thread_id = _require_text(
+            observation["parentThreadId"], "parentThreadId"
+        )
         child_thread_id = _require_text(
             observation["childThreadId"], "childThreadId"
         )
@@ -4059,6 +4092,7 @@ class MissionInterface:
                 "observation_id": observation_id,
                 "material_kind": material_kind,
                 "root_thread_id": root_thread_id,
+                "parent_thread_id": parent_thread_id,
                 "child_thread_id": child_thread_id,
             },
             artifacts=(

@@ -88,19 +88,18 @@ capacity, including zero. Diversity is semantic, not cosmetic. Bets should
 differ in the assumption attacked, representation used, source leverage,
 construction mechanism, falsifier, composition route, or independence purpose.
 
-The executive may work directly or delegate root-brokered native workers. Each
-worker is a depth-one leaf; the Mission boundary independently contains any
-nested spawn/thread event. For a serious branch, the ordinary functional pod
-is one lead plus two other root-created siblings: an alternative constructor
-and a hostile checker. This is not a quota; the executive may skip, reuse, or
-enlarge it when the mathematics warrants. Other useful roles include source
-auditor, analytic-legality reviewer, formalizer, computational explorer,
-counterexample hunter, synthesizer, or an unforeseen role. A leaf returns any
-proposed follow-on role to the root. The root relays helper results to a
-delegated lead for synthesis before expanding that branch, or synthesizes them
-itself when it directly leads the branch. Keep Mission schema discovery and every
-`rh_mission` owner operation in the root executive; workers do not receive that
-console.
+The executive may work directly or create branch researchers. For a serious
+branch, the ordinary functional pod is one researcher plus two leaf helpers it
+creates: an alternative constructor and a hostile checker. This is not a quota;
+the researcher may skip, reuse, or enlarge its helper portfolio when the
+mathematics warrants. Other useful helper roles include source auditor,
+analytic-legality reviewer, formalizer, computational explorer, counterexample
+hunter, synthesizer, or an unforeseen role. The researcher receives helper
+results directly, resolves conflicts among them, and returns a branch synthesis
+rather than a transcript bundle. A leaf helper cannot spawn; the Mission
+boundary independently contains any depth-three spawn/thread event. Keep
+Mission schema discovery and every `rh_mission` owner operation in the root
+executive; workers do not receive that console.
 
 For each delegated bet, supply enough Context to answer the exact question and
 state:

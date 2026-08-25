@@ -98,11 +98,13 @@ Mathematical Research owns:
 The Mission Host selects OpenAI `gpt-5.6-sol` with Codex reasoning effort
 `ultra` for every model-bearing executive and native descendant, with no model
 fallback. This is a launch contract, not a post-launch attestation product.
-Native delegation remains owned by the Goal-mode root executive. It brokers
-depth-one V1 sibling workers; leaves cannot spawn, and the Mission boundary
-independently contains any nested spawn/thread event. A lead plus alternative
-constructor and hostile checker is the ordinary serious-branch pod, but the
-root may skip, reuse, or enlarge it according to the mathematical frontier.
+Native delegation remains owned by the Goal-mode root executive. It creates
+depth-one branch researchers; each researcher may create and directly
+synthesize depth-two leaf helpers. A researcher plus an alternative constructor
+and hostile checker as its helpers is the ordinary serious-branch pod, but the
+researcher may skip, reuse, or enlarge that portfolio according to the
+mathematical frontier. Helpers cannot spawn, and the Mission boundary
+independently contains any depth-three spawn/thread event.
 The conditional formal-Attempt lane binds its deliberately selected execution
 contract without becoming a prerequisite for native multi-agent research.
 Deterministic controllers, recovery code, and numerical compute workers do not
@@ -1060,9 +1062,9 @@ The direct successor's current source route has:
 - separate Mission, Executive Epoch, Context, raw capture, Evidence, Candidate,
   Branch, Strategy, Continuation Checkpoint, and optional formal Session owners;
 - exactly nine semantic Mission operations;
-- adaptive root-brokered depth-one delegation with independent nested-event
-  containment, Context-owned relied-on questions and ground, and preservation
-  of readable assignments plus
+- adaptive executive-to-researcher-to-leaf-helper delegation with independent
+  depth-three containment, researcher-owned helper synthesis, Context-owned
+  relied-on questions and ground, and preservation of readable assignments plus
   attributable returned plaintext exposed by the pinned runtime;
 - direct owner-head orientation, retrieval, synthesis, Strategy, and
   checkpoint/reconstruction;

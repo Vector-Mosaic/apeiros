@@ -1010,6 +1010,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "materialKind": "output",
                 "content": "Exact late material remains uninterpreted custody.",
                 "rootThreadId": self.goal_thread_id,
+                "parentThreadId": self.goal_thread_id,
                 "childThreadId": "child-thread:recovery-late",
             },
             executive_epoch_id=predecessor_epoch,
@@ -1649,6 +1650,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "materialKind": "output",
             "content": "",
             "rootThreadId": self.goal_thread_id,
+            "parentThreadId": self.goal_thread_id,
             "childThreadId": "child-thread:late-empty-output",
         }
         with mock.patch.object(
@@ -1679,9 +1681,93 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "child-thread:late-empty-output",
         )
         self.assertEqual(
+            stored_capture["record"]["provenance"]["parent_thread_id"],
+            self.goal_thread_id,
+        )
+        self.assertEqual(
             stored_capture["artifacts"][0]["blob_sha256"],
             hashlib.sha256(b"").hexdigest(),
         )
+
+    def test_native_helper_lineage_survives_capture_retrieval_and_recovery(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        researcher_thread_id = "thread.researcher.lineage"
+        helper_thread_id = "thread.researcher.lineage.helper"
+
+        captured = self.interface.capture_native_material_observation(
+            {
+                "observationId": "observation.helper.lineage",
+                "materialKind": "output",
+                "content": "The helper isolates one unique obstruction.",
+                "rootThreadId": self.goal_thread_id,
+                "parentThreadId": researcher_thread_id,
+                "childThreadId": helper_thread_id,
+            },
+            executive_epoch_id=epoch_id,
+        )
+        capture_id = str(captured["material_id"]).partition(":")[2]
+        lineage = {
+            "parent_thread_id": researcher_thread_id,
+            "child_thread_id": helper_thread_id,
+        }
+        stored = self.store.read_raw_capture(capture_id)
+        self.assertEqual(
+            stored["record"]["provenance"]["parent_thread_id"],
+            researcher_thread_id,
+        )
+        self.assertEqual(
+            stored["record"]["provenance"]["child_thread_id"],
+            helper_thread_id,
+        )
+
+        searched = self._execute(
+            RETRIEVE,
+            {
+                "mode": "search",
+                "purpose": "Recover the helper output through its direct researcher.",
+                "query": researcher_thread_id,
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(searched["status"], "completed", searched)
+        capture_items = [
+            item
+            for item in searched["result"]["items"]
+            if item["id"] == f"capture:{capture_id}"
+        ]
+        self.assertEqual(len(capture_items), 1, capture_items)
+        self.assertEqual(
+            json.loads(capture_items[0]["readable_content"])["native_lineage"],
+            lineage,
+        )
+
+        exact = self._execute(
+            RETRIEVE,
+            {
+                "mode": "read",
+                "purpose": "Read the exact helper capture with its branch lineage.",
+                "ids": [f"capture:{capture_id}"],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(exact["status"], "completed", exact)
+        self.assertEqual(
+            json.loads(exact["result"]["items"][0]["readable_content"])[
+                "native_lineage"
+            ],
+            lineage,
+        )
+
+        reconstruction = self.interface.reconstruct()
+        descriptor = next(
+            item
+            for item in reconstruction["recovery_opening"]["raw_captures"]
+            if item["capture_id"] == capture_id
+        )
+        self.assertEqual(descriptor["native_lineage"], lineage)
 
     def test_native_results_resolve_by_child_id_into_grouped_causal_learning(
         self,
@@ -1721,6 +1807,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "materialKind": "output",
                         "content": content,
                         "rootThreadId": self.goal_thread_id,
+                        "parentThreadId": self.goal_thread_id,
                         "childThreadId": child_thread_id,
                     },
                     executive_epoch_id=epoch_id,

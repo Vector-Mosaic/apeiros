@@ -152,6 +152,7 @@ class DirectRecoveryStoreTests(unittest.TestCase):
                 "materialKind": "output",
                 "content": "Readable research output retained for recovery.",
                 "rootThreadId": goal_thread_id,
+                "parentThreadId": goal_thread_id,
                 "childThreadId": "child-thread:direct-recovery",
             },
             executive_epoch_id=epoch_id,

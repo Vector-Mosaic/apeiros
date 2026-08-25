@@ -128,10 +128,12 @@ Research may bind an authorized result only after verifying its result envelope
 and artifact identity. Raw captured material remains
 an untrusted, uninterpreted proposal until the executive assigns mathematical
 subject, scope, strength, limitations, non-inferences, and Mission significance.
-The executive has the exact question it authored. The pinned depth-one V1
-planner/handler and the Mission boundary's independent nested-thread rejection
-keep workers non-transitive; the boundary preserves the readable assignment and
-attributable returned plaintext response for each leaf worker.
+The captured assignment preserves the exact question authored by its direct
+parent. The pinned depth-two V1 planner/handler permits a branch researcher to
+create leaf helpers while denying those helpers another generation. The Mission boundary independently
+rejects any depth-three thread. It preserves readable assignments and
+attributable returned plaintext responses from both worker levels, including
+the direct researcher/helper parentage needed to recover branch ownership.
 owner-computed digests, encodings, handles, and routine custody detail remain
 available on demand rather than occupying ordinary creative attention. Hidden
 reasoning, internal chain of thought, routine tool logs, and indiscriminate
@@ -203,17 +205,17 @@ blindly, or inherit predecessor authority.
 ### Adaptive workforce and conditional Attempts
 
 Native Codex subagents are the default adaptive cognitive workforce. The root
-executive alone brokers non-transitive research pods and dynamically chooses
-exploration, construction, falsification, source-audit, computation,
-formalization, reconstruction, synthesis, and review assignments according to
-the mathematical frontier. A serious branch normally uses one lead plus two
-other root-created sibling leaves: an alternative constructor and a hostile
-checker. That is a productive default, not a quota; the executive may skip,
-reuse, or enlarge the pod when the mathematics warrants. Every worker is a
-depth-one leaf. It reports any proposed follow-on role to the root, which
-relays helper results to a delegated lead for synthesis before expanding that
-branch again. When the root leads a branch directly, it performs that synthesis
-itself.
+executive creates branch researchers and dynamically chooses exploration,
+construction, falsification, source-audit, computation, formalization,
+reconstruction, synthesis, and review branches according to the mathematical
+frontier. A serious branch normally uses one branch researcher with two leaf
+helpers it creates: an alternative constructor and a hostile checker. That is
+a productive default, not a quota; the researcher may skip, reuse, or enlarge
+its helper portfolio when the mathematics warrants. Each helper is a depth-two
+leaf and cannot spawn. The researcher receives its helpers' results directly,
+resolves their conflicts, and synthesizes the branch before returning it to the
+executive. The executive may run zero branches, work directly, or create
+strategically different branch researchers in parallel.
 Ordinary native delegation is executive-internal cognition, not automatically
 a persisted Research Session or recoverable Workstation Attempt. Purpose-shaped
 Context preserves the relied-on mathematical question and indispensable ground
@@ -1246,8 +1248,9 @@ executable:
    Mission-wide causal Strategy, checkpoints, and optional formal Sessions;
 2. `orient` derives an opportunity portfolio from the actual frontier rather
    than a fixed work queue;
-3. the executive chooses deliberately different root-brokered, depth-one
-   research pods without a lifetime worker-count ceiling;
+3. the executive chooses deliberately different branch researchers, each of
+   which may create and synthesize an adaptive leaf-helper portfolio, without a
+   lifetime worker-count ceiling;
 4. purpose-shaped Context preserves relied-on worker questions and ground;
    returned plaintext output and exact root material explicitly adopted from a
    labeled channel are captured through the same raw CAS owner before

@@ -246,10 +246,11 @@ formal Attempt, or operator checkpoint authorizes any of them.
 
 The fixed provider is `gpt-5.6-sol` with reasoning effort `ultra` and no model
 fallback. The repository supplies no research token budget or hidden stop rule.
-Native delegation uses root-brokered depth-one V1 workers. The root may create
-whatever sibling portfolio the mathematics needs over time; leaf workers cannot
-spawn, the Mission boundary independently contains any nested spawn/thread
-event, and there is no repository lifetime worker-count ceiling.
+Native delegation uses a depth-two V1 hierarchy. The root creates branch
+researchers; each researcher may create and directly synthesize whatever
+depth-two leaf-helper portfolio its branch needs. Leaf helpers cannot spawn, the
+Mission boundary independently contains any depth-three spawn/thread event, and
+there is no repository lifetime worker-count ceiling.
 
 [Private operational or separate-project material omitted.]
 
