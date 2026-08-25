@@ -26,6 +26,9 @@ from research_core.mission_evidence import (  # noqa: E402
     RawCaptureArtifactInput,
     commit_raw_capture,
     prepare_raw_capture,
+    read_evidence_meaning,
+    read_raw_capture,
+    read_raw_capture_artifact,
 )
 from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
@@ -2223,6 +2226,150 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertIsNotNone(stored)
         assert stored is not None
         self.assertEqual(stored["document"]["pending_capture_locators"], [])
+
+    def test_interpretation_explicitly_adopts_root_material_before_evidence(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        exact_content = (
+            "A source passage explicitly selected by the root executive for "
+            "mathematical interpretation."
+        )
+
+        interpreted = self._execute(
+            INTERPRET_MATERIAL,
+            {
+                "evidence_id": "evidence:root-adopted-source",
+                "capture_scopes": [
+                    {
+                        "adopted_root_material": {
+                            "channel": "web_search",
+                            "content": exact_content,
+                        },
+                        "exact_scope": "The complete adopted source passage.",
+                        "coverage": "complete_artifact",
+                    }
+                ],
+                "interpretation": (
+                    "The adopted passage states one source claim worth testing."
+                ),
+                "scope": "The exact adopted passage only.",
+                "strength": "source",
+                "limitations": ["The source claim has not yet been proved."],
+                "significance": "The claim can now be tested against the frontier.",
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(interpreted["status"], "completed", interpreted)
+
+        evidence = read_evidence_meaning(
+            self.store,
+            evidence_id="root-adopted-source",
+        )
+        self.assertEqual(len(evidence.sources), 1)
+        capture_id = evidence.sources[0].capture_id
+        capture = read_raw_capture(self.store, capture_id=capture_id)
+        self.assertEqual(capture.executive_epoch_id, epoch_id)
+        self.assertEqual(capture.assignment_id, self.goal_thread_id)
+        self.assertEqual(capture.capture_kind, "output")
+        self.assertEqual(
+            capture.provenance,
+            {
+                "bridge": "root_executive_interpret_material",
+                "root_thread_id": self.goal_thread_id,
+                "declared_channel": "web_search",
+            },
+        )
+        artifact = read_raw_capture_artifact(
+            self.store,
+            cas=self.cas,
+            mission_id="mission.1",
+            capture_id=capture_id,
+            artifact_ordinal=0,
+        )
+        self.assertEqual(artifact.content_bytes, exact_content.encode("utf-8"))
+        self.assertEqual(self.interface._pending_capture_locators(), ())
+
+    def test_adopted_root_capture_replays_after_evidence_commit_failure(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        semantic_input = {
+            "evidence_id": "evidence:root-adoption-retry",
+            "capture_scopes": [
+                {
+                    "adopted_root_material": {
+                        "channel": "shell",
+                        "content": "Exact deterministic computation output.",
+                    },
+                    "exact_scope": "The complete deterministic output.",
+                    "coverage": "complete_artifact",
+                }
+            ],
+            "interpretation": "The computation gives one bounded diagnostic.",
+            "scope": "The exact adopted shell output only.",
+            "strength": "numerical_diagnostic",
+            "limitations": ["This is not a proof of the general case."],
+            "significance": "The diagnostic changes the next finite test.",
+        }
+        with mock.patch(
+            "research_core.mission_interface.commit_evidence_meaning",
+            side_effect=ValueError("simulated Evidence commit rejection"),
+        ):
+            failed = self._execute(
+                INTERPRET_MATERIAL,
+                semantic_input,
+                executive_epoch_id=epoch_id,
+            )
+        self.assertEqual(failed["status"], "rejected", failed)
+        first_captures = self.store.list_mission_raw_captures("mission.1")
+        self.assertEqual(len(first_captures), 1)
+
+        retried = self._execute(
+            INTERPRET_MATERIAL,
+            semantic_input,
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(retried["status"], "completed", retried)
+        self.assertEqual(
+            self.store.list_mission_raw_captures("mission.1"),
+            first_captures,
+        )
+
+    def test_invalid_existing_scope_preflights_before_root_adoption(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        rejected = self._execute(
+            INTERPRET_MATERIAL,
+            {
+                "evidence_id": "evidence:mixed-preflight",
+                "capture_scopes": [
+                    {
+                        "adopted_root_material": {
+                            "channel": "web_search",
+                            "content": "This must not be captured yet.",
+                        },
+                        "exact_scope": "The complete root passage.",
+                        "coverage": "complete_artifact",
+                    },
+                    {
+                        "captured_material_id": "capture:missing-capture",
+                        "artifact_ordinal": 0,
+                        "exact_scope": "The absent capture.",
+                        "coverage": "complete_artifact",
+                    },
+                ],
+                "interpretation": "The invalid mixed request has no meaning.",
+                "scope": "No material.",
+                "strength": "heuristic",
+                "limitations": [],
+                "significance": "No state should change.",
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(rejected["status"], "rejected", rejected)
+        self.assertEqual(self.store.list_mission_raw_captures("mission.1"), ())
+        self.assertEqual(
+            self.store.list_mission_evidence_meaning_heads("mission.1"), ()
+        )
 
     def test_failed_before_checkpoint_is_terminal_from_bound(self) -> None:
         epoch_id = self._authorize()

@@ -185,14 +185,20 @@ invalidated, admitted, rejected, recombined, or used independently of a
 sibling. Distinct derivations may remain distinct without becoming votes or
 strength inflation.
 
-Exact native assignments and outputs are preserved once in an immutable raw
-capture lineage before mathematical judgment. A raw capture is untrusted,
-uninterpreted material with only mechanically established custody and
-provenance; it is not itself a global mathematical verdict. One capture may
-yield zero, one, or several Evidence Items, each referencing the same raw bytes
-without copying them. Corrections append within only the affected Evidence
-meaning lineage and stale only actual dependents; unaffected siblings and raw
-material survive.
+Purpose-shaped Context preserves the relied-on native assignment question and
+indispensable ground. Exact plaintext native collaboration exposed by the
+pinned runtime, including returned worker output, plus exact root material
+explicitly adopted for interpretation from a labeled channel such as
+`web_search` or `shell`, is preserved in an immutable raw-capture lineage before
+mathematical judgment. Provider-encrypted Multi-Agent V2 task content is not
+misrepresented as readable. Root adoption is selective and does not inventory
+every tool result.
+A raw capture is untrusted, uninterpreted material with only mechanically
+established custody and provenance; it is not itself a global mathematical
+verdict. One capture may yield zero, one, or several Evidence Items, each
+referencing the same raw bytes without copying them. Corrections append within
+only the affected Evidence meaning lineage and stale only actual dependents;
+unaffected siblings and raw material survive.
 
 Raw capture facts remain immutable and begin pending. An optional revisable
 capture-local annotation may say that an exact remaining scope was reviewed and

@@ -131,10 +131,13 @@ withheld, why, and when collision with shared context should occur.
 
 ## Capture before interpretation
 
-Readable assignments and outputs are preserved as raw capture before semantic
-cleanup or process teardown. Capture records factual provenance and bytes only.
-It does not assert correctness, completeness, independence, relevance, or
-mathematical strength.
+Before delegation, preserve the relied-on mathematical question and
+indispensable ground in Context. Exact plaintext native collaboration exposed
+by the pinned runtime, including returned worker output, is preserved as raw
+capture before semantic cleanup or process teardown. The provider-encrypted
+Multi-Agent V2 initial task body is not locally readable and must not be called
+captured. Capture records factual provenance and bytes only. It does not assert
+correctness, completeness, independence, relevance, or mathematical strength.
 
 Then use `interpret_material` to state exact scope, meaning, strength,
 limitations, and significance. Mixed output may yield multiple Evidence

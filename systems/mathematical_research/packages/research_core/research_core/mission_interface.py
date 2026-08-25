@@ -42,6 +42,7 @@ from .mission_evidence import (
     CaptureScope,
     InterpretedOwnerReference,
     RawCaptureArtifactInput,
+    RawCaptureRecord,
     commit_capture_scope_annotation,
     commit_evidence_meaning,
     commit_raw_capture,
@@ -2584,8 +2585,70 @@ class MissionInterface:
             },
         )
 
+    def _capture_adopted_root_material(
+        self,
+        *,
+        authority: DirectExecutiveEpochAuthority,
+        channel: str,
+        content: str,
+    ) -> RawCaptureRecord:
+        """Preserve exact root material explicitly selected for interpretation."""
+
+        authority.verify_integrity()
+        if authority.mission_id != self._mission_id:
+            raise StaleCommandError(
+                "root material authority belongs to another Mission"
+            )
+        normalized_channel = _require_text(channel, "adopted root material channel")
+        exact_content = _require_text(content, "adopted root material content")
+        observation_digest = hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "domain": "mathematical_research.root_material_observation.v1",
+                    "mission_id": self._mission_id,
+                    "executive_epoch_id": authority.executive_epoch_id,
+                    "root_thread_id": authority.goal_thread_id,
+                    "channel": normalized_channel,
+                    "content": exact_content,
+                }
+            )
+        ).hexdigest()
+        observation_id = f"root-adopted:{observation_digest}"
+        record = prepare_raw_capture(
+            self._store,
+            mission_id=self._mission_id,
+            executive_epoch_id=authority.executive_epoch_id,
+            capture_kind="output",
+            observation_id=observation_id,
+            assignment_id=authority.goal_thread_id,
+            provenance={
+                "bridge": "root_executive_interpret_material",
+                "root_thread_id": authority.goal_thread_id,
+                "declared_channel": normalized_channel,
+            },
+            artifacts=(
+                RawCaptureArtifactInput(
+                    role="root_adopted_material",
+                    logical_name=f"root-adopted-{observation_digest}.txt",
+                    content_bytes=exact_content.encode("utf-8"),
+                    media_type="text/plain",
+                    encoding="utf-8",
+                ),
+            ),
+        )
+        commit_raw_capture(
+            self._store,
+            cas=self._cas,
+            record=record,
+            lease=self._writer_lease(),
+            actor=_ACTOR,
+        )
+        return read_raw_capture(self._store, capture_id=record.capture_id)
+
     def _execute_semantic_interpretation(
-        self, parsed: Mapping[str, Any], authority: Any
+        self,
+        parsed: Mapping[str, Any],
+        authority: DirectExecutiveEpochAuthority,
     ) -> Mapping[str, Any]:
         semantic_input = parsed["input"]
         evidence_kind, evidence_id = self._parse_record_id(
@@ -2594,8 +2657,15 @@ class MissionInterface:
         if evidence_kind != "evidence":
             raise ValueError("evidence_id must identify an Evidence owner")
 
-        sources: list[CaptureScope] = []
+        # Preflight every existing reference and the Evidence head before any
+        # newly adopted root bytes enter immutable custody.  This keeps an
+        # invalid mixed request effect-free while retaining exact captures if
+        # the later Evidence commit itself fails.
+        preflighted_sources: list[CaptureScope | Mapping[str, Any]] = []
         for source_input in semantic_input["capture_scopes"]:
+            if "adopted_root_material" in source_input:
+                preflighted_sources.append(source_input)
+                continue
             capture_kind, capture_id = self._parse_record_id(
                 source_input["captured_material_id"]
             )
@@ -2609,7 +2679,7 @@ class MissionInterface:
             artifact_ordinal = int(source_input["artifact_ordinal"])
             if artifact_ordinal >= len(capture.artifacts):
                 raise ValueError("captured artifact ordinal is absent")
-            sources.append(
+            preflighted_sources.append(
                 CaptureScope(
                     capture_id=capture_id,
                     artifact_ordinal=artifact_ordinal,
@@ -2630,6 +2700,28 @@ class MissionInterface:
         else:
             expected_revision = prior.revision
             expected_digest = prior.payload_digest
+
+        sources: list[CaptureScope] = []
+        for source_input in preflighted_sources:
+            if isinstance(source_input, CaptureScope):
+                sources.append(source_input)
+                continue
+            adopted = source_input["adopted_root_material"]
+            capture = self._capture_adopted_root_material(
+                authority=authority,
+                channel=adopted["channel"],
+                content=adopted["content"],
+            )
+            sources.append(
+                CaptureScope(
+                    capture_id=capture.capture_id,
+                    artifact_ordinal=0,
+                    exact_scope={
+                        "description": source_input["exact_scope"],
+                        "coverage": source_input["coverage"].replace("_", " "),
+                    },
+                )
+            )
 
         non_inferences = (
             "Do not infer beyond the stated interpretation, strength, and limitations.",

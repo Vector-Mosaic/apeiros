@@ -89,10 +89,13 @@ tool, output, or cumulative-compute stopping rule.
 
 Assignments are deliberately different research bets rather than fixed roles
 or a mandatory choreography. Workers may construct, transfer, compute,
-formalize, falsify, challenge, repair, or recombine. Their readable assignments
-and outputs are captured before interpretation. Incidental nickname, task-path,
-notification order, lifecycle event, or model-attestation mismatches do not
-erase attributable mathematical material.
+formalize, falsify, challenge, repair, or recombine. Purpose-shaped Context
+preserves the relied-on question and ground. Plaintext native collaboration
+exposed by the pinned runtime, including returned output, is captured before
+interpretation; the provider-encrypted Multi-Agent V2 initial task body is not
+falsely called readable. Incidental nickname, task-path, notification order,
+lifecycle event, or model-attestation mismatches do not erase attributable
+mathematical material or become research-admission gates.
 
 Every interpretation preserves its exact scope, strength, limitations, and
 causal relevance. Failed branches retain exact failure causes, non-exclusions,
@@ -109,9 +112,18 @@ formed empty checkpoints are not mathematical progress.
 ## Raw capture, Evidence, and Candidate A1
 
 The Host first records readable child or formal output as a raw capture whose
-bytes are held by the Evidence CAS. Mathematical meaning is a later explicit
-Evidence revision. Capture does not infer correctness, applicability,
-importance, or proof status.
+bytes are held by the Evidence CAS. When the root executive explicitly relies
+on exact material it received through another channel, `interpret_material`
+may adopt that text with a factual nonempty channel label such as `web_search`
+or `shell`; the owner commits it through the same raw-capture/CAS path before
+the Evidence revision. This is selective adoption, not automatic collection of
+tool output, transcripts, hidden reasoning, or every observed result. Capture
+does not infer correctness, applicability, importance, or proof status.
+
+All existing capture references are checked before a mixed request adopts new
+root material. A failed raw/CAS commit creates no Evidence meaning. If raw
+custody succeeds and the later Evidence commit fails, the capture remains
+pending and an exact retry reuses it rather than duplicating it.
 
 Missing or corrupt bytes affect only the exact material and demonstrated
 dependents unless evidence establishes wider contamination. One rejected local

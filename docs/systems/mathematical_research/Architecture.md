@@ -111,16 +111,19 @@ synthesize mathematics, or choose semantic continuation.
 Workstation Control remains the subordinate owner of concrete Attempt effects,
 journaling, cancellation, retry mechanics, reconciliation, and recovery.
 Providers supply compute only. Neither the executive, its workers, nor either
-controller acquires canonical mathematical authority. Exact explicit native
-assignment and output material is preserved through the existing Mathematical
-Research raw-capture/CAS path before semantic classification or destructive
-cleanup. A deliberately selected formal Attempt remains in Workstation
+controller acquires canonical mathematical authority. Purpose-shaped Context
+preserves the relied-on native question and ground. Exact plaintext native
+collaboration exposed by the runtime, including returned output, is preserved
+through the existing Mathematical Research raw-capture/CAS path before semantic
+classification or destructive cleanup. A deliberately selected formal Attempt remains in Workstation
 Control's journal, effect, telemetry, and sealed-artifact custody; Mathematical
 Research may bind an authorized result only after verifying its result envelope
 and artifact identity. Raw captured material remains
 an untrusted, uninterpreted proposal until the executive assigns mathematical
 subject, scope, strength, limitations, non-inferences, and Mission significance.
-The executive receives exact assignments and responses in readable form;
+The executive has the exact question it authored and receives returned
+plaintext responses in readable form; the provider-encrypted Multi-Agent V2
+initial task transport is not represented as a readable local capture.
 owner-computed digests, encodings, handles, and routine custody detail remain
 available on demand rather than occupying ordinary creative attention. Hidden
 reasoning, internal chain of thought, routine tool logs, and indiscriminate
@@ -187,10 +190,13 @@ executive dynamically chooses exploration, construction, falsification,
 source-audit, computation, formalization, reconstruction, synthesis, and review
 assignments according to the mathematical frontier. Ordinary native delegation
 is executive-internal cognition, not automatically a persisted Research
-Session or recoverable Workstation Attempt. The controlled boundary preserves
-exact explicit assignments, outputs, and referenced artifacts before the
-executive interprets their material conclusions, sources, objections, and
-limitations into the Mission ledger at their actual strength.
+Session or recoverable Workstation Attempt. Purpose-shaped Context preserves
+the relied-on mathematical question and indispensable ground before delegation.
+The controlled boundary preserves exact plaintext collaboration exposed by the
+pinned runtime, including returned worker output, but does not misrepresent the
+provider-encrypted Multi-Agent V2 initial task body as locally readable. The
+executive interprets material conclusions, sources, objections, and limitations
+into the Mission ledger at their actual strength.
 
 Broad informed Context is the default for delegated cognition. Each worker
 receives the exact question, RH connection, definitions, hypotheses,
@@ -311,7 +317,9 @@ that interval into progress.
 
 ### Interpretation, residue, and synthesis
 
-Each exact assignment and output is captured once before semantic judgment.
+Each exact plaintext collaboration item exposed by the runtime is captured once
+before semantic judgment; Context already owns the relied-on assignment question
+and ground when the pinned Multi-Agent V2 initial task body remains encrypted.
 One capture may then yield zero, one, or several independently addressable
 Evidence meanings. Split meanings only when a consequence can be corrected,
 invalidated, admitted, rejected, recombined, or used by Strategy independently
@@ -1216,7 +1224,11 @@ executable:
    than a fixed work queue;
 3. the executive chooses deliberately different native research bets without a
    repository worker-count ceiling;
-4. readable assignments and outputs are captured before interpretation;
+4. purpose-shaped Context preserves relied-on worker questions and ground;
+   returned plaintext output and exact root material explicitly adopted from a
+   labeled channel are captured through the same raw CAS owner before
+   interpretation without misrepresenting encrypted task content or
+   exhaustively capturing tool traffic;
 5. interpretation preserves exact strength, failure scope, non-exclusions,
    residue, constraints, composition hooks, and revival conditions;
 6. `synthesize` combines results across successful and failed branches;

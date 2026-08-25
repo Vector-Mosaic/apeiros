@@ -114,7 +114,7 @@ _DEPENDENCY = _closed(
 _INDEPENDENCE = _closed(
     {"purpose": _TEXT, "temporarily_withheld": _TEXTS, "collision_condition": _TEXT}
 )
-_CAPTURE_SCOPE = _closed(
+_EXISTING_CAPTURE_SCOPE = _closed(
     {
         "captured_material_id": _TEXT,
         "artifact_ordinal": {"type": "integer", "minimum": 0},
@@ -122,6 +122,24 @@ _CAPTURE_SCOPE = _closed(
         "coverage": _enum("partial_artifact", "complete_artifact"),
     }
 )
+_ADOPTED_ROOT_CAPTURE_SCOPE = _closed(
+    {
+        "adopted_root_material": _closed(
+            {
+                "channel": _TEXT,
+                "content": _TEXT,
+            }
+        ),
+        "exact_scope": _TEXT,
+        "coverage": _enum("partial_artifact", "complete_artifact"),
+    }
+)
+_CAPTURE_SCOPE = {
+    "oneOf": [
+        _EXISTING_CAPTURE_SCOPE,
+        _ADOPTED_ROOT_CAPTURE_SCOPE,
+    ]
+}
 _CAPTURE_ANNOTATION_INPUT = _closed(
     {
         "judgment": {"const": "reviewed_no_current_semantic_delta"},

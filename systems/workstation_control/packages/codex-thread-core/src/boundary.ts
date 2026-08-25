@@ -289,10 +289,18 @@ type ValidatedBoundedGoalEpochRequest = {
 type DescendantRuntime = {
   threadId: string
   parentThreadId: string
+  agentPath: string | null
   depth: number
   activeTurnId: string | null
   status: GoalEpochDescendantStatus
 }
+
+type PendingNativeAgentMessage = Readonly<{
+  author: string
+  recipient: string
+  receiverThreadId: string
+  content: string
+}>
 
 type GoalRuntime = {
   threadId: string
@@ -313,6 +321,7 @@ type GoalRuntime = {
   resolveFirstTurn: (turnId: string) => void
   rejectFirstTurn: (error: Error) => void
   descendants: Map<string, DescendantRuntime>
+  pendingAgentMessages: PendingNativeAgentMessage[]
   materials: Map<string, GoalEpochNativeMaterialObservation>
   pendingMaterials: Map<string, Promise<void>>
 }
@@ -1067,17 +1076,14 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
   const writableRoot = path.resolve(workspaceRoot).replaceAll('\\', '/')
   const protectedRoot = policy.protectedRoot.replaceAll('\\', '/')
   const readOnlyRoots = policy.readOnlyRoots.map((root) => root.replaceAll('\\', '/'))
-  const workspaceRoots = [writableRoot, ...readOnlyRoots]
-    .map((root) => JSON.stringify(root) + ' = true')
-    .join(', ')
+  const workspaceRoots = JSON.stringify(writableRoot) + ' = true'
   const filesystem = [
     '":root" = "deny"',
     '":minimal" = "read"',
-    '":workspace_roots" = "read"',
+    '":workspace_roots" = { "." = "write" }',
     '":tmpdir" = "deny"',
     '":slash_tmp" = "deny"',
     ...readOnlyRoots.map((root) => JSON.stringify(root) + ' = "read"'),
-    JSON.stringify(writableRoot) + ' = "write"',
     JSON.stringify(path.posix.join(writableRoot, '.codex')) + ' = "deny"',
     JSON.stringify(path.posix.join(writableRoot, '.agents')) + ' = "deny"',
     JSON.stringify(protectedRoot) + ' = "deny"',
@@ -1695,6 +1701,7 @@ export class CodexAppServerBoundary
     const descendant: DescendantRuntime = {
       threadId,
       parentThreadId,
+      agentPath: null,
       depth: (parent.descendant?.depth ?? 0) + 1,
       activeTurnId: null,
       status: 'pending',
@@ -1739,8 +1746,149 @@ export class CodexAppServerBoundary
     return delivery
   }
 
+  private descendantByAgentPath(runtime: GoalRuntime, agentPath: string): DescendantRuntime | null {
+    for (const descendant of runtime.descendants.values()) {
+      if (descendant.agentPath === agentPath) {
+        return descendant
+      }
+    }
+    return null
+  }
+
+  private threadIdForAgentPath(runtime: GoalRuntime, agentPath: string): string | null {
+    if (agentPath === '/root') {
+      return runtime.threadId
+    }
+    return this.descendantByAgentPath(runtime, agentPath)?.threadId ?? null
+  }
+
+  private directParentAgentPath(agentPath: string): string | null {
+    const separator = agentPath.lastIndexOf('/')
+    return separator > 0 ? agentPath.slice(0, separator) : null
+  }
+
+  private async preserveNativeAgentMessage(
+    runtime: GoalRuntime,
+    message: PendingNativeAgentMessage,
+  ): Promise<boolean> {
+    const author = this.descendantByAgentPath(runtime, message.author)
+    const recipientThreadId = this.threadIdForAgentPath(runtime, message.recipient)
+    if (!author || !recipientThreadId) {
+      return false
+    }
+    if (
+      this.directParentAgentPath(message.author) !== message.recipient ||
+      message.receiverThreadId !== recipientThreadId ||
+      author.parentThreadId !== recipientThreadId
+    ) {
+      return true
+    }
+    await this.observeMaterial(runtime, {
+      materialKind: 'output',
+      content: message.content,
+      rootThreadId: runtime.threadId,
+      childThreadId: author.threadId,
+    })
+    return true
+  }
+
+  private async drainPendingNativeAgentMessages(runtime: GoalRuntime): Promise<void> {
+    while (runtime.pendingAgentMessages.length > 0) {
+      const message = runtime.pendingAgentMessages[0]!
+      if (!(await this.preserveNativeAgentMessage(runtime, message))) {
+        return
+      }
+      runtime.pendingAgentMessages.shift()
+    }
+  }
+
+  private async handleSubAgentActivityItem(message: any, binding: ThreadBinding): Promise<boolean> {
+    const item = message?.params?.item
+    const parentThreadId = message?.params?.threadId
+    if (
+      !item ||
+      item.type !== 'subAgentActivity' ||
+      typeof parentThreadId !== 'string' ||
+      typeof item.agentThreadId !== 'string' ||
+      typeof item.agentPath !== 'string' ||
+      !item.agentPath
+    ) {
+      return false
+    }
+    let child: ThreadBinding | null
+    if (item.kind === 'started') {
+      child = this.registerDescendant(item.agentThreadId, parentThreadId)
+    } else {
+      child = this.findBinding(item.agentThreadId)
+    }
+    if (!child?.descendant || child.rootThreadId !== binding.rootThreadId) {
+      return true
+    }
+    const parent = this.findBinding(child.descendant.parentThreadId)
+    const parentAgentPath = parent?.descendant === null
+      ? '/root'
+      : parent?.descendant?.agentPath ?? null
+    const pathOwner = this.descendantByAgentPath(binding.runtime, item.agentPath)
+    if (
+      !parentAgentPath ||
+      this.directParentAgentPath(item.agentPath) !== parentAgentPath ||
+      (pathOwner && pathOwner.threadId !== child.descendant.threadId) ||
+      (child.descendant.agentPath && child.descendant.agentPath !== item.agentPath)
+    ) {
+      return true
+    }
+    child.descendant.agentPath = item.agentPath
+    if (item.kind === 'interrupted') {
+      child.descendant.status = 'interrupted'
+      child.descendant.activeTurnId = null
+    }
+    await this.drainPendingNativeAgentMessages(binding.runtime)
+    return true
+  }
+
+  private async handleRawAgentMessage(message: any, binding: ThreadBinding): Promise<void> {
+    const item = message?.params?.item
+    if (
+      !item ||
+      item.type !== 'agent_message' ||
+      typeof item.author !== 'string' ||
+      !item.author ||
+      typeof item.recipient !== 'string' ||
+      !item.recipient ||
+      !Array.isArray(item.content) ||
+      item.content.length === 0 ||
+      item.content.some(
+        (part: any) => !part || part.type !== 'input_text' || typeof part.text !== 'string',
+      )
+    ) {
+      return
+    }
+    const envelope = item.content.map((part: { text: string }) => part.text).join('\n')
+    const completion = /^Message Type: FINAL_ANSWER\nTask name: ([^\n]+)\nSender: ([^\n]+)\nPayload:\n([\s\S]*)$/.exec(envelope)
+    if (
+      !completion ||
+      completion[1] !== item.recipient ||
+      completion[2] !== item.author ||
+      !completion[3]
+    ) {
+      return
+    }
+    const agentMessage = {
+      author: item.author,
+      recipient: item.recipient,
+      receiverThreadId: message.params.threadId,
+      content: completion[3],
+    }
+    if (!(await this.preserveNativeAgentMessage(binding.runtime, agentMessage))) {
+      binding.runtime.pendingAgentMessages.push(agentMessage)
+    }
+  }
+
   private async handleCollaborationItem(message: any, binding: ThreadBinding): Promise<void> {
     const item = message?.params?.item
+    if (await this.handleSubAgentActivityItem(message, binding)) {
+      return
+    }
     if (!item || item.type !== 'collabAgentToolCall') {
       return
     }
@@ -1914,6 +2062,15 @@ export class CodexAppServerBoundary
         return
       }
       await this.handleCollaborationItem(message, binding)
+      return
+    }
+    if (method === 'rawResponseItem/completed') {
+      const threadId = message?.params?.threadId
+      const binding = typeof threadId === 'string' ? this.findBinding(threadId) : null
+      if (!binding) {
+        return
+      }
+      await this.handleRawAgentMessage(message, binding)
       return
     }
     if (method === 'thread/status/changed' || method === 'thread/archived') {
@@ -2197,7 +2354,7 @@ export class CodexAppServerBoundary
         selectedCapabilityRoots,
         runtimeWorkspaceRoots: [request.workspaceRoot],
         permissions: request.permissionProfileId,
-        experimentalRawEvents: false,
+        experimentalRawEvents: true,
         ephemeral: false,
       })
     } catch (error) {
@@ -2257,6 +2414,7 @@ export class CodexAppServerBoundary
       resolveFirstTurn: firstTurn.resolve,
       rejectFirstTurn: firstTurn.reject,
       descendants: new Map(),
+      pendingAgentMessages: [],
       materials: new Map(),
       pendingMaterials: new Map(),
     }
@@ -2670,6 +2828,7 @@ export class CodexAppServerBoundary
       resolveFirstTurn: firstTurn.resolve,
       rejectFirstTurn: firstTurn.reject,
       descendants: new Map(),
+      pendingAgentMessages: [],
       materials: new Map(),
       pendingMaterials: new Map(),
     }

@@ -468,6 +468,18 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertIn("capture_scopes", properties)
         self.assertNotIn("captured_material_id", properties)
         self.assertNotIn("captured_material_ids", properties)
+        scope_variants = properties["capture_scopes"]["items"]["oneOf"]
+        self.assertEqual(len(scope_variants), 2)
+        self.assertIn(
+            "captured_material_id",
+            scope_variants[0]["properties"],
+        )
+        adopted_properties = scope_variants[1]["properties"]
+        self.assertIn("adopted_root_material", adopted_properties)
+        self.assertEqual(
+            adopted_properties["adopted_root_material"]["properties"]["channel"],
+            {"type": "string", "minLength": 1},
+        )
         annotation_properties = variants[1]["properties"]
         self.assertEqual(
             annotation_properties["judgment"]["const"],
@@ -489,9 +501,11 @@ class MissionOperationContractTests(unittest.TestCase):
                         "coverage": "complete_artifact",
                     },
                     {
-                        "captured_material_id": "capture:capture.second",
-                        "artifact_ordinal": 2,
-                        "exact_scope": "lines 8 through 13",
+                        "adopted_root_material": {
+                            "channel": "web_search",
+                            "content": "The exact source passage used by the root.",
+                        },
+                        "exact_scope": "the complete adopted source passage",
                         "coverage": "partial_artifact",
                     },
                 ],

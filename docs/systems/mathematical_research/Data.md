@@ -75,6 +75,13 @@ Artifact bytes are content-addressed. A digest deduplicates bytes only; it does
 not merge provenance, authorship, independence, interpretation, or Candidate
 genealogy.
 
+Explicitly adopted root material uses this same owner and CAS. Its raw-capture
+identity binds the Mission, Executive Epoch, bound root thread, declared
+nonempty channel label, and exact text. Evidence scope and interpretation do
+not alter that factual identity, so an exact retry after a later Evidence
+failure reuses the already committed capture. No exhaustive tool-output or
+transcript inventory is stored.
+
 Availability requires committed metadata, a complete closure, and verified
 readback. Missing, corrupt, deleted, or quarantined content remains represented
 but cannot be used as available Evidence. Repair or replacement creates new

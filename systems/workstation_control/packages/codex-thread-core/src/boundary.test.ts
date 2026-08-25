@@ -489,6 +489,49 @@ function waitItem(childThreadId: string, message: string): Record<string, unknow
   }
 }
 
+function subAgentActivity(
+  childThreadId: string,
+  agentPath: string,
+  parentThreadId = ROOT_THREAD_ID,
+): Record<string, unknown> {
+  return {
+    method: 'item/completed',
+    params: {
+      threadId: parentThreadId,
+      turnId: ROOT_TURN_ID,
+      item: {
+        type: 'subAgentActivity',
+        id: 'activity-' + childThreadId,
+        kind: 'started',
+        agentThreadId: childThreadId,
+        agentPath,
+      },
+    },
+  }
+}
+
+function rawAgentMessage(
+  author: string,
+  recipient: string,
+  content: readonly Record<string, unknown>[],
+  threadId = ROOT_THREAD_ID,
+): Record<string, unknown> {
+  return {
+    method: 'rawResponseItem/completed',
+    params: {
+      threadId,
+      turnId: ROOT_TURN_ID,
+      item: {
+        type: 'agent_message',
+        id: 'agent-message-' + author + '-' + recipient,
+        author,
+        recipient,
+        content,
+      },
+    },
+  }
+}
+
 function dynamicToolRequest(
   requestId: string,
   threadId: string,
@@ -529,7 +572,8 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /dangerously_allow_all_unix_sockets = false/)
   assert.match(joined, /domains = \{ "\*" = "allow" \}/)
   const protectedDeny = JSON.stringify(PROTECTED_ROOT.replaceAll('\\', '/')) + ' = "deny"'
-  const workspaceWrite = JSON.stringify(WORKSPACE.replaceAll('\\', '/')) + ' = "write"'
+  const workspaceRegistration = JSON.stringify(WORKSPACE.replaceAll('\\', '/')) + ' = true'
+  const readRootRegistration = JSON.stringify(READ_ROOT.replaceAll('\\', '/')) + ' = true'
   const workspaceParentRead =
     JSON.stringify(path.dirname(WORKSPACE).replaceAll('\\', '/')) + ' = "read"'
   const authorizedRead = JSON.stringify(READ_ROOT.replaceAll('\\', '/')) + ' = "read"'
@@ -538,13 +582,13 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   const workspaceSkillDeny =
     JSON.stringify(path.join(WORKSPACE, '.agents').replaceAll('\\', '/')) + ' = "deny"'
   assert.equal(joined.includes(protectedDeny), true)
+  assert.equal(joined.includes('workspace_roots = { ' + workspaceRegistration + ' }'), true)
+  assert.equal(joined.includes(readRootRegistration), false)
+  assert.match(joined, /":workspace_roots" = \{ "\." = "write" \}/)
   assert.equal(joined.includes(workspaceParentRead), false)
   assert.equal(joined.includes(authorizedRead), true)
-  assert.equal(joined.indexOf(protectedDeny) > joined.indexOf(workspaceWrite), true)
   assert.equal(joined.includes(workspaceConfigDeny), true)
-  assert.equal(joined.indexOf(workspaceConfigDeny) > joined.indexOf(workspaceWrite), true)
   assert.equal(joined.includes(workspaceSkillDeny), true)
-  assert.equal(joined.indexOf(workspaceSkillDeny) > joined.indexOf(workspaceWrite), true)
   assert.match(joined, /skills\.bundled\.enabled=false/)
   assert.match(joined, /features\.network_proxy\.enabled=true/)
   assert.match(joined, /shell_environment_policy\.inherit="none"/)
@@ -1595,6 +1639,257 @@ test('native assignments and completed outputs are preserved once as readable ma
       'A useful candidate lemma with a precise obstruction.',
     ],
   )
+})
+
+test('Multi-Agent V2 plaintext collaboration is preserved through raw response items', async () => {
+  const observed: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => {
+      observed.push(material)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const start = boundary.requests.find((entry) => entry.method === 'thread/start')
+  assert.equal(start?.params.experimentalRawEvents, true)
+
+  await boundary.deliver(subAgentActivity('child-v2', '/root/independent_audit'))
+  const output = rawAgentMessage(
+    '/root/independent_audit',
+    '/root',
+    [
+      {
+        type: 'input_text',
+        text: (
+          'Message Type: FINAL_ANSWER\n'
+          + 'Task name: /root\n'
+          + 'Sender: /root/independent_audit\n'
+          + 'Payload:'
+        ),
+      },
+      { type: 'input_text', text: 'Exact audit finding: the tested implication stops at N=10^6.' },
+    ],
+  )
+  await boundary.deliver(output)
+  await boundary.deliver(output)
+
+  assert.deepEqual(
+    observed.map((entry) => [entry.materialKind, entry.childThreadId, entry.content]),
+    [
+      [
+        'output',
+        'child-v2',
+        'Exact audit finding: the tested implication stops at N=10^6.',
+      ],
+    ],
+  )
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('Multi-Agent V2 output arriving before agent-path activity is preserved after mapping', async () => {
+  const observed: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => {
+      observed.push(material)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver({
+    method: 'thread/started',
+    params: { thread: { id: 'child-late-map', parentThreadId: ROOT_THREAD_ID } },
+  })
+  await boundary.deliver(
+    rawAgentMessage(
+      '/root/late_map',
+      '/root',
+      [{
+        type: 'input_text',
+        text: (
+          'Message Type: FINAL_ANSWER\n'
+          + 'Task name: /root\n'
+          + 'Sender: /root/late_map\n'
+          + 'Payload:\n'
+          + 'Readable output before path correlation.'
+        ),
+      }],
+    ),
+  )
+  assert.equal(observed.length, 0)
+
+  await boundary.deliver(subAgentActivity('child-late-map', '/root/late_map'))
+  assert.deepEqual(
+    observed.map((entry) => [entry.materialKind, entry.childThreadId, entry.content]),
+    [['output', 'child-late-map', 'Readable output before path correlation.']],
+  )
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('Multi-Agent V2 encrypted or partially encrypted messages are not misrepresented as readable', async () => {
+  const observed: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => {
+      observed.push(material)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(subAgentActivity('child-encrypted', '/root/encrypted_task'))
+  await boundary.deliver(
+    rawAgentMessage(
+      '/root',
+      '/root/encrypted_task',
+      [{ type: 'encrypted_content', encrypted_content: 'opaque-provider-payload' }],
+    ),
+  )
+  await boundary.deliver(
+    rawAgentMessage(
+      '/root/encrypted_task',
+      '/root',
+      [
+        {
+          type: 'input_text',
+          text: (
+            'Message Type: FINAL_ANSWER\n'
+            + 'Task name: /root\n'
+            + 'Sender: /root/encrypted_task\n'
+            + 'Payload:\n'
+            + 'incomplete plaintext prefix'
+          ),
+        },
+        { type: 'encrypted_content', encrypted_content: 'opaque-provider-payload' },
+      ],
+    ),
+  )
+  await boundary.deliver({
+    method: 'rawResponseItem/completed',
+    params: {
+      threadId: ROOT_THREAD_ID,
+      turnId: ROOT_TURN_ID,
+      item: {
+        type: 'message',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: 'ordinary root transcript' }],
+      },
+    },
+  })
+
+  assert.deepEqual(observed, [])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('Multi-Agent V2 nested output requires the exact direct parent and recipient thread', async () => {
+  const observed: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => {
+      observed.push(material)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(subAgentActivity('child-parent', '/root/parent'))
+  await boundary.deliver(
+    subAgentActivity('child-grandchild', '/root/parent/grandchild', 'child-parent'),
+  )
+  const envelope = (
+    'Message Type: FINAL_ANSWER\n'
+    + 'Task name: /root/parent\n'
+    + 'Sender: /root/parent/grandchild\n'
+    + 'Payload:\n'
+    + 'Nested worker found a reusable obstruction.'
+  )
+  await boundary.deliver(
+    rawAgentMessage(
+      '/root/parent/grandchild',
+      '/root/parent',
+      [{ type: 'input_text', text: envelope }],
+      'child-parent',
+    ),
+  )
+  await boundary.deliver(
+    rawAgentMessage(
+      '/root/parent/grandchild',
+      '/root',
+      [{
+        type: 'input_text',
+        text: envelope.replace('Task name: /root/parent', 'Task name: /root'),
+      }],
+    ),
+  )
+  await boundary.deliver(
+    rawAgentMessage(
+      '/root/parent/grandchild',
+      '/root/parent',
+      [{ type: 'input_text', text: envelope }],
+      ROOT_THREAD_ID,
+    ),
+  )
+
+  assert.deepEqual(
+    observed.map((entry) => [entry.childThreadId, entry.content]),
+    [['child-grandchild', 'Nested worker found a reusable obstruction.']],
+  )
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('Multi-Agent V2 malformed envelopes and lateral activity do not create custody or reparent children', async () => {
+  const observed: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => {
+      observed.push(material)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(subAgentActivity('child-target', '/root/target'))
+  await boundary.deliver(subAgentActivity('child-sibling', '/root/sibling'))
+  await boundary.deliver({
+    method: 'item/completed',
+    params: {
+      threadId: 'child-sibling',
+      turnId: ROOT_TURN_ID,
+      item: {
+        type: 'subAgentActivity',
+        id: 'lateral-interaction',
+        kind: 'interacted',
+        agentThreadId: 'child-target',
+        agentPath: '/root/target',
+      },
+    },
+  })
+  await boundary.deliver(
+    rawAgentMessage(
+      '/root/target',
+      '/root',
+      [{
+        type: 'input_text',
+        text: (
+          'Message Type: MESSAGE\n'
+          + 'Task name: /root\n'
+          + 'Sender: /root/target\n'
+          + 'Payload:\nnot a completed response'
+        ),
+      }],
+    ),
+  )
+  await boundary.deliver(
+    rawAgentMessage(
+      '/root/target',
+      '/root',
+      [{
+        type: 'input_text',
+        text: (
+          'Message Type: FINAL_ANSWER\n'
+          + 'Task name: /root\n'
+          + 'Sender: /root/someone_else\n'
+          + 'Payload:\nwrong sender'
+        ),
+      }],
+    ),
+  )
+
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+  assert.equal(
+    state.descendants.find((entry) => entry.threadId === 'child-target')?.parentThreadId,
+    ROOT_THREAD_ID,
+  )
+  assert.deepEqual(observed, [])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
 test('completion keeps available child output despite irrelevant thread projection failure', async () => {

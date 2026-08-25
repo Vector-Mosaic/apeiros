@@ -131,7 +131,16 @@ block use of the exact affected material.
 
 `interpret_material` either creates an Evidence meaning revision over explicit
 capture scopes or records `reviewed_no_current_semantic_delta` for one complete
-artifact. Evidence states interpretation, exact scope, strength, limitations,
+artifact. A scope may reference an existing raw capture or carry exact root
+material selected for adoption with a nonempty factual channel label and text.
+The owner commits adopted material to raw-capture/CAS custody before it creates
+the Evidence revision. The operation does not capture unselected tool output
+and does not add a semantic operation, receipt, quota, or completeness gate.
+
+Invalid existing capture references reject before new adoption. Raw-capture or
+CAS failure prevents Evidence creation. A capture committed before a later
+Evidence failure remains pending, and exact replay reuses its content-derived
+identity. Evidence states interpretation, exact scope, strength, limitations,
 and significance. It cannot silently upgrade numerical output to a theorem,
 unknown output to a result, or a failed search to a refutation.
 

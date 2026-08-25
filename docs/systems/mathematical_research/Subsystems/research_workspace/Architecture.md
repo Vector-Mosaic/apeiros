@@ -629,10 +629,12 @@ retrieval, paging, streaming, or staged reasoning without silent truncation.
 1. For a formal Attempt, verify the result envelope, Attempt identity, source,
    fences, termination fact, and sealed artifacts, then bind any authorized
    Mathematical Research capture without taking over Workstation custody. For
-   native cognition, the Host boundary hands the readable assignment and
-   returned material directly to the Mathematical Research capture path before
-   semantic classification.
-2. Preserve each exact assignment/output capture once in CAS. The executive may
+   native cognition, Context preserves the relied-on question and ground, and
+   the Host boundary hands exact plaintext collaboration exposed by the pinned
+   runtime, including returned material, directly to the Mathematical Research
+   capture path before semantic classification. Provider-encrypted initial task
+   content is not called readable.
+2. Preserve each exact plaintext native capture once in CAS. The executive may
    then derive zero, one, or several independently addressable Evidence
    meanings. Each meaning separates mathematical strength, semantic role,
    authority, parent-bet outcome, exact scope, dependencies, limitations,
@@ -1055,7 +1057,8 @@ worktree. Its current source route has:
 - separate Mission, Executive Epoch, Context, raw capture, Evidence, Candidate,
   Branch, Strategy, Continuation Checkpoint, and optional formal Session owners;
 - exactly nine semantic Mission operations;
-- adaptive native delegation and readable assignment/output preservation;
+- adaptive native delegation, Context-owned relied-on questions and ground,
+  and preservation of returned plaintext exposed by the pinned runtime;
 - direct owner-head orientation, retrieval, synthesis, Strategy, and
   checkpoint/reconstruction;
 - Candidate A1 preservation for purported complete RH proof/disproof material;
