@@ -64,6 +64,7 @@ from research_core.workspace_recovery import (  # noqa: E402
     _remove_windows_write_deny,
     _sqlite_integrity,
     _store_mode_binding_from_metadata,
+    _verify_installed_release_canonical_binding,
     _verify_recovery_snapshot_semantics,
     begin_recovery,
     create_bound_backup,
@@ -72,6 +73,7 @@ from research_core.workspace_recovery import (  # noqa: E402
     prepare_takeover,
     transition_recovery,
     verify_backup_set,
+    verify_live_canonical_binding,
 )
 from research_core.workspace_schema import IdentityKind, TypedWorkspaceId  # noqa: E402
 from research_core.workspace_store import WorkspaceStore  # noqa: E402
@@ -968,6 +970,61 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             [],
         )
         self.assertIn("validation_contract_sha256", legacy.to_payload())
+
+        installed_digest = _verify_installed_release_canonical_binding(
+            legacy,
+            REPO_ROOT,
+            exact_source_commit=source_commit,
+        )
+        self.assertEqual(
+            installed_digest,
+            digest(canonical_json_bytes(legacy.to_payload())),
+        )
+        with self.assertRaises(RecoveryError) as live_contract_mismatch:
+            verify_live_canonical_binding(legacy, REPO_ROOT)
+        self.assertEqual(live_contract_mismatch.exception.code, "canonical_binding_stale")
+        self.assertEqual(
+            str(live_contract_mismatch.exception),
+            "legacy validation-contract bytes changed",
+        )
+        with self.assertRaises(RecoveryError) as source_release_mismatch:
+            _verify_installed_release_canonical_binding(
+                legacy,
+                REPO_ROOT,
+                exact_source_commit="f" * 40,
+            )
+        self.assertEqual(source_release_mismatch.exception.code, "canonical_binding_stale")
+        source_bound_authority = deep_thaw(legacy.authority_vector)
+        source_bound_authority["source_commit"] = source_commit
+        source_bound_legacy = CanonicalBinding(
+            path=legacy.path,
+            sha256=legacy.sha256,
+            source_commit=source_commit,
+            authority_vector=source_bound_authority,
+            validation_contract_sha256=legacy.validation_contract_sha256,
+        )
+        with self.assertRaises(RecoveryError) as source_bound_contract_mismatch:
+            _verify_installed_release_canonical_binding(
+                source_bound_legacy,
+                REPO_ROOT,
+                exact_source_commit=source_commit,
+            )
+        self.assertEqual(
+            str(source_bound_contract_mismatch.exception),
+            "legacy validation-contract bytes changed",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            installed_root = Path(temporary).resolve()
+            canonical_path = installed_root / legacy.path
+            canonical_path.parent.mkdir(parents=True)
+            canonical_path.write_bytes(b"different canonical state")
+            with self.assertRaises(RecoveryError) as canonical_mismatch:
+                _verify_installed_release_canonical_binding(
+                    legacy,
+                    installed_root,
+                    exact_source_commit=source_commit,
+                )
+            self.assertEqual(canonical_mismatch.exception.code, "canonical_binding_stale")
 
         for malformed in (
             {**authority, "binding_version": 3},

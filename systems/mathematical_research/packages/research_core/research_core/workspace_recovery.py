@@ -1849,10 +1849,10 @@ def _canonical_binding_from_database(
         connection.close()
 
 
-def _verify_canonical_source_bytes(
+def _verify_canonical_state_bytes(
     binding: CanonicalBinding,
     repo_root: Path | str,
-) -> tuple[Path, str]:
+) -> Path:
     root = Path(repo_root).resolve()
     if binding.path != CANONICAL_STATE_REPO_PATH:
         raise RecoveryError(
@@ -1866,6 +1866,14 @@ def _verify_canonical_source_bytes(
     actual_sha256, _ = _sha256_file(canonical_path)
     if actual_sha256 != binding.sha256:
         raise RecoveryError("canonical_binding_stale", "canonical bytes changed")
+    return root
+
+
+def _verify_canonical_source_bytes(
+    binding: CanonicalBinding,
+    repo_root: Path | str,
+) -> tuple[Path, str]:
+    root = _verify_canonical_state_bytes(binding, repo_root)
     if binding.validation_contract_sha256 is not None:
         actual_contract = _legacy_validation_contract_digest(root)
         if actual_contract != binding.validation_contract_sha256:
@@ -1897,7 +1905,10 @@ def _verify_installed_release_canonical_binding(
     This is intentionally separate from :func:`verify_live_canonical_binding`.
     The ordinary repository path still requires a real Git HEAD; the closed
     ``.6`` owner bridge may use this byte verifier only after authenticating the
-    immutable installed-release directory and its exact release record.
+    immutable installed-release directory and its exact release record. A
+    legacy validation-contract digest with no authority-origin commit remains
+    historical Store provenance; it is preserved in ``binding`` rather than
+    rebound to a later runtime release.
     """
 
     if (
@@ -1909,8 +1920,18 @@ def _verify_installed_release_canonical_binding(
             "canonical_binding_stale",
             "installed release and canonical binding name different source commits",
         )
-    _root, binding_digest = _verify_canonical_source_bytes(binding, repo_root)
-    return binding_digest
+    root = _verify_canonical_state_bytes(binding, repo_root)
+    authority = binding.authority_payload()
+    if (
+        binding.validation_contract_sha256 is not None
+        and authority.get("source_commit") is not None
+        and _legacy_validation_contract_digest(root)
+        != binding.validation_contract_sha256
+    ):
+        raise RecoveryError(
+            "canonical_binding_stale", "legacy validation-contract bytes changed"
+        )
+    return _digest(canonical_json_bytes(binding.to_payload()))
 
 
 def _json_value(raw: Any, label: str) -> Any:
