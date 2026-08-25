@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import importlib
 import inspect
+import json
 import os
 import sqlite3
 import sys
@@ -19,10 +21,20 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 import research_core.dot6_successor_conversion as conversion_module  # noqa: E402
+from research_core.mission_frontier import StrategyRevision  # noqa: E402
+from research_core.mission_owner import successor_mission_contract  # noqa: E402
 
 
 SOURCE_RELEASE = "a" * 40
 TARGET_RELEASE = "b" * 40
+REPO_ROOT = Path(__file__).resolve().parents[5]
+REAL_DOT6_SEED_MISSION = json.loads(
+    (
+        REPO_ROOT
+        / "systems/mathematical_research/contracts/"
+        "rh_autonomous_mission_seed.v1.json"
+    ).read_text(encoding="utf-8")
+)["mission"]
 
 
 def _digest(label: str) -> str:
@@ -43,27 +55,17 @@ def _ref(kind: str, object_id: str, revision: int) -> conversion_module.OwnerRev
 
 
 def _mission_payload() -> dict[str, object]:
-    return {
-        "mission_id": conversion_module.DOT6_MISSION_ID,
-        "revision": 3,
-        "project_id": conversion_module.DOT6_PROJECT_ID,
-        "objective": "Resolve the Riemann Hypothesis under the accepted proof standard.",
-        "closeout_conditions": ["admitted proof", "admitted disproof"],
-        "coordination_mode": "bounded_autonomous_control",
-        "authority_source_ref": "authority.rh.6",
-        "filesystem_policy": {"protected_credentials": "denied"},
-        "network_policy": {"public_internet": "credential_isolated"},
-        "strategy_ids": [conversion_module.DOT6_OBSOLETE_STRATEGY_ID],
-    }
+    return copy.deepcopy(REAL_DOT6_SEED_MISSION)
 
 
 def _source(*, reverse: bool = False) -> conversion_module.SuccessorSourceState:
     mission_payload = _mission_payload()
+    mission_revision = int(mission_payload["revision"])
     refs = [
         conversion_module.OwnerRevisionRef(
             "mission",
             conversion_module.DOT6_MISSION_ID,
-            3,
+            mission_revision,
             _payload_digest(mission_payload),
         ),
         _ref("branch", conversion_module.DOT6_OBSOLETE_BRANCH_ID, 2),
@@ -114,7 +116,9 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             first.appended_revisions[0].payload["revision"] = 99
 
-    def test_derives_only_mission_delta_and_one_sparse_neutral_strategy(self) -> None:
+    def test_real_seed_gains_mission_contract_and_one_genuine_opening_strategy(
+        self,
+    ) -> None:
         source = _source()
         result = conversion_module.convert_dot6_successor(source, _target(source))
 
@@ -135,18 +139,82 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
             successor_mission["strategy_ids"],
             [conversion_module.DOT6_SUCCESSOR_STRATEGY_ID],
         )
+        expected_contract = conversion_module._thaw_json(successor_mission_contract())
+        self.assertEqual(source_mission["purpose"], expected_contract["purpose"])
+        self.assertEqual(
+            source_mission["execution_policy"],
+            expected_contract["execution_policy"],
+        )
+        self.assertEqual(successor_mission["purpose"], expected_contract["purpose"])
+        self.assertEqual(
+            successor_mission["execution_policy"],
+            expected_contract["execution_policy"],
+        )
         strategy = result.appended_revisions[1].to_payload()["payload"]
         self.assertEqual(
             strategy,
             {
-                "contract": conversion_module.DOT6_SUCCESSOR_STRATEGY_CONTRACT,
-                "kind": "mission_wide_strategy",
+                "schema_version": 1,
+                "kind": "mission_strategy",
+                "project_id": conversion_module.DOT6_PROJECT_ID,
                 "strategy_id": conversion_module.DOT6_SUCCESSOR_STRATEGY_ID,
                 "mission_id": conversion_module.DOT6_MISSION_ID,
-                "revision": 1,
-                "causal_decision": conversion_module.NEUTRAL_STRATEGY_DECISION,
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    conversion_module.NEUTRAL_STRATEGY_INTEGRATED_COMPARISON
+                ),
+                "causal_inputs": [],
+                "serious_opportunities": [],
+                "selected_bets": [
+                    {
+                        "bet": conversion_module.OPENING_SMOKE_SELECTED_BET,
+                        "discriminator": (
+                            conversion_module.OPENING_SMOKE_DISCRIMINATOR
+                        ),
+                        "owner_refs": [],
+                    }
+                ],
+                "attention_actions": [],
+                "context_treatment": [],
+                "creativity_treatment": [],
+                "reconsideration_conditions": [
+                    {
+                        "condition": conversion_module.OPENING_SMOKE_STOP_CONDITION,
+                        "owner_refs": [],
+                    }
+                ],
+                "reversal_conditions": [],
+                "revival_conditions": [],
+                "owner_refs": [],
             },
         )
+        normalized = StrategyRevision(strategy, _payload_digest(strategy))
+        self.assertEqual(
+            conversion_module.canonical_json_bytes(normalized.document),
+            conversion_module.canonical_json_bytes(strategy),
+        )
+        opening_text = conversion_module.canonical_json_bytes(strategy).decode(
+            "utf-8"
+        )
+        for required_meaning in (
+            "real public",
+            "deterministic computation",
+            "independent delegated check",
+            "interpret",
+            "synthesize",
+            "mission_continuation=pause",
+            "checkpoint",
+        ):
+            self.assertIn(required_meaning, opening_text)
+        for forbidden_ceiling in (
+            "token budget",
+            "time budget",
+            "epoch budget",
+            "worker budget",
+            "maximum workers",
+            "deadline",
+        ):
+            self.assertNotIn(forbidden_ceiling, opening_text)
         resulting = {item.identity for item in result.resulting_heads}
         self.assertNotIn(
             ("branch", conversion_module.DOT6_OBSOLETE_BRANCH_ID), resulting
@@ -292,7 +360,15 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
         )
         self.assertEqual(
             imports,
-            {"__future__", "dataclasses", "hashlib", "types", "typing", "json_support"},
+            {
+                "__future__",
+                "dataclasses",
+                "hashlib",
+                "types",
+                "typing",
+                "json_support",
+                "mission_owner",
+            },
         )
         for forbidden in (
             "sqlite3",

@@ -272,12 +272,7 @@ def verify_released_kernel_lease(
     if any(not isinstance(key, str) or not key for key in normalized_scope):
         raise ValueError("kernel lease scope keys must be non-empty strings")
     scope_sha256 = hashlib.sha256(canonical_json_bytes(normalized_scope)).hexdigest()
-    if (
-        not isinstance(expected_lease_id, str)
-        or not expected_lease_id.startswith("lease-")
-        or len(expected_lease_id) != 38
-        or any(character not in "0123456789abcdef" for character in expected_lease_id[6:])
-    ):
+    if not valid_kernel_lease_id(expected_lease_id):
         raise ValueError("expected kernel lease id is invalid")
 
     flags = os.O_RDONLY
@@ -349,8 +344,8 @@ def verify_released_kernel_lease(
                 path=path,
             )
         predecessor_id = metadata.get("predecessor_lease_id")
-        if predecessor_id is not None and (
-            not isinstance(predecessor_id, str) or not predecessor_id.startswith("lease-")
+        if predecessor_id is not None and not valid_kernel_lease_id(
+            predecessor_id
         ):
             raise KernelLeaseError(
                 "kernel_lease_released_metadata_invalid",
@@ -400,7 +395,7 @@ def _write_lock_metadata(descriptor: int, payload: Mapping[str, Any]) -> None:
     os.fsync(descriptor)
 
 
-def _valid_lease_id(value: object) -> bool:
+def valid_kernel_lease_id(value: object) -> bool:
     return (
         isinstance(value, str)
         and value.startswith("lease-")
@@ -426,12 +421,12 @@ def _exact_predecessor_scope_sha256(
         set(metadata) != expected_keys
         or metadata.get("format") != format_name
         or metadata.get("lifecycle") != "held"
-        or not _valid_lease_id(metadata.get("lease_id"))
+        or not valid_kernel_lease_id(metadata.get("lease_id"))
         or metadata.get("released_at") is not None
         or type(metadata.get("predecessor_abandoned")) is not bool
         or (
             metadata.get("predecessor_lease_id") is not None
-            and not _valid_lease_id(metadata.get("predecessor_lease_id"))
+            and not valid_kernel_lease_id(metadata.get("predecessor_lease_id"))
         )
         or any(metadata.get(key) != value for key, value in normalized_scope.items())
     ):
@@ -516,9 +511,9 @@ def acquire_kernel_lease(
             prior = loads_strict_json_bytes(prior_raw)
             if isinstance(prior, dict):
                 observed_prior_id = prior.get("lease_id")
-                prior_lease_id = (
+                observed_prior_lease_id = (
                     str(observed_prior_id)
-                    if _valid_lease_id(observed_prior_id)
+                    if valid_kernel_lease_id(observed_prior_id)
                     else None
                 )
                 prior_abandoned = prior.get("lifecycle") == "held"
@@ -529,6 +524,18 @@ def acquire_kernel_lease(
                     normalized_scope=normalized_scope,
                     scope_sha256=scope_sha256,
                 )
+                if (
+                    prior_abandoned
+                    and prior_scope_sha256 == scope_sha256
+                    and observed_prior_lease_id is not None
+                ):
+                    inherited_owner = prior.get("predecessor_lease_id")
+                    prior_lease_id = (
+                        str(inherited_owner)
+                        if prior.get("predecessor_abandoned") is True
+                        and valid_kernel_lease_id(inherited_owner)
+                        else observed_prior_lease_id
+                    )
         except Exception:
             prior_abandoned = prior_raw not in {b"", b"\0"}
 

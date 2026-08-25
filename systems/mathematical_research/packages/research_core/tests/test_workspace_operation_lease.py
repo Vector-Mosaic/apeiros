@@ -164,10 +164,7 @@ class WorkspaceOperationLeaseTests(unittest.TestCase):
                 scope={"project_id": "riemann_hypothesis"},
             ) as lease:
                 self.assertTrue(lease.prior_abandoned)
-                self.assertEqual(
-                    lease.predecessor_lease_id,
-                    predecessor_lease_id,
-                )
+                self.assertIsNone(lease.predecessor_lease_id)
                 self.assertIsNone(lease.predecessor_scope_sha256)
 
     def test_relative_missing_parent_and_symlink_paths_fail_closed(self) -> None:
