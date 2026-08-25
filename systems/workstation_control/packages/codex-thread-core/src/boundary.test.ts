@@ -126,33 +126,35 @@ async function waitUntil(predicate: () => boolean, description: string): Promise
   }
 }
 
-function createInitializeOnlyCodexCli(root: string, userAgent: string): string {
-  const serverPath = path.join(root, 'initialize-only-app-server.mjs')
+function createVersionCanaryCodexCli(root: string, userAgent: string): string {
+  const serverPath = path.join(root, 'version-canary-app-server.mjs')
   const source = [
     "import readline from 'node:readline'",
     `const userAgent = ${JSON.stringify(userAgent)}`,
     "const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })",
     "lines.on('line', (line) => {",
     '  const request = JSON.parse(line)',
-    "  if (request.method !== 'initialize') return",
+    "  if (request.method !== 'initialize' && request.method !== 'config/read') return",
     '  const response = {',
     '    jsonrpc: \'2.0\',',
     '    id: request.id,',
-    '    result: {',
-    '      userAgent,',
-    '      codexHome: process.cwd(),',
-    `      platformFamily: ${JSON.stringify(process.platform)},`,
-    `      platformOs: ${JSON.stringify(process.platform)},`,
-    '    },',
+    "    result: request.method === 'initialize'",
+    '      ? {',
+    '          userAgent,',
+    '          codexHome: process.cwd(),',
+    `          platformFamily: ${JSON.stringify(process.platform)},`,
+    `          platformOs: ${JSON.stringify(process.platform)},`,
+    '        }',
+    '      : { config: {} },',
     '  }',
-    "  process.stdout.write(JSON.stringify(response) + '\\n', () => process.exit(0))",
+    "  process.stdout.write(JSON.stringify(response) + '\\n')",
     '})',
     '',
   ].join('\n')
   fs.writeFileSync(serverPath, source)
 
   if (process.platform === 'win32') {
-    const launcherPath = path.join(root, 'initialize-only-codex.bat')
+    const launcherPath = path.join(root, 'version-canary-codex.bat')
     fs.writeFileSync(
       launcherPath,
       `@echo off\r\n"${process.execPath}" "${serverPath}" %*\r\n`,
@@ -160,7 +162,7 @@ function createInitializeOnlyCodexCli(root: string, userAgent: string): string {
     return launcherPath
   }
 
-  const launcherPath = path.join(root, 'initialize-only-codex')
+  const launcherPath = path.join(root, 'version-canary-codex')
   const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`
   fs.writeFileSync(
     launcherPath,
@@ -631,33 +633,67 @@ test('goalConfigArgs rejects a protected root that overlaps any readable or writ
 })
 
 test('boundary rejects the actual App Server when initialize reports a different version', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-version-boundary-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const workspaceRoot = path.join(root, 'workspace')
-  const readOnlyRoot = path.join(root, 'release')
-  const appServerCwd = path.join(root, 'runtime')
-  const protectedRoot = path.join(root, 'codex-home')
-  for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) {
-    fs.mkdirSync(directory)
+  for (const userAgent of [
+    'workstation-control-bridge/0.143.0 (test; x86_64) dumb (workstation-control-bridge; 0.0.0)',
+    'workstation-control-bridge/not-a-version (test; x86_64)',
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-version-boundary-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const workspaceRoot = path.join(root, 'workspace')
+    const readOnlyRoot = path.join(root, 'release')
+    const appServerCwd = path.join(root, 'runtime')
+    const protectedRoot = path.join(root, 'codex-home')
+    for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) {
+      fs.mkdirSync(directory)
+    }
+    const cliPath = createVersionCanaryCodexCli(root, userAgent)
+    const boundary = new CodexAppServerBoundary(cliPath, workspaceRoot, {
+      restartOnUnexpectedExit: false,
+      goalPolicy: {
+        ...GOAL_POLICY,
+        modelCatalogPath: path.join(readOnlyRoot, 'catalog.json'),
+        appServerCwd,
+        protectedRoot,
+        readOnlyRoots: [readOnlyRoot],
+      },
+    })
+    await assert.rejects(
+      () => boundary.start(),
+      /Codex App Server must be the pinned 0\.144\.1 runtime/,
+    )
   }
-  const cliPath = createInitializeOnlyCodexCli(
-    root,
-    'Codex Desktop/0.143.0 (test; x86_64) dumb (workstation-control-bridge; 0.0.0)',
-  )
-  const boundary = new CodexAppServerBoundary(cliPath, workspaceRoot, {
-    restartOnUnexpectedExit: false,
-    goalPolicy: {
-      ...GOAL_POLICY,
-      modelCatalogPath: path.join(readOnlyRoot, 'catalog.json'),
-      appServerCwd,
-      protectedRoot,
-      readOnlyRoots: [readOnlyRoot],
-    },
-  })
-  await assert.rejects(
-    () => boundary.start(),
-    /Codex App Server must be the pinned 0\.144\.1 runtime/,
-  )
+})
+
+test('boundary accepts the pinned version from CLI and Desktop App Server user agents', async (t) => {
+  for (const userAgent of [
+    'workstation-control-bridge/0.144.1 (test; x86_64) dumb (workstation-control-bridge; 0.0.0)',
+    'Codex Desktop/0.144.1 (test; x86_64) dumb (workstation-control-bridge; 0.0.0)',
+  ]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-version-boundary-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const workspaceRoot = path.join(root, 'workspace')
+    const readOnlyRoot = path.join(root, 'release')
+    const appServerCwd = path.join(root, 'runtime')
+    const protectedRoot = path.join(root, 'codex-home')
+    for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) {
+      fs.mkdirSync(directory)
+    }
+    const cliPath = createVersionCanaryCodexCli(root, userAgent)
+    const boundary = new CodexAppServerBoundary(cliPath, workspaceRoot, {
+      restartOnUnexpectedExit: false,
+      goalPolicy: {
+        ...GOAL_POLICY,
+        modelCatalogPath: path.join(readOnlyRoot, 'catalog.json'),
+        appServerCwd,
+        protectedRoot,
+        readOnlyRoots: [readOnlyRoot],
+      },
+    })
+
+    await boundary.start()
+    assert.equal(boundary.isReady(), true)
+    await boundary.stop()
+  }
 })
 
 test('start launches one bounded Goal with pinned root policy and simple state', async () => {

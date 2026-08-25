@@ -1163,9 +1163,10 @@ function codexCliInvocation(cliPath: string): CodexCliInvocation {
 
 function assertInitializedCodexVersion(response: any, expectedVersion: string): void {
   const userAgent = extractResult(response)?.userAgent
+  // Codex 0.144.1 derives this leading originator from the client surface, not the server build.
   const version =
     typeof userAgent === 'string'
-      ? /^Codex Desktop\/(\S+)(?:\s|$)/.exec(userAgent)?.[1]
+      ? /^[^/\r\n]+\/(\d+\.\d+\.\d+)(?:\s|$)/.exec(userAgent)?.[1]
       : undefined
   if (version !== expectedVersion) {
     throw new Error(`Codex App Server must be the pinned ${expectedVersion} runtime`)
