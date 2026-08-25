@@ -40,10 +40,14 @@ OPENING_SMOKE_DISCRIMINATOR = (
     "or leaves the frontier unchanged."
 )
 OPENING_SMOKE_STOP_CONDITION = (
-    "After the opening investigation is interpreted and synthesized, or after a "
-    "truthful finding that it cannot be completed, record the current Strategy with "
-    "mission_continuation=pause and then checkpoint. This is the semantic end of the "
-    "opening smoke, not a token, time, epoch, worker, or activity quota."
+    "After the selected source, computation, and independent check have produced "
+    "inspectable material and their exact decision consequences and limitations have "
+    "been interpreted and synthesized, record the current Strategy with "
+    "mission_continuation=pause and then checkpoint. If a concrete mathematical or "
+    "capability fact makes one selected input genuinely unavailable, truthfully revise "
+    "Strategy from that fact before pause/checkpoint. Elapsed time, a collaboration "
+    "wait timeout, a currently unfinished worker, provider-usage telemetry, worker "
+    "count, or a desire to finish the epoch is not such a fact."
 )
 
 _OWNER_KINDS = frozenset(

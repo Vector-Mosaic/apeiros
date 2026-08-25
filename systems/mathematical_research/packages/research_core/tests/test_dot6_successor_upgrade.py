@@ -1214,6 +1214,14 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                     }
                 ],
             )
+            persisted_stop_condition = successor_payload["reconsideration_conditions"][0][
+                "condition"
+            ]
+            self.assertIn("collaboration wait timeout", persisted_stop_condition)
+            self.assertIn("currently unfinished worker", persisted_stop_condition)
+            self.assertIn("not such a fact", persisted_stop_condition)
+            self.assertNotIn("opening smoke", persisted_stop_condition)
+            self.assertNotIn("cannot be completed", persisted_stop_condition)
             self.assertEqual(
                 tuple(
                     connection.execute(

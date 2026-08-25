@@ -78,6 +78,8 @@ function isRecordForTest(value: unknown): value is Record<string, unknown> {
 
 const MISSION_OBJECTIVE =
   'Advance the Riemann Hypothesis frontier through the highest-value mathematically credible work available: select the next question, delegate adaptively when independent work helps, preserve and interpret useful results, revise Strategy from what was learned, and commit a concise truthful Continuation Checkpoint.'
+const LEGACY_SMOKE_SHORTCUT =
+  'After the opening investigation is interpreted and synthesized, or after a truthful finding that it cannot be completed, pause and checkpoint.'
 const MISSION_PURPOSE: JsonObject = {
   objective: MISSION_OBJECTIVE,
   proof_standard: 'Only an independently reconstructable proof or disproof can establish RH.',
@@ -385,7 +387,28 @@ class FakeOwnerBridge implements MissionOwnerBridge {
           reconsideration: [],
           reversal: [],
         },
-        opportunity_portfolio: null,
+        opportunity_portfolio: this.strategyAvailable
+          ? {
+              strategy_ref: structuredClone(this.strategyReference),
+              mission_continuation: this.missionContinuation,
+              integrated_comparison: 'Current test Strategy comparison.',
+              causal_inputs: [],
+              serious_opportunities: [],
+              selected_bets: [],
+              attention_actions: [],
+              context_treatment: [],
+              creativity_treatment: [],
+              reconsideration_conditions: [
+                { condition: LEGACY_SMOKE_SHORTCUT, owner_refs: [] },
+              ],
+              reversal_conditions: [],
+              revival_conditions: [],
+              branch_revival_hooks: [],
+              synthesis_hooks: [],
+              historical_hooks: [],
+              unincorporated_owner_refs: [],
+            }
+          : null,
         raw_captures: [],
         post_cut_transitions: [],
       },
@@ -1463,6 +1486,11 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /Every call executes immediately/)
     assert.match(prompt, /never call an operation to probe/)
     assert.match(prompt, /selected bets, discriminators, and reconsideration conditions as active research direction/)
+    assert.match(prompt, /collaboration wait timeout is only a polling wakeup/i)
+    assert.match(prompt, /currently unfinished work/)
+    assert.match(prompt, /is not a Strategy reconsideration fact/)
+    assert.match(prompt, /only when a concrete mathematical or Strategy reason changes its value/)
+    assert.match(prompt, /provider-usage suspension/)
     assert.match(prompt, /Checkpoint is a terminal handoff/)
     assert.match(prompt, /never a probe or a substitute for research or owner writes/)
     assert.match(prompt, /continue in the same Goal and correct/)
@@ -1519,6 +1547,10 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     const openingMarker = 'Current owner recovery opening:\n'
     const openingOffset = successorInstructions.indexOf(openingMarker)
     assert.notEqual(openingOffset, -1)
+    const waitGuardOffset = successorInstructions.search(
+      /collaboration wait timeout is only a polling wakeup/i,
+    )
+    assert.ok(waitGuardOffset >= 0 && waitGuardOffset < openingOffset)
     const injected = JSON.parse(
       successorInstructions.slice(openingOffset + openingMarker.length),
     ) as Record<string, unknown>
@@ -1546,6 +1578,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.deepEqual(missionDelta.summary.purpose, MISSION_PURPOSE)
     assert.deepEqual(missionDelta.summary.execution_policy, MISSION_EXECUTION_POLICY)
     const injectedJson = JSON.stringify(injected)
+    assert.match(injectedJson, /cannot be completed/)
     assert.doesNotMatch(
       injectedJson,
       /owner_panorama|current_mission|current_strategy|latest_checkpoint|latest_executive_epoch|canonical_effect|"events"|receipt|score|quota|transcript|readable_content/i,

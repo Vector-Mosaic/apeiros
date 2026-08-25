@@ -101,6 +101,13 @@ boundary independently contains any depth-three spawn/thread event. Keep
 Mission schema discovery and every `rh_mission` owner operation in the root
 executive; workers do not receive that console.
 
+A collaboration-wait expiry is a polling wakeup, not a deadline. Unfinished
+descendants continue unless a concrete mathematical or Strategy reason makes
+their work duplicate, irrelevant, invalid, or superseded. Elapsed time, worker
+activity, provider-usage telemetry, or the desire to finish an epoch is not
+such a reason; provider suspension and explicit operator stop remain external
+lifecycle handling rather than mathematical evidence.
+
 For each delegated bet, supply enough Context to answer the exact question and
 state:
 

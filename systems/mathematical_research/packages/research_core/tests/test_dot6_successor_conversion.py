@@ -204,8 +204,16 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
             "synthesize",
             "mission_continuation=pause",
             "checkpoint",
+            "collaboration wait timeout",
+            "currently unfinished worker",
+            "not such a fact",
         ):
             self.assertIn(required_meaning, opening_text)
+        for ambiguous_shortcut in (
+            "opening smoke",
+            "cannot be completed",
+        ):
+            self.assertNotIn(ambiguous_shortcut, opening_text)
         for forbidden_ceiling in (
             "token budget",
             "time budget",
