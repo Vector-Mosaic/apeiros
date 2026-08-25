@@ -8,7 +8,6 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
-from .mission_owner import successor_mission_contract
 
 
 CONVERSION_CONTRACT = "mathematical_research.dot6_successor_conversion.v1"
@@ -19,31 +18,10 @@ DOT6_PROJECT_ID = "project.riemann_hypothesis"
 DOT6_OBSOLETE_BRANCH_ID = "branch.rh.primary.6"
 DOT6_OBSOLETE_STRATEGY_ID = "strategy.rh.primary.6"
 DOT6_SUCCESSOR_STRATEGY_ID = "strategy.rh.mission-wide.6"
-NEUTRAL_STRATEGY_INTEGRATED_COMPARISON = (
-    "Run one genuine source-grounded opening investigation of a current unresolved "
-    "RH frontier question. Use a real public mathematical source, a useful "
-    "deterministic computation, and an independent delegated check as distinct "
-    "inputs; interpret and synthesize only the exact decision consequences and "
-    "limitations they support."
-)
-OPENING_SMOKE_SELECTED_BET = (
-    "Investigate one current unresolved RH frontier question through a real public "
-    "source lookup, a deterministic computation that can materially change the "
-    "assessment, and an independent delegated check of the source applicability, "
-    "calculation, or inference. Preserve the actual material, interpret it without "
-    "inventing Evidence, and synthesize the joint consequence for the frontier."
-)
-OPENING_SMOKE_DISCRIMINATOR = (
-    "The source, computation, and independent check have each produced inspectable "
-    "material whose exact scope and limitations are interpreted together into a "
-    "truthful next mathematical decision, whether the result advances, redirects, "
-    "or leaves the frontier unchanged."
-)
-OPENING_SMOKE_STOP_CONDITION = (
-    "After the opening investigation is interpreted and synthesized, or after a "
-    "truthful finding that it cannot be completed, record the current Strategy with "
-    "mission_continuation=pause and then checkpoint. This is the semantic end of the "
-    "opening smoke, not a token, time, epoch, worker, or activity quota."
+DOT6_SUCCESSOR_STRATEGY_CONTRACT = "mission_wide_strategy.v1"
+NEUTRAL_STRATEGY_DECISION = (
+    "retrieve_and_independently_audit_authoritative_frontier_bodies_"
+    "before_selecting_a_mathematical_bet"
 )
 
 _OWNER_KINDS = frozenset(
@@ -422,40 +400,16 @@ def convert_dot6_successor(
     mission_payload = _thaw_json(source.mission_payload)
     mission_payload["revision"] = mission_head.revision + 1
     mission_payload["strategy_ids"] = [DOT6_SUCCESSOR_STRATEGY_ID]
-    mission_payload.update(_thaw_json(successor_mission_contract()))
     mission_payload = _freeze_json(mission_payload, "successor.mission_payload")
-    strategy_document = {
-        "schema_version": 1,
-        "kind": "mission_strategy",
-        "project_id": DOT6_PROJECT_ID,
-        "mission_id": DOT6_MISSION_ID,
-        "strategy_id": DOT6_SUCCESSOR_STRATEGY_ID,
-        "mission_continuation": "continue",
-        "integrated_comparison": NEUTRAL_STRATEGY_INTEGRATED_COMPARISON,
-        "causal_inputs": [],
-        "serious_opportunities": [],
-        "selected_bets": [
-            {
-                "bet": OPENING_SMOKE_SELECTED_BET,
-                "discriminator": OPENING_SMOKE_DISCRIMINATOR,
-                "owner_refs": [],
-            }
-        ],
-        "attention_actions": [],
-        "context_treatment": [],
-        "creativity_treatment": [],
-        "reconsideration_conditions": [
-            {
-                "condition": OPENING_SMOKE_STOP_CONDITION,
-                "owner_refs": [],
-            }
-        ],
-        "reversal_conditions": [],
-        "revival_conditions": [],
-        "owner_refs": [],
-    }
     strategy_payload = _freeze_json(
-        strategy_document,
+        {
+            "contract": DOT6_SUCCESSOR_STRATEGY_CONTRACT,
+            "kind": "mission_wide_strategy",
+            "strategy_id": DOT6_SUCCESSOR_STRATEGY_ID,
+            "mission_id": DOT6_MISSION_ID,
+            "revision": 1,
+            "causal_decision": NEUTRAL_STRATEGY_DECISION,
+        },
         "successor.strategy_payload",
     )
     appended = (
@@ -527,12 +481,10 @@ __all__ = [
     "DOT6_OBSOLETE_STRATEGY_ID",
     "DOT6_PROJECT_ID",
     "DOT6_SOURCE_CONTRACT",
+    "DOT6_SUCCESSOR_STRATEGY_CONTRACT",
     "DOT6_SUCCESSOR_STRATEGY_ID",
     "DOT6_TARGET_CONTRACT",
-    "NEUTRAL_STRATEGY_INTEGRATED_COMPARISON",
-    "OPENING_SMOKE_DISCRIMINATOR",
-    "OPENING_SMOKE_SELECTED_BET",
-    "OPENING_SMOKE_STOP_CONDITION",
+    "NEUTRAL_STRATEGY_DECISION",
     "OwnerRevisionRef",
     "SuccessorConversionError",
     "SuccessorConversionResult",
