@@ -836,6 +836,7 @@ function goalProcessFeatureConfig(): Record<string, boolean> {
     in_app_browser: false,
     multi_agent: true,
     plugin_sharing: false,
+    plugins: false,
     remote_plugin: false,
     remote_models: false,
     rollout_budget: false,

@@ -574,7 +574,7 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.doesNotMatch(joined, /features\.enable_mcp_apps=/)
   assert.match(joined, /features\.in_app_browser=false/)
   assert.match(joined, /features\.plugin_sharing=false/)
-  assert.doesNotMatch(joined, /features\.plugins=/)
+  assert.match(joined, /features\.plugins=false/)
   assert.match(joined, /features\.remote_plugin=false/)
   assert.match(joined, /features\.remote_models=false/)
   assert.match(joined, /features\.rollout_budget=false/)
