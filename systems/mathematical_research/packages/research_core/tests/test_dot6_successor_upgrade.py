@@ -33,7 +33,11 @@ from research_core.evidence_store import BlobRecord, cas_relative_path  # noqa: 
 from research_core.mission_interface import MissionInterface  # noqa: E402
 from research_core.mission_frontier import StrategyRevision  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
-from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.workspace_paths import (  # noqa: E402
+    WorkspacePaths,
+    attest_current_principal,
+    stable_principal_owner_binding,
+)
 from research_core.workspace_recovery import BackupSet  # noqa: E402
 from research_core.workspace_schema import (  # noqa: E402
     LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
@@ -1280,6 +1284,57 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             )
         finally:
             backup_connection.close()
+
+    def test_first_explicit_epoch_authorization_reactivates_upgraded_workspace(
+        self,
+    ) -> None:
+        upgrade = self._upgrade()
+        interface = MissionInterface.open(
+            self.paths.root,
+            DOT6_PROJECT_ID,
+            DOT6_MISSION_ID,
+        )
+        before = interface._store.read_metadata()
+        self.assertEqual(before["lifecycle"], "quiesced")
+        self.assertIsNone(before["current_writer_epoch"])
+        self.assertEqual(
+            int(before["current_project_commit"]),
+            upgrade.project_commit,
+        )
+
+        authorized = interface.authorize_executive_epoch_from_owner({})
+
+        self.assertEqual(authorized["state"], "authorized")
+        after = interface._store.read_metadata()
+        self.assertEqual(after["lifecycle"], "active")
+        self.assertIsNotNone(after["current_writer_epoch"])
+        self.assertEqual(
+            int(after["current_project_commit"]),
+            upgrade.project_commit + 1,
+        )
+        with interface._store.snapshot_connection() as connection:
+            writer = connection.execute(
+                "SELECT owner, lifecycle, creation_basis FROM writer_epoch WHERE epoch = ?",
+                (int(after["current_writer_epoch"]),),
+            ).fetchone()
+        self.assertEqual(
+            writer["owner"],
+            stable_principal_owner_binding(attest_current_principal()),
+        )
+        self.assertEqual(writer["lifecycle"], "active")
+        self.assertTrue(
+            str(writer["creation_basis"]).startswith(
+                "owner-authorized-rh-mission-start:"
+            )
+        )
+        self.assertEqual(interface.current_epoch()["state"], "authorized")
+
+        replay = interface.authorize_executive_epoch_from_owner({})
+        self.assertEqual(replay, authorized)
+        self.assertEqual(
+            int(interface._store.read_metadata()["current_writer_epoch"]),
+            int(after["current_writer_epoch"]),
+        )
 
     def test_historical_root4_blob_journal_survives_upgrade_and_exact_replay(
         self,

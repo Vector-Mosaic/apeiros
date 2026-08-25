@@ -95,6 +95,7 @@ from .workspace_paths import (
 )
 from .workspace_store import (
     StaleCommandError,
+    StaleWriterError,
     WorkspaceIntegrityError,
     WorkspaceStore,
 )
@@ -713,6 +714,36 @@ class MissionInterface:
 
     def _writer_lease(self) -> Any:
         return self._store.reissue_writer_lease(attest_current_principal())
+
+    def _writer_lease_for_epoch_authorization(self, *, creation_basis: str) -> Any:
+        """Resume one cleanly quiesced Mission only at explicit epoch start.
+
+        Ordinary semantic operations may only reissue the already-active writer.
+        The Host's owner-only epoch authorization is the one explicit start
+        boundary allowed to claim a successor writer after an offline transition
+        left the Workspace cleanly quiesced.  A crash after this claim but before
+        epoch authorization is safe: the same OS principal reissues the active
+        writer on the next explicit start.
+        """
+
+        attestation = attest_current_principal()
+        metadata = self._store.read_metadata()
+        if metadata["current_writer_epoch"] is not None:
+            return self._store.reissue_writer_lease(attestation)
+        if str(metadata["lifecycle"]) != "quiesced":
+            raise StaleWriterError(
+                "explicit epoch authorization can claim only a cleanly quiesced Workspace"
+            )
+        return self._store.claim_writer(
+            owner=stable_principal_owner_binding(attestation),
+            creation_basis=creation_basis,
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+            expected_current_epoch=None,
+        )
 
     def _require_mission(self) -> Mapping[str, Any]:
         stored = self._store.get_head(
@@ -3672,7 +3703,11 @@ class MissionInterface:
             mission_id=self._mission_id,
             executive_epoch_id=executive_epoch_id,
             event=event,
-            lease=self._writer_lease(),
+            lease=self._writer_lease_for_epoch_authorization(
+                creation_basis=(
+                    "owner-authorized-rh-mission-start:" + event.digest_sha256
+                )
+            ),
             command_id="host-authorize-epoch:" + event.digest_sha256,
             actor=_ACTOR,
             expected_canonical_authority_digest=str(

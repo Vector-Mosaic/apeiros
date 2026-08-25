@@ -4,7 +4,7 @@ import {
   acquireRuntimeLock,
   readMissionHostConfigFromEnvironment,
 } from './config.js'
-import { PythonMissionBridge } from './mission-bridge.js'
+import { MissionBridgeError, PythonMissionBridge } from './mission-bridge.js'
 import {
   MissionHost,
   type CodexEpochBoundaryFactory,
@@ -17,6 +17,13 @@ function safeError(error: unknown): Record<string, unknown> {
       type: error.name,
       message: error.message,
       causes: error.errors.map((item) => safeError(item)),
+    }
+  }
+  if (error instanceof MissionBridgeError) {
+    return {
+      type: error.name,
+      message: error.message,
+      owner_errors: error.ownerErrors,
     }
   }
   return {

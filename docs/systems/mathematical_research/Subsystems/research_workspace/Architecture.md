@@ -943,6 +943,16 @@ legally begin from all current heads with no target checkpoint. `budgetLimited`
 remains factual operational history, never a research failure, budget, or
 stopping rule.
 
+That inactive readback is intentionally still quiesced. The first later
+explicit Host start validates the active successor Mission and absence of an
+open epoch, then its owner-only epoch-authorization path claims one active
+Workspace writer for the stable service OS principal before it authorizes any
+Executive Epoch. Ordinary semantic operations remain reissue-only and cannot
+activate a writer. A non-quiesced unowned Workspace or a writer owned by another
+principal fails closed. If the process is lost after the claim but before the
+epoch event, the same principal reissues the claimed writer and the stable epoch
+authorization converges without a second claim.
+
 The existing complete-backup gap and abandoned backup-stage ownership recovery
 must be repaired before this upgrade is trusted. That is a real data-survival
 dependency, not checkpoint ceremony. After cutover, current runtime code reads

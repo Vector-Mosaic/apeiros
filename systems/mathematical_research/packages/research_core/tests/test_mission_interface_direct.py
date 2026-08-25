@@ -743,6 +743,91 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "successor_mission_contract_invalid",
             )
 
+    def test_explicit_epoch_authorization_reclaims_quiesced_writer_and_replays_after_crash(
+        self,
+    ) -> None:
+        before = self.store.read_metadata()
+        original_epoch = int(before["current_writer_epoch"])
+        lease = self.store.reissue_writer_lease(attest_current_principal())
+        self.store.release_writer(
+            lease,
+            expected_project_commit=int(before["current_project_commit"]),
+            expected_root_digest=str(before["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                before["canonical_authority_digest"]
+            ),
+            lifecycle="quiesced",
+        )
+        quiesced = self.store.read_metadata()
+        self.assertIsNone(quiesced["current_writer_epoch"])
+        self.assertEqual(quiesced["lifecycle"], "quiesced")
+
+        with (
+            mock.patch.object(
+                self.store,
+                "authorize_executive_epoch",
+                side_effect=RuntimeError("simulated crash after writer claim"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "simulated crash"),
+        ):
+            self.interface.authorize_executive_epoch_from_owner({})
+
+        claimed = self.store.read_metadata()
+        claimed_epoch = int(claimed["current_writer_epoch"])
+        self.assertEqual(claimed_epoch, original_epoch + 1)
+        self.assertEqual(claimed["lifecycle"], "active")
+        self.assertEqual(
+            int(claimed["current_project_commit"]),
+            int(quiesced["current_project_commit"]),
+        )
+        with self.store.snapshot_connection() as connection:
+            writer = connection.execute(
+                "SELECT owner, lifecycle, creation_basis FROM writer_epoch WHERE epoch = ?",
+                (claimed_epoch,),
+            ).fetchone()
+        self.assertEqual(
+            writer["owner"],
+            stable_principal_owner_binding(attest_current_principal()),
+        )
+        self.assertEqual(writer["lifecycle"], "active")
+        self.assertTrue(
+            str(writer["creation_basis"]).startswith(
+                "owner-authorized-rh-mission-start:"
+            )
+        )
+
+        authorized = self.interface.authorize_executive_epoch_from_owner({})
+        self.assertEqual(authorized["state"], "authorized")
+        self.assertEqual(
+            int(self.store.read_metadata()["current_writer_epoch"]),
+            claimed_epoch,
+        )
+
+    def test_explicit_epoch_authorization_does_not_reclaim_revoked_writer(
+        self,
+    ) -> None:
+        before = self.store.read_metadata()
+        lease = self.store.reissue_writer_lease(attest_current_principal())
+        self.store.release_writer(
+            lease,
+            expected_project_commit=int(before["current_project_commit"]),
+            expected_root_digest=str(before["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                before["canonical_authority_digest"]
+            ),
+            lifecycle="revoked",
+        )
+
+        with self.assertRaisesRegex(
+            StaleWriterError,
+            "only a cleanly quiesced Workspace",
+        ):
+            self.interface.authorize_executive_epoch_from_owner({})
+
+        blocked = self.store.read_metadata()
+        self.assertEqual(blocked["lifecycle"], "blocked_read_only")
+        self.assertIsNone(blocked["current_writer_epoch"])
+
     def test_reconstruct_v2_without_checkpoint_opens_from_current_genesis_heads(
         self,
     ) -> None:
