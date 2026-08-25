@@ -155,6 +155,7 @@ class RhMissionCliTests(unittest.TestCase):
                 "usage",
                 "capabilities",
                 "owner-genesis",
+                "owner-prepare-dot6-backup",
                 "owner-upgrade-dot6-status",
                 "owner-upgrade-dot6-successor",
                 "host-bridge",
@@ -252,6 +253,123 @@ class RhMissionCliTests(unittest.TestCase):
             TOOL.deep_thaw(TOOL.project_operation_capabilities()),
         )
         self.assertEqual(result["data"]["canonical_effect"], "none")
+
+    def test_hidden_dot6_predecessor_backup_owner_forwards_one_closed_request(
+        self,
+    ) -> None:
+        source_release = "a" * 40
+        target_release = "b" * 40
+        envelope_sha256 = "c" * 64
+        payload = {
+            "schema_version": (
+                "mathematical_research.dot6_predecessor_backup_prepare_result.v1"
+            ),
+            "mission_id": TOOL.DOT6_MISSION_ID,
+            "workspace_root": "unused",
+            "target_release": target_release,
+            "source_release": source_release,
+            "source_release_root": "unused",
+            "source_envelope_sha256": envelope_sha256,
+            "backup_id": f"backup.dot6.{envelope_sha256}",
+            "backup_manifest_sha256": "d" * 64,
+            "closure_id": "closure.latest",
+            "project_commit": 12,
+            "project_root_digest": "e" * 64,
+            "idempotent": False,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            workspace = (root / "workspace").resolve()
+            workspace.mkdir()
+            source_root = (root / source_release).resolve()
+            request_path = root / "prepare-backup-request.json"
+            request_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": (
+                            TOOL.DOT6_PREDECESSOR_BACKUP_PREPARE_REQUEST_SCHEMA_VERSION
+                        ),
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "workspace_root": str(workspace),
+                        "target_release": target_release,
+                        "source_release": source_release,
+                        "source_release_root": str(source_root),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            options = {
+                "workspace_root": str(workspace),
+                "project_id": TOOL.DOT6_PROJECT_ID,
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "format": "json",
+            }
+            expected = {
+                **payload,
+                "workspace_root": str(workspace),
+                "source_release_root": str(source_root),
+            }
+            with (
+                patch.object(
+                    TOOL,
+                    "_read_owner_release_commit",
+                    return_value=target_release,
+                ),
+                patch.object(
+                    TOOL,
+                    "prepare_dot6_predecessor_backup",
+                    return_value=SimpleNamespace(to_payload=lambda: expected),
+                ) as prepare,
+            ):
+                result = TOOL._run_owner_prepare_dot6_backup(
+                    SimpleNamespace(request=str(request_path)),
+                    options,
+                )
+        self.assertEqual(result, expected)
+        prepare.assert_called_once_with(
+            workspace_root=workspace,
+            source_release_root=source_root,
+            source_release=source_release,
+            target_release=target_release,
+            target_release_root=TOOL.REPO_ROOT,
+        )
+
+    def test_hidden_dot6_predecessor_backup_owner_rejects_open_request(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            workspace = (root / "workspace").resolve()
+            workspace.mkdir()
+            request_path = root / "prepare-backup-request.json"
+            request_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": (
+                            TOOL.DOT6_PREDECESSOR_BACKUP_PREPARE_REQUEST_SCHEMA_VERSION
+                        ),
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "workspace_root": str(workspace),
+                        "target_release": "b" * 40,
+                        "source_release": "a" * 40,
+                        "source_release_root": str(root / ("a" * 40)),
+                        "backup_id": "caller-chosen-backup",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(TOOL.MissionInterfaceError) as captured:
+                TOOL._run_owner_prepare_dot6_backup(
+                    SimpleNamespace(request=str(request_path)),
+                    {
+                        "workspace_root": str(workspace),
+                        "project_id": TOOL.DOT6_PROJECT_ID,
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "format": "json",
+                    },
+                )
+        self.assertEqual(
+            captured.exception.code,
+            "dot6_predecessor_backup_request_invalid",
+        )
 
     def test_hidden_dot6_owner_status_returns_only_verified_candidate_bindings(
         self,

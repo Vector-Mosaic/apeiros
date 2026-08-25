@@ -28,6 +28,10 @@ from research_core.dot6_successor_conversion import (  # noqa: E402
     DOT6_MISSION_ID,
     DOT6_PROJECT_ID,
 )
+from research_core.dot6_predecessor_backup import (  # noqa: E402
+    Dot6PredecessorBackupError,
+    prepare_dot6_predecessor_backup,
+)
 from research_core.dot6_successor_upgrade import (  # noqa: E402
     Dot6SuccessorUpgradeError,
     inspect_exact_live_dot6_successor_source,
@@ -90,6 +94,9 @@ DOT6_SUCCESSOR_OWNER_STATUS_REQUEST_SCHEMA_VERSION = (
 )
 DOT6_SUCCESSOR_OWNER_STATUS_SCHEMA_VERSION = (
     "mathematical_research.dot6_successor_owner_status.v1"
+)
+DOT6_PREDECESSOR_BACKUP_PREPARE_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.dot6_predecessor_backup_prepare_request.v1"
 )
 DOT6_SUCCESSOR_OWNER_REQUEST_SCHEMA_VERSION = (
     "mathematical_research.dot6_successor_owner_request.v1"
@@ -211,6 +218,13 @@ def _usage_contract() -> dict[str, Any]:
                 "side_effects": (
                     "create one absent noncanonical Mission workspace from one "
                     "exact owner request"
+                ),
+            },
+            {
+                "name": "owner-prepare-dot6-backup",
+                "side_effects": (
+                    "quiesce the exact same-principal .6 predecessor when active "
+                    "and publish its ordinary full-CAS restore-tested BackupSet"
                 ),
             },
             {
@@ -419,6 +433,8 @@ def _parser() -> argparse.ArgumentParser:
     subparsers.add_parser("capabilities")
     genesis = subparsers.add_parser("owner-genesis")
     genesis.add_argument("--request", required=True)
+    prepare_backup = subparsers.add_parser("owner-prepare-dot6-backup")
+    prepare_backup.add_argument("--request", required=True)
     upgrade_status = subparsers.add_parser("owner-upgrade-dot6-status")
     upgrade_status.add_argument("--request", required=True)
     upgrade = subparsers.add_parser("owner-upgrade-dot6-successor")
@@ -747,6 +763,97 @@ def _dot6_owner_request(
                 "The selected backup manifest digest must be lowercase SHA-256.",
             )
     return selected_root, target_release, backup_id, backup_manifest_sha256
+
+
+def _run_owner_prepare_dot6_backup(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    if project_id != DOT6_PROJECT_ID or mission_id != DOT6_MISSION_ID:
+        raise MissionInterfaceError(
+            "dot6_predecessor_backup_binding_mismatch",
+            "The predecessor backup owner accepts only the retained .6 Mission.",
+        )
+    request = _read_request(arguments.request)
+    if set(request) != {
+        "schema_version",
+        "mission_id",
+        "workspace_root",
+        "target_release",
+        "source_release",
+        "source_release_root",
+    }:
+        raise MissionInterfaceError(
+            "dot6_predecessor_backup_request_invalid",
+            "The predecessor backup owner request has the wrong closed shape.",
+        )
+    if (
+        request["schema_version"]
+        != DOT6_PREDECESSOR_BACKUP_PREPARE_REQUEST_SCHEMA_VERSION
+    ):
+        raise MissionInterfaceError(
+            "dot6_predecessor_backup_request_invalid",
+            "The predecessor backup owner request schema is not current.",
+        )
+    requested_mission = _require_exact_text(
+        request["mission_id"], location="request.mission_id"
+    )
+    requested_workspace = _require_exact_text(
+        request["workspace_root"], location="request.workspace_root"
+    )
+    target_release = _require_exact_text(
+        request["target_release"], location="request.target_release"
+    )
+    source_release = _require_exact_text(
+        request["source_release"], location="request.source_release"
+    )
+    source_release_root_text = _require_exact_text(
+        request["source_release_root"], location="request.source_release_root"
+    )
+    if requested_mission != mission_id:
+        raise MissionInterfaceError(
+            "dot6_predecessor_backup_binding_mismatch",
+            "The predecessor backup request names another Mission.",
+        )
+    selected_root = Path(workspace_root)
+    requested_root = Path(requested_workspace)
+    source_release_root = Path(source_release_root_text)
+    if (
+        not selected_root.is_absolute()
+        or not requested_root.is_absolute()
+        or not source_release_root.is_absolute()
+        or selected_root.resolve(strict=True) != requested_root.resolve(strict=True)
+    ):
+        raise MissionInterfaceError(
+            "dot6_predecessor_backup_binding_mismatch",
+            "The predecessor backup request names another Workspace or a relative release root.",
+        )
+    if (
+        _FULL_GIT_COMMIT.fullmatch(target_release) is None
+        or _FULL_GIT_COMMIT.fullmatch(source_release) is None
+        or target_release == source_release
+    ):
+        raise MissionInterfaceError(
+            "dot6_predecessor_backup_release_invalid",
+            "The predecessor and target must be two different lowercase Git commits.",
+        )
+    if _read_owner_release_commit() != target_release:
+        raise MissionInterfaceError(
+            "target_release_invalid",
+            "The target release differs from the executing installed release.",
+        )
+    try:
+        result = prepare_dot6_predecessor_backup(
+            workspace_root=selected_root,
+            source_release_root=source_release_root,
+            source_release=source_release,
+            target_release=target_release,
+            target_release_root=REPO_ROOT,
+        )
+    except Dot6PredecessorBackupError as exc:
+        raise MissionInterfaceError(exc.code, str(exc)) from exc
+    return result.to_payload()
 
 
 def _dot6_backup_candidate(backup: Any) -> dict[str, Any] | None:
@@ -1537,6 +1644,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if verb == "owner-genesis":
             data = _run_owner_genesis(arguments, options)
+        elif verb == "owner-prepare-dot6-backup":
+            data = _run_owner_prepare_dot6_backup(arguments, options)
         elif verb == "owner-upgrade-dot6-status":
             data = _run_owner_upgrade_dot6_status(arguments, options)
         elif verb == "owner-upgrade-dot6-successor":

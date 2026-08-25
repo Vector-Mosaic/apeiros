@@ -43,6 +43,7 @@ from research_core.observability import (  # noqa: E402
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_recovery import (  # noqa: E402
+    BACKUP_ID_RE,
     CanonicalBinding,
     RecoveryError,
     RecoveryLifecycle,
@@ -170,6 +171,11 @@ class SQLiteIntegrityConnectionTests(unittest.TestCase):
             uri=True,
             timeout=0,
         )
+
+
+class BackupIdentityTests(unittest.TestCase):
+    def test_portable_backup_identity_has_no_arbitrary_character_ceiling(self) -> None:
+        self.assertIsNotNone(BACKUP_ID_RE.fullmatch("backup." + "a" * 512))
 
 class RebackupStageOwnershipTests(unittest.TestCase):
     backup_id = "crash-owned-rebackup"

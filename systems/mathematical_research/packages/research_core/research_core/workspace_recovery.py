@@ -123,7 +123,7 @@ def _legacy_validation_contract_digest(repo_root: Path) -> str:
 _RECOVERY_ISSUER_SECRET = os.urandom(32)
 
 
-BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 TAKEOVER_UNSEAL_MARKER = ".takeover-unseal.json"
 _OPERATING_MODE_SCHEMA_VERSION = 4
@@ -1849,9 +1849,10 @@ def _canonical_binding_from_database(
         connection.close()
 
 
-def verify_live_canonical_binding(
-    binding: CanonicalBinding, repo_root: Path | str
-) -> str:
+def _verify_canonical_source_bytes(
+    binding: CanonicalBinding,
+    repo_root: Path | str,
+) -> tuple[Path, str]:
     root = Path(repo_root).resolve()
     if binding.path != CANONICAL_STATE_REPO_PATH:
         raise RecoveryError(
@@ -1871,11 +1872,45 @@ def verify_live_canonical_binding(
             raise RecoveryError(
                 "canonical_binding_stale", "legacy validation-contract bytes changed"
             )
+    return root, _digest(canonical_json_bytes(binding.to_payload()))
+
+
+def verify_live_canonical_binding(
+    binding: CanonicalBinding, repo_root: Path | str
+) -> str:
+    root, binding_digest = _verify_canonical_source_bytes(binding, repo_root)
     if _git_head(root) != binding.source_commit:
         raise RecoveryError(
             "canonical_binding_stale", "repository source commit changed"
         )
-    return _digest(canonical_json_bytes(binding.to_payload()))
+    return binding_digest
+
+
+def _verify_installed_release_canonical_binding(
+    binding: CanonicalBinding,
+    repo_root: Path | str,
+    *,
+    exact_source_commit: str,
+) -> str:
+    """Verify canonical bytes under one separately authenticated installed release.
+
+    This is intentionally separate from :func:`verify_live_canonical_binding`.
+    The ordinary repository path still requires a real Git HEAD; the closed
+    ``.6`` owner bridge may use this byte verifier only after authenticating the
+    immutable installed-release directory and its exact release record.
+    """
+
+    if (
+        not isinstance(exact_source_commit, str)
+        or re.fullmatch(r"[0-9a-f]{40}", exact_source_commit) is None
+        or binding.source_commit != exact_source_commit
+    ):
+        raise RecoveryError(
+            "canonical_binding_stale",
+            "installed release and canonical binding name different source commits",
+        )
+    _root, binding_digest = _verify_canonical_source_bytes(binding, repo_root)
+    return binding_digest
 
 
 def _json_value(raw: Any, label: str) -> Any:
