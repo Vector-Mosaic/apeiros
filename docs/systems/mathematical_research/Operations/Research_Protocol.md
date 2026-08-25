@@ -93,7 +93,8 @@ for the actual problem and may include constructor, source auditor, analytic
 legality reviewer, formalizer, computational explorer, adversarial critic,
 counterexample hunter, synthesizer, or an unforeseen useful role. There is no
 fixed constructive/hostile pair, two-worker maximum, or mandatory worker
-choreography.
+choreography. Keep Mission schema discovery and every `rh_mission` owner
+operation in the root executive; workers do not receive that console.
 
 For each delegated bet, supply enough Context to answer the exact question and
 state:
@@ -104,6 +105,11 @@ state:
 - the discriminator or desired construction;
 - what would count as a scoped success or refutation; and
 - any deliberate independence treatment.
+
+One Context may ground several workers who share the same relied-on question
+and indispensable ground. Do not manufacture a Context per worker. Exploratory
+work needs no Context merely because it ran; if an exploratory result becomes
+consequential, record the relevant question-shaped Context before relying on it.
 
 Do not ask a worker merely to “solve RH.” Do not force every worker to repeat
 the same background or incumbent approach.
@@ -139,10 +145,19 @@ Multi-Agent V2 initial task body is not locally readable and must not be called
 captured. Capture records factual provenance and bytes only. It does not assert
 correctness, completeness, independence, relevance, or mathematical strength.
 
+Resolve a returned native result by searching `retrieve` with its exact returned
+child-thread id; the matching capture descriptor supplies `capture:<id>` and
+artifact handles. One intentional `orient` refresh may expose several capture
+descriptors when several results are being compared. These are ordinary owner
+reads, not schema probes.
+
 Then use `interpret_material` to state exact scope, meaning, strength,
-limitations, and significance. Mixed output may yield multiple Evidence
-meanings. A complete artifact with no current semantic delta receives an
-explicit no-current-delta annotation rather than deletion or invented value.
+limitations, and significance. Group by independently correctable mathematical
+meaning: one Evidence meaning may cite several selected capture scopes, and
+mixed output may yield several meanings. Pending material is captured but not
+yet selected, not bureaucratic debt; unrelied output may remain pending. Use a
+complete-artifact no-current-delta annotation only for a deliberate judgment
+worth retaining, not as a required disposition for every output.
 
 Incidental nickname, task path, event order, lifecycle notification, model
 attestation, or release-hash differences do not erase attributable
@@ -232,7 +247,11 @@ Then use `record_strategy` for one coherent Mission-wide judgment. Strategy
 must compare serious alternatives, explain selected/rejected bets, record
 causal learning from successes and failures, state creativity treatment,
 identify reconsideration/reversal/revival conditions, and choose
-`continue`, `pause`, or `closeout`.
+`continue`, `pause`, or `closeout`. When Context, Evidence, or another owner
+actually changes the decision, cite its exact reference through
+`causal_inputs`, `context_treatment`, and `owner_refs` as applicable. Empty
+collections remain valid when nothing was relied on; references are not filled
+for completeness.
 
 Strategy is qualitative. It has no numeric score, progress percentage,
 mandatory ranking formula, wave count, cumulative research budget, or automatic

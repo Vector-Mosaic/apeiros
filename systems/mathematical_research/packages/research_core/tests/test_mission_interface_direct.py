@@ -1683,6 +1683,230 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             hashlib.sha256(b"").hexdigest(),
         )
 
+    def test_native_results_resolve_by_child_id_into_grouped_causal_learning(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+
+        context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:context.shared-native-question",
+                "subject": "Shared delegated discriminator",
+                "question": (
+                    "Do two independent constructions expose the same obstruction?"
+                ),
+                "material": [
+                    {
+                        "id": "mission:mission.1",
+                        "why": (
+                            "The current Mission supplies the relied-on objective and "
+                            "proof standard for the shared question."
+                        ),
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(context["status"], "completed", context)
+
+        def capture(
+            *, observation_id: str, child_thread_id: str, content: str
+        ) -> dict[str, object]:
+            return dict(
+                self.interface.capture_native_material_observation(
+                    {
+                        "observationId": observation_id,
+                        "materialKind": "output",
+                        "content": content,
+                        "rootThreadId": self.goal_thread_id,
+                        "childThreadId": child_thread_id,
+                    },
+                    executive_epoch_id=epoch_id,
+                )
+            )
+
+        first = capture(
+            observation_id="observation.shared-native.first",
+            child_thread_id="child-thread:shared-native-first",
+            content="Construction A isolates the same finite obstruction.",
+        )
+        second = capture(
+            observation_id="observation.shared-native.second",
+            child_thread_id="child-thread:shared-native-second",
+            content="Construction B independently isolates that obstruction.",
+        )
+        unrelied = capture(
+            observation_id="observation.shared-native.unrelied",
+            child_thread_id="child-thread:shared-native-unrelied",
+            content="An unrelated exploratory direction remains unselected.",
+        )
+
+        def resolve_capture(child_thread_id: str) -> str:
+            searched = self._execute(
+                RETRIEVE,
+                {
+                    "mode": "search",
+                    "purpose": (
+                        "Resolve the returned native result to its exact capture."
+                    ),
+                    "query": child_thread_id,
+                },
+                executive_epoch_id=epoch_id,
+            )
+            self.assertEqual(searched["status"], "completed", searched)
+            capture_items = [
+                item
+                for item in searched["result"]["items"]
+                if item["kind"] == "capture"
+            ]
+            self.assertEqual(len(capture_items), 1, capture_items)
+            return str(capture_items[0]["id"])
+
+        first_capture_id = resolve_capture("child-thread:shared-native-first")
+        second_capture_id = resolve_capture("child-thread:shared-native-second")
+        self.assertEqual(first_capture_id, first["material_id"])
+        self.assertEqual(second_capture_id, second["material_id"])
+
+        evidence = self._execute(
+            INTERPRET_MATERIAL,
+            {
+                "evidence_id": "evidence:evidence.shared-native-obstruction",
+                "capture_scopes": [
+                    {
+                        "captured_material_id": first_capture_id,
+                        "artifact_ordinal": 0,
+                        "exact_scope": "The complete first returned worker output.",
+                        "coverage": "complete_artifact",
+                    },
+                    {
+                        "captured_material_id": second_capture_id,
+                        "artifact_ordinal": 0,
+                        "exact_scope": "The complete second returned worker output.",
+                        "coverage": "complete_artifact",
+                    },
+                ],
+                "interpretation": (
+                    "Two independent constructions report the same finite "
+                    "obstruction at the tested scope."
+                ),
+                "scope": "Only the two preserved worker outputs.",
+                "strength": "heuristic",
+                "limitations": ["The agreement is not a general theorem."],
+                "significance": (
+                    "The shared obstruction becomes the next discriminator."
+                ),
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(evidence["status"], "completed", evidence)
+        evidence_id = evidence["result"]["records"][0]["record_id"]
+        context_id = context["result"]["record_id"]
+
+        strategy = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "pause",
+                "integrated_comparison": (
+                    "The two selected outputs agree on one obstruction; pause until "
+                    "the next discriminator is executed."
+                ),
+                "causal_inputs": [
+                    {
+                        "source": {
+                            "id": evidence_id,
+                            "role": "independent obstruction agreement",
+                        },
+                        "decision_consequence": (
+                            "Promote the shared obstruction as the next discriminator."
+                        ),
+                    }
+                ],
+                "selected_bets": [
+                    {
+                        "bet": "Test whether the shared obstruction survives extension.",
+                        "discriminator": (
+                            "The two constructions either continue to agree or split."
+                        ),
+                        "owner_refs": [
+                            {
+                                "id": evidence_id,
+                                "role": "current obstruction evidence",
+                            }
+                        ],
+                    }
+                ],
+                "context_treatment": [
+                    {
+                        "context": {
+                            "id": context_id,
+                            "role": "shared delegated question and ground",
+                        },
+                        "treatment": (
+                            "Retain the shared question for the next discriminator."
+                        ),
+                    }
+                ],
+                "reconsideration_conditions": [
+                    {
+                        "condition": (
+                            "Resume when the extension discriminator is ready."
+                        ),
+                        "owner_refs": [
+                            {
+                                "id": evidence_id,
+                                "role": "basis for the discriminator",
+                            }
+                        ],
+                    }
+                ],
+                "owner_refs": [
+                    {
+                        "id": context_id,
+                        "role": "relied-on delegated Context",
+                    },
+                    {
+                        "id": evidence_id,
+                        "role": "relied-on worker meaning",
+                    },
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(strategy["status"], "completed", strategy)
+
+        checkpointed = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(checkpointed["status"], "completed", checkpointed)
+        checkpoint = self.store.read_continuation_checkpoint(
+            executive_epoch_id=epoch_id
+        )
+        self.assertIsNotNone(checkpoint)
+        assert checkpoint is not None
+        unrelied_capture_id = str(unrelied["material_id"]).partition(":")[2]
+        self.assertEqual(
+            checkpoint["document"]["pending_capture_locators"],
+            [{"capture_id": unrelied_capture_id, "artifact_ordinal": 0}],
+        )
+        self.assertEqual(
+            checkpoint["document"]["causal_pointers"],
+            [
+                {
+                    "owner_ref": checkpoint["document"]["strategy_root"],
+                    "json_pointer": "/causal_inputs/0",
+                }
+            ],
+        )
+        transitive_kinds = {
+            item["kind"]
+            for item in checkpoint["document"]["transitive_owner_refs"]
+        }
+        self.assertTrue({"context", "evidence"}.issubset(transitive_kinds))
+
     def test_exact_nine_reissue_authority_only_from_direct_store_owners(self) -> None:
         epoch_id = self._authorize()
         self._bind(epoch_id)

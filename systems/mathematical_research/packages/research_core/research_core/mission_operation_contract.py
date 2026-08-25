@@ -663,7 +663,11 @@ _OPERATIONS = (
     _operation(
         RETRIEVE,
         "retrieve",
-        "Search or read authorized exact research material losslessly.",
+        (
+            "Search or read authorized exact research material losslessly. Search by "
+            "an exact returned child-thread id to resolve its automatically captured "
+            "native result to capture:<id> and its artifact handle."
+        ),
         "read_only",
         True,
         ("bound_mission", "authorized_material_scope"),
@@ -679,7 +683,11 @@ _OPERATIONS = (
     _operation(
         RECORD_CONTEXT,
         "record-context",
-        "Record consequential Context relevance, limits, and dependencies.",
+        (
+            "Record consequential Context relevance, limits, and dependencies. One "
+            "question-shaped Context may ground several workers; exploratory work "
+            "needs Context only if it becomes relied on."
+        ),
         "noncanonical_context_state",
         False,
         ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),
@@ -695,7 +703,11 @@ _OPERATIONS = (
     _operation(
         INTERPRET_MATERIAL,
         "interpret-material",
-        "Attach scoped executive meaning to already preserved material.",
+        (
+            "Attach scoped executive meaning to already preserved material. One "
+            "Evidence meaning may cite several capture scopes; unrelied captures may "
+            "remain pending without an annotation."
+        ),
         "noncanonical_evidence_interpretation",
         False,
         (
@@ -764,7 +776,12 @@ _OPERATIONS = (
     _operation(
         RECORD_STRATEGY,
         "record-strategy",
-        "Revise the single Mission-wide causal research Strategy.",
+        (
+            "Revise the single Mission-wide causal research Strategy. When owner "
+            "material changes the decision, cite the exact relied-on owners through "
+            "causal_inputs, context_treatment, or owner_refs; empty collections remain "
+            "valid when nothing was relied on."
+        ),
         "noncanonical_mission_state",
         False,
         ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),

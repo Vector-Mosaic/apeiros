@@ -1693,7 +1693,11 @@ class MissionInterface:
                                 "capture-artifact:<capture_id>#<ordinal>: retrieve "
                                 "exact committed raw bytes"
                             ),
-                            "search: search current readable owner material",
+                            (
+                                "search returned child-thread id: resolve its "
+                                "automatically captured native result to capture:<id>"
+                            ),
+                            "search other text: search current readable owner material",
                         ],
                         "material_uncertainties": [
                             "Raw Capture is factual custody until interpreted into an Evidence meaning."

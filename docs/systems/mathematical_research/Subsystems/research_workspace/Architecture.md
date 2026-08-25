@@ -43,11 +43,12 @@ or historical receipt is only a checkpoint.
 
 ## Present truth and non-goals
 
-The repository has substantial reusable foundations and a locally implemented
+The repository has substantial reusable foundations and an implemented
 successor: canonical RH state, retained historical research, one SQLite/CAS
 workspace, direct semantic owners, exact-source binding, provider fencing,
 complete output custody, recovery, and the separate formal-execution bridge.
-Deployment and productive live operation remain unproven.
+Deployment alone does not prove productive live operation; current deployment,
+smoke evidence, and the causal-learning gap are owned by [Status](Status.md).
 
 The target does not:
 
@@ -889,11 +890,10 @@ workspace migration procedure, or a compatibility coordinator.
 
 The pure deterministic source-to-successor conversion function may be built and
 tested without a database write route before remote inspection. Its real
-carry-forward fixture cannot be finalized until a fresh inactive readback of
-the actual `.6` root replaces the retained August snapshot, and the
-write-capable upgrader cannot be finalized until the successor storage and root
-contract it writes exist. Upgrade execution requires all of the following facts
-at once:
+carry-forward fixture must be derived from a fresh inactive readback of the
+actual `.6` root, and the write-capable upgrader may be finalized only after
+the successor storage and root contract it writes exist. Upgrade execution
+requires all of the following facts at once:
 
 - exact executing source and target contract plus matching Workspace path,
   project, Mission, release, authority, root, and owner-head inventory;
@@ -1051,8 +1051,7 @@ Mission start requires its own later authorization.
 
 ## Current implementation boundary
 
-The direct successor is now implemented locally in the isolated feature
-worktree. Its current source route has:
+The direct successor's current source route has:
 
 - separate Mission, Executive Epoch, Context, raw capture, Evidence, Candidate,
   Branch, Strategy, Continuation Checkpoint, and optional formal Session owners;
@@ -1081,14 +1080,8 @@ caller tracing. Historical rows, schemas, migrations, fixtures, backups,
 receipts, raw outputs, Git history, ADRs, and mathematical records remain
 read-only provenance.
 
-The local implementation and affected offline integration pass are complete on
-the isolated feature branch. That source checkpoint is not deployment or
-runtime evidence; review, merge, inactive deployment, and live proof remain
-separate actions.
-
-No remote release, inactive workspace, service, process, or writer state is
-claimed current. The retained Mission identity is
-`mission.example.rh.fixture6`, but deployment, inactive offline upgrade and
-readback, containment canaries, genuine opening smoke, and any long Mission
-start remain separate later actions requiring their own authority. Canonical
-admission, canonical mutation, and public disclosure remain unavailable.
+Source integration, exact deployment, live smoke, and any long Mission are
+separate claims. [Status](Status.md) owns the current exact release, retained
+`mission.example.rh.fixture6` Workspace, first-smoke result, inert service, and
+repair/fresh-smoke frontier. Canonical admission, canonical mutation, and
+public disclosure remain unavailable.

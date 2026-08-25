@@ -93,6 +93,21 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertIn("Every call executes immediately", model["input_schema"]["description"])
         self.assertIn("never call an operation merely to probe", model["input_schema"]["description"])
         self.assertIn("Checkpoint is a terminal handoff", model["input_schema"]["description"])
+        self.assertIn(
+            "exact returned child-thread id", mission_operation(RETRIEVE)["purpose"]
+        )
+        self.assertIn(
+            "question-shaped Context may ground several workers",
+            mission_operation(RECORD_CONTEXT)["purpose"],
+        )
+        self.assertIn(
+            "One Evidence meaning may cite several capture scopes",
+            mission_operation(INTERPRET_MATERIAL)["purpose"],
+        )
+        self.assertIn(
+            "owner material changes the decision",
+            mission_operation(RECORD_STRATEGY)["purpose"],
+        )
 
     def test_record_strategy_projection_carries_executive_semantics_only(self) -> None:
         branch = deep_thaw(semantic_request_schema(RECORD_STRATEGY))

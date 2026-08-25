@@ -622,11 +622,11 @@ application. [Status](Status.md) and the
 [workspace Status](Subsystems/research_workspace/Status.md) own current
 implementation and activation truth.
 
-**Current activation boundary.** The direct owner model is implemented locally
-but has not been deployed or started remotely. No live RH Mission is
-established by this term or source integration alone. Canonical admission and
-public effect remain separately unavailable. Historical Campaign/Card 11
-roots are provenance, not effective Mission roots or runtime dependencies.
+**Current activation boundary.** Source integration or deployment alone does
+not activate a long RH Mission. [Status](Status.md) owns exact runtime truth.
+Canonical admission and public effect remain separately unavailable.
+Historical Campaign/Card 11 roots are provenance, not effective Mission roots
+or runtime dependencies.
 
 ### Executive Epoch
 
@@ -679,12 +679,12 @@ and continuity. The [Research Workspace blueprint](Subsystems/research_workspace
 owns identity, ledger, checkpoint, and Host application. [Status](Status.md)
 owns implementation truth.
 
-**Intentionally deferred.** The local source implements the direct executive,
+**Intentionally deferred.** The current source implements the direct executive,
 Context/Evidence/Candidate/Branch/Strategy owners, exact nine-operation
 semantic surface, checkpointed successor rollover, and optional formal Session
-bridge. It is not deployed or live-proven. Current remote state is unknown
-pending a fresh inactive readback. Source integration and runtime health do not
-themselves activate a Mission or establish mathematical progress.
+bridge. The first genuine smoke and current repair frontier are recorded in
+[Status](Status.md). Source integration and runtime health do not themselves
+activate a long Mission or establish mathematical progress.
 
 ### Mission Host
 
@@ -730,10 +730,10 @@ owns canonical promotion. These roles must not collapse into one controller.
 
 **Intentionally deferred.** The target systemd unit is configured disabled with
 `Restart=no`; deployment and each start remain explicit operator actions. The
-last retained remote readback reported that posture, while current remote state
-is unknown pending a fresh inactive readback. Canonical mutation, public
-disclosure, provider expansion, credentials in the research shell, and
-destructive infrastructure effects remain outside the Mission Host.
+current inert-service and smoke posture is recorded in [Status](Status.md).
+Canonical mutation, public disclosure, provider expansion, credentials in the
+research shell, and destructive infrastructure effects remain outside the
+Mission Host.
 
 ### Native Research Campaign
 

@@ -3054,7 +3054,7 @@ def _resolve_direct_checkpoint_owner_from_connection(
             raise LookupError("Evidence owner revision is absent")
         spec = _AUXILIARY_SPECS[AuxiliaryTable.EVIDENCE_ITEM_REVISION]
         stored_values = {column: row[column] for column in spec.columns}
-        if str(row["row_digest"]) != _row_digest(
+        if spec.stored_row_digest and str(row["row_digest"]) != _row_digest(
             AuxiliaryTable.EVIDENCE_ITEM_REVISION.value, stored_values
         ):
             raise WorkspaceIntegrityError(

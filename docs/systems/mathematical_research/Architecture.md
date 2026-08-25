@@ -1215,11 +1215,11 @@ Git owns code/canonical history and replication. The Evidence CAS owns immutable
 bytes but not their mathematical meaning. Public disclosure remains an
 owner-governed boundary and is never an Admission side effect.
 
-## Current implementation delta (as of 2026-08-24)
+## Implemented successor design
 
-The accepted successor design is implemented locally and is in final exclusive
-cut, integration, current-doc reconciliation, and full verification. It is not
-deployed or running remotely.
+The current source makes the accepted successor design executable. Exact
+deployment, smoke, inert-service, and repair-verification truth is owned by
+[Status](Status.md).
 
 The current implementation now makes the design's strategic advantage
 executable:
@@ -1278,19 +1278,13 @@ private noncanonical material until separately authorized independent review,
 canonical admission, and disclosure decisions. No Mission operation, formal
 result, or test can bypass that boundary.
 
-The local successor now uses schema 9/root-digest 5, direct semantic owners,
+The successor uses schema 9/root-digest 5, direct semantic owners,
 the lean exact-release canonical binding, version-aware offline recovery, the
 explicit `.6` successor conversion, and the separate formal-execution bridge.
-The local source cut and affected offline integration suites are complete on
-the isolated feature branch. Its exact checkpoint is not another conceptual
-layer, a new qualification system, deployment evidence, or runtime proof.
-
-Deployment and operation remain separate. A later sequence must obtain a fresh
-inactive remote readback, deploy an exact committed release while inactive,
-apply and verify the offline successor upgrade, run containment canaries, then
-perform one small genuine opening Mission epoch before any long-run start
-decision. No current remote release, service, writer, process, or Mission state
-is asserted by this local implementation.
+Source integration, deployment, and operation remain distinct claims; none is
+another conceptual layer or mathematical proof. [Status](Status.md) owns the
+exact deployed release, Workspace, first-smoke result, inert-service posture,
+and the repair and fresh-smoke frontier before any long-run start decision.
 
 ## Accepted implementation boundary
 
