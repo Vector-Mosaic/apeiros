@@ -36,6 +36,8 @@ type EpochScenario =
       workerCount: number
       missionContinuation: 'continue' | 'pause' | 'closeout'
       terminalGoalStatus?: 'complete' | 'blocked'
+      goalRemainsActiveAfterCheckpoint?: boolean
+      goalBecomesUsageLimitedAfterCheckpoint?: boolean
     }>
   | Readonly<{ kind: 'semantic_stop'; terminalGoalStatus?: 'complete' | 'blocked' }>
   | Readonly<{ kind: 'blocked_without_checkpoint' }>
@@ -171,6 +173,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   blockNativeMaterialResponse = false
   failAuthorizationResponseAfterCommit = false
   failBindingResponseAfterCommit = false
+  staleCheckpointReadbacksRemaining = 0
+  failedCheckpointReadbacksRemaining = 0
   onCheckpointCommitted: (() => void) | null = null
   missionPurpose: JsonObject = structuredClone(MISSION_PURPOSE)
   missionExecutionPolicy: JsonObject = structuredClone(MISSION_EXECUTION_POLICY)
@@ -181,6 +185,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
 
   private recoveryCut: JsonObject | null = null
   private latestExecutiveEpoch: JsonObject | null = null
+  private checkpointPreterminalEpoch: JsonObject | null = null
   private observedProjectCommit = 0
   private readonly missionReference: JsonObject = {
     kind: 'mission',
@@ -372,6 +377,28 @@ class FakeOwnerBridge implements MissionOwnerBridge {
         },
       })
     }
+    let latestExecutiveEpoch = this.latestExecutiveEpoch
+    if (
+      this.checkpointPreterminalEpoch !== null &&
+      this.staleCheckpointReadbacksRemaining > 0
+    ) {
+      latestExecutiveEpoch = this.checkpointPreterminalEpoch
+      this.staleCheckpointReadbacksRemaining -= 1
+    } else if (
+      isRecordForTest(this.latestExecutiveEpoch) &&
+      this.failedCheckpointReadbacksRemaining > 0
+    ) {
+      latestExecutiveEpoch = {
+        ...this.latestExecutiveEpoch,
+        state: 'failed_before_checkpoint',
+        checkpoint_ref: null,
+        reconciliation: {
+          stage: 'goal_runtime',
+          failure_reason: 'boundary_failure',
+        },
+      }
+      this.failedCheckpointReadbacksRemaining -= 1
+    }
     return structuredClone({
       schema_version: 'mathematical_research.direct_mission_reconstruction.v3',
       project_id: 'project.riemann_hypothesis',
@@ -412,7 +439,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
         raw_captures: [],
         post_cut_transitions: [],
       },
-      latest_executive_epoch: this.latestExecutiveEpoch,
+      latest_executive_epoch: latestExecutiveEpoch,
     })
   }
 
@@ -488,6 +515,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
           ? request.input as Record<string, unknown>
           : {}
       assert.deepEqual(input, {})
+      this.checkpointPreterminalEpoch = structuredClone(this.latestExecutiveEpoch)
       const terminal = this.seedCheckpoint(
         binding.rootThreadId,
         this.missionContinuation,
@@ -601,6 +629,8 @@ class ScriptedBoundary {
   private readonly operationController = new AbortController()
   largeReadResult: JsonObject | null = null
   tamperFailureText: string | null = null
+  readonly checkpointTerminalHandoffs: Array<string | null> = []
+  readonly stopCalls: Array<{ threadId: string; reason: string }> = []
 
   constructor(
     readonly workspaceRoot: string,
@@ -689,6 +719,9 @@ class ScriptedBoundary {
     })
     if (!result.success) {
       throw new Error(`scripted dynamic tool call failed: ${JSON.stringify(result.contentItems)}`)
+    }
+    if (call?.arguments?.operation === 'checkpoint') {
+      this.checkpointTerminalHandoffs.push(result.terminalHandoff ?? null)
     }
     return result
   }
@@ -1024,6 +1057,18 @@ class ScriptedBoundary {
       return 'complete'
     }
     if (this.scenario.kind === 'checkpoint' || this.scenario.kind === 'semantic_stop') {
+      if (
+        this.scenario.kind === 'checkpoint' &&
+        this.scenario.goalBecomesUsageLimitedAfterCheckpoint
+      ) {
+        return 'usageLimited'
+      }
+      if (
+        this.scenario.kind === 'checkpoint' &&
+        this.scenario.goalRemainsActiveAfterCheckpoint
+      ) {
+        return 'active'
+      }
       return this.scenario.terminalGoalStatus ?? 'complete'
     }
     return 'complete'
@@ -1043,7 +1088,19 @@ class ScriptedBoundary {
     return this.state(this.observedGoalStatus())
   }
 
-  async stopBoundedGoalEpoch(): Promise<any> {
+  async stopBoundedGoalEpoch(
+    threadId = this.threadId,
+    reason = 'operator_stop',
+  ): Promise<any> {
+    this.stopCalls.push({ threadId, reason })
+    if (reason === 'owner_checkpoint') {
+      await this.callbacks.onGoalTermination({
+        threadId,
+        turnId: `turn.${threadId}`,
+        reason: 'owner_checkpoint',
+        containmentScope: 'goal_local',
+      })
+    }
     const status = this.scenario.kind === 'recovery' ? this.scenario.stoppedStatus ?? 'complete' : 'complete'
     return {
       threadId: this.threadId,
@@ -1786,7 +1843,12 @@ test('Mission selections are closed and roots cannot escape the immutable releas
 
 test('Strategy pause stops the Host without adding a checkpoint decision field', async () => {
   const harness = await createHarness([
-    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
+    {
+      kind: 'checkpoint',
+      workerCount: 0,
+      missionContinuation: 'pause',
+      goalBecomesUsageLimitedAfterCheckpoint: true,
+    },
   ])
   try {
     const result = await createHost(harness).run()
@@ -1794,6 +1856,91 @@ test('Strategy pause stops the Host without adding a checkpoint decision field',
     assert.equal(result.status, 'stopped_semantically')
     assert.equal(harness.bridge.authorizations.length, 1)
     assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.deepEqual(
+      harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs,
+      ['owner_checkpoint'],
+    )
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('lagged checkpoint readback preserves the validated terminal for restart instead of recording failure', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
+    { kind: 'recovery' },
+    { kind: 'recovery' },
+  ])
+  harness.bridge.staleCheckpointReadbacksRemaining = 3
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      /owner reconstruction did not expose the validated checkpoint terminal during containment/,
+    )
+
+    assert.notEqual(harness.store.state.activeGoal, null)
+    assert.equal(harness.store.state.activeGoal?.phase, 'checkpointed')
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+
+    await assert.rejects(
+      createHost(harness).run(),
+      /owner reconstruction did not expose the validated checkpoint terminal during containment/,
+    )
+    assert.equal(harness.store.state.activeGoal?.phase, 'checkpointed')
+    assert.deepEqual(harness.bridge.failures, [])
+
+    const restarted = await createHost(harness).run()
+    assert.equal(restarted.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[2]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'checkpointed')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('conflicting failed readback cannot replace a validated checkpoint terminal', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
+    { kind: 'recovery' },
+    { kind: 'recovery' },
+  ])
+  harness.bridge.failedCheckpointReadbacksRemaining = 3
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      /owner reconstruction did not expose the validated checkpoint terminal during containment/,
+    )
+
+    assert.notEqual(harness.store.state.activeGoal, null)
+    assert.equal(harness.store.state.activeGoal?.phase, 'checkpointed')
+    assert.deepEqual(harness.bridge.failures, [])
+
+    await assert.rejects(
+      createHost(harness).run(),
+      /owner reconstruction did not expose the validated checkpoint terminal during containment/,
+    )
+    assert.equal(harness.store.state.activeGoal?.phase, 'checkpointed')
+    assert.deepEqual(harness.bridge.failures, [])
+
+    const restarted = await createHost(harness).run()
+    assert.equal(restarted.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.failures, [])
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'checkpointed')
   } finally {
     await cleanup(harness)
   }
@@ -2856,7 +3003,7 @@ test('crash recovery trusts the owner checkpoint terminal and resumes with a fre
     harness.store.state = {
       ...freshState(harness.config),
       activeGoal: {
-        phase: 'registered',
+        phase: 'suspended',
         threadId,
         objective: MISSION_OBJECTIVE,
         workspaceRoot,
@@ -2927,6 +3074,40 @@ test('restart after a durable stop checkpoint starts no new Goal or owner epoch'
   }
 })
 
+test('restart gives a durable owner checkpoint precedence over an unfinished usage suspension', async () => {
+  const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'usageLimited' }])
+  try {
+    const threadId = 'thread.checkpoint-usage-race'
+    const workspaceRoot = await harness.allocateWorkspace()
+    const terminal = harness.bridge.seedCheckpoint(threadId, 'pause')
+    harness.store.state = {
+      ...freshState(harness.config),
+      activeGoal: {
+        phase: 'suspended',
+        threadId,
+        objective: MISSION_OBJECTIVE,
+        workspaceRoot,
+        executiveEpochId: terminal.executiveEpochId,
+        failureReason: 'usageLimited',
+      },
+    }
+
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.equal(harness.bridge.authorizations.length, 0)
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId, reason: 'owner_checkpoint' },
+    ])
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'checkpointed')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
 test('restart recovers a durable Codex usage limit even when the Host marker was not saved', async () => {
   const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'usageLimited' }])
   try {
@@ -2984,29 +3165,69 @@ test('JSON state store rejects unsupported state schemas', async () => {
   }
 })
 
-test('JSON state store upgrades the prior lean v4 state without inventing lifecycle data', async () => {
-  const harness = await createHarness([])
-  try {
-    await fs.promises.writeFile(
-      harness.config.statePath,
-      JSON.stringify({
-        schemaVersion: 'workstation_control.rh_mission_host_state.v4',
-        missionId: harness.config.missionId,
-        activeGoal: null,
-        updatedAt: new Date(0).toISOString(),
-      }),
-    )
-    const loaded = await new JsonMissionHostStateStore(harness.config).load()
+test('JSON state store upgrades prior lean v4 and v5 states without inventing lifecycle data', async () => {
+  for (const schemaVersion of [
+    'workstation_control.rh_mission_host_state.v4',
+    'workstation_control.rh_mission_host_state.v5',
+  ]) {
+    const harness = await createHarness([])
+    try {
+      await fs.promises.writeFile(
+        harness.config.statePath,
+        JSON.stringify({
+          schemaVersion,
+          missionId: harness.config.missionId,
+          activeGoal: null,
+          updatedAt: new Date(0).toISOString(),
+        }),
+      )
+      const loaded = await new JsonMissionHostStateStore(harness.config).load()
 
-    assert.equal(loaded.schemaVersion, HOST_STATE_SCHEMA_VERSION)
-    assert.equal(loaded.activeGoal, null)
-    assert.deepEqual(Object.keys(loaded).sort(), [
-      'activeGoal',
-      'missionId',
-      'schemaVersion',
-      'updatedAt',
-    ])
-  } finally {
-    await cleanup(harness)
+      assert.equal(loaded.schemaVersion, HOST_STATE_SCHEMA_VERSION)
+      assert.equal(loaded.activeGoal, null)
+      assert.deepEqual(Object.keys(loaded).sort(), [
+        'activeGoal',
+        'missionId',
+        'schemaVersion',
+        'updatedAt',
+      ])
+    } finally {
+      await cleanup(harness)
+    }
+  }
+})
+
+test('JSON state store rejects a v6 checkpoint claim mislabeled as legacy state', async () => {
+  for (const schemaVersion of [
+    'workstation_control.rh_mission_host_state.v4',
+    'workstation_control.rh_mission_host_state.v5',
+  ]) {
+    const harness = await createHarness([])
+    try {
+      const workspaceRoot = await harness.allocateWorkspace()
+      await fs.promises.writeFile(
+        harness.config.statePath,
+        JSON.stringify({
+          schemaVersion,
+          missionId: harness.config.missionId,
+          activeGoal: {
+            phase: 'checkpointed',
+            threadId: 'thread.false-legacy-checkpoint',
+            objective: MISSION_OBJECTIVE,
+            workspaceRoot,
+            executiveEpochId: 'epoch.false-legacy-checkpoint',
+            failureReason: null,
+          },
+          updatedAt: new Date(0).toISOString(),
+        }),
+      )
+
+      await assert.rejects(
+        new JsonMissionHostStateStore(harness.config).load(),
+        /legacy RH Mission Host state claims a phase its writer did not support/,
+      )
+    } finally {
+      await cleanup(harness)
+    }
   }
 })

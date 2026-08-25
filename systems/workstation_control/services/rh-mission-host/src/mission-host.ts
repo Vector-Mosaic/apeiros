@@ -29,8 +29,11 @@ import {
   type MissionOwnerBridge,
 } from './mission-bridge.js'
 
-export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v5'
-const LEGACY_HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v4'
+export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v6'
+const LEGACY_HOST_STATE_SCHEMA_VERSIONS = new Set([
+  'workstation_control.rh_mission_host_state.v4',
+  'workstation_control.rh_mission_host_state.v5',
+])
 const MISSION_TOOL_NAME = 'rh_mission'
 const MISSION_PAGE_TOOL_NAME = 'rh_mission_page'
 const FORMAL_ATTEMPT_TOOL_NAME = 'rh_formal_attempt'
@@ -42,6 +45,7 @@ const TOOL_RESULT_FILE = /^result\.[0-9a-f]{8}-[0-9a-f]{4}-[4-5][0-9a-f]{3}-[89a
 const USAGE_LIMITED_REASON = 'usageLimited'
 const USAGE_LIMITED_STOP = 'usage_limited' as GoalEpochStopReason
 const GOAL_STOP_REASONS = new Set<string>([
+  'owner_checkpoint',
   'usage_limited',
   'operator_stop',
   'boundary_shutdown',
@@ -106,7 +110,7 @@ export interface CodexEpochBoundaryFactory {
 }
 
 export interface ActiveGoalState {
-  phase: 'planned' | 'authorized' | 'pending' | 'registered' | 'suspended'
+  phase: 'planned' | 'authorized' | 'pending' | 'registered' | 'suspended' | 'checkpointed'
   threadId: string | null
   objective: string
   workspaceRoot: string
@@ -324,7 +328,9 @@ function assertActiveGoal(value: unknown, config: MissionHostConfig): asserts va
       'executiveEpochId',
       'failureReason',
     ]) ||
-    !['planned', 'authorized', 'pending', 'registered', 'suspended'].includes(String(value.phase))
+    !['planned', 'authorized', 'pending', 'registered', 'suspended', 'checkpointed'].includes(
+      String(value.phase),
+    )
   ) {
     throw new Error('RH Mission Host active Goal has the wrong lean shape')
   }
@@ -357,6 +363,9 @@ function assertActiveGoal(value: unknown, config: MissionHostConfig): asserts va
   if (value.phase === 'suspended' && value.failureReason !== USAGE_LIMITED_REASON) {
     throw new Error('suspended Goal must retain its exact usage-limit reason')
   }
+  if (value.phase === 'checkpointed' && value.failureReason !== null) {
+    throw new Error('checkpointed Goal cannot retain a failure reason')
+  }
 }
 
 function boundThreadId(active: ActiveGoalState): string {
@@ -387,6 +396,20 @@ function assertMissionHostState(value: unknown, config: MissionHostConfig): asse
   }
 }
 
+function assertLegacyHostStateCanUpgrade(value: JsonObject): void {
+  if (!isRecord(value.activeGoal)) {
+    return
+  }
+  const schemaVersion = String(value.schemaVersion)
+  const legacyPhases =
+    schemaVersion === 'workstation_control.rh_mission_host_state.v4'
+      ? ['planned', 'authorized', 'pending', 'registered']
+      : ['planned', 'authorized', 'pending', 'registered', 'suspended']
+  if (!legacyPhases.includes(String(value.activeGoal.phase))) {
+    throw new Error('legacy RH Mission Host state claims a phase its writer did not support')
+  }
+}
+
 export class JsonMissionHostStateStore implements MissionHostStateStore {
   constructor(private readonly config: MissionHostConfig) {}
 
@@ -406,7 +429,11 @@ export class JsonMissionHostStateStore implements MissionHostStateStore {
     } catch (error) {
       throw new Error('RH Mission Host state is not one JSON object', { cause: error })
     }
-    if (isRecord(value) && value.schemaVersion === LEGACY_HOST_STATE_SCHEMA_VERSION) {
+    if (
+      isRecord(value) &&
+      LEGACY_HOST_STATE_SCHEMA_VERSIONS.has(String(value.schemaVersion))
+    ) {
+      assertLegacyHostStateCanUpgrade(value)
       value = { ...value, schemaVersion: HOST_STATE_SCHEMA_VERSION }
     }
     assertMissionHostState(value, this.config)
@@ -504,9 +531,9 @@ function checkpointFromCall(
   request: unknown,
   result: JsonObject,
   active: ActiveGoalState,
-): void {
+): boolean {
   if (!isRecord(request) || request.operation !== 'checkpoint') {
-    return
+    return false
   }
   if (
     !exactKeys(request, ['schema_version', 'operation', 'input']) ||
@@ -517,7 +544,7 @@ function checkpointFromCall(
     throw new Error('checkpoint request must carry exact empty model input')
   }
   if (result.status !== 'completed') {
-    return
+    return false
   }
   if (result.operation !== 'checkpoint' || !isRecord(result.result)) {
     throw new Error('checkpoint result differs from the direct owner result envelope')
@@ -542,6 +569,7 @@ function checkpointFromCall(
   }
   requiredText(checkpoint.checkpoint_id, 'checkpoint result.checkpoint_id')
   boundThreadId(active)
+  return true
 }
 
 type MissionContinuation = 'continue' | 'pause' | 'closeout'
@@ -1376,7 +1404,7 @@ export class MissionHost {
     const retainedThreadId =
       active &&
       active.threadId !== null &&
-      ['pending', 'registered', 'suspended'].includes(active.phase)
+      ['pending', 'registered', 'suspended', 'checkpointed'].includes(active.phase)
         ? boundThreadId(active)
         : null
     let directoryStat: fs.Stats
@@ -1734,8 +1762,16 @@ export class MissionHost {
         rootThreadId,
         executiveEpochId,
       }, operationSignal(this.operatorSignal, context))
-      checkpointFromCall(call.arguments, result, active)
-      return this.projectDynamicToolResult(active, result, true)
+      const checkpointed = checkpointFromCall(call.arguments, result, active)
+      if (checkpointed) {
+        active.phase = 'checkpointed'
+        active.failureReason = null
+        await this.saveState()
+      }
+      const projected = await this.projectDynamicToolResult(active, result, true)
+      return checkpointed
+        ? { ...projected, terminalHandoff: 'owner_checkpoint' }
+        : projected
     } catch (error) {
       const active = this.activeGoal
       if (!active) {
@@ -1884,15 +1920,27 @@ export class MissionHost {
     const reconciliation = containedGoalReconciliation(factualFailureReason)
     let reconstruction = await this.reconstruct()
     let epoch = epochFromReconstruction(reconstruction)
+    const validatedOwnerCheckpoint =
+      stopReason === 'owner_checkpoint' ||
+      active.phase === 'checkpointed'
     const exactTerminal =
       epoch !== null &&
-      ['checkpointed', 'failed_before_checkpoint'].includes(epoch.state) &&
+      (
+        validatedOwnerCheckpoint
+          ? epoch.state === 'checkpointed'
+          : ['checkpointed', 'failed_before_checkpoint'].includes(epoch.state)
+      ) &&
       epoch.executiveEpochId === active.executiveEpochId &&
       (
         epoch.epochThreadId === active.threadId ||
         (epoch.state === 'failed_before_checkpoint' && epoch.epochThreadId === null)
       )
     if (!exactTerminal) {
+      if (validatedOwnerCheckpoint) {
+        throw new Error(
+          'owner reconstruction did not expose the validated checkpoint terminal during containment',
+        )
+      }
       if (
         epoch === null ||
         epoch.executiveEpochId !== active.executiveEpochId ||
@@ -2119,12 +2167,33 @@ export class MissionHost {
     boundary: CodexEpochBoundary,
     signal?: AbortSignal,
   ): Promise<EpochMonitorResult> {
+    const completeCommittedCheckpoint = async (): Promise<EpochMonitorResult | null> => {
+      const active = this.requireActive()
+      const rootThreadId = boundThreadId(active)
+      if (active.phase !== 'checkpointed') {
+        return null
+      }
+      const contained = await this.containActive(
+        boundary,
+        'owner_checkpoint',
+        'owner_checkpoint',
+      )
+      return { status: 'completed', reconstruction: contained.reconstruction }
+    }
     for (;;) {
       if (signal?.aborted) {
         await this.containActive(boundary, 'operator_stop', 'operator_stop')
         return { status: 'operator_stop' }
       }
+      const committedBeforeRead = await completeCommittedCheckpoint()
+      if (committedBeforeRead) {
+        return committedBeforeRead
+      }
       const observed = await boundary.readGoalEpochState(identity.threadId, signal)
+      const committedDuringRead = await completeCommittedCheckpoint()
+      if (committedDuringRead) {
+        return committedDuringRead
+      }
       const active = this.requireActive()
       const rootThreadId = boundThreadId(active)
       if (
@@ -2230,6 +2299,9 @@ export class MissionHost {
         return await this.monitorEpoch(identity, boundary, signal)
       } catch (error) {
         if (this.activeGoal) {
+          if (this.requireActive().phase === 'checkpointed') {
+            throw error
+          }
           try {
             if (signal?.aborted) {
               await this.containActive(boundary, 'operator_stop', 'operator_stop')
@@ -2309,6 +2381,9 @@ export class MissionHost {
         if (!this.activeGoal) {
           throw error
         }
+        if (this.requireActive().phase === 'checkpointed') {
+          throw error
+        }
         try {
           if (signal?.aborted) {
             await this.containActive(boundary, 'operator_stop', 'operator_stop', recovery)
@@ -2359,6 +2434,36 @@ export class MissionHost {
       return { reconstruction, usageLimited: false }
     }
     this.activeGoal = active
+    const ownerEpoch = epochFromReconstruction(reconstruction)
+    if (
+      active.threadId !== null &&
+      active.executiveEpochId !== null &&
+      (
+        active.phase === 'checkpointed' ||
+        (
+          ownerEpoch?.state === 'checkpointed' &&
+          ownerEpoch.executiveEpochId === active.executiveEpochId &&
+          ownerEpoch.epochThreadId === active.threadId
+        )
+      )
+    ) {
+      this.historicalEpochBindings.set(active.threadId, active.executiveEpochId)
+      const recoveryPhase = active.phase === 'pending' ? 'pending' : 'registered'
+      const contained = await this.withBoundary(
+        active.workspaceRoot,
+        (boundary) => this.containActive(
+          boundary,
+          'owner_checkpoint',
+          'owner_checkpoint',
+          {
+            phase: recoveryPhase,
+            expectedObjective: active.objective,
+          },
+        ),
+        signal,
+      )
+      return { reconstruction: contained.reconstruction, usageLimited: false }
+    }
     if (active.phase === 'suspended') {
       throw new Error('suspended Goal must use the explicit resume lifecycle')
     }
@@ -2487,7 +2592,10 @@ export class MissionHost {
       missionContinuationFromReconstruction(reconstruction) === 'pause' &&
       (initialEpoch === null ||
         ['checkpointed', 'failed_before_checkpoint'].includes(initialEpoch.state))
-    if (this.state.activeGoal?.phase === 'suspended') {
+    if (
+      this.state.activeGoal?.phase === 'suspended' &&
+      initialEpoch?.state !== 'checkpointed'
+    ) {
       const resumed = await this.resumeSuspendedGoal(reconstruction, signal)
       if (resumed.status === 'operator_stop') {
         return { status: 'operator_stopped' }

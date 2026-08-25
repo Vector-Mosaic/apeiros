@@ -134,6 +134,8 @@ export type DynamicToolCall = {
 export type DynamicToolCallResult = {
   success: boolean
   contentItems: readonly { type: 'inputText'; text: string }[]
+  /** Internal lifecycle intent consumed by Core and never sent over App Server JSON-RPC. */
+  terminalHandoff?: 'owner_checkpoint'
 }
 
 export type GoalEpochOperationContext = Readonly<{
@@ -191,6 +193,7 @@ export type GoalEpochState = {
 }
 
 export type GoalEpochStopReason =
+  | 'owner_checkpoint'
   | 'usage_limited'
   | 'operator_stop'
   | 'boundary_shutdown'
@@ -299,6 +302,7 @@ type ValidatedBoundedGoalEpochRequest = {
 type DescendantRuntime = {
   threadId: string
   parentThreadId: string
+  admittedForMaterial: boolean
   agentPath: string | null
   depth: number
   activeTurnId: string | null
@@ -1297,11 +1301,22 @@ function coerceDynamicToolResult(value: DynamicToolCallResult): DynamicToolCallR
     !Array.isArray(value.contentItems) ||
     value.contentItems.some(
       (item) => !item || item.type !== 'inputText' || typeof item.text !== 'string',
-    )
+    ) ||
+    (
+      value.terminalHandoff !== undefined &&
+      value.terminalHandoff !== 'owner_checkpoint'
+    ) ||
+    (value.terminalHandoff !== undefined && !value.success)
   ) {
     throw new Error('dynamic tool handler returned the wrong shape')
   }
-  return value
+  return {
+    success: value.success,
+    contentItems: value.contentItems,
+    ...(value.terminalHandoff === undefined
+      ? {}
+      : { terminalHandoff: value.terminalHandoff }),
+  }
 }
 
 class JsonRpcResponseError extends Error {
@@ -1681,6 +1696,7 @@ export class CodexAppServerBoundary
     const descendant: DescendantRuntime = {
       threadId,
       parentThreadId,
+      admittedForMaterial: !parent.runtime.stopping,
       agentPath: null,
       depth,
       activeTurnId: null,
@@ -1755,6 +1771,9 @@ export class CodexAppServerBoundary
     const recipientThreadId = this.threadIdForAgentPath(runtime, message.recipient)
     if (!author || !recipientThreadId) {
       return false
+    }
+    if (!author.admittedForMaterial) {
+      return true
     }
     if (
       this.directParentAgentPath(message.author) !== message.recipient ||
@@ -1831,6 +1850,7 @@ export class CodexAppServerBoundary
     const item = message?.params?.item
     if (
       binding.descendant &&
+      binding.descendant.admittedForMaterial &&
       item?.type === 'message' &&
       item.role === 'assistant' &&
       item.phase !== 'commentary' &&
@@ -1905,6 +1925,9 @@ export class CodexAppServerBoundary
       return
     }
     if (item.tool === 'spawnAgent') {
+      if (binding.runtime.stopping) {
+        return
+      }
       const sender = this.findBinding(senderThreadId)
       if (
         (binding.descendant?.depth ?? 0) >= GOAL_DELEGATION_MAX_DEPTH ||
@@ -1943,6 +1966,9 @@ export class CodexAppServerBoundary
       return
     }
     if (item.tool === 'sendInput' && typeof item.prompt === 'string') {
+      if (binding.runtime.stopping) {
+        return
+      }
       for (const childThreadId of receiverThreadIds) {
         const child = this.findBinding(childThreadId)
         if (!child?.descendant || child.rootThreadId !== binding.rootThreadId) {
@@ -1984,6 +2010,9 @@ export class CodexAppServerBoundary
             new GoalDelegationParentError(),
           )
           return
+        }
+        if (!child.descendant.admittedForMaterial) {
+          continue
         }
         if (typeof state?.message !== 'string') {
           continue
@@ -2054,7 +2083,9 @@ export class CodexAppServerBoundary
         binding.descendant.status = 'active'
       } else {
         binding.runtime.activeTurnId = turnId
-        binding.runtime.acceptingTools = true
+        if (!binding.runtime.stopping) {
+          binding.runtime.acceptingTools = true
+        }
         binding.runtime.resolveFirstTurn(turnId)
       }
       return
@@ -2202,12 +2233,12 @@ export class CodexAppServerBoundary
       return
     }
     const operationSignal = binding.runtime.dynamicOperationController.signal
-    const resultPromise =
+    const resultPromise: Promise<DynamicToolCallResult> =
       cached?.result ??
       this.options
         .dynamicToolHandler(call, { signal: operationSignal })
         .then(coerceDynamicToolResult)
-        .catch((error) => {
+        .catch((error): DynamicToolCallResult => {
           if (!operationSignal.aborted) {
             this.triggerFatalContainment('unknown_effect', error)
           }
@@ -2224,7 +2255,29 @@ export class CodexAppServerBoundary
     if (!cached) {
       this.dynamicToolCalls.set(key, { fingerprint, result: resultPromise })
     }
-    this.respondToServerRequest(message.id, await resultPromise)
+    const result = await resultPromise
+    const terminalRuntime =
+      result.terminalHandoff === 'owner_checkpoint' &&
+      this.activeGoals.get(binding.rootThreadId) === binding.runtime
+        ? binding.runtime
+        : null
+    if (terminalRuntime) {
+      // This runs while the checkpoint request still owns the serialized message
+      // queue. It closes later tool/material admission before the success response
+      // can let the root issue fresh native collaboration work.
+      this.closeAdmission(terminalRuntime)
+    }
+    try {
+      this.respondToServerRequest(message.id, {
+        success: result.success,
+        contentItems: result.contentItems,
+      })
+    } finally {
+      if (terminalRuntime) {
+        // Do not await containment here: stop drains this same serialized queue.
+        this.scheduleStop(binding.rootThreadId, 'owner_checkpoint')
+      }
+    }
   }
 
   private triggerFatalContainment(reason: GoalEpochStopReason, error: unknown): void {
@@ -3386,10 +3439,19 @@ export class CodexAppServerBoundary
     runtime.stopping = true
     runtime.acceptingTools = false
     runtime.rejectFirstTurn(new Error('bounded Goal stopped before its first turn: ' + reason))
-    this.cancelRuntimeOperations(runtime, 'bounded Goal operation cancelled: ' + reason)
+    const ownerCheckpoint = reason === 'owner_checkpoint'
+    if (ownerCheckpoint) {
+      this.cancelRuntimeDynamicOperations(runtime, 'bounded Goal owner operation cancelled: ' + reason)
+    } else {
+      this.cancelRuntimeOperations(runtime, 'bounded Goal operation cancelled: ' + reason)
+    }
     const stopPromise = (async () => {
-      await this.messageQueue
-      await Promise.all([...runtime!.pendingMaterials.values()])
+      if (ownerCheckpoint) {
+        await this.drainRuntimeMessagesAndMaterials(runtime!)
+      } else {
+        await this.messageQueue
+        await Promise.all([...runtime!.pendingMaterials.values()])
+      }
       let callbackError: unknown = null
       try {
         await this.invokeScopedStopCallback(this.stopContext(threadId, runtime!.activeTurnId, reason))
@@ -3397,8 +3459,13 @@ export class CodexAppServerBoundary
         callbackError = error
       }
       const containment = await this.containThreads(runtime!)
+      if (ownerCheckpoint) {
+        await this.drainRuntimeMessagesAndMaterials(runtime!)
+      }
       let goal = await this.getThreadGoal(threadId).catch(() => runtime!.goal)
-      if (goal?.status === 'active') {
+      if (goal && ownerCheckpoint) {
+        goal = { ...goal, status: 'complete' }
+      } else if (goal?.status === 'active') {
         const paused = await this.request('thread/goal/set', { threadId, status: 'paused' }).catch(
           () => null,
         )

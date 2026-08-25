@@ -334,6 +334,11 @@ terminates and reconciles that Goal while committed Mission state and exact
 captured material remain available to a freshly authorized successor. If no
 checkpoint was cut, the epoch receives only a factual
 failed-before-checkpoint terminal and no fabricated semantic disposition.
+Once a Continuation Checkpoint commits, that checkpoint is the epoch terminal:
+the Host durably enters its checkpointed handoff phase and closes further Goal
+admission before returning the result, then contains the root and descendants
+without accepting fresh post-checkpoint research. Restart recovery preserves
+that successful terminal even if immediate owner readback is stale or conflicting.
 Mission-wide fencing is reserved for owner emergency stop or shared or uncertain
 effect, authority, identity, writer, lease, credential, security, or containment
 failure. Recovery preserves and reconciles; it never interprets, fabricates a

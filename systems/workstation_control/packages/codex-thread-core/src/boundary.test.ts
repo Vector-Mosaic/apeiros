@@ -183,6 +183,8 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
   startResultOverrides: Record<string, unknown> = {}
   threadListPageOverride: ((params: Record<string, unknown>) => unknown) | null = null
   suppressAutomaticTurnStart = false
+  afterServerResponse:
+    ((requestId: string | number, result: DynamicToolCallResult) => void) | null = null
 
   constructor(options: CodexAppServerBoundaryOptions = {}) {
     super('codex', WORKSPACE, {
@@ -251,6 +253,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
     result: DynamicToolCallResult,
   ): void {
     this.responses.push({ id: requestId, result })
+    this.afterServerResponse?.(requestId, result)
   }
 
   protected override async request(
@@ -2204,6 +2207,111 @@ test('dynamic root effects are executed once and replayed from the internal dedu
   assert.deepEqual(boundary.responses[0]?.result, boundary.responses[1]?.result)
 
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('owner checkpoint response closes admission and contains the Goal before fresh collaboration enters custody', async () => {
+  const calls: string[] = []
+  const observations: GoalEpochNativeMaterialObservation[] = []
+  const stopContexts: GoalEpochStopContext[] = []
+  const lifecycleEvents: string[] = []
+  let missionFenceCalls = 0
+  const existingChildThreadId = 'existing-before-checkpoint'
+  const freshChildThreadId = 'fresh-after-checkpoint'
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (call) => {
+      calls.push(String(paramsOf(call.arguments).value))
+      return {
+        success: true,
+        contentItems: [{ type: 'inputText', text: 'checkpointed' }],
+        terminalHandoff: 'owner_checkpoint',
+      }
+    },
+    onNativeMaterialObserved: async (observation) => {
+      observations.push(observation)
+    },
+    onGoalTermination: async (context) => {
+      lifecycleEvents.push('termination')
+      stopContexts.push(context)
+    },
+    onMissionFence: async () => {
+      missionFenceCalls += 1
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: [DYNAMIC_TOOL] }))
+  await boundary.deliver(spawnItem(existingChildThreadId))
+  boundary.afterServerResponse = (requestId) => {
+    if (requestId !== 'checkpoint-response') {
+      return
+    }
+    lifecycleEvents.push('response')
+    boundary.childTree.set(ROOT_THREAD_ID, [existingChildThreadId, freshChildThreadId])
+    void boundary.deliver(spawnItem(freshChildThreadId))
+    void boundary.deliver({
+      method: 'thread/started',
+      params: {
+        thread: { id: freshChildThreadId, parentThreadId: ROOT_THREAD_ID },
+      },
+    })
+    void boundary.deliver(sendInputItem(existingChildThreadId, 'Do fresh work after the checkpoint.'))
+    void boundary.deliver(waitItem(existingChildThreadId, 'Late authentic output.'))
+    void boundary.deliver(waitItem(freshChildThreadId, 'Fresh post-checkpoint output.'))
+  }
+
+  await boundary.deliver(
+    dynamicToolRequest('checkpoint-response', ROOT_THREAD_ID, 'checkpoint-call', 'checkpoint'),
+  )
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  const stopped = await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'owner_checkpoint')
+
+  assert.deepEqual(calls, ['checkpoint'])
+  assert.deepEqual(Object.keys(boundary.responses[0]?.result ?? {}).sort(), [
+    'contentItems',
+    'success',
+  ])
+  assert.equal(boundary.responses[0]?.result.success, true)
+  assert.deepEqual(
+    observations.map(({ materialKind, childThreadId, content }) => ({
+      materialKind,
+      childThreadId,
+      content,
+    })),
+    [
+      {
+        materialKind: 'assignment',
+        childThreadId: existingChildThreadId,
+        content: 'Investigate the assigned mathematical route.',
+      },
+      {
+        materialKind: 'output',
+        childThreadId: existingChildThreadId,
+        content: 'Late authentic output.',
+      },
+    ],
+  )
+  assert.deepEqual(lifecycleEvents, ['response', 'termination'])
+  assert.deepEqual(stopContexts.map(({ reason }) => reason), ['owner_checkpoint'])
+  assert.equal(stopContexts[0]?.containmentScope, 'goal_local')
+  assert.equal(missionFenceCalls, 0)
+  assert.equal(stopped.goal?.status, 'complete')
+  assert.equal(stopped.descendantsContained, 2)
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === freshChildThreadId,
+    ),
+    true,
+  )
+  assert.equal(
+    boundary.requests.filter(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ).length,
+    1,
+  )
+  await boundary.deliver(
+    dynamicToolRequest('checkpoint-replay', ROOT_THREAD_ID, 'checkpoint-call', 'checkpoint'),
+  )
+  assert.equal(boundary.responses.at(-1)?.result.success, false)
+  assert.deepEqual(calls, ['checkpoint'])
+  assert.deepEqual(stopContexts.map(({ reason }) => reason), ['owner_checkpoint'])
 })
 
 test('dynamic tool results larger than four MiB are returned without a repository byte ceiling', async () => {
