@@ -84,6 +84,13 @@ to Codex workers; interprets their outputs; and chooses continuation,
 redirection, pause, or closeout inside the effective Mission envelope. It
 requests state and external-effect operations through typed owning boundaries.
 
+Strategy `pause` stops automatic successor allocation by the current Host
+process without making the decision operationally irreversible. After that
+process exits, a later explicit operator start may open one new undecided
+Executive Epoch to reconsider the paused Strategy from current owner state.
+That start supplies no mathematical evidence and does not silently change
+Strategy to `continue`; `closeout` and an ineffective Mission remain final.
+
 Its core research loop is semantic rather than procedural: compare the current
 opportunity portfolio; choose one or more deliberately distinct research bets;
 use whatever combination of reasoning, construction, source transfer,

@@ -1909,8 +1909,14 @@ export class MissionHost {
         },
       },
     ]
+    const resumedFromPause = missionContinuationFromReconstruction(reconstruction) === 'pause'
     const ownerOrientation = [
       'Begin undecided from the purpose-shaped recovery opening below rather than inheriting an earlier epoch conclusion.',
+      ...(resumedFromPause
+        ? [
+            'This explicit operator start reopens one reconsideration epoch after a Strategy pause. It is permission to reassess the current frontier, not evidence for any mathematical conclusion and not an instruction to continue automatically; record a truthful continue, pause, or closeout decision from the work.',
+          ]
+        : []),
       'Use orient and lossless retrieve routes for any exact owner material needed beyond this compact opening.',
       'Exercise independent mathematical judgment through ordinary research, Strategy, and Continuation Checkpoint semantics.',
       `Current owner recovery opening:\n${JSON.stringify({
@@ -2165,6 +2171,13 @@ export class MissionHost {
     await this.cleanupStalePagedToolResults()
     this.bridge = this.bridgeFactory()
     let reconstruction = await this.reconstruct(signal)
+    const initialEpoch = epochFromReconstruction(reconstruction)
+    const explicitPausedReconsideration =
+      this.state.activeGoal === null &&
+      missionIsEffective(reconstruction) &&
+      missionContinuationFromReconstruction(reconstruction) === 'pause' &&
+      (initialEpoch === null ||
+        ['checkpointed', 'failed_before_checkpoint'].includes(initialEpoch.state))
     const recovered = await this.recoverActiveGoal(reconstruction, signal)
     reconstruction = recovered.reconstruction
     if (recovered.usageLimited) {
@@ -2185,7 +2198,16 @@ export class MissionHost {
     if (!missionIsEffective(reconstruction)) {
       return { status: 'stopped_semantically' }
     }
-    if (missionContinuationFromReconstruction(reconstruction) !== 'continue') {
+    // A paused Strategy prevents automatic successor epochs within this Host
+    // process.  A later systemd start is operator-explicit (the unit is
+    // disabled with Restart=no), so it reopens exactly one reconsideration
+    // epoch.  Closeout remains terminal.  Without this distinction, nothing
+    // inside the Mission could ever revise a truthful pause.
+    const initialContinuation = missionContinuationFromReconstruction(reconstruction)
+    if (
+      initialContinuation === 'closeout' ||
+      (initialContinuation === 'pause' && !explicitPausedReconsideration)
+    ) {
       return { status: 'stopped_semantically' }
     }
     while (!signal?.aborted) {

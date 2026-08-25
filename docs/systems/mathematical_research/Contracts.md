@@ -179,6 +179,12 @@ reconsideration/reversal/revival conditions, and `continue`, `pause`, or
 `closeout`. There is no numerical score, quota, fixed portfolio, mandatory
 worker choreography, or automatic continuation rule.
 
+`pause` stops automatic successor epochs in the current Host process. A later
+explicit operator start may create one undecided Executive Epoch that
+reconsiders the paused Strategy from current owner state; start neither edits
+Strategy nor counts as evidence. `closeout` and an ineffective Mission remain
+terminal. No separate resume record, receipt, or lifecycle owner exists.
+
 ## Formal Session and Attempt contract
 
 A formal Session may be created only from one current Strategy-selected

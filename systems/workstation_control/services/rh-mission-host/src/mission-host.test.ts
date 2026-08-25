@@ -1514,22 +1514,67 @@ test('Strategy pause stops the Host without adding a checkpoint decision field',
   }
 })
 
-test('fresh Host state accepts owner failed terminal and obeys Strategy pause', async () => {
-  const harness = await createHarness([])
-  harness.bridge.seedFailure(null, 'boundary_failure', 'epoch.owner-terminal')
-  harness.bridge.setContinuation('pause')
+test('explicit Host start reopens one reconsideration epoch after a checkpointed Strategy pause', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
+    { kind: 'semantic_stop' },
+  ])
   try {
-    const result = await createHost(harness).run()
+    const paused = await createHost(harness).run()
+    const reconsidered = await createHost(harness).run()
 
-    assert.equal(result.status, 'stopped_semantically')
-    assert.equal(harness.bridge.authorizations.length, 0)
-    assert.equal(harness.boundaryFactory.requests.length, 0)
+    assert.equal(paused.status, 'stopped_semantically')
+    assert.equal(reconsidered.status, 'stopped_semantically')
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    assert.match(
+      String(harness.boundaryFactory.requests[1]!.developerInstructions),
+      /explicit operator start reopens one reconsideration epoch after a Strategy pause/,
+    )
+    assert.deepEqual(
+      harness.bridge.semantics.map(({ request }) =>
+        (request as Record<string, unknown>).operation),
+      ['interpret_material', 'record_strategy', 'checkpoint', 'record_strategy', 'checkpoint'],
+    )
     assert.deepEqual(Object.keys(harness.store.state).sort(), [
       'activeGoal',
       'missionId',
       'schemaVersion',
       'updatedAt',
     ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('explicit Host start reopens one reconsideration epoch after a failed terminal under Strategy pause', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  harness.bridge.seedFailure(null, 'boundary_failure', 'epoch.owner-terminal')
+  harness.bridge.setContinuation('pause')
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.match(
+      String(harness.boundaryFactory.requests[0]!.developerInstructions),
+      /explicit operator start reopens one reconsideration epoch after a Strategy pause/,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('explicit Host start does not reopen a Strategy closeout', async () => {
+  const harness = await createHarness([])
+  harness.bridge.setContinuation('closeout')
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.bridge.authorizations.length, 0)
+    assert.equal(harness.boundaryFactory.requests.length, 0)
   } finally {
     await cleanup(harness)
   }

@@ -171,6 +171,13 @@ reconsideration conditions, and the checkpoint—not the predecessor's entire
 transcript. It begins undecided and may continue, revise, redirect, pause, or
 close out through ordinary Strategy and checkpoint semantics.
 
+A Strategy `pause` stops automatic successor epochs within the current Host
+process. Once that process has exited, a later explicit operator start may
+open exactly one new undecided reconsideration epoch from the paused terminal;
+it is not evidence and does not preselect `continue`. A pause reached during
+that new epoch stops the process again. `closeout` and an ineffective Mission
+are not reopened by start.
+
 Checkpoint input remains exactly empty and proof-neutral. Inside the existing
 atomic checkpoint write scope, the owner rereads the exact bound event and
 current Store metadata. If no durable project commit exists after that bound
