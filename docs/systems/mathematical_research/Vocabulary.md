@@ -190,9 +190,9 @@ indispensable ground. Exact plaintext native collaboration exposed by the
 pinned runtime, including returned worker output, plus exact root material
 explicitly adopted for interpretation from a labeled channel such as
 `web_search` or `shell`, is preserved in an immutable raw-capture lineage before
-mathematical judgment. Provider-encrypted Multi-Agent V2 task content is not
-misrepresented as readable. Root adoption is selective and does not inventory
-every tool result.
+mathematical judgment. The pinned V1 boundary preserves readable leaf
+assignments and attributable returned plaintext output. Root adoption is
+selective and does not inventory every tool result.
 A raw capture is untrusted, uninterpreted material with only mechanically
 established custody and provenance; it is not itself a global mathematical
 verdict. One capture may yield zero, one, or several Evidence Items, each
@@ -682,7 +682,7 @@ owns implementation truth.
 **Intentionally deferred.** The current source implements the direct executive,
 Context/Evidence/Candidate/Branch/Strategy owners, exact nine-operation
 semantic surface, checkpointed successor rollover, and optional formal Session
-bridge. The first genuine smoke and current repair frontier are recorded in
+bridge. The genuine-smoke findings and current recovery frontier are recorded in
 [Status](Status.md). Source integration and runtime health do not themselves
 activate a long Mission or establish mathematical progress.
 

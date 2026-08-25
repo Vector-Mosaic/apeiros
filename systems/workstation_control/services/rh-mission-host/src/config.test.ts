@@ -22,7 +22,7 @@ const PINNED_MODEL_CATALOG_SOURCE = path.resolve(
   'assets',
   `codex-model-catalog.${PINNED_CODEX_CLI_VERSION}.json`,
 )
-const PINNED_MODEL_CATALOG_SHA256 = 'b4a5a6e195d5344ccd20a8d8553482bbea9e375eaef709facf9b8e5ce227cc79'
+const PINNED_MODEL_CATALOG_SHA256 = 'afc476350aee69efab63a9c5560c534e358f341e9dd6b0b4b45a00fdc0de91f1'
 
 function modelProjection(): Record<string, unknown> {
   const inputSchema = {
@@ -186,6 +186,7 @@ test('pinned model catalog preserves Sol/Ultra and removes finite internal resul
   assert.equal(Object.keys(model).length, 35)
   assert.equal(model.slug, 'gpt-5.6-sol')
   assert.equal(model.default_reasoning_level, 'ultra')
+  assert.equal(model.multi_agent_version, 'v1')
   assert.deepEqual(model.supported_reasoning_levels, [
     { effort: 'ultra', description: 'Maximum reasoning with automatic task delegation' },
   ])
@@ -262,6 +263,19 @@ test('config rejects model-catalog policy drift before starting Codex', () => {
     models: Array<Record<string, unknown>>
   }
   catalog.models[0]!.default_reasoning_level = 'low'
+  fs.writeFileSync(built.modelCatalogPath, JSON.stringify(catalog))
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', built.overrides),
+    /exact Sol\/Ultra policy/,
+  )
+})
+
+test('config rejects a model catalog that re-enables transitive Multi-Agent V2', () => {
+  const built = fixture()
+  const catalog = JSON.parse(fs.readFileSync(built.modelCatalogPath, 'utf8')) as {
+    models: Array<Record<string, unknown>>
+  }
+  catalog.models[0]!.multi_agent_version = 'v2'
   fs.writeFileSync(built.modelCatalogPath, JSON.stringify(catalog))
   assert.throws(
     () => readMissionHostConfig('mission.rh', built.overrides),

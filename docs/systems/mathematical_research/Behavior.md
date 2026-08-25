@@ -81,11 +81,17 @@ challenges, or truthfully revises them.
 
 ## Adaptive research and learning
 
-The coordinating executive may do useful work itself or select whatever native
-worker portfolio serves the current mathematical frontier. Zero workers is
-valid; multiple concurrent workers are valid. The repository imposes no worker
-count, epoch count, Attempt count, token, elapsed-time, Context, objective,
-tool, output, or cumulative-compute stopping rule.
+The coordinating executive may do useful work itself or select whatever
+root-brokered, depth-one worker portfolio serves the current mathematical
+frontier. Zero workers is valid; multiple sibling workers are valid. For a
+serious branch, one lead plus an alternative constructor and hostile checker is
+the ordinary functional pod, not a quota. Every worker is a leaf; it proposes
+follow-on roles to the root, and the Mission boundary independently contains
+any nested spawn/thread event. The root relays helper results to a delegated lead
+for synthesis before expanding that branch, or synthesizes them itself when it
+is the branch lead. The repository imposes no lifetime worker count, epoch count,
+Attempt count, token, elapsed-time, Context, objective, tool, output, or
+cumulative-compute stopping rule.
 
 Assignments are deliberately different research bets rather than fixed roles
 or a mandatory choreography. Workers may construct, transfer, compute,
@@ -93,12 +99,20 @@ formalize, falsify, challenge, repair, or recombine. Purpose-shaped Context
 preserves the relied-on question and ground; it is grouped by question and
 purpose rather than worker count. Mission schema discovery and owner operations
 remain with the root executive because native workers do not receive the
-`rh_mission` console. Plaintext native collaboration exposed by the pinned
-runtime, including returned output, is captured before interpretation; the
-provider-encrypted Multi-Agent V2 initial task body is not falsely called
-readable. Incidental nickname, task-path, notification order, lifecycle event,
+`rh_mission` console. The pinned V1 boundary captures readable assignments and
+attributable returned plaintext output before interpretation. Incidental
+nickname, task-path, notification order, lifecycle event,
 or model-attestation mismatches do not erase attributable mathematical material
 or become research-admission gates.
+
+Provider usage exhaustion is nonsemantic suspension. The same bound Executive
+Epoch, root thread, exact captures, and completed page-backed owner results
+remain available; no failed-before-checkpoint event or automatic retry is
+created. Already-arrived native material finishes custody, while an in-flight
+effectful owner operation is cancelled and any durable effect remains subject
+to its existing owner reconciliation/replay contract. Bound page files survive
+the pre-marker crash window until durable Goal recovery classifies the
+interruption. A later explicit start revalidates and resumes that exact Goal.
 
 Every interpretation preserves its exact scope, strength, limitations, and
 causal relevance. Failed branches retain exact failure causes, non-exclusions,

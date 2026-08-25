@@ -246,7 +246,10 @@ formal Attempt, or operator checkpoint authorizes any of them.
 
 The fixed provider is `gpt-5.6-sol` with reasoning effort `ultra` and no model
 fallback. The repository supplies no research token budget or hidden stop rule.
-Native delegation is available without a repository worker-count ceiling.
+Native delegation uses root-brokered depth-one V1 workers. The root may create
+whatever sibling portfolio the mathematics needs over time; leaf workers cannot
+spawn, the Mission boundary independently contains any nested spawn/thread
+event, and there is no repository lifetime worker-count ceiling.
 
 [Private operational or separate-project material omitted.]
 

@@ -45,15 +45,32 @@ type EpochScenario =
   | Readonly<{ kind: 'large_read' }>
   | Readonly<{ kind: 'large_read_tamper' }>
   | Readonly<{ kind: 'large_read_unconsumed_usage_limited' }>
+  | Readonly<{ kind: 'large_read_final_page_unacknowledged_usage_limited' }>
+  | Readonly<{ kind: 'resume_large_read' }>
+  | Readonly<{ kind: 'resume_final_page_replay' }>
   | Readonly<{ kind: 'core_cancel_dynamic' }>
   | Readonly<{ kind: 'core_cancel_material' }>
   | Readonly<{ kind: 'formal_attempt' }>
   | Readonly<{ kind: 'pre_identity_start_failure'; stopFailure?: string }>
+  | Readonly<{ kind: 'resume_contract_failure' }>
+  | Readonly<{ kind: 'resume_usage_limited' }>
   | Readonly<{
       kind: 'recovery'
       stoppedStatus?: 'complete' | 'usageLimited'
       discoverMaterializedStart?: boolean
     }>
+
+type LargePageDescriptor = Readonly<{
+  handle: string
+  nextOffset: number
+  content: string
+}>
+
+type FinalPageReplay = Readonly<{
+  handle: string
+  offset: number
+  projectedText: string
+}>
 
 function isRecordForTest(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -566,8 +583,13 @@ class ScriptedBoundary {
     readonly workspaceRoot: string,
     private readonly callbacks: CodexEpochBoundaryCallbacks,
     private readonly scenario: EpochScenario,
-    private readonly threadId: string,
-    private readonly onLargePageDescriptor: ((handle: string) => Promise<void> | void) | null,
+    private threadId: string,
+    private readonly onLargePageDescriptor:
+      ((descriptor: LargePageDescriptor) => Promise<void> | void) | null,
+    private readonly retainedLargePage: () => LargePageDescriptor | null,
+    private readonly onFinalPageReplay:
+      ((descriptor: FinalPageReplay) => Promise<void> | void) | null,
+    private readonly retainedFinalPageReplay: () => FinalPageReplay | null,
   ) {}
 
   async start(): Promise<void> {}
@@ -600,6 +622,24 @@ class ScriptedBoundary {
       workspaceRoot: this.workspaceRoot,
       instructionSources: [],
     }
+  }
+
+  async resumeBoundedGoalEpoch(threadId: string, request: unknown): Promise<any> {
+    this.threadId = threadId
+    this.request = request as Record<string, unknown>
+    if (this.scenario.kind === 'resume_contract_failure') {
+      throw new Error('simulated resumed Goal contract failure')
+    }
+    if (this.scenario.kind === 'resume_usage_limited') {
+      await this.callbacks.onGoalTermination({
+        threadId: this.threadId,
+        turnId: `turn.${this.threadId}`,
+        reason: 'usage_limited',
+        containmentScope: 'goal_local',
+      })
+      throw new Error('simulated usage limit while resume was activating')
+    }
+    return { threadId }
   }
 
   private toolCall(tool: string, argumentsValue: Record<string, unknown>, suffix: string): any {
@@ -688,6 +728,39 @@ class ScriptedBoundary {
       const page = JSON.parse(projected.contentItems[0].text) as Record<string, unknown>
       assert.equal(page.transport, 'host_private_json_pages')
       assert.equal(page.complete, false)
+      assert.equal(typeof page.handle, 'string')
+      assert.equal(Number.isSafeInteger(page.next_offset), true)
+      await this.onLargePageDescriptor?.({
+        handle: String(page.handle),
+        nextOffset: Number(page.next_offset),
+        content: String(page.content),
+      })
+      return
+    }
+    if (this.scenario.kind === 'large_read_final_page_unacknowledged_usage_limited') {
+      let projected = await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'retrieve', input: { handle: 'ordinary.large' } }, 'large'),
+      )
+      let page = JSON.parse(projected.contentItems[0].text) as Record<string, unknown>
+      assert.equal(page.transport, 'host_private_json_pages')
+      while (page.complete !== true) {
+        const offset = Number(page.next_offset)
+        projected = await this.requireSuccessfulToolCall(
+          this.toolCall(
+            'rh_mission_page',
+            { handle: page.handle, offset },
+            `unacknowledged-page.${String(offset)}`,
+          ),
+        )
+        page = JSON.parse(projected.contentItems[0].text) as Record<string, unknown>
+        if (page.complete === true) {
+          await this.onFinalPageReplay?.({
+            handle: String(page.handle),
+            offset,
+            projectedText: String(projected.contentItems[0].text),
+          })
+        }
+      }
       return
     }
     if (this.scenario.kind === 'core_cancel_dynamic') {
@@ -721,7 +794,11 @@ class ScriptedBoundary {
       )
       const page = JSON.parse(projected.contentItems[0].text) as Record<string, unknown>
       assert.equal(page.transport, 'host_private_json_pages')
-      await this.onLargePageDescriptor?.(String(page.handle))
+      await this.onLargePageDescriptor?.({
+        handle: String(page.handle),
+        nextOffset: Number(page.next_offset),
+        content: String(page.content),
+      })
       const tampered = await this.callbacks.onDynamicToolCall(
         this.toolCall(
           'rh_mission_page',
@@ -732,6 +809,52 @@ class ScriptedBoundary {
       )
       assert.equal(tampered.success, false)
       this.tamperFailureText = tampered.contentItems.map(({ text }) => text).join('\n')
+      await this.recordContinuation('closeout', 'strategy')
+      await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
+      )
+      return
+    }
+    if (this.scenario.kind === 'resume_large_read') {
+      const retained = this.retainedLargePage()
+      assert.ok(retained)
+      let encoded = retained.content
+      let offset = retained.nextOffset
+      for (;;) {
+        const projected = await this.requireSuccessfulToolCall(
+          this.toolCall(
+            'rh_mission_page',
+            { handle: retained.handle, offset },
+            `resumed-page.${String(offset)}`,
+          ),
+        )
+        const page = JSON.parse(projected.contentItems[0].text) as Record<string, unknown>
+        encoded += String(page.content)
+        if (page.complete === true) {
+          break
+        }
+        offset = Number(page.next_offset)
+      }
+      this.largeReadResult = JSON.parse(encoded) as JsonObject
+      await this.recordContinuation('closeout', 'strategy')
+      await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
+      )
+      return
+    }
+    if (this.scenario.kind === 'resume_final_page_replay') {
+      const retained = this.retainedFinalPageReplay()
+      assert.ok(retained)
+      const projected = await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission_page',
+          { handle: retained.handle, offset: retained.offset },
+          `replayed-final-page.${String(retained.offset)}`,
+        ),
+      )
+      assert.equal(projected.contentItems[0].text, retained.projectedText)
+      const page = JSON.parse(projected.contentItems[0].text) as Record<string, unknown>
+      assert.equal(page.complete, true)
       await this.recordContinuation('closeout', 'strategy')
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
@@ -837,8 +960,13 @@ class ScriptedBoundary {
     const hasActiveTurn = status !== 'complete' && status !== 'blocked'
     return {
       goal: {
-        objective: String(this.request?.objective ?? 'recovery'),
+        threadId: this.threadId,
+        objective: String(this.request?.objective ?? MISSION_OBJECTIVE),
         status,
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        createdAt: 1,
+        updatedAt: 1,
         workspaceRoot: this.workspaceRoot,
       },
       threadStatus: hasActiveTurn ? 'active' : 'idle',
@@ -852,6 +980,7 @@ class ScriptedBoundary {
     if (
       this.scenario.kind === 'usage_limited' ||
       this.scenario.kind === 'large_read_unconsumed_usage_limited' ||
+      this.scenario.kind === 'large_read_final_page_unacknowledged_usage_limited' ||
       this.scenario.kind === 'core_cancel_dynamic' ||
       this.scenario.kind === 'core_cancel_material'
     ) {
@@ -860,13 +989,27 @@ class ScriptedBoundary {
     if (this.scenario.kind === 'blocked_without_checkpoint') {
       return 'blocked'
     }
-    if (this.scenario.kind === 'large_read' || this.scenario.kind === 'large_read_tamper') {
+    if (
+      this.scenario.kind === 'large_read' ||
+      this.scenario.kind === 'large_read_tamper' ||
+      this.scenario.kind === 'resume_large_read' ||
+      this.scenario.kind === 'resume_final_page_replay'
+    ) {
       return 'complete'
     }
     if (this.scenario.kind === 'checkpoint' || this.scenario.kind === 'semantic_stop') {
       return this.scenario.terminalGoalStatus ?? 'complete'
     }
     return 'complete'
+  }
+
+  async getThreadGoal(threadId: string): Promise<any> {
+    this.threadId = threadId
+    const status =
+      this.scenario.kind === 'recovery'
+        ? this.scenario.stoppedStatus ?? 'complete'
+        : this.observedGoalStatus()
+    return this.state(status).goal
   }
 
   async readGoalEpochState(): Promise<any> {
@@ -886,6 +1029,30 @@ class ScriptedBoundary {
     }
   }
 
+  async suspendBoundedGoalEpoch(
+    threadId: string,
+    recovery?: { expectedObjective?: string },
+  ): Promise<any> {
+    this.threadId = threadId
+    if (typeof recovery?.expectedObjective === 'string') {
+      this.request = { objective: recovery.expectedObjective }
+    }
+    await this.callbacks.onGoalTermination({
+      threadId: this.threadId,
+      turnId: `turn.${this.threadId}`,
+      reason: 'usage_limited',
+      containmentScope: 'goal_local',
+    })
+    return {
+      threadId: this.threadId,
+      goal: this.state('usageLimited').goal,
+      interruptedTurnId: `turn.${this.threadId}`,
+      goalCleared: false,
+      descendantsContained: 0,
+      appServerTerminated: false,
+    }
+  }
+
   async finalizeCompletedGoalEpoch(): Promise<any> {
     return this.state(this.observedGoalStatus())
   }
@@ -894,7 +1061,11 @@ class ScriptedBoundary {
 class ScriptedBoundaryFactory implements CodexEpochBoundaryFactory {
   readonly boundaries: ScriptedBoundary[] = []
   readonly requests: Record<string, unknown>[] = []
-  onLargePageDescriptor: ((handle: string) => Promise<void> | void) | null = null
+  readonly resumeRequests: Array<{ threadId: string; request: Record<string, unknown> }> = []
+  retainedLargePage: LargePageDescriptor | null = null
+  retainedFinalPageReplay: FinalPageReplay | null = null
+  onLargePageDescriptor:
+    ((descriptor: LargePageDescriptor) => Promise<void> | void) | null = null
   private sequence = 0
 
   constructor(private readonly scenarios: EpochScenario[]) {}
@@ -909,13 +1080,29 @@ class ScriptedBoundaryFactory implements CodexEpochBoundaryFactory {
       callbacks,
       scenario,
       `thread.${this.sequence++}`,
-      this.onLargePageDescriptor,
+      async (descriptor) => {
+        this.retainedLargePage = descriptor
+        await this.onLargePageDescriptor?.(descriptor)
+      },
+      () => this.retainedLargePage,
+      async (descriptor) => {
+        this.retainedFinalPageReplay = descriptor
+      },
+      () => this.retainedFinalPageReplay,
     )
     this.boundaries.push(boundary)
     const originalStart = boundary.startBoundedGoalEpoch.bind(boundary)
     boundary.startBoundedGoalEpoch = async (request: unknown) => {
       this.requests.push(structuredClone(request as Record<string, unknown>))
       return originalStart(request)
+    }
+    const originalResume = boundary.resumeBoundedGoalEpoch.bind(boundary)
+    boundary.resumeBoundedGoalEpoch = async (threadId: string, request: unknown) => {
+      this.resumeRequests.push({
+        threadId,
+        request: structuredClone(request as Record<string, unknown>),
+      })
+      return originalResume(threadId, request)
     }
     return boundary as unknown as CodexEpochBoundary
   }
@@ -983,6 +1170,18 @@ class SignalBlockingBoundary implements CodexEpochBoundary {
     return { threadId }
   }
 
+  async resumeBoundedGoalEpoch(
+    _threadId: string,
+    _request: unknown,
+    signal?: AbortSignal,
+  ): Promise<any> {
+    await this.waitForCancellation(signal, 'test Goal resume')
+  }
+
+  async getThreadGoal(): Promise<any> {
+    throw new Error('unexpected persisted Goal read')
+  }
+
   async readGoalEpochState(_threadId: string, signal?: AbortSignal): Promise<any> {
     if (this.phase === 'read') {
       await this.waitForCancellation(signal, 'test Goal state read')
@@ -1003,6 +1202,27 @@ class SignalBlockingBoundary implements CodexEpochBoundary {
       goal: null,
       interruptedTurnId: null,
       goalCleared: true,
+      descendantsContained: 0,
+      appServerTerminated: false,
+    }
+  }
+
+  async suspendBoundedGoalEpoch(threadId: string): Promise<any> {
+    await this.callbacks.onGoalTermination({
+      threadId,
+      turnId: null,
+      reason: 'usage_limited',
+      containmentScope: 'goal_local',
+    })
+    return {
+      threadId,
+      goal: {
+        threadId,
+        objective: MISSION_OBJECTIVE,
+        status: 'usageLimited',
+      },
+      interruptedTurnId: null,
+      goalCleared: false,
       descendantsContained: 0,
       appServerTerminated: false,
     }
@@ -1123,7 +1343,7 @@ async function cleanup(harness: Harness): Promise<void> {
   await fs.promises.rm(harness.root, { recursive: true, force: true })
 }
 
-test('productive epoch preserves useful worker material without prescribing worker choreography', async () => {
+test('productive epoch uses bounded functional pods and preserves useful worker material', async () => {
   const harness = await createHarness([
     { kind: 'checkpoint', workerCount: 1, missionContinuation: 'continue' },
     { kind: 'semantic_stop' },
@@ -1205,13 +1425,22 @@ test('productive epoch preserves useful worker material without prescribing work
     const prompt = String(harness.boundaryFactory.requests[0]?.developerInstructions)
     assert.match(prompt, /noncanonical research epoch/)
     assert.doesNotMatch(prompt, /bounded epoch/)
-    assert.match(prompt, /Choose whether workers help/)
+    assert.match(prompt, /root executive alone creates workers/)
+    assert.match(prompt, /one branch lead plus two other root-created sibling leaves/)
+    assert.match(prompt, /alternative constructor and a hostile checker/)
+    assert.match(prompt, /functional default, not a quota/)
+    assert.match(prompt, /skip, reuse, or explicitly enlarge it whenever the mathematics warrants/)
+    assert.match(prompt, /A leaf cannot create descendants/)
+    assert.match(prompt, /return the mathematical reason to this root/)
+    assert.match(prompt, /send their exact relevant content back to the branch lead for a synthesis pass/)
+    assert.match(prompt, /if this root leads the branch directly, synthesize them here/)
     assert.match(prompt, /Honor the current Mission-owned purpose/)
     assert.match(prompt, /every Mission owner-console operation in this root executive/)
     assert.match(prompt, /Worker threads cannot access rh_mission/)
     assert.match(prompt, /complete nine-operation schema is already present/)
     assert.match(prompt, /preserve one shared mathematical question and its indispensable owner ground in Context/)
-    assert.match(prompt, /initial provider task body encrypted/)
+    assert.match(prompt, /pinned V1 depth-one boundary makes every worker a leaf/)
+    assert.match(prompt, /readable assignment and attributable returned plaintext output/)
     assert.match(prompt, /exact returned child thread id/)
     assert.match(prompt, /one intentional orient refresh can expose several capture descriptors/)
     assert.match(prompt, /one Evidence meaning may cover several captured worker outputs/)
@@ -1229,7 +1458,7 @@ test('productive epoch preserves useful worker material without prescribing work
     assert.match(prompt, /never a probe or a substitute for research or owner writes/)
     assert.match(prompt, /continue in the same Goal and correct/)
     assert.doesNotMatch(prompt, /first substantive|synthesize before|delegation, or wait cycle/i)
-    assert.doesNotMatch(prompt, /exactly two|RH_ROLE|citation|attestation|receipt|token budget|token limit/i)
+    assert.doesNotMatch(prompt, /RH_ROLE|citation|attestation|receipt|token budget|token limit/i)
     assert.doesNotMatch(prompt, /concurrency limit/i)
     assert.doesNotMatch(prompt, /must create one Context per worker|must create one Evidence per worker|must annotate every output/i)
     assert.equal('tokenBudget' in harness.boundaryFactory.requests[0]!, false)
@@ -1781,7 +2010,7 @@ test('an active Host page replacement never exposes the replacement target', asy
   const externalContent = 'replacement target must never be returned to the Goal'
   await fs.promises.writeFile(externalPath, externalContent)
   let replacementKind: 'symlink' | 'ordinary-file' = 'symlink'
-  harness.boundaryFactory.onLargePageDescriptor = async (handle) => {
+  harness.boundaryFactory.onLargePageDescriptor = async ({ handle }) => {
     const pagePath = path.join(
       harness.config.runtimeDir,
       '.rh-mission-owner-results',
@@ -1816,17 +2045,68 @@ test('an active Host page replacement never exposes the replacement target', asy
   }
 })
 
-test('Goal containment removes an unconsumed large-result transport file', async () => {
-  const harness = await createHarness([{ kind: 'large_read_unconsumed_usage_limited' }])
-  harness.bridge.largeReadContent = 'unconsumed mathematical read:' + 'x'.repeat(5 * 1024 * 1024)
+test('usage suspension preserves and resumes an unconsumed large owner result', async () => {
+  const harness = await createHarness([
+    { kind: 'large_read_unconsumed_usage_limited' },
+    { kind: 'resume_large_read' },
+  ])
+  const large = 'unconsumed mathematical read:' + 'x'.repeat(5 * 1024 * 1024)
+  harness.bridge.largeReadContent = large
   try {
-    const result = await createHost(harness).run()
+    const first = await createHost(harness).run()
 
-    assert.equal(result.status, 'usage_limited')
+    assert.equal(first.status, 'usage_limited')
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(
+      fs.existsSync(path.join(harness.config.runtimeDir, '.rh-mission-owner-results')),
+      true,
+    )
+
+    const second = await createHost(harness).run()
+
+    assert.equal(second.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 1)
+    const projected = harness.boundaryFactory.boundaries[1]?.largeReadResult
+    assert.equal(
+      ((projected?.result as Record<string, unknown>)?.readable_content),
+      large,
+    )
     assert.equal(
       fs.existsSync(path.join(harness.config.runtimeDir, '.rh-mission-owner-results')),
       false,
     )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('usage suspension replays a final page whose response was not durably received', async () => {
+  const harness = await createHarness([
+    { kind: 'large_read_final_page_unacknowledged_usage_limited' },
+    { kind: 'resume_final_page_replay' },
+  ])
+  harness.bridge.largeReadContent = 'unacknowledged final page:' + 'x'.repeat(5 * 1024 * 1024)
+  try {
+    const first = await createHost(harness).run()
+    const retained = harness.boundaryFactory.retainedFinalPageReplay
+
+    assert.equal(first.status, 'usage_limited')
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.ok(retained)
+    const pagePath = path.join(
+      harness.config.runtimeDir,
+      '.rh-mission-owner-results',
+      `${retained.handle}.json`,
+    )
+    assert.equal(fs.existsSync(pagePath), true)
+
+    const second = await createHost(harness).run()
+
+    assert.equal(second.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 1)
+    assert.equal(fs.existsSync(pagePath), false)
   } finally {
     await cleanup(harness)
   }
@@ -2327,17 +2607,159 @@ test('Host continues through checkpoints until one checkpoint semantically stops
   }
 })
 
-test('provider usage limit is a clean bounded halt with a durable owner failed terminal', async () => {
+test('provider usage limit suspends the exact bound epoch without a mathematical failure event', async () => {
   const harness = await createHarness([{ kind: 'usage_limited' }])
   try {
     const result = await createHost(harness).run()
 
     assert.equal(result.status, 'usage_limited')
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.failureReason, 'usageLimited')
+    assert.equal(harness.store.state.activeGoal?.threadId, 'thread.0')
+    assert.equal(harness.store.state.activeGoal?.executiveEpochId, 'epoch.0')
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'bound')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a later explicit Host start resumes the same suspended thread and owner epoch', async () => {
+  const harness = await createHarness([{ kind: 'usage_limited' }, { kind: 'semantic_stop' }])
+  try {
+    const first = await createHost(harness).run()
+    const suspended = structuredClone(harness.store.state.activeGoal)
+
+    assert.equal(first.status, 'usage_limited')
+    assert.equal(suspended?.phase, 'suspended')
+    const second = await createHost(harness).run()
+
+    assert.equal(second.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 1)
+    assert.equal(harness.boundaryFactory.resumeRequests[0]?.threadId, suspended?.threadId)
+    assert.equal(harness.bridge.failures.length, 0)
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal(
+      (reconstruction.latest_executive_epoch as any)?.executive_epoch_id,
+      suspended?.executiveEpochId,
+    )
+    assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'checkpointed')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('restart preserves pre-marker crash-window pages and later resumes the exact usage suspension', async () => {
+  const harness = await createHarness([
+    { kind: 'recovery', stoppedStatus: 'usageLimited' },
+    { kind: 'resume_large_read' },
+  ])
+  try {
+    const threadId = 'thread.interrupted-usage-suspension'
+    const workspaceRoot = await harness.allocateWorkspace()
+    const authorized = await harness.bridge.authorizeExecutiveEpoch()
+    const executiveEpochId = String(authorized.executive_epoch_id)
+    await harness.bridge.bindExecutiveEpoch({
+      executiveEpochId,
+      rootThreadId: threadId,
+      workspaceRoot,
+    })
+    harness.store.state = {
+      ...freshState(harness.config),
+      activeGoal: {
+        phase: 'registered',
+        threadId,
+        objective: MISSION_OBJECTIVE,
+        workspaceRoot,
+        executiveEpochId,
+        failureReason: null,
+      },
+    }
+    const large = 'crash-window owner result:' + 'x'.repeat(5 * 1024 * 1024)
+    const encoded = JSON.stringify({ readable_content: large })
+    const pageBytes = 512 * 1024
+    const handle = 'result.feedface-0b99-4ce2-8289-23101a0303e3'
+    const transportDirectory = path.join(harness.config.runtimeDir, '.rh-mission-owner-results')
+    const pagePath = path.join(transportDirectory, `${handle}.json`)
+    await fs.promises.mkdir(transportDirectory, { recursive: true, mode: 0o700 })
+    await fs.promises.writeFile(pagePath, encoded, { mode: 0o600 })
+    harness.boundaryFactory.retainedLargePage = {
+      handle,
+      nextOffset: pageBytes,
+      content: encoded.slice(0, pageBytes),
+    }
+
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'usage_limited')
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.threadId, threadId)
+    assert.equal(harness.store.state.activeGoal?.executiveEpochId, executiveEpochId)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.equal(harness.boundaryFactory.requests.length, 0)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+    assert.equal(fs.existsSync(pagePath), true)
+
+    const resumed = await createHost(harness).run()
+
+    assert.equal(resumed.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 1)
+    assert.equal(
+      ((harness.boundaryFactory.boundaries[1]?.largeReadResult as Record<string, unknown>)
+        ?.readable_content),
+      large,
+    )
+    assert.equal(fs.existsSync(pagePath), false)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('resume contract failure terminally reconciles the bound root instead of leaving it unmanaged', async () => {
+  const harness = await createHarness([{ kind: 'usage_limited' }, { kind: 'resume_contract_failure' }])
+  try {
+    assert.equal((await createHost(harness).run()).status, 'usage_limited')
+    const savesBeforeResume = harness.store.saves.length
+
+    await assert.rejects(
+      createHost(harness).run(),
+      /simulated resumed Goal contract failure/,
+    )
+
+    assert.equal(
+      harness.store.saves.slice(savesBeforeResume).some(({ activeGoal }) =>
+        activeGoal?.phase === 'registered' && activeGoal.failureReason === 'usageLimited'),
+      true,
+    )
     assert.equal(harness.store.state.activeGoal, null)
     assert.deepEqual(
       harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
-      ['usageLimited'],
+      ['boundary_failure'],
     )
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'failed_before_checkpoint')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a fresh usage limit while resume activates returns the same epoch to suspension', async () => {
+  const harness = await createHarness([{ kind: 'usage_limited' }, { kind: 'resume_usage_limited' }])
+  try {
+    assert.equal((await createHost(harness).run()).status, 'usage_limited')
+    const suspended = structuredClone(harness.store.state.activeGoal)
+
+    assert.equal((await createHost(harness).run()).status, 'usage_limited')
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.threadId, suspended?.threadId)
+    assert.equal(harness.store.state.activeGoal?.executiveEpochId, suspended?.executiveEpochId)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 1)
   } finally {
     await cleanup(harness)
   }
@@ -2459,7 +2881,7 @@ test('restart after a durable stop checkpoint starts no new Goal or owner epoch'
   }
 })
 
-test('crash recovery derives usage limit from the stopped Goal when Host persistence lost the status', async () => {
+test('restart recovers a durable Codex usage limit even when the Host marker was not saved', async () => {
   const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'usageLimited' }])
   try {
     const threadId = 'thread.usage-crash'
@@ -2487,7 +2909,13 @@ test('crash recovery derives usage limit from the stopped Goal when Host persist
 
     assert.equal(result.status, 'usage_limited')
     assert.equal(harness.boundaryFactory.requests.length, 0)
-    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.threadId, threadId)
+    assert.equal(harness.store.state.activeGoal?.executiveEpochId, executiveEpochId)
+    assert.equal(harness.store.state.activeGoal?.failureReason, 'usageLimited')
+    assert.deepEqual(harness.bridge.failures, [])
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'bound')
   } finally {
     await cleanup(harness)
   }
@@ -2505,6 +2933,33 @@ test('JSON state store rejects unsupported state schemas', async () => {
     )
     const store = new JsonMissionHostStateStore(harness.config)
     await assert.rejects(store.load(), /lean current schema/)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('JSON state store upgrades the prior lean v4 state without inventing lifecycle data', async () => {
+  const harness = await createHarness([])
+  try {
+    await fs.promises.writeFile(
+      harness.config.statePath,
+      JSON.stringify({
+        schemaVersion: 'workstation_control.rh_mission_host_state.v4',
+        missionId: harness.config.missionId,
+        activeGoal: null,
+        updatedAt: new Date(0).toISOString(),
+      }),
+    )
+    const loaded = await new JsonMissionHostStateStore(harness.config).load()
+
+    assert.equal(loaded.schemaVersion, HOST_STATE_SCHEMA_VERSION)
+    assert.equal(loaded.activeGoal, null)
+    assert.deepEqual(Object.keys(loaded).sort(), [
+      'activeGoal',
+      'missionId',
+      'schemaVersion',
+      'updatedAt',
+    ])
   } finally {
     await cleanup(harness)
   }

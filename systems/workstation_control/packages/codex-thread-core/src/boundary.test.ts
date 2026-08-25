@@ -292,7 +292,10 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
               updatedAt: (existing?.updatedAt ?? 1) + 1,
             }
       this.goals.set(threadId, next)
-      if (typeof params.objective === 'string' && !this.suppressAutomaticTurnStart) {
+      if (
+        params.status === 'active' &&
+        !this.suppressAutomaticTurnStart
+      ) {
         queueMicrotask(() => {
           void this.deliver({
             method: 'turn/started',
@@ -348,10 +351,31 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
         },
       }
     }
+    if (method === 'thread/resume') {
+      return {
+        result: {
+          thread: {
+            id: String(params.threadId),
+            parentThreadId: null,
+            ephemeral: false,
+            status: { type: 'idle' },
+          },
+          modelProvider: 'openai',
+          model: 'gpt-5.6-sol',
+          reasoningEffort: 'ultra',
+          cwd: WORKSPACE,
+          runtimeWorkspaceRoots: [WORKSPACE],
+          approvalPolicy: 'never',
+          approvalsReviewer: 'user',
+          activePermissionProfile: { id: 'rh-mission-test' },
+          sandbox: { networkAccess: true },
+          ...this.startResultOverrides,
+        },
+      }
+    }
     if (
       method === 'turn/interrupt' ||
-      method === 'thread/archive' ||
-      method === 'thread/resume'
+      method === 'thread/archive'
     ) {
       return { result: {} }
     }
@@ -463,6 +487,24 @@ function spawnItem(
         receiverThreadIds: [childThreadId],
         prompt: 'Investigate the assigned mathematical route.',
         ...overrides,
+      },
+    },
+  }
+}
+
+function nestedSpawnItem(parentThreadId: string, childThreadId: string): Record<string, unknown> {
+  return {
+    method: 'item/completed',
+    params: {
+      threadId: parentThreadId,
+      turnId: `turn.${parentThreadId}`,
+      item: {
+        type: 'collabAgentToolCall',
+        id: 'nested-spawn-call-' + childThreadId,
+        tool: 'spawnAgent',
+        senderThreadId: parentThreadId,
+        receiverThreadIds: [childThreadId],
+        prompt: 'Attempt an unauthorized nested research spawn.',
       },
     },
   }
@@ -596,13 +638,13 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /project_root_markers=\[\]/)
   assert.match(joined, /web_search="live"/)
   assert.match(joined, /orchestrator\.skills\.enabled=true/)
-  assert.doesNotMatch(joined, /agents\.max_depth/)
-  assert.match(joined, /features\.multi_agent_v2\.enabled=true/)
-  assert.match(joined, /features\.multi_agent_v2\.hide_spawn_agent_metadata=true/)
-  assert.match(
-    joined,
-    /features\.multi_agent_v2\.max_concurrent_threads_per_session=9223372036854775807/,
-  )
+  assert.match(joined, /features\.multi_agent=true/)
+  assert.match(joined, /features\.multi_agent_v2\.enabled=false/)
+  assert.match(joined, /agents\.max_depth=1/)
+  assert.match(joined, /agents\.max_threads=9223372036854775807/)
+  assert.doesNotMatch(joined, /features\.multi_agent_v2\.hide_spawn_agent_metadata/)
+  assert.doesNotMatch(joined, /features\.multi_agent_v2\.max_concurrent_threads_per_session/)
+  assert.doesNotMatch(joined, /features\.multi_agent_v2\.(?:root|subagent)_agent_usage_hint_text/)
   assert.doesNotMatch(joined, /features\.multi_agent_v2=true/)
   assert.doesNotMatch(joined, /available concurrency slots/)
   assert.doesNotMatch(
@@ -762,22 +804,14 @@ test('start launches one bounded Goal with pinned root policy and simple state',
   assert.equal(startCall.params.allowProviderModelFallback, false)
   assert.deepEqual(startCall.params.runtimeWorkspaceRoots, [WORKSPACE])
   const startConfig = startCall.params.config as Record<string, unknown>
-  assert.equal('agents.max_depth' in startConfig, false)
+  assert.equal(startConfig['features.multi_agent'], true)
+  assert.equal(startConfig['features.multi_agent_v2.enabled'], false)
+  assert.equal(startConfig['agents.max_depth'], 1)
+  assert.equal('agents.max_threads' in startConfig, false)
   assert.equal('features.multi_agent_v2.max_concurrent_threads_per_session' in startConfig, false)
-  assert.equal(startConfig['features.multi_agent_v2.enabled'], true)
-  assert.equal(startConfig['features.multi_agent_v2.hide_spawn_agent_metadata'], true)
-  assert.match(
-    String(startConfig['features.multi_agent_v2.root_agent_usage_hint_text']),
-    /You are `\/root`, the primary agent/,
-  )
-  assert.match(
-    String(startConfig['features.multi_agent_v2.subagent_usage_hint_text']),
-    /You are an agent in a team of agents/,
-  )
-  assert.doesNotMatch(
-    String(startConfig['features.multi_agent_v2.root_agent_usage_hint_text']),
-    /available concurrency slots/,
-  )
+  assert.equal('features.multi_agent_v2.hide_spawn_agent_metadata' in startConfig, false)
+  assert.equal('features.multi_agent_v2.root_agent_usage_hint_text' in startConfig, false)
+  assert.equal('features.multi_agent_v2.subagent_usage_hint_text' in startConfig, false)
   assert.equal('features.code_mode' in startConfig, false)
   assert.equal('features.code_mode_only' in startConfig, false)
   assert.equal(startConfig['features.shell_tool'], true)
@@ -817,6 +851,7 @@ test('start launches one bounded Goal with pinned root policy and simple state',
       'features.computer_use': false,
       'features.enable_mcp_apps': false,
       'features.in_app_browser': false,
+      'features.multi_agent_v2.enabled': false,
       'features.plugin_sharing': false,
       'features.plugins': false,
       'features.remote_plugin': false,
@@ -1641,7 +1676,57 @@ test('native assignments and completed outputs are preserved once as readable ma
   )
 })
 
-test('Multi-Agent V2 plaintext collaboration is preserved through raw response items', async () => {
+test('V1 descendant final output is preserved before root wait and deduplicated on wait', async () => {
+  const observed: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => {
+      observed.push(material)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('child-v1-final'))
+  await boundary.deliver({
+    method: 'rawResponseItem/completed',
+    params: {
+      threadId: 'child-v1-final',
+      turnId: 'child-turn-v1-final',
+      item: {
+        type: 'message',
+        role: 'assistant',
+        phase: 'commentary',
+        content: [{ type: 'output_text', text: 'Interim scratch work.' }],
+      },
+    },
+  })
+  const finalOutput = 'A retained candidate lemma even if root never reaches wait.'
+  await boundary.deliver({
+    method: 'rawResponseItem/completed',
+    params: {
+      threadId: 'child-v1-final',
+      turnId: 'child-turn-v1-final',
+      item: {
+        type: 'message',
+        role: 'assistant',
+        phase: 'final_answer',
+        content: [{ type: 'output_text', text: finalOutput }],
+      },
+    },
+  })
+
+  assert.deepEqual(
+    observed.map((entry) => [entry.materialKind, entry.childThreadId, entry.content]),
+    [
+      ['assignment', 'child-v1-final', 'Investigate the assigned mathematical route.'],
+      ['output', 'child-v1-final', finalOutput],
+    ],
+  )
+
+  await boundary.deliver(waitItem('child-v1-final', finalOutput))
+  assert.equal(observed.length, 2)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('unexpected legacy V2 plaintext envelopes preserve collaboration through raw response items', async () => {
   const observed: GoalEpochNativeMaterialObservation[] = []
   const boundary = new FakeGoalBoundary({
     onNativeMaterialObserved: async (material) => {
@@ -1685,7 +1770,7 @@ test('Multi-Agent V2 plaintext collaboration is preserved through raw response i
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('Multi-Agent V2 output arriving before agent-path activity is preserved after mapping', async () => {
+test('unexpected legacy V2 output arriving before agent-path activity is preserved after mapping', async () => {
   const observed: GoalEpochNativeMaterialObservation[] = []
   const boundary = new FakeGoalBoundary({
     onNativeMaterialObserved: async (material) => {
@@ -1723,7 +1808,7 @@ test('Multi-Agent V2 output arriving before agent-path activity is preserved aft
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('Multi-Agent V2 encrypted or partially encrypted messages are not misrepresented as readable', async () => {
+test('unexpected legacy V2 encrypted envelopes are not misrepresented as readable', async () => {
   const observed: GoalEpochNativeMaterialObservation[] = []
   const boundary = new FakeGoalBoundary({
     onNativeMaterialObserved: async (material) => {
@@ -1775,60 +1860,55 @@ test('Multi-Agent V2 encrypted or partially encrypted messages are not misrepres
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('Multi-Agent V2 nested output requires the exact direct parent and recipient thread', async () => {
-  const observed: GoalEpochNativeMaterialObservation[] = []
+test('a descendant spawn request triggers exact Mission containment before registering a grandchild', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
   const boundary = new FakeGoalBoundary({
-    onNativeMaterialObserved: async (material) => {
-      observed.push(material)
+    onMissionFence: async (context) => {
+      stopContexts.push(context)
     },
   })
   await boundary.startBoundedGoalEpoch(request())
-  await boundary.deliver(subAgentActivity('child-parent', '/root/parent'))
-  await boundary.deliver(
-    subAgentActivity('child-grandchild', '/root/parent/grandchild', 'child-parent'),
-  )
-  const envelope = (
-    'Message Type: FINAL_ANSWER\n'
-    + 'Task name: /root/parent\n'
-    + 'Sender: /root/parent/grandchild\n'
-    + 'Payload:\n'
-    + 'Nested worker found a reusable obstruction.'
-  )
-  await boundary.deliver(
-    rawAgentMessage(
-      '/root/parent/grandchild',
-      '/root/parent',
-      [{ type: 'input_text', text: envelope }],
-      'child-parent',
-    ),
-  )
-  await boundary.deliver(
-    rawAgentMessage(
-      '/root/parent/grandchild',
-      '/root',
-      [{
-        type: 'input_text',
-        text: envelope.replace('Task name: /root/parent', 'Task name: /root'),
-      }],
-    ),
-  )
-  await boundary.deliver(
-    rawAgentMessage(
-      '/root/parent/grandchild',
-      '/root/parent',
-      [{ type: 'input_text', text: envelope }],
-      ROOT_THREAD_ID,
-    ),
-  )
+  await boundary.deliver(spawnItem('child-parent'))
+  await boundary.deliver(nestedSpawnItem('child-parent', 'child-grandchild'))
+  await boundary.waitForFatalBoundaryFence()
 
-  assert.deepEqual(
-    observed.map((entry) => [entry.childThreadId, entry.content]),
-    [['child-grandchild', 'Nested worker found a reusable obstruction.']],
+  assert.equal(stopContexts[0]?.reason, 'mission_consistency_failure')
+  assert.equal(stopContexts[0]?.containmentScope, 'mission_fence')
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === 'child-parent',
+    ),
+    true,
   )
-  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  assert.match(boundary.getReadyReason() ?? '', /nested descendant/)
 })
 
-test('Multi-Agent V2 malformed envelopes and lateral activity do not create custody or reparent children', async () => {
+test('a nested thread-start event fails closed even without a collaboration completion item', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onMissionFence: async (context) => {
+      stopContexts.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('child-parent'))
+
+  await assert.rejects(
+    boundary.deliver({
+      method: 'thread/started',
+      params: {
+        thread: { id: 'child-grandchild', parentThreadId: 'child-parent' },
+      },
+    }),
+    /nested descendant/,
+  )
+  await boundary.waitForFatalBoundaryFence()
+
+  assert.equal(stopContexts[0]?.reason, 'mission_consistency_failure')
+  assert.match(boundary.getReadyReason() ?? '', /nested descendant/)
+})
+
+test('unexpected legacy V2 malformed envelopes do not create custody or reparent children', async () => {
   const observed: GoalEpochNativeMaterialObservation[] = []
   const boundary = new FakeGoalBoundary({
     onNativeMaterialObserved: async (material) => {
@@ -2139,7 +2219,99 @@ test('child spawn model metadata does not become a fatal containment gate', asyn
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('provider usage limits automatically stop and retain truthful Goal status', async () => {
+test('usage suspension cancels an active owner operation while retaining the Goal', async () => {
+  let operationSignal: AbortSignal | null = null
+  let resolveStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    resolveStarted = resolve
+  })
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (_call, context) => {
+      operationSignal = context.signal
+      resolveStarted()
+      return new Promise<DynamicToolCallResult>((_resolve, reject) => {
+        const abort = (): void => reject(
+          context.signal.reason instanceof Error
+            ? context.signal.reason
+            : new Error('dynamic owner operation aborted'),
+        )
+        if (context.signal.aborted) {
+          abort()
+        } else {
+          context.signal.addEventListener('abort', abort, { once: true })
+        }
+      })
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: [DYNAMIC_TOOL] }))
+  const delivery = boundary.deliver(
+    dynamicToolRequest('usage-owner-request', ROOT_THREAD_ID, 'usage-owner-call', 'x'),
+  )
+  await started
+  boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+
+  const [result] = await Promise.all([
+    boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID),
+    delivery,
+  ])
+
+  assert.equal((operationSignal as AbortSignal | null)?.aborted, true)
+  assert.equal(boundary.responses.at(-1)?.result.success, false)
+  assert.equal(result.goal?.status, 'usageLimited')
+})
+
+test('usage suspension finishes in-flight native-material custody before its stop callback', async () => {
+  let materialSignal: AbortSignal | null = null
+  let resolveCaptureStarted!: () => void
+  const captureStarted = new Promise<void>((resolve) => {
+    resolveCaptureStarted = resolve
+  })
+  let resolveCapture!: () => void
+  const captureRelease = new Promise<void>((resolve) => {
+    resolveCapture = resolve
+  })
+  const events: string[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (_material, context) => {
+      materialSignal = context.signal
+      events.push('capture_started')
+      resolveCaptureStarted()
+      await captureRelease
+      events.push('capture_finished')
+    },
+    onGoalTermination: async (context) => {
+      events.push('termination_' + context.reason)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const delivery = boundary.deliver(spawnItem('child-custody'))
+  await captureStarted
+  boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  let settled = false
+  const suspending = boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID).finally(() => {
+    settled = true
+  })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  assert.equal((materialSignal as AbortSignal | null)?.aborted, false)
+  assert.equal(settled, false)
+  assert.deepEqual(events, ['capture_started'])
+
+  resolveCapture()
+  const [suspended] = await Promise.all([suspending, delivery])
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+
+  assert.equal(suspended.goal?.status, 'usageLimited')
+  assert.deepEqual(events, ['capture_started', 'capture_finished', 'termination_usage_limited'])
+  assert.equal(
+    state.nativeMaterialObservations.some(
+      (entry) => entry.materialKind === 'assignment' && entry.childThreadId === 'child-custody',
+    ),
+    true,
+  )
+})
+
+test('provider usage limits suspend without clearing or archiving the root Goal', async () => {
   const stopContexts: GoalEpochStopContext[] = []
   const boundary = new FakeGoalBoundary({
     onGoalTermination: async (context) => {
@@ -2155,15 +2327,284 @@ test('provider usage limits automatically stop and retain truthful Goal status',
     method: 'thread/goal/updated',
     params: { threadId: ROOT_THREAD_ID, goal: limitedGoal },
   })
-  await waitUntil(() => stopContexts.length === 1, 'usage_limited containment')
+  const result = await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
   await boundary.waitForFatalBoundaryFence()
-  const result = await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
   const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
 
   assert.equal(stopContexts[0]?.reason, 'usage_limited')
   assert.equal(stopContexts[0]?.containmentScope, 'goal_local')
   assert.equal(result.goal?.status, 'usageLimited')
+  assert.equal(result.goalCleared, false)
   assert.equal(state.goal?.status, 'usageLimited')
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) =>
+        (method === 'thread/goal/clear' || method === 'thread/archive') &&
+        params.threadId === ROOT_THREAD_ID,
+    ),
+    false,
+  )
+  await boundary.stop()
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'usageLimited')
+})
+
+test('explicit stop arriving during usage suspension escalates to terminal containment', async () => {
+  let enteredUsageCallback!: () => void
+  const usageCallbackEntered = new Promise<void>((resolve) => {
+    enteredUsageCallback = resolve
+  })
+  let releaseUsageCallback!: () => void
+  const usageCallbackRelease = new Promise<void>((resolve) => {
+    releaseUsageCallback = resolve
+  })
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
+      if (context.reason === 'usage_limited') {
+        enteredUsageCallback()
+        await usageCallbackRelease
+      }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const limitedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, goal: limitedGoal },
+  })
+  await usageCallbackEntered
+
+  const stopping = boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  releaseUsageCallback()
+  const stopped = await stopping
+
+  assert.equal(stopped.goalCleared, true)
+  assert.deepEqual(stopContexts.map(({ reason }) => reason), ['usage_limited', 'operator_stop'])
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ),
+    true,
+  )
+})
+
+test('failed native-material drain releases usage suspension for terminal containment', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const runtime = (
+    boundary as unknown as {
+      activeGoals: Map<string, { pendingMaterials: Map<string, Promise<void>> }>
+    }
+  ).activeGoals.get(ROOT_THREAD_ID)
+  assert.ok(runtime)
+  let rejectDrain!: (error: Error) => void
+  const pendingMaterial = new Promise<void>((_resolve, reject) => {
+    rejectDrain = reject
+  })
+  runtime.pendingMaterials.set('externally-cancelled-material', pendingMaterial)
+  void pendingMaterial.then(
+    () => runtime.pendingMaterials.delete('externally-cancelled-material'),
+    () => runtime.pendingMaterials.delete('externally-cancelled-material'),
+  )
+  boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  const suspending = boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  rejectDrain(new Error('Host-side owner capture was cancelled before Core cancellation'))
+  const suspensionOutcome = await suspending.then(
+    () => 'fulfilled' as const,
+    () => 'rejected' as const,
+  )
+  const stopOutcome = await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop').then(
+    () => 'fulfilled' as const,
+    () => 'rejected' as const,
+  )
+
+  assert.equal(suspensionOutcome, 'rejected')
+  assert.equal(stopOutcome, 'fulfilled')
+  assert.deepEqual(stopContexts.map(({ reason }) => reason), ['operator_stop'])
+  assert.equal(
+    boundary.requests.filter(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ).length,
+    1,
+  )
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  assert.equal(
+    boundary.requests.filter(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ).length,
+    1,
+  )
+})
+
+test('explicit resume reuses the exact usage-limited thread under current containment', async () => {
+  let toolCalls = 0
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => {
+      toolCalls += 1
+      return { success: true, contentItems: [{ type: 'inputText', text: 'preserved' }] }
+    },
+  })
+  const goalRequest = request({ dynamicTools: [DYNAMIC_TOOL] })
+  await boundary.startBoundedGoalEpoch(goalRequest)
+  const limitedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, goal: limitedGoal },
+  })
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  const startsBeforeResume = boundary.requests.filter(({ method }) => method === 'thread/start').length
+
+  const resumed = await boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, goalRequest)
+
+  assert.equal(resumed.threadId, ROOT_THREAD_ID)
+  assert.equal(
+    boundary.requests.filter(({ method }) => method === 'thread/start').length,
+    startsBeforeResume,
+  )
+  const resume = [...boundary.requests].reverse().find(({ method }) => method === 'thread/resume')!
+  assert.equal(resume.params.threadId, ROOT_THREAD_ID)
+  assert.equal(resume.params.model, 'gpt-5.6-sol')
+  assert.equal(resume.params.modelProvider, 'openai')
+  assert.equal(resume.params.approvalPolicy, 'never')
+  assert.equal(resume.params.approvalsReviewer, 'user')
+  assert.equal(resume.params.permissions, 'rh-mission-test')
+  assert.deepEqual(resume.params.runtimeWorkspaceRoots, [WORKSPACE])
+  assert.equal('dynamicTools' in resume.params, false)
+  assert.equal('experimentalRawEvents' in resume.params, false)
+  assert.equal('environments' in resume.params, false)
+  assert.equal('selectedCapabilityRoots' in resume.params, false)
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'active')
+
+  await boundary.deliver(dynamicToolRequest('server-resumed', ROOT_THREAD_ID, 'effect-resumed', 'x'))
+  assert.equal(toolCalls, 1)
+  assert.equal(boundary.responses.at(-1)?.result.success, true)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('cancellation drains a late thread/resume reply before containing the exact suspended root', async () => {
+  const boundary = new FakeGoalBoundary()
+  await boundary.startBoundedGoalEpoch(request())
+  const limitedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, goal: limitedGoal },
+  })
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  const goalSetsBeforeResume = boundary.requests.filter(
+    ({ method }) => method === 'thread/goal/set',
+  ).length
+  const blocker = boundary.blockMethod('thread/resume')
+  const controller = new AbortController()
+  let settled = false
+  const resuming = boundary.resumeBoundedGoalEpoch(
+    ROOT_THREAD_ID,
+    request(),
+    controller.signal,
+  ).finally(() => {
+    settled = true
+  })
+  await waitUntil(
+    () => boundary.requests.some(({ method }) => method === 'thread/resume'),
+    'blocked thread/resume request',
+  )
+
+  controller.abort('operator requested stop')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(settled, false)
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ),
+    false,
+  )
+
+  blocker.resolve()
+  await assert.rejects(resuming, GoalEpochCancelledError)
+  assert.equal(
+    boundary.requests.filter(({ method }) => method === 'thread/resume').length,
+    1,
+  )
+  assert.equal(
+    boundary.requests.filter(({ method }) => method === 'thread/goal/set').length,
+    goalSetsBeforeResume,
+  )
+  assert.deepEqual(
+    boundary.requests
+      .filter(({ method }) => method === 'thread/archive')
+      .map(({ params }) => params.threadId),
+    [ROOT_THREAD_ID],
+  )
+  assert.equal(boundary.goals.has(ROOT_THREAD_ID), false)
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'usageLimited')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(
+    boundary.requests.filter(({ method }) => method === 'thread/resume').length,
+    1,
+  )
+})
+
+test('resume contract drift leaves the usage suspension managed until explicit terminal containment', async () => {
+  const boundary = new FakeGoalBoundary()
+  await boundary.startBoundedGoalEpoch(request())
+  const limitedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, goal: limitedGoal },
+  })
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  boundary.startResultOverrides = { runtimeWorkspaceRoots: [path.resolve('wrong-workspace')] }
+
+  await assert.rejects(
+    boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, request()),
+    /thread\/resume did not preserve root Goal containment/,
+  )
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'usageLimited')
+  const stopped = await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'boundary_failure')
+  assert.equal(stopped.goalCleared, true)
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ),
+    true,
+  )
+})
+
+test('operator abort during resume terminally contains instead of re-suspending as usage', async () => {
+  const boundary = new FakeGoalBoundary()
+  await boundary.startBoundedGoalEpoch(request())
+  const limitedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, goal: limitedGoal },
+  })
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  const blocker = boundary.blockMethod('thread/goal/set')
+  const controller = new AbortController()
+  const resuming = boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, request(), controller.signal)
+  await waitUntil(
+    () => boundary.requests.filter(({ method }) => method === 'thread/goal/set').length >= 2,
+    'blocked resume activation',
+  )
+  controller.abort('operator requested stop')
+  blocker.resolve()
+
+  await assert.rejects(resuming, GoalEpochCancelledError)
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+  assert.equal(state.goal?.status, 'paused')
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ),
+    true,
+  )
 })
 
 test('token usage is telemetry and does not stop an active Goal', async () => {
@@ -2189,7 +2630,7 @@ test('token usage is telemetry and does not stop an active Goal', async () => {
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
-test('stop contains nested descendants deepest-first without subtree receipt proof', async () => {
+test('stop fails closed through process containment when discovery finds a nested descendant', async () => {
   const boundary = new FakeGoalBoundary()
   boundary.childTree.set(ROOT_THREAD_ID, ['child'])
   boundary.childTree.set('child', ['grandchild'])
@@ -2202,14 +2643,12 @@ test('stop contains nested descendants deepest-first without subtree receipt pro
     .map((entry) => String(entry.params.threadId))
   const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
 
-  assert.equal(result.descendantsContained, 2)
-  assert.deepEqual(archives.slice(0, 3), ['grandchild', 'child', ROOT_THREAD_ID])
+  assert.equal(result.descendantsContained, 1)
+  assert.equal(result.appServerTerminated, true)
+  assert.deepEqual(archives.slice(0, 2), ['child', ROOT_THREAD_ID])
   assert.deepEqual(
     state.descendants.map((entry) => [entry.threadId, entry.status]),
-    [
-      ['child', 'archived'],
-      ['grandchild', 'archived'],
-    ],
+    [['child', 'archived']],
   )
   assert.equal('subtreeVerifiedAbsent' in result, false)
   assert.equal('recoveryDisposition' in result, false)

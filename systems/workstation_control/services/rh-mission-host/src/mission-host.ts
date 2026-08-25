@@ -29,7 +29,8 @@ import {
   type MissionOwnerBridge,
 } from './mission-bridge.js'
 
-export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v4'
+export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v5'
+const LEGACY_HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v4'
 const MISSION_TOOL_NAME = 'rh_mission'
 const MISSION_PAGE_TOOL_NAME = 'rh_mission_page'
 const FORMAL_ATTEMPT_TOOL_NAME = 'rh_formal_attempt'
@@ -61,7 +62,20 @@ export interface CodexEpochBoundary {
     request: BoundedGoalEpochRequest,
     signal?: AbortSignal,
   ): Promise<BoundedGoalEpochIdentity>
+  resumeBoundedGoalEpoch(
+    threadId: string,
+    request: BoundedGoalEpochRequest,
+    signal?: AbortSignal,
+  ): Promise<BoundedGoalEpochIdentity>
+  getThreadGoal(threadId: string): Promise<GoalEpochState['goal']>
   readGoalEpochState(threadId: string, signal?: AbortSignal): Promise<GoalEpochState>
+  suspendBoundedGoalEpoch(
+    threadId: string,
+    recovery?: Readonly<{
+      phase: 'pending' | 'registered'
+      expectedObjective: string
+    }>,
+  ): Promise<GoalEpochStopResult>
   stopBoundedGoalEpoch(
     threadId: string,
     reason: GoalEpochStopReason,
@@ -92,7 +106,7 @@ export interface CodexEpochBoundaryFactory {
 }
 
 export interface ActiveGoalState {
-  phase: 'planned' | 'authorized' | 'pending' | 'registered'
+  phase: 'planned' | 'authorized' | 'pending' | 'registered' | 'suspended'
   threadId: string | null
   objective: string
   workspaceRoot: string
@@ -144,6 +158,28 @@ type PagedToolResult = Readonly<{
   modifiedMs: number
   validOffsets: Set<number>
 }>
+
+function decodeUtf8Page(
+  buffer: Buffer,
+  bytesRead: number,
+): Readonly<{ content: string; safeLength: number }> {
+  let safeLength = bytesRead
+  for (;;) {
+    try {
+      return {
+        content: new TextDecoder('utf-8', { fatal: true }).decode(
+          buffer.subarray(0, safeLength),
+        ),
+        safeLength,
+      }
+    } catch (error) {
+      safeLength -= 1
+      if (safeLength < Math.max(0, bytesRead - 3)) {
+        throw new Error('stored RH Mission result is not valid UTF-8', { cause: error })
+      }
+    }
+  }
+}
 
 type MissionLaunchContract = Readonly<{
   objective: string
@@ -288,7 +324,7 @@ function assertActiveGoal(value: unknown, config: MissionHostConfig): asserts va
       'executiveEpochId',
       'failureReason',
     ]) ||
-    !['planned', 'authorized', 'pending', 'registered'].includes(String(value.phase))
+    !['planned', 'authorized', 'pending', 'registered', 'suspended'].includes(String(value.phase))
   ) {
     throw new Error('RH Mission Host active Goal has the wrong lean shape')
   }
@@ -317,6 +353,9 @@ function assertActiveGoal(value: unknown, config: MissionHostConfig): asserts va
   }
   if (value.failureReason !== null) {
     requiredText(value.failureReason, 'active Goal failureReason')
+  }
+  if (value.phase === 'suspended' && value.failureReason !== USAGE_LIMITED_REASON) {
+    throw new Error('suspended Goal must retain its exact usage-limit reason')
   }
 }
 
@@ -366,6 +405,9 @@ export class JsonMissionHostStateStore implements MissionHostStateStore {
       value = JSON.parse(raw)
     } catch (error) {
       throw new Error('RH Mission Host state is not one JSON object', { cause: error })
+    }
+    if (isRecord(value) && value.schemaVersion === LEGACY_HOST_STATE_SCHEMA_VERSION) {
+      value = { ...value, schemaVersion: HOST_STATE_SCHEMA_VERSION }
     }
     assertMissionHostState(value, this.config)
     return value
@@ -1110,6 +1152,7 @@ export class MissionHost {
   private activeGoal: ActiveGoalState | null = null
   private activeBoundary: CodexEpochBoundary | null = null
   private operatorSignal: AbortSignal | undefined
+  private usageLimitedGeneration = 0
   private readonly pagedToolResults = new Map<string, PagedToolResult>()
   private readonly historicalEpochBindings = new Map<string, string>()
 
@@ -1257,7 +1300,85 @@ export class MissionHost {
     }
   }
 
+  private async restoreRetainedPagedToolResult(
+    threadId: string,
+    filePath: string,
+  ): Promise<void> {
+    const fileName = path.basename(filePath)
+    if (!TOOL_RESULT_FILE.test(fileName)) {
+      throw new Error('retained RH Mission result has an invalid private file name')
+    }
+    const handle = fileName.slice(0, -'.json'.length)
+    const pathStat = await fs.promises.lstat(filePath)
+    if (
+      !pathStat.isFile() ||
+      pathStat.isSymbolicLink() ||
+      pathStat.size <= 0 ||
+      (process.platform !== 'win32' && (pathStat.mode & 0o077) !== 0)
+    ) {
+      throw new Error('retained RH Mission result is not one nonempty ordinary file')
+    }
+    const validOffsets = new Set<number>()
+    const file = await fs.promises.open(
+      filePath,
+      fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW,
+    )
+    try {
+      const openedStat = await file.stat()
+      if (
+        openedStat.dev !== pathStat.dev ||
+        openedStat.ino !== pathStat.ino ||
+        openedStat.size !== pathStat.size ||
+        openedStat.mtimeMs !== pathStat.mtimeMs
+      ) {
+        throw new Error('retained RH Mission result changed while reopening')
+      }
+      let offset = 0
+      while (offset < openedStat.size) {
+        validOffsets.add(offset)
+        const pageLength = Math.min(TOOL_RESULT_PAGE_BYTES, openedStat.size - offset)
+        const buffer = Buffer.alloc(pageLength)
+        let bytesRead = 0
+        while (bytesRead < pageLength) {
+          const read = await file.read(
+            buffer,
+            bytesRead,
+            pageLength - bytesRead,
+            offset + bytesRead,
+          )
+          if (read.bytesRead === 0) {
+            throw new Error('retained RH Mission result ended before its retained size')
+          }
+          bytesRead += read.bytesRead
+        }
+        const { safeLength } = decodeUtf8Page(buffer, bytesRead)
+        if (safeLength <= 0) {
+          throw new Error('retained RH Mission result cannot advance one UTF-8 page')
+        }
+        offset += safeLength
+      }
+    } finally {
+      await file.close()
+    }
+    this.pagedToolResults.set(handle, {
+      threadId,
+      filePath,
+      totalBytes: pathStat.size,
+      device: pathStat.dev,
+      inode: pathStat.ino,
+      modifiedMs: pathStat.mtimeMs,
+      validOffsets,
+    })
+  }
+
   private async cleanupStalePagedToolResults(): Promise<void> {
+    const active = this.requireState().activeGoal
+    const retainedThreadId =
+      active &&
+      active.threadId !== null &&
+      ['pending', 'registered', 'suspended'].includes(active.phase)
+        ? boundThreadId(active)
+        : null
     let directoryStat: fs.Stats
     const directory = path.join(this.config.runtimeDir, TOOL_RESULT_DIRECTORY)
     try {
@@ -1279,6 +1400,9 @@ export class MissionHost {
     if (!pathIsStrictlyWithin(realDirectory, realRuntime)) {
       throw new Error('RH Mission stale-result directory escaped its Host runtime')
     }
+    if (retainedThreadId) {
+      await this.requirePrivateToolResultDirectory()
+    }
     for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
       if (
         (!entry.isFile() && !entry.isSymbolicLink()) ||
@@ -1287,6 +1411,10 @@ export class MissionHost {
         continue
       }
       const filePath = path.join(directory, entry.name)
+      if (retainedThreadId && entry.isFile() && !entry.isSymbolicLink()) {
+        await this.restoreRetainedPagedToolResult(retainedThreadId, filePath)
+        continue
+      }
       const stat = await fs.promises.lstat(filePath)
       if (!stat.isDirectory()) {
         await fs.promises.unlink(filePath)
@@ -1355,26 +1483,22 @@ export class MissionHost {
       ) {
         throw new Error('RH Mission result page identity changed while opening')
       }
-      if (pageLength > 0) {
-        const read = await file.read(buffer, 0, pageLength, offset as number)
-        bytesRead = read.bytesRead
+      while (bytesRead < pageLength) {
+        const read = await file.read(
+          buffer,
+          bytesRead,
+          pageLength - bytesRead,
+          (offset as number) + bytesRead,
+        )
+        if (read.bytesRead === 0) {
+          throw new Error('stored RH Mission result ended before its retained size')
+        }
+        bytesRead += read.bytesRead
       }
     } finally {
       await file.close()
     }
-    let safeLength = bytesRead
-    let content = ''
-    for (;;) {
-      try {
-        content = new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, safeLength))
-        break
-      } catch (error) {
-        safeLength -= 1
-        if (safeLength < Math.max(0, bytesRead - 3)) {
-          throw new Error('stored RH Mission result is not valid UTF-8', { cause: error })
-        }
-      }
-    }
+    const { content, safeLength } = decodeUtf8Page(buffer, bytesRead)
     const nextOffset = (offset as number) + safeLength
     result.validOffsets.add(nextOffset)
     const page = {
@@ -1386,9 +1510,6 @@ export class MissionHost {
       next_offset: nextOffset,
       total_bytes: result.totalBytes,
       complete: nextOffset === result.totalBytes,
-    }
-    if (page.complete) {
-      await this.removePagedToolResult(handle, result)
     }
     return page
   }
@@ -1664,6 +1785,9 @@ export class MissionHost {
       throw new Error('Goal containment callback differs from the active Executive Epoch')
     }
     await this.requireBridge().cancelOutstanding(context.reason)
+    if (context.reason === 'usage_limited') {
+      this.usageLimitedGeneration += 1
+    }
     const resourceFailureReason =
       context.reason === 'usage_limited'
         ? USAGE_LIMITED_REASON
@@ -1753,7 +1877,9 @@ export class MissionHost {
     await this.requireBridge().cancelOutstanding(stopReason)
     const stopped = await boundary.stopBoundedGoalEpoch(active.threadId, stopReason, recovery)
     const factualFailureReason =
-      stopped.goal?.status === 'usageLimited' ? USAGE_LIMITED_REASON : ownerFailureReason
+      stopReason === USAGE_LIMITED_STOP && stopped.goal?.status === 'usageLimited'
+        ? USAGE_LIMITED_REASON
+        : ownerFailureReason
     const reconciliation = containedGoalReconciliation(factualFailureReason)
     let reconstruction = await this.reconstruct()
     let epoch = epochFromReconstruction(reconstruction)
@@ -1792,6 +1918,41 @@ export class MissionHost {
     this.activeGoal = null
     await this.saveState()
     return { reconstruction, terminal: epoch! }
+  }
+
+  private async suspendActive(
+    boundary: CodexEpochBoundary,
+    recovery?: Readonly<{
+      phase: 'pending' | 'registered'
+      expectedObjective: string
+    }>,
+  ): Promise<JsonObject> {
+    const active = this.requireActive()
+    if (active.threadId === null || active.executiveEpochId === null) {
+      throw new Error('cannot suspend an Executive Epoch before Goal binding')
+    }
+    const suspended = await boundary.suspendBoundedGoalEpoch(active.threadId, recovery)
+    if (
+      suspended.threadId !== active.threadId ||
+      suspended.goal?.status !== 'usageLimited' ||
+      suspended.goal.objective !== active.objective ||
+      suspended.goalCleared
+    ) {
+      throw new Error('Codex boundary did not retain the exact usage-limited Goal')
+    }
+    const reconstruction = await this.reconstruct()
+    const epoch = epochFromReconstruction(reconstruction)
+    if (
+      epoch?.state !== 'bound' ||
+      epoch.executiveEpochId !== active.executiveEpochId ||
+      epoch.epochThreadId !== active.threadId
+    ) {
+      throw new Error('owner reconstruction did not retain the exact bound suspended epoch')
+    }
+    active.phase = 'suspended'
+    active.failureReason = USAGE_LIMITED_REASON
+    await this.saveState()
+    return reconstruction
   }
 
   private async reconcileUnmaterializedStart(
@@ -1928,9 +2089,11 @@ export class MissionHost {
       developerInstructions: [
         'Act as the sole coordinating mathematical executive for this noncanonical research epoch.',
         'Honor the current Mission-owned purpose, proof standard, non-goals, and closeout conditions supplied in the recovery opening.',
-        'Choose whether workers help, how many to use, and what roles or questions are productive.',
+        'This root executive alone creates workers and remains the broker for every research pod.',
+        'For a serious research branch, the ordinary pod shape is one branch lead plus two other root-created sibling leaves: an alternative constructor and a hostile checker. The two-helper shape is a functional default, not a quota: skip, reuse, or explicitly enlarge it whenever the mathematics warrants.',
+        'A leaf cannot create descendants. If it identifies another useful role, it must return the mathematical reason to this root, which decides whether to create that worker. For a delegated branch, collect the helper results and send their exact relevant content back to the branch lead for a synthesis pass before expanding that branch again; if this root leads the branch directly, synthesize them here. New evidence may still justify deliberate parallel expansion.',
         'Keep rh_mission schema discovery and every Mission owner-console operation in this root executive. Worker threads cannot access rh_mission and must not be assigned schema or owner-operation work; the complete nine-operation schema is already present in the root tool definition.',
-        'Before targeted delegation you may rely on, preserve one shared mathematical question and its indispensable owner ground in Context; do not create one Context per worker. If exploratory output unexpectedly becomes consequential, record the relevant question-shaped Context before relying on it. The pinned Multi-Agent V2 event boundary exposes attributable returned plaintext output but keeps the initial provider task body encrypted; never pretend encrypted material is readable.',
+        'Before targeted delegation you may rely on, preserve one shared mathematical question and its indispensable owner ground in Context; do not create one Context per worker. If exploratory output unexpectedly becomes consequential, record the relevant question-shaped Context before relying on it. The pinned V1 depth-one boundary makes every worker a leaf and exposes its readable assignment and attributable returned plaintext output through Host custody.',
         'Attributable returned plaintext worker output is captured automatically. Resolve one returned result by calling retrieve in search mode with its exact returned child thread id; one intentional orient refresh can expose several capture descriptors. Then retrieve only the exact capture artifact needed for interpretation. This is an intended owner read, not a probe.',
         'Interpret material you rely on before using it in Strategy. Group independently correctable mathematical meaning: one Evidence meaning may cover several captured worker outputs, and pending means captured but not yet selected for meaning rather than bureaucratic debt. Unrelied output may remain pending without an annotation. For consequential source, computation, or other root tool material, use interpret_material with adopted_root_material so the exact selected text enters the existing Raw Capture and Evidence path; do not archive routine tool traffic.',
         'When Context, Evidence, or another owner actually changes Strategy, cite its exact reference in causal_inputs, context_treatment, and owner_refs as applicable. Do not populate references merely for completeness.',
@@ -1987,7 +2150,7 @@ export class MissionHost {
       if (observed.goal?.status === 'usageLimited' || active.failureReason === USAGE_LIMITED_REASON) {
         active.failureReason = USAGE_LIMITED_REASON
         await this.saveState()
-        await this.containActive(boundary, USAGE_LIMITED_STOP, USAGE_LIMITED_REASON)
+        await this.suspendActive(boundary)
         return { status: 'usage_limited' }
       }
       if (!observed.goal || ['paused', 'blocked'].includes(observed.goal.status)) {
@@ -2069,6 +2232,10 @@ export class MissionHost {
               return { status: 'operator_stop' }
             }
             const retainedReason = this.requireActive().failureReason
+            if (retainedReason === USAGE_LIMITED_REASON) {
+              await this.suspendActive(boundary)
+              return { status: 'usage_limited' }
+            }
             const failureReason = retainedReason ?? 'boundary_failure'
             const contained = await this.containActive(
               boundary,
@@ -2085,6 +2252,100 @@ export class MissionHost {
     }, signal)
   }
 
+  private async resumeSuspendedGoal(
+    reconstruction: JsonObject,
+    signal?: AbortSignal,
+  ): Promise<EpochMonitorResult> {
+    const active = this.requireState().activeGoal
+    if (!active || active.phase !== 'suspended') {
+      throw new Error('suspended Goal resume requires the exact persisted suspension')
+    }
+    this.activeGoal = active
+    const rootThreadId = boundThreadId(active)
+    const executiveEpochId = requiredText(active.executiveEpochId, 'suspended executiveEpochId')
+    this.historicalEpochBindings.set(rootThreadId, executiveEpochId)
+    const epoch = epochFromReconstruction(reconstruction)
+    if (
+      epoch?.state !== 'bound' ||
+      epoch.executiveEpochId !== executiveEpochId ||
+      epoch.epochThreadId !== rootThreadId
+    ) {
+      throw new Error('owner reconstruction cannot identify the exact suspended epoch')
+    }
+    const launchContract = missionLaunchContract(reconstruction, this.config)
+    if (launchContract.objective !== active.objective) {
+      throw new Error('current Mission request differs from the suspended Goal objective')
+    }
+    return this.withBoundary(active.workspaceRoot, async (boundary) => {
+      // `registered` opens only the Host-side callback lane. The boundary still
+      // denies tools until the resumed Goal emits its next turn/started event.
+      // Keep the usage marker durable until activation succeeds. A crash before
+      // that point is recovered by finishing suspension, never by treating the
+      // owner-bound epoch as an ordinary dead runner.
+      active.phase = 'registered'
+      await this.saveState()
+      const usageGeneration = this.usageLimitedGeneration
+      const recovery = {
+        phase: 'registered' as const,
+        expectedObjective: active.objective,
+      }
+      try {
+        const identity = await boundary.resumeBoundedGoalEpoch(
+          rootThreadId,
+          this.goalRequest(launchContract, reconstruction, active.workspaceRoot),
+          signal,
+        )
+        if (identity.threadId !== rootThreadId) {
+          throw new Error('Codex resumed a different Goal thread')
+        }
+        active.failureReason = null
+        await this.saveState()
+        return await this.monitorEpoch(identity, boundary, signal)
+      } catch (error) {
+        if (!this.activeGoal) {
+          throw error
+        }
+        try {
+          if (signal?.aborted) {
+            await this.containActive(boundary, 'operator_stop', 'operator_stop', recovery)
+            return { status: 'operator_stop' }
+          }
+          if (this.usageLimitedGeneration !== usageGeneration) {
+            await this.suspendActive(boundary, recovery)
+            return { status: 'usage_limited' }
+          }
+          await this.containActive(boundary, 'boundary_failure', 'boundary_failure', recovery)
+        } catch (containmentError) {
+          throw new AggregateError(
+            [error, containmentError],
+            'suspended Goal resume failed and containment failed',
+          )
+        }
+        throw error
+      }
+    }, signal)
+  }
+
+  private async durableGoalRequiresUsageSuspension(
+    boundary: CodexEpochBoundary,
+    active: ActiveGoalState,
+  ): Promise<boolean> {
+    const threadId = boundThreadId(active)
+    const goal = await boundary.getThreadGoal(threadId)
+    if (goal === null) {
+      return false
+    }
+    if (goal.threadId !== threadId || goal.objective !== active.objective) {
+      throw new Error('persisted Codex Goal differs from the owner-bound Executive Epoch')
+    }
+    if (goal.status !== 'usageLimited') {
+      return false
+    }
+    active.failureReason = USAGE_LIMITED_REASON
+    await this.saveState()
+    return true
+  }
+
   private async recoverActiveGoal(
     reconstruction: JsonObject,
     signal?: AbortSignal,
@@ -2094,6 +2355,35 @@ export class MissionHost {
       return { reconstruction, usageLimited: false }
     }
     this.activeGoal = active
+    if (active.phase === 'suspended') {
+      throw new Error('suspended Goal must use the explicit resume lifecycle')
+    }
+    if (
+      active.failureReason === USAGE_LIMITED_REASON &&
+      active.threadId !== null &&
+      active.executiveEpochId !== null
+    ) {
+      const rootThreadId = active.threadId
+      this.historicalEpochBindings.set(rootThreadId, active.executiveEpochId)
+      const observed = epochFromReconstruction(reconstruction)
+      if (
+        observed?.state !== 'bound' ||
+        observed.executiveEpochId !== active.executiveEpochId ||
+        observed.epochThreadId !== rootThreadId
+      ) {
+        throw new Error('owner reconstruction cannot identify the interrupted usage suspension')
+      }
+      const phase = active.phase === 'pending' ? 'pending' : 'registered'
+      const suspendedReconstruction = await this.withBoundary(
+        active.workspaceRoot,
+        (boundary) => this.suspendActive(boundary, {
+          phase,
+          expectedObjective: active.objective,
+        }),
+        signal,
+      )
+      return { reconstruction: suspendedReconstruction, usageLimited: true }
+    }
     if (active.phase === 'planned') {
       const reconciled = await this.reconcileUnmaterializedStart(
         active,
@@ -2123,6 +2413,13 @@ export class MissionHost {
           threadId: materialized.threadId,
           workspaceRoot: active.workspaceRoot,
         })
+        if (await this.durableGoalRequiresUsageSuspension(boundary, active)) {
+          const suspendedReconstruction = await this.suspendActive(boundary, {
+            phase: 'pending',
+            expectedObjective: active.objective,
+          })
+          return { reconstruction: suspendedReconstruction, usageLimited: true }
+        }
         const contained = await this.containActive(
           boundary,
           'dead_runner_recovery',
@@ -2150,9 +2447,15 @@ export class MissionHost {
     ) {
       throw new Error('owner reconstruction cannot identify the persisted active Goal')
     }
-    const contained = await this.withBoundary(
-      active.workspaceRoot,
-      (boundary) => this.containActive(
+    return this.withBoundary(active.workspaceRoot, async (boundary) => {
+      if (await this.durableGoalRequiresUsageSuspension(boundary, active)) {
+        const suspendedReconstruction = await this.suspendActive(boundary, {
+          phase: recoveryPhase,
+          expectedObjective: active.objective,
+        })
+        return { reconstruction: suspendedReconstruction, usageLimited: true }
+      }
+      const contained = await this.containActive(
         boundary,
         'dead_runner_recovery',
         active.failureReason ?? 'dead_runner_recovery',
@@ -2160,13 +2463,12 @@ export class MissionHost {
           phase: recoveryPhase,
           expectedObjective: active.objective,
         },
-      ),
-      signal,
-    )
-    return {
-      reconstruction: contained.reconstruction,
-      usageLimited: contained.terminal.failureReason === USAGE_LIMITED_REASON,
-    }
+      )
+      return {
+        reconstruction: contained.reconstruction,
+        usageLimited: contained.terminal.failureReason === USAGE_LIMITED_REASON,
+      }
+    }, signal)
   }
 
   private async runLoop(signal?: AbortSignal): Promise<MissionHostRunResult> {
@@ -2181,10 +2483,21 @@ export class MissionHost {
       missionContinuationFromReconstruction(reconstruction) === 'pause' &&
       (initialEpoch === null ||
         ['checkpointed', 'failed_before_checkpoint'].includes(initialEpoch.state))
-    const recovered = await this.recoverActiveGoal(reconstruction, signal)
-    reconstruction = recovered.reconstruction
-    if (recovered.usageLimited) {
-      return { status: 'usage_limited' }
+    if (this.state.activeGoal?.phase === 'suspended') {
+      const resumed = await this.resumeSuspendedGoal(reconstruction, signal)
+      if (resumed.status === 'operator_stop') {
+        return { status: 'operator_stopped' }
+      }
+      if (resumed.status === 'usage_limited') {
+        return { status: 'usage_limited' }
+      }
+      reconstruction = resumed.reconstruction
+    } else {
+      const recovered = await this.recoverActiveGoal(reconstruction, signal)
+      reconstruction = recovered.reconstruction
+      if (recovered.usageLimited) {
+        return { status: 'usage_limited' }
+      }
     }
     let currentEpoch = epochFromReconstruction(reconstruction)
     if (currentEpoch?.state === 'authorized' && currentEpoch.epochThreadId === null) {

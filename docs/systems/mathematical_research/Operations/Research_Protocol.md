@@ -88,13 +88,19 @@ capacity, including zero. Diversity is semantic, not cosmetic. Bets should
 differ in the assumption attacked, representation used, source leverage,
 construction mechanism, falsifier, composition route, or independence purpose.
 
-The executive may work directly or delegate native workers. Roles are chosen
-for the actual problem and may include constructor, source auditor, analytic
-legality reviewer, formalizer, computational explorer, adversarial critic,
-counterexample hunter, synthesizer, or an unforeseen useful role. There is no
-fixed constructive/hostile pair, two-worker maximum, or mandatory worker
-choreography. Keep Mission schema discovery and every `rh_mission` owner
-operation in the root executive; workers do not receive that console.
+The executive may work directly or delegate root-brokered native workers. Each
+worker is a depth-one leaf; the Mission boundary independently contains any
+nested spawn/thread event. For a serious branch, the ordinary functional pod
+is one lead plus two other root-created siblings: an alternative constructor
+and a hostile checker. This is not a quota; the executive may skip, reuse, or
+enlarge it when the mathematics warrants. Other useful roles include source
+auditor, analytic-legality reviewer, formalizer, computational explorer,
+counterexample hunter, synthesizer, or an unforeseen role. A leaf returns any
+proposed follow-on role to the root. The root relays helper results to a
+delegated lead for synthesis before expanding that branch, or synthesizes them
+itself when it directly leads the branch. Keep Mission schema discovery and every
+`rh_mission` owner operation in the root executive; workers do not receive that
+console.
 
 For each delegated bet, supply enough Context to answer the exact question and
 state:
@@ -139,10 +145,9 @@ withheld, why, and when collision with shared context should occur.
 
 Before delegation, preserve the relied-on mathematical question and
 indispensable ground in Context. Exact plaintext native collaboration exposed
-by the pinned runtime, including returned worker output, is preserved as raw
-capture before semantic cleanup or process teardown. The provider-encrypted
-Multi-Agent V2 initial task body is not locally readable and must not be called
-captured. Capture records factual provenance and bytes only. It does not assert
+by the pinned V1 runtime, including readable assignments and attributable
+returned worker output, is preserved as raw capture before semantic cleanup or
+process teardown. Capture records factual provenance and bytes only. It does not assert
 correctness, completeness, independence, relevance, or mathematical strength.
 
 Resolve a returned native result by searching `retrieve` with its exact returned

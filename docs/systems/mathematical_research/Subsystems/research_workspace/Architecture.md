@@ -98,9 +98,13 @@ Mathematical Research owns:
 The Mission Host selects OpenAI `gpt-5.6-sol` with Codex reasoning effort
 `ultra` for every model-bearing executive and native descendant, with no model
 fallback. This is a launch contract, not a post-launch attestation product.
-Native delegation remains owned by the Goal-mode executive. The conditional
-formal-Attempt lane binds its deliberately selected execution contract without
-becoming a prerequisite for native multi-agent research.
+Native delegation remains owned by the Goal-mode root executive. It brokers
+depth-one V1 sibling workers; leaves cannot spawn, and the Mission boundary
+independently contains any nested spawn/thread event. A lead plus alternative
+constructor and hostile checker is the ordinary serious-branch pod, but the
+root may skip, reuse, or enlarge it according to the mathematical frontier.
+The conditional formal-Attempt lane binds its deliberately selected execution
+contract without becoming a prerequisite for native multi-agent research.
 Deterministic controllers, recovery code, and numerical compute workers do not
 receive a model designation.
 
@@ -1056,8 +1060,10 @@ The direct successor's current source route has:
 - separate Mission, Executive Epoch, Context, raw capture, Evidence, Candidate,
   Branch, Strategy, Continuation Checkpoint, and optional formal Session owners;
 - exactly nine semantic Mission operations;
-- adaptive native delegation, Context-owned relied-on questions and ground,
-  and preservation of returned plaintext exposed by the pinned runtime;
+- adaptive root-brokered depth-one delegation with independent nested-event
+  containment, Context-owned relied-on questions and ground, and preservation
+  of readable assignments plus
+  attributable returned plaintext exposed by the pinned runtime;
 - direct owner-head orientation, retrieval, synthesis, Strategy, and
   checkpoint/reconstruction;
 - Candidate A1 preservation for purported complete RH proof/disproof material;
@@ -1082,6 +1088,6 @@ read-only provenance.
 
 Source integration, exact deployment, live smoke, and any long Mission are
 separate claims. [Status](Status.md) owns the current exact release, retained
-`mission.example.rh.fixture6` Workspace, first-smoke result, inert service, and
-repair/fresh-smoke frontier. Canonical admission, canonical mutation, and
+`mission.example.rh.fixture6` Workspace, live-smoke findings, inert service, and
+repair/recovery-smoke frontier. Canonical admission, canonical mutation, and
 public disclosure remain unavailable.

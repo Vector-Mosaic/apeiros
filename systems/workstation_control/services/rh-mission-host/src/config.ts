@@ -233,6 +233,7 @@ function loadPinnedCodexModelCatalog(catalogPath: string): void {
   if (
     models[0].slug !== PINNED_MODEL ||
     models[0].default_reasoning_level !== PINNED_REASONING_EFFORT ||
+    models[0].multi_agent_version !== 'v1' ||
     !Array.isArray(supported) ||
     supported.length !== 1 ||
     !isRecord(supported[0]) ||

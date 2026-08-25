@@ -128,9 +128,10 @@ Research may bind an authorized result only after verifying its result envelope
 and artifact identity. Raw captured material remains
 an untrusted, uninterpreted proposal until the executive assigns mathematical
 subject, scope, strength, limitations, non-inferences, and Mission significance.
-The executive has the exact question it authored and receives returned
-plaintext responses in readable form; the provider-encrypted Multi-Agent V2
-initial task transport is not represented as a readable local capture.
+The executive has the exact question it authored. The pinned depth-one V1
+planner/handler and the Mission boundary's independent nested-thread rejection
+keep workers non-transitive; the boundary preserves the readable assignment and
+attributable returned plaintext response for each leaf worker.
 owner-computed digests, encodings, handles, and routine custody detail remain
 available on demand rather than occupying ordinary creative attention. Hidden
 reasoning, internal chain of thought, routine tool logs, and indiscriminate
@@ -187,23 +188,39 @@ semantic judgment, and an operator may explicitly stop or force-stop the owned
 process tree. The target systemd unit is configured disabled with `Restart=no`;
 a new process starts only on an explicit operator command and reconciles
 durable state before work. This is a configuration contract, not a claim about
-current remote state. Recovery may never fabricate a checkpoint, replay a model
-turn blindly, or inherit predecessor authority.
+current remote state. Provider usage exhaustion suspends rather than fails the
+same bound epoch: active turns and descendants are contained, the root Goal and
+thread remain resumable, and no automatic retry occurs. A later explicit start
+must revalidate and resume that exact bound epoch/thread; it cannot silently
+create a successor. Already-arrived native material finishes owner custody
+before usage containment, and page-backed results survive the Host's crash
+window. That includes a final page the Host read but the App Server may not yet
+have durably received; page files remain replayable until terminal Goal cleanup.
+Recovery recognizes a durable Codex usage status even if the Host marker was
+not yet saved. Recovery may never fabricate a checkpoint, replay a model turn
+blindly, or inherit predecessor authority.
 
 ### Adaptive workforce and conditional Attempts
 
-Native Codex subagents are the default adaptive cognitive workforce. The
-executive dynamically chooses exploration, construction, falsification,
-source-audit, computation, formalization, reconstruction, synthesis, and review
-assignments according to the mathematical frontier. Ordinary native delegation
-is executive-internal cognition, not automatically a persisted Research
-Session or recoverable Workstation Attempt. Purpose-shaped Context preserves
-the relied-on mathematical question and indispensable ground before delegation.
-The controlled boundary preserves exact plaintext collaboration exposed by the
-pinned runtime, including returned worker output, but does not misrepresent the
-provider-encrypted Multi-Agent V2 initial task body as locally readable. The
-executive interprets material conclusions, sources, objections, and limitations
-into the Mission ledger at their actual strength.
+Native Codex subagents are the default adaptive cognitive workforce. The root
+executive alone brokers non-transitive research pods and dynamically chooses
+exploration, construction, falsification, source-audit, computation,
+formalization, reconstruction, synthesis, and review assignments according to
+the mathematical frontier. A serious branch normally uses one lead plus two
+other root-created sibling leaves: an alternative constructor and a hostile
+checker. That is a productive default, not a quota; the executive may skip,
+reuse, or enlarge the pod when the mathematics warrants. Every worker is a
+depth-one leaf. It reports any proposed follow-on role to the root, which
+relays helper results to a delegated lead for synthesis before expanding that
+branch again. When the root leads a branch directly, it performs that synthesis
+itself.
+Ordinary native delegation is executive-internal cognition, not automatically
+a persisted Research Session or recoverable Workstation Attempt. Purpose-shaped
+Context preserves the relied-on mathematical question and indispensable ground
+before delegation. The controlled boundary preserves each V1 readable
+assignment and attributable returned plaintext output. The executive interprets
+material conclusions, sources, objections, and limitations into the Mission
+ledger at their actual strength.
 
 Broad informed Context is the default for delegated cognition. Each worker
 receives the exact question, RH connection, definitions, hypotheses,
@@ -324,9 +341,9 @@ that interval into progress.
 
 ### Interpretation, residue, and synthesis
 
-Each exact plaintext collaboration item exposed by the runtime is captured once
-before semantic judgment; Context already owns the relied-on assignment question
-and ground when the pinned Multi-Agent V2 initial task body remains encrypted.
+Each V1 readable assignment and attributable plaintext worker result is captured
+once before semantic judgment; Context already owns the relied-on assignment
+question and ground.
 One capture may then yield zero, one, or several independently addressable
 Evidence meanings. Split meanings only when a consequence can be corrected,
 invalidated, admitted, rejected, recombined, or used by Strategy independently
@@ -1229,8 +1246,8 @@ executable:
    Mission-wide causal Strategy, checkpoints, and optional formal Sessions;
 2. `orient` derives an opportunity portfolio from the actual frontier rather
    than a fixed work queue;
-3. the executive chooses deliberately different native research bets without a
-   repository worker-count ceiling;
+3. the executive chooses deliberately different root-brokered, depth-one
+   research pods without a lifetime worker-count ceiling;
 4. purpose-shaped Context preserves relied-on worker questions and ground;
    returned plaintext output and exact root material explicitly adopted from a
    labeled channel are captured through the same raw CAS owner before
@@ -1283,8 +1300,8 @@ the lean exact-release canonical binding, version-aware offline recovery, the
 explicit `.6` successor conversion, and the separate formal-execution bridge.
 Source integration, deployment, and operation remain distinct claims; none is
 another conceptual layer or mathematical proof. [Status](Status.md) owns the
-exact deployed release, Workspace, first-smoke result, inert-service posture,
-and the repair and fresh-smoke frontier before any long-run start decision.
+exact deployed release, Workspace, live-smoke findings, inert-service posture,
+and the repair and recovery-smoke frontier before any long-run start decision.
 
 ## Accepted implementation boundary
 
