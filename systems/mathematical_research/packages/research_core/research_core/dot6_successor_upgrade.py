@@ -52,6 +52,7 @@ from .workspace_schema import (
     _iter_statements,
     canonical_payload,
     load_migrations,
+    open_snapshot_connection,
     schema_object_digest,
 )
 from .workspace_store import (
@@ -608,6 +609,45 @@ def _replay_from_connection(
     )
 
 
+def _replay_verified_target_read_only(
+    *,
+    paths: WorkspacePaths,
+    backup: BackupSet,
+    request_digest: str,
+    conversion: _successor_conversion.SuccessorConversionResult,
+) -> Dot6SuccessorUpgradeResult:
+    """Reconcile one completed upgrade without entering any writer boundary."""
+
+    connection = open_snapshot_connection(paths.database)
+    try:
+        if connection.in_transaction:
+            raise _reject(
+                "upgrade_connection_invalid",
+                "schema9 replay opened with an unexpected transaction",
+            )
+        connection.execute("BEGIN")
+        if int(connection.execute("PRAGMA user_version").fetchone()[0]) != 9:
+            raise _reject(
+                "source_stale",
+                "live Workspace changed while schema9 replay was opening",
+            )
+        result = _replay_from_connection(
+            connection,
+            request_digest=request_digest,
+            conversion=conversion,
+        )
+        _verify_live_cas(paths, backup)
+        WorkspaceStore(paths, DOT6_PROJECT_ID).verify_integrity(
+            _connection_override=connection
+        )
+        connection.execute("ROLLBACK")
+        return result
+    finally:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        connection.close()
+
+
 def _apply_transaction(
     connection: sqlite3.Connection,
     *,
@@ -1007,6 +1047,26 @@ def upgrade_dot6_successor_in_place(
     _verify_live_cas(paths, verified)
 
     try:
+        version_connection = open_snapshot_connection(paths.database)
+        try:
+            live_version = int(
+                version_connection.execute("PRAGMA user_version").fetchone()[0]
+            )
+        finally:
+            version_connection.close()
+        if live_version == 9:
+            return _replay_verified_target_read_only(
+                paths=paths,
+                backup=verified,
+                request_digest=canonical_payload(request).sha256,
+                conversion=conversion,
+            )
+        if live_version != 8:
+            raise _reject(
+                "source_stale",
+                "live Workspace is neither the exact schema8 source nor its schema9 result",
+            )
+
         with _acquire_migration_lease(
             paths,
             migration_id=UPGRADE_LEASE_ID,
@@ -1020,40 +1080,24 @@ def upgrade_dot6_successor_in_place(
             _verify_live_cas(paths, fresh)
             connection = _connect_workspace(paths.database)
             try:
-                version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-                if version == 9:
-                    connection.execute("BEGIN EXCLUSIVE")
-                    try:
-                        lease.assert_held()
-                        result = _replay_from_connection(
-                            connection,
-                            request_digest=canonical_payload(request).sha256,
-                            conversion=conversion,
-                        )
-                        connection.execute("COMMIT")
-                    except BaseException:
-                        if connection.in_transaction:
-                            connection.execute("ROLLBACK")
-                        raise
-                elif version == 8:
-                    result = _apply_transaction(
-                        connection,
-                        paths=paths,
-                        backup=fresh,
-                        source=source,
-                        conversion=conversion,
-                        target_canonical_authority=target_authority,
-                        request=request,
-                        source_logical_digest=source_logical_digest,
-                        created_at=_clock(),
-                        assert_fence_held=lease.assert_held,
-                        fault_hook=_fault_hook,
-                    )
-                else:
+                if int(connection.execute("PRAGMA user_version").fetchone()[0]) != 8:
                     raise _reject(
                         "source_stale",
-                        "live Workspace is neither the exact schema8 source nor its schema9 result",
+                        "live Workspace changed before the schema8 migration fence",
                     )
+                result = _apply_transaction(
+                    connection,
+                    paths=paths,
+                    backup=fresh,
+                    source=source,
+                    conversion=conversion,
+                    target_canonical_authority=target_authority,
+                    request=request,
+                    source_logical_digest=source_logical_digest,
+                    created_at=_clock(),
+                    assert_fence_held=lease.assert_held,
+                    fault_hook=_fault_hook,
+                )
             finally:
                 connection.close()
             lease.assert_held()

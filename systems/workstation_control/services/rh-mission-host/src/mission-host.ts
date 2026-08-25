@@ -749,7 +749,7 @@ function requireDirectReconstruction(
       'recovery_opening',
       'latest_executive_epoch',
     ]) ||
-    reconstruction.schema_version !== 'mathematical_research.direct_mission_reconstruction.v2' ||
+    reconstruction.schema_version !== 'mathematical_research.direct_mission_reconstruction.v3' ||
     reconstruction.project_id !== expectedProjectId ||
     reconstruction.mission_id !== expectedMissionId
   ) {

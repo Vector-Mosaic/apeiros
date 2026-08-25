@@ -30,6 +30,7 @@ from research_core.dot6_successor_conversion import (  # noqa: E402
     OPENING_SMOKE_STOP_CONDITION,
 )
 from research_core.evidence_store import BlobRecord, cas_relative_path  # noqa: E402
+from research_core.mission_interface import MissionInterface  # noqa: E402
 from research_core.mission_frontier import StrategyRevision  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
@@ -50,6 +51,7 @@ from research_core.workspace_store import (  # noqa: E402
     _row_digest,
     _verify_historical_schema8_snapshot,
     _workspace_root_digest_for_connection,
+    WorkspaceStore,
 )
 
 
@@ -329,11 +331,284 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             capability=capability,
         )
 
+    def _append_schema8_blob_journal(
+        self,
+        *,
+        paths: WorkspacePaths | None = None,
+    ) -> BlobRecord:
+        paths = self.paths if paths is None else paths
+        payload = b"faithful schema8 root4 historical blob\n"
+        sha256 = _digest(payload)
+        logical_path = cas_relative_path(sha256)
+        blob_path = paths.root / logical_path
+        blob_path.parent.mkdir(parents=True, exist_ok=True)
+        blob_path.write_bytes(payload)
+        record = BlobRecord(
+            sha256=sha256,
+            length=len(payload),
+            media_type="text/plain",
+            encoding="utf-8",
+            logical_path=logical_path,
+            availability_state="verified_available",
+            first_verified_at=CREATED_AT,
+            last_verified_at=CREATED_AT,
+        )
+        command_id = "test.schema8-root4.blob-commit"
+        command_kind = "commit_historical_blob"
+        actor = "test.dot6.source"
+        request = canonical_payload(
+            {"command_id": command_id, "blob_sha256": sha256}
+        )
+        empty = canonical_payload([])
+        authorization = canonical_payload({})
+        blob_values = {
+            "sha256": record.sha256,
+            "byte_length": record.length,
+            "media_type": record.media_type,
+            "encoding": record.encoding,
+            "integrity_state": record.integrity_state,
+            "availability_state": record.availability_state,
+            "logical_cas_path": record.logical_path,
+            "first_verified_at": record.first_verified_at,
+            "last_verified_at": record.last_verified_at,
+            "quarantine_state": record.quarantine_state,
+        }
+        auxiliary = canonical_payload(
+            [
+                {
+                    "table": "blob",
+                    "primary_key": {"sha256": sha256},
+                    "row_digest": _row_digest("blob", blob_values),
+                }
+            ]
+        )
+        connection = _connect_workspace(paths.database)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            metadata = connection.execute(
+                "SELECT * FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            assert metadata is not None
+            if (
+                int(metadata["schema_version"]) != 8
+                or int(metadata["root_digest_version"]) != 4
+            ):
+                raise AssertionError("historical Blob fixture requires schema8/root4")
+            project_commit = int(metadata["current_project_commit"]) + 1
+            writer_predecessor = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                ).fetchone()[0]
+            )
+            writer_epoch = writer_predecessor + 1
+            sequence_no = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(sequence_no), 0) + 1 FROM transition_journal"
+                ).fetchone()[0]
+            )
+            writer_values = {
+                "epoch": writer_epoch,
+                "project_id": DOT6_PROJECT_ID,
+                "owner": actor,
+                "lifecycle": "quiesced",
+                "creation_basis": command_id,
+                "predecessor_epoch": writer_predecessor or None,
+                "takeover_evidence_json": None,
+                "created_at": CREATED_AT,
+                "closed_at": CREATED_AT,
+            }
+            connection.execute(
+                "INSERT INTO writer_epoch(epoch, project_id, owner, lifecycle, "
+                "creation_basis, predecessor_epoch, takeover_evidence_json, "
+                "created_at, closed_at, row_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*writer_values.values(), _row_digest("writer_epoch", writer_values)),
+            )
+            connection.execute(
+                "INSERT INTO blob(sha256, byte_length, media_type, encoding, "
+                "integrity_state, availability_state, logical_cas_path, "
+                "first_verified_at, last_verified_at, quarantine_state) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                tuple(blob_values.values()),
+            )
+            root_digest = _workspace_root_digest_for_connection(
+                connection,
+                project_id=DOT6_PROJECT_ID,
+                canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+                root_digest_version=4,
+                operating_mode="mission_runtime",
+            )
+            transition_body = {
+                "sequence_no": sequence_no,
+                "project_id": DOT6_PROJECT_ID,
+                "project_commit_no": project_commit,
+                "command_id": command_id,
+                "command_kind": command_kind,
+                "request_digest": request.sha256,
+                "actor": actor,
+                "writer_epoch": writer_epoch,
+                "changed_heads": [],
+                "auxiliary_writes_digest": auxiliary.sha256,
+                "evidence_head_advances_digest": empty.sha256,
+                "authorization_digest": authorization.sha256,
+                "canonical_effect": "none",
+                "predecessor_digest": metadata["transition_head_digest"],
+                "created_at": CREATED_AT,
+            }
+            transition_digest = canonical_payload(transition_body).sha256
+            connection.execute(
+                "INSERT INTO project_commit(commit_no, project_id, root_digest, "
+                "canonical_authority_digest, transition_head_digest, command_id, "
+                "created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    project_commit,
+                    DOT6_PROJECT_ID,
+                    root_digest,
+                    str(metadata["canonical_authority_digest"]),
+                    transition_digest,
+                    command_id,
+                    actor,
+                    CREATED_AT,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO transition_journal(sequence_no, project_id, "
+                "project_commit_no, command_id, command_kind, request_digest, actor, "
+                "writer_epoch, changed_heads_json, auxiliary_writes_json, "
+                "auxiliary_writes_digest, evidence_head_advances_json, "
+                "evidence_head_advances_digest, authorization_json, canonical_effect, "
+                "predecessor_digest, digest_sha256, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?)",
+                (
+                    sequence_no,
+                    DOT6_PROJECT_ID,
+                    project_commit,
+                    command_id,
+                    command_kind,
+                    request.sha256,
+                    actor,
+                    writer_epoch,
+                    empty.text,
+                    auxiliary.text,
+                    auxiliary.sha256,
+                    empty.text,
+                    empty.sha256,
+                    authorization.text,
+                    metadata["transition_head_digest"],
+                    transition_digest,
+                    CREATED_AT,
+                ),
+            )
+            result = canonical_payload(
+                {
+                    "result": {"blob_sha256": sha256},
+                    "project_commit": project_commit,
+                    "root_digest": root_digest,
+                    "transition_digest": transition_digest,
+                    "changed_heads": [],
+                    "auxiliary_writes_digest": auxiliary.sha256,
+                    "evidence_head_advances_digest": empty.sha256,
+                    "auxiliary_write_count": 1,
+                    "canonical_effect": "none",
+                }
+            )
+            connection.execute(
+                "INSERT INTO command_result(command_id, actor, request_digest, "
+                "writer_epoch, result_digest, result_json, project_commit_no, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    command_id,
+                    actor,
+                    request.sha256,
+                    writer_epoch,
+                    result.sha256,
+                    result.text,
+                    project_commit,
+                    CREATED_AT,
+                ),
+            )
+            connection.execute(
+                "UPDATE workspace_metadata SET current_project_commit = ?, "
+                "current_root_digest = ?, transition_head_digest = ?, updated_at = ? "
+                "WHERE singleton = 1",
+                (project_commit, root_digest, transition_digest, CREATED_AT),
+            )
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.close()
+        return record
+
+    def _append_schema8_headless_strategy_revision(self) -> str:
+        strategy_id = "strategy.rh.retained-headless-history"
+        connection = _connect_workspace(self.paths.database)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            metadata = connection.execute(
+                "SELECT schema_version, root_digest_version FROM workspace_metadata "
+                "WHERE singleton = 1"
+            ).fetchone()
+            predecessor = connection.execute(
+                "SELECT * FROM strategy_revision WHERE object_id = ? AND revision = 1",
+                (DOT6_OBSOLETE_STRATEGY_ID,),
+            ).fetchone()
+            assert metadata is not None and predecessor is not None
+            if (
+                int(metadata["schema_version"]) != 8
+                or int(metadata["root_digest_version"]) != 4
+            ):
+                raise AssertionError("retained Strategy fixture requires schema8/root4")
+            payload_document = upgrade_module.loads_strict_json_object(
+                str(predecessor["payload_json"])
+            )
+            payload_document["strategy_id"] = strategy_id
+            payload = canonical_payload(payload_document)
+            revision_values = {
+                column: predecessor[column] for column in _REVISION_DIGEST_COLUMNS
+            }
+            revision_values.update(
+                {
+                    "object_id": strategy_id,
+                    "payload_json": payload.text,
+                    "payload_digest": payload.sha256,
+                    "created_actor": "test.retained-headless-history",
+                }
+            )
+            connection.execute(
+                "INSERT INTO strategy_revision("
+                + ", ".join(_REVISION_DIGEST_COLUMNS)
+                + ", row_digest) VALUES ("
+                + ", ".join(
+                    "?" for _ in range(len(_REVISION_DIGEST_COLUMNS) + 1)
+                )
+                + ")",
+                (
+                    *(
+                        revision_values[column]
+                        for column in _REVISION_DIGEST_COLUMNS
+                    ),
+                    _row_digest("strategy_revision", revision_values),
+                ),
+            )
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.close()
+        return strategy_id
+
     def _copy_fake_verified_backup(
         self,
         *,
         paths: WorkspacePaths | None = None,
         backup_name: str = "dot6-source",
+        evidence_inventory: tuple[BlobRecord, ...] = (),
     ) -> BackupSet:
         paths = self.paths if paths is None else paths
         backup_path = paths.backups / backup_name
@@ -378,9 +653,230 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             store=binding,
             canonical=SimpleNamespace(source_commit=SOURCE_RELEASE),
             manifest_sha256=_digest(b"dot6-source-backup"),
-            evidence_inventory=(),
+            evidence_inventory=evidence_inventory,
         )
         return BackupSet(path=backup_path, manifest=manifest)
+
+    def _append_schema9_laundered_context_journal(self) -> str:
+        """Forge revision 1, then cite revision 2 from a complete later journal."""
+
+        context_id = "context.forged-legacy-prefix"
+        command_id = "test.schema9-laundered-context-revision"
+        command_kind = "commit_context_revision"
+        actor = "test.forged-prefix"
+        request = canonical_payload(
+            {"command_id": command_id, "context_id": context_id}
+        )
+        changed_heads = canonical_payload([f"context:{context_id}@2"])
+        empty = canonical_payload([])
+        authorization = canonical_payload({})
+        connection = _connect_workspace(self.paths.database)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("PRAGMA defer_foreign_keys = ON")
+            metadata = connection.execute(
+                "SELECT * FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            assert metadata is not None
+            if (
+                int(metadata["schema_version"]) != 9
+                or int(metadata["root_digest_version"]) != 5
+            ):
+                raise AssertionError("laundered Context fixture requires schema9/root5")
+            project_commit = int(metadata["current_project_commit"]) + 1
+            for revision in (1, 2):
+                payload = canonical_payload(
+                    {
+                        "schema_version": 1,
+                        "kind": "context_manifest",
+                        "project_id": DOT6_PROJECT_ID,
+                        "mission_id": DOT6_MISSION_ID,
+                        "context_id": context_id,
+                        "fixture_revision": revision,
+                    }
+                )
+                revision_values = {
+                    "object_id": context_id,
+                    "revision": revision,
+                    "payload_json": payload.text,
+                    "payload_digest": payload.sha256,
+                    "predecessor_revision": None if revision == 1 else 1,
+                    "created_actor": actor,
+                    "created_session_id": None,
+                    "created_evidence_id": None,
+                    "authorization_json": "{}",
+                    "terminal_history_json": "{}",
+                    "created_at": CREATED_AT,
+                }
+                connection.execute(
+                    "INSERT INTO context_revision("
+                    + ", ".join(_REVISION_DIGEST_COLUMNS)
+                    + ", row_digest) VALUES ("
+                    + ", ".join(
+                        "?" for _ in range(len(_REVISION_DIGEST_COLUMNS) + 1)
+                    )
+                    + ")",
+                    (
+                        *(
+                            revision_values[column]
+                            for column in _REVISION_DIGEST_COLUMNS
+                        ),
+                        _row_digest("context_revision", revision_values),
+                    ),
+                )
+            latest_payload_digest = str(
+                connection.execute(
+                    "SELECT payload_digest FROM context_revision "
+                    "WHERE object_id = ? AND revision = 2",
+                    (context_id,),
+                ).fetchone()[0]
+            )
+            connection.execute(
+                "INSERT INTO context_head(object_id, revision, payload_digest, "
+                "project_commit_no) VALUES (?, 2, ?, ?)",
+                (context_id, latest_payload_digest, project_commit),
+            )
+
+            writer_predecessor = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                ).fetchone()[0]
+            )
+            writer_epoch = writer_predecessor + 1
+            writer_values = {
+                "epoch": writer_epoch,
+                "project_id": DOT6_PROJECT_ID,
+                "owner": actor,
+                "lifecycle": "quiesced",
+                "creation_basis": command_id,
+                "predecessor_epoch": writer_predecessor or None,
+                "takeover_evidence_json": None,
+                "created_at": CREATED_AT,
+                "closed_at": CREATED_AT,
+            }
+            connection.execute(
+                "INSERT INTO writer_epoch(epoch, project_id, owner, lifecycle, "
+                "creation_basis, predecessor_epoch, takeover_evidence_json, "
+                "created_at, closed_at, row_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*writer_values.values(), _row_digest("writer_epoch", writer_values)),
+            )
+            sequence_no = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(sequence_no), 0) + 1 FROM transition_journal"
+                ).fetchone()[0]
+            )
+            root_digest = _workspace_root_digest_for_connection(
+                connection,
+                project_id=DOT6_PROJECT_ID,
+                canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+                root_digest_version=5,
+                operating_mode="mission_runtime",
+            )
+            transition_body = {
+                "sequence_no": sequence_no,
+                "project_id": DOT6_PROJECT_ID,
+                "project_commit_no": project_commit,
+                "command_id": command_id,
+                "command_kind": command_kind,
+                "request_digest": request.sha256,
+                "actor": actor,
+                "writer_epoch": writer_epoch,
+                "changed_heads": [f"context:{context_id}@2"],
+                "auxiliary_writes_digest": empty.sha256,
+                "evidence_head_advances_digest": empty.sha256,
+                "authorization_digest": authorization.sha256,
+                "canonical_effect": "none",
+                "predecessor_digest": metadata["transition_head_digest"],
+                "created_at": CREATED_AT,
+            }
+            transition_digest = canonical_payload(transition_body).sha256
+            connection.execute(
+                "INSERT INTO project_commit(commit_no, project_id, root_digest, "
+                "canonical_authority_digest, transition_head_digest, command_id, "
+                "created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    project_commit,
+                    DOT6_PROJECT_ID,
+                    root_digest,
+                    str(metadata["canonical_authority_digest"]),
+                    transition_digest,
+                    command_id,
+                    actor,
+                    CREATED_AT,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO transition_journal(sequence_no, project_id, "
+                "project_commit_no, command_id, command_kind, request_digest, actor, "
+                "writer_epoch, changed_heads_json, auxiliary_writes_json, "
+                "auxiliary_writes_digest, evidence_head_advances_json, "
+                "evidence_head_advances_digest, authorization_json, canonical_effect, "
+                "predecessor_digest, digest_sha256, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, ?, ?)",
+                (
+                    sequence_no,
+                    DOT6_PROJECT_ID,
+                    project_commit,
+                    command_id,
+                    command_kind,
+                    request.sha256,
+                    actor,
+                    writer_epoch,
+                    changed_heads.text,
+                    empty.text,
+                    empty.sha256,
+                    empty.text,
+                    empty.sha256,
+                    authorization.text,
+                    metadata["transition_head_digest"],
+                    transition_digest,
+                    CREATED_AT,
+                ),
+            )
+            result = canonical_payload(
+                {
+                    "result": {"context_id": context_id, "revision": 2},
+                    "project_commit": project_commit,
+                    "root_digest": root_digest,
+                    "transition_digest": transition_digest,
+                    "changed_heads": [f"context:{context_id}@2"],
+                    "auxiliary_writes_digest": empty.sha256,
+                    "evidence_head_advances_digest": empty.sha256,
+                    "auxiliary_write_count": 0,
+                    "canonical_effect": "none",
+                }
+            )
+            connection.execute(
+                "INSERT INTO command_result(command_id, actor, request_digest, "
+                "writer_epoch, result_digest, result_json, project_commit_no, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    command_id,
+                    actor,
+                    request.sha256,
+                    writer_epoch,
+                    result.sha256,
+                    result.text,
+                    project_commit,
+                    CREATED_AT,
+                ),
+            )
+            connection.execute(
+                "UPDATE workspace_metadata SET current_project_commit = ?, "
+                "current_root_digest = ?, transition_head_digest = ?, updated_at = ? "
+                "WHERE singleton = 1",
+                (project_commit, root_digest, transition_digest, CREATED_AT),
+            )
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.close()
+        return context_id
 
     def _upgrade(
         self,
@@ -784,6 +1280,251 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             )
         finally:
             backup_connection.close()
+
+    def test_historical_root4_blob_journal_survives_upgrade_and_exact_replay(
+        self,
+    ) -> None:
+        headless_strategy_id = self._append_schema8_headless_strategy_revision()
+        record = self._append_schema8_blob_journal()
+        self.backup = self._copy_fake_verified_backup(
+            backup_name="dot6-source-with-root4-blob-journal",
+            evidence_inventory=(record,),
+        )
+        source_connection = sqlite3.connect(self.paths.database)
+        try:
+            source_project_commit = int(
+                source_connection.execute(
+                    "SELECT current_project_commit FROM workspace_metadata "
+                    "WHERE singleton = 1"
+                ).fetchone()[0]
+            )
+        finally:
+            source_connection.close()
+
+        result = self._upgrade()
+        store = WorkspaceStore(self.paths, DOT6_PROJECT_ID)
+        integrity = store.verify_integrity()
+        replay = self._upgrade()
+        with store.direct_recovery_read_scope():
+            recovery = store.read_direct_recovery_facts(
+                cut_project_commit=source_project_commit
+            )
+
+        self.assertEqual(integrity.schema_version, 9)
+        self.assertEqual(result.project_commit, source_project_commit + 1)
+        self.assertEqual(replay, result)
+        self.assertEqual(recovery["observed_project_commit"], result.project_commit)
+        self.assertEqual(recovery["cut_project_commit"], source_project_commit)
+        histories = {
+            (item["kind"], item["identity"]): item
+            for item in recovery["head_history"]
+        }
+        self.assertEqual(
+            histories[("mission", DOT6_MISSION_ID)]["revisions"],
+            (
+                {"revision": 1, "project_commit": 0},
+                {"revision": 2, "project_commit": result.project_commit},
+            ),
+        )
+        self.assertNotIn(("branch", DOT6_OBSOLETE_BRANCH_ID), histories)
+        self.assertNotIn(("strategy", DOT6_OBSOLETE_STRATEGY_ID), histories)
+        self.assertNotIn(("strategy", headless_strategy_id), histories)
+        self.assertEqual(len(recovery["post_cut_transitions"]), 1)
+        self.assertEqual(
+            {
+                (item["kind"], item["object_id"], item["revision"])
+                for item in recovery["post_cut_transitions"][0]["retired_heads"]
+            },
+            {
+                ("branch", DOT6_OBSOLETE_BRANCH_ID, 1),
+                ("strategy", DOT6_OBSOLETE_STRATEGY_ID, 1),
+            },
+        )
+        reconstruction = MissionInterface.open(
+            self.paths.root,
+            DOT6_PROJECT_ID,
+            DOT6_MISSION_ID,
+        ).reconstruct()
+        self.assertEqual(
+            reconstruction["schema_version"],
+            "mathematical_research.direct_mission_reconstruction.v3",
+        )
+        opening = reconstruction["recovery_opening"]
+        self.assertEqual(
+            {
+                (
+                    item["current_reference"]["kind"],
+                    item["current_reference"]["identity"],
+                )
+                for item in opening["owner_deltas"]
+            },
+            {
+                ("mission", DOT6_MISSION_ID),
+                ("strategy", DOT6_SUCCESSOR_STRATEGY_ID),
+            },
+        )
+        cutover_transition = next(
+            item
+            for item in opening["post_cut_transitions"]
+            if item["command_kind"] == upgrade_module.UPGRADE_COMMAND_KIND
+        )
+        self.assertEqual(
+            cutover_transition["retired_owner_refs"],
+            [
+                {
+                    "kind": item["kind"],
+                    "identity": item["object_id"],
+                    "revision": item["revision"],
+                    "payload_sha256": item["payload_digest"],
+                }
+                for item in recovery["post_cut_transitions"][0]["retired_heads"]
+            ],
+        )
+        self.assertEqual(len(cutover_transition["retired_owner_refs"]), 2)
+        self.assertTrue(
+            all(
+                not item["retired_owner_refs"]
+                for item in opening["post_cut_transitions"]
+                if item is not cutover_transition
+            )
+        )
+        retained_connection = sqlite3.connect(self.paths.database)
+        try:
+            self.assertEqual(
+                retained_connection.execute(
+                    "SELECT revision FROM strategy_revision WHERE object_id = ?",
+                    (headless_strategy_id,),
+                ).fetchone()[0],
+                1,
+            )
+            self.assertIsNone(
+                retained_connection.execute(
+                    "SELECT revision FROM strategy_head WHERE object_id = ?",
+                    (headless_strategy_id,),
+                ).fetchone()
+            )
+        finally:
+            retained_connection.close()
+
+        connection = sqlite3.connect(self.paths.database)
+        connection.row_factory = sqlite3.Row
+        try:
+            predecessor = connection.execute(
+                "SELECT * FROM mission_revision WHERE object_id = ? AND revision = 2",
+                (DOT6_MISSION_ID,),
+            ).fetchone()
+            assert predecessor is not None
+            payload_document = upgrade_module.loads_strict_json_object(
+                str(predecessor["payload_json"])
+            )
+            payload_document["revision"] = 3
+            payload = canonical_payload(payload_document)
+            values = {
+                column: predecessor[column] for column in _REVISION_DIGEST_COLUMNS
+            }
+            values.update(
+                {
+                    "revision": 3,
+                    "payload_json": payload.text,
+                    "payload_digest": payload.sha256,
+                    "predecessor_revision": 2,
+                    "created_actor": "test.unjournaled-post-genesis",
+                }
+            )
+            connection.execute(
+                "INSERT INTO mission_revision("
+                + ", ".join(_REVISION_DIGEST_COLUMNS)
+                + ", row_digest) VALUES ("
+                + ", ".join("?" for _ in range(len(_REVISION_DIGEST_COLUMNS) + 1))
+                + ")",
+                (
+                    *(values[column] for column in _REVISION_DIGEST_COLUMNS),
+                    _row_digest("mission_revision", values),
+                ),
+            )
+            connection.execute(
+                "UPDATE mission_head SET revision = 3, payload_digest = ? "
+                "WHERE object_id = ?",
+                (payload.sha256, DOT6_MISSION_ID),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        with self.assertRaisesRegex(
+            upgrade_module.WorkspaceIntegrityError,
+            "journal-derived|absent from authoritative journal history",
+        ):
+            with store.direct_recovery_read_scope():
+                store.read_direct_recovery_facts(
+                    cut_project_commit=source_project_commit
+                )
+
+    def test_schema9_exact_replay_is_read_only_and_lease_free(self) -> None:
+        result = self._upgrade()
+
+        with (
+            patch.object(
+                upgrade_module,
+                "_acquire_migration_lease",
+                side_effect=AssertionError("replay must not acquire a migration lease"),
+            ),
+            patch.object(
+                upgrade_module,
+                "_connect_workspace",
+                side_effect=AssertionError("replay must not open a write connection"),
+            ),
+            patch.object(
+                upgrade_module,
+                "_apply_transaction",
+                side_effect=AssertionError("replay must not enter the migration path"),
+            ),
+        ):
+            replay = self._upgrade()
+
+        self.assertEqual(replay, result)
+
+    def test_direct_recovery_rejects_laundered_forged_genesis_prefix(
+        self,
+    ) -> None:
+        record = self._append_schema8_blob_journal()
+        self.backup = self._copy_fake_verified_backup(
+            backup_name="dot6-source-for-forged-genesis-prefix",
+            evidence_inventory=(record,),
+        )
+        result = self._upgrade()
+        context_id = self._append_schema9_laundered_context_journal()
+        store = WorkspaceStore(self.paths, DOT6_PROJECT_ID)
+
+        with self.assertRaisesRegex(
+            upgrade_module.WorkspaceIntegrityError,
+            "inferred legacy owners differ from the exact cutover source",
+        ):
+            with store.direct_recovery_read_scope():
+                store.read_direct_recovery_facts(
+                    cut_project_commit=result.project_commit
+                )
+        connection = sqlite3.connect(self.paths.database)
+        try:
+            self.assertEqual(
+                connection.execute(
+                    "SELECT revision FROM context_head WHERE object_id = ?",
+                    (context_id,),
+                ).fetchone()[0],
+                2,
+            )
+            self.assertEqual(
+                tuple(
+                    row[0]
+                    for row in connection.execute(
+                        "SELECT revision FROM context_revision WHERE object_id = ? "
+                        "ORDER BY revision",
+                        (context_id,),
+                    )
+                ),
+                (1, 2),
+            )
+        finally:
+            connection.close()
 
     def test_fault_before_commit_restores_exact_schema8_source(self) -> None:
         before = upgrade_module._read_only_logical_digest(self.paths.database)

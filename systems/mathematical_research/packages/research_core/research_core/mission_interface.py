@@ -3557,6 +3557,15 @@ class MissionInterface:
                     "changed_owner_refs": [
                         deep_thaw(change) for change in item["head_changes"]
                     ],
+                    "retired_owner_refs": [
+                        {
+                            "kind": str(reference["kind"]),
+                            "identity": str(reference["object_id"]),
+                            "revision": int(reference["revision"]),
+                            "payload_sha256": str(reference["payload_digest"]),
+                        }
+                        for reference in item["retired_heads"]
+                    ],
                     "evidence_head_advances": [
                         deep_thaw(change)
                         for change in item["evidence_head_advances"]
@@ -3573,7 +3582,7 @@ class MissionInterface:
 
             reconstruction = {
                 "schema_version": (
-                    "mathematical_research.direct_mission_reconstruction.v2"
+                    "mathematical_research.direct_mission_reconstruction.v3"
                 ),
                 "project_id": self._store.project_id,
                 "mission_id": self._mission_id,

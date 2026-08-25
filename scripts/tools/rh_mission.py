@@ -10,6 +10,7 @@ import re
 import signal
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -34,6 +35,7 @@ from research_core.dot6_predecessor_backup import (  # noqa: E402
 )
 from research_core.dot6_successor_upgrade import (  # noqa: E402
     Dot6SuccessorUpgradeError,
+    UPGRADE_COMMAND_ID,
     inspect_exact_live_dot6_successor_source,
     upgrade_dot6_successor_in_place,
 )
@@ -102,7 +104,8 @@ DOT6_SUCCESSOR_OWNER_REQUEST_SCHEMA_VERSION = (
     "mathematical_research.dot6_successor_owner_request.v1"
 )
 MISSION_RELEASE_RECORD_SCHEMA_VERSION = "wc.rh_mission_host_release.v1"
-MISSION_RELEASE_RECORD_PATH = REPO_ROOT / ".vector-mosaic-rh-mission-release.json"
+MISSION_RELEASE_RECORD_RELATIVE_PATH = Path(".vector-mosaic-rh-mission-release.json")
+MISSION_RELEASE_RECORD_PATH = REPO_ROOT / MISSION_RELEASE_RECORD_RELATIVE_PATH
 MISSION_SEED_RELATIVE_PATH = Path(
     "systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json"
 )
@@ -577,9 +580,9 @@ def _require_exact_text(value: Any, *, location: str) -> str:
     return value
 
 
-def _read_owner_release_commit() -> str:
+def _read_release_record_commit(record_path: Path) -> str:
     raw = _read_file(
-        str(MISSION_RELEASE_RECORD_PATH),
+        str(record_path),
         label="RH Mission release record",
     )
     try:
@@ -594,6 +597,16 @@ def _read_owner_release_commit() -> str:
     if _FULL_GIT_COMMIT.fullmatch(release_sha) is None:
         raise ValueError("release_record.release_sha must be one lowercase Git commit")
     return release_sha
+
+
+def _read_release_commit(release_root: Path) -> str:
+    return _read_release_record_commit(
+        release_root / MISSION_RELEASE_RECORD_RELATIVE_PATH
+    )
+
+
+def _read_owner_release_commit() -> str:
+    return _read_release_record_commit(MISSION_RELEASE_RECORD_PATH)
 
 
 def _run_owner_genesis(
@@ -675,7 +688,7 @@ def _dot6_owner_request(
     options: Mapping[str, str | None],
     *,
     execute: bool,
-) -> tuple[Path, str, str | None, str | None]:
+) -> tuple[Path, str, Path, str, str | None, str | None]:
     workspace_root, project_id, mission_id = _require_workspace_options(options)
     if project_id != DOT6_PROJECT_ID or mission_id != DOT6_MISSION_ID:
         raise MissionInterfaceError(
@@ -692,6 +705,8 @@ def _dot6_owner_request(
     if execute:
         expected_keys.add("backup_id")
         expected_keys.add("backup_manifest_sha256")
+        expected_keys.add("target_release_root")
+        expected_keys.add("reconciler_release")
     if set(request) != expected_keys:
         raise MissionInterfaceError(
             "dot6_successor_request_invalid",
@@ -737,11 +752,39 @@ def _dot6_owner_request(
             "target_release_invalid",
             "The target release must be one lowercase Git commit.",
         )
-    if _read_owner_release_commit() != target_release:
-        raise MissionInterfaceError(
-            "target_release_invalid",
-            "The target release differs from the executing installed release.",
+    target_release_root = REPO_ROOT
+    reconciler_release = target_release
+    if execute:
+        target_release_root_text = _require_exact_text(
+            request["target_release_root"], location="request.target_release_root"
         )
+        reconciler_release = _require_exact_text(
+            request["reconciler_release"], location="request.reconciler_release"
+        )
+        target_release_root = Path(target_release_root_text)
+        if (
+            _FULL_GIT_COMMIT.fullmatch(reconciler_release) is None
+            or not target_release_root.is_absolute()
+            or target_release_root.is_symlink()
+            or not target_release_root.is_dir()
+        ):
+            raise MissionInterfaceError(
+                "reconciler_release_invalid",
+                "The reconciler and immutable target release root must name exact installed releases.",
+            )
+        target_release_root = target_release_root.resolve(strict=True)
+        if _read_release_commit(target_release_root) != target_release:
+            raise MissionInterfaceError(
+                "target_release_invalid",
+                "The immutable target release root differs from the canonical target release.",
+            )
+    if _read_owner_release_commit() != reconciler_release:
+        raise MissionInterfaceError(
+            "reconciler_release_invalid",
+            "The reconciler release differs from the executing installed release.",
+        )
+    if execute and reconciler_release != target_release:
+        _require_committed_dot6_reconciliation(selected_root)
     backup_id: str | None = None
     backup_manifest_sha256: str | None = None
     if execute:
@@ -762,7 +805,45 @@ def _dot6_owner_request(
                 "backup_manifest_invalid",
                 "The selected backup manifest digest must be lowercase SHA-256.",
             )
-    return selected_root, target_release, backup_id, backup_manifest_sha256
+    return (
+        selected_root,
+        target_release,
+        target_release_root,
+        reconciler_release,
+        backup_id,
+        backup_manifest_sha256,
+    )
+
+
+def _require_committed_dot6_reconciliation(workspace_root: Path) -> None:
+    """Permit cross-release execution only for the exact committed schema9 replay."""
+
+    try:
+        paths = WorkspacePaths.from_root(workspace_root)
+        paths.revalidate_physical(require_root=True, require_database=True)
+        uri = f"{paths.database.resolve(strict=True).as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+            connection.execute("PRAGMA query_only = ON")
+            schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            row = connection.execute(
+                "SELECT request_digest, result_json, result_digest "
+                "FROM command_result WHERE command_id = ?",
+                (UPGRADE_COMMAND_ID,),
+            ).fetchone()
+    except (OSError, sqlite3.Error, WorkspacePathError) as exc:
+        raise MissionInterfaceError(
+            "dot6_reconciliation_target_invalid",
+            "The cross-release reconciler could not verify the exact committed .6 target.",
+        ) from exc
+    if (
+        schema_version != 9
+        or row is None
+        or any(not isinstance(value, str) or not value for value in row)
+    ):
+        raise MissionInterfaceError(
+            "dot6_reconciliation_target_invalid",
+            "Cross-release reconciliation requires schema9 with the exact durable .6 command result.",
+        )
 
 
 def _run_owner_prepare_dot6_backup(
@@ -923,7 +1004,14 @@ def _run_owner_upgrade_dot6_status(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
 ) -> Mapping[str, Any]:
-    workspace_root, target_release, _backup_id, _manifest_sha256 = _dot6_owner_request(
+    (
+        workspace_root,
+        target_release,
+        _target_release_root,
+        _reconciler_release,
+        _backup_id,
+        _manifest_sha256,
+    ) = _dot6_owner_request(
         arguments,
         options,
         execute=False,
@@ -972,7 +1060,14 @@ def _run_owner_upgrade_dot6_successor(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
 ) -> Mapping[str, Any]:
-    workspace_root, target_release, backup_id, backup_manifest_sha256 = _dot6_owner_request(
+    (
+        workspace_root,
+        target_release,
+        target_release_root,
+        _reconciler_release,
+        backup_id,
+        backup_manifest_sha256,
+    ) = _dot6_owner_request(
         arguments,
         options,
         execute=True,
@@ -997,7 +1092,10 @@ def _run_owner_upgrade_dot6_successor(
             "target_release_invalid",
             "The successor target release must differ from its verified predecessor source.",
         )
-    canonical = load_canonical_snapshot(REPO_ROOT, source_commit=target_release)
+    canonical = load_canonical_snapshot(
+        target_release_root,
+        source_commit=target_release,
+    )
     if not canonical.ok or canonical.value is None:
         message = (
             canonical.failure.message

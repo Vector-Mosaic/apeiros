@@ -890,6 +890,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "project_commit",
                     "command_kind",
                     "changed_owner_refs",
+                    "retired_owner_refs",
                     "evidence_head_advances",
                     "auxiliary_facts",
                 }
@@ -1447,7 +1448,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(
             reconstruction["schema_version"],
-            "mathematical_research.direct_mission_reconstruction.v2",
+            "mathematical_research.direct_mission_reconstruction.v3",
         )
         opening = reconstruction["recovery_opening"]
         self.assertEqual(

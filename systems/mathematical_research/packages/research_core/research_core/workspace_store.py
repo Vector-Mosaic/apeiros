@@ -2242,6 +2242,23 @@ _ROOT5_AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyTy
         if table in _ROOT5_DIRECT_AUXILIARY_TABLES
     }
 )
+_ROOT5_AUXILIARY_CUTOVER_COMMAND_KIND = "upgrade_dot6_successor"
+_ROOT5_CUTOVER_AUTHORIZATION_KEYS = frozenset(
+    {
+        "authority_kind",
+        "contract",
+        "source_contract",
+        "target_contract",
+        "backup_manifest_sha256",
+        "source_release",
+        "target_release",
+        "source_digest",
+        "target_digest",
+        "source_canonical_authority_digest",
+        "target_canonical_authority_digest",
+        "retired_heads",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -8491,6 +8508,330 @@ class _ValidatedTransitionJournalRow:
     evidence_head_advances: tuple[Any, ...]
 
 
+def _root5_auxiliary_cutover_project_commit(
+    validated_journals: Sequence[_ValidatedTransitionJournalRow],
+) -> int | None:
+    """Return the exact schema8/root4 to schema9/root5 journal boundary.
+
+    Fresh schema9/root5 workspaces have no cutover journal and therefore use
+    root5 auxiliary row shapes from genesis.  The specialized populated-store
+    upgrade has one exact cutover journal; only commits strictly before it
+    retain their root4 row-digest meaning.
+    """
+
+    cutovers = tuple(
+        item
+        for item in validated_journals
+        if str(item.row["command_kind"])
+        == _ROOT5_AUXILIARY_CUTOVER_COMMAND_KIND
+    )
+    if not cutovers:
+        return None
+    if len(cutovers) != 1:
+        raise WorkspaceIntegrityError(
+            "schema9/root5 auxiliary contract cutover is ambiguous"
+        )
+    cutover = cutovers[0]
+    project_commit = int(cutover.row["project_commit_no"])
+    if (
+        project_commit <= 0
+        or cutover.auxiliary_writes
+        or cutover.evidence_head_advances
+        or str(cutover.row["canonical_effect"]) != "exact_authorized_delta"
+    ):
+        raise WorkspaceIntegrityError(
+            "schema9/root5 auxiliary contract cutover is invalid"
+        )
+    return project_commit
+
+
+def _root5_cutover_authorization(
+    validated_journals: Sequence[_ValidatedTransitionJournalRow],
+    *,
+    cutover_project_commit: int | None,
+) -> Mapping[str, Any] | None:
+    """Return the exact immutable populated-store cutover authorization."""
+
+    if cutover_project_commit is None:
+        return None
+    cutover = next(
+        (
+            item
+            for item in validated_journals
+            if int(item.row["project_commit_no"]) == cutover_project_commit
+            and str(item.row["command_kind"])
+            == _ROOT5_AUXILIARY_CUTOVER_COMMAND_KIND
+        ),
+        None,
+    )
+    if cutover is None:
+        raise WorkspaceIntegrityError(
+            "schema9/root5 retired-head cutover is absent"
+        )
+    try:
+        authorization = loads_strict_json_object(
+            str(cutover.row["authorization_json"])
+        )
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "schema9/root5 retired-head authorization is invalid"
+        ) from exc
+    digest_fields = {
+        "backup_manifest_sha256",
+        "source_digest",
+        "target_digest",
+        "source_canonical_authority_digest",
+        "target_canonical_authority_digest",
+    }
+    if (
+        set(authorization) != _ROOT5_CUTOVER_AUTHORIZATION_KEYS
+        or authorization.get("authority_kind") != "dot6_successor_upgrade"
+        or authorization.get("contract")
+        != "mathematical_research.dot6_successor_upgrade.v1"
+        or authorization.get("source_contract")
+        != "mission.example.rh.fixture6.source.v1"
+        or authorization.get("target_contract")
+        != "mission.example.rh.fixture6.successor.v1"
+        or any(
+            not isinstance(authorization.get(field), str)
+            or re.fullmatch(r"[0-9a-f]{64}", str(authorization[field])) is None
+            for field in digest_fields
+        )
+        or any(
+            not isinstance(authorization.get(field), str)
+            or re.fullmatch(r"[0-9a-f]{40}", str(authorization[field])) is None
+            for field in {"source_release", "target_release"}
+        )
+    ):
+        raise WorkspaceIntegrityError(
+            "schema9/root5 cutover authorization has the wrong closed binding"
+        )
+    return MappingProxyType(authorization)
+
+
+def _root5_cutover_retired_typed_heads(
+    cutover_authorization: Mapping[str, Any] | None,
+) -> Mapping[tuple[IdentityKind, str], tuple[int, str]]:
+    """Return only exact typed heads retired by the populated-store cutover."""
+
+    if cutover_authorization is None:
+        return MappingProxyType({})
+    retired = cutover_authorization.get("retired_heads")
+    if not isinstance(retired, list):
+        raise WorkspaceIntegrityError(
+            "schema9/root5 retired-head authorization is absent"
+        )
+    result: dict[tuple[IdentityKind, str], tuple[int, str]] = {}
+    for item in retired:
+        if not isinstance(item, Mapping) or set(item) != {
+            "kind",
+            "object_id",
+            "revision",
+            "payload_digest",
+        }:
+            raise WorkspaceIntegrityError(
+                "schema9/root5 retired head has the wrong closed shape"
+            )
+        try:
+            object_id = TypedWorkspaceId(
+                IdentityKind(str(item["kind"])),
+                str(item["object_id"]),
+            )
+        except (TypeError, ValueError) as exc:
+            raise WorkspaceIntegrityError(
+                "schema9/root5 retired head identity is invalid"
+            ) from exc
+        revision = item["revision"]
+        payload_digest = item["payload_digest"]
+        key = (object_id.kind, object_id.value)
+        if (
+            isinstance(revision, bool)
+            or not isinstance(revision, int)
+            or revision <= 0
+            or not isinstance(payload_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", payload_digest) is None
+            or key in result
+        ):
+            raise WorkspaceIntegrityError(
+                "schema9/root5 retired head reference is invalid or duplicated"
+            )
+        result[key] = (revision, payload_digest)
+    return MappingProxyType(result)
+
+
+def _validate_root5_cutover_source_binding(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    cutover_project_commit: int | None,
+    cutover_authorization: Mapping[str, Any] | None,
+    source_root_digest: str | None,
+    typed_history: Mapping[
+        tuple[IdentityKind, str], Sequence[Mapping[str, int]]
+    ],
+    typed_revision_digests: Mapping[tuple[IdentityKind, str, int], str],
+    typed_source_head_identities: set[tuple[IdentityKind, str]],
+    evidence_history: Mapping[str, Sequence[Mapping[str, int]]],
+    evidence_digests: Mapping[tuple[str, int], str],
+) -> frozenset[str]:
+    """Bind inferred legacy owner prefixes to the exact predecessor source."""
+
+    if cutover_project_commit is None:
+        if cutover_authorization is not None or source_root_digest is not None:
+            raise WorkspaceIntegrityError(
+                "schema9/root5 cutover source binding is inconsistent"
+            )
+        return frozenset()
+    if cutover_authorization is None or source_root_digest is None:
+        raise WorkspaceIntegrityError(
+            "schema9/root5 cutover source binding is absent"
+        )
+
+    source_heads: list[dict[str, Any]] = []
+    occupied_strategy_ids: set[str] = set()
+    for (kind, identity), history in typed_history.items():
+        if kind is IdentityKind.STRATEGY and (
+            not history
+            or any(
+                int(item["project_commit"]) < cutover_project_commit
+                for item in history
+            )
+        ):
+            occupied_strategy_ids.add(identity)
+        if (kind, identity) not in typed_source_head_identities:
+            continue
+        source_item = next(
+            (
+                item
+                for item in reversed(history)
+                if int(item["project_commit"]) < cutover_project_commit
+            ),
+            None,
+        )
+        if source_item is None:
+            continue
+        revision = int(source_item["revision"])
+        payload_digest = typed_revision_digests.get((kind, identity, revision))
+        if payload_digest is None:
+            raise WorkspaceIntegrityError(
+                "schema9/root5 cutover source owner lacks its retained digest"
+            )
+        source_heads.append(
+            {
+                "kind": kind.value,
+                "object_id": identity,
+                "revision": revision,
+                "payload_digest": payload_digest,
+            }
+        )
+    for evidence_id, history in evidence_history.items():
+        source_item = next(
+            (
+                item
+                for item in reversed(history)
+                if int(item["project_commit"]) < cutover_project_commit
+            ),
+            None,
+        )
+        if source_item is None:
+            continue
+        revision = int(source_item["revision"])
+        payload_digest = evidence_digests.get((evidence_id, revision))
+        if payload_digest is None:
+            raise WorkspaceIntegrityError(
+                "schema9/root5 cutover source Evidence lacks its retained digest"
+            )
+        source_heads.append(
+            {
+                "kind": "evidence",
+                "object_id": evidence_id,
+                "revision": revision,
+                "payload_digest": payload_digest,
+            }
+        )
+    source_heads.sort(
+        key=lambda item: (
+            str(item["kind"]),
+            str(item["object_id"]),
+            int(item["revision"]),
+            str(item["payload_digest"]),
+        )
+    )
+    mission_heads = tuple(
+        item for item in source_heads if item["kind"] == IdentityKind.MISSION.value
+    )
+    if len(mission_heads) != 1:
+        raise WorkspaceIntegrityError(
+            "schema9/root5 cutover source Mission head is ambiguous"
+        )
+    mission_head = mission_heads[0]
+    mission_row = connection.execute(
+        "SELECT payload_json FROM mission_revision "
+        "WHERE object_id = ? AND revision = ?",
+        (mission_head["object_id"], mission_head["revision"]),
+    ).fetchone()
+    if mission_row is None:
+        raise WorkspaceIntegrityError(
+            "schema9/root5 cutover source Mission revision is absent"
+        )
+    try:
+        mission_payload = loads_strict_json_object(str(mission_row["payload_json"]))
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "schema9/root5 cutover source Mission payload is invalid"
+        ) from exc
+    if (
+        mission_payload.get("mission_id") != mission_head["object_id"]
+        or mission_payload.get("project_id") != project_id
+        or _digest(str(mission_row["payload_json"]).encode("utf-8"))
+        != mission_head["payload_digest"]
+    ):
+        raise WorkspaceIntegrityError(
+            "schema9/root5 cutover source Mission payload differs from its head"
+        )
+    source_body = {
+        "source_contract": cutover_authorization["source_contract"],
+        "source_release": cutover_authorization["source_release"],
+        "project_id": project_id,
+        "mission_id": mission_head["object_id"],
+        "source_root_digest": source_root_digest,
+        "owner_heads": source_heads,
+        "occupied_strategy_ids": sorted(occupied_strategy_ids),
+        "mission_payload": mission_payload,
+    }
+    if _digest(canonical_json_bytes(source_body)) != cutover_authorization[
+        "source_digest"
+    ]:
+        raise WorkspaceIntegrityError(
+            "schema9/root5 inferred legacy owners differ from the exact cutover source"
+        )
+    source_strategy_heads = {
+        str(item["object_id"])
+        for item in source_heads
+        if item["kind"] == IdentityKind.STRATEGY.value
+    }
+    return frozenset(occupied_strategy_ids - source_strategy_heads)
+
+
+def _auxiliary_specs_for_journal(
+    validated_journal: _ValidatedTransitionJournalRow,
+    *,
+    current_root_digest_version: int,
+    current_specs: Mapping[AuxiliaryTable, _AuxiliarySpec],
+    root5_cutover_project_commit: int | None,
+) -> Mapping[AuxiliaryTable, _AuxiliarySpec]:
+    """Resolve immutable auxiliary-row meaning at the journal's write time."""
+
+    if (
+        current_root_digest_version == 5
+        and root5_cutover_project_commit is not None
+        and int(validated_journal.row["project_commit_no"])
+        < root5_cutover_project_commit
+    ):
+        return _ROOT4_AUXILIARY_SPECS
+    return current_specs
+
+
 def _validated_transition_journal_chain(
     connection: sqlite3.Connection,
     *,
@@ -8652,9 +8993,17 @@ def _direct_recovery_facts_from_connection(
         connection,
         project_id=project_id,
     )
+    root5_cutover_project_commit = _root5_auxiliary_cutover_project_commit(
+        validated_journals
+    )
+    root5_cutover_authorization = _root5_cutover_authorization(
+        validated_journals,
+        cutover_project_commit=root5_cutover_project_commit,
+    )
     commit_rows = tuple(
         connection.execute(
-            "SELECT commit_no, project_id, transition_head_digest, command_id "
+            "SELECT commit_no, project_id, root_digest, transition_head_digest, "
+            "command_id "
             "FROM project_commit ORDER BY commit_no"
         )
     )
@@ -8671,8 +9020,78 @@ def _direct_recovery_facts_from_connection(
         )
     commits_by_number = {int(row["commit_no"]): row for row in commit_rows}
 
+    retired_typed_heads = _root5_cutover_retired_typed_heads(
+        root5_cutover_authorization
+    )
+    retired_head_facts = tuple(
+        {
+            "kind": kind.value,
+            "object_id": identity,
+            "revision": revision,
+            "payload_digest": payload_digest,
+        }
+        for (kind, identity), (revision, payload_digest) in sorted(
+            retired_typed_heads.items(),
+            key=lambda item: (item[0][0].value, item[0][1]),
+        )
+    )
+    journaled_typed_revisions: dict[
+        tuple[IdentityKind, str], list[int]
+    ] = {}
+    for validated in validated_journals:
+        for value in validated.changed_heads:
+            reference = _parse_journal_revision_reference(value)
+            journaled_typed_revisions.setdefault(
+                (reference.object_id.kind, reference.object_id.value),
+                [],
+            ).append(reference.revision)
+
     typed_history: dict[tuple[IdentityKind, str], list[dict[str, int]]] = {}
     typed_revision_refs: set[tuple[IdentityKind, str, int]] = set()
+    for kind, (revision_table, head_table) in _REVISION_TABLES.items():
+        persisted_by_identity: dict[str, list[int]] = {}
+        for row in connection.execute(
+            f"SELECT object_id, revision FROM {revision_table} "
+            "ORDER BY object_id, revision"
+        ):
+            persisted_by_identity.setdefault(str(row["object_id"]), []).append(
+                int(row["revision"])
+            )
+        heads = {
+            str(row["object_id"]): row
+            for row in connection.execute(
+                f"SELECT object_id, revision, payload_digest, project_commit_no "
+                f"FROM {head_table}"
+            )
+        }
+        for identity, revisions in persisted_by_identity.items():
+            if revisions != list(range(1, len(revisions) + 1)):
+                raise WorkspaceIntegrityError(
+                    "direct recovery typed-owner persisted prefix is not contiguous"
+                )
+            key = (kind, identity)
+            journaled = journaled_typed_revisions.get(key, [])
+            if root5_cutover_project_commit is None:
+                genesis_revision = 0
+            elif journaled:
+                genesis_revision = min(journaled) - 1
+            elif key in retired_typed_heads:
+                genesis_revision = 1
+            elif (
+                identity in heads
+                and int(heads[identity]["project_commit_no"]) == 0
+            ):
+                genesis_revision = 1
+            else:
+                genesis_revision = 0
+            if genesis_revision not in {0, 1} or genesis_revision > len(revisions):
+                raise WorkspaceIntegrityError(
+                    "direct recovery typed-owner genesis must be revision 1 only"
+                )
+            history = typed_history.setdefault(key, [])
+            for revision in range(1, genesis_revision + 1):
+                history.append({"revision": revision, "project_commit": 0})
+                typed_revision_refs.add((*key, revision))
     evidence_history: dict[str, list[dict[str, int]]] = {}
     evidence_digests: dict[tuple[str, int], str] = {}
     auxiliary_origins: dict[
@@ -8774,6 +9193,12 @@ def _direct_recovery_facts_from_connection(
             )
 
         transition_auxiliary: list[Mapping[str, Any]] = []
+        journal_auxiliary_specs = _auxiliary_specs_for_journal(
+            validated,
+            current_root_digest_version=5,
+            current_specs=_ROOT5_AUXILIARY_SPECS,
+            root5_cutover_project_commit=root5_cutover_project_commit,
+        )
         for value in validated.auxiliary_writes:
             if not isinstance(value, Mapping):
                 raise WorkspaceIntegrityError(
@@ -8785,7 +9210,11 @@ def _direct_recovery_facts_from_connection(
                 raise WorkspaceIntegrityError(
                     "direct recovery auxiliary journal table is invalid"
                 ) from exc
-            spec = _AUXILIARY_SPECS[table]
+            if table not in journal_auxiliary_specs:
+                raise WorkspaceIntegrityError(
+                    "direct recovery post-cutover auxiliary table is retired"
+                )
+            spec = journal_auxiliary_specs[table]
             primary_key = value.get("primary_key")
             allowed_keys = {"table", "primary_key", "row_digest"}
             if table is AuxiliaryTable.RESERVATION:
@@ -8850,10 +9279,18 @@ def _direct_recovery_facts_from_connection(
                     "head_changes": tuple(transition_head_changes),
                     "evidence_head_advances": tuple(transition_evidence_advances),
                     "auxiliary_writes": tuple(transition_auxiliary),
+                    "retired_heads": (
+                        retired_head_facts
+                        if project_commit_no == root5_cutover_project_commit
+                        else ()
+                    ),
                 }
             )
 
     actual_typed_revisions: set[tuple[IdentityKind, str, int]] = set()
+    typed_revision_digests: dict[tuple[IdentityKind, str, int], str] = {}
+    current_typed_head_identities: set[tuple[IdentityKind, str]] = set()
+    candidate_headless_strategy_ids: set[str] = set()
     head_history: list[Mapping[str, Any]] = []
     for kind, (revision_table, head_table) in _REVISION_TABLES.items():
         previous_by_identity: dict[str, int | None] = {}
@@ -8882,6 +9319,9 @@ def _direct_recovery_facts_from_connection(
             loads_strict_json_object(str(row["payload_json"]))
             previous_by_identity[identity] = revision
             revision_digests[(identity, revision)] = str(row["payload_digest"])
+            typed_revision_digests[(kind, identity, revision)] = str(
+                row["payload_digest"]
+            )
             actual_typed_revisions.add((kind, identity, revision))
         heads = {
             str(row["object_id"]): row
@@ -8892,11 +9332,37 @@ def _direct_recovery_facts_from_connection(
             for history_kind, identity, _revision in actual_typed_revisions
             if history_kind is kind
         }
-        if set(heads) != expected_identities:
+        retired_for_kind = {
+            identity: reference
+            for (retired_kind, identity), reference in retired_typed_heads.items()
+            if retired_kind is kind
+        }
+        current_typed_head_identities.update((kind, identity) for identity in heads)
+        headless_identities = expected_identities - set(heads) - set(
+            retired_for_kind
+        )
+        if (
+            set(heads) - expected_identities
+            or set(heads) & set(retired_for_kind)
+            or kind is not IdentityKind.STRATEGY
+            and headless_identities
+        ):
             raise WorkspaceIntegrityError(
-                "direct recovery typed-owner heads differ from revision history"
+                "direct recovery typed-owner heads differ from current and retired history"
             )
-        for identity in sorted(expected_identities):
+        if kind is IdentityKind.STRATEGY:
+            candidate_headless_strategy_ids.update(headless_identities)
+        for identity, (retired_revision, retired_digest) in retired_for_kind.items():
+            if (
+                identity not in expected_identities
+                or previous_by_identity.get(identity) != retired_revision
+                or revision_digests.get((identity, retired_revision))
+                != retired_digest
+            ):
+                raise WorkspaceIntegrityError(
+                    "direct recovery retired typed head differs from its retained history"
+                )
+        for identity in sorted(heads):
             history = typed_history.get((kind, identity))
             head = heads[identity]
             if not history:
@@ -8933,10 +9399,6 @@ def _direct_recovery_facts_from_connection(
                     "revisions": tuple(history),
                 }
             )
-    if actual_typed_revisions != typed_revision_refs:
-        raise WorkspaceIntegrityError(
-            "direct recovery found a typed-owner revision absent from authoritative journal history"
-        )
 
     actual_evidence_revisions: set[tuple[str, int]] = set()
     actual_evidence_digests: dict[tuple[str, int], str] = {}
@@ -8994,6 +9456,47 @@ def _direct_recovery_facts_from_connection(
                 "current_revision": history[-1]["revision"],
                 "revisions": tuple(history),
             }
+        )
+
+    authenticated_headless_strategy_ids = _validate_root5_cutover_source_binding(
+        connection,
+        project_id=project_id,
+        cutover_project_commit=root5_cutover_project_commit,
+        cutover_authorization=root5_cutover_authorization,
+        source_root_digest=(
+            None
+            if root5_cutover_project_commit is None
+            else str(
+                commits_by_number[root5_cutover_project_commit - 1]["root_digest"]
+            )
+        ),
+        typed_history=typed_history,
+        typed_revision_digests=typed_revision_digests,
+        typed_source_head_identities=(
+            current_typed_head_identities | set(retired_typed_heads)
+        ),
+        evidence_history=evidence_history,
+        evidence_digests=evidence_digests,
+    )
+    if (
+        candidate_headless_strategy_ids != authenticated_headless_strategy_ids
+        or root5_cutover_project_commit is not None
+        and any(
+            int(item["project_commit"]) >= root5_cutover_project_commit
+            for identity in authenticated_headless_strategy_ids
+            for item in typed_history[(IdentityKind.STRATEGY, identity)]
+        )
+    ):
+        raise WorkspaceIntegrityError(
+            "direct recovery headless Strategy history differs from the exact cutover source"
+        )
+    inert_retained_revisions = {
+        (IdentityKind.STRATEGY, identity, 1)
+        for identity in authenticated_headless_strategy_ids
+    }
+    if actual_typed_revisions != typed_revision_refs | inert_retained_revisions:
+        raise WorkspaceIntegrityError(
+            "direct recovery found a typed-owner revision absent from authoritative journal history"
         )
 
     _validate_successor_lifecycle_storage(connection)
@@ -15731,6 +16234,11 @@ class WorkspaceStore:
                     connection,
                     project_id=self.project_id,
                 )
+                root5_cutover_project_commit = (
+                    _root5_auxiliary_cutover_project_commit(validated_journals)
+                    if root_digest_version == 5
+                    else None
+                )
                 root_transition_rows: tuple[sqlite3.Row, ...] = ()
                 schema7_execution_rows: tuple[sqlite3.Row, ...] = ()
                 schema8_execution_rows: tuple[sqlite3.Row, ...] = ()
@@ -15788,16 +16296,22 @@ class WorkspaceStore:
                 evidence_replayed: dict[str, tuple[int, str]] = {}
                 for validated_journal in validated_journals:
                     row = validated_journal.row
+                    journal_auxiliary_specs = _auxiliary_specs_for_journal(
+                        validated_journal,
+                        current_root_digest_version=root_digest_version,
+                        current_specs=integrity_auxiliary_specs,
+                        root5_cutover_project_commit=root5_cutover_project_commit,
+                    )
                     auxiliary_references = list(validated_journal.auxiliary_writes)
                     for reference in auxiliary_references:
                         table = AuxiliaryTable(str(reference["table"]))
-                        if table not in integrity_auxiliary_specs:
+                        if table not in journal_auxiliary_specs:
                             if str(row["command_kind"]) in _SUCCESSOR_STORAGE_COMMAND_KINDS:
                                 raise WorkspaceIntegrityError(
                                     "direct successor command cites a retired auxiliary table"
                                 )
                             continue
-                        spec = integrity_auxiliary_specs[table]
+                        spec = journal_auxiliary_specs[table]
                         primary_key = reference["primary_key"]
                         if table is AuxiliaryTable.ADMISSION_CANONICAL_TRANSACTION:
                             continue

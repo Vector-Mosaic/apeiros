@@ -487,6 +487,8 @@ class RhMissionCliTests(unittest.TestCase):
                         "mission_id": TOOL.DOT6_MISSION_ID,
                         "workspace_root": str(root),
                         "target_release": target_release,
+                        "target_release_root": str(root),
+                        "reconciler_release": target_release,
                         "backup_id": "dot6-source",
                         "backup_manifest_sha256": manifest_sha256,
                     }
@@ -504,6 +506,7 @@ class RhMissionCliTests(unittest.TestCase):
             upgrade_result = SimpleNamespace(to_payload=lambda: payload)
             with (
                 patch.object(TOOL, "_read_owner_release_commit", return_value=target_release),
+                patch.object(TOOL, "_read_release_commit", return_value=target_release),
                 patch.object(
                     TOOL,
                     "_verified_dot6_candidates",
@@ -517,7 +520,7 @@ class RhMissionCliTests(unittest.TestCase):
                         value=canonical_snapshot,
                         failure=None,
                     ),
-                ),
+                ) as canonical_loader,
                 patch.object(
                     TOOL,
                     "upgrade_dot6_successor_in_place",
@@ -534,6 +537,10 @@ class RhMissionCliTests(unittest.TestCase):
             source_release=source_release,
             target_release=target_release,
             target_canonical_snapshot=canonical_snapshot,
+        )
+        canonical_loader.assert_called_once_with(
+            root,
+            source_commit=target_release,
         )
 
     def test_hidden_dot6_owner_status_excludes_stale_live_source(self) -> None:
@@ -600,6 +607,155 @@ class RhMissionCliTests(unittest.TestCase):
 
         self.assertEqual(result["candidates"], [])
 
+    def test_hidden_dot6_owner_rejects_cross_release_schema8_execution(self) -> None:
+        target_release = "b" * 40
+        reconciler_release = "c" * 40
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            database = root / "workspace.sqlite3"
+            connection = sqlite3.connect(database)
+            connection.execute("PRAGMA user_version = 8")
+            connection.close()
+            request_path = root / "upgrade-request.json"
+            request_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": TOOL.DOT6_SUCCESSOR_OWNER_REQUEST_SCHEMA_VERSION,
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "workspace_root": str(root),
+                        "target_release": target_release,
+                        "target_release_root": str(root),
+                        "reconciler_release": reconciler_release,
+                        "backup_id": "dot6-source",
+                        "backup_manifest_sha256": "d" * 64,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            options = {
+                "workspace_root": str(root),
+                "project_id": TOOL.DOT6_PROJECT_ID,
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "format": "json",
+            }
+            with (
+                patch.object(
+                    TOOL,
+                    "_read_owner_release_commit",
+                    return_value=reconciler_release,
+                ),
+                patch.object(
+                    TOOL,
+                    "_read_release_commit",
+                    return_value=target_release,
+                ),
+            ):
+                with self.assertRaises(TOOL.MissionInterfaceError) as captured:
+                    TOOL._run_owner_upgrade_dot6_successor(
+                        SimpleNamespace(request=str(request_path)),
+                        options,
+                    )
+        self.assertEqual(
+            captured.exception.code,
+            "dot6_reconciliation_target_invalid",
+        )
+
+    def test_hidden_dot6_cross_release_replay_loads_r1_canonical_root(self) -> None:
+        source_release = "a" * 40
+        target_release = "b" * 40
+        reconciler_release = "c" * 40
+        manifest_sha256 = "d" * 64
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            target_root = root / "target-r1"
+            target_root.mkdir()
+            connection = sqlite3.connect(root / "workspace.sqlite3")
+            connection.execute(
+                "CREATE TABLE command_result (command_id TEXT PRIMARY KEY, "
+                "request_digest TEXT, result_json TEXT, result_digest TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO command_result VALUES (?, ?, ?, ?)",
+                (TOOL.UPGRADE_COMMAND_ID, "1" * 64, "{}", "2" * 64),
+            )
+            connection.execute("PRAGMA user_version = 9")
+            connection.commit()
+            connection.close()
+            request_path = root / "upgrade-request.json"
+            request_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": TOOL.DOT6_SUCCESSOR_OWNER_REQUEST_SCHEMA_VERSION,
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "workspace_root": str(root),
+                        "target_release": target_release,
+                        "target_release_root": str(target_root),
+                        "reconciler_release": reconciler_release,
+                        "backup_id": "dot6-source",
+                        "backup_manifest_sha256": manifest_sha256,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            options = {
+                "workspace_root": str(root),
+                "project_id": TOOL.DOT6_PROJECT_ID,
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "format": "json",
+            }
+            backup = object()
+            canonical_snapshot = object()
+            result_payload = {"status": "replayed"}
+            with (
+                patch.object(
+                    TOOL,
+                    "_read_owner_release_commit",
+                    return_value=reconciler_release,
+                ),
+                patch.object(
+                    TOOL,
+                    "_read_release_commit",
+                    return_value=target_release,
+                ),
+                patch.object(
+                    TOOL,
+                    "_verified_dot6_candidates",
+                    return_value=[
+                        (
+                            backup,
+                            {
+                                "backup_id": "dot6-source",
+                                "manifest_sha256": manifest_sha256,
+                                "source_release": source_release,
+                            },
+                        )
+                    ],
+                ),
+                patch.object(
+                    TOOL,
+                    "load_canonical_snapshot",
+                    return_value=SimpleNamespace(
+                        ok=True,
+                        value=canonical_snapshot,
+                        failure=None,
+                    ),
+                ) as canonical_loader,
+                patch.object(
+                    TOOL,
+                    "upgrade_dot6_successor_in_place",
+                    return_value=SimpleNamespace(to_payload=lambda: result_payload),
+                ),
+            ):
+                result = TOOL._run_owner_upgrade_dot6_successor(
+                    SimpleNamespace(request=str(request_path)),
+                    options,
+                )
+        self.assertEqual(result, result_payload)
+        canonical_loader.assert_called_once_with(
+            target_root,
+            source_commit=target_release,
+        )
+
     def test_hidden_dot6_owner_upgrade_rejects_changed_manifest_bytes(self) -> None:
         target_release = "b" * 40
         with tempfile.TemporaryDirectory() as temporary:
@@ -612,6 +768,8 @@ class RhMissionCliTests(unittest.TestCase):
                         "mission_id": TOOL.DOT6_MISSION_ID,
                         "workspace_root": str(root),
                         "target_release": target_release,
+                        "target_release_root": str(root),
+                        "reconciler_release": target_release,
                         "backup_id": "dot6-source",
                         "backup_manifest_sha256": "c" * 64,
                     }
@@ -626,6 +784,7 @@ class RhMissionCliTests(unittest.TestCase):
             }
             with (
                 patch.object(TOOL, "_read_owner_release_commit", return_value=target_release),
+                patch.object(TOOL, "_read_release_commit", return_value=target_release),
                 patch.object(
                     TOOL,
                     "_verified_dot6_candidates",

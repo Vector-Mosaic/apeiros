@@ -353,7 +353,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
       })
     }
     return structuredClone({
-      schema_version: 'mathematical_research.direct_mission_reconstruction.v2',
+      schema_version: 'mathematical_research.direct_mission_reconstruction.v3',
       project_id: 'project.riemann_hypothesis',
       mission_id: 'mission.example.rh.fixture6',
       observed_project_commit: this.observedProjectCommit,
