@@ -61,7 +61,6 @@ from .workspace_store import (
     _REVISION_TABLES,
     _WRITER_DIGEST_COLUMNS,
     _row_digest,
-    _validated_schema_v8_root_refresh,
     _validated_transition_journal_chain,
     _validated_writer_epoch_chain,
     _verified_live_canonical_authority,
@@ -351,7 +350,8 @@ def _require_exact_source_envelope(
             "source_stale",
             "live Workspace no longer equals the exact quiesced schema8/root4 source",
         )
-    _validated_schema_v8_root_refresh(connection)
+    # Strong BackupSet Store integrity already validates a schema7-to8 refresh
+    # when that migration exists. Direct schema8 genesis has no such event.
     _validated_writer_epoch_chain(
         connection,
         project_id=DOT6_PROJECT_ID,

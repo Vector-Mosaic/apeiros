@@ -43,10 +43,12 @@ from research_core.workspace_schema import (  # noqa: E402
     _offline_migration_capability,
     canonical_payload,
     load_migrations,
+    open_snapshot_connection,
 )
 from research_core.workspace_store import (  # noqa: E402
     _REVISION_DIGEST_COLUMNS,
     _row_digest,
+    _verify_historical_schema8_snapshot,
     _workspace_root_digest_for_connection,
 )
 
@@ -151,11 +153,19 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             (object_id, payload_value.sha256),
         )
 
-    def _create_schema8_source(self) -> None:
-        connection = _connect_workspace(self.paths.database)
+    def _create_schema8_source(
+        self,
+        *,
+        paths: WorkspacePaths | None = None,
+        direct: bool = False,
+    ) -> None:
+        paths = self.paths if paths is None else paths
+        source_schema_version = 8 if direct else 6
+        source_root_digest_version = 4 if direct else 3
+        connection = _connect_workspace(paths.database)
         try:
             connection.execute("PRAGMA foreign_keys = OFF")
-            for migration in load_migrations()[:6]:
+            for migration in load_migrations()[:source_schema_version]:
                 for statement in _iter_statements(migration.sql):
                     connection.execute(statement)
                 connection.execute(
@@ -200,17 +210,19 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                 "canonical_authority_json, canonical_authority_digest, "
                 "current_writer_epoch, current_project_commit, current_root_digest, "
                 "transition_head_digest, created_at, updated_at, operating_mode, "
-                "root_digest_version) VALUES (1, ?, ?, 6, ?, 'quiesced', ?, ?, "
-                "NULL, 0, ?, NULL, ?, ?, 'mission_runtime', 3)",
+                "root_digest_version) VALUES (1, ?, ?, ?, ?, 'quiesced', ?, ?, "
+                "NULL, 0, ?, NULL, ?, ?, 'mission_runtime', ?)",
                 (
                     DOT6_PROJECT_ID,
                     LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
-                    self.paths.root_identity,
+                    source_schema_version,
+                    paths.root_identity,
                     authority_value.text,
                     authority_digest,
                     "0" * 64,
                     CREATED_AT,
                     CREATED_AT,
+                    source_root_digest_version,
                 ),
             )
             # This source deliberately lacks successor purpose/policy fields.
@@ -261,7 +273,7 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                 connection,
                 project_id=DOT6_PROJECT_ID,
                 canonical_authority_digest=authority_digest,
-                root_digest_version=3,
+                root_digest_version=source_root_digest_version,
                 operating_mode="mission_runtime",
             )
             connection.execute(
@@ -274,11 +286,12 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                 "created_by, created_at) VALUES (0, ?, ?, ?, NULL, NULL, ?, ?)",
                 (DOT6_PROJECT_ID, root, authority_digest, "test.dot6.source", CREATED_AT),
             )
-            connection.execute("PRAGMA user_version = 6")
+            connection.execute(f"PRAGMA user_version = {source_schema_version}")
             connection.execute("PRAGMA foreign_keys = ON")
 
-            self._migrate_one(connection, source=6, target=7)
-            self._migrate_one(connection, source=7, target=8)
+            if not direct:
+                self._migrate_one(connection, source=6, target=7)
+                self._migrate_one(connection, source=7, target=8)
         finally:
             connection.close()
 
@@ -316,18 +329,25 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             capability=capability,
         )
 
-    def _copy_fake_verified_backup(self) -> BackupSet:
-        backup_path = self.paths.backups / "dot6-source"
+    def _copy_fake_verified_backup(
+        self,
+        *,
+        paths: WorkspacePaths | None = None,
+        backup_name: str = "dot6-source",
+    ) -> BackupSet:
+        paths = self.paths if paths is None else paths
+        backup_path = paths.backups / backup_name
         backup_path.mkdir()
         backup_database = backup_path / "workspace.sqlite3"
-        source = sqlite3.connect(self.paths.database)
+        source = sqlite3.connect(paths.database)
         target = sqlite3.connect(backup_database)
         try:
             source.backup(target)
+            target.execute("PRAGMA journal_mode = DELETE")
         finally:
             target.close()
             source.close()
-        connection = sqlite3.connect(self.paths.database)
+        connection = sqlite3.connect(paths.database)
         connection.row_factory = sqlite3.Row
         try:
             metadata = connection.execute(
@@ -362,7 +382,14 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
         )
         return BackupSet(path=backup_path, manifest=manifest)
 
-    def _upgrade(self, *, target_release: str = TARGET_RELEASE, fault_hook=None):
+    def _upgrade(
+        self,
+        *,
+        backup: BackupSet | None = None,
+        target_release: str = TARGET_RELEASE,
+        fault_hook=None,
+    ):
+        backup = self.backup if backup is None else backup
         loaded = load_canonical_snapshot(
             REPO_ROOT,
             source_commit=target_release,
@@ -375,7 +402,7 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             side_effect=lambda backup: backup,
         ):
             return upgrade_module.upgrade_dot6_successor_in_place(
-                backup=self.backup,
+                backup=backup,
                 source_release=SOURCE_RELEASE,
                 target_release=target_release,
                 target_canonical_snapshot=loaded.value,
@@ -416,6 +443,97 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             result["project_root_digest"],
             self.backup.manifest.store.project_root_digest,
         )
+
+    def test_receipt_free_schema8_source_inspects_and_upgrades(
+        self,
+    ) -> None:
+        direct_paths = WorkspacePaths.from_root(
+            Path(self.temporary.name) / "direct-workspace"
+        )
+        direct_paths.root.mkdir()
+        for directory in (
+            direct_paths.cas_sha256,
+            direct_paths.staging,
+            direct_paths.backups,
+            direct_paths.recovery,
+        ):
+            directory.mkdir(parents=True, exist_ok=True)
+        direct_paths = WorkspacePaths.from_root(direct_paths.root)
+        self._create_schema8_source(paths=direct_paths, direct=True)
+        backup = self._copy_fake_verified_backup(
+            paths=direct_paths,
+            backup_name="direct-schema8-source",
+        )
+        backup_connection = open_snapshot_connection(
+            backup.path / backup.manifest.sqlite_relative_path
+        )
+        try:
+            self.assertEqual(
+                _verify_historical_schema8_snapshot(backup_connection).schema_version,
+                8,
+            )
+        finally:
+            backup_connection.close()
+
+        connection = sqlite3.connect(direct_paths.database)
+        connection.row_factory = sqlite3.Row
+        try:
+            self.assertEqual(
+                tuple(
+                    (int(row["version"]), str(row["applied_at"]))
+                    for row in connection.execute(
+                        "SELECT version, applied_at FROM schema_migration ORDER BY version"
+                    )
+                ),
+                tuple((version, CREATED_AT) for version in range(1, 9)),
+            )
+            self.assertEqual(
+                tuple(
+                    connection.execute(
+                        "SELECT "
+                        "(SELECT COUNT(*) FROM migration_execution), "
+                        "(SELECT COUNT(*) FROM writer_epoch), "
+                        "(SELECT COUNT(*) FROM transition_journal)"
+                    ).fetchone()
+                ),
+                (0, 0, 0),
+            )
+        finally:
+            connection.close()
+
+        with patch.object(
+            upgrade_module,
+            "_verify_backup_for_trust_transition",
+            side_effect=lambda candidate: candidate,
+        ):
+            inspection = upgrade_module.inspect_exact_live_dot6_successor_source(
+                backup=backup,
+                source_release=SOURCE_RELEASE,
+            )
+        self.assertEqual(inspection["match"], "exact_live_schema8_source")
+        self.assertEqual(inspection["project_commit"], 0)
+
+        result = self._upgrade(backup=backup)
+        self.assertEqual(result.command_id, upgrade_module.UPGRADE_COMMAND_ID)
+        self.assertEqual(result.mission_id, DOT6_MISSION_ID)
+        connection = sqlite3.connect(direct_paths.database)
+        try:
+            metadata = connection.execute(
+                "SELECT schema_version, root_digest_version "
+                "FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            self.assertEqual(tuple(metadata), (9, 5))
+            self.assertEqual(
+                int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM migration_execution "
+                        "WHERE target_schema_version = 8"
+                    ).fetchone()[0]
+                ),
+                0,
+            )
+        finally:
+            connection.close()
 
     def test_read_only_source_inspection_rejects_live_database_drift(self) -> None:
         connection = sqlite3.connect(self.paths.database)
