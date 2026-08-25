@@ -1452,13 +1452,32 @@ export class MissionHost {
     }
     const boundary = this.boundaryFactory.create(workspaceRoot, this.callbacks())
     this.activeBoundary = boundary
+    let failed = false
+    let failure: unknown
+    let result!: T
     try {
       await boundary.start(signal)
-      return await run(boundary)
-    } finally {
-      this.activeBoundary = null
-      await boundary.stop()
+      result = await run(boundary)
+    } catch (error) {
+      failed = true
+      failure = error
     }
+    this.activeBoundary = null
+    try {
+      await boundary.stop()
+    } catch (error) {
+      failure = failed
+        ? new AggregateError(
+            [failure, error],
+            'RH Mission Host operation failed and its Codex boundary did not stop cleanly',
+          )
+        : error
+      failed = true
+    }
+    if (failed) {
+      throw failure
+    }
+    return result
   }
 
   private async planEpoch(
@@ -1983,34 +2002,37 @@ export class MissionHost {
         if (this.activeGoal?.threadId !== null && this.activeGoal?.phase !== 'authorized') {
           try {
             const reason = signal?.aborted ? 'operator_stop' : 'turn_start_failure'
-            const terminalReconstruction = await this.containActive(boundary, reason, reason)
-            return signal?.aborted
-              ? { status: 'operator_stop' }
-              : { status: 'completed', reconstruction: terminalReconstruction.reconstruction }
+            await this.containActive(boundary, reason, reason)
           } catch (containmentError) {
             throw new AggregateError([error, containmentError], 'Goal start failed and containment failed')
           }
+          if (signal?.aborted) {
+            return { status: 'operator_stop' }
+          }
+          throw error
         } else if (
           this.activeGoal?.phase === 'planned' ||
           this.activeGoal?.phase === 'authorized'
         ) {
           const active = this.activeGoal
           const reason = signal?.aborted ? 'operator_stop' : 'turn_start_failure'
+          let reconciled: Readonly<{ reconstruction: JsonObject; terminalized: boolean }>
           try {
-            const reconciled = await this.reconcileUnmaterializedStart(active, reason)
-            if (reconciled.terminalized) {
-              return signal?.aborted
-                ? { status: 'operator_stop' }
-                : { status: 'completed', reconstruction: reconciled.reconstruction }
-            }
-            if (!missionIsEffective(reconciled.reconstruction)) {
-              return { status: 'completed', reconstruction: reconciled.reconstruction }
-            }
+            reconciled = await this.reconcileUnmaterializedStart(active, reason)
           } catch (reconciliationError) {
             throw new AggregateError(
               [error, reconciliationError],
               'Goal start failed before identity materialization and reconciliation failed',
             )
+          }
+          if (reconciled.terminalized) {
+            if (signal?.aborted) {
+              return { status: 'operator_stop' }
+            }
+            throw error
+          }
+          if (!missionIsEffective(reconciled.reconstruction)) {
+            return { status: 'completed', reconstruction: reconciled.reconstruction }
           }
         }
         throw error

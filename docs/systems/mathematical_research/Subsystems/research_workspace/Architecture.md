@@ -724,9 +724,13 @@ Failure has separate operational-containment, semantic-preservation, and
 correction consequences. A pre-effect call rejection is
 correctable when the executive materially addresses its reported cause inside
 the existing Mission operational boundaries; unrelated correctable failures do
-not accumulate into a shared quota. Repeating an identical request against unchanged state is
-not reinvoked. A Goal-local failure terminalizes that epoch, preserves its
-captured interval, and allows a fresh authorized successor to reconstruct.
+not accumulate into a shared quota. Repeating an identical request against
+unchanged state is not reinvoked. A pre-identity Goal launch failure is recorded
+once and exits the Host while preserving the original error, including alongside
+any Boundary-cleanup error; only a later explicit start after a material
+correction may authorize a successor. A Goal-local failure
+terminalizes that epoch, preserves its captured interval, and allows a fresh
+authorized successor to reconstruct after its cause is materially addressed.
 Mission-wide fencing is reserved for actual shared authority loss, a forbidden
 or uncertain effect, or a consistency failure whose scope is Mission-wide. A
 systemic interface defect is not evidence against the mathematics and does not

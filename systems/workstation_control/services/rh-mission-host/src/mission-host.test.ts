@@ -48,6 +48,7 @@ type EpochScenario =
   | Readonly<{ kind: 'core_cancel_dynamic' }>
   | Readonly<{ kind: 'core_cancel_material' }>
   | Readonly<{ kind: 'formal_attempt' }>
+  | Readonly<{ kind: 'pre_identity_start_failure'; stopFailure?: string }>
   | Readonly<{
       kind: 'recovery'
       stoppedStatus?: 'complete' | 'usageLimited'
@@ -571,7 +572,11 @@ class ScriptedBoundary {
 
   async start(): Promise<void> {}
 
-  async stop(): Promise<void> {}
+  async stop(): Promise<void> {
+    if (this.scenario.kind === 'pre_identity_start_failure' && this.scenario.stopFailure) {
+      throw new Error(this.scenario.stopFailure)
+    }
+  }
 
   async findMaterializedGoalEpoch(): Promise<{ threadId: string } | null> {
     return this.scenario.kind === 'recovery' && this.scenario.discoverMaterializedStart === true
@@ -581,6 +586,9 @@ class ScriptedBoundary {
 
   async startBoundedGoalEpoch(request: unknown): Promise<any> {
     this.request = request as Record<string, unknown>
+    if (this.scenario.kind === 'pre_identity_start_failure') {
+      throw new Error('simulated pre-identity Goal start failure')
+    }
     await this.callbacks.onEpochIdentityMaterialized({
       threadId: this.threadId,
       workspaceRoot: this.workspaceRoot,
@@ -1937,18 +1945,19 @@ test('operator cancellation reaches boundary startup and pre-identity Goal start
   }
 })
 
-test('lost authorization response reconciles the persisted planned start without launching a Goal', async () => {
+test('lost authorization response terminalizes once and preserves the original failure', async () => {
   const harness = await createHarness([{ kind: 'recovery' }])
   harness.bridge.failAuthorizationResponseAfterCommit = true
   harness.bridge.onAuthorize = () => {
     assert.equal(harness.store.state.activeGoal?.phase, 'planned')
     assert.equal(harness.store.state.activeGoal?.executiveEpochId, null)
   }
-  harness.bridge.onFailure = () => harness.bridge.setContinuation('pause')
   try {
-    const result = await createHost(harness).run()
-
-    assert.equal(result.status, 'stopped_semantically')
+    await assert.rejects(
+      createHost(harness).run(),
+      /simulated lost authorization response/,
+    )
+    assert.equal(harness.bridge.authorizations.length, 1)
     assert.equal(harness.boundaryFactory.requests.length, 0)
     assert.equal(harness.store.state.activeGoal, null)
     assert.deepEqual(
@@ -1971,14 +1980,82 @@ test('lost authorization response reconciles the persisted planned start without
   }
 })
 
-test('lost owner bind response contains the materialized Goal and terminalizes the bound epoch', async () => {
+test('pre-identity Goal start failure waits for an explicit corrected restart', async () => {
+  const harness = await createHarness([
+    { kind: 'pre_identity_start_failure' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
+  ])
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      /simulated pre-identity Goal start failure/,
+    )
+
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.bridge.bindings.length, 0)
+    assert.deepEqual(
+      harness.bridge.failures.map(({ reconciliation }) => reconciliation),
+      [{ stage: 'authorization_only', failure_reason: 'turn_start_failure' }],
+    )
+    assert.equal(harness.store.state.activeGoal, null)
+
+    const restarted = await createHost(harness).run()
+    assert.equal(restarted.status, 'stopped_semantically')
+    assert.equal(harness.bridge.authorizations.length, 2)
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    assert.equal(harness.bridge.bindings.length, 1)
+    assert.equal(harness.bridge.failures.length, 1)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('pre-identity Goal start failure is preserved when Boundary cleanup also fails', async () => {
+  const harness = await createHarness([
+    {
+      kind: 'pre_identity_start_failure',
+      stopFailure: 'simulated Boundary cleanup failure',
+    },
+  ])
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      (error: unknown) => {
+        assert.ok(error instanceof AggregateError)
+        assert.match(error.message, /operation failed and its Codex boundary did not stop cleanly/)
+        assert.deepEqual(
+          error.errors.map((nested) => nested instanceof Error ? nested.message : String(nested)),
+          [
+            'simulated pre-identity Goal start failure',
+            'simulated Boundary cleanup failure',
+          ],
+        )
+        return true
+      },
+    )
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.bridge.bindings.length, 0)
+    assert.deepEqual(
+      harness.bridge.failures.map(({ reconciliation }) => reconciliation),
+      [{ stage: 'authorization_only', failure_reason: 'turn_start_failure' }],
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('lost owner bind response terminalizes once and preserves the original failure', async () => {
   const harness = await createHarness([{ kind: 'recovery' }])
   harness.bridge.failBindingResponseAfterCommit = true
-  harness.bridge.onFailure = () => harness.bridge.setContinuation('pause')
   try {
-    const result = await createHost(harness).run()
-
-    assert.equal(result.status, 'stopped_semantically')
+    await assert.rejects(
+      createHost(harness).run(),
+      /simulated lost binding response/,
+    )
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
     assert.equal(harness.bridge.bindings.length, 1)
     assert.equal(harness.store.state.activeGoal, null)
     assert.deepEqual(
