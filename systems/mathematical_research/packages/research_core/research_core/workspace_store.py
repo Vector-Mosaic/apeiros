@@ -4120,7 +4120,19 @@ def _successor_evidence_payload_from_connection(
         )
         for key in row.keys()
     }
-    record = dict(_evidence_revision_payload_from_values(values, ()))
+    roles = [
+        (
+            int(item["ordinal"]),
+            str(item["role"]),
+            str(item["blob_sha256"]),
+        )
+        for item in connection.execute(
+            "SELECT ordinal, role, blob_sha256 FROM evidence_blob "
+            "WHERE evidence_id = ? AND evidence_revision = ? ORDER BY ordinal",
+            (evidence_id, revision),
+        )
+    ]
+    record = dict(_evidence_revision_payload_from_values(values, roles))
     record.pop("revision")
     sources = [
         {

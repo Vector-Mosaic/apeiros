@@ -2123,14 +2123,13 @@ class RhMissionCliTests(unittest.TestCase):
             result["errors"][0]["code"], "mission_host_bridge_request_invalid"
         )
 
-        projected_with_phase = _bridge_request(
+        obsolete_reconstruct_role = _bridge_request(
             "reconstruct",
             {
                 "role": "host",
-                "phase": "unsupported",
             },
         )
-        exit_code, result = self._run_bridge(projected_with_phase, facade)
+        exit_code, result = self._run_bridge(obsolete_reconstruct_role, facade)
         self.assertEqual(exit_code, 1)
         self.assertEqual(
             result["errors"][0]["code"], "mission_host_bridge_request_invalid"

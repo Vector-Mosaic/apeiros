@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,7 +24,7 @@ from research_core.candidate_revision import (  # noqa: E402
     candidate_a1_requirement,
     candidate_schema_digest,
 )
-from research_core.evidence_store import EvidenceItemRevision  # noqa: E402
+from research_core.evidence_store import EvidenceCAS, EvidenceItemRevision  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
     OwnerRevisionRef,
@@ -30,8 +32,13 @@ from research_core.mission_executive import (  # noqa: E402
     prepare_direct_executive_epoch_bound_event,
     reissue_direct_executive_epoch_authority,
 )
+from research_core.mission_interface import MissionInterface  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
-from research_core.workspace_schema import IdentityKind, TypedWorkspaceId  # noqa: E402
+from research_core.workspace_schema import (  # noqa: E402
+    IdentityKind,
+    TypedWorkspaceId,
+    canonical_payload,
+)
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
     StaleCommandError,
@@ -854,6 +861,119 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             retention="mission",
             blob_roles=(),
             availability_state="verified_available",
+        )
+
+    def test_reader_preserves_retained_legacy_evidence_blob_roles(self) -> None:
+        blob_bytes = b"retained legacy Evidence material"
+        blob_sha256 = hashlib.sha256(blob_bytes).hexdigest()
+        evidence = EvidenceItemRevision(
+            evidence_id="evidence.retained-legacy",
+            revision=1,
+            subtype="native_context_judgment",
+            subject={
+                "mission_id": "mission.1",
+                "statement": "One retained predecessor judgment.",
+            },
+            exact_scope="the exact retained predecessor judgment",
+            rigor="model_judgment",
+            limitations=("retained historical interpretation",),
+            non_inferences=("does not establish the Riemann Hypothesis",),
+            security_classification="internal",
+            retention="mission",
+            blob_roles=(("native_material", blob_sha256),),
+            availability_state="verified_available",
+        )
+        payload = canonical_payload(evidence.to_payload())
+        metadata = self.store.read_metadata()
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute(
+                "INSERT INTO blob(sha256, byte_length, media_type, encoding, "
+                "integrity_state, availability_state, logical_cas_path, "
+                "first_verified_at, last_verified_at, quarantine_state, "
+                "quarantine_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    blob_sha256,
+                    len(blob_bytes),
+                    "text/plain",
+                    "utf-8",
+                    "verified",
+                    "verified_available",
+                    f"cas/sha256/{blob_sha256[:2]}/{blob_sha256}",
+                    "2026-08-24T00:00:00Z",
+                    "2026-08-24T00:00:00Z",
+                    "not_quarantined",
+                    None,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO evidence_item_revision(evidence_id, revision, subtype, "
+                "subject_json, exact_scope_json, rigor, limitations_json, "
+                "non_inferences_json, security_json, retention_json, "
+                "availability_state, canonical_effect, payload_digest, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    evidence.evidence_id,
+                    evidence.revision,
+                    evidence.subtype,
+                    canonical_payload(evidence.subject).text,
+                    canonical_payload({"scope": evidence.exact_scope}).text,
+                    evidence.rigor,
+                    canonical_payload(evidence.limitations).text,
+                    canonical_payload(evidence.non_inferences).text,
+                    canonical_payload(
+                        {"classification": evidence.security_classification}
+                    ).text,
+                    canonical_payload({"policy": evidence.retention}).text,
+                    evidence.availability_state,
+                    evidence.canonical_effect,
+                    payload.sha256,
+                    "2026-08-24T00:00:00Z",
+                ),
+            )
+            connection.execute(
+                "INSERT INTO evidence_blob(evidence_id, evidence_revision, ordinal, "
+                "role, blob_sha256) VALUES (?, ?, 0, ?, ?)",
+                (
+                    evidence.evidence_id,
+                    evidence.revision,
+                    evidence.blob_roles[0][0],
+                    blob_sha256,
+                ),
+            )
+            connection.execute(
+                "INSERT INTO evidence_item_head(evidence_id, revision, payload_digest, "
+                "project_commit_no) VALUES (?, ?, ?, ?)",
+                (
+                    evidence.evidence_id,
+                    evidence.revision,
+                    payload.sha256,
+                    int(metadata["current_project_commit"]),
+                ),
+            )
+            connection.commit()
+
+        stored = self.store.read_evidence_meaning_revision(evidence.evidence_id)
+
+        self.assertEqual(
+            canonical_json_bytes(stored["record"]),
+            canonical_json_bytes(evidence.to_payload()),
+        )
+        self.assertEqual(stored["payload_digest"], payload.sha256)
+        self.assertEqual(stored["record"]["blob_roles"], evidence.blob_roles)
+        recovered = MissionInterface(
+            store=self.store,
+            cas=EvidenceCAS(self.store.paths),
+            expected_mission_id="mission.1",
+        )._read_recovery_owner_revision(
+            kind="evidence",
+            identity=evidence.evidence_id,
+            revision=evidence.revision,
+        )
+        self.assertEqual(recovered["reference"]["payload_sha256"], payload.sha256)
+        self.assertEqual(
+            canonical_json_bytes(recovered["document"]),
+            canonical_json_bytes(evidence.to_payload()),
         )
 
     def test_derived_evidence_binds_exact_current_and_historical_inputs(self) -> None:
