@@ -1044,11 +1044,7 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     '":root" = "deny"',
     '":minimal" = "read"',
     '":workspace_roots" = { "." = "write" }',
-    '":tmpdir" = "deny"',
-    '":slash_tmp" = "deny"',
     ...readOnlyRoots.map((root) => JSON.stringify(root) + ' = "read"'),
-    JSON.stringify(path.posix.join(writableRoot, '.codex')) + ' = "deny"',
-    JSON.stringify(path.posix.join(writableRoot, '.agents')) + ' = "deny"',
     JSON.stringify(protectedRoot) + ' = "deny"',
   ].join(', ')
   const profile = [

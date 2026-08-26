@@ -310,6 +310,10 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertNotIn("max_concurrent_threads_per_session", joined)
         self.assertNotIn("10000", joined)
         self.assertIn(str(self.codex_home).replace("\\", "/"), joined)
+        self.assertNotIn('":tmpdir" = "deny"', joined)
+        self.assertNotIn('":slash_tmp" = "deny"', joined)
+        self.assertNotIn(str(self.scratch / ".codex").replace("\\", "/"), joined)
+        self.assertNotIn(str(self.scratch / ".agents").replace("\\", "/"), joined)
         for forbidden in (
             "timeout",
             "max_output",

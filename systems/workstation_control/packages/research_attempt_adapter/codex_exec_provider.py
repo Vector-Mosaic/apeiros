@@ -152,12 +152,8 @@ class CodexExecProvider:
             '":root" = "deny"',
             '":minimal" = "read"',
             '":workspace_roots" = "read"',
-            '":tmpdir" = "deny"',
-            '":slash_tmp" = "deny"',
             *(f"{json.dumps(self._forward(path))} = \"read\"" for path in readable),
             *(f"{json.dumps(self._forward(path))} = \"write\"" for path in writable),
-            f"{json.dumps(self._forward(Path(spec.scratch_directory) / '.codex'))} = \"deny\"",
-            f"{json.dumps(self._forward(Path(spec.scratch_directory) / '.agents'))} = \"deny\"",
         ]
         if spec.protected_root is not None:
             filesystem_parts.append(

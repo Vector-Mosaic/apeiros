@@ -649,18 +649,15 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   const workspaceParentRead =
     JSON.stringify(path.dirname(WORKSPACE).replaceAll('\\', '/')) + ' = "read"'
   const authorizedRead = JSON.stringify(READ_ROOT.replaceAll('\\', '/')) + ' = "read"'
-  const workspaceConfigDeny =
-    JSON.stringify(path.join(WORKSPACE, '.codex').replaceAll('\\', '/')) + ' = "deny"'
-  const workspaceSkillDeny =
-    JSON.stringify(path.join(WORKSPACE, '.agents').replaceAll('\\', '/')) + ' = "deny"'
   assert.equal(joined.includes(protectedDeny), true)
   assert.equal(joined.includes('workspace_roots = { ' + workspaceRegistration + ' }'), true)
   assert.equal(joined.includes(readRootRegistration), false)
   assert.match(joined, /":workspace_roots" = \{ "\." = "write" \}/)
   assert.equal(joined.includes(workspaceParentRead), false)
   assert.equal(joined.includes(authorizedRead), true)
-  assert.equal(joined.includes(workspaceConfigDeny), true)
-  assert.equal(joined.includes(workspaceSkillDeny), true)
+  assert.doesNotMatch(joined, /":(?:tmpdir|slash_tmp)" = "deny"/)
+  assert.equal(joined.includes(path.join(WORKSPACE, '.codex').replaceAll('\\', '/')), false)
+  assert.equal(joined.includes(path.join(WORKSPACE, '.agents').replaceAll('\\', '/')), false)
   assert.match(joined, /skills\.bundled\.enabled=false/)
   assert.match(joined, /features\.network_proxy\.enabled=true/)
   assert.match(joined, /shell_environment_policy\.inherit="none"/)
