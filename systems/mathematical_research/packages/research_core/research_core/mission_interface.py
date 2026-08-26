@@ -216,6 +216,7 @@ def _semantic_result(
     result: Mapping[str, Any] | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
+    error_location: str | None = None,
     unavailable: bool = False,
 ) -> Mapping[str, Any]:
     """Issue one closed model-facing result at the exact property strength."""
@@ -236,18 +237,24 @@ def _semantic_result(
         }.get(str(error_code))
         if metadata is None:
             raise ValueError(f"operation {operation!r} has no error {error_code!r}")
+        owner_error: dict[str, Any] = {
+            "code": error_code,
+            "message": _require_text(error_message, "semantic error message"),
+            "property": metadata["property"],
+            "failure_scope": metadata["failure_scope"],
+            "correction": metadata["correction"],
+        }
+        if error_location is not None:
+            owner_error["location"] = _require_text(
+                error_location,
+                "semantic error location",
+            )
         envelope = {
             "schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
             "operation": operation,
             "status": "unavailable" if unavailable else "rejected",
             "result": None,
-            "error": {
-                "code": error_code,
-                "message": _require_text(error_message, "semantic error message"),
-                "property": metadata["property"],
-                "failure_scope": metadata["failure_scope"],
-                "correction": metadata["correction"],
-            },
+            "error": owner_error,
         }
     return deep_thaw(validate_semantic_result(operation, envelope))
 
@@ -1039,7 +1046,12 @@ class MissionInterface:
         identity, marker, suffix = identity_with_revision.rpartition("@")
         if not marker:
             return kind, identity_with_revision, None
-        if not identity or not suffix.isdecimal() or int(suffix) < 1:
+        if (
+            not identity
+            or not suffix.isdecimal()
+            or str(int(suffix)) != suffix
+            or int(suffix) < 1
+        ):
             raise ValueError(
                 "historical record ids must have the form <kind>:<identity>@<revision>"
             )
@@ -1667,9 +1679,14 @@ class MissionInterface:
         except MissionOperationContractError as exc:
             operation = request.get("operation") if isinstance(request, Mapping) else None
             if operation not in project_operation_capabilities()["operations"]:
-                raise MissionInterfaceError(exc.code, exc.message) from exc
+                raise MissionInterfaceError(
+                    exc.code, f"{exc.location}: {exc.message}"
+                ) from exc
             return _semantic_result(
-                str(operation), error_code=exc.code, error_message=exc.message
+                str(operation),
+                error_code=exc.code,
+                error_message=f"{exc.location}: {exc.message}",
+                error_location=exc.location,
             )
         operation = str(parsed["operation"])
         semantic_input = parsed["input"]
@@ -1929,10 +1946,20 @@ class MissionInterface:
         except (MissionOperationContractError, MissionInterfaceError, StaleCommandError,
                 WorkspaceIntegrityError, KeyError, TypeError, ValueError) as exc:
             code = _semantic_owner_failure_code(operation, exc)
+            error_message = (
+                f"{exc.location}: {exc.message}"
+                if isinstance(exc, MissionOperationContractError)
+                else str(exc) or type(exc).__name__
+            )
             return _semantic_result(
                 operation,
                 error_code=code,
-                error_message=str(exc) or type(exc).__name__,
+                error_message=error_message,
+                error_location=(
+                    exc.location
+                    if isinstance(exc, MissionOperationContractError)
+                    else None
+                ),
                 unavailable=code == "mission_operation_unavailable",
             )
 
@@ -2242,6 +2269,15 @@ class MissionInterface:
             list(semantic_input["inputs"]),
             allowed_kinds=frozenset({"evidence", "candidate"}),
         )
+        exact_dependencies, selected_dependency_heads = self._resolve_owner_selectors(
+            list(semantic_input.get("dependencies", ())),
+            allowed_kinds=frozenset(
+                {"evidence", "context", "branch", "candidate"}
+            ),
+        )
+        dependency_heads = self._merge_dependency_heads(
+            dependency_heads, selected_dependency_heads
+        )
         exact_keys = {canonical_json_bytes(item) for item in exact_inputs}
         if len(exact_keys) < 2:
             raise ValueError(
@@ -2273,6 +2309,8 @@ class MissionInterface:
             "edge_survival": semantic_input["edge_survival"],
             "non_inferences": semantic_input.get("non_inferences", ()),
         }
+        if exact_dependencies:
+            relation["dependencies"] = exact_dependencies
         records: list[Mapping[str, Any]] = []
         rejections: list[Mapping[str, Any]] = []
         request_digest = hashlib.sha256(canonical_json_bytes(parsed)).hexdigest()
@@ -2349,7 +2387,8 @@ class MissionInterface:
                         consequence["candidate"],
                         authority,
                         command_id=f"semantic-synthesis:{request_digest}:{index}",
-                        extra_owner_refs=tuple(exact_inputs),
+                        extra_owner_refs=tuple(exact_inputs)
+                        + tuple(exact_dependencies),
                         extra_dependency_heads=dependency_heads,
                     )
                     records.append(

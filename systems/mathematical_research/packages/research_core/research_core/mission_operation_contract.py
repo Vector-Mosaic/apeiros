@@ -109,16 +109,219 @@ def _nullable(schema: Mapping[str, Any]) -> dict[str, Any]:
 
 _TEXT = _text()
 _TEXTS = _array(_TEXT)
-_REF = _closed({"id": _TEXT, "why": _TEXT})
+
+
+def _prefixed_record_id(
+    *kinds: str,
+    description: str,
+    examples: Sequence[str],
+) -> dict[str, Any]:
+    alternatives = "|".join(kinds)
+    return {
+        "type": "string",
+        "pattern": (
+            rf"^(?:{alternatives}):"
+            r"[A-Za-z0-9][A-Za-z0-9._:-]{0,191}(?![\s\S])"
+        ),
+        "description": description,
+        "examples": list(examples),
+    }
+
+
+_CURRENT_OWNER_RECORD_ID = _prefixed_record_id(
+    "mission",
+    "strategy",
+    "branch",
+    "candidate",
+    "context",
+    "evidence",
+    description=(
+        "One exact unsuffixed current direct-owner id copied from orient in "
+        "<kind>:<identity> form. Do not substitute the id@revision handle "
+        "returned by retrieve."
+    ),
+    examples=("evidence:current-obstruction", "strategy:mission-wide"),
+)
+_OWNER_SELECTOR_RECORD_ID = _prefixed_record_id(
+    "mission",
+    "strategy",
+    "branch",
+    "candidate",
+    "context",
+    "evidence",
+    description=(
+        "One direct-owner id copied from orient in <kind>:<identity> form. "
+        "Keep id unsuffixed; when selecting historical meaning, put the positive "
+        "revision in the adjacent revision field rather than copying id@revision "
+        "from retrieve."
+    ),
+    examples=("evidence:current-obstruction", "candidate:normalized-obstruction"),
+)
+_INTERPRETED_OWNER_SELECTOR_RECORD_ID = _prefixed_record_id(
+    "evidence",
+    "context",
+    "branch",
+    "candidate",
+    description=(
+        "One interpreted-owner id copied from orient. Keep id unsuffixed and use "
+        "the adjacent revision field for an exact historical revision."
+    ),
+    examples=("evidence:current-obstruction", "candidate:normalized-obstruction"),
+)
+_SYNTHESIS_INPUT_RECORD_ID = _prefixed_record_id(
+    "evidence",
+    "candidate",
+    description=(
+        "One Evidence or Candidate id copied from orient. Keep id unsuffixed and "
+        "use the adjacent revision field for an exact historical revision."
+    ),
+    examples=("evidence:first-obstruction", "candidate:normalized-obstruction"),
+)
+_CONTEXT_RECORD_ID = _prefixed_record_id(
+    "context",
+    description=(
+        "The Context owner target id in context:<identity> form. Use the same "
+        "id to revise an existing Context; do not append a retrieval revision."
+    ),
+    examples=("context:shared-research-question",),
+)
+_CANDIDATE_RECORD_ID = _prefixed_record_id(
+    "candidate",
+    description=(
+        "The Candidate owner target id in candidate:<identity> form. Use the "
+        "same id to revise an existing Candidate."
+    ),
+    examples=("candidate:normalized-obstruction",),
+)
+_BRANCH_RECORD_ID = _prefixed_record_id(
+    "branch",
+    description=(
+        "The Discovery Branch owner target id in branch:<identity> form. Use "
+        "the same id to revise an existing Branch."
+    ),
+    examples=("branch:normalized-obstruction",),
+)
+_EVIDENCE_RECORD_ID = _prefixed_record_id(
+    "evidence",
+    description=(
+        "The Evidence owner id in evidence:<identity> form using the Store's "
+        "safe 1-192 character identity grammar."
+    ),
+    examples=("evidence:captured-worker-result",),
+)
+_CAPTURE_RECORD_ID = {
+    "type": "string",
+    "pattern": r"^capture:raw-capture:[0-9a-f]{48}(?![\s\S])",
+    "description": (
+        "One immutable Raw Capture id copied exactly from orient or retrieve "
+        "search in capture:<capture_id> form."
+    ),
+    "examples": ["capture:raw-capture:" + ("a" * 48)],
+}
+_CAPTURE_ANNOTATION_RECORD_ID = _prefixed_record_id(
+    "capture-annotation",
+    description=(
+        "The capture-scope annotation id in capture-annotation:<identity> form."
+    ),
+    examples=("capture-annotation:no-current-delta",),
+)
+_RETRIEVAL_RECORD_ID = {
+    "type": "string",
+    "pattern": (
+        r"^(?:(?:candidate|branch|strategy|context|evidence|capture-annotation):"
+        r"[A-Za-z0-9][A-Za-z0-9._:-]{0,191}(?:@[1-9][0-9]*)?"
+        r"|capture:raw-capture:[0-9a-f]{48}"
+        r"|capture-artifact:raw-capture:[0-9a-f]{48}#(?:0|[1-9][0-9]*))"
+        r"(?![\s\S])"
+    ),
+    "description": (
+        "Copy one exact readable id returned by orient or retrieve search. "
+        "Versioned semantic-owner handles may end in @revision; immutable Raw "
+        "Capture artifacts use capture-artifact:<capture_id>#<ordinal>."
+    ),
+    "examples": [
+        "evidence:current-obstruction@1",
+        "capture-artifact:raw-capture:" + ("a" * 48) + "#0",
+    ],
+}
+_RETRIEVAL_SEARCH_QUERY = {
+    "type": "string",
+    "minLength": 1,
+    "description": (
+        "Free nonempty substring search text. To resolve a returned delegated "
+        "result, copy its exact child-thread id without adding a prefix. Read "
+        "handles belong in retrieve.read.ids instead."
+    ),
+    "examples": ["feedface-e926-74fb-810c-7383ab69412c", "saddle normalization"],
+}
+
+
+def _existing_owner_id(
+    kind: str, *, label: str, example: str
+) -> dict[str, Any]:
+    return _prefixed_record_id(
+        kind,
+        description=(
+            f"Copy one existing {label} id from orient in {kind}:<identity> "
+            "form. Keep id unsuffixed and put an exact historical revision in "
+            "the adjacent revision field."
+        ),
+        examples=(example,),
+    )
+
+
+_EXISTING_CONTEXT_RECORD_ID = _existing_owner_id(
+    "context", label="Context", example="context:shared-research-question"
+)
+_EXISTING_CANDIDATE_RECORD_ID = _existing_owner_id(
+    "candidate", label="Candidate", example="candidate:normalized-obstruction"
+)
+_EXISTING_BRANCH_RECORD_ID = _existing_owner_id(
+    "branch", label="Discovery Branch", example="branch:normalized-obstruction"
+)
+
+
+def _selector(id_schema: Mapping[str, Any]) -> dict[str, Any]:
+    return _closed(
+        {
+            "id": id_schema,
+            "revision": {"type": "integer", "minimum": 1},
+        },
+        required=("id",),
+    )
+
+
+def _synthesis_input_selector(id_schema: Mapping[str, Any]) -> dict[str, Any]:
+    return _closed(
+        {
+            "id": id_schema,
+            "role": _TEXT,
+            "revision": {"type": "integer", "minimum": 1},
+        },
+        required=("id", "role"),
+    )
+
+
+_OWNER_SELECTOR = _selector(_OWNER_SELECTOR_RECORD_ID)
+_INTERPRETED_OWNER_SELECTOR = _selector(_INTERPRETED_OWNER_SELECTOR_RECORD_ID)
+_SYNTHESIS_INPUT_SELECTOR = _synthesis_input_selector(_SYNTHESIS_INPUT_RECORD_ID)
+_CANDIDATE_SELECTOR = _selector(_EXISTING_CANDIDATE_RECORD_ID)
+_BRANCH_SELECTOR = _selector(_EXISTING_BRANCH_RECORD_ID)
+_CONTEXT_SELECTOR = _selector(_EXISTING_CONTEXT_RECORD_ID)
+_REF = _closed({"id": _CURRENT_OWNER_RECORD_ID, "why": _TEXT})
 _DEPENDENCY = _closed(
-    {"id": _TEXT, "change_that_matters": _TEXT, "dependent_judgment": _TEXT}
+    {
+        "id": _CURRENT_OWNER_RECORD_ID,
+        "change_that_matters": _TEXT,
+        "dependent_judgment": _TEXT,
+    }
 )
 _INDEPENDENCE = _closed(
     {"purpose": _TEXT, "temporarily_withheld": _TEXTS, "collision_condition": _TEXT}
 )
 _EXISTING_CAPTURE_SCOPE = _closed(
     {
-        "captured_material_id": _TEXT,
+        "captured_material_id": _CAPTURE_RECORD_ID,
         "artifact_ordinal": {"type": "integer", "minimum": 0},
         "exact_scope": _TEXT,
         "coverage": _enum("partial_artifact", "complete_artifact"),
@@ -145,21 +348,13 @@ _CAPTURE_SCOPE = {
 _CAPTURE_ANNOTATION_INPUT = _closed(
     {
         "judgment": {"const": "reviewed_no_current_semantic_delta"},
-        "annotation_id": _TEXT,
-        "captured_material_id": _TEXT,
+        "annotation_id": _CAPTURE_ANNOTATION_RECORD_ID,
+        "captured_material_id": _CAPTURE_RECORD_ID,
         "artifact_ordinal": {"type": "integer", "minimum": 0},
         "exact_scope": _TEXT,
         "coverage": {"const": "complete_artifact"},
         "lifecycle": _enum("active", "removed"),
     }
-)
-_SELECTOR = _closed(
-    {
-        "id": _TEXT,
-        "role": _TEXT,
-        "revision": {"type": "integer", "minimum": 1},
-    },
-    required=("id", "role"),
 )
 _CANDIDATE_STANDING = _closed(
     {
@@ -177,7 +372,7 @@ _ARGUMENT_AUTHORITY = _closed(
             "canonical_mathematics",
             "formal_verification",
         ),
-        "refs": _array(_SELECTOR),
+        "refs": _array(_INTERPRETED_OWNER_SELECTOR),
     },
     required=("class",),
 )
@@ -200,13 +395,13 @@ _CANDIDATE_GENEALOGY = _closed(
             "repair_of",
             "derived_from",
         ),
-        "candidate": _SELECTOR,
+        "candidate": _CANDIDATE_SELECTOR,
     }
 )
 _CANDIDATE_INPUT = _closed(
     {
-        "candidate_id": _TEXT,
-        "predecessor": _SELECTOR,
+        "candidate_id": _CANDIDATE_RECORD_ID,
+        "predecessor": _CANDIDATE_SELECTOR,
         "proposal_kind": _enum(
             "mathematical_statement",
             "lemma",
@@ -224,7 +419,7 @@ _CANDIDATE_INPUT = _closed(
         "quantifiers": _TEXTS,
         "normalization": _TEXTS,
         "argument_edges": _array(_ARGUMENT_EDGE),
-        "supporting_refs": _array(_SELECTOR),
+        "supporting_refs": _array(_INTERPRETED_OWNER_SELECTOR),
         "obligations": _TEXTS,
         "gaps": _TEXTS,
         "objections": _TEXTS,
@@ -242,32 +437,32 @@ _BRANCH_RELATION = _closed(
         "relationship": _enum(
             "split_from", "successor_of", "supersedes", "merge_of"
         ),
-        "branch": _SELECTOR,
+        "branch": _BRANCH_SELECTOR,
     }
 )
 _BRANCH_FAILURE = _closed(
-    {"scope": _TEXT, "finding": _TEXT, "owner_refs": _array(_SELECTOR)},
+    {"scope": _TEXT, "finding": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
     required=("scope", "finding"),
 )
 _BRANCH_NON_EXCLUSION = _closed(
-    {"scope": _TEXT, "statement": _TEXT, "owner_refs": _array(_SELECTOR)},
+    {"scope": _TEXT, "statement": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
     required=("scope", "statement"),
 )
 _BRANCH_RESIDUE = _closed(
-    {"residue": _TEXT, "owner_refs": _array(_SELECTOR)},
+    {"residue": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
     required=("residue",),
 )
 _BRANCH_INTERFACE = _closed(
-    {"interface": _TEXT, "owner_refs": _array(_SELECTOR)},
+    {"interface": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
     required=("interface",),
 )
 _BRANCH_REVIVAL = _closed(
-    {"condition": _TEXT, "owner_refs": _array(_SELECTOR)},
+    {"condition": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
     required=("condition",),
 )
 _BRANCH_INPUT = _closed(
     {
-        "branch_id": _TEXT,
+        "branch_id": _BRANCH_RECORD_ID,
         "question": _TEXT,
         "leverage_fingerprint": _TEXT,
         "target_hook": _TEXT,
@@ -279,13 +474,13 @@ _BRANCH_INPUT = _closed(
         "recombination_interfaces": _array(_BRANCH_INTERFACE),
         "revival_conditions": _array(_BRANCH_REVIVAL),
         "nonclaims": _TEXTS,
-        "owner_refs": _array(_SELECTOR),
+        "owner_refs": _array(_OWNER_SELECTOR),
     },
     required=("branch_id", "question", "leverage_fingerprint", "target_hook"),
 )
 _CAUSAL_INPUT = _closed(
     {
-        "source": _SELECTOR,
+        "source": _OWNER_SELECTOR,
         "decision_consequence": _TEXT,
     },
     required=("source", "decision_consequence"),
@@ -293,7 +488,7 @@ _CAUSAL_INPUT = _closed(
 _SERIOUS_ALTERNATIVE = _closed(
     {
         "relationship": _enum("alternative", "complement"),
-        "opportunity": _SELECTOR,
+        "opportunity": _OWNER_SELECTOR,
         "qualitative_opportunity_cost": _TEXT,
     },
     required=(
@@ -305,36 +500,36 @@ _SERIOUS_ALTERNATIVE = _closed(
 _FORMAL_REQUEST = _closed(
     {
         "purpose": _enum("targeted_falsification", "targeted_verification"),
-        "context": _SELECTOR,
+        "context": _CONTEXT_SELECTOR,
     }
 )
 _SELECTED_BET = _closed(
     {
         "bet": _TEXT,
         "discriminator": _TEXT,
-        "owner_refs": _array(_SELECTOR),
+        "owner_refs": _array(_OWNER_SELECTOR),
         "formal_request": _FORMAL_REQUEST,
     },
     required=("bet", "discriminator"),
 )
 _BRANCH_ATTENTION = _closed(
     {
-        "branch": _SELECTOR,
+        "branch": _BRANCH_SELECTOR,
         "attention": _enum("active", "available", "dormant", "superseded"),
         "consequence": _TEXT,
     }
 )
-_CONTEXT_TREATMENT = _closed({"context": _SELECTOR, "treatment": _TEXT})
+_CONTEXT_TREATMENT = _closed({"context": _CONTEXT_SELECTOR, "treatment": _TEXT})
 _CREATIVITY_TREATMENT = _closed(
     {
         "treatment": _TEXT,
         "decision_consequence": _TEXT,
-        "owner_refs": _array(_SELECTOR),
+        "owner_refs": _array(_OWNER_SELECTOR),
     },
     required=("treatment", "decision_consequence"),
 )
 _STRATEGY_CONDITION = _closed(
-    {"condition": _TEXT, "owner_refs": _array(_SELECTOR)},
+    {"condition": _TEXT, "owner_refs": _array(_OWNER_SELECTOR)},
     required=("condition",),
 )
 _STRATEGY_INPUT = _closed(
@@ -355,7 +550,7 @@ _STRATEGY_INPUT = _closed(
         ),
         "reversal_conditions": _array(_STRATEGY_CONDITION),
         "revival_conditions": _array(_STRATEGY_CONDITION),
-        "owner_refs": _array(_SELECTOR),
+        "owner_refs": _array(_OWNER_SELECTOR),
     },
     required=(
         "mission_continuation",
@@ -363,18 +558,11 @@ _STRATEGY_INPUT = _closed(
         "reconsideration_conditions",
     ),
 )
-_SYNTHESIS_INPUT = _closed(
-    {
-        "id": _TEXT,
-        "role": _TEXT,
-        "revision": {"type": "integer", "minimum": 1},
-    },
-    required=("id", "role"),
-)
+_SYNTHESIS_INPUT = _SYNTHESIS_INPUT_SELECTOR
 _EVIDENCE_CONSEQUENCE = _closed(
     {
         "kind": {"const": "evidence"},
-        "evidence_id": _TEXT,
+        "evidence_id": _EVIDENCE_RECORD_ID,
         "statement": _TEXT,
         "scope": _TEXT,
         "strength": _TEXT,
@@ -396,28 +584,62 @@ _EVIDENCE_CONSEQUENCE = _closed(
 _CANDIDATE_CONSEQUENCE = _closed(
     {"kind": {"const": "candidate"}, "candidate": _CANDIDATE_INPUT}
 )
+
+
+def _locally_validated_consequence_schema(
+    schema: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Keep semantic ID failures local to one synthesis consequence.
+
+    The projected descriptions and examples still teach every exact ID grammar,
+    while MissionInterface resolves those IDs inside the independently
+    correctable consequence boundary.  Enforcing the regex at the aggregate
+    request boundary would make one malformed consequence suppress valid sibling
+    writes, contradicting synthesis's accepted partial-result contract.
+    """
+
+    def relax(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            result = {key: relax(item) for key, item in value.items() if key != "pattern"}
+            if "pattern" in value and value.get("type") == "string":
+                result.setdefault("minLength", 1)
+            return result
+        if isinstance(value, list):
+            return [relax(item) for item in value]
+        return value
+
+    return relax(deep_thaw(schema))
+
+
 _SYNTHESIS_CONSEQUENCE = {
-    "oneOf": [deep_thaw(_EVIDENCE_CONSEQUENCE), deep_thaw(_CANDIDATE_CONSEQUENCE)]
+    "oneOf": [
+        _locally_validated_consequence_schema(_EVIDENCE_CONSEQUENCE),
+        _locally_validated_consequence_schema(_CANDIDATE_CONSEQUENCE),
+    ]
 }
 _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     ORIENT: _closed({}),
     RETRIEVE: {
         "oneOf": [
             _closed(
-                {"mode": {"const": "search"}, "purpose": _TEXT, "query": _TEXT}
+                {
+                    "mode": {"const": "search"},
+                    "purpose": _TEXT,
+                    "query": _RETRIEVAL_SEARCH_QUERY,
+                }
             ),
             _closed(
                 {
                     "mode": {"const": "read"},
                     "purpose": _TEXT,
-                    "ids": _array(_TEXT, nonempty=True),
+                    "ids": _array(_RETRIEVAL_RECORD_ID, nonempty=True),
                 }
             ),
         ]
     },
     RECORD_CONTEXT: _closed(
         {
-            "context_id": _TEXT,
+            "context_id": _CONTEXT_RECORD_ID,
             "subject": _TEXT,
             "question": _TEXT,
             "material": _array(_REF, nonempty=True),
@@ -433,7 +655,7 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
         "oneOf": [
             _closed(
                 {
-                    "evidence_id": _TEXT,
+                    "evidence_id": _EVIDENCE_RECORD_ID,
                     "capture_scopes": _array(_CAPTURE_SCOPE, nonempty=True),
                     "interpretation": _TEXT,
                     "scope": _TEXT,
@@ -466,7 +688,7 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
             "derivation_or_incompatibility": _TEXT,
             "scope": _TEXT,
             "strength": _TEXT,
-            "dependencies": _array(_SELECTOR),
+            "dependencies": _array(_INTERPRETED_OWNER_SELECTOR),
             "limitations": _TEXTS,
             "non_inferences": _TEXTS,
             "edge_survival": _TEXT,
@@ -504,13 +726,13 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
             "input": {
                 "mode": "read",
                 "purpose": "Read the exact captured result selected for interpretation.",
-                "ids": ["capture-artifact:raw-capture:example#0"],
+                "ids": ["capture-artifact:raw-capture:" + ("a" * 48) + "#0"],
             },
         },
     ),
     RECORD_CONTEXT: (
         {
-            "label": "Record one shared question-shaped Context",
+            "label": "Record one shared question-shaped Context using unsuffixed current-owner record ids",
             "input": {
                 "context_id": "context:shared-research-question",
                 "subject": "A shared mathematical question for two research branches.",
@@ -519,6 +741,13 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
                     {
                         "id": "evidence:current-obstruction",
                         "why": "It supplies the indispensable current obstruction.",
+                    }
+                ],
+                "dependencies": [
+                    {
+                        "id": "strategy:mission-wide",
+                        "change_that_matters": "A different surviving obstruction becomes primary.",
+                        "dependent_judgment": "The Context question must then be reconsidered.",
                     }
                 ],
             },
@@ -531,7 +760,7 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
                 "evidence_id": "evidence:captured-worker-result",
                 "capture_scopes": [
                     {
-                        "captured_material_id": "raw-capture:example",
+                        "captured_material_id": "capture:raw-capture:" + ("a" * 48),
                         "artifact_ordinal": 0,
                         "exact_scope": "The complete returned worker result.",
                         "coverage": "complete_artifact",
@@ -569,8 +798,8 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
             "label": "Retain a reviewed capture with no current semantic delta",
             "input": {
                 "judgment": "reviewed_no_current_semantic_delta",
-                "annotation_id": "annotation:no-current-delta",
-                "captured_material_id": "raw-capture:example",
+                "annotation_id": "capture-annotation:no-current-delta",
+                "captured_material_id": "capture:raw-capture:" + ("a" * 48),
                 "artifact_ordinal": 0,
                 "exact_scope": "The complete captured artifact.",
                 "coverage": "complete_artifact",
@@ -933,7 +1162,12 @@ _OPERATIONS = (
     _operation(
         SYNTHESIZE,
         "synthesize",
-        "Relate exact interpreted meanings and write only explicit ordinary consequences.",
+        (
+            "Relate exact interpreted meanings and write only explicit ordinary "
+            "consequences. Consequences are independent: inspect both records and "
+            "indexed rejections, keep accepted records, and never retry the whole "
+            "call to correct one rejected consequence."
+        ),
         "noncanonical_research_state",
         False,
         ("live_mission_authority", "open_executive_epoch", "root_semantic_actor"),
@@ -1075,10 +1309,12 @@ def semantic_result_schema(operation: str) -> Mapping[str, Any]:
         {
             "code": _enum(*(entry["code"] for entry in errors)),
             "message": _TEXT,
+            "location": _TEXT,
             "property": _enum(*(entry["property"] for entry in errors)),
             "failure_scope": _enum(*(entry["failure_scope"] for entry in errors)),
             "correction": _enum(*(entry["correction"] for entry in errors)),
-        }
+        },
+        required=("code", "message", "property", "failure_scope", "correction"),
     )
     common = {
         "schema_version": {"const": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION},

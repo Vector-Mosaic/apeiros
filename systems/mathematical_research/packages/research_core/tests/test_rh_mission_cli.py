@@ -979,6 +979,51 @@ class RhMissionCliTests(unittest.TestCase):
         )
         self.assertIn("targeted usage guide", result["errors"][0]["retry_hint"])
 
+    def test_host_bridge_rejects_record_context_retrieval_handles_at_exact_field(self) -> None:
+        epoch, epoch_id = _epoch_projection()
+        calls: list[object] = []
+        facade = SimpleNamespace(
+            current_epoch=lambda: epoch,
+            execute_semantic_operation=lambda request, *, executive_epoch_id: calls.append(
+                (request, executive_epoch_id)
+            ),
+        )
+        payload = {
+            "request": _request(
+                "record_context",
+                {
+                    "context_id": "context:shared-research-question",
+                    "subject": "One exact retained question.",
+                    "question": "Which obstruction survives?",
+                    "material": [
+                        {
+                            "id": "evidence:current-obstruction@1",
+                            "why": "A retrieval handle is not a current-owner id.",
+                        }
+                    ],
+                },
+            ),
+            "binding": {
+                "rootThreadId": "thread.root",
+                "executiveEpochId": epoch_id,
+            },
+        }
+
+        exit_code, result = self._run_bridge(
+            _bridge_request("execute_semantic_operation", payload),
+            facade,
+        )
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(
+            result["errors"][0]["code"], "mission_operation_request_invalid"
+        )
+        self.assertEqual(
+            result["errors"][0]["location"], "$.input.material[0].id"
+        )
+        self.assertIn("targeted usage guide", result["errors"][0]["retry_hint"])
+
     def test_host_binding_reads_only_direct_current_epoch_facts(self) -> None:
         epoch, epoch_id = _epoch_projection()
         binding = TOOL._current_epoch_binding(

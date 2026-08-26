@@ -537,24 +537,77 @@ function dynamicToolFailurePayload(
     error instanceof MissionBridgeError
       ? error.ownerErrors.find((item) => isRecord(item))
       : undefined
+  const ownerDirective =
+    isRecord(ownerError) &&
+    typeof ownerError.code === 'string' &&
+    typeof ownerError.property === 'string' &&
+    typeof ownerError.failure_scope === 'string' &&
+    typeof ownerError.correction === 'string'
+      ? {
+          code: ownerError.code,
+          property: ownerError.property,
+          failure_scope: ownerError.failure_scope,
+          correction: ownerError.correction,
+        }
+      : null
+  const includeRequestGuide =
+    ownerDirective === null ||
+    ['revise_request', 'remove_owner_fact', 'revise_selector_or_search'].includes(
+      ownerDirective.correction,
+    )
+  const correction: JsonObject = {
+    operation,
+    location:
+      isRecord(ownerError) && typeof ownerError.location === 'string'
+        ? ownerError.location
+        : null,
+    owner_directive: ownerDirective,
+    instruction: ownerCorrectionInstruction(ownerDirective?.correction),
+  }
+  if (includeRequestGuide) {
+    correction.usage_call = {
+      operation: MISSION_USAGE_OPERATION,
+      input: { for_operation: operation },
+    }
+    correction.input_schema = guide.input_schema
+    correction.examples = guide.examples
+  }
   return {
     status: 'error',
     error: detail,
-    correction: {
-      operation,
-      location:
-        isRecord(ownerError) && typeof ownerError.location === 'string'
-          ? ownerError.location
-          : null,
-      usage_call: {
-        operation: MISSION_USAGE_OPERATION,
-        input: { for_operation: operation },
-      },
-      input_schema: guide.input_schema,
-      examples: guide.examples,
-      instruction:
-        'Retry only if the same semantic operation is still intended; preserve its mathematical meaning and use one exact published input shape.',
-    },
+    correction,
+  }
+}
+
+function ownerCorrectionInstruction(correction: unknown): string {
+  if (typeof correction === 'string' && /^revise_[a-z_]+_judgment$/.test(correction)) {
+    return 'Reconsider the exact semantic judgment named by the owner error; retry only if a revised judgment is still warranted, using the published shape.'
+  }
+  switch (correction) {
+    case 'revise_request':
+      return 'Preserve the intended mathematical meaning and correct the exact rejected field using one published input shape.'
+    case 'remove_owner_fact':
+      return 'Remove caller-authored authority or storage facts; submit only readable semantic input from the published shape.'
+    case 'choose_authorized_operation':
+      return 'Use the zero-effect usage index and choose one authorized semantic operation.'
+    case 'refresh_then_rejudge_if_semantics_changed':
+      return 'Run orient, compare the current owner state, and rejudge; retry only if the intended semantics remain valid after refresh.'
+    case 'repair_owner_interface':
+      return 'Do not retry this semantic call while the owner interface is unavailable; preserve the work and wait for Host repair or recovery.'
+    case 'authorize_fresh_goal':
+      return 'Stop semantic calls until the Host authorizes a fresh Goal and Executive Epoch.'
+    case 'renew_mission_authorization':
+      return 'Stop this operation until the Host renews exact Mission authorization.'
+    case 'owner_reconciliation_required':
+      return 'Stop Mission writes and preserve work until the Host reconciles the fenced owner state.'
+    case 'revise_selector_or_search':
+      return 'Use targeted retrieve usage, search by the exact known identity, then copy a returned readable id.'
+    case 'wait_for_or_repair_capture_owner':
+      return 'Do not invent or repeat material; wait for exact Raw Capture custody or repair that owner boundary before interpretation.'
+    case 'continue_epoch_before_checkpoint':
+      return 'Continue the current epoch, preserve useful work through ordinary owner operations, and record truthful Strategy before checkpointing again.'
+    default:
+      return 'Follow the owner error before retrying; preserve the intended mathematics and use the published operation shape only when the operation remains warranted.'
   }
 }
 
@@ -946,6 +999,88 @@ function recoveryOpening(reconstruction: JsonObject): JsonObject {
     throw new Error('Mission reconstruction has no recovery opening')
   }
   return reconstruction.recovery_opening
+}
+
+function incrementCount(counts: Record<string, number>, value: unknown): void {
+  if (typeof value === 'string' && value.length > 0) {
+    counts[value] = (counts[value] ?? 0) + 1
+  }
+}
+
+function sortedCounts(counts: Record<string, number>): JsonObject {
+  return Object.fromEntries(Object.entries(counts).sort(([left], [right]) =>
+    left.localeCompare(right)))
+}
+
+function strategicRecoveryOpening(reconstruction: JsonObject): JsonObject {
+  const opening = recoveryOpening(reconstruction)
+  const rawCaptures = opening.raw_captures as unknown[]
+  const captureKindCounts: Record<string, number> = {}
+  const lateClassificationCounts: Record<string, number> = {}
+  let artifactCount = 0
+  let pendingAtCutArtifactCount = 0
+  let pendingCurrentArtifactCount = 0
+  for (const capture of rawCaptures) {
+    if (!isRecord(capture)) {
+      continue
+    }
+    incrementCount(captureKindCounts, capture.capture_kind)
+    incrementCount(lateClassificationCounts, capture.late_classification)
+    if (!Array.isArray(capture.artifacts)) {
+      continue
+    }
+    artifactCount += capture.artifacts.length
+    for (const artifact of capture.artifacts) {
+      if (!isRecord(artifact)) {
+        continue
+      }
+      if (artifact.pending_at_cut === true) {
+        pendingAtCutArtifactCount += 1
+      }
+      if (artifact.pending_current === true) {
+        pendingCurrentArtifactCount += 1
+      }
+    }
+  }
+
+  const sourceCut = opening.cut
+  let cut: JsonObject | null = null
+  if (isRecord(sourceCut) && isRecord(sourceCut.document)) {
+    const document = sourceCut.document
+    cut = {
+      reference: sourceCut.reference,
+      checkpoint_projection: {
+        schema_version: document.schema_version,
+        kind: document.kind,
+        checkpoint_id: document.checkpoint_id,
+        mission_root: document.mission_root,
+        strategy_root: document.strategy_root,
+        transitive_owner_refs: document.transitive_owner_refs,
+        causal_pointers: document.causal_pointers,
+        unresolved_pointers: document.unresolved_pointers,
+        predecessor_checkpoint: document.predecessor_checkpoint,
+        authoring_epoch_id: document.authoring_epoch_id,
+        project_commit: document.project_commit,
+      },
+    }
+  }
+
+  return {
+    cut,
+    owner_deltas: opening.owner_deltas,
+    open_candidate_a1: opening.open_candidate_a1,
+    hooks: opening.hooks,
+    opportunity_portfolio: opening.opportunity_portfolio,
+    raw_capture_index: {
+      capture_count: rawCaptures.length,
+      artifact_count: artifactCount,
+      capture_kind_counts: sortedCounts(captureKindCounts),
+      late_classification_counts: sortedCounts(lateClassificationCounts),
+      pending_at_cut_artifact_count: pendingAtCutArtifactCount,
+      pending_current_artifact_count: pendingCurrentArtifactCount,
+    },
+    post_cut_transitions: opening.post_cut_transitions,
+  }
 }
 
 function uniqueOwnerDelta(reconstruction: JsonObject, kind: 'mission' | 'strategy'): JsonObject {
@@ -1875,6 +2010,25 @@ export class MissionHost {
         rootThreadId,
         executiveEpochId,
       }, operationSignal(this.operatorSignal, context))
+      if (result.status !== 'completed') {
+        if (!['rejected', 'unavailable'].includes(String(result.status))) {
+          throw new Error('Mission owner returned an unsupported semantic result status')
+        }
+        const rejected = new MissionBridgeError(
+          `RH Mission owner ${String(result.status)} semantic operation ${modelCall.operation}`,
+          0,
+          [result.error],
+        )
+        return this.projectDynamicToolResult(
+          active,
+          dynamicToolFailurePayload(
+            rejected,
+            modelCall.operation,
+            this.config.missionModelProjection.operationGuides,
+          ),
+          false,
+        )
+      }
       const checkpointed = checkpointFromCall(semanticRequest, result, active)
       if (checkpointed) {
         active.phase = 'checkpointed'
@@ -2207,8 +2361,10 @@ export class MissionHost {
         type: 'function' as const,
         name: FORMAL_ATTEMPT_TOOL_NAME,
         description: (
-          'Explicitly execute the exact currently selected Strategy formal request. '
-          + 'This is an operational invocation, not a Mission semantic operation.'
+          'Effectful operational invocation, not a discovery call or Mission semantic operation. '
+          + 'Use only when current Strategy contains a selected formal_request; copy its exact '
+          + 'selected_bet_sha256 from owner state. Use correction_basis=null for the first Attempt '
+          + 'and nonempty text only for an explicitly corrected retry.'
         ),
         inputSchema: {
           type: 'object',
@@ -2216,12 +2372,14 @@ export class MissionHost {
             selected_bet_sha256: {
               type: 'string',
               pattern: '^[0-9a-f]{64}$',
+              description: 'Exact selected-bet digest copied from the current Strategy owner state.',
             },
             correction_basis: {
               anyOf: [
                 { type: 'string', minLength: 1 },
                 { type: 'null' },
               ],
+              description: 'Null for the first Attempt; otherwise the exact correction that warrants a retry.',
             },
           },
           required: ['selected_bet_sha256', 'correction_basis'],
@@ -2231,12 +2389,23 @@ export class MissionHost {
       {
         type: 'function' as const,
         name: MISSION_PAGE_TOOL_NAME,
-        description: 'Continue reading a large RH Mission JSON result from Host-private transport storage.',
+        description: (
+          'Read-only continuation for a large RH Mission result. Call only when a prior tool result '
+          + 'returns transport=host_private_json_pages; copy its handle and exact next_offset until complete.'
+        ),
         inputSchema: {
           type: 'object',
           properties: {
-            handle: { type: 'string', minLength: 1 },
-            offset: { type: 'integer', minimum: 0 },
+            handle: {
+              type: 'string',
+              minLength: 1,
+              description: 'Opaque handle copied exactly from the prior paged tool result.',
+            },
+            offset: {
+              type: 'integer',
+              minimum: 0,
+              description: 'Exact next_offset copied from the prior page; use 0 only for its first page.',
+            },
           },
           required: ['handle', 'offset'],
           additionalProperties: false,
@@ -2246,6 +2415,7 @@ export class MissionHost {
     const resumedFromPause = missionContinuationFromReconstruction(reconstruction) === 'pause'
     const predecessor = epochFromReconstruction(reconstruction)
     const opening = recoveryOpening(reconstruction)
+    const strategicOpening = strategicRecoveryOpening(reconstruction)
     const retainedPredecessorOutputs = predecessor?.state === 'failed_before_checkpoint'
       ? (opening.raw_captures as unknown[]).filter((item) =>
           isRecord(item) &&
@@ -2257,7 +2427,7 @@ export class MissionHost {
       'Begin undecided from the purpose-shaped recovery opening below rather than inheriting an earlier epoch conclusion.',
       ...(retainedPredecessorOutputs.length > 0
         ? [
-            `Recovery-first task: the exact failed predecessor epoch retained ${retainedPredecessorOutputs.length} output capture${retainedPredecessorOutputs.length === 1 ? '' : 's'}. Before commissioning mathematically new work, retrieve and synthesize those retained outputs, reconcile exact conflicts, preserve supported claims and scoped failures through ordinary owner operations, record truthful Strategy, checkpoint, and pause. Do not repeat a computation or source lookup whose result is already retained. Delegate only for an exact conflict or missing link required to finish this synthesis. As part of this genuine recovery epoch, use one relevant public-source lookup and one useful deterministic shell computation to test an exact retained point and the changed execution boundary; do not turn them into synthetic qualification or repeat already-retained work.`,
+            `Recovery-first task: the exact failed predecessor epoch ${predecessor!.executiveEpochId} retained ${retainedPredecessorOutputs.length} output capture${retainedPredecessorOutputs.length === 1 ? '' : 's'}. Before commissioning mathematically new work, retrieve and synthesize those retained outputs, reconcile exact conflicts, preserve supported claims and scoped failures through ordinary owner operations, record truthful Strategy, checkpoint, and pause. Start with targeted usage for retrieve, then search using that exact predecessor epoch id (or an exact returned child thread id), inspect the returned capture descriptor, and read only the required capture-artifact:<capture_id>#<ordinal> body. Do not repeat a computation or source lookup whose result is already retained. Delegate only for an exact conflict or missing link required to finish this synthesis. As part of this genuine recovery epoch, use one relevant public-source lookup and one useful deterministic shell computation to test an exact retained point and the changed execution boundary; do not turn them into synthetic qualification or repeat already-retained work.`,
           ]
         : []),
       ...(resumedFromPause
@@ -2267,8 +2437,8 @@ export class MissionHost {
         : []),
       'Use orient and lossless retrieve routes for any exact owner material needed beyond this compact opening.',
       'Exercise independent mathematical judgment through ordinary research, Strategy, and Continuation Checkpoint semantics.',
-      `Current owner recovery opening:\n${JSON.stringify({
-        recovery_opening: opening,
+      `Current strategic recovery opening:\n${JSON.stringify({
+        strategic_recovery_opening: strategicOpening,
       })}`,
     ]
     return {
@@ -2288,6 +2458,7 @@ export class MissionHost {
         'Interpret material you rely on before using it in Strategy. Group independently correctable mathematical meaning: one Evidence meaning may cover several captured worker outputs, and pending means captured but not yet selected for meaning rather than bureaucratic debt. Unrelied output may remain pending without an annotation. For consequential source, computation, or other root tool material, use interpret_material with adopted_root_material so the exact selected text enters the existing Raw Capture and Evidence path; do not archive routine tool traffic.',
         'If you or any descendant produces a purported complete proof or disproof of RH, preserve the exact claim immediately with record_candidate as an unverified, proof-neutral Candidate. Pause broad exploration, make that exact Candidate a causal input to Strategy, checkpoint, and surface it for independent reconstruction and adversarial falsification; neither model confidence nor this escalation establishes RH.',
         'When Context, Evidence, or another owner actually changes Strategy, cite its exact reference in causal_inputs, context_treatment, and owner_refs as applicable. Do not populate references merely for completeness.',
+        'For synthesize, inspect both records and indexed rejections. Accepted records are already committed and survive a rejected sibling; never repeat the whole call. Submit only a corrected rejected consequence when its revised mathematical judgment remains warranted.',
         'Use rh_mission as the only Mission semantic console. Its usage command is the zero-effect discovery route; every other operation executes immediately. Use targeted usage rather than guessing an operation input. Call orient or retrieve only when you intend that read, and retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
         'Treat the current Strategy selected bets, discriminators, and reconsideration conditions as active research direction. Execute, challenge, or truthfully revise that direction based on the work; do not treat it as passive history.',
         'A collaboration wait timeout is only a polling wakeup. Elapsed time, currently unfinished work, provider-usage telemetry, worker count, or a desire to finish the epoch is not evidence that an investigation cannot be completed and is not a Strategy reconsideration fact. Continue waiting or do other useful work; redirect or truncate in-flight research only when a concrete mathematical or Strategy reason changes its value. Explicit operator stop, provider-usage suspension, and fatal boundary failure are external lifecycle facts, not mathematical Strategy evidence.',

@@ -352,6 +352,11 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     }
   }
 
+  setRecoveryPendingCaptureLocators(locators: JsonObject[]): void {
+    assert.ok(isRecordForTest(this.recoveryCut) && isRecordForTest(this.recoveryCut.document))
+    this.recoveryCut.document.pending_capture_locators = structuredClone(locators)
+  }
+
   seedFailure(
     threadId: string | null,
     reason: string,
@@ -544,6 +549,67 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   ): Promise<JsonObject> {
     if (
       isRecordForTest(request) &&
+      request.operation === 'record_context' &&
+      isRecordForTest(request.input) &&
+      request.input.context_id === 'context:semantic-rejection'
+    ) {
+      return {
+        schema_version: 'mathematical_research.mission_semantic_result.v1',
+        operation: 'record_context',
+        status: 'rejected',
+        result: null,
+        error: {
+          code: 'mission_operation_request_invalid',
+          message: '$.input.context_id: must use context:<identity> without @revision',
+          location: '$.input.context_id',
+          property: 'request_shape',
+          failure_scope: 'call',
+          correction: 'revise_request',
+        },
+      }
+    }
+    if (
+      isRecordForTest(request) &&
+      request.operation === 'record_context' &&
+      isRecordForTest(request.input) &&
+      request.input.context_id === 'context:state-conflict'
+    ) {
+      return {
+        schema_version: 'mathematical_research.mission_semantic_result.v1',
+        operation: 'record_context',
+        status: 'rejected',
+        result: null,
+        error: {
+          code: 'mission_operation_state_conflict',
+          message: 'The selected current owner head changed.',
+          property: 'current_owner_state',
+          failure_scope: 'call',
+          correction: 'refresh_then_rejudge_if_semantics_changed',
+        },
+      }
+    }
+    if (
+      isRecordForTest(request) &&
+      request.operation === 'record_context' &&
+      isRecordForTest(request.input) &&
+      request.input.context_id === 'context:owner-unavailable'
+    ) {
+      return {
+        schema_version: 'mathematical_research.mission_semantic_result.v1',
+        operation: 'record_context',
+        status: 'unavailable',
+        result: null,
+        error: {
+          code: 'mission_operation_unavailable',
+          message: 'The direct owner interface is unavailable.',
+          property: 'interface_availability',
+          failure_scope: 'operation',
+          correction: 'repair_owner_interface',
+        },
+      }
+    }
+    if (
+      isRecordForTest(request) &&
       request.operation === 'record_candidate' &&
       isRecordForTest(request.input) &&
       isRecordForTest(request.input.standing) &&
@@ -556,6 +622,35 @@ class FakeOwnerBridge implements MissionOwnerBridge {
           location: '$.input.standing.basis',
         },
       ])
+    }
+    if (
+      isRecordForTest(request) &&
+      request.operation === 'synthesize' &&
+      isRecordForTest(request.input) &&
+      request.input.relation_question === 'Exercise one accepted and one rejected consequence.'
+    ) {
+      return {
+        schema_version: 'mathematical_research.mission_semantic_result.v1',
+        operation: 'synthesize',
+        status: 'completed',
+        result: {
+          records: [
+            {
+              record_id: 'evidence:accepted-local-consequence',
+              revision: 1,
+              semantic_summary: 'The first consequence was accepted.',
+            },
+          ],
+          rejections: [
+            {
+              consequence_index: 1,
+              message: '$.input.consequences[1].candidate.candidate_id: wrong owner kind',
+            },
+          ],
+          semantic_summary: 'One consequence committed and one remained rejected.',
+        },
+        error: null,
+      }
     }
     assertSemanticRequestForTest(request)
     if (signal) {
@@ -1116,6 +1211,132 @@ class ScriptedBoundary {
       })
       assert.equal(isRecordForTest((payload.correction as JsonObject).input_schema), true)
       assert.equal(Array.isArray((payload.correction as JsonObject).examples), true)
+      const semanticRejected = await this.callbacks.onDynamicToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'record_context',
+            input: {
+              context_id: 'context:semantic-rejection',
+              subject: 'One exact tool-handshake regression.',
+              question: 'Does a semantic rejection teach the exact correction?',
+              material: [{ id: 'evidence:current', why: 'It is the current exact ground.' }],
+            },
+          },
+          'semantic-rejection',
+        ),
+        { signal: this.operationController.signal },
+      )
+      assert.equal(semanticRejected.success, false)
+      const semanticPayload = JSON.parse(
+        semanticRejected.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      const semanticCorrection = semanticPayload.correction as JsonObject
+      assert.deepEqual(semanticCorrection.usage_call, {
+        operation: 'usage',
+        input: { for_operation: 'record_context' },
+      })
+      assert.equal(isRecordForTest(semanticCorrection.input_schema), true)
+      assert.equal(Array.isArray(semanticCorrection.examples), true)
+      const semanticOwnerErrors = (semanticPayload.error as JsonObject).owner_errors
+      assert.ok(Array.isArray(semanticOwnerErrors) && isRecordForTest(semanticOwnerErrors[0]))
+      assert.match(String(semanticOwnerErrors[0].message), /^\$\.input\.context_id:/)
+      assert.equal(semanticCorrection.location, '$.input.context_id')
+      assert.deepEqual(semanticCorrection.owner_directive, {
+        code: 'mission_operation_request_invalid',
+        property: 'request_shape',
+        failure_scope: 'call',
+        correction: 'revise_request',
+      })
+      assert.match(String(semanticCorrection.instruction), /correct the exact rejected field/i)
+      const stateConflict = await this.callbacks.onDynamicToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'record_context',
+            input: {
+              context_id: 'context:state-conflict',
+              subject: 'One stale owner judgment.',
+              question: 'Does the current owner still support it?',
+              material: [{ id: 'evidence:current', why: 'It was the prior current ground.' }],
+            },
+          },
+          'state-conflict',
+        ),
+        { signal: this.operationController.signal },
+      )
+      assert.equal(stateConflict.success, false)
+      const statePayload = JSON.parse(
+        stateConflict.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      const stateCorrection = statePayload.correction as JsonObject
+      assert.equal(
+        (stateCorrection.owner_directive as JsonObject).correction,
+        'refresh_then_rejudge_if_semantics_changed',
+      )
+      assert.match(String(stateCorrection.instruction), /Run orient.*rejudge/i)
+      assert.equal(Object.hasOwn(stateCorrection, 'usage_call'), false)
+      assert.equal(Object.hasOwn(stateCorrection, 'input_schema'), false)
+      assert.equal(Object.hasOwn(stateCorrection, 'examples'), false)
+      const unavailable = await this.callbacks.onDynamicToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'record_context',
+            input: {
+              context_id: 'context:owner-unavailable',
+              subject: 'One preserved judgment.',
+              question: 'Can it be written now?',
+              material: [{ id: 'evidence:current', why: 'It is exact preserved ground.' }],
+            },
+          },
+          'owner-unavailable',
+        ),
+        { signal: this.operationController.signal },
+      )
+      assert.equal(unavailable.success, false)
+      const unavailablePayload = JSON.parse(
+        unavailable.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      const unavailableCorrection = unavailablePayload.correction as JsonObject
+      assert.equal(
+        (unavailableCorrection.owner_directive as JsonObject).correction,
+        'repair_owner_interface',
+      )
+      assert.match(String(unavailableCorrection.instruction), /Do not retry.*unavailable/i)
+      assert.equal(Object.hasOwn(unavailableCorrection, 'usage_call'), false)
+      assert.equal(Object.hasOwn(unavailableCorrection, 'input_schema'), false)
+      assert.equal(Object.hasOwn(unavailableCorrection, 'examples'), false)
+      const partialSynthesis = await this.callbacks.onDynamicToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'synthesize',
+            input: {
+              relation_question: 'Exercise one accepted and one rejected consequence.',
+              inputs: [
+                { id: 'evidence:first', role: 'premise' },
+                { id: 'candidate:second', role: 'comparison' },
+              ],
+              compatibility_analysis: 'The fixture exercises local consequence handling.',
+              derivation_or_incompatibility: 'Only the first fixture consequence survives.',
+              scope: 'The exact fixture only.',
+              strength: 'heuristic',
+              edge_survival: 'The accepted local consequence survives.',
+            },
+          },
+          'partial-synthesis',
+        ),
+        { signal: this.operationController.signal },
+      )
+      assert.equal(partialSynthesis.success, true)
+      const partialPayload = JSON.parse(
+        partialSynthesis.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      assert.equal(partialPayload.status, 'completed')
+      const partialResult = partialPayload.result as JsonObject
+      assert.equal((partialResult.records as unknown[]).length, 1)
+      assert.equal((partialResult.rejections as unknown[]).length, 1)
       await this.recordContinuation('closeout', 'strategy')
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
@@ -1871,6 +2092,30 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(missionTool.description, /other nine operations execute immediately/)
     assert.match(missionTool.description, /current Strategy is active direction/)
     assert.match(missionTool.description, /checkpoint is a terminal owner handoff/i)
+    const supportTools = successorRequest.dynamicTools as Array<{
+      name: string
+      description: string
+      inputSchema: JsonObject
+    }>
+    const formalTool = supportTools.find(({ name }) => name === 'rh_formal_attempt')
+    const pageTool = supportTools.find(({ name }) => name === 'rh_mission_page')
+    assert.ok(formalTool)
+    assert.ok(pageTool)
+    assert.match(formalTool.description, /Effectful operational invocation/i)
+    assert.match(formalTool.description, /copy its exact selected_bet_sha256/i)
+    assert.match(pageTool.description, /Read-only continuation/i)
+    assert.match(pageTool.description, /copy its handle and exact next_offset/i)
+    assert.match(
+      String(
+        ((formalTool.inputSchema.properties as JsonObject).selected_bet_sha256 as JsonObject)
+          .description,
+      ),
+      /current Strategy owner state/i,
+    )
+    assert.match(
+      String(((pageTool.inputSchema.properties as JsonObject).offset as JsonObject).description),
+      /exact next_offset/i,
+    )
     const missionInputSchema = (missionTool as unknown as { inputSchema: JsonObject }).inputSchema
     assert.equal('oneOf' in missionInputSchema, false)
     assert.deepEqual(
@@ -1881,7 +2126,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     const successorInstructions = String(successorRequest.developerInstructions)
     assert.match(successorInstructions, /Begin undecided/i)
     assert.doesNotMatch(successorInstructions, /Recovery-first task/)
-    const openingMarker = 'Current owner recovery opening:\n'
+    const openingMarker = 'Current strategic recovery opening:\n'
     const openingOffset = successorInstructions.indexOf(openingMarker)
     assert.notEqual(openingOffset, -1)
     const waitGuardOffset = successorInstructions.search(
@@ -1891,18 +2136,48 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     const injected = JSON.parse(
       successorInstructions.slice(openingOffset + openingMarker.length),
     ) as Record<string, unknown>
-    assert.deepEqual(Object.keys(injected), ['recovery_opening'])
-    assert.ok(isRecordForTest(injected.recovery_opening))
-    assert.deepEqual(Object.keys(injected.recovery_opening).sort(), [
+    assert.deepEqual(Object.keys(injected), ['strategic_recovery_opening'])
+    assert.ok(isRecordForTest(injected.strategic_recovery_opening))
+    assert.deepEqual(Object.keys(injected.strategic_recovery_opening).sort(), [
       'cut',
       'hooks',
       'open_candidate_a1',
       'opportunity_portfolio',
       'owner_deltas',
       'post_cut_transitions',
-      'raw_captures',
+      'raw_capture_index',
     ])
-    const ownerDeltas = injected.recovery_opening.owner_deltas
+    const strategicOpening = injected.strategic_recovery_opening
+    assert.ok(isRecordForTest(strategicOpening.cut))
+    assert.deepEqual(Object.keys(strategicOpening.cut).sort(), [
+      'checkpoint_projection',
+      'reference',
+    ])
+    assert.ok(isRecordForTest(strategicOpening.cut.checkpoint_projection))
+    assert.deepEqual(Object.keys(strategicOpening.cut.checkpoint_projection).sort(), [
+      'authoring_epoch_id',
+      'causal_pointers',
+      'checkpoint_id',
+      'kind',
+      'mission_root',
+      'predecessor_checkpoint',
+      'project_commit',
+      'schema_version',
+      'strategy_root',
+      'transitive_owner_refs',
+      'unresolved_pointers',
+    ])
+    assert.equal('pending_capture_locators' in strategicOpening.cut.checkpoint_projection, false)
+    assert.ok(isRecordForTest(strategicOpening.raw_capture_index))
+    assert.deepEqual(Object.keys(strategicOpening.raw_capture_index).sort(), [
+      'artifact_count',
+      'capture_count',
+      'capture_kind_counts',
+      'late_classification_counts',
+      'pending_at_cut_artifact_count',
+      'pending_current_artifact_count',
+    ])
+    const ownerDeltas = strategicOpening.owner_deltas
     assert.ok(Array.isArray(ownerDeltas))
     assert.equal(
       ownerDeltas.every((delta) => isRecordForTest(delta) && !('document' in delta)),
@@ -1919,7 +2194,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(injectedJson, /cannot be completed/)
     assert.doesNotMatch(
       injectedJson,
-      /owner_panorama|current_mission|current_strategy|latest_checkpoint|latest_executive_epoch|canonical_effect|"events"|receipt|score|quota|transcript|readable_content/i,
+      /owner_panorama|current_mission|current_strategy|latest_checkpoint|latest_executive_epoch|canonical_effect|"events"|receipt|score|quota|transcript|readable_content|pending_capture_locators|raw_captures/i,
     )
     assert.doesNotMatch(
       successorInstructions,
@@ -1928,6 +2203,79 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
   } finally {
     await cleanup(harness)
   }
+})
+
+test('strategic recovery opening aggregates large capture inventories without copying descriptors', async () => {
+  async function projectedOpening(captureCount: number): Promise<JsonObject> {
+    const harness = await createHarness([{ kind: 'semantic_stop' }])
+    harness.bridge.seedCheckpoint('thread.previous', 'pause', 'epoch.previous')
+    harness.bridge.recoveryRawCaptures = Array.from({ length: captureCount }, (_, index) => ({
+      capture_id: `capture.bulk.${index}`,
+      capture_kind: 'output',
+      executive_epoch_id: 'epoch.previous',
+      observation_id: `output.thread.${index}`,
+      assignment_id: `assignment.thread.${index}`,
+      project_commit: 1,
+      retrieval_handle: `capture:capture.bulk.${index}`,
+      late_classification: 'at_or_before_terminal',
+      artifacts: [{
+        ordinal: 0,
+        role: 'returned_output',
+        logical_name: `output-${index}.txt`,
+        blob_sha256: 'f'.repeat(64),
+        retrieval_handle: `capture-artifact:capture.bulk.${index}#0`,
+        pending_at_cut: true,
+        pending_current: true,
+      }],
+    }))
+    harness.bridge.setRecoveryPendingCaptureLocators(
+      Array.from({ length: captureCount }, (_, index) => ({
+        capture_id: `capture.bulk.${index}`,
+        artifact_ordinal: 0,
+      })),
+    )
+    try {
+      await createHost(harness).run()
+      const instructions = String(harness.boundaryFactory.requests[0]!.developerInstructions)
+      const marker = 'Current strategic recovery opening:\n'
+      const offset = instructions.indexOf(marker)
+      assert.notEqual(offset, -1)
+      const injected = JSON.parse(instructions.slice(offset + marker.length)) as JsonObject
+      assert.ok(isRecordForTest(injected.strategic_recovery_opening))
+      return injected.strategic_recovery_opening
+    } finally {
+      await cleanup(harness)
+    }
+  }
+
+  const one = await projectedOpening(1)
+  const many = await projectedOpening(200)
+  for (const [opening, expected] of [[one, 1], [many, 200]] as const) {
+    assert.ok(isRecordForTest(opening.raw_capture_index))
+    assert.deepEqual(opening.raw_capture_index, {
+      capture_count: expected,
+      artifact_count: expected,
+      capture_kind_counts: { output: expected },
+      late_classification_counts: { at_or_before_terminal: expected },
+      pending_at_cut_artifact_count: expected,
+      pending_current_artifact_count: expected,
+    })
+    const serialized = JSON.stringify(opening)
+    assert.doesNotMatch(serialized, /capture\.bulk\.|capture-artifact:|"raw_captures"|pending_capture_locators/)
+    assert.doesNotMatch(serialized, new RegExp('f'.repeat(64)))
+  }
+  const normalizeIndex = (opening: JsonObject): JsonObject => ({
+    ...opening,
+    raw_capture_index: {
+      capture_count: 0,
+      artifact_count: 0,
+      capture_kind_counts: { output: 0 },
+      late_classification_counts: { at_or_before_terminal: 0 },
+      pending_at_cut_artifact_count: 0,
+      pending_current_artifact_count: 0,
+    },
+  })
+  assert.deepEqual(normalizeIndex(many), normalizeIndex(one))
 })
 
 test('owner validation rejection keeps its exact location and targeted model correction', async () => {
@@ -2301,7 +2649,10 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
     )
     const instructions = String(harness.boundaryFactory.requests[0]!.developerInstructions)
     assert.match(instructions, /Recovery-first task/)
+    assert.match(instructions, /exact failed predecessor epoch epoch\.owner-terminal/)
     assert.match(instructions, /retained 1 output capture/)
+    assert.match(instructions, /search using that exact predecessor epoch id/)
+    assert.match(instructions, /capture-artifact:<capture_id>#<ordinal>/)
     assert.match(instructions, /Do not repeat a computation or source lookup/)
     assert.match(instructions, /Delegate only for an exact conflict or missing link/)
     assert.match(instructions, /record truthful Strategy, checkpoint, and pause/)

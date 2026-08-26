@@ -141,6 +141,265 @@ class MissionOperationContractTests(unittest.TestCase):
             mission_operation(RECORD_STRATEGY)["purpose"],
         )
 
+    def test_record_context_teaches_and_enforces_current_owner_id_grammar(self) -> None:
+        guide = deep_thaw(project_model_usage(for_operation=RECORD_CONTEXT))
+        properties = guide["input_schema"]["properties"]
+        self.assertEqual(
+            properties["context_id"]["examples"],
+            ["context:shared-research-question"],
+        )
+        self.assertIn("context:<identity>", properties["context_id"]["description"])
+        for selector in (
+            properties["material"]["items"]["properties"]["id"],
+            properties["dependencies"]["items"]["properties"]["id"],
+        ):
+            self.assertIn("copied from orient", selector["description"])
+            self.assertIn("id@revision", selector["description"])
+            self.assertIn("evidence:current-obstruction", selector["examples"])
+
+        valid_input = {
+            "context_id": "context:shared-research-question",
+            "subject": "One shared reconstruction question.",
+            "question": "Which exact obstruction survives?",
+            "material": [
+                {
+                    "id": "evidence:current-obstruction",
+                    "why": "It is the current direct-owner ground.",
+                }
+            ],
+            "dependencies": [
+                {
+                    "id": "strategy:mission-wide",
+                    "change_that_matters": "A new obstruction replaces the current one.",
+                    "dependent_judgment": "Reconsider the shared question.",
+                }
+            ],
+        }
+        valid = _request(RECORD_CONTEXT, valid_input)
+        self.assertEqual(deep_thaw(validate_semantic_request(valid)), valid)
+
+        invalid_cases = (
+            (
+                "bare context id",
+                {**valid_input, "context_id": "shared-research-question"},
+                "$.input.context_id",
+            ),
+            (
+                "trailing newline context id",
+                {
+                    **valid_input,
+                    "context_id": "context:shared-research-question\n",
+                },
+                "$.input.context_id",
+            ),
+            (
+                "bare material id",
+                {
+                    **valid_input,
+                    "material": [{"id": "current-obstruction", "why": "Invalid."}],
+                },
+                "$.input.material[0].id",
+            ),
+            (
+                "revision material handle",
+                {
+                    **valid_input,
+                    "material": [
+                        {"id": "evidence:current-obstruction@1", "why": "Invalid."}
+                    ],
+                },
+                "$.input.material[0].id",
+            ),
+            (
+                "bare dependency id",
+                {
+                    **valid_input,
+                    "dependencies": [
+                        {
+                            "id": "mission-wide",
+                            "change_that_matters": "Invalid.",
+                            "dependent_judgment": "Invalid.",
+                        }
+                    ],
+                },
+                "$.input.dependencies[0].id",
+            ),
+            (
+                "revision dependency handle",
+                {
+                    **valid_input,
+                    "dependencies": [
+                        {
+                            "id": "strategy:mission-wide@1",
+                            "change_that_matters": "Invalid.",
+                            "dependent_judgment": "Invalid.",
+                        }
+                    ],
+                },
+                "$.input.dependencies[0].id",
+            ),
+            (
+                "non-owner material kind",
+                {
+                    **valid_input,
+                    "material": [
+                        {"id": "capture:raw-capture:example", "why": "Invalid."}
+                    ],
+                },
+                "$.input.material[0].id",
+            ),
+        )
+        for label, invalid_input, expected_location in invalid_cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MissionOperationContractError) as caught:
+                    validate_semantic_request(_request(RECORD_CONTEXT, invalid_input))
+                self.assertEqual(
+                    caught.exception.code,
+                    "mission_operation_request_invalid",
+                )
+                self.assertEqual(caught.exception.location, expected_location)
+
+    def test_retrieve_read_rejects_trailing_newlines_in_exact_handles(self) -> None:
+        exact_handles = (
+            "evidence:current-obstruction@1",
+            "capture:raw-capture:" + ("a" * 48),
+            "capture-artifact:raw-capture:" + ("a" * 48) + "#0",
+        )
+        for handle in exact_handles:
+            with self.subTest(handle=handle):
+                request = _request(
+                    RETRIEVE,
+                    {
+                        "mode": "read",
+                        "purpose": "Read one exact retained item.",
+                        "ids": [handle + "\n"],
+                    },
+                )
+                with self.assertRaises(MissionOperationContractError) as caught:
+                    validate_semantic_request(request)
+                self.assertEqual(
+                    caught.exception.code,
+                    "mission_operation_request_invalid",
+                )
+                self.assertEqual(caught.exception.location, "$.input.ids[0]")
+
+    def test_semantic_error_location_is_optional_but_exact_when_present(self) -> None:
+        rejected = {
+            "schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": RECORD_CONTEXT,
+            "status": "rejected",
+            "result": None,
+            "error": {
+                "code": "mission_operation_request_invalid",
+                "message": "$.input.context_id: must match the published grammar",
+                "location": "$.input.context_id",
+                "property": "request_shape",
+                "failure_scope": "call",
+                "correction": "revise_request",
+            },
+        }
+        self.assertEqual(
+            deep_thaw(validate_semantic_result(RECORD_CONTEXT, rejected)),
+            rejected,
+        )
+        legacy = json.loads(json.dumps(rejected))
+        del legacy["error"]["location"]
+        self.assertEqual(
+            deep_thaw(validate_semantic_result(RECORD_CONTEXT, legacy)),
+            legacy,
+        )
+        empty = json.loads(json.dumps(rejected))
+        empty["error"]["location"] = ""
+        with self.assertRaises(MissionOperationContractError):
+            validate_semantic_result(RECORD_CONTEXT, empty)
+
+    def test_every_model_facing_owner_and_capture_id_family_publishes_grammar(self) -> None:
+        def operation_input(operation: str) -> dict[str, object]:
+            return deep_thaw(project_model_usage(for_operation=operation))["input_schema"]
+
+        retrieve = operation_input(RETRIEVE)
+        context = operation_input(RECORD_CONTEXT)
+        interpretation = operation_input(INTERPRET_MATERIAL)
+        candidate = operation_input(RECORD_CANDIDATE)
+        branch = operation_input(RECORD_BRANCH)
+        synthesis = operation_input(SYNTHESIZE)
+        strategy = operation_input(RECORD_STRATEGY)
+        published_id_schemas = {
+            "retrieve.ids": retrieve["oneOf"][1]["properties"]["ids"]["items"],
+            "context.context_id": context["properties"]["context_id"],
+            "context.material.id": context["properties"]["material"]["items"]["properties"]["id"],
+            "context.dependencies.id": context["properties"]["dependencies"]["items"]["properties"]["id"],
+            "interpret.evidence_id": interpretation["oneOf"][0]["properties"]["evidence_id"],
+            "interpret.capture_id": interpretation["oneOf"][0]["properties"]["capture_scopes"]["items"]["oneOf"][0]["properties"]["captured_material_id"],
+            "interpret.annotation_id": interpretation["oneOf"][1]["properties"]["annotation_id"],
+            "candidate.candidate_id": candidate["properties"]["candidate_id"],
+            "candidate.predecessor.id": candidate["properties"]["predecessor"]["properties"]["id"],
+            "candidate.supporting_refs.id": candidate["properties"]["supporting_refs"]["items"]["properties"]["id"],
+            "branch.branch_id": branch["properties"]["branch_id"],
+            "branch.genealogy.id": branch["properties"]["genealogy"]["items"]["properties"]["branch"]["properties"]["id"],
+            "branch.owner_refs.id": branch["properties"]["owner_refs"]["items"]["properties"]["id"],
+            "synthesis.inputs.id": synthesis["properties"]["inputs"]["items"]["properties"]["id"],
+            "synthesis.dependencies.id": synthesis["properties"]["dependencies"]["items"]["properties"]["id"],
+            "strategy.causal_input.id": strategy["properties"]["causal_inputs"]["items"]["properties"]["source"]["properties"]["id"],
+            "strategy.attention_branch.id": strategy["properties"]["attention_actions"]["items"]["properties"]["branch"]["properties"]["id"],
+            "strategy.context.id": strategy["properties"]["context_treatment"]["items"]["properties"]["context"]["properties"]["id"],
+            "strategy.owner_refs.id": strategy["properties"]["owner_refs"]["items"]["properties"]["id"],
+        }
+        for location, schema in published_id_schemas.items():
+            with self.subTest(location=location):
+                self.assertEqual(schema["type"], "string")
+                self.assertTrue(schema["pattern"])
+                self.assertTrue(schema["description"])
+                self.assertTrue(schema["examples"])
+
+        local_consequence_ids = {
+            "synthesis.evidence_id": synthesis["properties"]["consequences"]["items"]["oneOf"][0]["properties"]["evidence_id"],
+            "synthesis.candidate_id": synthesis["properties"]["consequences"]["items"]["oneOf"][1]["properties"]["candidate"]["properties"]["candidate_id"],
+        }
+        for location, schema in local_consequence_ids.items():
+            with self.subTest(location=location):
+                self.assertEqual(schema["type"], "string")
+                self.assertNotIn("pattern", schema)
+                self.assertTrue(schema["description"])
+                self.assertTrue(schema["examples"])
+
+        search_query = retrieve["oneOf"][0]["properties"]["query"]
+        self.assertIn("Free nonempty substring", search_query["description"])
+        self.assertIn(
+            "feedface-e926-74fb-810c-7383ab69412c",
+            search_query["examples"],
+        )
+        self.assertEqual(
+            set(strategy["properties"]["owner_refs"]["items"]["required"]),
+            {"id"},
+        )
+        self.assertEqual(
+            set(strategy["properties"]["owner_refs"]["items"]["properties"]),
+            {"id", "revision"},
+        )
+        self.assertEqual(
+            set(synthesis["properties"]["inputs"]["items"]["required"]),
+            {"id", "role"},
+        )
+
+        interpretation_examples = deep_thaw(
+            project_model_usage(for_operation=INTERPRET_MATERIAL)
+        )["examples"]
+        existing_capture = interpretation_examples[0]["call"]["input"]["capture_scopes"][0]
+        annotation = interpretation_examples[2]["call"]["input"]
+        self.assertEqual(
+            existing_capture["captured_material_id"],
+            "capture:raw-capture:" + ("a" * 48),
+        )
+        self.assertEqual(
+            annotation["annotation_id"],
+            "capture-annotation:no-current-delta",
+        )
+        self.assertEqual(
+            annotation["captured_material_id"],
+            "capture:raw-capture:" + ("a" * 48),
+        )
+
     def test_record_strategy_projection_carries_executive_semantics_only(self) -> None:
         branch = deep_thaw(semantic_request_schema(RECORD_STRATEGY))
         strategy = branch["properties"]["input"]
@@ -207,10 +466,7 @@ class MissionOperationContractTests(unittest.TestCase):
                     "discriminator": "find one exact sign-changing input",
                     "formal_request": {
                         "purpose": "targeted_falsification",
-                        "context": {
-                            "id": "context:normalized-local-kernel",
-                            "role": "formal_attempt_context",
-                        },
+                        "context": {"id": "context:normalized-local-kernel"},
                     },
                 }
             ],
@@ -230,17 +486,11 @@ class MissionOperationContractTests(unittest.TestCase):
         for invalid_request in (
             {
                 "purpose": "open_ended_research",
-                "context": {
-                    "id": "context:normalized-local-kernel",
-                    "role": "formal_attempt_context",
-                },
+                "context": {"id": "context:normalized-local-kernel"},
             },
             {
                 "purpose": "targeted_verification",
-                "context": {
-                    "id": "context:normalized-local-kernel",
-                    "role": "formal_attempt_context",
-                },
+                "context": {"id": "context:normalized-local-kernel"},
                 "timeout": 60,
             },
         ):
@@ -335,6 +585,21 @@ class MissionOperationContractTests(unittest.TestCase):
         with self.assertRaises(MissionOperationContractError) as caught:
             validate_semantic_request(one_input)
         self.assertEqual(caught.exception.code, "mission_operation_request_invalid")
+
+        incomplete_evidence = json.loads(json.dumps(request))
+        incomplete_evidence["input"]["consequences"] = [
+            {"kind": "evidence", "evidence_id": "evidence:derived"}
+        ]
+        with self.assertRaises(MissionOperationContractError) as discriminated:
+            validate_semantic_request(incomplete_evidence)
+        self.assertEqual(
+            discriminated.exception.location,
+            "$.input.consequences[0]",
+        )
+        self.assertEqual(
+            discriminated.exception.message,
+            "missing required schema field: statement",
+        )
 
         result = {
             "schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
@@ -545,7 +810,7 @@ class MissionOperationContractTests(unittest.TestCase):
                 "evidence_id": "evidence:evidence.obstruction",
                 "capture_scopes": [
                     {
-                        "captured_material_id": "capture:capture.first",
+                        "captured_material_id": "capture:raw-capture:" + ("a" * 48),
                         "artifact_ordinal": 0,
                         "exact_scope": "the complete first artifact",
                         "coverage": "complete_artifact",
@@ -567,12 +832,40 @@ class MissionOperationContractTests(unittest.TestCase):
             },
         )
         self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+
+        invalid_evidence = json.loads(json.dumps(request))
+        invalid_evidence["input"]["evidence_id"] = "not-an-evidence-owner"
+        with self.assertRaises(MissionOperationContractError) as rejected_evidence:
+            validate_semantic_request(invalid_evidence)
+        self.assertEqual(
+            rejected_evidence.exception.location,
+            "$.input.evidence_id",
+        )
+
+        invalid_capture = json.loads(json.dumps(request))
+        invalid_capture["input"]["capture_scopes"][0]["captured_material_id"] = (
+            "capture:raw-capture:not-a-digest"
+        )
+        with self.assertRaises(MissionOperationContractError) as rejected_capture:
+            validate_semantic_request(invalid_capture)
+        self.assertEqual(
+            rejected_capture.exception.location,
+            "$.input.capture_scopes[0].captured_material_id",
+        )
+        newline_capture = json.loads(json.dumps(request))
+        newline_capture["input"]["capture_scopes"][0]["captured_material_id"] += "\n"
+        with self.assertRaises(MissionOperationContractError) as rejected_newline:
+            validate_semantic_request(newline_capture)
+        self.assertEqual(
+            rejected_newline.exception.location,
+            "$.input.capture_scopes[0].captured_material_id",
+        )
         annotation = _request(
             INTERPRET_MATERIAL,
             {
                 "judgment": "reviewed_no_current_semantic_delta",
                 "annotation_id": "capture-annotation:neutral-output",
-                "captured_material_id": "capture:capture.first",
+                "captured_material_id": "capture:raw-capture:" + ("a" * 48),
                 "artifact_ordinal": 0,
                 "exact_scope": "The complete first artifact.",
                 "coverage": "complete_artifact",
@@ -588,7 +881,7 @@ class MissionOperationContractTests(unittest.TestCase):
                 "evidence_id": "evidence:evidence.obstruction",
                 "capture_scopes": [
                     {
-                        "captured_material_id": "capture:capture.first",
+                        "captured_material_id": "capture:raw-capture:" + ("a" * 48),
                         "artifact_ordinal": 0,
                         "exact_scope": "the complete first artifact",
                         "coverage": "complete_artifact",

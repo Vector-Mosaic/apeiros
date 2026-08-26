@@ -663,6 +663,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(absent["error"]["code"], "executive_epoch_unavailable")
         self.assertEqual(absent["error"]["property"], "executive_authority")
         self.assertEqual(absent["error"]["failure_scope"], "goal")
+        self.assertNotIn("location", absent["error"])
         self.assertEqual(before_absent, dict(self.store.read_metadata()))
 
         epoch_id = self._authorize()
@@ -674,7 +675,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "evidence_id": "evidence:evidence.must-not-write",
                 "capture_scopes": [
                     {
-                        "captured_material_id": "capture:capture.must-not-write",
+                        "captured_material_id": "capture:raw-capture:" + ("a" * 48),
                         "artifact_ordinal": 0,
                         "exact_scope": "The complete artifact.",
                         "coverage": "complete_artifact",
@@ -695,10 +696,44 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(invalid["error"]["property"], "request_shape")
         self.assertEqual(invalid["error"]["failure_scope"], "call")
+        self.assertEqual(
+            invalid["error"]["location"],
+            "$.input.unexpected_second_meaning",
+        )
         self.assertEqual(before_invalid, dict(self.store.read_metadata()))
         self.assertEqual(
             self.store.list_mission_evidence_meaning_heads("mission.1"), ()
         )
+
+        invalid_context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "missing-context-prefix",
+                "subject": "One invalid Context request.",
+                "question": "Will it fail before owner resolution?",
+                "material": [
+                    {
+                        "id": "mission:mission.1",
+                        "why": "It otherwise supplies valid current owner ground.",
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(invalid_context["status"], "rejected")
+        self.assertEqual(
+            invalid_context["error"]["code"],
+            "mission_operation_request_invalid",
+        )
+        self.assertEqual(invalid_context["error"]["property"], "request_shape")
+        self.assertTrue(
+            invalid_context["error"]["message"].startswith("$.input.context_id:")
+        )
+        self.assertEqual(
+            invalid_context["error"]["location"],
+            "$.input.context_id",
+        )
+        self.assertEqual(before_invalid, dict(self.store.read_metadata()))
 
     def test_systemic_store_integrity_failure_is_unavailable_and_write_free(self) -> None:
         epoch_id = self._authorize()
@@ -1110,7 +1145,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         {
                             "source": {
                                 "id": evidence["result"]["records"][0]["record_id"],
-                                "role": "cut-local obstruction",
                             },
                             "decision_consequence": (
                                 "Retain the exact comparison as the next discriminator."
@@ -1121,7 +1155,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         {
                             "branch": {
                                 "id": "branch:branch.theta",
-                                "role": "unchanged mathematical Branch",
                             },
                             "attention": "active",
                             "consequence": "Continue the exact construction.",
@@ -1911,7 +1944,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     {
                         "source": {
                             "id": evidence_id,
-                            "role": "independent obstruction agreement",
                         },
                         "decision_consequence": (
                             "Promote the shared obstruction as the next discriminator."
@@ -1927,7 +1959,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "owner_refs": [
                             {
                                 "id": evidence_id,
-                                "role": "current obstruction evidence",
                             }
                         ],
                     }
@@ -1936,7 +1967,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     {
                         "context": {
                             "id": context_id,
-                            "role": "shared delegated question and ground",
                         },
                         "treatment": (
                             "Retain the shared question for the next discriminator."
@@ -1951,20 +1981,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "owner_refs": [
                             {
                                 "id": evidence_id,
-                                "role": "basis for the discriminator",
                             }
                         ],
                     }
                 ],
                 "owner_refs": [
-                    {
-                        "id": context_id,
-                        "role": "relied-on delegated Context",
-                    },
-                    {
-                        "id": evidence_id,
-                        "role": "relied-on worker meaning",
-                    },
+                    {"id": context_id},
+                    {"id": evidence_id},
                 ],
             },
             executive_epoch_id=epoch_id,
@@ -2076,7 +2099,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "owner_refs": [
                         {
                             "id": "candidate:candidate.direct-authority-route",
-                            "role": "comparison target",
                         }
                     ],
                 },
@@ -2227,6 +2249,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 ),
                 "scope": "The two selected Candidate revisions only.",
                 "strength": "heuristic",
+                "dependencies": [{"id": "branch:branch.theta"}],
                 "edge_survival": "The distinct mechanism remains open.",
                 "consequences": [
                     {
@@ -2256,12 +2279,28 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                             },
                         },
                     },
+                    {
+                        "kind": "candidate",
+                        "candidate": {
+                            "candidate_id": "candidate:derived-local-consequence",
+                            "proposal_kind": "lemma",
+                            "exact_statement": (
+                                "The exact fixture inputs retain one bounded "
+                                "derived comparison target."
+                            ),
+                            "standing": {
+                                "status": "open",
+                                "basis": "The bounded target remains to be tested.",
+                            },
+                            "non_inferences": ["Do not infer RH."],
+                        },
+                    },
                 ],
             },
             executive_epoch_id=epoch_id,
         )
         self.assertEqual(synthesis["status"], "completed", synthesis)
-        self.assertEqual(len(synthesis["result"]["records"]), 1)
+        self.assertEqual(len(synthesis["result"]["records"]), 2)
         self.assertEqual(len(synthesis["result"]["rejections"]), 1)
         self.assertEqual(
             synthesis["result"]["rejections"][0]["consequence_index"],
@@ -2270,6 +2309,32 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             synthesis["result"]["records"][0]["record_id"],
             "evidence:evidence.direct-local-consequence",
+        )
+        derived = read_evidence_meaning(
+            self.store,
+            evidence_id="evidence.direct-local-consequence",
+        )
+        relation = derived.evidence.subject["dependencies"][0]
+        self.assertEqual(
+            relation["dependencies"][0]["kind"],
+            "branch",
+        )
+        self.assertEqual(
+            relation["dependencies"][0]["identity"],
+            "branch.theta",
+        )
+        derived_candidate = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="derived-local-consequence",
+        )
+        supporting_refs = derived_candidate["payload"]["supporting_refs"]
+        self.assertTrue(
+            any(
+                item["kind"] == "branch"
+                and item["id"] == "branch.theta"
+                and item["revision"] == 1
+                for item in supporting_refs
+            )
         )
 
         revised_a_input = dict(candidate_a_input)
@@ -2296,6 +2361,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             historical["result"]["items"][0]["id"],
             candidate_a["record_id"] + "@1",
         )
+        for noncanonical in (
+            candidate_a["record_id"] + "@01",
+            candidate_a["record_id"] + "@\u0661",
+        ):
+            with self.subTest(noncanonical=noncanonical):
+                with self.assertRaisesRegex(ValueError, "historical record ids"):
+                    self.interface._parse_retrieval_id(noncanonical)
         self.assertNotIn(
             "This sentence belongs only to Candidate revision two.",
             historical["result"]["items"][0]["readable_content"],
@@ -2444,7 +2516,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     {
                         "source": {
                             "id": committed["result"]["record_id"],
-                            "role": "purported complete RH proof requiring A1 review",
                         },
                         "decision_consequence": (
                             "Pause broad exploration and independently reconstruct "
@@ -2461,7 +2532,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "owner_refs": [
                             {
                                 "id": committed["result"]["record_id"],
-                                "role": "exact Candidate under A1 review",
                             }
                         ],
                     }
@@ -2566,7 +2636,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     {
                         "source": {
                             "id": revision_two["result"]["record_id"],
-                            "role": "current purported proof revision",
                         },
                         "decision_consequence": "Pause for independent review.",
                     }
@@ -2577,7 +2646,6 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "owner_refs": [
                             {
                                 "id": revision_two["result"]["record_id"],
-                                "role": "current Candidate under review",
                             }
                         ],
                     }

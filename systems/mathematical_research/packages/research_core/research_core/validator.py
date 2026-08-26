@@ -244,6 +244,33 @@ def _resolve_local_schema_ref(root: Mapping[str, Any], ref: str) -> Mapping[str,
     return value
 
 
+def _matches_present_discriminators(
+    value: Any,
+    schema: Mapping[str, Any],
+) -> bool | None:
+    """Return whether a branch matches its present const/enum discriminators."""
+
+    if not isinstance(value, Mapping):
+        return None
+    properties = schema.get("properties")
+    if not isinstance(properties, Mapping):
+        return None
+    found = False
+    for key, child_schema in properties.items():
+        if key not in value or not isinstance(child_schema, Mapping):
+            continue
+        if "const" in child_schema:
+            found = True
+            if value[key] != child_schema["const"]:
+                return False
+        enum = child_schema.get("enum")
+        if isinstance(enum, list):
+            found = True
+            if value[key] not in enum:
+                return False
+    return True if found else None
+
+
 def _schema_violations(
     value: Any,
     schema: Mapping[str, Any],
@@ -279,13 +306,37 @@ def _schema_violations(
 
     one_of = schema.get("oneOf")
     if isinstance(one_of, list):
-        successes = 0
-        for branch in one_of:
-            if isinstance(branch, Mapping) and not _schema_violations(
-                value, branch, root, location
-            ):
-                successes += 1
-        if successes != 1:
+        branches = [branch for branch in one_of if isinstance(branch, Mapping)]
+        branch_failures: list[list[tuple[str, str]]] = []
+        for branch in branches:
+            branch_failures.append(
+                _schema_violations(value, branch, root, location)
+            )
+        successes = sum(not failure for failure in branch_failures)
+        if successes == 0 and branch_failures:
+            discriminator_matches = [
+                index
+                for index, branch in enumerate(branches)
+                if _matches_present_discriminators(value, branch) is True
+            ]
+            if len(discriminator_matches) == 1:
+                closest = [branch_failures[discriminator_matches[0]]]
+            else:
+                fewest = min(len(failure) for failure in branch_failures)
+                closest = [
+                    failure for failure in branch_failures if len(failure) == fewest
+                ]
+            if len(closest) == 1 and closest[0]:
+                deepest = max(
+                    closest[0],
+                    key=lambda item: (item[0].count(".") + item[0].count("[")),
+                )
+                violations.append(deepest)
+            else:
+                violations.append(
+                    (location, "must match exactly one schema alternative")
+                )
+        elif successes != 1:
             violations.append((location, "must match exactly one schema alternative"))
 
     condition = schema.get("if")

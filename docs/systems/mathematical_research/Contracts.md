@@ -104,6 +104,29 @@ owner facade. The model schema carries a description for every operation.
 Model-facing calls execute immediately and must not be used as probes or
 previews.
 
+Every owner, selector, Capture, and retrieval-handle field publishes its actual
+Store/parser grammar and a valid example. Target IDs use the exact owner-kind
+prefix and a Store-safe identity. Ordinary owner selectors are exactly
+`{id, revision?}`: `id` is an unsuffixed `kind:<identity>` copied from `orient`,
+and a positive adjacent `revision` deliberately selects historical meaning.
+Only `synthesize.inputs[]` additionally requires `role`, because synthesis
+actually persists the role in its mathematical relation. `retrieve.read.ids[]`
+instead accepts the exact readable handles returned by search or orientation,
+including version-suffixed owner handles and immutable Raw Capture/artifact
+handles. `retrieve.search.query` remains free nonempty substring text; an exact
+returned child-thread ID is one supported query, without an added prefix.
+
+For `record_context`, `context_id` is exactly `context:<identity>`. Its material
+and dependency references are current-only direct-owner IDs and therefore do
+not accept `kind:identity@revision` retrieval handles. Targeted `usage`
+publishes the relevant grammar and valid examples. Request-shape rejection
+identifies the deepest unambiguous JSON field through union schemas so the
+caller can correct one intended call without guessing or changing its
+mathematical meaning. Synthesis resolves explicit dependencies instead of
+silently discarding them. Consequence target/reference identity is resolved
+inside each consequence boundary so one rejected consequence cannot suppress a
+valid sibling consequence already committed through its ordinary owner.
+
 `rh_mission.py` may preview write operations, but direct CLI mutation is
 blocked. Actual mutation requires the private Mission Host bridge and its
 current Goal binding. Host lifecycle, raw-capture, reconstruction, failure,

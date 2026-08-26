@@ -231,12 +231,18 @@ ending an untouched epoch; it is not progress scoring, a minimum-work count, a
 completeness test, or a receipt. A permitted checkpoint may still represent
 zero RH progress.
 
-The default reconstruction remains compact. The same reconstruction owner can
-also receive exact handles from that opening and append complete selected
-current owner documents plus lossless text-or-base64 raw artifact content and
-its factual metadata. Selection does not create another readback system,
-interpret raw material, or turn a full Mission dump into every successor's
-prompt.
+The default owner reconstruction is a raw-artifact-body-free, lossless map: it
+carries current strategic owners and the complete Raw Capture descriptor
+inventory, but not artifact bodies. The same reconstruction owner can receive exact handles
+from that map and append complete selected current-owner documents plus lossless
+text-or-base64 raw artifact content and its factual metadata. Operator fetch
+uses that selected route for a complete coherent snapshot. A Mission model is
+not given the wholesale descriptor inventory: its strategic opening retains
+owner deltas, hooks, opportunity portfolio, OPEN Candidate A1 records,
+post-cut transitions, checkpoint meaning without duplicate pending locators,
+and aggregate capture counts. It retrieves exact descriptors and bodies only as
+needed. Selection does not create another readback system, interpret raw
+material, or turn a full Mission dump into every successor's prompt.
 
 Crash recovery verifies the Store, Evidence custody, writer ownership, and
 durable in-flight Attempt state. It reissues authority from retained facts; it
