@@ -228,7 +228,7 @@ class CodexExecProviderTests(unittest.TestCase):
             "model": "gpt-5.6-sol",
             "modelProvider": "openai",
             "allowProviderModelFallback": False,
-            "config": {},
+            "config": {"agents.max_depth": 2},
             "environments": [{"environmentId": "local", "cwd": str(self.scratch)}],
             "selectedCapabilityRoots": [],
             "runtimeWorkspaceRoots": [str(self.scratch), str(self.output)],
@@ -304,10 +304,10 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertIn('web_search="live"', joined)
         self.assertIn("features.skill_mcp_dependency_install=false", joined)
         self.assertIn("features.plugins=false", joined)
-        self.assertIn(
-            "features.multi_agent_v2.max_concurrent_threads_per_session=9223372036854775807",
-            joined,
-        )
+        self.assertIn("features.multi_agent_v2.enabled=false", joined)
+        self.assertIn("agents.max_depth=2", joined)
+        self.assertIn("agents.max_threads=9223372036854775807", joined)
+        self.assertNotIn("max_concurrent_threads_per_session", joined)
         self.assertNotIn("10000", joined)
         self.assertIn(str(self.codex_home).replace("\\", "/"), joined)
         for forbidden in (
@@ -408,7 +408,11 @@ class CodexExecProviderTests(unittest.TestCase):
         self.assertFalse(config['apps."unselected-app".enabled'])
         self.assertTrue(config["features.browser_use_external"])
         self.assertTrue(config["features.plugins"])
+        self.assertFalse(config["features.multi_agent_v2.enabled"])
+        self.assertEqual(config["agents.max_depth"], 2)
         self.assertFalse(config["features.skill_mcp_dependency_install"])
+        self.assertIn("provider-supplied schemas", params["developerInstructions"])
+        self.assertIn("leaves cannot create descendants", params["developerInstructions"])
         serialized = canonical_json_bytes(request)
         self.assertNotIn(b"OPENAI_API_KEY", serialized)
         self.assertNotIn(b"must-not-be-inherited", serialized)
@@ -520,7 +524,7 @@ class CodexExecProviderTests(unittest.TestCase):
             collect_complete_artifacts(self.output, self.scratch)
 
     def test_only_top_level_terminal_envelopes_classify_attempt_failure(self) -> None:
-        facts = _TopLevelFacts()
+        facts = _TopLevelFacts(2)
         facts.observe(
             {
                 "method": "item/completed",
@@ -544,9 +548,280 @@ class CodexExecProviderTests(unittest.TestCase):
             }
         )
         self.assertEqual(facts.turn_status, "failed")
-        separate = _TopLevelFacts()
+        separate = _TopLevelFacts(2)
         separate.observe({"method": "error", "params": {"message": "provider failed"}})
         self.assertEqual(separate.failure_detail, "codex_top_level_error")
+
+    def test_formal_delegation_preserves_direct_parentage_and_rejects_depth_three(
+        self,
+    ) -> None:
+        facts = _TopLevelFacts(2)
+        facts.register_root_thread("formal-root")
+        facts.observe(
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "formal-root",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "tool": "spawnAgent",
+                        "senderThreadId": "formal-root",
+                        "receiverThreadIds": ["researcher"],
+                    },
+                },
+            }
+        )
+        facts.observe(
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "researcher",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "tool": "spawnAgent",
+                        "senderThreadId": "researcher",
+                        "receiverThreadIds": ["leaf"],
+                    },
+                },
+            }
+        )
+        facts.observe(
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "leaf",
+                    "item": {
+                        "type": "agentMessage",
+                        "phase": "final_answer",
+                        "text": "leaf result",
+                    },
+                },
+            }
+        )
+        facts.observe(
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "researcher",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "tool": "wait",
+                        "senderThreadId": "researcher",
+                        "receiverThreadIds": ["leaf"],
+                        "agentsStates": {
+                            "leaf": {"status": "completed", "message": "leaf result"}
+                        },
+                    },
+                },
+            }
+        )
+        self.assertEqual(
+            facts.descendant_final_messages,
+            [("leaf", "researcher", "leaf result")],
+        )
+        facts.observe(
+            {
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "leaf",
+                    "turn": {"id": "leaf-turn", "status": "completed"},
+                },
+            }
+        )
+        self.assertIsNone(facts.turn_status)
+        facts.observe(
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "leaf",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "tool": "spawnAgent",
+                        "senderThreadId": "leaf",
+                        "receiverThreadIds": ["depth-three"],
+                    },
+                },
+            }
+        )
+        self.assertEqual(facts.failure_detail, "codex_delegation_depth_exceeded")
+
+    def test_formal_delegation_rejects_cross_envelope_and_malformed_parentage(
+        self,
+    ) -> None:
+        for tool in ("spawnAgent", "sendInput", "wait"):
+            with self.subTest(tool=tool):
+                facts = _TopLevelFacts(2)
+                facts.register_root_thread("formal-root")
+                facts.observe(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "formal-root",
+                            "item": {
+                                "type": "collabAgentToolCall",
+                                "tool": tool,
+                                "senderThreadId": "forged-sender",
+                                "receiverThreadIds": ["child"],
+                            },
+                        },
+                    }
+                )
+                self.assertEqual(
+                    facts.failure_detail,
+                    "codex_delegation_parentage_conflict",
+                )
+
+        for receivers in ([], ["first", "second"], ["same", "same"]):
+            with self.subTest(receivers=receivers):
+                malformed = _TopLevelFacts(2)
+                malformed.register_root_thread("formal-root")
+                malformed.observe(
+                    {
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "formal-root",
+                            "item": {
+                                "type": "collabAgentToolCall",
+                                "tool": "spawnAgent",
+                                "senderThreadId": "formal-root",
+                                "receiverThreadIds": receivers,
+                            },
+                        },
+                    },
+                )
+                self.assertEqual(
+                    malformed.failure_detail,
+                    "codex_delegation_parentage_malformed",
+                )
+
+        self_parent = _TopLevelFacts(2)
+        self_parent.register_root_thread("formal-root")
+        self_parent.observe(
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "formal-root",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "tool": "spawnAgent",
+                        "senderThreadId": "formal-root",
+                        "receiverThreadIds": ["formal-root"],
+                    },
+                },
+            }
+        )
+        self.assertEqual(
+            self_parent.failure_detail,
+            "codex_delegation_parentage_conflict",
+        )
+
+        conflicting = _TopLevelFacts(2)
+        conflicting.register_root_thread("formal-root")
+        conflicting.observe(
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "formal-root",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "tool": "spawnAgent",
+                        "senderThreadId": "formal-root",
+                        "receiverThreadIds": ["child"],
+                    },
+                },
+            }
+        )
+        conflicting.observe(
+            {
+                "method": "thread/started",
+                "params": {
+                    "thread": {
+                        "id": "child",
+                        "parentThreadId": "different-parent",
+                    }
+                },
+            }
+        )
+        self.assertEqual(
+            conflicting.failure_detail,
+            "codex_delegation_parentage_conflict",
+        )
+
+    def test_formal_delegation_defers_final_until_late_parentage_resolves(self) -> None:
+        facts = _TopLevelFacts(2)
+        facts.register_root_thread("formal-root")
+        facts.observe(
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "leaf",
+                    "item": {
+                        "type": "agentMessage",
+                        "phase": "final_answer",
+                        "text": "recoverable leaf result",
+                    },
+                },
+            }
+        )
+        facts.observe(
+            {
+                "method": "thread/started",
+                "params": {
+                    "thread": {
+                        "id": "leaf",
+                        "parentThreadId": "researcher",
+                    }
+                },
+            }
+        )
+        self.assertIsNone(facts.failure_detail)
+        self.assertEqual(facts.descendant_final_messages, [])
+
+        facts.observe(
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "formal-root",
+                    "item": {
+                        "type": "collabAgentToolCall",
+                        "tool": "spawnAgent",
+                        "senderThreadId": "formal-root",
+                        "receiverThreadIds": ["researcher"],
+                    },
+                },
+            }
+        )
+        facts.finalize_parentage()
+        self.assertIsNone(facts.failure_detail)
+        self.assertEqual(
+            facts.descendant_final_messages,
+            [("leaf", "researcher", "recoverable leaf result")],
+        )
+
+    def test_formal_delegation_classifies_still_unresolved_final_at_terminal(
+        self,
+    ) -> None:
+        facts = _TopLevelFacts(2)
+        facts.register_root_thread("formal-root")
+        facts.observe(
+            {
+                "method": "item/completed",
+                "params": {
+                    "threadId": "unmapped-child",
+                    "item": {
+                        "type": "agentMessage",
+                        "phase": "final_answer",
+                        "text": "result awaiting exact parentage",
+                    },
+                },
+            }
+        )
+        self.assertIsNone(facts.failure_detail)
+        facts.finalize_parentage()
+        self.assertEqual(
+            facts.failure_detail,
+            "codex_delegation_parentage_unresolved",
+        )
 
     def test_real_detached_worker_runs_fake_app_server_and_retains_nested_error(self) -> None:
         fake_server = self.root / "fake_app_server.py"
@@ -574,6 +849,13 @@ for line in sys.stdin:
         scratch.write_text("trace", encoding="utf-8")
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"turn": {"id": "turn-1"}}}), flush=True)
         print(json.dumps({"method": "item/completed", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": "mcpToolCall", "status": "failed", "error": {"message": "handled"}}}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": "collabAgentToolCall", "tool": "spawnAgent", "senderThreadId": "thread-1", "receiverThreadIds": ["researcher"]}}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"threadId": "researcher", "turnId": "researcher-turn", "item": {"type": "collabAgentToolCall", "tool": "spawnAgent", "senderThreadId": "researcher", "receiverThreadIds": ["leaf"]}}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"threadId": "leaf", "turnId": "leaf-turn", "item": {"type": "agentMessage", "phase": "final_answer", "text": "leaf result"}}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"threadId": "leaf", "turn": {"id": "leaf-turn", "status": "completed"}}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"threadId": "researcher", "turnId": "researcher-turn", "item": {"type": "collabAgentToolCall", "tool": "wait", "senderThreadId": "researcher", "receiverThreadIds": ["leaf"], "agentsStates": {"leaf": {"status": "completed", "message": "leaf result"}}}}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"threadId": "researcher", "turnId": "researcher-turn", "item": {"type": "agentMessage", "phase": "final_answer", "text": "researcher synthesis"}}}), flush=True)
+        print(json.dumps({"method": "item/completed", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": "collabAgentToolCall", "tool": "wait", "senderThreadId": "thread-1", "receiverThreadIds": ["researcher"], "agentsStates": {"researcher": {"status": "completed", "message": "researcher synthesis"}}}}}), flush=True)
         print(json.dumps({"method": "item/completed", "params": {"threadId": "thread-1", "turnId": "turn-1", "item": {"type": "agentMessage", "phase": "final_answer", "text": "finished"}}}), flush=True)
         print(json.dumps({"method": "turn/completed", "params": {"threadId": "thread-1", "turn": {"id": "turn-1", "status": "completed"}}}), flush=True)
 """.lstrip(),
@@ -589,6 +871,24 @@ for line in sys.stdin:
         self.assertIn(("output", "worker/result.txt"), origins)
         self.assertIn(("scratch", "worker/trace.txt"), origins)
         self.assertIn(("output", "provider-final-message.txt"), origins)
+        self.assertIn(("output", "provider-descendant-final-000001.txt"), origins)
+        self.assertIn(("output", "provider-descendant-final-000002.txt"), origins)
+        self.assertEqual(
+            (self.output / "provider-final-message.txt").read_text(encoding="utf-8"),
+            "finished",
+        )
+        leaf = (self.output / "provider-descendant-final-000001.txt").read_text(
+            encoding="utf-8"
+        )
+        researcher = (
+            self.output / "provider-descendant-final-000002.txt"
+        ).read_text(encoding="utf-8")
+        self.assertIn('child_thread_id="leaf"', leaf)
+        self.assertIn('parent_thread_id="researcher"', leaf)
+        self.assertTrue(leaf.endswith("leaf result"))
+        self.assertIn('child_thread_id="researcher"', researcher)
+        self.assertIn('parent_thread_id="thread-1"', researcher)
+        self.assertTrue(researcher.endswith("researcher synthesis"))
 
     def test_real_worker_records_top_level_rpc_error_as_atomic_failure(self) -> None:
         fake_server = self.root / "failing_app_server.py"

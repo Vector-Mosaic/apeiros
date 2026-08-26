@@ -35,6 +35,7 @@ const LEGACY_HOST_STATE_SCHEMA_VERSIONS = new Set([
   'workstation_control.rh_mission_host_state.v5',
 ])
 const MISSION_TOOL_NAME = 'rh_mission'
+const MISSION_USAGE_OPERATION = 'usage'
 const MISSION_PAGE_TOOL_NAME = 'rh_mission_page'
 const FORMAL_ATTEMPT_TOOL_NAME = 'rh_formal_attempt'
 const SHA256 = /^[0-9a-f]{64}$/
@@ -504,12 +505,109 @@ async function requireFreshGoalWorkspace(config: MissionHostConfig, workspaceRoo
   }
 }
 
-function dynamicToolFailurePayload(error: unknown): JsonObject {
+function dynamicToolFailurePayload(
+  error: unknown,
+  operation: string | null = null,
+  operationGuides: Readonly<Record<string, Record<string, unknown>>> = {},
+): JsonObject {
   const detail =
     error instanceof MissionBridgeError
       ? { type: error.name, message: error.message, owner_errors: error.ownerErrors }
       : { type: 'MissionHostError', message: error instanceof Error ? error.message : String(error) }
-  return { status: 'error', error: detail }
+  const guide =
+    operation !== null && Object.hasOwn(operationGuides, operation)
+      ? operationGuides[operation]
+      : null
+  if (!guide) {
+    return operation === null
+      ? { status: 'error', error: detail }
+      : {
+          status: 'error',
+          error: detail,
+          correction: {
+            location: '$.operation',
+            usage_call: { operation: MISSION_USAGE_OPERATION, input: {} },
+            allowed_semantic_operations: Object.keys(operationGuides),
+            instruction:
+              'Use the zero-effect usage index, then select one exact published semantic operation.',
+          },
+        }
+  }
+  const ownerError =
+    error instanceof MissionBridgeError
+      ? error.ownerErrors.find((item) => isRecord(item))
+      : undefined
+  return {
+    status: 'error',
+    error: detail,
+    correction: {
+      operation,
+      location:
+        isRecord(ownerError) && typeof ownerError.location === 'string'
+          ? ownerError.location
+          : null,
+      usage_call: {
+        operation: MISSION_USAGE_OPERATION,
+        input: { for_operation: operation },
+      },
+      input_schema: guide.input_schema,
+      examples: guide.examples,
+      instruction:
+        'Retry only if the same semantic operation is still intended; preserve its mathematical meaning and use one exact published input shape.',
+    },
+  }
+}
+
+function modelMissionCall(value: unknown): Readonly<{ operation: string; input: JsonObject }> {
+  if (
+    !isRecord(value) ||
+    !exactKeys(value, ['operation', 'input']) ||
+    typeof value.operation !== 'string' ||
+    !value.operation ||
+    !isRecord(value.input)
+  ) {
+    throw new Error('rh_mission call must have the exact compact operation/input shape')
+  }
+  return { operation: value.operation, input: value.input }
+}
+
+function modelMissionUsage(
+  input: JsonObject,
+  projection: MissionHostConfig['missionModelProjection'],
+): Readonly<{ success: boolean; payload: JsonObject }> {
+  if (exactKeys(input, [])) {
+    return { success: true, payload: structuredClone(projection.usageIndex) }
+  }
+  if (
+    exactKeys(input, ['for_operation']) &&
+    typeof input.for_operation === 'string' &&
+    Object.hasOwn(projection.operationGuides, input.for_operation)
+  ) {
+    return {
+      success: true,
+      payload: structuredClone(projection.operationGuides[input.for_operation]),
+    }
+  }
+  return {
+    success: false,
+    payload: {
+      status: 'error',
+      error: {
+        code: 'mission_usage_request_invalid',
+        message: 'usage input must be {} or one exact {"for_operation":"<semantic-operation>"} selector',
+      },
+      correction: {
+        valid_calls: [
+          { operation: MISSION_USAGE_OPERATION, input: {} },
+          {
+            operation: MISSION_USAGE_OPERATION,
+            input: { for_operation: 'retrieve' },
+          },
+        ],
+        allowed_semantic_operations: Object.keys(projection.operationGuides),
+      },
+    },
+  }
 }
 
 function isLocalMaterialCaptureRejection(error: unknown): boolean {
@@ -1758,11 +1856,24 @@ export class MissionHost {
         )
         return this.projectDynamicToolResult(active, result, true)
       }
-      const result = await this.requireBridge().executeSemanticOperation(call.arguments, {
+      const modelCall = modelMissionCall(call.arguments)
+      if (modelCall.operation === MISSION_USAGE_OPERATION) {
+        const usage = modelMissionUsage(modelCall.input, this.config.missionModelProjection)
+        return this.projectDynamicToolResult(active, usage.payload, usage.success)
+      }
+      if (!Object.hasOwn(this.config.missionModelProjection.operationGuides, modelCall.operation)) {
+        throw new Error(`unsupported RH Mission semantic operation: ${modelCall.operation}`)
+      }
+      const semanticRequest = {
+        schema_version: this.config.missionModelProjection.semanticRequestSchemaVersion,
+        operation: modelCall.operation,
+        input: modelCall.input,
+      }
+      const result = await this.requireBridge().executeSemanticOperation(semanticRequest, {
         rootThreadId,
         executiveEpochId,
       }, operationSignal(this.operatorSignal, context))
-      const checkpointed = checkpointFromCall(call.arguments, result, active)
+      const checkpointed = checkpointFromCall(semanticRequest, result, active)
       if (checkpointed) {
         active.phase = 'checkpointed'
         active.failureReason = null
@@ -1774,13 +1885,24 @@ export class MissionHost {
         : projected
     } catch (error) {
       const active = this.activeGoal
+      const requestedOperation =
+        call.tool !== MISSION_TOOL_NAME
+          ? null
+          : isRecord(call.arguments) && typeof call.arguments.operation === 'string'
+            ? call.arguments.operation
+            : ''
+      const failure = dynamicToolFailurePayload(
+        error,
+        requestedOperation,
+        this.config.missionModelProjection.operationGuides,
+      )
       if (!active) {
         return {
           success: false,
-          contentItems: [{ type: 'inputText', text: JSON.stringify(dynamicToolFailurePayload(error)) }],
+          contentItems: [{ type: 'inputText', text: JSON.stringify(failure) }],
         }
       }
-      return this.projectDynamicToolResult(active, dynamicToolFailurePayload(error), false)
+      return this.projectDynamicToolResult(active, failure, false)
     }
   }
 
@@ -2072,10 +2194,10 @@ export class MissionHost {
         type: 'function' as const,
         name: MISSION_TOOL_NAME,
         description: (
-          'Execute the owner-projected RH Mission semantic console. Every call executes '
-          + 'immediately; never call it merely to probe. The current Strategy is active '
-          + 'direction. Checkpoint is a terminal handoff after durable work or a truthful '
-          + 'Strategy decision, never a substitute for either.'
+          'RH Mission owner console. Safe first call: {"operation":"usage","input":{}}. '
+          + 'Use targeted usage with input.for_operation for one exact schema and examples. '
+          + 'Usage has no effect; the other nine operations execute immediately. The current '
+          + 'Strategy is active direction, and checkpoint is a terminal owner handoff.'
         ),
         inputSchema: this.config.missionModelProjection.inputSchema,
       },
@@ -2120,8 +2242,22 @@ export class MissionHost {
       },
     ]
     const resumedFromPause = missionContinuationFromReconstruction(reconstruction) === 'pause'
+    const predecessor = epochFromReconstruction(reconstruction)
+    const opening = recoveryOpening(reconstruction)
+    const retainedPredecessorOutputs = predecessor?.state === 'failed_before_checkpoint'
+      ? (opening.raw_captures as unknown[]).filter((item) =>
+          isRecord(item) &&
+          item.executive_epoch_id === predecessor.executiveEpochId &&
+          item.capture_kind === 'output',
+        )
+      : []
     const ownerOrientation = [
       'Begin undecided from the purpose-shaped recovery opening below rather than inheriting an earlier epoch conclusion.',
+      ...(retainedPredecessorOutputs.length > 0
+        ? [
+            `Recovery-first task: the exact failed predecessor epoch retained ${retainedPredecessorOutputs.length} output capture${retainedPredecessorOutputs.length === 1 ? '' : 's'}. Before commissioning mathematically new work, retrieve and synthesize those retained outputs, reconcile exact conflicts, preserve supported claims and scoped failures through ordinary owner operations, record truthful Strategy, checkpoint, and pause. Do not repeat a computation or source lookup whose result is already retained. Delegate only for an exact conflict or missing link required to finish this synthesis.`,
+          ]
+        : []),
       ...(resumedFromPause
         ? [
             'This explicit operator start reopens one reconsideration epoch after a Strategy pause. It is permission to reassess the current frontier, not evidence for any mathematical conclusion and not an instruction to continue automatically; record a truthful continue, pause, or closeout decision from the work.',
@@ -2130,7 +2266,7 @@ export class MissionHost {
       'Use orient and lossless retrieve routes for any exact owner material needed beyond this compact opening.',
       'Exercise independent mathematical judgment through ordinary research, Strategy, and Continuation Checkpoint semantics.',
       `Current owner recovery opening:\n${JSON.stringify({
-        recovery_opening: recoveryOpening(reconstruction),
+        recovery_opening: opening,
       })}`,
     ]
     return {
@@ -2139,16 +2275,18 @@ export class MissionHost {
         'Act as the sole coordinating mathematical executive for this noncanonical research epoch.',
         'Honor the current Mission-owned purpose, proof standard, non-goals, and closeout conditions supplied in the recovery opening.',
         'This root executive creates branch researchers and remains the sole Mission owner. A branch researcher may create leaf helpers for its assigned branch, receives their results directly, and must synthesize those results before returning its branch conclusion; the root does not relay helper traffic.',
+        'Actual capability card: root executive = rh_mission, rh_mission_page, rh_formal_attempt, shell, web search, and native delegation; branch researcher = shell, web search, and native delegation to leaves; leaf helper = shell and web search with no descendants; selected extra capabilities = none.',
         'For a serious research branch, the ordinary shape is one branch researcher plus two leaf helpers it creates: an alternative constructor and a hostile checker. The two-helper shape is a functional default, not a quota: skip, reuse, or explicitly enlarge it whenever the mathematics warrants.',
         'Do not convert that ordinary shape into an exact helper count, a one-round limit, or a prohibition on later mathematically justified expansion. Each parent adapts width to the research question while respecting the fixed depth boundary.',
         'A leaf helper cannot create descendants. A branch researcher chooses its own helper roles, supplies the exact branch question and indispensable ground they need, resolves conflicts among their findings, and returns a synthesis rather than a transcript bundle. New evidence may still justify deliberate parallel expansion by the executive or another branch researcher.',
         'After branch researchers return, compare their synthesized conclusions against the Mission-wide Strategy, preserve useful composition hooks and exact conflicts across branches, and choose the next portfolio; do not treat branch syntheses as isolated final answers.',
-        'Keep rh_mission schema discovery and every Mission owner-console operation in this root executive. Worker threads cannot access rh_mission and must not be assigned schema or owner-operation work; the complete nine-operation schema is already present in the root tool definition.',
+        'Keep rh_mission usage discovery and every Mission owner-console operation in this root executive. Worker threads cannot access rh_mission and must not be assigned schema or owner-operation work. Begin with the zero-effect usage call, and use targeted usage whenever an exact operation shape is needed.',
         'Before targeted delegation you may rely on, preserve one shared mathematical question and its indispensable owner ground in Context; do not create one Context per worker. If exploratory output unexpectedly becomes consequential, record the relevant question-shaped Context before relying on it. The pinned V1 depth-two boundary permits executive to researcher to leaf-helper delegation, forbids a leaf helper from spawning, and exposes readable assignments and attributable returned plaintext output from both worker levels through Host custody.',
         'Attributable returned plaintext worker output is captured automatically. Resolve one returned result by calling retrieve in search mode with its exact returned child thread id; one intentional orient refresh can expose several capture descriptors. Then retrieve only the exact capture artifact needed for interpretation. This is an intended owner read, not a probe.',
         'Interpret material you rely on before using it in Strategy. Group independently correctable mathematical meaning: one Evidence meaning may cover several captured worker outputs, and pending means captured but not yet selected for meaning rather than bureaucratic debt. Unrelied output may remain pending without an annotation. For consequential source, computation, or other root tool material, use interpret_material with adopted_root_material so the exact selected text enters the existing Raw Capture and Evidence path; do not archive routine tool traffic.',
+        'If you or any descendant produces a purported complete proof or disproof of RH, preserve the exact claim immediately with record_candidate as an unverified, proof-neutral Candidate. Pause broad exploration, make that exact Candidate a causal input to Strategy, checkpoint, and surface it for independent reconstruction and adversarial falsification; neither model confidence nor this escalation establishes RH.',
         'When Context, Evidence, or another owner actually changes Strategy, cite its exact reference in causal_inputs, context_treatment, and owner_refs as applicable. Do not populate references merely for completeness.',
-        'Use rh_mission as the only Mission semantic console. Every call executes immediately: never call an operation to probe, test availability, or discover what it would do. Use its per-operation schema descriptions to choose, and call orient or retrieve only when you intend that read. Retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
+        'Use rh_mission as the only Mission semantic console. Its usage command is the zero-effect discovery route; every other operation executes immediately. Use targeted usage rather than guessing an operation input. Call orient or retrieve only when you intend that read, and retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
         'Treat the current Strategy selected bets, discriminators, and reconsideration conditions as active research direction. Execute, challenge, or truthfully revise that direction based on the work; do not treat it as passive history.',
         'A collaboration wait timeout is only a polling wakeup. Elapsed time, currently unfinished work, provider-usage telemetry, worker count, or a desire to finish the epoch is not evidence that an investigation cannot be completed and is not a Strategy reconsideration fact. Continue waiting or do other useful work; redirect or truncate in-flight research only when a concrete mathematical or Strategy reason changes its value. Explicit operator stop, provider-usage suspension, and fatal boundary failure are external lifecycle facts, not mathematical Strategy evidence.',
         'Use rh_formal_attempt only when you explicitly choose to execute the exact formal_request selected by the current Strategy. Supply its selected_bet_sha256 and null for the first Attempt; supply a non-empty correction_basis only for an explicit corrected retry. It is operational execution, never another Mission semantic operation.',

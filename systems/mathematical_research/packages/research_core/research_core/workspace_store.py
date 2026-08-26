@@ -14692,6 +14692,8 @@ class WorkspaceStore:
         candidate_id: str,
         candidate_revision: int,
         candidate_digest: str,
+        require_current: bool = True,
+        require_open: bool = True,
     ) -> CandidateA1StoreBinding:
         metadata = self._metadata(connection)
         if (
@@ -14702,10 +14704,7 @@ class WorkspaceStore:
             raise WorkspaceIntegrityError(
                 "Candidate A1 binding requires the direct schema9/root5 Mission store"
             )
-        if (
-            int(metadata["schema_version"]) == 9
-            and int(metadata["root_digest_version"]) == 5
-        ):
+        if require_current:
             row = connection.execute(
                 "SELECT h.revision, h.payload_digest AS head_payload_digest, "
                 "r.payload_json, r.payload_digest FROM candidate_head h "
@@ -14721,24 +14720,52 @@ class WorkspaceStore:
                 raise StaleCommandError(
                     "Candidate A1 request does not bind the current exact direct-owner Candidate"
                 )
+        else:
+            row = connection.execute(
+                "SELECT revision, payload_digest AS head_payload_digest, "
+                "payload_json, payload_digest FROM candidate_revision "
+                "WHERE object_id = ? AND revision = ?",
+                (candidate_id, candidate_revision),
+            ).fetchone()
+            if row is None or (
+                str(row["head_payload_digest"]) != candidate_digest
+                or str(row["payload_digest"]) != candidate_digest
+            ):
+                raise StaleCommandError(
+                    "Candidate A1 request does not bind the exact direct-owner Candidate revision"
+                )
+        if row is not None:
             candidate = loads_strict_json_object(str(row["payload_json"]))
             if canonical_payload(candidate).sha256 != candidate_digest:
                 raise WorkspaceIntegrityError(
                     "direct-owner Candidate A1 payload digest is stale"
                 )
-            from .candidate_revision import (
-                candidate_a1_requirement,
-                validate_candidate_revision_v2,
-            )
-
-            validation = validate_candidate_revision_v2(candidate)
-            if not validation.ok:
-                assert validation.failure is not None
-                raise WorkspaceIntegrityError(
-                    "direct-owner Candidate-v2 A1 payload is invalid: "
-                    f"{validation.failure.location}: {validation.failure.message}"
+            if candidate.get("schema_version") == 2:
+                from .candidate_revision import (
+                    candidate_a1_requirement,
+                    validate_candidate_revision_v2,
                 )
-            if candidate_a1_requirement(candidate) is None:
+
+                validation = validate_candidate_revision_v2(candidate)
+                if not validation.ok:
+                    assert validation.failure is not None
+                    raise WorkspaceIntegrityError(
+                        "direct-owner Candidate-v2 A1 payload is invalid: "
+                        f"{validation.failure.location}: {validation.failure.message}"
+                    )
+                requires_a1 = candidate_a1_requirement(candidate) is not None
+            else:
+                historical_revision = candidate.get("revision")
+                if (
+                    isinstance(historical_revision, bool)
+                    or not isinstance(historical_revision, int)
+                    or historical_revision < 1
+                ):
+                    raise WorkspaceIntegrityError(
+                        "historical Candidate A1 revision identity is invalid"
+                    )
+                requires_a1 = _historical_candidate_requires_a1(candidate)
+            if not requires_a1:
                 raise ValueError(
                     "ordinary partial Candidate has no Candidate A1 binding"
                 )
@@ -14749,7 +14776,7 @@ class WorkspaceStore:
                 candidate_revision=candidate_revision,
                 candidate_digest=candidate_digest,
                 metadata=metadata,
-                require_open=True,
+                require_open=require_open,
             )
             return _issue_candidate_a1_store_binding(
                 project_id=str(metadata["project_id"]),
@@ -14762,6 +14789,8 @@ class WorkspaceStore:
                 candidate_digest=candidate_digest,
                 **material,
             )
+
+        raise AssertionError("Candidate A1 binding lookup returned no row")
 
 
     def read_candidate_revision(
@@ -14804,7 +14833,9 @@ class WorkspaceStore:
         ):
             raise ValueError("candidate_digest must be lowercase SHA-256")
         with self._connection(read_only=True) as connection:
-            connection.execute("BEGIN")
+            owns_read_transaction = not connection.in_transaction
+            if owns_read_transaction:
+                connection.execute("BEGIN")
             try:
                 return self._candidate_a1_binding_from_connection(
                     connection,
@@ -14813,7 +14844,105 @@ class WorkspaceStore:
                     candidate_digest=candidate_digest,
                 )
             finally:
-                if connection.in_transaction:
+                if owns_read_transaction and connection.in_transaction:
+                    connection.execute("ROLLBACK")
+
+    def list_mission_candidate_a1_bindings(
+        self,
+        mission_id: str,
+    ) -> tuple[CandidateA1StoreBinding, ...]:
+        """Reissue every exact Candidate A1 binding in one Mission snapshot.
+
+        The enumeration is revision-aware: a later Candidate head cannot hide
+        an earlier still-open A1 or make its internal preservation Evidence
+        appear to belong to the later revision. Resolved bindings remain
+        visible to read-side classification but are not checkpoint blockers.
+        """
+
+        mission_id = _require_text(mission_id, "mission_id")
+        with self._connection(read_only=True) as connection:
+            owns_read_transaction = not connection.in_transaction
+            if owns_read_transaction:
+                connection.execute("BEGIN")
+            try:
+                rows = tuple(
+                    connection.execute(
+                        "SELECT object_id, revision, payload_json, payload_digest "
+                        "FROM candidate_revision ORDER BY object_id, revision"
+                    )
+                )
+                result: list[CandidateA1StoreBinding] = []
+                from .candidate_revision import (
+                    candidate_a1_requirement,
+                    validate_candidate_revision_v2,
+                )
+
+                for row in rows:
+                    candidate = loads_strict_json_object(str(row["payload_json"]))
+                    if candidate.get("schema_version") == 2:
+                        candidate_mission_id = candidate.get("mission_id")
+                    else:
+                        author = candidate.get("author")
+                        candidate_mission_id = (
+                            author.get("mission_id")
+                            if isinstance(author, Mapping)
+                            else None
+                        )
+                        if (
+                            not isinstance(candidate_mission_id, str)
+                            or not candidate_mission_id
+                        ):
+                            raise WorkspaceIntegrityError(
+                                "historical Candidate A1 enumeration found no "
+                                "exact author Mission identity"
+                            )
+                    if candidate_mission_id != mission_id:
+                        continue
+                    if candidate.get("schema_version") == 2:
+                        validation = validate_candidate_revision_v2(candidate)
+                        if not validation.ok:
+                            assert validation.failure is not None
+                            raise WorkspaceIntegrityError(
+                                "direct-owner Candidate-v2 A1 enumeration found an "
+                                "invalid revision: "
+                                f"{validation.failure.location}: "
+                                f"{validation.failure.message}"
+                            )
+                        requires_a1 = (
+                            candidate_a1_requirement(candidate) is not None
+                        )
+                    else:
+                        historical_revision = candidate.get("revision")
+                        if (
+                            isinstance(historical_revision, bool)
+                            or not isinstance(historical_revision, int)
+                            or historical_revision < 1
+                        ):
+                            raise WorkspaceIntegrityError(
+                                "historical Candidate A1 enumeration found an "
+                                "invalid revision identity"
+                            )
+                        requires_a1 = _historical_candidate_requires_a1(candidate)
+                    if not requires_a1:
+                        continue
+                    candidate_digest = str(row["payload_digest"])
+                    if canonical_payload(candidate).sha256 != candidate_digest:
+                        raise WorkspaceIntegrityError(
+                            "direct-owner Candidate A1 history payload digest is stale"
+                        )
+                    binding = self._candidate_a1_binding_from_connection(
+                        connection,
+                        candidate_id=str(row["object_id"]),
+                        candidate_revision=int(row["revision"]),
+                        candidate_digest=candidate_digest,
+                        require_current=False,
+                        require_open=False,
+                    )
+                    binding.verify_issued()
+                    result.append(binding)
+                return tuple(result)
+            finally:
+                if owns_read_transaction and connection.in_transaction:
                     connection.execute("ROLLBACK")
 
 

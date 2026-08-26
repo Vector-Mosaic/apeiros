@@ -107,14 +107,22 @@ unbounded exact additional tool projection is `selected_capabilities`:
 - automatic skill/MCP dependency installation, plugin sharing, remote plugins,
   inherited app defaults, destructive tools, and open-world tools stay off.
 
+When native delegation is selected, the formal root uses the same clean
+depth-two hierarchy as the Mission: the root may create branch researchers, a
+researcher may create leaf helpers, and leaves cannot create descendants. Width
+remains adaptive and has no repository worker-count quota. The provider-native
+tool schemas remain the usage authority; the adapter adds compact role and
+capability guidance rather than a wrapper or a second tool manual.
+
 There is no three-tool semantic ceiling: any number of exact tools can be
 selected across the MCP/app allowlists, and local roots can expose their
 selected capabilities. The fixed model remains `openai` /
 `gpt-5.6-sol` / `ultra` with provider fallback disabled.
-Codex 0.144.1 has no null/unbounded V2 delegation-capacity value, so the process
+Codex 0.144.1 has no null/unbounded V1 delegation-capacity value, so the process
 uses the runtime's signed-integer representational maximum to remove its default
-four-thread backpressure. This does not allocate workers or impose a repository
-quota; provider and physical capacity remain observed facts. The formal provider
+thread backpressure while retaining the depth-two parentage boundary. This does
+not allocate workers or impose a repository quota; provider and physical
+capacity remain observed facts. The formal provider
 also requires the exact pinned model catalog file from inside the Host-selected
 immutable release and passes it explicitly to App Server. The provider rejects a
 relative, linked, multiply linked, non-regular, missing, or out-of-release catalog,
@@ -163,6 +171,13 @@ file is silently excluded. Each artifact retains its custody root and exact
 relative path. The adapter copies the complete inventory into a disjoint
 content-addressed seal store, verifies source identity again, and journals all
 sealed entries, including distinct paths with identical bytes.
+
+The worker also projects each attributable descendant final plaintext into one
+ordinary output text artifact carrying the child thread ID and its direct
+parent thread ID. Only final returned plaintext is projected; routine tool logs
+and hidden reasoning are not. These files use the existing complete output
+inventory and seal path, not a receipt, transcript schema, or parallel custody
+mechanism. The raw App Server event file remains retained as before.
 
 `verify_result(attempt_id)` rereads the current append-only journal and freshly
 rehashes the exact staged inventory and every sealed artifact. It returns a

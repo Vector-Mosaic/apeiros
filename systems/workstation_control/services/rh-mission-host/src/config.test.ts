@@ -25,21 +25,25 @@ const PINNED_MODEL_CATALOG_SOURCE = path.resolve(
 const PINNED_MODEL_CATALOG_SHA256 = 'afc476350aee69efab63a9c5560c534e358f341e9dd6b0b4b45a00fdc0de91f1'
 
 function modelProjection(): Record<string, unknown> {
+  const operations = [
+    'orient',
+    'retrieve',
+    'record_context',
+    'interpret_material',
+    'record_candidate',
+    'record_branch',
+    'synthesize',
+    'record_strategy',
+    'checkpoint',
+  ]
   const inputSchema = {
     type: 'object',
     properties: {
       operation: {
         type: 'string',
         enum: [
-          'orient',
-          'retrieve',
-          'record_context',
-          'interpret_material',
-          'record_candidate',
-          'record_branch',
-          'synthesize',
-          'record_strategy',
-          'checkpoint',
+          'usage',
+          ...operations,
         ],
       },
       input: { type: 'object' },
@@ -48,19 +52,32 @@ function modelProjection(): Record<string, unknown> {
     additionalProperties: false,
   }
   return {
-    schema_version: 'mathematical_research.mission_model_projection.v1',
-    allowed_operations: [
-      'orient',
-      'retrieve',
-      'record_context',
-      'interpret_material',
-      'record_candidate',
-      'record_branch',
-      'synthesize',
-      'record_strategy',
-      'checkpoint',
-    ],
+    schema_version: 'mathematical_research.mission_model_projection.v2',
+    allowed_operations: operations,
+    semantic_request_schema_version: 'mathematical_research.mission_semantic_request.v1',
     input_schema: inputSchema,
+    usage: {
+      index: {
+        schema_version: 'mathematical_research.mission_model_usage.v1',
+        tool: 'rh_mission',
+        status: 'ok',
+        semantic_operation_count: operations.length,
+        operations: operations.map((operation) => ({ operation })),
+      },
+      operation_guides: Object.fromEntries(
+        operations.map((operation) => [
+          operation,
+          {
+            schema_version: 'mathematical_research.mission_model_usage.v1',
+            tool: 'rh_mission',
+            status: 'ok',
+            operation,
+            input_schema: { type: 'object' },
+            examples: [{ call: { operation, input: {} } }],
+          },
+        ]),
+      ),
+    },
   }
 }
 
@@ -158,6 +175,14 @@ test('config owns only fixed transport identity and model launch facts', () => {
   assert.equal(config.modelCatalogPath, built.modelCatalogPath)
   assert.equal(config.codexHome, built.overrides.codexHome)
   assert.equal(config.missionModelProjection.inputSchema.type, 'object')
+  assert.equal('oneOf' in config.missionModelProjection.inputSchema, false)
+  assert.deepEqual(
+    (config.missionModelProjection.inputSchema.properties as Record<string, Record<string, unknown>>)
+      .operation?.enum,
+    ['usage', ...Object.keys(config.missionModelProjection.operationGuides)],
+  )
+  assert.equal(config.missionModelProjection.semanticRequestSchemaVersion, 'mathematical_research.mission_semantic_request.v1')
+  assert.equal(config.missionModelProjection.usageIndex.semantic_operation_count, 9)
   assert.deepEqual(config.trustedMcpServerIds, [])
   assert.deepEqual(config.trustedAppIds, [])
 })
@@ -288,7 +313,24 @@ test('config validates model-facing owner structure directly', () => {
   const projection = modelProjection()
   delete projection.input_schema
   fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
-  assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /pinned owner contract/)
+  assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /wrong closed shape/)
+})
+
+test('config rejects a top-level oneOf or model-authored schema version at the front door', () => {
+  const built = fixture()
+  const projection = modelProjection()
+  const inputSchema = projection.input_schema as Record<string, unknown>
+  inputSchema.oneOf = []
+  fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
+  assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /compact command grammar/)
+
+  const second = fixture()
+  const secondProjection = modelProjection()
+  const secondInputSchema = secondProjection.input_schema as Record<string, unknown>
+  const properties = secondInputSchema.properties as Record<string, unknown>
+  properties.schema_version = { type: 'string' }
+  fs.writeFileSync(second.projectionPath, JSON.stringify(secondProjection))
+  assert.throws(() => readMissionHostConfig('mission.rh', second.overrides), /front-door properties/)
 })
 
 test('config rejects the obsolete six-operation model projection', () => {

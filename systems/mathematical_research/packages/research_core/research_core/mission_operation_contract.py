@@ -26,8 +26,9 @@ MISSION_SEMANTIC_RESULT_SCHEMA_VERSION = (
     "mathematical_research.mission_semantic_result.v1"
 )
 MISSION_MODEL_PROJECTION_SCHEMA_VERSION = (
-    "mathematical_research.mission_model_projection.v1"
+    "mathematical_research.mission_model_projection.v2"
 )
+MISSION_MODEL_USAGE_SCHEMA_VERSION = "mathematical_research.mission_model_usage.v1"
 MISSION_CLI_PROJECTION_SCHEMA_VERSION = (
     "mathematical_research.mission_cli_projection.v1"
 )
@@ -55,6 +56,7 @@ MISSION_OPERATION_ORDER = (
     RECORD_STRATEGY,
     CHECKPOINT,
 )
+MISSION_MODEL_USAGE_OPERATION = "usage"
 
 
 class MissionOperationContractError(ValueError):
@@ -482,6 +484,177 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     ),
     RECORD_STRATEGY: _STRATEGY_INPUT,
     CHECKPOINT: _closed({}),
+}
+
+_MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
+    ORIENT: (
+        {"label": "Read the organized Mission panorama", "input": {}},
+    ),
+    RETRIEVE: (
+        {
+            "label": "Resolve one returned worker result by exact child thread id",
+            "input": {
+                "mode": "search",
+                "purpose": "Resolve the automatically captured returned result.",
+                "query": "feedface-e926-74fb-810c-7383ab69412c",
+            },
+        },
+        {
+            "label": "Read one exact preserved capture artifact",
+            "input": {
+                "mode": "read",
+                "purpose": "Read the exact captured result selected for interpretation.",
+                "ids": ["capture-artifact:raw-capture:example#0"],
+            },
+        },
+    ),
+    RECORD_CONTEXT: (
+        {
+            "label": "Record one shared question-shaped Context",
+            "input": {
+                "context_id": "context:shared-research-question",
+                "subject": "A shared mathematical question for two research branches.",
+                "question": "Which exact obstruction survives the current normalization?",
+                "material": [
+                    {
+                        "id": "evidence:current-obstruction",
+                        "why": "It supplies the indispensable current obstruction.",
+                    }
+                ],
+            },
+        },
+    ),
+    INTERPRET_MATERIAL: (
+        {
+            "label": "Interpret one existing captured worker result",
+            "input": {
+                "evidence_id": "evidence:captured-worker-result",
+                "capture_scopes": [
+                    {
+                        "captured_material_id": "raw-capture:example",
+                        "artifact_ordinal": 0,
+                        "exact_scope": "The complete returned worker result.",
+                        "coverage": "complete_artifact",
+                    }
+                ],
+                "interpretation": "The result proves only the stated bounded lemma.",
+                "scope": "The exact hypotheses stated in the captured result.",
+                "strength": "rigorous_bounded_result",
+                "limitations": ["No asymptotic extension is established."],
+                "significance": "It closes one current Strategy obligation.",
+            },
+        },
+        {
+            "label": "Adopt consequential root material into Evidence",
+            "input": {
+                "evidence_id": "evidence:adopted-root-material",
+                "capture_scopes": [
+                    {
+                        "adopted_root_material": {
+                            "channel": "web_search",
+                            "content": "Exact selected source text or root computation output.",
+                        },
+                        "exact_scope": "The exact selected root material above.",
+                        "coverage": "complete_artifact",
+                    }
+                ],
+                "interpretation": "The source supports the stated definition only.",
+                "scope": "The selected source passage.",
+                "strength": "source",
+                "limitations": ["No downstream theorem follows automatically."],
+                "significance": "It fixes the definition used by the active branch.",
+            },
+        },
+        {
+            "label": "Retain a reviewed capture with no current semantic delta",
+            "input": {
+                "judgment": "reviewed_no_current_semantic_delta",
+                "annotation_id": "annotation:no-current-delta",
+                "captured_material_id": "raw-capture:example",
+                "artifact_ordinal": 0,
+                "exact_scope": "The complete captured artifact.",
+                "coverage": "complete_artifact",
+                "lifecycle": "active",
+            },
+        },
+    ),
+    RECORD_CANDIDATE: (
+        {
+            "label": "Record one ordinary unproved Candidate",
+            "input": {
+                "candidate_id": "candidate:normalized-obstruction",
+                "proposal_kind": "lemma",
+                "exact_statement": "The normalized obstruction is positive at n=3.",
+                "standing": {
+                    "status": "open",
+                    "basis": "The exact finite calculation has not been generalized.",
+                },
+            },
+        },
+        {
+            "label": "Preserve a purported complete RH proof as an unverified Candidate",
+            "input": {
+                "candidate_id": "candidate:purported-complete-rh-proof",
+                "proposal_kind": "proof_architecture",
+                "exact_statement": "This purported argument proves the Riemann Hypothesis.",
+                "standing": {
+                    "status": "open",
+                    "basis": "The purported complete proof requires independent adversarial verification.",
+                    "scope": "Unverified purported complete RH proof.",
+                },
+                "mechanism": "A purported unconditional argument for every nontrivial zero.",
+                "scope_and_reach": "Complete proof of the Riemann Hypothesis.",
+                "non_inferences": [
+                    "Do not infer that RH is proved or that the Candidate has survived review."
+                ],
+            },
+        },
+    ),
+    RECORD_BRANCH: (
+        {
+            "label": "Record one mathematical Discovery Branch",
+            "input": {
+                "branch_id": "branch:normalized-obstruction",
+                "question": "Does the normalized obstruction persist?",
+                "leverage_fingerprint": "A surviving sign defect rules out this route.",
+                "target_hook": "candidate:normalized-obstruction",
+            },
+        },
+    ),
+    SYNTHESIZE: (
+        {
+            "label": "Relate two exact interpreted owner meanings",
+            "input": {
+                "relation_question": "Do the two exact obstructions compose?",
+                "inputs": [
+                    {"id": "evidence:first-obstruction", "role": "premise"},
+                    {"id": "evidence:second-obstruction", "role": "comparison"},
+                ],
+                "compatibility_analysis": "They use the same normalization.",
+                "derivation_or_incompatibility": "No stronger consequence is justified yet.",
+                "scope": "The two selected Evidence revisions only.",
+                "strength": "rigorous scoped comparison",
+                "edge_survival": "The shared-normalization composition edge survives.",
+            },
+        },
+    ),
+    RECORD_STRATEGY: (
+        {
+            "label": "Record one causal Mission-wide Strategy judgment",
+            "input": {
+                "mission_continuation": "continue",
+                "integrated_comparison": "The obstruction branch has the sharpest current discriminator.",
+                "reconsideration_conditions": [
+                    {
+                        "condition": "Reconsider when the obstruction fails the normalized test."
+                    }
+                ],
+            },
+        },
+    ),
+    CHECKPOINT: (
+        {"label": "End the current Executive Epoch", "input": {}},
+    ),
 }
 
 _READABLE_ITEM = _closed(
@@ -935,6 +1108,129 @@ def semantic_result_schema(operation: str) -> Mapping[str, Any]:
     )
 
 
+def _model_operation_guide(operation: str) -> dict[str, Any]:
+    item = mission_operation(operation)
+    examples = []
+    for example in _MODEL_INPUT_EXAMPLES[operation]:
+        examples.append(
+            {
+                "label": str(example["label"]),
+                "call": {
+                    "operation": operation,
+                    "input": deep_thaw(example["input"]),
+                },
+            }
+        )
+    return {
+        "schema_version": MISSION_MODEL_USAGE_SCHEMA_VERSION,
+        "tool": "rh_mission",
+        "status": "ok",
+        "command_grammar": '{"operation":"<usage-or-semantic-operation>","input":{...}}',
+        "operation": operation,
+        "purpose": str(item["purpose"]),
+        "effect": {
+            "class": str(item["effect"]["class"]),
+            "read_only": bool(item["effect"]["read_only"]),
+            "canonical": "none",
+            "public": "none",
+        },
+        "input_schema": deep_thaw(item["semantic_input_schema"]),
+        "examples": examples,
+        "correction": {
+            "usage_call": {
+                "operation": MISSION_MODEL_USAGE_OPERATION,
+                "input": {"for_operation": operation},
+            },
+            "instruction": (
+                "Retry only if this exact operation is still intended, preserving "
+                "the mathematical meaning while matching one published example "
+                "and the exact input schema."
+            ),
+        },
+    }
+
+
+def project_model_usage(
+    allowed_operations: Iterable[str] | None = None,
+    *,
+    for_operation: str | None = None,
+) -> Mapping[str, Any]:
+    """Project the zero-effect worker-facing handshake from the semantic owner."""
+
+    allowed = _subset(allowed_operations)
+    if for_operation is not None:
+        if for_operation not in allowed:
+            raise MissionOperationContractError(
+                "mission_operation_not_allowed",
+                "$.input.for_operation",
+                f"Operation {for_operation!r} is outside the authorized subset.",
+            )
+        return deep_freeze(_model_operation_guide(for_operation))
+    return deep_freeze(
+        {
+            "schema_version": MISSION_MODEL_USAGE_SCHEMA_VERSION,
+            "tool": "rh_mission",
+            "status": "ok",
+            "purpose": (
+                "Use one zero-effect handshake to learn the exact worker-facing RH "
+                "Mission command grammar before issuing a semantic owner operation."
+            ),
+            "command_grammar": '{"operation":"<usage-or-semantic-operation>","input":{...}}',
+            "safe_first_calls": [
+                {
+                    "label": "List the nine semantic operations",
+                    "call": {"operation": MISSION_MODEL_USAGE_OPERATION, "input": {}},
+                },
+                {
+                    "label": "Show one exact operation guide",
+                    "call": {
+                        "operation": MISSION_MODEL_USAGE_OPERATION,
+                        "input": {"for_operation": RETRIEVE},
+                    },
+                },
+            ],
+            "side_effects": {
+                "writes_mission": False,
+                "canonical": "none",
+                "public": "none",
+                "provider": "none",
+                "credential": "none",
+            },
+            "semantic_operation_count": len(allowed),
+            "operations": [
+                {
+                    "operation": operation,
+                    "purpose": str(mission_operation(operation)["purpose"]),
+                    "effect_class": str(
+                        mission_operation(operation)["effect"]["class"]
+                    ),
+                    "read_only": bool(
+                        mission_operation(operation)["effect"]["read_only"]
+                    ),
+                    "usage_call": {
+                        "operation": MISSION_MODEL_USAGE_OPERATION,
+                        "input": {"for_operation": operation},
+                    },
+                }
+                for operation in allowed
+            ],
+            "errors": [
+                {
+                    "code": "mission_operation_request_invalid",
+                    "meaning": (
+                        "The selected semantic input differs from its exact owner "
+                        "schema; use the returned targeted guide before retrying."
+                    ),
+                },
+                {
+                    "code": "mission_operation_not_allowed",
+                    "meaning": "The selected operation is not one of the nine authorized operations.",
+                },
+            ],
+        }
+    )
+
+
 def project_model_operations(
     allowed_operations: Iterable[str] | None = None,
 ) -> Mapping[str, Any]:
@@ -942,19 +1238,44 @@ def project_model_operations(
     input_schema = {
         "type": "object",
         "description": (
-            "RH Mission semantic console. Every call executes immediately; never "
-            "call an operation merely to probe it. Choose one intended executive "
-            "judgment from the per-operation descriptions; trusted owners derive "
-            "identity, authority, state, time, custody, and resources. Checkpoint "
-            "is a terminal handoff after durable work or a truthful Strategy "
-            "decision, not a substitute for either."
+            "RH Mission console. The zero-effect usage command teaches the exact "
+            "input for one of nine semantic operations. Every non-usage operation "
+            "executes immediately through the Mission owner."
         ),
-        "oneOf": [deep_thaw(semantic_request_schema(item)) for item in allowed],
+        "additionalProperties": False,
+        "properties": {
+            "operation": {
+                "type": "string",
+                "enum": [MISSION_MODEL_USAGE_OPERATION, *allowed],
+                "description": (
+                    "Use usage for safe interface discovery; the remaining nine "
+                    "values are immediate Mission semantic operations."
+                ),
+            },
+            "input": {
+                "type": "object",
+                "description": (
+                    "For usage pass {} or {\"for_operation\":\"<operation>\"}. "
+                    "For a semantic operation use its exact targeted usage guide."
+                ),
+            },
+        },
+        "required": ["operation", "input"],
     }
     projection = {
         "schema_version": MISSION_MODEL_PROJECTION_SCHEMA_VERSION,
         "allowed_operations": list(allowed),
+        "semantic_request_schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
         "input_schema": input_schema,
+        "usage": {
+            "index": deep_thaw(project_model_usage(allowed)),
+            "operation_guides": {
+                operation: deep_thaw(
+                    project_model_usage(allowed, for_operation=operation)
+                )
+                for operation in allowed
+            },
+        },
     }
     return deep_freeze(projection)
 
@@ -1164,6 +1485,9 @@ __all__ = [
     "MISSION_INTERFACE_EXECUTE_METHOD",
     "MISSION_INTERFACE_PREVIEW_METHOD",
     "MISSION_OPERATION_CONTRACT_SCHEMA_VERSION",
+    "MISSION_MODEL_PROJECTION_SCHEMA_VERSION",
+    "MISSION_MODEL_USAGE_OPERATION",
+    "MISSION_MODEL_USAGE_SCHEMA_VERSION",
     "MISSION_OPERATION_ORDER",
     "MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION",
     "MISSION_SEMANTIC_RESULT_SCHEMA_VERSION",
@@ -1182,6 +1506,7 @@ __all__ = [
     "parse_semantic_request_bytes",
     "project_cli_operations",
     "project_model_operations",
+    "project_model_usage",
     "project_operation_capabilities",
     "semantic_request_schema",
     "semantic_result_schema",

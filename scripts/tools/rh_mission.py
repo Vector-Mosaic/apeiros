@@ -1775,8 +1775,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 {
                     "code": exc.code,
                     "message": str(exc),
+                    "location": getattr(exc, "location", None),
                     "missing_owner_primitives": list(
                         getattr(exc, "missing_owner_primitives", ())
+                    ),
+                    "retry_hint": (
+                        "Use the model-facing targeted usage guide for this operation "
+                        "or run the CLI usage handshake before retrying."
                     ),
                 }
             ],

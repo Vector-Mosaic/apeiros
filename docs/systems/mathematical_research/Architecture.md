@@ -317,6 +317,14 @@ future architecture change that proves a genuinely new non-overlapping semantic
 job. The redundant operations forbidden above remain forbidden; fields, schema
 layout, and error envelopes remain implementation decisions.
 
+The same console has one zero-effect `usage` handshake at its transport
+boundary. `usage` is not a tenth semantic capability: it does not open the
+Store, execute an owner operation, or alter Mission state. It gives the root
+executive the exact operation-specific input shape and minimal valid examples
+derived from the one canonical operation contract. Semantic failures preserve
+their exact location and return the smallest operation-specific corrective
+call instead of forcing schema guessing.
+
 ### Property-local failure, correction, and salvage
 
 Operational containment, semantic preservation, useful outcome, and correction
@@ -580,8 +588,11 @@ contradiction.
 
 A purported complete RH proof or disproof creates an A1 research hold before
 it creates any Admission or disclosure status. The exact Candidate and
-Evidence are frozen, broad speculation pauses, and only bounded independent
-verification permitted by the active authorization may continue. A1 remains
+Evidence are frozen, broad speculation pauses, the exact Candidate becomes a
+causal input to a `pause` Strategy, and checkpoint surfaces the OPEN A1 for
+directed independent reconstruction or falsification. A purported complete
+claim from a descendant follows the same route through the root executive.
+A1 remains
 explicitly unverified and has no canonical or public effect. An integrity,
 authority, security, or safety problem creates a dependency-scoped A2 freeze
 and takes precedence over contaminated A1 material.

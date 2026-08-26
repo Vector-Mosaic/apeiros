@@ -159,6 +159,17 @@ bypass or clear the hold. Any future canonical admission and any public
 disclosure require their own separately authorized, independently grounded
 boundary.
 
+The root executive must immediately route a purported complete claim from
+itself or any descendant through `record_candidate`, treat it as unverified,
+pause broad exploration, and cite the exact current Candidate in Strategy
+`causal_inputs`. An OPEN Candidate A1 is a checkpoint guard: checkpoint is
+rejected until current Strategy is `pause` and carries every exact OPEN A1
+Candidate reference. Recovery exposes the proof-neutral A1 projection and its
+full Candidate retrieval handle without turning A1 plumbing into a new owner,
+receipt, or semantic operation. The projection is revision-aware: advancing a
+Candidate head neither aliases nor hides an older exact OPEN A1, and a resolved
+A1 remains readable history but is not a checkpoint blocker.
+
 ## Branch, synthesis, and Strategy contract
 
 Only `record_branch` changes Branch identity, genealogy, relations, attention,
@@ -222,6 +233,10 @@ closeout decision, before retrying. This is a causal guard against using an
 immediate no-op checkpoint call as a terminal probe. It is not a research
 score, activity quota, required choreography, semantic-completeness validator,
 or receipt; it assigns no mathematical value to the intervening commit.
+
+The same checkpoint readback enforces the Candidate A1 pause-and-citation rule
+above. This is claim-directed routing, not proof admission or a generic
+completion gate.
 
 A fresh Executive Epoch receives new authority and begins undecided. Recovery
 may verify retained state, reissue current authority, and reconcile an in-flight

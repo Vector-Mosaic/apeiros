@@ -53,6 +53,7 @@ type EpochScenario =
   | Readonly<{ kind: 'core_cancel_dynamic' }>
   | Readonly<{ kind: 'core_cancel_material' }>
   | Readonly<{ kind: 'formal_attempt' }>
+  | Readonly<{ kind: 'corrective_error' }>
   | Readonly<{ kind: 'pre_identity_start_failure'; stopFailure?: string }>
   | Readonly<{ kind: 'resume_contract_failure' }>
   | Readonly<{ kind: 'resume_usage_limited' }>
@@ -115,6 +116,51 @@ const MISSION_EXECUTION_POLICY: JsonObject = {
     protected_credentials_access: 'denied',
   },
   automatic_installation: false,
+}
+const SEMANTIC_OPERATIONS = [
+  'orient',
+  'retrieve',
+  'record_context',
+  'interpret_material',
+  'record_candidate',
+  'record_branch',
+  'synthesize',
+  'record_strategy',
+  'checkpoint',
+] as const
+
+function assertSemanticRequestForTest(value: unknown): asserts value is JsonObject {
+  assert.equal(isRecordForTest(value), true)
+  const request = value as JsonObject
+  assert.deepEqual(Object.keys(request).sort(), ['input', 'operation', 'schema_version'])
+  assert.equal(request.schema_version, 'mathematical_research.mission_semantic_request.v1')
+  assert.equal(SEMANTIC_OPERATIONS.includes(request.operation as typeof SEMANTIC_OPERATIONS[number]), true)
+  assert.equal(isRecordForTest(request.input), true)
+  const input = request.input as JsonObject
+  if (request.operation === 'retrieve') {
+    if (input.mode === 'search') {
+      assert.deepEqual(Object.keys(input).sort(), ['mode', 'purpose', 'query'])
+      assert.equal(typeof input.query, 'string')
+    } else {
+      assert.equal(input.mode, 'read')
+      assert.deepEqual(Object.keys(input).sort(), ['ids', 'mode', 'purpose'])
+      assert.equal(Array.isArray(input.ids) && input.ids.length > 0, true)
+    }
+  } else if (request.operation === 'interpret_material') {
+    assert.equal(typeof input.evidence_id, 'string')
+    assert.equal(Array.isArray(input.capture_scopes) && input.capture_scopes.length > 0, true)
+    assert.equal(typeof input.interpretation, 'string')
+    assert.equal(typeof input.scope, 'string')
+    assert.equal(typeof input.strength, 'string')
+    assert.equal(Array.isArray(input.limitations), true)
+    assert.equal(typeof input.significance, 'string')
+  } else if (request.operation === 'record_strategy') {
+    assert.equal(['continue', 'pause', 'closeout'].includes(String(input.mission_continuation)), true)
+    assert.equal(typeof input.integrated_comparison, 'string')
+    assert.equal(Array.isArray(input.reconsideration_conditions), true)
+  } else if (request.operation === 'checkpoint') {
+    assert.deepEqual(input, {})
+  }
 }
 
 function freshState(config: MissionHostConfig): MissionHostState {
@@ -182,6 +228,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   onAuthorize: (() => void) | null = null
   onBind: ((input: BindExecutiveEpochInput) => void) | null = null
   onFailure: (() => void) | null = null
+  recoveryRawCaptures: JsonObject[] = []
 
   private recoveryCut: JsonObject | null = null
   private latestExecutiveEpoch: JsonObject | null = null
@@ -436,7 +483,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
               unincorporated_owner_refs: [],
             }
           : null,
-        raw_captures: [],
+        raw_captures: structuredClone(this.recoveryRawCaptures),
         post_cut_transitions: [],
       },
       latest_executive_epoch: latestExecutiveEpoch,
@@ -494,6 +541,22 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     binding: SemanticOperationBinding,
     signal?: AbortSignal,
   ): Promise<JsonObject> {
+    if (
+      isRecordForTest(request) &&
+      request.operation === 'record_candidate' &&
+      isRecordForTest(request.input) &&
+      isRecordForTest(request.input.standing) &&
+      request.input.standing.basis === ''
+    ) {
+      throw new MissionBridgeError('Mission semantic request was rejected by the owner contract', 2, [
+        {
+          code: 'mission_operation_request_invalid',
+          message: '$.input.standing.basis is required.',
+          location: '$.input.standing.basis',
+        },
+      ])
+    }
+    assertSemanticRequestForTest(request)
     if (signal) {
       this.semanticSignals.push(signal)
     }
@@ -696,20 +759,13 @@ class ScriptedBoundary {
   }
 
   private toolCall(tool: string, argumentsValue: Record<string, unknown>, suffix: string): any {
-    const semanticArguments =
-      tool === 'rh_mission'
-        ? {
-            schema_version: 'mathematical_research.mission_semantic_request.v1',
-            ...argumentsValue,
-          }
-        : argumentsValue
     return {
       threadId: this.threadId,
       turnId: `turn.${this.threadId}`,
       callId: `call.${this.threadId}.${suffix}`,
       tool,
       namespace: null,
-      arguments: semanticArguments,
+      arguments: argumentsValue,
     }
   }
 
@@ -779,7 +835,10 @@ class ScriptedBoundary {
     }
     if (this.scenario.kind === 'large_read_unconsumed_usage_limited') {
       const projected = await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission', { operation: 'retrieve', input: { handle: 'ordinary.large' } }, 'large'),
+        this.toolCall('rh_mission', {
+          operation: 'retrieve',
+          input: { mode: 'read', purpose: 'Read the exact large owner result.', ids: ['ordinary.large'] },
+        }, 'large'),
       )
       const page = JSON.parse(projected.contentItems[0].text) as Record<string, unknown>
       assert.equal(page.transport, 'host_private_json_pages')
@@ -795,7 +854,10 @@ class ScriptedBoundary {
     }
     if (this.scenario.kind === 'large_read_final_page_unacknowledged_usage_limited') {
       let projected = await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission', { operation: 'retrieve', input: { handle: 'ordinary.large' } }, 'large'),
+        this.toolCall('rh_mission', {
+          operation: 'retrieve',
+          input: { mode: 'read', purpose: 'Read the exact large owner result.', ids: ['ordinary.large'] },
+        }, 'large'),
       )
       let page = JSON.parse(projected.contentItems[0].text) as Record<string, unknown>
       assert.equal(page.transport, 'host_private_json_pages')
@@ -822,7 +884,10 @@ class ScriptedBoundary {
     if (this.scenario.kind === 'core_cancel_dynamic') {
       const controller = new AbortController()
       const pending = this.callbacks.onDynamicToolCall(
-        this.toolCall('rh_mission', { operation: 'retrieve', input: { handle: 'ordinary.large' } }, 'cancel'),
+        this.toolCall('rh_mission', {
+          operation: 'retrieve',
+          input: { mode: 'read', purpose: 'Read the exact large owner result.', ids: ['ordinary.large'] },
+        }, 'cancel'),
         { signal: controller.signal },
       )
       controller.abort('core_usage_limited')
@@ -847,7 +912,10 @@ class ScriptedBoundary {
     }
     if (this.scenario.kind === 'large_read_tamper') {
       const projected = await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission', { operation: 'retrieve', input: { handle: 'ordinary.large' } }, 'large'),
+        this.toolCall('rh_mission', {
+          operation: 'retrieve',
+          input: { mode: 'read', purpose: 'Read the exact large owner result.', ids: ['ordinary.large'] },
+        }, 'large'),
       )
       const page = JSON.parse(projected.contentItems[0].text) as Record<string, unknown>
       assert.equal(page.transport, 'host_private_json_pages')
@@ -920,7 +988,10 @@ class ScriptedBoundary {
     }
     if (this.scenario.kind === 'large_read') {
       let projected = await this.requireSuccessfulToolCall(
-        this.toolCall('rh_mission', { operation: 'retrieve', input: { handle: 'ordinary.large' } }, 'large'),
+        this.toolCall('rh_mission', {
+          operation: 'retrieve',
+          input: { mode: 'read', purpose: 'Read the exact large owner result.', ids: ['ordinary.large'] },
+        }, 'large'),
       )
       let page = JSON.parse(projected.contentItems[0].text) as Record<string, unknown>
       let encoded = ''
@@ -969,6 +1040,87 @@ class ScriptedBoundary {
       )
       return
     }
+    if (this.scenario.kind === 'corrective_error') {
+      for (const hostileOperation of ['__proto__', 'toString']) {
+        const hostile = await this.callbacks.onDynamicToolCall(
+          this.toolCall(
+            'rh_mission',
+            { operation: hostileOperation, input: {} },
+            `hostile-operation.${hostileOperation}`,
+          ),
+          { signal: this.operationController.signal },
+        )
+        assert.equal(hostile.success, false)
+        const hostilePayload = JSON.parse(hostile.contentItems[0]?.text ?? '{}') as JsonObject
+        assert.deepEqual((hostilePayload.correction as JsonObject).usage_call, {
+          operation: 'usage',
+          input: {},
+        })
+      }
+      const hostileUsage = await this.callbacks.onDynamicToolCall(
+        this.toolCall(
+          'rh_mission',
+          { operation: 'usage', input: { for_operation: '__proto__' } },
+          'hostile-usage-selector',
+        ),
+        { signal: this.operationController.signal },
+      )
+      assert.equal(hostileUsage.success, false)
+      const hostileUsagePayload = JSON.parse(
+        hostileUsage.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      assert.equal((hostileUsagePayload.error as JsonObject).code, 'mission_usage_request_invalid')
+      const unsupported = await this.callbacks.onDynamicToolCall(
+        this.toolCall(
+          'rh_mission',
+          { operation: 'invented_operation', input: {} },
+          'unsupported-operation',
+        ),
+        { signal: this.operationController.signal },
+      )
+      assert.equal(unsupported.success, false)
+      const unsupportedPayload = JSON.parse(
+        unsupported.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      assert.deepEqual((unsupportedPayload.correction as JsonObject).usage_call, {
+        operation: 'usage',
+        input: {},
+      })
+      assert.deepEqual(
+        (unsupportedPayload.correction as JsonObject).allowed_semantic_operations,
+        [...SEMANTIC_OPERATIONS],
+      )
+      const rejected = await this.callbacks.onDynamicToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'record_candidate',
+            input: {
+              candidate_id: 'candidate:missing-standing-basis',
+              proposal_kind: 'lemma',
+              exact_statement: 'A bounded candidate statement.',
+              standing: { status: 'open', basis: '' },
+            },
+          },
+          'corrective-error',
+        ),
+        { signal: this.operationController.signal },
+      )
+      assert.equal(rejected.success, false)
+      const payload = JSON.parse(rejected.contentItems[0]?.text ?? '{}') as JsonObject
+      assert.equal((payload.correction as JsonObject).location, '$.input.standing.basis')
+      assert.deepEqual((payload.correction as JsonObject).usage_call, {
+        operation: 'usage',
+        input: { for_operation: 'record_candidate' },
+      })
+      assert.equal(isRecordForTest((payload.correction as JsonObject).input_schema), true)
+      assert.equal(Array.isArray((payload.correction as JsonObject).examples), true)
+      await this.recordContinuation('closeout', 'strategy')
+      await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
+      )
+      return
+    }
     if (this.scenario.kind === 'semantic_stop') {
       await this.recordContinuation('closeout', 'strategy')
       await this.requireSuccessfulToolCall(
@@ -979,6 +1131,26 @@ class ScriptedBoundary {
     if (this.scenario.kind !== 'checkpoint') {
       return
     }
+    const usageIndex = await this.requireSuccessfulToolCall(
+      this.toolCall('rh_mission', { operation: 'usage', input: {} }, 'usage-index'),
+    )
+    const usageIndexPayload = JSON.parse(usageIndex.contentItems[0]?.text ?? '{}') as JsonObject
+    assert.equal(usageIndexPayload.semantic_operation_count, SEMANTIC_OPERATIONS.length)
+    assert.deepEqual(
+      (usageIndexPayload.operations as JsonObject[]).map(({ operation }) => operation),
+      [...SEMANTIC_OPERATIONS],
+    )
+    const retrieveGuide = await this.requireSuccessfulToolCall(
+      this.toolCall(
+        'rh_mission',
+        { operation: 'usage', input: { for_operation: 'retrieve' } },
+        'usage-retrieve',
+      ),
+    )
+    const retrieveGuidePayload = JSON.parse(retrieveGuide.contentItems[0]?.text ?? '{}') as JsonObject
+    assert.equal(retrieveGuidePayload.operation, 'retrieve')
+    assert.equal(isRecordForTest(retrieveGuidePayload.input_schema), true)
+    assert.equal(Array.isArray(retrieveGuidePayload.examples), true)
     for (let index = 0; index < this.scenario.workerCount; index += 1) {
       const childThreadId = `${this.threadId}.child.${index}`
       await this.callbacks.onNativeMaterialObserved({
@@ -1001,7 +1173,25 @@ class ScriptedBoundary {
     await this.requireSuccessfulToolCall(
       this.toolCall(
         'rh_mission',
-        { operation: 'interpret_material', input: { summary: 'Use the mathematically relevant material.' } },
+        {
+          operation: 'interpret_material',
+          input: {
+            evidence_id: 'evidence:useful-worker-material',
+            capture_scopes: [
+              {
+                captured_material_id: 'raw-capture:useful-worker-material',
+                artifact_ordinal: 0,
+                exact_scope: 'The complete returned worker result.',
+                coverage: 'complete_artifact',
+              },
+            ],
+            interpretation: 'The captured result advances the exact assigned mathematical route.',
+            scope: 'The exact returned worker result.',
+            strength: 'heuristic',
+            limitations: ['No broader theorem is inferred by this test.'],
+            significance: 'The result is relevant to the current Strategy decision.',
+          },
+        },
         'interpret',
       ),
     )
@@ -1364,6 +1554,55 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     fs.promises.mkdir(runtimeDir, { recursive: true }),
     fs.promises.mkdir(codexHome, { recursive: true }),
   ])
+  const operationGuides = Object.fromEntries(
+    SEMANTIC_OPERATIONS.map((operation) => [
+      operation,
+      {
+        schema_version: 'mathematical_research.mission_model_usage.v1',
+        tool: 'rh_mission',
+        status: 'ok',
+        operation,
+        input_schema:
+          operation === 'retrieve'
+            ? {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: { const: 'search' },
+                      purpose: { type: 'string' },
+                      query: { type: 'string' },
+                    },
+                    required: ['mode', 'purpose', 'query'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      mode: { const: 'read' },
+                      purpose: { type: 'string' },
+                      ids: { type: 'array', items: { type: 'string' }, minItems: 1 },
+                    },
+                    required: ['mode', 'purpose', 'ids'],
+                    additionalProperties: false,
+                  },
+                ],
+              }
+            : { type: 'object' },
+        examples: [
+          {
+            call: {
+              operation,
+              input:
+                operation === 'retrieve'
+                  ? { mode: 'read', purpose: 'Read one exact owner result.', ids: ['owner:example'] }
+                  : {},
+            },
+          },
+        ],
+      },
+    ]),
+  )
   const config: MissionHostConfig = {
     repoRoot,
     releaseSha: 'a'.repeat(40),
@@ -1380,7 +1619,24 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     missionScriptPath: path.join(repoRoot, 'scripts', 'rh_mission.py'),
     missionModelProjectionPath: path.join(repoRoot, '.vector-mosaic-rh-mission-model-projection.json'),
     missionModelProjection: {
-      inputSchema: { type: 'object' },
+      inputSchema: {
+        type: 'object',
+        properties: {
+          operation: { enum: ['usage', ...SEMANTIC_OPERATIONS] },
+          input: { type: 'object' },
+        },
+        required: ['operation', 'input'],
+        additionalProperties: false,
+      },
+      semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
+      usageIndex: {
+        schema_version: 'mathematical_research.mission_model_usage.v1',
+        tool: 'rh_mission',
+        status: 'ok',
+        semantic_operation_count: SEMANTIC_OPERATIONS.length,
+        operations: SEMANTIC_OPERATIONS.map((operation) => ({ operation })),
+      },
+      operationGuides,
     },
     projectId: 'project.riemann_hypothesis',
     missionId: 'mission.example.rh.fixture6',
@@ -1510,6 +1766,11 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /noncanonical research epoch/)
     assert.doesNotMatch(prompt, /bounded epoch/)
     assert.match(prompt, /root executive creates branch researchers/)
+    assert.match(prompt, /Actual capability card/)
+    assert.match(prompt, /root executive = rh_mission, rh_mission_page, rh_formal_attempt, shell, web search, and native delegation/)
+    assert.match(prompt, /branch researcher = shell, web search, and native delegation to leaves/)
+    assert.match(prompt, /leaf helper = shell and web search with no descendants/)
+    assert.match(prompt, /selected extra capabilities = none/)
     assert.match(prompt, /branch researcher may create leaf helpers/)
     assert.match(prompt, /receives their results directly/)
     assert.match(prompt, /root does not relay helper traffic/)
@@ -1528,7 +1789,13 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /Honor the current Mission-owned purpose/)
     assert.match(prompt, /every Mission owner-console operation in this root executive/)
     assert.match(prompt, /Worker threads cannot access rh_mission/)
-    assert.match(prompt, /complete nine-operation schema is already present/)
+    assert.match(prompt, /Begin with the zero-effect usage call/)
+    assert.match(prompt, /purported complete proof or disproof of RH/)
+    assert.match(prompt, /preserve the exact claim immediately with record_candidate/)
+    assert.match(prompt, /unverified, proof-neutral Candidate/)
+    assert.match(prompt, /Pause broad exploration/)
+    assert.match(prompt, /Candidate a causal input to Strategy/)
+    assert.match(prompt, /independent reconstruction and adversarial falsification/)
     assert.match(prompt, /preserve one shared mathematical question and its indispensable owner ground in Context/)
     assert.match(prompt, /pinned V1 depth-two boundary permits executive to researcher to leaf-helper delegation/)
     assert.match(prompt, /forbids a leaf helper from spawning/)
@@ -1542,9 +1809,9 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /do not create one Context per worker/)
     assert.match(prompt, /adopted_root_material/)
     assert.match(prompt, /do not archive routine tool traffic/)
-    assert.match(prompt, /Retrieve only the exact backing material needed/)
-    assert.match(prompt, /Every call executes immediately/)
-    assert.match(prompt, /never call an operation to probe/)
+    assert.match(prompt, /retrieve only the exact backing material needed/i)
+    assert.match(prompt, /every other operation executes immediately/i)
+    assert.match(prompt, /Use targeted usage rather than guessing/)
     assert.match(prompt, /selected bets, discriminators, and reconsideration conditions as active research direction/)
     assert.match(prompt, /collaboration wait timeout is only a polling wakeup/i)
     assert.match(prompt, /currently unfinished work/)
@@ -1598,12 +1865,21 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
       description: string
     }>).find(({ name }) => name === 'rh_mission')
     assert.ok(missionTool)
-    assert.match(missionTool.description, /Every call executes immediately/)
+    assert.match(missionTool.description, /Safe first call/)
+    assert.match(missionTool.description, /Usage has no effect/)
+    assert.match(missionTool.description, /other nine operations execute immediately/)
     assert.match(missionTool.description, /current Strategy is active direction/)
-    assert.match(missionTool.description, /Checkpoint is a terminal handoff/)
-    assert.match(missionTool.description, /never a substitute/)
+    assert.match(missionTool.description, /checkpoint is a terminal owner handoff/i)
+    const missionInputSchema = (missionTool as unknown as { inputSchema: JsonObject }).inputSchema
+    assert.equal('oneOf' in missionInputSchema, false)
+    assert.deepEqual(
+      ((missionInputSchema.properties as JsonObject).operation as JsonObject).enum,
+      ['usage', ...SEMANTIC_OPERATIONS],
+    )
+    assert.equal('schema_version' in (missionInputSchema.properties as JsonObject), false)
     const successorInstructions = String(successorRequest.developerInstructions)
     assert.match(successorInstructions, /Begin undecided/i)
+    assert.doesNotMatch(successorInstructions, /Recovery-first task/)
     const openingMarker = 'Current owner recovery opening:\n'
     const openingOffset = successorInstructions.indexOf(openingMarker)
     assert.notEqual(openingOffset, -1)
@@ -1646,6 +1922,21 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.doesNotMatch(
       successorInstructions,
       /first use|before owner Executive Epoch authority/i,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('owner validation rejection keeps its exact location and targeted model correction', async () => {
+  const harness = await createHarness([{ kind: 'corrective_error' }])
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.deepEqual(
+      harness.bridge.semantics.map(({ request }) => (request as JsonObject).operation),
+      ['record_strategy', 'checkpoint'],
     )
   } finally {
     await cleanup(harness)
@@ -1983,6 +2274,19 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
   const harness = await createHarness([{ kind: 'semantic_stop' }])
   harness.bridge.seedFailure(null, 'boundary_failure', 'epoch.owner-terminal')
   harness.bridge.setContinuation('pause')
+  harness.bridge.recoveryRawCaptures = [
+    {
+      capture_id: 'capture.recovered.output.1',
+      capture_kind: 'output',
+      executive_epoch_id: 'epoch.owner-terminal',
+      observation_id: 'output.thread.child',
+      assignment_id: 'assignment.thread.child',
+      project_commit: 1,
+      retrieval_handle: 'capture:capture.recovered.output.1',
+      late_classification: 'at_or_before_terminal',
+      artifacts: [],
+    },
+  ]
   try {
     const result = await createHost(harness).run()
 
@@ -1993,6 +2297,12 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
       String(harness.boundaryFactory.requests[0]!.developerInstructions),
       /explicit operator start reopens one reconsideration epoch after a Strategy pause/,
     )
+    const instructions = String(harness.boundaryFactory.requests[0]!.developerInstructions)
+    assert.match(instructions, /Recovery-first task/)
+    assert.match(instructions, /retained 1 output capture/)
+    assert.match(instructions, /Do not repeat a computation or source lookup/)
+    assert.match(instructions, /Delegate only for an exact conflict or missing link/)
+    assert.match(instructions, /record truthful Strategy, checkpoint, and pause/)
   } finally {
     await cleanup(harness)
   }

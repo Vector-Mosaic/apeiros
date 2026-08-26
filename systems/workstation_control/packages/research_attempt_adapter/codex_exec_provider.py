@@ -69,10 +69,12 @@ _CODEX_REASONING_EFFORT = "ultra"
 _BASELINE_CAPABILITIES = frozenset({"shell", "web_search", "native_delegation"})
 _PERMISSION_ID = "wc_formal_attempt"
 _LOCAL_ENVIRONMENT_ID = "local"
-# Codex 0.144.1 has no null/unbounded V2 thread-capacity representation.  Its
+# Codex 0.144.1 has no null/unbounded V1 thread-capacity representation. Its
 # signed-integer maximum removes the product default without preallocating jobs;
-# actual provider and machine capacity remain observed facts.
-_UNBOUNDED_V2_THREAD_CAPACITY = "9223372036854775807"
+# actual provider and machine capacity remain observed facts. Depth remains a
+# structural parentage boundary rather than a worker-count quota.
+_UNBOUNDED_V1_THREAD_CAPACITY = "9223372036854775807"
+_FORMAL_DELEGATION_MAX_DEPTH = 2
 
 
 class CodexExecProvider:
@@ -201,8 +203,9 @@ class CodexExecProvider:
             "features.goals=false",
             "features.in_app_browser=false",
             "features.multi_agent=true",
-            "features.multi_agent_v2.max_concurrent_threads_per_session="
-            + _UNBOUNDED_V2_THREAD_CAPACITY,
+            "features.multi_agent_v2.enabled=false",
+            f"agents.max_depth={_FORMAL_DELEGATION_MAX_DEPTH}",
+            "agents.max_threads=" + _UNBOUNDED_V1_THREAD_CAPACITY,
             "features.plugin_sharing=false",
             "features.plugins=false",
             "features.remote_plugin=false",
@@ -437,8 +440,8 @@ class CodexExecProvider:
             "features.goals": False,
             "features.in_app_browser": False,
             "features.multi_agent": "native_delegation" in spec.baseline_capabilities,
-            "features.multi_agent_v2.enabled": "native_delegation"
-            in spec.baseline_capabilities,
+            "features.multi_agent_v2.enabled": False,
+            "agents.max_depth": _FORMAL_DELEGATION_MAX_DEPTH,
             "features.plugin_sharing": False,
             "features.remote_plugin": False,
             "features.remote_models": False,
@@ -493,6 +496,31 @@ class CodexExecProvider:
                 selected.local_roots, resolved_local_roots, strict=True
             )
         ]
+        baseline_labels = [
+            label
+            for capability, label in (
+                ("shell", "secretless shell/Python"),
+                ("web_search", "provider-hosted live web search"),
+                ("native_delegation", "native delegation"),
+            )
+            if capability in spec.baseline_capabilities
+        ]
+        capability_guidance = (
+            "Provider-native capabilities enabled for this Attempt: "
+            + (", ".join(baseline_labels) if baseline_labels else "none")
+            + ". Use their provider-supplied schemas as the usage authority; do not "
+            "invent wrappers or guess unsupported calls."
+        )
+        delegation_guidance = (
+            " Native delegation uses one clean hierarchy: this formal root may create "
+            "branch researchers; a branch researcher may create leaf helpers; leaves "
+            "cannot create descendants. Width remains adaptive rather than fixed, and "
+            "each researcher synthesizes its leaf results before returning. Descendant "
+            "final plaintext and direct parentage are retained automatically through "
+            "the existing sealed Attempt output path."
+            if "native_delegation" in spec.baseline_capabilities
+            else ""
+        )
         return {
             "cwd": spec.scratch_directory,
             "approvalPolicy": "never",
@@ -500,7 +528,9 @@ class CodexExecProvider:
             "developerInstructions": (
                 "Execute only this Workstation-owned formal Attempt. Read the immutable "
                 "bootstrap manifest and retain all factual work under the supplied output "
-                "or scratch root. Do not treat operational execution as mathematical acceptance."
+                "or scratch root. Do not treat operational execution as mathematical acceptance. "
+                + capability_guidance
+                + delegation_guidance
             ),
             "model": _CODEX_MODEL,
             "modelProvider": _CODEX_MODEL_PROVIDER,

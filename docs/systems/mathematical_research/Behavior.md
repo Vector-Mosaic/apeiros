@@ -73,11 +73,16 @@ quota, or progress percentage. Storage commits and Host actions are
 implementation effects beneath these semantic owners, not additional research
 operations.
 
-The model projection describes every operation separately. Every `rh_mission`
-call executes the selected operation immediately; a call is not a probe or
-preview. The current Strategy's selected bets, discriminators, and
-reconsideration conditions are active direction until the executive executes,
-challenges, or truthfully revises them.
+The model projection exposes a compact closed front door. Its safe first call
+is zero-effect `usage`, optionally narrowed to one exact operation. `usage`
+returns owner-derived purpose, effect, input schema, named variants, and minimal
+valid examples without entering the Store or becoming a tenth semantic
+operation. Every one of the nine semantic calls executes immediately. A
+rejected semantic shape preserves the exact failing location and returns the
+targeted usage call and examples needed to correct it. The current Strategy's
+selected bets, discriminators, and reconsideration conditions are active
+direction until the executive executes, challenges, or truthfully revises
+them.
 
 ## Adaptive research and learning
 
@@ -160,7 +165,17 @@ integrity failure stops further mutation until reconciled.
 Any Candidate that purports to prove or disprove RH is preservation-first. It
 remains protected by Candidate A1 even if the author labels it complete. No
 Mission operation, formal result, or green verification clears that protection,
-admits the Candidate, changes canonical RH status, or publishes it.
+admits the Candidate, changes canonical RH status, or publishes it. The root
+immediately records such a claim from itself or any descendant, pauses broad
+exploration, cites the exact Candidate as a Strategy causal input, and
+checkpoints it for directed independent reconstruction or falsification. The
+checkpoint owner rejects a continuation cut while an OPEN A1 lacks either the
+pause or the exact causal citation. Direct recovery surfaces the OPEN,
+proof-neutral A1 through its Candidate and does not misrepresent the internal
+preservation Evidence as an ordinary interpreted Mission result. A later
+revision of the same Candidate does not hide, relabel, or discharge an earlier
+exact A1: recovery and the checkpoint guard enumerate each still-OPEN Candidate
+revision independently; resolved holds remain historical and cease blocking.
 
 ## Strategy-controlled formal execution
 

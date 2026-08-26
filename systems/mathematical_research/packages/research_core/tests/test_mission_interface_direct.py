@@ -20,6 +20,7 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(candidate))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.candidate_revision import prepare_candidate_revision  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_evidence import (  # noqa: E402
@@ -58,8 +59,11 @@ from research_core.workspace_paths import (  # noqa: E402
 from research_core.workspace_schema import (  # noqa: E402
     IdentityKind,
     TypedWorkspaceId,
+    canonical_payload,
 )
 from research_core.workspace_store import (  # noqa: E402
+    RevisionCommandFamily,
+    RevisionWrite,
     StaleCommandError,
     StaleWriterError,
     WorkspaceIntegrityError,
@@ -852,12 +856,14 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             {
                 "cut",
                 "owner_deltas",
+                "open_candidate_a1",
                 "hooks",
                 "opportunity_portfolio",
                 "raw_captures",
                 "post_cut_transitions",
             },
         )
+        self.assertEqual(opening["open_candidate_a1"], [])
         self.assertIsNone(opening["cut"])
         self.assertIsNone(reconstruction["latest_executive_epoch"])
         self.assertEqual(opening["raw_captures"], [])
@@ -1545,12 +1551,14 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             {
                 "cut",
                 "owner_deltas",
+                "open_candidate_a1",
                 "hooks",
                 "opportunity_portfolio",
                 "raw_captures",
                 "post_cut_transitions",
             },
         )
+        self.assertEqual(opening["open_candidate_a1"], [])
         self.assertEqual(
             opening["cut"]["reference"]["checkpoint_id"],
             checkpoint_id,
@@ -2349,6 +2357,438 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             candidate_digest=str(stored["payload_digest"]),
         )
         self.assertEqual(replayed_binding.digest_sha256, binding.digest_sha256)
+
+        reconstruction = self.interface.reconstruct()
+        candidate_delta = next(
+            item
+            for item in reconstruction["recovery_opening"]["owner_deltas"]
+            if item["current_reference"]["kind"] == "candidate"
+            and item["current_reference"]["identity"]
+            == "candidate.direct-complete-rh"
+        )
+        self.assertEqual(
+            candidate_delta["summary"]["candidate_a1"],
+            {
+                "candidate_ref": candidate_delta["current_reference"],
+                "classification": "purported_complete_rh_proof_or_disproof",
+                "hold_lifecycle": "open",
+                "canonical_effect": "none",
+                "mathematical_effect": "none",
+            },
+        )
+        self.assertEqual(
+            reconstruction["recovery_opening"]["open_candidate_a1"],
+            [
+                {
+                    "candidate_ref": candidate_delta["current_reference"],
+                    "retrieval_handle": (
+                        "candidate:candidate.direct-complete-rh@1"
+                    ),
+                    "classification": "purported_complete_rh_proof_or_disproof",
+                    "hold_lifecycle": "open",
+                    "canonical_effect": "none",
+                    "mathematical_effect": "none",
+                }
+            ],
+        )
+
+        rejected_without_pause = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(rejected_without_pause["status"], "rejected")
+        self.assertIn("Strategy pause", rejected_without_pause["error"]["message"])
+
+        paused_without_candidate = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "pause",
+                "integrated_comparison": (
+                    "A purported complete RH proof requires directed independent "
+                    "reconstruction before broad exploration resumes."
+                ),
+                "reconsideration_conditions": [
+                    {
+                        "condition": (
+                            "Resume broad exploration only after the exact Candidate "
+                            "has been independently reconstructed or falsified."
+                        ),
+                        "owner_refs": [],
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(paused_without_candidate["status"], "completed")
+        rejected_without_causal_input = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(rejected_without_causal_input["status"], "rejected")
+        self.assertIn(
+            "Strategy causal_inputs",
+            rejected_without_causal_input["error"]["message"],
+        )
+
+        paused_with_candidate = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "pause",
+                "integrated_comparison": (
+                    "The exact purported complete RH Candidate is preserved and "
+                    "broad exploration is paused for directed verification."
+                ),
+                "causal_inputs": [
+                    {
+                        "source": {
+                            "id": committed["result"]["record_id"],
+                            "role": "purported complete RH proof requiring A1 review",
+                        },
+                        "decision_consequence": (
+                            "Pause broad exploration and independently reconstruct "
+                            "or falsify this exact Candidate."
+                        ),
+                    }
+                ],
+                "reconsideration_conditions": [
+                    {
+                        "condition": (
+                            "Resume only after the exact Candidate has been "
+                            "independently reconstructed or falsified."
+                        ),
+                        "owner_refs": [
+                            {
+                                "id": committed["result"]["record_id"],
+                                "role": "exact Candidate under A1 review",
+                            }
+                        ],
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(paused_with_candidate["status"], "completed")
+        checkpointed = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(checkpointed["status"], "completed", checkpointed)
+
+        self.store.verify_integrity()
+
+    def test_candidate_a1_recovery_and_checkpoint_are_revision_aware(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        candidate_input = {
+            "candidate_id": "candidate:candidate.direct-complete-rh-history",
+            "proposal_kind": "proof_architecture",
+            "exact_statement": (
+                "Every nontrivial zero of the Riemann zeta function lies on "
+                "the critical line."
+            ),
+            "mechanism": "Purported complete argument revision one.",
+            "scope_and_reach": "complete proof of the Riemann Hypothesis",
+            "standing": {
+                "status": "open",
+                "basis": "Independent reconstruction is still required.",
+            },
+            "non_inferences": ["Do not infer that RH is proved."],
+        }
+        revision_one = self._execute(
+            RECORD_CANDIDATE,
+            candidate_input,
+            executive_epoch_id=epoch_id,
+        )
+        revision_two_input = dict(candidate_input)
+        revision_two_input["gaps"] = [
+            "Revision two adds an explicit reconstruction obligation."
+        ]
+        revision_two = self._execute(
+            RECORD_CANDIDATE,
+            revision_two_input,
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(revision_one["result"]["revision"], 1)
+        self.assertEqual(revision_two["result"]["revision"], 2)
+
+        bindings = self.store.list_mission_candidate_a1_bindings("mission.1")
+        self.assertEqual(
+            [(item.candidate_revision, item.hold_lifecycle) for item in bindings],
+            [(1, "open"), (2, "open")],
+        )
+        reconstruction = self.interface.reconstruct()
+        open_a1 = reconstruction["recovery_opening"]["open_candidate_a1"]
+        self.assertEqual(
+            [item["retrieval_handle"] for item in open_a1],
+            [
+                "candidate:candidate.direct-complete-rh-history@1",
+                "candidate:candidate.direct-complete-rh-history@2",
+            ],
+        )
+        candidate_delta = next(
+            item
+            for item in reconstruction["recovery_opening"]["owner_deltas"]
+            if item["current_reference"]["kind"] == "candidate"
+            and item["current_reference"]["identity"]
+            == "candidate.direct-complete-rh-history"
+        )
+        self.assertEqual(
+            candidate_delta["summary"]["candidate_a1"]["candidate_ref"]["revision"],
+            2,
+        )
+        selected = self.interface.reconstruct(
+            selected_readback_handles=[
+                "candidate:candidate.direct-complete-rh-history@1",
+                "candidate:candidate.direct-complete-rh-history@2",
+            ]
+        )["selected_readback"]
+        self.assertEqual(
+            [item["readback_kind"] for item in selected],
+            ["open_candidate_a1_document", "current_owner_document"],
+        )
+        self.assertNotIn("gaps", selected[0]["document"])
+        self.assertEqual(
+            selected[1]["document"]["gaps"],
+            ["Revision two adds an explicit reconstruction obligation."],
+        )
+
+        paused_only_on_current = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "pause",
+                "integrated_comparison": (
+                    "The current purported proof revision is held for A1 review."
+                ),
+                "causal_inputs": [
+                    {
+                        "source": {
+                            "id": revision_two["result"]["record_id"],
+                            "role": "current purported proof revision",
+                        },
+                        "decision_consequence": "Pause for independent review.",
+                    }
+                ],
+                "reconsideration_conditions": [
+                    {
+                        "condition": "Resume after independent A1 review.",
+                        "owner_refs": [
+                            {
+                                "id": revision_two["result"]["record_id"],
+                                "role": "current Candidate under review",
+                            }
+                        ],
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(paused_only_on_current["status"], "completed")
+        rejected = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertIn(
+            "candidate:candidate.direct-complete-rh-history@1",
+            rejected["error"]["message"],
+        )
+        self.store.verify_integrity()
+
+    def test_migrated_candidate_v1_a1_is_recoverable_by_exact_revision(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        metadata = self.store.read_metadata()
+        authority_digest = str(metadata["canonical_authority_digest"])
+        lease = self.store.reissue_writer_lease(attest_current_principal())
+        candidate_id = "candidate.migrated-v1-a1"
+        placeholder_digest = "1" * 64
+        schema_path = (
+            REPO_ROOT
+            / "systems"
+            / "mathematical_research"
+            / "contracts"
+            / "schemas"
+            / "candidate_revision.v1.schema.json"
+        )
+        migrated_candidate = {
+            "schema_version": 1,
+            "kind": "candidate_revision",
+            "contract_schema_sha256": hashlib.sha256(
+                schema_path.read_bytes()
+            ).hexdigest(),
+            "candidate_id": candidate_id,
+            "revision": 1,
+            "previous_revision": None,
+            "branch_id": "branch.theta",
+            "producing_session_id": "session.migrated-v1",
+            "producing_attempt_id": "attempt.migrated-v1",
+            "author": {
+                "principal_id": "principal.migrated-v1",
+                "role": "candidate_author",
+                "mission_id": "mission.1",
+                "mission_bundle_digest": placeholder_digest,
+                "session_id": "session.migrated-v1",
+                "session_plan_digest": placeholder_digest,
+                "attempt_id": "attempt.migrated-v1",
+                "result_digest": placeholder_digest,
+                "context_digest": placeholder_digest,
+                "context_manifest_sha256": placeholder_digest,
+                "evidence_closure_digest": placeholder_digest,
+            },
+            "lifecycle": "ready_for_independent_review",
+            "exact_statement": (
+                "Every nontrivial zero of the Riemann zeta function lies on "
+                "the critical line."
+            ),
+            "claimed_scope": (
+                "Complete unconditional proof of the Riemann Hypothesis."
+            ),
+            "domain": "analytic number theory",
+            "objects": ["Riemann zeta function"],
+            "hypotheses": [],
+            "normalizations": ["standard completed zeta normalization"],
+            "argument_steps": [
+                {
+                    "step_id": "step.migrated-v1",
+                    "statement": "Purported complete legacy argument.",
+                    "justification": "Preserved for independent reconstruction.",
+                    "premise_refs": [],
+                    "evidence_refs": [],
+                }
+            ],
+            "dependencies": [],
+            "component_evidence_refs": [
+                {
+                    "kind": "evidence",
+                    "id": "evidence.migrated-v1-source",
+                    "revision": 1,
+                    "digest_sha256": placeholder_digest,
+                }
+            ],
+            "objections": [],
+            "gaps": [],
+            "circularity_risks": [],
+            "smallest_falsifier": "One nontrivial zero off the critical line.",
+            "genealogy": [],
+            "non_inferences": ["This Candidate is not admitted mathematics."],
+            "full_rh_case": True,
+            "evidence_closure": {
+                "closure_id": "closure.migrated-v1-source",
+                "closure_digest": placeholder_digest,
+            },
+            "created_at": "2026-08-24T00:00:00Z",
+            "authority_class": "candidate_only",
+            "canonical_effect": "none",
+            "admission_state": "not_admitted",
+        }
+        migrated_digest = canonical_payload(migrated_candidate).sha256
+        auxiliary_writes, evidence_advances = (
+            self.store._prepare_successor_candidate_a1_projection(
+                candidate_id=candidate_id,
+                candidate_payload=migrated_candidate,
+                candidate_digest=migrated_digest,
+                actor="test.migrated-v1",
+                expected_canonical_authority_digest=authority_digest,
+            )
+        )
+        migrated_write = RevisionWrite(
+            TypedWorkspaceId(IdentityKind.CANDIDATE, candidate_id),
+            migrated_candidate,
+            expected_revision=None,
+        )
+        # A current writer may only create Candidate-v2. Bypass only that
+        # creation-time gate to materialize the exact post-migration retained
+        # Candidate-v1 state; normal read and full integrity paths stay active.
+        with mock.patch.object(
+            self.store,
+            "_validate_current_successor_candidate_a1",
+            return_value=None,
+        ):
+            self.store._apply_successor_storage_command(
+                family=RevisionCommandFamily.CANDIDATE,
+                lease=lease,
+                command_id="test.migrated-v1.commit",
+                actor="test.migrated-v1",
+                command_kind="commit_candidate_revision",
+                executive_epoch_id=epoch_id,
+                request={
+                    "mission_id": "mission.1",
+                    "candidate_id": candidate_id,
+                    "migrated_fixture": True,
+                },
+                semantic_payload=migrated_candidate,
+                writes=(migrated_write,),
+                auxiliary_writes=auxiliary_writes,
+                evidence_head_advances=evidence_advances,
+                target_head_key=migrated_write.object_id.key,
+                expected_target_revision=None,
+                expected_target_payload_digest=None,
+                dependency_heads=None,
+                expected_canonical_authority_digest=authority_digest,
+            )
+
+        authority = self.interface._direct_epoch_authority(epoch_id)
+        current_candidate = prepare_candidate_revision(
+            authority=authority,
+            candidate_id=candidate_id,
+            proposal_kind="lemma",
+            exact_statement=(
+                "A later ordinary revision preserves the historical A1 only."
+            ),
+            standing={
+                "status": "open",
+                "basis": "Historical A1 remains separately preserved.",
+            },
+            scope_and_reach="one local lemma",
+            repo_root=REPO_ROOT,
+        )
+        self.store.commit_candidate_revision(
+            executive_epoch_id=epoch_id,
+            mission_id="mission.1",
+            candidate_id=candidate_id,
+            payload=current_candidate.document,
+            expected_head_revision=1,
+            expected_head_payload_digest=migrated_digest,
+            lease=lease,
+            command_id="test.migrated-v1.advance",
+            actor="test.migrated-v1",
+            expected_canonical_authority_digest=authority_digest,
+        )
+
+        bindings = self.store.list_mission_candidate_a1_bindings("mission.1")
+        self.assertEqual(
+            [
+                (item.candidate_id, item.candidate_revision, item.hold_lifecycle)
+                for item in bindings
+            ],
+            [(candidate_id, 1, "open")],
+        )
+        reconstruction = self.interface.reconstruct()
+        self.assertEqual(
+            [
+                item["retrieval_handle"]
+                for item in reconstruction["recovery_opening"]["open_candidate_a1"]
+            ],
+            [f"candidate:{candidate_id}@1"],
+        )
+        self.assertNotIn(
+            bindings[0].evidence_id,
+            {
+                item["current_reference"]["identity"]
+                for item in reconstruction["recovery_opening"]["owner_deltas"]
+            },
+        )
+        selected = self.interface.reconstruct(
+            selected_readback_handles=[f"candidate:{candidate_id}@1"]
+        )["selected_readback"]
+        self.assertEqual(selected[0]["readback_kind"], "open_candidate_a1_document")
+        self.assertEqual(selected[0]["document"], migrated_candidate)
+        self.assertNotIn("mission_id", selected[0]["document"])
+        self.assertEqual(selected[0]["document"]["author"]["mission_id"], "mission.1")
         self.store.verify_integrity()
 
     def test_failed_before_checkpoint_is_terminal_from_authorized(self) -> None:

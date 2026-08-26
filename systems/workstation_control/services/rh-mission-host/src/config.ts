@@ -12,7 +12,10 @@ export const RH_MISSION_POLL_INTERVAL_MS = 2000 as const
 export const RH_MISSION_TRUSTED_MCP_SERVER_IDS: readonly string[] = []
 export const RH_MISSION_TRUSTED_APP_IDS: readonly string[] = []
 
-const MODEL_PROJECTION_SCHEMA_VERSION = 'mathematical_research.mission_model_projection.v1'
+const MODEL_PROJECTION_SCHEMA_VERSION = 'mathematical_research.mission_model_projection.v2'
+const MODEL_USAGE_SCHEMA_VERSION = 'mathematical_research.mission_model_usage.v1'
+const SEMANTIC_REQUEST_SCHEMA_VERSION = 'mathematical_research.mission_semantic_request.v1'
+const MODEL_USAGE_OPERATION = 'usage'
 const MODEL_PROJECTION_NAME = '.vector-mosaic-rh-mission-model-projection.json'
 const MISSION_SEED_RELATIVE_PATH =
   'systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json'
@@ -51,6 +54,9 @@ const DEFAULT_REPO_ROOT = path.resolve(
 
 export interface MissionModelProjection {
   inputSchema: Record<string, unknown>
+  semanticRequestSchemaVersion: typeof SEMANTIC_REQUEST_SCHEMA_VERSION
+  usageIndex: Record<string, unknown>
+  operationGuides: Readonly<Record<string, Record<string, unknown>>>
 }
 
 export interface MissionHostConfig {
@@ -207,15 +213,75 @@ function loadMissionModelProjection(projectionPath: string): MissionModelProject
   }
   const allowedOperations = value.allowed_operations
   const inputSchema = value.input_schema
+  const usage = value.usage
+  requireExactKeys(
+    value,
+    ['allowed_operations', 'input_schema', 'schema_version', 'semantic_request_schema_version', 'usage'],
+    'RH Mission model projection',
+  )
   if (
     value.schema_version !== MODEL_PROJECTION_SCHEMA_VERSION ||
+    value.semantic_request_schema_version !== SEMANTIC_REQUEST_SCHEMA_VERSION ||
     !Array.isArray(allowedOperations) ||
     canonicalJson(allowedOperations) !== canonicalJson(REQUIRED_OPERATIONS) ||
-    !isRecord(inputSchema)
+    !isRecord(inputSchema) ||
+    !isRecord(usage)
   ) {
     throw new Error('RH Mission model projection differs from the pinned owner contract')
   }
-  return { inputSchema }
+  requireExactKeys(usage, ['index', 'operation_guides'], 'RH Mission model usage projection')
+  const usageIndex = usage.index
+  const operationGuides = usage.operation_guides
+  if (!isRecord(usageIndex) || !isRecord(operationGuides)) {
+    throw new Error('RH Mission model usage projection differs from the pinned owner contract')
+  }
+  requireExactKeys(operationGuides, REQUIRED_OPERATIONS, 'RH Mission model operation guides')
+  if (
+    usageIndex.schema_version !== MODEL_USAGE_SCHEMA_VERSION ||
+    usageIndex.tool !== 'rh_mission' ||
+    usageIndex.status !== 'ok' ||
+    usageIndex.semantic_operation_count !== REQUIRED_OPERATIONS.length ||
+    !Array.isArray(usageIndex.operations)
+  ) {
+    throw new Error('RH Mission model usage index differs from the pinned owner contract')
+  }
+  const properties = inputSchema.properties
+  if (!isRecord(properties)) {
+    throw new Error('RH Mission model front door differs from the compact command grammar')
+  }
+  requireExactKeys(properties, ['operation', 'input'], 'RH Mission model front-door properties')
+  if (
+    inputSchema.type !== 'object' ||
+    inputSchema.additionalProperties !== false ||
+    'oneOf' in inputSchema ||
+    !isRecord(properties.operation) ||
+    !isRecord(properties.input) ||
+    canonicalJson(properties.operation.enum) !== canonicalJson([MODEL_USAGE_OPERATION, ...REQUIRED_OPERATIONS]) ||
+    properties.input.type !== 'object' ||
+    canonicalJson(inputSchema.required) !== canonicalJson(['operation', 'input'])
+  ) {
+    throw new Error('RH Mission model front door differs from the compact command grammar')
+  }
+  for (const operation of REQUIRED_OPERATIONS) {
+    const guide = operationGuides[operation]
+    if (
+      !isRecord(guide) ||
+      guide.schema_version !== MODEL_USAGE_SCHEMA_VERSION ||
+      guide.tool !== 'rh_mission' ||
+      guide.status !== 'ok' ||
+      guide.operation !== operation ||
+      !isRecord(guide.input_schema) ||
+      !Array.isArray(guide.examples)
+    ) {
+      throw new Error(`RH Mission model guide for ${operation} differs from its owner projection`)
+    }
+  }
+  return {
+    inputSchema,
+    semanticRequestSchemaVersion: SEMANTIC_REQUEST_SCHEMA_VERSION,
+    usageIndex,
+    operationGuides: operationGuides as Record<string, Record<string, unknown>>,
+  }
 }
 
 function loadPinnedCodexModelCatalog(catalogPath: string): void {

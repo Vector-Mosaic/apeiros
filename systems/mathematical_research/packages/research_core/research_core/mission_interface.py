@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .candidate_revision import (
+    candidate_a1_requirement,
     commit_candidate_revision,
     prepare_candidate_revision,
     read_candidate_revision,
@@ -95,6 +96,7 @@ from .workspace_paths import (
     stable_principal_owner_binding,
 )
 from .workspace_store import (
+    CandidateA1StoreBinding,
     StaleCommandError,
     StaleWriterError,
     WorkspaceIntegrityError,
@@ -2844,6 +2846,33 @@ class MissionInterface:
         strategy = read_mission_strategy_head(
             self._store, mission_id=self._mission_id
         )
+        open_candidate_a1 = self._current_open_candidate_a1()
+        if open_candidate_a1:
+            if strategy.record.document["mission_continuation"] != "pause":
+                raise ValueError(
+                    "checkpoint cannot close while a purported complete RH "
+                    "proof or disproof has an OPEN Candidate A1: record a "
+                    "Strategy pause first"
+                )
+            causal_candidate_refs = {
+                canonical_json_bytes(item["source_ref"])
+                for item in strategy.record.document["causal_inputs"]
+            }
+            missing = [
+                item["candidate_ref"]
+                for item in open_candidate_a1
+                if canonical_json_bytes(item["candidate_ref"])
+                not in causal_candidate_refs
+            ]
+            if missing:
+                missing_ids = ", ".join(
+                    f"candidate:{item['identity']}@{item['revision']}"
+                    for item in missing
+                )
+                raise ValueError(
+                    "checkpoint cannot close while an OPEN Candidate A1 is "
+                    "absent from Strategy causal_inputs: " + missing_ids
+                )
         strategy_root = OwnerRevisionRef(
             "strategy",
             str(strategy.record.document["strategy_id"]),
@@ -2904,6 +2933,10 @@ class MissionInterface:
         kind: str,
         identity: str,
         revision: int,
+        candidate_a1_by_evidence: Mapping[
+            tuple[str, int, str], CandidateA1StoreBinding
+        ]
+        | None = None,
     ) -> Mapping[str, Any]:
         """Read one exact owner revision without projecting its whole document."""
 
@@ -2917,7 +2950,47 @@ class MissionInterface:
             mission_id = (
                 subject.get("mission_id") if isinstance(subject, Mapping) else None
             )
+            recovery_internal = None
+            if (
+                mission_id is None
+                and document.get("subtype") == "purported_complete_route"
+                and isinstance(subject, Mapping)
+                and subject.get("kind") == "purported_complete_route"
+                and isinstance(subject.get("candidate_id"), str)
+            ):
+                bindings = (
+                    {
+                        (
+                            item.evidence_id,
+                            item.evidence_revision,
+                            item.evidence_payload_digest,
+                        ): item
+                        for item in self._store.list_mission_candidate_a1_bindings(
+                            self._mission_id
+                        )
+                    }
+                    if candidate_a1_by_evidence is None
+                    else candidate_a1_by_evidence
+                )
+                binding = bindings.get((identity, revision, payload_sha256))
+                if binding is None:
+                    raise WorkspaceIntegrityError(
+                        "direct recovery Candidate A1 Evidence has no exact "
+                        "revision-aware proof-neutral binding"
+                    )
+                binding.verify_issued()
+                if (
+                    binding.candidate_id != str(subject["candidate_id"])
+                    or binding.artifact_digest != subject.get("artifact_digest")
+                ):
+                    raise WorkspaceIntegrityError(
+                        "direct recovery Candidate A1 Evidence differs from its "
+                        "exact proof-neutral binding"
+                    )
+                mission_id = self._mission_id
+                recovery_internal = "candidate_a1_preservation"
         else:
+            recovery_internal = None
             identity_kind = _RECOVERY_TYPED_OWNER_KINDS.get(kind)
             if identity_kind is None:
                 raise WorkspaceIntegrityError(
@@ -2933,6 +3006,13 @@ class MissionInterface:
             document = deep_thaw(stored_revision.payload)
             payload_sha256 = str(stored_revision.payload_digest)
             mission_id = document.get("mission_id")
+            if kind == "candidate" and mission_id is None:
+                author = document.get("author")
+                mission_id = (
+                    author.get("mission_id")
+                    if isinstance(author, Mapping)
+                    else None
+                )
 
         if not isinstance(mission_id, str) or not mission_id:
             raise WorkspaceIntegrityError(
@@ -2942,7 +3022,7 @@ class MissionInterface:
             raise WorkspaceIntegrityError(
                 f"direct recovery owner payload digest drifted: {kind}:{identity}@{revision}"
             )
-        return {
+        result = {
             "mission_id": mission_id,
             "reference": {
                 "kind": kind,
@@ -2952,9 +3032,61 @@ class MissionInterface:
             },
             "document": document,
         }
+        if recovery_internal is not None:
+            result["recovery_internal"] = recovery_internal
+        return result
 
     @staticmethod
-    def _recovery_owner_summary(owner: Mapping[str, Any]) -> Mapping[str, Any]:
+    def _candidate_a1_projection(
+        binding: CandidateA1StoreBinding,
+    ) -> Mapping[str, Any]:
+        binding.verify_issued()
+        candidate_ref = {
+            "kind": "candidate",
+            "identity": binding.candidate_id,
+            "revision": binding.candidate_revision,
+            "payload_sha256": binding.candidate_digest,
+        }
+        return {
+            "candidate_ref": candidate_ref,
+            "retrieval_handle": (
+                f"candidate:{binding.candidate_id}@{binding.candidate_revision}"
+            ),
+            "classification": "purported_complete_rh_proof_or_disproof",
+            "hold_lifecycle": binding.hold_lifecycle,
+            "canonical_effect": binding.canonical_effect,
+            "mathematical_effect": binding.mathematical_effect,
+        }
+
+    def _current_open_candidate_a1(self) -> tuple[Mapping[str, Any], ...]:
+        """Expose every exact OPEN proof-neutral A1 through its Candidate revision."""
+
+        result = [
+            self._candidate_a1_projection(binding)
+            for binding in self._store.list_mission_candidate_a1_bindings(
+                self._mission_id
+            )
+            if binding.hold_lifecycle == "open"
+        ]
+        return tuple(
+            sorted(
+                result,
+                key=lambda item: (
+                    item["candidate_ref"]["identity"],
+                    item["candidate_ref"]["revision"],
+                    item["candidate_ref"]["payload_sha256"],
+                ),
+            )
+        )
+
+    def _recovery_owner_summary(
+        self,
+        owner: Mapping[str, Any],
+        *,
+        candidate_a1_by_ref: Mapping[
+            tuple[str, int, str], CandidateA1StoreBinding
+        ],
+    ) -> Mapping[str, Any]:
         reference = deep_thaw(owner["reference"])
         kind = str(reference["kind"])
         document = owner["document"]
@@ -2977,6 +3109,26 @@ class MissionInterface:
                 )
                 if field in subject
             }
+        if kind == "candidate":
+            requirement = candidate_a1_requirement(document)
+            binding = candidate_a1_by_ref.get(
+                (
+                    str(reference["identity"]),
+                    int(reference["revision"]),
+                    str(reference["payload_sha256"]),
+                )
+            )
+            if requirement is not None and binding is None:
+                raise WorkspaceIntegrityError(
+                    "direct recovery Candidate requiring A1 has no exact "
+                    "revision-aware binding"
+                )
+            if binding is not None:
+                binding.verify_issued()
+                if binding.hold_lifecycle == "open":
+                    projection = dict(self._candidate_a1_projection(binding))
+                    projection.pop("retrieval_handle")
+                    summary["candidate_a1"] = projection
         return summary
 
     @staticmethod
@@ -3064,6 +3216,9 @@ class MissionInterface:
         current_owners: Mapping[tuple[str, str], Mapping[str, Any]],
         *,
         checkpoint_unresolved: Any,
+        candidate_a1_by_evidence: Mapping[
+            tuple[str, int, str], CandidateA1StoreBinding
+        ],
     ) -> Mapping[str, Any]:
         """Project the five accepted authored hook classes without inference."""
 
@@ -3174,6 +3329,7 @@ class MissionInterface:
                 kind=str(owner_ref["kind"]),
                 identity=str(owner_ref["identity"]),
                 revision=int(owner_ref["revision"]),
+                candidate_a1_by_evidence=candidate_a1_by_evidence,
             )
             if (
                 owner["mission_id"] != self._mission_id
@@ -3248,8 +3404,11 @@ class MissionInterface:
         handles: tuple[str, ...],
         current_owners: Mapping[tuple[str, str], Mapping[str, Any]],
         raw_captures: Sequence[Mapping[str, Any]],
+        candidate_a1_by_ref: Mapping[
+            tuple[str, int, str], CandidateA1StoreBinding
+        ],
     ) -> list[Mapping[str, Any]]:
-        """Read requested current owner documents or raw artifacts losslessly."""
+        """Read current owners, OPEN-A1 Candidate revisions, or raw artifacts."""
 
         artifact_inventory: dict[
             tuple[str, int], tuple[Mapping[str, Any], Mapping[str, Any]]
@@ -3274,24 +3433,63 @@ class MissionInterface:
                         "selected owner readback requires the exact current revision handle.",
                     )
                 owner = current_owners.get((kind, identity))
-                if owner is None or int(owner["reference"]["revision"]) != revision:
-                    raise StaleCommandError(
-                        f"selected owner is not current: {kind}:{identity}@{revision}"
+                if owner is not None and int(owner["reference"]["revision"]) == revision:
+                    selected.append(
+                        {
+                            "retrieval_handle": handle,
+                            "readback_kind": "current_owner_document",
+                            "current_reference": deep_thaw(owner["reference"]),
+                            "document": deep_thaw(owner["document"]),
+                        }
                     )
-                selected.append(
-                    {
-                        "retrieval_handle": handle,
-                        "readback_kind": "current_owner_document",
-                        "current_reference": deep_thaw(owner["reference"]),
-                        "document": deep_thaw(owner["document"]),
-                    }
+                    continue
+                if kind == "candidate":
+                    matching = [
+                        (key, binding)
+                        for key, binding in candidate_a1_by_ref.items()
+                        if key[0] == identity
+                        and key[1] == revision
+                        and binding.hold_lifecycle == "open"
+                    ]
+                    if len(matching) == 1:
+                        key, binding = matching[0]
+                        stored = self._read_recovery_owner_revision(
+                            kind="candidate",
+                            identity=identity,
+                            revision=revision,
+                        )
+                        if (
+                            stored["mission_id"] != self._mission_id
+                            or stored["reference"]["payload_sha256"] != key[2]
+                        ):
+                            raise WorkspaceIntegrityError(
+                                "selected OPEN-A1 Candidate revision digest drifted"
+                            )
+                        selected.append(
+                            {
+                                "retrieval_handle": handle,
+                                "readback_kind": "open_candidate_a1_document",
+                                "current_reference": {
+                                    "kind": "candidate",
+                                    "identity": identity,
+                                    "revision": revision,
+                                    "payload_sha256": key[2],
+                                },
+                                "document": deep_thaw(stored["document"]),
+                            }
+                        )
+                        binding.verify_issued()
+                        continue
+                raise StaleCommandError(
+                    f"selected owner is not current or an exact OPEN A1: "
+                    f"{kind}:{identity}@{revision}"
                 )
-                continue
 
             if kind != "capture-artifact" or revision is not None:
                 raise MissionInterfaceError(
                     "mission_interface_request_invalid",
-                    "selected recovery readback accepts current owner or raw artifact handles only.",
+                    "selected recovery readback accepts current owner, exact OPEN-A1 "
+                    "Candidate, or raw artifact handles only.",
                 )
             capture_id, artifact_ordinal = (
                 self._parse_raw_capture_artifact_identity(identity)
@@ -3399,6 +3597,44 @@ class MissionInterface:
         )
 
         with self._store.direct_recovery_read_scope():
+            candidate_a1_bindings = (
+                self._store.list_mission_candidate_a1_bindings(self._mission_id)
+            )
+            candidate_a1_by_evidence = {
+                (
+                    item.evidence_id,
+                    item.evidence_revision,
+                    item.evidence_payload_digest,
+                ): item
+                for item in candidate_a1_bindings
+            }
+            candidate_a1_by_ref = {
+                (
+                    item.candidate_id,
+                    item.candidate_revision,
+                    item.candidate_digest,
+                ): item
+                for item in candidate_a1_bindings
+            }
+            if (
+                len(candidate_a1_by_evidence) != len(candidate_a1_bindings)
+                or len(candidate_a1_by_ref) != len(candidate_a1_bindings)
+            ):
+                raise WorkspaceIntegrityError(
+                    "direct recovery Candidate A1 enumeration is not one-to-one"
+                )
+            open_candidate_a1 = sorted(
+                (
+                    self._candidate_a1_projection(item)
+                    for item in candidate_a1_bindings
+                    if item.hold_lifecycle == "open"
+                ),
+                key=lambda item: (
+                    item["candidate_ref"]["identity"],
+                    item["candidate_ref"]["revision"],
+                    item["candidate_ref"]["payload_sha256"],
+                ),
+            )
             checkpoint_row = self._store.read_continuation_checkpoint(
                 latest_mission_id=self._mission_id
             )
@@ -3463,8 +3699,11 @@ class MissionInterface:
                     kind=kind,
                     identity=identity,
                     revision=current_revision,
+                    candidate_a1_by_evidence=candidate_a1_by_evidence,
                 )
                 if current["mission_id"] != self._mission_id:
+                    continue
+                if current.get("recovery_internal") == "candidate_a1_preservation":
                     continue
                 key = (kind, identity)
                 if key in current_owners:
@@ -3501,6 +3740,7 @@ class MissionInterface:
                         kind=kind,
                         identity=identity,
                         revision=at_cut_revision,
+                        candidate_a1_by_evidence=candidate_a1_by_evidence,
                     )
                     if cut_owner["mission_id"] != self._mission_id:
                         raise WorkspaceIntegrityError(
@@ -3593,7 +3833,10 @@ class MissionInterface:
                         f"{kind}:{identity}@{current['reference']['revision']}"
                     ),
                     "decision_connections": decision_connections[(kind, identity)],
-                    "summary": self._recovery_owner_summary(current),
+                    "summary": self._recovery_owner_summary(
+                        current,
+                        candidate_a1_by_ref=candidate_a1_by_ref,
+                    ),
                 }
                 for (
                     kind,
@@ -3767,9 +4010,11 @@ class MissionInterface:
                 "recovery_opening": {
                     "cut": checkpoint_cut,
                     "owner_deltas": owner_deltas,
+                    "open_candidate_a1": open_candidate_a1,
                     "hooks": self._recovery_authored_hooks(
                         current_owners,
                         checkpoint_unresolved=checkpoint_unresolved,
+                        candidate_a1_by_evidence=candidate_a1_by_evidence,
                     ),
                     "opportunity_portfolio": opportunity_portfolio,
                     "raw_captures": raw_captures,
@@ -3785,6 +4030,7 @@ class MissionInterface:
                         handles=handles,
                         current_owners=current_owners,
                         raw_captures=capture_rows,
+                        candidate_a1_by_ref=candidate_a1_by_ref,
                     )
                 )
             return reconstruction

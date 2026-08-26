@@ -13,6 +13,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 from research_core.mission_operation_contract import (  # noqa: E402
     CHECKPOINT,
     INTERPRET_MATERIAL,
+    MISSION_MODEL_USAGE_OPERATION,
     MISSION_OPERATION_CONTRACT_SCHEMA_VERSION,
     MISSION_OPERATION_ORDER,
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
@@ -30,6 +31,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     parse_semantic_request_bytes,
     project_cli_operations,
     project_model_operations,
+    project_model_usage,
     project_operation_capabilities,
     semantic_request_schema,
     validate_semantic_request,
@@ -79,20 +81,50 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             [item["operation"] for item in cli["verbs"]], list(MISSION_OPERATION_ORDER)
         )
-        for operation, model_branch in zip(
-            MISSION_OPERATION_ORDER, model["input_schema"]["oneOf"], strict=True
-        ):
-            self.assertEqual(model_branch, deep_thaw(semantic_request_schema(operation)))
+        front_door = model["input_schema"]
+        self.assertNotIn("oneOf", front_door)
+        self.assertEqual(
+            set(front_door["properties"]), {"operation", "input"}
+        )
+        self.assertNotIn("schema_version", front_door["properties"])
+        self.assertEqual(
+            front_door["properties"]["operation"]["enum"],
+            [MISSION_MODEL_USAGE_OPERATION, *MISSION_OPERATION_ORDER],
+        )
+        self.assertEqual(
+            model["semantic_request_schema_version"],
+            MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+        )
+        usage = model["usage"]
+        self.assertEqual(usage["index"], deep_thaw(project_model_usage()))
+        self.assertEqual(
+            list(usage["operation_guides"]), list(MISSION_OPERATION_ORDER)
+        )
+        for operation in MISSION_OPERATION_ORDER:
+            guide = usage["operation_guides"][operation]
+            owner_schema = deep_thaw(semantic_request_schema(operation))
             self.assertEqual(
-                model_branch["description"], mission_operation(operation)["purpose"]
+                guide["input_schema"], owner_schema["properties"]["input"]
             )
+            self.assertEqual(guide["purpose"], mission_operation(operation)["purpose"])
+            self.assertGreaterEqual(len(guide["examples"]), 1)
+            for example in guide["examples"]:
+                model_call = example["call"]
+                accepted = validate_semantic_request(
+                    {
+                        "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                        **model_call,
+                    }
+                )
+                self.assertEqual(
+                    deep_thaw(accepted)["operation"], operation
+                )
             self.assertEqual(
                 capabilities["operations"][operation]["effect_class"],
                 mission_operation(operation)["effect"]["class"],
             )
-        self.assertIn("Every call executes immediately", model["input_schema"]["description"])
-        self.assertIn("never call an operation merely to probe", model["input_schema"]["description"])
-        self.assertIn("Checkpoint is a terminal handoff", model["input_schema"]["description"])
+        self.assertIn("zero-effect usage", front_door["description"])
+        self.assertIn("Every non-usage operation", front_door["description"])
         self.assertIn(
             "exact returned child-thread id", mission_operation(RETRIEVE)["purpose"]
         )
@@ -368,19 +400,22 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             subset_model["allowed_operations"], [ORIENT, RECORD_CONTEXT, CHECKPOINT]
         )
-        full = dict(
-            zip(
-                full_model["allowed_operations"],
-                full_model["input_schema"]["oneOf"],
-                strict=True,
-            )
+        self.assertEqual(
+            subset_model["input_schema"]["properties"]["operation"]["enum"],
+            [MISSION_MODEL_USAGE_OPERATION, ORIENT, RECORD_CONTEXT, CHECKPOINT],
         )
-        for operation, branch in zip(
-            subset_model["allowed_operations"],
-            subset_model["input_schema"]["oneOf"],
-            strict=True,
-        ):
-            self.assertEqual(branch, full[operation])
+        self.assertEqual(
+            list(subset_model["usage"]["operation_guides"]),
+            [ORIENT, RECORD_CONTEXT, CHECKPOINT],
+        )
+        for operation in subset_model["allowed_operations"]:
+            self.assertEqual(
+                subset_model["usage"]["operation_guides"][operation],
+                full_model["usage"]["operation_guides"][operation],
+            )
+        with self.assertRaises(MissionOperationContractError) as caught:
+            project_model_usage(selected, for_operation=RETRIEVE)
+        self.assertEqual(caught.exception.location, "$.input.for_operation")
         with self.assertRaisesRegex(MissionOperationContractError, "duplicate-free"):
             project_model_operations((ORIENT, ORIENT))
         with self.assertRaisesRegex(MissionOperationContractError, "Unsupported"):
