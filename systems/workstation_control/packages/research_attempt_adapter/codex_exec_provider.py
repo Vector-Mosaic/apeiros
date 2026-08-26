@@ -69,7 +69,7 @@ _CODEX_REASONING_EFFORT = "ultra"
 _BASELINE_CAPABILITIES = frozenset({"shell", "web_search", "native_delegation"})
 _PERMISSION_ID = "wc_formal_attempt"
 _LOCAL_ENVIRONMENT_ID = "local"
-# Codex 0.144.1 has no null/unbounded V1 thread-capacity representation. Its
+# Pinned Codex 0.149.1 has no null/unbounded V1 thread-capacity representation. Its
 # signed-integer maximum removes the product default without preallocating jobs;
 # actual provider and machine capacity remain observed facts. Depth remains a
 # structural parentage boundary rather than a worker-count quota.

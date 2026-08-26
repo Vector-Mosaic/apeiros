@@ -454,7 +454,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             / "services"
             / "rh-mission-host"
             / "assets"
-            / "codex-model-catalog.0.144.1.json"
+            / "codex-model-catalog.0.149.1.json"
         )
         model_catalog.parent.mkdir(parents=True, exist_ok=True)
         model_catalog.write_text(
@@ -493,7 +493,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                 / "services"
                 / "rh-mission-host"
                 / "assets"
-                / "codex-model-catalog.0.144.1.json"
+                / "codex-model-catalog.0.149.1.json"
             ).resolve(),
         )
 

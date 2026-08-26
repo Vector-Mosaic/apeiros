@@ -168,7 +168,7 @@ test('config owns only fixed transport identity and model launch facts', () => {
   assert.equal('bridgeTimeoutMs' in config, false)
   assert.equal('wallClockMs' in config, false)
   assert.equal('maxConcurrentSubagents' in config, false)
-  assert.equal(config.expectedCliVersion, '0.144.1')
+  assert.equal(config.expectedCliVersion, '0.149.1')
   assert.equal(config.expectedModelProvider, 'openai')
   assert.equal(config.expectedModel, 'gpt-5.6-sol')
   assert.equal(config.reasoningEffort, 'ultra')
@@ -199,7 +199,7 @@ test('config applies no repository length ceiling to a path-safe Mission identit
 test('pinned model catalog preserves Sol/Ultra and removes finite internal result truncation', () => {
   const bytes = fs.readFileSync(PINNED_MODEL_CATALOG_SOURCE)
   const source = bytes.toString('utf8')
-  assert.equal(PINNED_CODEX_CLI_VERSION, '0.144.1')
+  assert.equal(PINNED_CODEX_CLI_VERSION, '0.149.1')
   assert.equal(createHash('sha256').update(bytes).digest('hex'), PINNED_MODEL_CATALOG_SHA256)
   assert.ok(source.includes('"limit": 9223372036854775807'))
   const catalog = JSON.parse(source) as {

@@ -1616,7 +1616,7 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     lockPath: path.join(runtimeDir, 'host.lock'),
     pythonPath: '/usr/bin/python3',
     codexCliPath: '/usr/bin/codex',
-    modelCatalogPath: path.join(repoRoot, 'codex-model-catalog.0.144.1.json'),
+    modelCatalogPath: path.join(repoRoot, 'codex-model-catalog.0.149.1.json'),
     missionScriptPath: path.join(repoRoot, 'scripts', 'rh_mission.py'),
     missionModelProjectionPath: path.join(repoRoot, '.vector-mosaic-rh-mission-model-projection.json'),
     missionModelProjection: {
@@ -1645,7 +1645,7 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     permissionProfileId: 'rh_mission_host',
     trustedMcpServerIds: [],
     trustedAppIds: [],
-    expectedCliVersion: '0.144.1',
+    expectedCliVersion: '0.149.1',
     expectedModelProvider: 'openai',
     expectedModel: 'gpt-5.6-sol',
     reasoningEffort: 'ultra',

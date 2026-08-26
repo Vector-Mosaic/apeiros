@@ -118,7 +118,7 @@ There is no three-tool semantic ceiling: any number of exact tools can be
 selected across the MCP/app allowlists, and local roots can expose their
 selected capabilities. The fixed model remains `openai` /
 `gpt-5.6-sol` / `ultra` with provider fallback disabled.
-Codex 0.144.1 has no null/unbounded V1 delegation-capacity value, so the process
+Codex 0.149.1 has no null/unbounded V1 delegation-capacity value, so the process
 uses the runtime's signed-integer representational maximum to remove its default
 thread backpressure while retaining the depth-two parentage boundary. This does
 not allocate workers or impose a repository quota; provider and physical
@@ -128,7 +128,7 @@ immutable release and passes it explicitly to App Server. The provider rejects a
 relative, linked, multiply linked, non-regular, missing, or out-of-release catalog,
 so Formal Attempts cannot fall back to Codex's bundled finite internal result
 truncation. The pinned release uses the same signed-integer maximum as the
-0.144.1 compatibility representation; remove that override when a pinned Codex
+0.149.1 compatibility representation; remove that override when a pinned Codex
 release supports a genuinely disabled or unbounded policy.
 
 ## Public networking and credentials

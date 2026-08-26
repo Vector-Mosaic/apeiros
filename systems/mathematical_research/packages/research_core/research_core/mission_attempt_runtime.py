@@ -114,7 +114,7 @@ _FORMAL_MODEL_PROFILE = "gpt-5.6-sol"
 _FORMAL_REASONING_EFFORT = "ultra"
 _FORMAL_MODEL_CATALOG_RELEASE_RELATIVE_PATH = Path(
     "systems/workstation_control/services/rh-mission-host/assets/"
-    "codex-model-catalog.0.144.1.json"
+    "codex-model-catalog.0.149.1.json"
 )
 _FORMAL_ACTOR = "rh-mission-formal-operation"
 _ACTIVE_ATTEMPT_STATES = frozenset(

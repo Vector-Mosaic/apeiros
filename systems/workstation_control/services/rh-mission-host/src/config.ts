@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 export const PINNED_MODEL_PROVIDER = 'openai' as const
 export const PINNED_MODEL = 'gpt-5.6-sol' as const
 export const PINNED_REASONING_EFFORT = 'ultra' as const
-export const PINNED_CODEX_CLI_VERSION = '0.144.1' as const
+export const PINNED_CODEX_CLI_VERSION = '0.149.1' as const
 export const RH_PROJECT_ID = 'project.riemann_hypothesis' as const
 export const RH_MISSION_POLL_INTERVAL_MS = 2000 as const
 export const RH_MISSION_TRUSTED_MCP_SERVER_IDS: readonly string[] = []
