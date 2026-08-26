@@ -655,6 +655,7 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /":workspace_roots" = \{ "\." = "write" \}/)
   assert.equal(joined.includes(workspaceParentRead), false)
   assert.equal(joined.includes(authorizedRead), true)
+  assert.match(joined, /extends = ":workspace"/)
   assert.doesNotMatch(joined, /":(?:tmpdir|slash_tmp)" = "deny"/)
   assert.equal(joined.includes(path.join(WORKSPACE, '.codex').replaceAll('\\', '/')), false)
   assert.equal(joined.includes(path.join(WORKSPACE, '.agents').replaceAll('\\', '/')), false)
@@ -743,6 +744,41 @@ test('goalConfigArgs rejects a protected root that overlaps any readable or writ
       ),
     /modelCatalogPath must stay inside one read-only Goal root/,
   )
+})
+
+test('boundary rejects ambient Goal metadata before App Server spawn', async (t) => {
+  for (const metadataEntry of ['.agents', '.codex']) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-goal-metadata-boundary-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+    const workspaceRoot = path.join(root, 'workspace')
+    const readOnlyRoot = path.join(root, 'release')
+    const appServerCwd = path.join(root, 'runtime')
+    const protectedRoot = path.join(root, 'codex-home')
+    for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) {
+      fs.mkdirSync(directory)
+    }
+    fs.mkdirSync(path.join(workspaceRoot, metadataEntry))
+
+    const boundary = new CodexAppServerBoundary(
+      path.join(root, 'must-not-spawn-codex'),
+      workspaceRoot,
+      {
+        restartOnUnexpectedExit: false,
+        goalPolicy: {
+          ...GOAL_POLICY,
+          modelCatalogPath: path.join(readOnlyRoot, 'catalog.json'),
+          appServerCwd,
+          protectedRoot,
+          readOnlyRoots: [readOnlyRoot],
+        },
+      },
+    )
+
+    await assert.rejects(
+      () => boundary.start(),
+      /Goal workspace root must not contain ambient Codex configuration, plugin, or skill material/,
+    )
+  }
 })
 
 test('boundary rejects the actual App Server when initialize reports a different version', async (t) => {
