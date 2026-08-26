@@ -770,11 +770,13 @@ function requireRecoveryOpening(
       'owner_deltas',
       'hooks',
       'opportunity_portfolio',
+      'open_candidate_a1',
       'raw_captures',
       'post_cut_transitions',
     ]) ||
     !Array.isArray(value.owner_deltas) ||
     !isRecord(value.hooks) ||
+    !Array.isArray(value.open_candidate_a1) ||
     !Array.isArray(value.raw_captures) ||
     !Array.isArray(value.post_cut_transitions) ||
     (value.opportunity_portfolio !== null && !isRecord(value.opportunity_portfolio))

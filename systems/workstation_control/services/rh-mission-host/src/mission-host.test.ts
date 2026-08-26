@@ -483,6 +483,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
               unincorporated_owner_refs: [],
             }
           : null,
+        open_candidate_a1: [],
         raw_captures: structuredClone(this.recoveryRawCaptures),
         post_cut_transitions: [],
       },
@@ -1895,6 +1896,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.deepEqual(Object.keys(injected.recovery_opening).sort(), [
       'cut',
       'hooks',
+      'open_candidate_a1',
       'opportunity_portfolio',
       'owner_deltas',
       'post_cut_transitions',
