@@ -2255,7 +2255,7 @@ export class MissionHost {
       'Begin undecided from the purpose-shaped recovery opening below rather than inheriting an earlier epoch conclusion.',
       ...(retainedPredecessorOutputs.length > 0
         ? [
-            `Recovery-first task: the exact failed predecessor epoch retained ${retainedPredecessorOutputs.length} output capture${retainedPredecessorOutputs.length === 1 ? '' : 's'}. Before commissioning mathematically new work, retrieve and synthesize those retained outputs, reconcile exact conflicts, preserve supported claims and scoped failures through ordinary owner operations, record truthful Strategy, checkpoint, and pause. Do not repeat a computation or source lookup whose result is already retained. Delegate only for an exact conflict or missing link required to finish this synthesis.`,
+            `Recovery-first task: the exact failed predecessor epoch retained ${retainedPredecessorOutputs.length} output capture${retainedPredecessorOutputs.length === 1 ? '' : 's'}. Before commissioning mathematically new work, retrieve and synthesize those retained outputs, reconcile exact conflicts, preserve supported claims and scoped failures through ordinary owner operations, record truthful Strategy, checkpoint, and pause. Do not repeat a computation or source lookup whose result is already retained. Delegate only for an exact conflict or missing link required to finish this synthesis. As part of this genuine recovery epoch, use one relevant public-source lookup and one useful deterministic shell computation to test an exact retained point and the changed execution boundary; do not turn them into synthetic qualification or repeat already-retained work.`,
           ]
         : []),
       ...(resumedFromPause

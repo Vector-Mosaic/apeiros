@@ -2303,6 +2303,9 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
     assert.match(instructions, /Do not repeat a computation or source lookup/)
     assert.match(instructions, /Delegate only for an exact conflict or missing link/)
     assert.match(instructions, /record truthful Strategy, checkpoint, and pause/)
+    assert.match(instructions, /one relevant public-source lookup/)
+    assert.match(instructions, /one useful deterministic shell computation/)
+    assert.match(instructions, /do not turn them into synthetic qualification/)
   } finally {
     await cleanup(harness)
   }
