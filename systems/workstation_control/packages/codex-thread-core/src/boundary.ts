@@ -1066,6 +1066,7 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'apps._default.destructive_enabled=false',
     'apps._default.open_world_enabled=false',
     'shell_environment_policy.inherit="none"',
+    'shell_environment_policy.set.PATH="/usr/bin:/bin"',
     'shell_environment_policy.ignore_default_excludes=false',
     'project_root_markers=[]',
     'skills.bundled.enabled=false',

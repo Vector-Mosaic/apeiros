@@ -2639,7 +2639,8 @@ export class MissionHost {
         description: (
           'Effectful operational invocation, not a discovery call or Mission semantic operation. '
           + 'Use only when current Strategy contains a selected formal_request; copy its exact '
-          + 'selected_bet_sha256 from owner state. Use correction_basis=null for the first Attempt '
+          + 'selected_bet_sha256 from record_strategy, orient, or retrieve owner output. Never '
+          + 'calculate or invent it. Use correction_basis=null for the first Attempt '
           + 'and nonempty text only for an explicitly corrected retry.'
         ),
         inputSchema: {
@@ -2738,7 +2739,7 @@ export class MissionHost {
         'Use rh_mission as the only Mission semantic console. Its usage command is the zero-effect discovery route; every other operation executes immediately. Use targeted usage rather than guessing an operation input. Call orient or retrieve only when you intend that read, and retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
         'Treat the current Strategy selected bets, discriminators, and reconsideration conditions as active research direction. Execute, challenge, or truthfully revise that direction based on the work; do not treat it as passive history.',
         'A collaboration wait timeout is only a polling wakeup. Elapsed time, currently unfinished work, provider-usage telemetry, worker count, or a desire to finish the epoch is not evidence that an investigation cannot be completed and is not a Strategy reconsideration fact. Continue waiting or do other useful work; redirect or truncate in-flight research only when a concrete mathematical or Strategy reason changes its value. Explicit operator stop, provider-usage suspension, and fatal boundary failure are external lifecycle facts, not mathematical Strategy evidence.',
-        'Use rh_formal_attempt only when you explicitly choose to execute the exact formal_request selected by the current Strategy. Supply its selected_bet_sha256 and null for the first Attempt; supply a non-empty correction_basis only for an explicit corrected retry. It is operational execution, never another Mission semantic operation.',
+        'Use rh_formal_attempt only when you explicitly choose to execute the exact formal_request selected by the current Strategy. Copy its owner-derived selected_bet_sha256 from the completed record_strategy result or the Strategy formal_requests projection returned by orient or retrieve; never calculate or invent it. Supply null for the first Attempt and a non-empty correction_basis only for an explicit corrected retry. It is operational execution, never another Mission semantic operation.',
         'When a large owner result uses host_private_json_pages, continue with rh_mission_page at each exact next_offset until complete; concatenate content in order as one JSON result.',
         'Checkpoint is a terminal handoff after this epoch has durably preserved work or authored a truthful Strategy pause, redirect, or closeout decision. Its input is exactly empty; it is never a probe or a substitute for research or owner writes. If the owner rejects it, continue in the same Goal and correct the missing work or Strategy decision. Strategy alone chooses whether the Mission continues, pauses, or closes out.',
         ...ownerOrientation,

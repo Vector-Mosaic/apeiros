@@ -2227,6 +2227,8 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.ok(pageTool)
     assert.match(formalTool.description, /Effectful operational invocation/i)
     assert.match(formalTool.description, /copy its exact selected_bet_sha256/i)
+    assert.match(formalTool.description, /record_strategy, orient, or retrieve/i)
+    assert.match(formalTool.description, /Never calculate or invent it/i)
     assert.match(pageTool.description, /Read-only continuation/i)
     assert.match(pageTool.description, /copy its handle and exact next_offset/i)
     assert.match(
@@ -2473,6 +2475,14 @@ test('formal execution is one explicit operational tool outside the nine semanti
     assert.match(
       String(harness.boundaryFactory.requests[0]?.developerInstructions),
       /operational execution, never another Mission semantic operation/,
+    )
+    assert.match(
+      String(harness.boundaryFactory.requests[0]?.developerInstructions),
+      /record_strategy result or the Strategy formal_requests projection returned by orient or retrieve/,
+    )
+    assert.match(
+      String(harness.boundaryFactory.requests[0]?.developerInstructions),
+      /never calculate or invent it/,
     )
   } finally {
     await cleanup(harness)

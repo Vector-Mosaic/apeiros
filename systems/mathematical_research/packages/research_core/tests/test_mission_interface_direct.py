@@ -15,14 +15,33 @@ from unittest import mock
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = Path(__file__).resolve().parents[5]
-for candidate in (PACKAGE_ROOT, TEST_ROOT):
+WORKSTATION_PACKAGES = REPO_ROOT / "systems" / "workstation_control" / "packages"
+for candidate in (PACKAGE_ROOT, TEST_ROOT, WORKSTATION_PACKAGES):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
+from research_attempt_adapter import (  # noqa: E402
+    AttemptJournal,
+    AttemptState,
+    FakeAttemptProvider,
+    FakeProviderBackend,
+    FakeSourceVerifier,
+    LaunchRequest,
+    OutputArtifact,
+    ProviderObservation,
+    ProviderState,
+    ResearchAttemptAdapter,
+    sha256_file,
+)
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.candidate_revision import prepare_candidate_revision  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
+from research_core.formal_session import _current_formal_request  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
+from research_core.mission_attempt_runtime import (  # noqa: E402
+    FormalAttemptRuntimeFacts,
+    execute_formal_attempt_operation,
+)
 from research_core.mission_evidence import (  # noqa: E402
     RawCaptureArtifactInput,
     commit_raw_capture,
@@ -35,6 +54,7 @@ from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
     MissionInterfaceError,
 )
+from research_core.mission_frontier import read_mission_strategy_head  # noqa: E402
 from research_core.mission_owner import (  # noqa: E402
     SUCCESSOR_MISSION_OBJECTIVE,
     successor_mission_contract,
@@ -969,8 +989,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(
             set(strategy_delta["summary"]),
-            {"mission_continuation", "integrated_comparison"},
+            {"mission_continuation", "integrated_comparison", "formal_requests"},
         )
+        self.assertEqual(strategy_delta["summary"]["formal_requests"], [])
         self.assertEqual(
             set(branch_delta["summary"]),
             {"question", "leverage_fingerprint", "target_hook"},
@@ -1492,6 +1513,432 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             self.interface.reconstruct(
                 selected_readback_handles=("strategy:strategy.theta.1@99",)
             )
+
+    def test_formal_request_selector_projects_resolves_and_rejects_stale_bet(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:context.formal-selector",
+                "subject": "Exact material for one formal verification.",
+                "question": "Does the selected construction survive verification?",
+                "material": [
+                    {
+                        "id": "mission:mission.1",
+                        "why": "The current Mission fixes the exact research scope.",
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(context["status"], "completed", context)
+        context_id = str(context["result"]["record_id"])
+
+        first = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "The formal construction has the sharpest current discriminator."
+                ),
+                "selected_bets": [
+                    {
+                        "bet": "Continue ordinary source comparison.",
+                        "discriminator": "The two normalizations agree or split.",
+                    },
+                    {
+                        "bet": "Verify the first exact formal construction.",
+                        "discriminator": "The exact parameter identity holds or fails.",
+                        "formal_request": {
+                            "purpose": "targeted_verification",
+                            "context": {
+                                "id": context_id,
+                            },
+                        },
+                    },
+                ],
+                "reconsideration_conditions": [
+                    {
+                        "condition": (
+                            "Reconsider after the exact parameter identity is checked."
+                        )
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(first["status"], "completed", first)
+        first_rows = first["result"]["formal_requests"]
+        self.assertEqual(len(first_rows), 1)
+        first_row = first_rows[0]
+        self.assertEqual(
+            set(first_row),
+            {
+                "selected_bet_sha256",
+                "bet",
+                "discriminator",
+                "purpose",
+                "context_retrieval_handle",
+            },
+        )
+        self.assertEqual(first_row["purpose"], "targeted_verification")
+        self.assertEqual(
+            first_row["context_retrieval_handle"],
+            context_id + "@1",
+        )
+
+        persisted_first = read_mission_strategy_head(
+            self.store, mission_id="mission.1"
+        )
+        formal_bet = next(
+            item
+            for item in persisted_first.record.document["selected_bets"]
+            if "formal_request" in item
+        )
+        expected_first_digest = hashlib.sha256(
+            canonical_json_bytes(formal_bet)
+        ).hexdigest()
+        self.assertEqual(first_row["selected_bet_sha256"], expected_first_digest)
+        self.assertTrue(
+            all(
+                "selected_bet_sha256" not in item
+                for item in persisted_first.record.document["selected_bets"]
+            )
+        )
+
+        authority = self.interface._direct_epoch_authority(epoch_id)
+        self.assertIsNotNone(authority)
+        assert authority is not None
+        _mission_ref, resolved_strategy, selection, resolved_context = (
+            _current_formal_request(
+                self.store,
+                authority=authority,
+                selected_bet_sha256=str(first_row["selected_bet_sha256"]),
+            )
+        )
+        self.assertEqual(resolved_strategy.to_reference(), persisted_first.to_reference())
+        self.assertEqual(selection.selected_bet_sha256, expected_first_digest)
+        self.assertEqual(
+            resolved_context.record.document["context_id"],
+            context_id.partition(":")[2],
+        )
+
+        oriented = self._execute(ORIENT, {}, executive_epoch_id=epoch_id)
+        oriented_strategy = next(
+            item
+            for item in oriented["result"]["panorama"]
+            if item["kind"] == "strategy"
+        )
+        self.assertEqual(
+            json.loads(oriented_strategy["readable_content"])["formal_requests"],
+            first_rows,
+        )
+        searched = self._execute(
+            RETRIEVE,
+            {
+                "mode": "search",
+                "purpose": "Find the exact first formal construction.",
+                "query": "first exact formal construction",
+            },
+            executive_epoch_id=epoch_id,
+        )
+        searched_strategy = next(
+            item for item in searched["result"]["items"] if item["kind"] == "strategy"
+        )
+        self.assertEqual(
+            json.loads(searched_strategy["readable_content"])["formal_requests"],
+            first_rows,
+        )
+
+        second = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "A corrected construction now owns the formal discriminator."
+                ),
+                "selected_bets": [
+                    {
+                        "bet": "Verify the corrected exact formal construction.",
+                        "discriminator": (
+                            "The corrected parameter identity holds or fails."
+                        ),
+                        "formal_request": {
+                            "purpose": "targeted_verification",
+                            "context": {
+                                "id": context_id,
+                            },
+                        },
+                    }
+                ],
+                "reconsideration_conditions": [
+                    {
+                        "condition": (
+                            "Reconsider after the corrected identity is checked."
+                        )
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(second["status"], "completed", second)
+        second_rows = second["result"]["formal_requests"]
+        self.assertEqual(len(second_rows), 1)
+        self.assertNotEqual(
+            second_rows[0]["selected_bet_sha256"],
+            first_row["selected_bet_sha256"],
+        )
+        with self.assertRaisesRegex(StaleCommandError, "absent or changed"):
+            _current_formal_request(
+                self.store,
+                authority=authority,
+                selected_bet_sha256=str(first_row["selected_bet_sha256"]),
+            )
+        _current_formal_request(
+            self.store,
+            authority=authority,
+            selected_bet_sha256=str(second_rows[0]["selected_bet_sha256"]),
+        )
+
+        exact_reads = self._execute(
+            RETRIEVE,
+            {
+                "mode": "read",
+                "purpose": "Compare historical and current formal selectors.",
+                "ids": [
+                    str(first["result"]["record_id"]) + "@2",
+                    str(first["result"]["record_id"]),
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        readable_by_id = {
+            item["id"]: json.loads(item["readable_content"])
+            for item in exact_reads["result"]["items"]
+        }
+        self.assertEqual(
+            readable_by_id[str(first["result"]["record_id"]) + "@2"][
+                "formal_requests"
+            ],
+            first_rows,
+        )
+        self.assertEqual(
+            readable_by_id[str(first["result"]["record_id"]) + "@3"][
+                "formal_requests"
+            ],
+            second_rows,
+        )
+
+        reconstruction = self.interface.reconstruct()
+        strategy_delta = next(
+            item
+            for item in reconstruction["recovery_opening"]["owner_deltas"]
+            if item["current_reference"]["kind"] == "strategy"
+        )
+        self.assertEqual(strategy_delta["summary"]["formal_requests"], second_rows)
+        selected = self.interface.reconstruct(
+            selected_readback_handles=[strategy_delta["retrieval_handle"]]
+        )["selected_readback"][0]
+        self.assertTrue(
+            all(
+                "selected_bet_sha256" not in item
+                for item in selected["document"]["selected_bets"]
+            )
+        )
+
+    def test_record_strategy_selector_drives_terminal_attempt_then_stales(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:context.formal-attempt-integration",
+                "subject": "One exact construction for deterministic verification.",
+                "question": "Does the construction pass the exact formal check?",
+                "material": [
+                    {
+                        "id": "mission:mission.1",
+                        "why": "The Mission owns the exact verification scope.",
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(context["status"], "completed", context)
+        context_id = str(context["result"]["record_id"])
+        first = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "The exact construction is ready for formal verification."
+                ),
+                "selected_bets": [
+                    {
+                        "bet": "Execute the exact formal verification.",
+                        "discriminator": "The construction succeeds or fails exactly.",
+                        "formal_request": {
+                            "purpose": "targeted_verification",
+                            "context": {"id": context_id},
+                        },
+                    }
+                ],
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider after the formal result is retained."}
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(first["status"], "completed", first)
+        first_selector = str(
+            first["result"]["formal_requests"][0]["selected_bet_sha256"]
+        )
+
+        runtime_root = Path(self.temporary.name) / "formal-attempt-runtime"
+        release_root = runtime_root / "release"
+        state_root = runtime_root / "state"
+        codex_home = runtime_root / "codex-home"
+        release_root.mkdir(parents=True)
+        state_root.mkdir(parents=True)
+        codex_home.mkdir(parents=True)
+        (release_root / "source.txt").write_text(
+            "immutable formal Attempt source\n",
+            encoding="utf-8",
+        )
+        context_root = state_root / "context-packages"
+        context_root.mkdir()
+        facts = FormalAttemptRuntimeFacts(
+            release_root=release_root,
+            release_commit="b" * 40,
+            state_root=state_root,
+            codex_executable=Path(sys.executable).resolve(),
+            codex_home=codex_home,
+            outer_containment_id="rh-formal-integration-boundary.1",
+            polling_cadence_seconds=0.125,
+        )
+        backend = FakeProviderBackend()
+        provider = FakeAttemptProvider(backend, provider_id="codex_exec")
+        adapter = ResearchAttemptAdapter(
+            journal=AttemptJournal(state_root / "attempt-journal.sqlite3"),
+            providers={provider.provider_id: provider},
+            source_verifier=FakeSourceVerifier(),
+            input_stage_store_root=state_root / "input-stages",
+            scratch_store_root=state_root / "scratch",
+            provider_output_root=state_root / "provider-output",
+            artifact_store_root=state_root / "sealed-output",
+            protected_root=codex_home,
+            source_attachment_roots=(context_root,),
+            outer_containment=facts.outer_containment,
+        )
+
+        def succeed(request: LaunchRequest) -> None:
+            attempt_id = request.attempt_id
+            output = Path(request.execution_spec.output_directory) / "formal-result.txt"
+            output.write_text("The deterministic formal check succeeded.\n", encoding="utf-8")
+            backend.observations[attempt_id] = ProviderObservation(
+                provider_id="codex_exec",
+                provider_ref=f"fake:{attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                exit_code=0,
+                artifacts=(
+                    OutputArtifact(
+                        name="formal-result.txt",
+                        path=str(output),
+                        sha256=sha256_file(output),
+                        size_bytes=output.stat().st_size,
+                        media_type="text/plain",
+                        encoding="utf-8",
+                    ),
+                ),
+            )
+
+        backend.on_launch = succeed
+        authority = self.interface._direct_epoch_authority(epoch_id)
+        self.assertIsNotNone(authority)
+        assert authority is not None
+        completed = execute_formal_attempt_operation(
+            self.store,
+            cas=self.cas,
+            authority=authority,
+            adapter=adapter,
+            runtime=facts,
+            selected_bet_sha256=first_selector,
+            correction_basis=None,
+            lease=self.store.reissue_writer_lease(attest_current_principal()),
+            actor="test.formal-selector-integration",
+            sleep=lambda _cadence: self.fail("terminal fake Attempt must not poll"),
+        )
+        self.assertEqual(completed.attempt_result.attempt_state, AttemptState.SUCCEEDED)
+        self.assertTrue(completed.session_is_terminal)
+        self.assertIsNotNone(completed.terminal_outcome)
+        self.assertIsNotNone(completed.raw_capture)
+        self.assertEqual(backend.launch_calls, 1)
+        self.assertEqual(len(adapter.journal.list_attempts()), 1)
+
+        second = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "The retained result changes the exact next formal construction."
+                ),
+                "selected_bets": [
+                    {
+                        "bet": "Verify the successor formal construction.",
+                        "discriminator": "The successor succeeds or fails exactly.",
+                        "formal_request": {
+                            "purpose": "targeted_verification",
+                            "context": {"id": context_id},
+                        },
+                    }
+                ],
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider after the successor is checked."}
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(second["status"], "completed", second)
+        self.assertGreater(int(second["result"]["revision"]), int(first["result"]["revision"]))
+        self.assertEqual(
+            read_mission_strategy_head(self.store, mission_id="mission.1").revision,
+            second["result"]["revision"],
+        )
+        self.assertNotEqual(
+            second["result"]["formal_requests"][0]["selected_bet_sha256"],
+            first_selector,
+        )
+        launches_before_stale_call = backend.launch_calls
+        reconciliations_before_stale_call = backend.reconcile_calls
+        attempts_before_stale_call = len(adapter.journal.list_attempts())
+        with self.assertRaisesRegex(StaleCommandError, "absent or changed"):
+            execute_formal_attempt_operation(
+                self.store,
+                cas=self.cas,
+                authority=authority,
+                adapter=adapter,
+                runtime=facts,
+                selected_bet_sha256=first_selector,
+                correction_basis=None,
+                lease=self.store.reissue_writer_lease(attest_current_principal()),
+                actor="test.formal-selector-integration",
+                sleep=lambda _cadence: self.fail("a stale selector must not poll"),
+            )
+        self.assertEqual(backend.launch_calls, launches_before_stale_call)
+        self.assertEqual(
+            backend.reconcile_calls,
+            reconciliations_before_stale_call,
+        )
+        self.assertEqual(
+            len(adapter.journal.list_attempts()),
+            attempts_before_stale_call,
+        )
 
     def test_direct_epoch_orients_checkpoints_replays_and_fences_semantics(self) -> None:
         epoch_id = self._authorize()

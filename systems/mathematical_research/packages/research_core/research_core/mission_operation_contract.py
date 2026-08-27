@@ -109,6 +109,10 @@ def _nullable(schema: Mapping[str, Any]) -> dict[str, Any]:
 
 _TEXT = _text()
 _TEXTS = _array(_TEXT)
+_LOWER_SHA256 = {
+    "type": "string",
+    "pattern": r"^[0-9a-f]{64}(?![\s\S])",
+}
 
 
 def _prefixed_record_id(
@@ -914,6 +918,23 @@ _WRITE_RESULT = _closed(
         "semantic_summary": _TEXT,
     }
 )
+_FORMAL_REQUEST_RESULT = _closed(
+    {
+        "selected_bet_sha256": _LOWER_SHA256,
+        "bet": _TEXT,
+        "discriminator": _TEXT,
+        "purpose": _enum("targeted_falsification", "targeted_verification"),
+        "context_retrieval_handle": _TEXT,
+    }
+)
+_STRATEGY_WRITE_RESULT = _closed(
+    {
+        "record_id": _TEXT,
+        "revision": {"type": "integer", "minimum": 1},
+        "semantic_summary": _TEXT,
+        "formal_requests": _array(_FORMAL_REQUEST_RESULT),
+    }
+)
 _CANDIDATE_A1_RESULT = _closed(
     {
         "candidate_ref": _closed(
@@ -965,6 +986,7 @@ _CHECKPOINT_RESULT = _closed(
 _RESULT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     **_READ_RESULTS,
     RECORD_CANDIDATE: _CANDIDATE_WRITE_RESULT,
+    RECORD_STRATEGY: _STRATEGY_WRITE_RESULT,
     INTERPRET_MATERIAL: _INTERPRET_RESULT,
     SYNTHESIZE: _SYNTHESIS_RESULT,
     CHECKPOINT: _CHECKPOINT_RESULT,
@@ -1714,7 +1736,15 @@ def validate_semantic_result(operation: str, value: Mapping[str, Any]) -> Mappin
         raise MissionOperationContractError(
             "mission_operation_result_invalid", location, message
         )
-    forbidden = _owner_fact_violation(value)
+    owner_fact_view = deep_thaw(value)
+    if operation == RECORD_STRATEGY and owner_fact_view.get("status") == "completed":
+        # This one digest is an owner-derived selector for the separate formal
+        # execution capability. It is not model-authored Strategy meaning or
+        # custody accounting. Keep the generic digest prohibition intact for
+        # every other result location and for every semantic request.
+        for item in owner_fact_view["result"]["formal_requests"]:
+            item.pop("selected_bet_sha256")
+    forbidden = _owner_fact_violation(owner_fact_view)
     if forbidden and forbidden[0].endswith(("_base64", "_sha256", "_byte_length")):
         raise MissionOperationContractError(
             "mission_operation_result_invalid",

@@ -662,6 +662,7 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /skills\.bundled\.enabled=false/)
   assert.match(joined, /features\.network_proxy\.enabled=true/)
   assert.match(joined, /shell_environment_policy\.inherit="none"/)
+  assert.match(joined, /shell_environment_policy\.set\.PATH="\/usr\/bin:\/bin"/)
   assert.match(joined, /shell_environment_policy\.ignore_default_excludes=false/)
   assert.match(joined, /project_root_markers=\[\]/)
   assert.match(joined, /web_search="live"/)

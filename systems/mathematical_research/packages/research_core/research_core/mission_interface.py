@@ -27,6 +27,7 @@ from .context_revision import (
     read_context_revision,
 )
 from .evidence_store import EvidenceCAS
+from .formal_session import discover_formal_requests
 from .mission_executive import (
     DirectExecutiveEpochAuthority,
     OwnerRevisionRef,
@@ -56,6 +57,7 @@ from .mission_evidence import (
     read_raw_capture_artifact,
 )
 from .mission_frontier import (
+    PersistedStrategyRevision,
     commit_branch_revision,
     commit_strategy_revision,
     derive_opportunity_portfolio,
@@ -334,6 +336,36 @@ def _readable_content(value: Any) -> str:
         except (TypeError, ValueError):
             return str(_readable_research_value(value))
     return canonical_json_bytes(_readable_research_value(value)).decode("utf-8")
+
+
+def _formal_request_projection(
+    strategy: PersistedStrategyRevision,
+) -> list[Mapping[str, Any]]:
+    """Expose only the exact owner-derived selector needed by formal execution."""
+
+    return [
+        {
+            "selected_bet_sha256": selection.selected_bet_sha256,
+            "bet": str(selection.selected_bet["bet"]),
+            "discriminator": str(selection.selected_bet["discriminator"]),
+            "purpose": selection.purpose,
+            "context_retrieval_handle": (
+                f"context:{selection.context_ref['identity']}"
+                f"@{selection.context_ref['revision']}"
+            ),
+        }
+        for selection in discover_formal_requests(strategy)
+    ]
+
+
+def _strategy_readable_content(strategy: PersistedStrategyRevision) -> str:
+    """Add formal selectors after the generic readable owner-fact scrub."""
+
+    projected = _readable_research_value(strategy.record.document)
+    if not isinstance(projected, dict):  # pragma: no cover - owner invariant
+        raise TypeError("readable Strategy projection must be one object")
+    projected["formal_requests"] = _formal_request_projection(strategy)
+    return canonical_json_bytes(projected).decode("utf-8")
 
 
 def _same_evidence_meaning(left: Any, right: Any) -> bool:
@@ -1159,6 +1191,9 @@ class MissionInterface:
             )
             document = persisted_strategy.record.document
             selected_revision = persisted_strategy.revision
+            literal_readable_content = _strategy_readable_content(
+                persisted_strategy
+            )
         elif kind == "context":
             persisted_context = read_context_revision(
                 self._store, context_id=identity, revision=revision
@@ -1530,7 +1565,7 @@ class MissionInterface:
                 ),
                 "kind": "strategy",
                 "title": str(strategy.record.document["strategy_id"]),
-                "readable_content": _readable_content(strategy.record.document),
+                "readable_content": _strategy_readable_content(strategy),
                 "completeness": "structured_view",
             }
         ]
@@ -2580,6 +2615,7 @@ class MissionInterface:
                 "semantic_summary": str(
                     persisted.record.document["integrated_comparison"]
                 ),
+                "formal_requests": _formal_request_projection(persisted),
             },
         )
 
@@ -3153,6 +3189,20 @@ class MissionInterface:
             for field in _RECOVERY_OWNER_SUMMARY_FIELDS[kind]
             if field in document
         }
+        if kind == "strategy":
+            persisted_strategy = read_strategy_revision(
+                self._store,
+                mission_id=self._mission_id,
+                strategy_id=str(reference["identity"]),
+                revision=int(reference["revision"]),
+            )
+            if deep_thaw(persisted_strategy.to_reference()) != reference:
+                raise WorkspaceIntegrityError(
+                    "recovery Strategy selector projection differs from its owner"
+                )
+            summary["formal_requests"] = _formal_request_projection(
+                persisted_strategy
+            )
         if kind == "evidence":
             subject = document["subject"]
             summary["subject"] = {

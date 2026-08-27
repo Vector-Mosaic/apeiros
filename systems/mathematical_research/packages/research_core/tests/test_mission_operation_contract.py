@@ -817,6 +817,83 @@ class MissionOperationContractTests(unittest.TestCase):
             empty_search,
         )
 
+    def test_strategy_result_exposes_only_the_exact_formal_request_selector(
+        self,
+    ) -> None:
+        result = {
+            "schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": RECORD_STRATEGY,
+            "status": "completed",
+            "result": {
+                "record_id": "strategy:mission-wide",
+                "revision": 2,
+                "semantic_summary": "One exact formal request is selected.",
+                "formal_requests": [
+                    {
+                        "selected_bet_sha256": "a" * 64,
+                        "bet": "Verify the exact construction.",
+                        "discriminator": "The exact identity holds or fails.",
+                        "purpose": "targeted_verification",
+                        "context_retrieval_handle": "context:formal.1@1",
+                    }
+                ],
+            },
+            "error": None,
+        }
+        self.assertEqual(
+            deep_thaw(validate_semantic_result(RECORD_STRATEGY, result)),
+            result,
+        )
+
+        invalid_digest = json.loads(json.dumps(result))
+        invalid_digest["result"]["formal_requests"][0][
+            "selected_bet_sha256"
+        ] = "A" * 64
+        with self.assertRaises(MissionOperationContractError) as digest_error:
+            validate_semantic_result(RECORD_STRATEGY, invalid_digest)
+        self.assertEqual(
+            digest_error.exception.code, "mission_operation_result_invalid"
+        )
+
+        extra_field = json.loads(json.dumps(result))
+        extra_field["result"]["formal_requests"][0]["provider"] = "invented"
+        with self.assertRaises(MissionOperationContractError) as shape_error:
+            validate_semantic_result(RECORD_STRATEGY, extra_field)
+        self.assertEqual(shape_error.exception.code, "mission_operation_result_invalid")
+
+        request = _request(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": "A request cannot inject its digest.",
+                "selected_bet_sha256": "a" * 64,
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider after the exact check."}
+                ],
+            },
+        )
+        with self.assertRaises(MissionOperationContractError) as request_error:
+            validate_semantic_request(request)
+        self.assertEqual(
+            request_error.exception.code,
+            "mission_operation_owner_fact_forbidden",
+        )
+
+        unrelated_result = json.loads(json.dumps(result))
+        unrelated_result["operation"] = RECORD_BRANCH
+        unrelated_result["result"] = {
+            "record_id": "branch:branch.1",
+            "revision": 2,
+            "semantic_summary": "No digest belongs here.",
+            "selected_bet_sha256": "a" * 64,
+        }
+        with self.assertRaises(MissionOperationContractError) as unrelated_error:
+            validate_semantic_result(RECORD_BRANCH, unrelated_result)
+        self.assertEqual(
+            unrelated_error.exception.code,
+            "mission_operation_result_invalid",
+        )
+
     def test_interpretation_owns_one_retryable_evidence_head_over_ordered_capture_scopes(
         self,
     ) -> None:

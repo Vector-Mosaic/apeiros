@@ -226,6 +226,14 @@ A formal Session may be created only from one current Strategy-selected
 Zero Sessions and zero Attempts are valid. Formal execution is a separate
 narrow Host action, never a tenth semantic operation and never auto-scheduled.
 
+The selected-bet digest is derived by the owner from the canonical selected-bet
+document. It is not persisted in Strategy meaning and is never authored or
+calculated by the executive. `record_strategy` returns the exact operational
+selector for each formal request; current and historical Strategy reads and the
+recovery opening re-expose the same derived selector. The formal action resolves
+that selector against the current Strategy before creating a Session, so an
+absent or changed bet is rejected before provider effect.
+
 The Session is deterministic and is persisted before provider effect.
 Workstation Control then persists one concrete Attempt before launch, stages
 the exact Context/CAS closure, owns provider execution and process containment,
