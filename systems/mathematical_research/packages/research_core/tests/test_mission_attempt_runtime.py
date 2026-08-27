@@ -35,6 +35,7 @@ from research_attempt_adapter import (  # noqa: E402
     ProviderObservation,
     ProviderState,
     ResearchAttemptAdapter,
+    ResultArtifact,
     ResourceRequest,
     SelectedCapabilities,
     SourceAttachment,
@@ -196,7 +197,7 @@ class _ClassificationCAS:
 
     def classify_exact_file_quarantine(self, source: Any, **kwargs: Any) -> Any:
         self.calls.append({"source": str(source), **kwargs})
-        if str(kwargs["original_name"]).endswith(".zip"):
+        if str(kwargs["original_name"]).endswith((".jsonl", ".zip")):
             return "opaque_restricted"
         return None
 
@@ -1465,11 +1466,204 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         self.assertTrue(
             all(item.media_type == "application/octet-stream" for item in artifacts)
         )
+        self.assertTrue(all(item.encoding is None for item in artifacts))
         self.assertEqual(len(self.cas.calls), 2)
         self.assertEqual(self.store.evidence_writes, 0)
         payload = outcome.to_payload()
         self.assertEqual(payload["attempt_state"], "succeeded")
         self.assertTrue(payload["session_is_terminal"])
+
+    def test_capture_separates_declared_output_from_operational_evidence(self) -> None:
+        def complete(request: Any) -> None:
+            output_root = Path(request.execution_spec.output_directory)
+            scratch_root = Path(request.execution_spec.scratch_directory)
+            definitions = (
+                (
+                    "artifact-events",
+                    output_root,
+                    "app-server-events.jsonl",
+                    b'{"method":"turn/completed"}\n',
+                    "application/x-ndjson",
+                    "utf-8",
+                    "output",
+                ),
+                (
+                    "artifact-scratch",
+                    scratch_root,
+                    "opaque.zip",
+                    b"PK\x03\x04operational evidence",
+                    "application/zip",
+                    None,
+                    "scratch",
+                ),
+                (
+                    "artifact-result",
+                    output_root,
+                    "result.md",
+                    b"# Mathematical result\n",
+                    "text/markdown",
+                    "utf-8",
+                    "output",
+                ),
+            )
+            artifacts = []
+            for (
+                name,
+                root,
+                relative_path,
+                content,
+                media_type,
+                encoding,
+                custody_root,
+            ) in definitions:
+                path = root / relative_path
+                path.write_bytes(content)
+                artifacts.append(
+                    OutputArtifact(
+                        name=name,
+                        path=str(path),
+                        sha256=sha256_file(path),
+                        size_bytes=path.stat().st_size,
+                        media_type=media_type,
+                        encoding=encoding,
+                        custody_root=custody_root,
+                        relative_path=relative_path,
+                    )
+                )
+            self.backend.observations[request.attempt_id] = ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{request.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                exit_code=0,
+                artifacts=tuple(artifacts),
+            )
+
+        self.backend.on_launch = complete
+        intent = self._intent("attempt.formal.channel-separation")
+        self._prepare_and_dispatch(intent)
+
+        outcome = self._reconcile(intent.attempt_id)
+
+        self.assertTrue(outcome.session_is_terminal)
+        artifacts = self.capture_preparations[0]["artifacts"]
+        self.assertEqual(
+            [(item.role, item.logical_name) for item in artifacts],
+            [
+                ("accepted_output", "output/result.md"),
+                ("evidence_only", "output/app-server-events.jsonl"),
+                ("evidence_only", "scratch/opaque.zip"),
+            ],
+        )
+        self.assertTrue(
+            all(item.media_type == "application/octet-stream" for item in artifacts)
+        )
+        self.assertTrue(all(item.encoding is None for item in artifacts))
+        self.assertEqual(
+            [
+                (item.artifact.media_type, item.artifact.encoding)
+                for item in outcome.attempt_result.artifacts
+            ],
+            [
+                ("application/x-ndjson", "utf-8"),
+                ("application/zip", None),
+                ("text/markdown", "utf-8"),
+            ],
+        )
+        self.assertIsNone(artifacts[0].quarantine_reason)
+        self.assertEqual(artifacts[1].quarantine_reason, "opaque_restricted")
+        self.assertEqual(artifacts[2].quarantine_reason, "opaque_restricted")
+        self.assertEqual(
+            [call["original_name"] for call in self.cas.calls],
+            [
+                "output/result.md",
+                "output/app-server-events.jsonl",
+                "scratch/opaque.zip",
+            ],
+        )
+
+    def test_capture_preserves_identical_output_and_scratch_origins(self) -> None:
+        def complete(request: Any) -> None:
+            output_root = Path(request.execution_spec.output_directory)
+            scratch_root = Path(request.execution_spec.scratch_directory)
+            payload = b"same exact bytes\n"
+            scratch = scratch_root / "trace.txt"
+            output = output_root / "result.txt"
+            scratch.write_bytes(payload)
+            output.write_bytes(payload)
+            self.backend.observations[request.attempt_id] = ProviderObservation(
+                provider_id=self.provider.provider_id,
+                provider_ref=f"fake:{request.attempt_id}",
+                state=ProviderState.SUCCEEDED,
+                detail_code="fake_succeeded",
+                exit_code=0,
+                artifacts=(
+                    OutputArtifact(
+                        name="scratch-trace",
+                        path=str(scratch),
+                        sha256=sha256_file(scratch),
+                        size_bytes=scratch.stat().st_size,
+                        media_type="text/plain",
+                        encoding="utf-8",
+                        custody_root="scratch",
+                        relative_path="trace.txt",
+                    ),
+                    OutputArtifact(
+                        name="mathematical-result",
+                        path=str(output),
+                        sha256=sha256_file(output),
+                        size_bytes=output.stat().st_size,
+                        media_type="text/plain",
+                        encoding="utf-8",
+                        custody_root="output",
+                        relative_path="result.txt",
+                    ),
+                ),
+            )
+
+        self.backend.on_launch = complete
+        intent = self._intent("attempt.formal.identical-origins")
+        self._prepare_and_dispatch(intent)
+
+        outcome = self._reconcile(intent.attempt_id)
+
+        self.assertTrue(outcome.session_is_terminal)
+        artifacts = self.capture_preparations[0]["artifacts"]
+        self.assertEqual(
+            [(item.role, item.logical_name) for item in artifacts],
+            [
+                ("accepted_output", "output/result.txt"),
+                ("evidence_only", "scratch/trace.txt"),
+            ],
+        )
+        self.assertEqual(artifacts[0].sha256, artifacts[1].sha256)
+        self.assertEqual(artifacts[0].source_path, artifacts[1].source_path)
+
+    def test_result_artifact_deduplication_is_scoped_to_exact_origin(self) -> None:
+        sealed = self.root / "sealed-identical"
+        sealed.write_bytes(b"same exact bytes\n")
+        artifact = OutputArtifact(
+            name="mathematical-result",
+            path=str(sealed),
+            sha256=sha256_file(sealed),
+            size_bytes=sealed.stat().st_size,
+            media_type="text/plain",
+            encoding="utf-8",
+            custody_root="output",
+            relative_path="result.txt",
+        )
+
+        unique = runtime._unique_result_artifacts(
+            (
+                ResultArtifact(event_sequence=3, evidence_only=True, artifact=artifact),
+                ResultArtifact(
+                    event_sequence=4, evidence_only=False, artifact=artifact
+                ),
+            ),
+            accept_trusted=True,
+        )
+
+        self.assertEqual(unique, ((artifact, True),))
 
     def test_known_failure_without_output_preserves_open_session_for_correction(
         self,

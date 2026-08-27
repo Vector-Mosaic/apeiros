@@ -258,7 +258,7 @@ Then use `record_strategy` for one coherent Mission-wide judgment. Strategy
 must compare serious alternatives, explain selected/rejected bets, record
 causal learning from successes and failures, state creativity treatment,
 identify reconsideration/reversal/revival conditions, and choose
-`continue`, `pause`, or `closeout`. When Context, Evidence, or another owner
+`continue` or `closeout`. When Context, Evidence, or another owner
 actually changes the decision, cite its exact reference through
 `causal_inputs`, `context_treatment`, and `owner_refs` as applicable. Empty
 collections remain valid when nothing was relied on; references are not filled
@@ -293,7 +293,7 @@ states the material correction basis.
 A failed process, tool route, provider call, sandbox launch, Session, or formal
 Attempt proves only that exact operation failed. Preserve and diagnose it,
 correct the causal boundary, and retry only if the operation remains useful.
-Do not weaken, park, or revise the selected bet, change Strategy, or pause or
+Do not weaken, park, or revise the selected bet, change Strategy, or stop or
 close out the Mission because of that operational fact; continue unaffected
 research.
 
@@ -317,7 +317,7 @@ It is not a transcript, receipt set, hash inventory, worker census, or
 completed-epoch attestation.
 
 A fresh Executive Epoch begins undecided and reconstructs from these facts. It
-independently decides whether to continue, revise, redirect, pause, or close
+independently decides whether to continue, revise, redirect, or close
 out.
 
 ## Potential proof or disproof
@@ -352,9 +352,11 @@ and failure explanations; reinterpret selected material through current owners.
 
 ## Stopping and operational failure
 
-Research stops semantically when Strategy chooses pause or closeout, or when
-the owner explicitly stops it. Ordinary process stop cancels and reconciles
-without a hidden deadline. Force-stop is an explicit containment action.
+Research stops semantically when Strategy chooses closeout. The external
+coordinator may explicitly stop it through the operator boundary; ordinary
+process stop cancels and reconciles without a hidden deadline, and force-stop
+is a separate explicit containment action. Researchers report errors and
+continue useful work rather than invoking either control.
 
 Provider usage exhaustion, machine failure, network loss, or interruption
 causes an operational checkpoint/recovery problem, not a mathematical verdict.

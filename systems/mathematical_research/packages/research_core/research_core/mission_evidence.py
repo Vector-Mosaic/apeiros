@@ -471,7 +471,7 @@ def prepare_raw_capture(
 
     if file_inputs:
         assert type(cas) is EvidenceCAS
-        source_paths: set[str] = set()
+        source_paths: dict[str, tuple[str, int]] = {}
         for item in file_inputs:
             verified_path = cas.verify_exact_file_source(
                 item.source_path,
@@ -479,11 +479,13 @@ def prepare_raw_capture(
                 expected_length=item.byte_length,
             )
             source_key = os.path.normcase(str(verified_path))
-            if source_key in source_paths:
+            source_binding = (item.sha256, item.byte_length)
+            previous_binding = source_paths.get(source_key)
+            if previous_binding is not None and previous_binding != source_binding:
                 raise ValueError(
-                    "file-backed raw capture inputs contain a source path collision"
+                    "file-backed raw capture source path has conflicting byte identity"
                 )
-            source_paths.add(source_key)
+            source_paths.setdefault(source_key, source_binding)
     return prepared
 
 

@@ -402,6 +402,69 @@ class MissionNativeEvidenceTests(unittest.TestCase):
         self.assertEqual(automatic_meanings, 0)
         self.assertEqual(opaque_quarantine, "quarantined")
 
+    def test_file_backed_capture_preserves_distinct_aliases_of_one_exact_blob(
+        self,
+    ) -> None:
+        authority = self._open_direct_epoch()
+        source = Path(self.temporary.name) / "shared-sealed-artifact.txt"
+        payload = b"one sealed payload with two logical origins\n"
+        source.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+
+        capture = prepare_raw_capture(
+            self.store,
+            mission_id="mission.1",
+            executive_epoch_id=authority.executive_epoch_id,
+            capture_kind="output",
+            observation_id="formal-output-observation.shared-blob-aliases",
+            assignment_id="formal-session.shared-blob-aliases",
+            provenance={"kind": "formal_attempt_output"},
+            completion={"lifecycle": "completed"},
+            artifacts=(
+                RawCaptureArtifactFileInput(
+                    role="accepted_output",
+                    logical_name="output/result.txt",
+                    source_path=source,
+                    sha256=digest,
+                    byte_length=len(payload),
+                ),
+                RawCaptureArtifactFileInput(
+                    role="evidence_only",
+                    logical_name="scratch/trace.txt",
+                    source_path=source,
+                    sha256=digest,
+                    byte_length=len(payload),
+                ),
+            ),
+            cas=self.cas,
+        )
+        committed = commit_raw_capture(
+            self.store,
+            cas=self.cas,
+            record=capture,
+            lease=self.lease,
+            actor="formal-capture-boundary",
+        )
+
+        self.assertFalse(committed.replayed)
+        readback = read_raw_capture(self.store, capture_id=capture.capture_id)
+        self.assertEqual(
+            [(item.role, item.logical_name) for item in readback.artifacts],
+            [
+                ("accepted_output", "output/result.txt"),
+                ("evidence_only", "scratch/trace.txt"),
+            ],
+        )
+        self.assertEqual(
+            {item.blob_sha256 for item in readback.artifacts},
+            {digest},
+        )
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            blob_count = connection.execute(
+                "SELECT COUNT(*) FROM blob WHERE sha256 = ?", (digest,)
+            ).fetchone()[0]
+        self.assertEqual(blob_count, 1)
+
     def test_same_digest_quarantine_conflict_is_rejected_in_either_order(
         self,
     ) -> None:

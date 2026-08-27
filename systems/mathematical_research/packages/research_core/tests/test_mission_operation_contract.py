@@ -428,6 +428,10 @@ class MissionOperationContractTests(unittest.TestCase):
                 "reconsideration_conditions",
             },
         )
+        self.assertEqual(
+            strategy["properties"]["mission_continuation"]["enum"],
+            ["continue", "closeout"],
+        )
         selected_bet = strategy["properties"]["selected_bets"]["items"]
         self.assertNotIn("formal_request", selected_bet["required"])
         formal_request = selected_bet["properties"]["formal_request"]
@@ -502,12 +506,14 @@ class MissionOperationContractTests(unittest.TestCase):
                 self.assertEqual(
                     rejected.exception.code, "mission_operation_request_invalid"
                 )
-        semantic_input["mission_continuation"] = "later"
-        with self.assertRaises(MissionOperationContractError) as continuation:
-            validate_semantic_request(_request(RECORD_STRATEGY, semantic_input))
-        self.assertEqual(
-            continuation.exception.code, "mission_operation_request_invalid"
-        )
+        for invalid_continuation in ("pause", "later"):
+            semantic_input["mission_continuation"] = invalid_continuation
+            with self.subTest(mission_continuation=invalid_continuation):
+                with self.assertRaises(MissionOperationContractError) as continuation:
+                    validate_semantic_request(_request(RECORD_STRATEGY, semantic_input))
+                self.assertEqual(
+                    continuation.exception.code, "mission_operation_request_invalid"
+                )
         semantic_input["mission_continuation"] = "continue"
         del semantic_input["integrated_comparison"]
         with self.assertRaises(MissionOperationContractError) as missing:
@@ -782,6 +788,23 @@ class MissionOperationContractTests(unittest.TestCase):
                 ),
                 {entry["failure_scope"] for entry in item["errors"]},
             )
+
+        retrieve_errors = {
+            entry["code"]: entry for entry in mission_operation(RETRIEVE)["errors"]
+        }
+        self.assertEqual(
+            retrieve_errors["mission_material_unavailable"],
+            {
+                "code": "mission_material_unavailable",
+                "property": "selected_material_availability",
+                "failure_scope": "call",
+                "correction": "continue_other_material_and_report_exact_artifact",
+            },
+        )
+        self.assertNotIn(
+            "mission_material_unavailable",
+            {entry["code"] for entry in mission_operation(ORIENT)["errors"]},
+        )
 
     def test_readable_results_accept_text_and_reject_encoded_mechanics(self) -> None:
         result = {

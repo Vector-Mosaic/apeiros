@@ -48,6 +48,9 @@ from research_core.mission_attempt_runtime import (  # noqa: E402
     execute_formal_attempt_operation,
 )
 from research_core.mission_evidence import (  # noqa: E402
+    RawCaptureArtifactContent,
+    RawCaptureArtifactDescriptor,
+    RawCaptureArtifactFileInput,
     RawCaptureArtifactInput,
     commit_raw_capture,
     prepare_raw_capture,
@@ -843,6 +846,108 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(result["error"]["correction"], "repair_owner_interface")
         self.assertEqual(before, dict(self.store.read_metadata()))
 
+    def test_quarantined_artifact_is_local_unavailable_and_research_continues(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        quarantined_bytes = b"Quarantined operational transcript fixture.\n"
+        source = Path(self.temporary.name) / "quarantined-transcript.jsonl"
+        source.write_bytes(quarantined_bytes)
+        record = prepare_raw_capture(
+            self.store,
+            cas=self.cas,
+            mission_id="mission.1",
+            executive_epoch_id=epoch_id,
+            capture_kind="output",
+            observation_id="observation.quarantined-local-material",
+            assignment_id="child-thread:quarantined-local-material",
+            provenance={"kind": "direct_interface_test_fixture"},
+            completion={"lifecycle": "completed"},
+            artifacts=(
+                RawCaptureArtifactFileInput(
+                    role="evidence_only",
+                    logical_name="scratch/app-server-events.jsonl",
+                    source_path=source.resolve(),
+                    sha256=hashlib.sha256(quarantined_bytes).hexdigest(),
+                    byte_length=len(quarantined_bytes),
+                    media_type="application/x-ndjson",
+                    encoding="utf-8",
+                    quarantine_reason="opaque_restricted",
+                ),
+            ),
+        )
+        commit_raw_capture(
+            self.store,
+            cas=self.cas,
+            record=record,
+            lease=self.store.reissue_writer_lease(attest_current_principal()),
+            actor="direct-mission-interface-test",
+        )
+        before = dict(self.store.read_metadata())
+        artifact_id = f"capture-artifact:{record.capture_id}#0"
+
+        result = self._execute(
+            RETRIEVE,
+            {
+                "mode": "read",
+                "purpose": "Read one exact retained artifact.",
+                "ids": [artifact_id],
+            },
+            executive_epoch_id=epoch_id,
+        )
+
+        self.assertEqual(result["status"], "unavailable", result)
+        self.assertEqual(result["error"]["code"], "mission_material_unavailable")
+        self.assertEqual(
+            result["error"]["property"], "selected_material_availability"
+        )
+        self.assertEqual(result["error"]["failure_scope"], "call")
+        self.assertEqual(
+            result["error"]["correction"],
+            "continue_other_material_and_report_exact_artifact",
+        )
+        self.assertIn(artifact_id, result["error"]["message"])
+        self.assertIn("continue with other retained material", result["error"]["message"])
+        self.assertEqual(before, dict(self.store.read_metadata()))
+
+    def test_corrupt_integrity_is_systemic_even_with_local_unavailability_labels(
+        self,
+    ) -> None:
+        epoch_id, _exact_text, _exact_binary, record = (
+            self._prepare_exact_retrieval_fixture()
+        )
+        mixed_state = mock.Mock(
+            integrity_state="corrupt",
+            quarantine_state="quarantined",
+            availability_state="missing",
+            ordinary_available=False,
+        )
+        artifact_id = f"capture-artifact:{record.capture_id}#0"
+        before = dict(self.store.read_metadata())
+
+        with mock.patch(
+            "research_core.workspace_store.BlobRecord",
+            return_value=mixed_state,
+        ):
+            result = self._execute(
+                RETRIEVE,
+                {
+                    "mode": "read",
+                    "purpose": "Reject corrupt custody despite local labels.",
+                    "ids": [artifact_id],
+                },
+                executive_epoch_id=epoch_id,
+            )
+
+        self.assertEqual(result["status"], "unavailable", result)
+        self.assertEqual(result["error"]["code"], "mission_operation_unavailable")
+        self.assertEqual(result["error"]["property"], "interface_availability")
+        self.assertEqual(result["error"]["failure_scope"], "operation")
+        self.assertEqual(result["error"]["correction"], "repair_owner_interface")
+        self.assertIn("integrity is not verified", result["error"]["message"])
+        self.assertEqual(before, dict(self.store.read_metadata()))
+
     def test_direct_authorization_rejects_missing_or_drifted_mission_contract(
         self,
     ) -> None:
@@ -1433,6 +1538,29 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertNotIn("blob_sha256", binary_transfer)
         self.assertNotIn("byte_length", binary_transfer)
+
+        neutral_text = RawCaptureArtifactContent(
+            capture_id="raw-capture:neutral-text",
+            mission_id="mission.1",
+            artifact=RawCaptureArtifactDescriptor(
+                ordinal=0,
+                role="accepted_output",
+                logical_name="output/formal-result.txt",
+                blob_sha256=hashlib.sha256(b"neutral exact text\n").hexdigest(),
+            ),
+            media_type="application/octet-stream",
+            encoding=None,
+            content_bytes=b"neutral exact text\n",
+        )
+        self.assertEqual(
+            self.interface._lossless_raw_artifact_transfer(neutral_text),
+            {
+                "representation": "text",
+                "media_type": "application/octet-stream",
+                "text_encoding": "utf-8",
+                "content": "neutral exact text\n",
+            },
+        )
 
         with self.assertRaisesRegex(StaleCommandError, "another Mission"):
             self.store.read_raw_capture_artifact_bytes(
@@ -2536,10 +2664,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         strategy = self._execute(
             RECORD_STRATEGY,
             {
-                "mission_continuation": "pause",
+                "mission_continuation": "continue",
                 "integrated_comparison": (
-                    "The two selected outputs agree on one obstruction; pause until "
-                    "the next discriminator is executed."
+                    "The two selected outputs agree on one obstruction; continue "
+                    "into the next discriminator."
                 ),
                 "causal_inputs": [
                     {
@@ -2577,7 +2705,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "reconsideration_conditions": [
                     {
                         "condition": (
-                            "Resume when the extension discriminator is ready."
+                            "Reconsider when the extension discriminator is resolved."
                         ),
                         "owner_refs": [
                             {
@@ -3137,26 +3265,29 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             ],
         )
 
-        rejected_without_pause = self._execute(
+        rejected_without_strategy_causality = self._execute(
             CHECKPOINT,
             {},
             executive_epoch_id=epoch_id,
         )
-        self.assertEqual(rejected_without_pause["status"], "rejected")
-        self.assertIn("Strategy pause", rejected_without_pause["error"]["message"])
+        self.assertEqual(rejected_without_strategy_causality["status"], "rejected")
+        self.assertIn(
+            "Strategy causal_inputs",
+            rejected_without_strategy_causality["error"]["message"],
+        )
 
-        paused_without_candidate = self._execute(
+        continued_without_candidate = self._execute(
             RECORD_STRATEGY,
             {
-                "mission_continuation": "pause",
+                "mission_continuation": "continue",
                 "integrated_comparison": (
                     "A purported complete RH proof requires directed independent "
-                    "reconstruction before broad exploration resumes."
+                    "reconstruction rather than broad exploration."
                 ),
                 "reconsideration_conditions": [
                     {
                         "condition": (
-                            "Resume broad exploration only after the exact Candidate "
+                            "Reconsider broad exploration only after the exact Candidate "
                             "has been independently reconstructed or falsified."
                         ),
                         "owner_refs": [],
@@ -3165,7 +3296,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             },
             executive_epoch_id=epoch_id,
         )
-        self.assertEqual(paused_without_candidate["status"], "completed")
+        self.assertEqual(continued_without_candidate["status"], "completed")
         rejected_without_causal_input = self._execute(
             CHECKPOINT,
             {},
@@ -3177,13 +3308,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             rejected_without_causal_input["error"]["message"],
         )
 
-        paused_with_candidate = self._execute(
+        continued_with_candidate = self._execute(
             RECORD_STRATEGY,
             {
-                "mission_continuation": "pause",
+                "mission_continuation": "continue",
                 "integrated_comparison": (
                     "The exact purported complete RH Candidate is preserved and "
-                    "broad exploration is paused for directed verification."
+                    "work continues as directed verification."
                 ),
                 "causal_inputs": [
                     {
@@ -3191,7 +3322,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                             "id": committed["result"]["record_id"],
                         },
                         "decision_consequence": (
-                            "Pause broad exploration and independently reconstruct "
+                            "Pivot broad exploration and independently reconstruct "
                             "or falsify this exact Candidate."
                         ),
                     }
@@ -3199,7 +3330,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "reconsideration_conditions": [
                     {
                         "condition": (
-                            "Resume only after the exact Candidate has been "
+                            "Reconsider only after the exact Candidate has been "
                             "independently reconstructed or falsified."
                         ),
                         "owner_refs": [
@@ -3212,7 +3343,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             },
             executive_epoch_id=epoch_id,
         )
-        self.assertEqual(paused_with_candidate["status"], "completed")
+        self.assertEqual(continued_with_candidate["status"], "completed")
         checkpointed = self._execute(
             CHECKPOINT,
             {},
@@ -3298,10 +3429,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             ["Revision two adds an explicit reconstruction obligation."],
         )
 
-        paused_only_on_current = self._execute(
+        continued_only_on_current = self._execute(
             RECORD_STRATEGY,
             {
-                "mission_continuation": "pause",
+                "mission_continuation": "continue",
                 "integrated_comparison": (
                     "The current purported proof revision is held for A1 review."
                 ),
@@ -3310,12 +3441,12 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "source": {
                             "id": revision_two["result"]["record_id"],
                         },
-                        "decision_consequence": "Pause for independent review.",
+                        "decision_consequence": "Continue focused independent review.",
                     }
                 ],
                 "reconsideration_conditions": [
                     {
-                        "condition": "Resume after independent A1 review.",
+                        "condition": "Reconsider after independent A1 review.",
                         "owner_refs": [
                             {
                                 "id": revision_two["result"]["record_id"],
@@ -3326,7 +3457,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             },
             executive_epoch_id=epoch_id,
         )
-        self.assertEqual(paused_only_on_current["status"], "completed")
+        self.assertEqual(continued_only_on_current["status"], "completed")
         rejected = self._execute(
             CHECKPOINT,
             {},
@@ -3569,7 +3700,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self._assert_checkpoint_rejected(epoch_id)
 
-    def test_empty_checkpoint_requires_epoch_work_then_accepts_strategy_pause(
+    def test_empty_checkpoint_requires_epoch_work_then_accepts_strategy_continue(
         self,
     ) -> None:
         epoch_id = self._authorize()
@@ -3603,19 +3734,19 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(self.interface.current_epoch()["state"], "open")
 
-        paused = self._execute(
+        continued = self._execute(
             RECORD_STRATEGY,
             {
-                "mission_continuation": "pause",
+                "mission_continuation": "continue",
                 "integrated_comparison": (
-                    "No durable research result is yet available; pause truthfully "
-                    "instead of treating an empty checkpoint as progress."
+                    "No durable research result is yet available; continue from a "
+                    "specific next direction instead of treating an empty checkpoint as progress."
                 ),
                 "reconsideration_conditions": [
                     {
                         "condition": (
-                            "Resume when a materially grounded research direction "
-                            "is ready to execute."
+                            "Reconsider when the next materially grounded research "
+                            "direction has been executed."
                         ),
                         "owner_refs": [],
                     }
@@ -3623,7 +3754,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             },
             executive_epoch_id=epoch_id,
         )
-        self.assertEqual(paused["status"], "completed", paused)
+        self.assertEqual(continued["status"], "completed", continued)
         self.assertGreater(
             int(self.store.read_metadata()["current_project_commit"]),
             int(events_before[-1]["project_commit_no"]),

@@ -82,7 +82,12 @@ _STRATEGY_STORE_KEYS = {
 _GENEALOGY = {"split_from", "merge_of", "successor_of", "supersedes"}
 _ATTENTION = {"active", "available", "dormant", "superseded"}
 _OPPORTUNITY_RELATION = {"alternative", "complement"}
+# Historical Strategy revisions may contain ``pause`` and must remain readable.
+# New research-owned Strategy writes cannot control the Mission process
+# lifecycle; only productive continuation or semantic closeout are authored
+# here. Runtime stop/suspend authority belongs to the external coordinator.
 _MISSION_CONTINUATION = {"continue", "pause", "closeout"}
+_WRITABLE_MISSION_CONTINUATION = {"continue", "closeout"}
 _FORMAL_REQUEST_PURPOSE = {"targeted_falsification", "targeted_verification"}
 _FORMAL_REQUEST_KEYS = {"purpose", "context_ref"}
 _SELECTED_BET_KEYS = {"bet", "discriminator", "owner_refs"}
@@ -807,6 +812,15 @@ def prepare_strategy_revision(
         raise ValueError("record_strategy cannot mint or select a different Strategy id")
     if current.record.document["project_id"] != project_id:
         raise ValueError("Mission-wide Strategy belongs to another project")
+    if (
+        not isinstance(mission_continuation, str)
+        or mission_continuation not in _WRITABLE_MISSION_CONTINUATION
+    ):
+        raise ValueError(
+            "new Mission-wide Strategy revisions support only continue or "
+            "closeout; pause is historical readback, while runtime stop and "
+            "suspension belong to the external coordinator"
+        )
     record = _strategy_record(
         {
             "schema_version": FRONTIER_SCHEMA_VERSION,

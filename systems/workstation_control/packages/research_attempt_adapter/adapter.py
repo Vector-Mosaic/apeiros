@@ -679,7 +679,11 @@ class ResearchAttemptAdapter:
                 "manifest_path": record.bootstrap_manifest_path,
                 "output_root": spec.output_directory,
                 "scratch_root": spec.scratch_directory,
-                "instruction": "Read the immutable manifest and its staged files; preserve factual raw work under the exact output or scratch root for this Session.",
+                "instruction": (
+                    "Read the immutable manifest and its staged files. Write mathematical "
+                    "deliverables under the exact output root; use the exact scratch root "
+                    "only for intermediate or operational material for this Session."
+                ),
             }
         )
         return LaunchRequest(

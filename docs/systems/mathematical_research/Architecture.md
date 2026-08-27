@@ -81,15 +81,15 @@ current canonical, Mission, Strategy, Context, Session, Candidate, and Evidence
 state; authors or revises non-authoritative Strategy and Context judgments;
 delegates research, criticism, falsification, review, and synthesis assignments
 to Codex workers; interprets their outputs; and chooses continuation,
-redirection, pause, or closeout inside the effective Mission envelope. It
+redirection, or closeout inside the effective Mission envelope. It
 requests state and external-effect operations through typed owning boundaries.
 
-Strategy `pause` stops automatic successor allocation by the current Host
-process without making the decision operationally irreversible. After that
-process exits, a later explicit operator start may open one new undecided
-Executive Epoch to reconsider the paused Strategy from current owner state.
-That start supplies no mathematical evidence and does not silently change
-Strategy to `continue`; `closeout` and an ineffective Mission remain final.
+Historical Strategy `pause` remains readable. After a process with that retained
+state exits, a later explicit operator start may open one new undecided
+Executive Epoch to reconsider it from current owner state. That start supplies
+no mathematical evidence and does not silently change Strategy to `continue`.
+Current Strategy writes cannot create another pause; `closeout` and an
+ineffective Mission remain final.
 
 Its core research loop is semantic rather than procedural: compare the current
 opportunity portfolio; choose one or more deliberately distinct research bets;
@@ -337,9 +337,12 @@ time, bytes, custody, model, and measured-resource facts while the executive
 retains every mathematical judgment.
 
 A systemic interface defect stops or disables the affected operation without
-invalidating captured mathematics. A Goal-specific failure
-terminates and reconciles that Goal while committed Mission state and exact
-captured material remain available to a freshly authorized successor. If no
+invalidating captured mathematics. Only a proven Goal-wide process, authority,
+safety, or integrity failure terminalizes and reconciles that Goal; a failed
+call, tool route, provider operation, sandbox launch, Session, Attempt, or
+single artifact remains exact-local while useful work continues. Committed
+Mission state and exact captured material remain available to a freshly
+authorized successor after a true Goal terminal. If no
 checkpoint was cut, the epoch receives only a factual
 failed-before-checkpoint terminal and no fabricated semantic disposition.
 Once a Continuation Checkpoint commits, that checkpoint is the epoch terminal:
@@ -431,7 +434,7 @@ decision, basis, and reconsideration is a no-op. A mathematical failure may
 rule out only the exact proposition or unchanged method under its proved
 conditions. An operational failure instead calls for diagnosis, correction,
 or a narrower operational claim; it cannot weaken, park, or revise a bet,
-change Strategy, justify pause or closeout, or become a global penalty for a
+change Strategy, justify process stop or closeout, or become a global penalty for a
 Branch family, method, model, or worker.
 
 Productive research progress is a derived exact-scope relation: an owner-level
@@ -592,8 +595,9 @@ contradiction.
 
 A purported complete RH proof or disproof creates an A1 research hold before
 it creates any Admission or disclosure status. The exact Candidate and
-Evidence are frozen, broad speculation pauses, the exact Candidate becomes a
-causal input to a `pause` Strategy, and checkpoint surfaces the OPEN A1 for
+Evidence are frozen, broad speculation pivots to focused verification, the
+exact Candidate becomes a causal input to a `continue` Strategy, and checkpoint
+surfaces the OPEN A1 for
 directed independent reconstruction or falsification. A purported complete
 claim from a descendant follows the same route through the root executive.
 A1 remains
@@ -920,7 +924,7 @@ identity; **P** programs and frontiers; **R** refutations and applicability;
 `A/E` admit the witness and exact scope. `M/I/R` register or update the
 canonical false proposition and refutation relation without duplicating a
 claim. The admitted `M/R` exclusion covers only the refuted child. `W` links
-the outcome; `S` may stop allocating to that child and may repair or pause its
+the outcome; `S` may stop allocating to that child and may repair or reframe its
 parent; `D` closes; affected `C` invalidates; `Q` is preserved. `P/V` change
 only through admitted applicability. A failed admission leaves `M/I/P/R`
 unchanged.
@@ -930,7 +934,7 @@ unchanged.
 If preliminary collision finds the error, `A` is untouched; if a case was
 opened, `A` records rejection. `M/I/P/R` do not change. `E` preserves the
 derivation and review; `W` records derivation failure while the statement
-remains unproved; `S` repairs, continues, or pauses; `D` closes; `C/Q` retain
+remains unproved; `S` repairs, continues, or reframes; `D` closes; `C/Q` retain
 provenance. `V` may report the non-authoritative outcome only.
 
 ### C. No-result
@@ -1023,7 +1027,7 @@ appropriate boundary.
 ### L. Stale context
 
 `C` is marked stale and regenerated; dependent `A` is blocked; `W/D` are held
-or rerun; `E/Q` preserve old artifacts and baselines; `S` may pause or reframe;
+or rerun; `E/Q` preserve old artifacts and baselines; `S` may reframe;
 `M/I/P/R` remain unchanged; `V` exposes staleness. No deletion or truth
 mutation occurs.
 
@@ -1317,6 +1321,16 @@ Candidate A1 is preserved: any purported complete RH proof or disproof remains
 private noncanonical material until separately authorized independent review,
 canonical admission, and disclosure decisions. No Mission operation, formal
 result, or test can bypass that boundary.
+
+Researchers and descendants never pause the Mission. They report operational
+errors at their exact scope and continue useful work; an OPEN Candidate A1
+pivots the active Mission into focused preservation and verification. The
+external coordinator monitors the Mission and owns deliberate intervention: it
+diagnoses and verifies a repair first, then stops only for the inactive
+deployment and retained-resume window. Provider suspension, explicit operator
+stop or force-stop, shared authority loss, forbidden or uncertain effects, and
+proven Mission-wide consistency or safety failures remain external runtime
+controls rather than Strategy outcomes.
 
 The successor uses schema 9/root-digest 5, direct semantic owners,
 the lean exact-release canonical binding, version-aware offline recovery, the

@@ -1223,7 +1223,10 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                 "changes neither the mathematical bet nor Strategy",
                 persisted_handoff_condition,
             )
-            self.assertIn("cannot justify Mission pause", persisted_handoff_condition)
+            self.assertIn(
+                "they do not control runtime pause or suspension",
+                persisted_handoff_condition,
+            )
             self.assertNotIn("opening smoke", persisted_handoff_condition)
             self.assertNotIn("cannot be completed", persisted_handoff_condition)
             self.assertEqual(

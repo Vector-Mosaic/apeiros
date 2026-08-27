@@ -111,6 +111,26 @@ class WorkspaceIntegrityError(WorkspaceStoreError):
     pass
 
 
+class RawCaptureArtifactUnavailableError(WorkspaceStoreError):
+    """One committed artifact is intentionally unavailable for ordinary use."""
+
+    def __init__(
+        self,
+        *,
+        capture_id: str,
+        artifact_ordinal: int,
+        disposition: str,
+    ) -> None:
+        self.capture_id = capture_id
+        self.artifact_ordinal = artifact_ordinal
+        self.disposition = disposition
+        super().__init__(
+            f"capture-artifact:{capture_id}#{artifact_ordinal} is unavailable for "
+            f"ordinary research use ({disposition}); continue with other retained "
+            "material and report this exact artifact to the external coordinator"
+        )
+
+
 class StaleWriterError(WorkspaceStoreError):
     pass
 
@@ -11676,6 +11696,22 @@ class WorkspaceStore:
                     else ""
                 ),
             )
+            if record.integrity_state != "verified":
+                raise WorkspaceIntegrityError(
+                    "raw Capture artifact Blob integrity is not verified"
+                )
+            if record.quarantine_state == "quarantined":
+                raise RawCaptureArtifactUnavailableError(
+                    capture_id=capture_id,
+                    artifact_ordinal=artifact_ordinal,
+                    disposition="quarantined",
+                )
+            if record.availability_state in {"missing", "unavailable"}:
+                raise RawCaptureArtifactUnavailableError(
+                    capture_id=capture_id,
+                    artifact_ordinal=artifact_ordinal,
+                    disposition=record.availability_state,
+                )
             if not record.ordinary_available:
                 raise WorkspaceIntegrityError(
                     "raw Capture artifact is not verified ordinary-available custody"

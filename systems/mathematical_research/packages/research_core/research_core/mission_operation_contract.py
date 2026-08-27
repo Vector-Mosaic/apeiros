@@ -540,7 +540,7 @@ _STRATEGY_INPUT = _closed(
     {
         "mission_continuation": {
             "type": "string",
-            "enum": ["continue", "pause", "closeout"],
+            "enum": ["continue", "closeout"],
         },
         "integrated_comparison": _TEXT,
         "causal_inputs": _array(_CAUSAL_INPUT),
@@ -1125,6 +1125,12 @@ _OPERATIONS = (
                 "failure_scope": "call",
                 "correction": "revise_selector_or_search",
             },
+            {
+                "code": "mission_material_unavailable",
+                "property": "selected_material_availability",
+                "failure_scope": "call",
+                "correction": "continue_other_material_and_report_exact_artifact",
+            },
         ),
     ),
     _operation(
@@ -1232,7 +1238,8 @@ _OPERATIONS = (
             "Revise the single Mission-wide causal research Strategy. When owner "
             "material changes the decision, cite the exact relied-on owners through "
             "causal_inputs, context_treatment, or owner_refs; empty collections remain "
-            "valid when nothing was relied on."
+            "valid when nothing was relied on. Researchers author continue or semantic "
+            "closeout; runtime stop and suspension belong to the external coordinator."
         ),
         "noncanonical_mission_state",
         False,

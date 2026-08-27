@@ -166,11 +166,12 @@ Any Candidate that purports to prove or disprove RH is preservation-first. It
 remains protected by Candidate A1 even if the author labels it complete. No
 Mission operation, formal result, or green verification clears that protection,
 admits the Candidate, changes canonical RH status, or publishes it. The root
-immediately records such a claim from itself or any descendant, pauses broad
-exploration, cites the exact Candidate as a Strategy causal input, and
+immediately records such a claim from itself or any descendant, pivots broad
+exploration to focused verification, cites the exact Candidate as a `continue`
+Strategy causal input, and
 checkpoints it for directed independent reconstruction or falsification. The
 checkpoint owner rejects a continuation cut while an OPEN A1 lacks either the
-pause or the exact causal citation. Direct recovery surfaces the OPEN,
+focused `continue` decision or the exact causal citation. Direct recovery surfaces the OPEN,
 proof-neutral A1 through its Candidate and does not misrepresent the internal
 preservation Evidence as an ordinary interpreted Mission result. A later
 revision of the same Candidate does not hide, relabel, or discharge an earlier
@@ -192,6 +193,13 @@ boundary, preserves output and scratch material, and returns a typed result for
 Mathematical Research to capture. No repository Attempt-chain, runtime,
 payload, attachment, cost, token, or output ceiling is added.
 
+The two custody roots have different meaning. `output/**` is declared research
+material eligible for `accepted_output` only when the enclosing result is
+otherwise trusted. `scratch/**` is intermediate or operational
+`evidence_only` material, cannot settle the Session, and owns App Server JSONL
+and stderr. Legacy App Server logs found under `output/**` remain
+`evidence_only` rather than competing with research output.
+
 Restart reconciliation reads durable state and never silently relaunches an
 unknown effect. Unknown, late, mismatched, or unverifiable output is preserved
 only as a factual raw capture until an explicit later interpretation; it does
@@ -210,28 +218,33 @@ The executive checkpoints when a concise reconstruction will preserve a useful
 frontier or before an intentional handoff. A fresh Executive Epoch receives
 current owner heads, selected Evidence, Strategy, unresolved questions,
 reconsideration conditions, and the checkpoint—not the predecessor's entire
-transcript. It begins undecided and may continue, revise, redirect, pause, or
-close out through ordinary Strategy and checkpoint semantics.
+transcript. It begins undecided and may continue, revise, redirect, or close out
+through ordinary Strategy and checkpoint semantics.
 
-A Strategy `pause` stops automatic successor epochs within the current Host
-process. Once that process has exited, a later explicit operator start may
+Retained historical Strategy `pause` stopped automatic successor epochs in the
+Host process that wrote it. Once that process has exited, a later explicit operator start may
 open exactly one new undecided reconsideration epoch from the paused terminal;
-it is not evidence and does not preselect `continue`. A pause reached during
-that new epoch stops the process again. `closeout` and an ineffective Mission
-are not reopened by start.
+it is not evidence and does not preselect `continue`. Historical `pause`
+remains readable for this recovery purpose but cannot be authored by a current
+Strategy write. `closeout` and an ineffective Mission are not reopened by
+start.
 
-Pause remains a semantic Strategy decision, including the Candidate A1 route;
-it is not the default response to an operational failure. A local process,
-tool, provider, sandbox, Session, or Attempt failure cannot supply its causal
-basis. If productive work remains, Strategy records `continue` and the Host
-allocates the ordinary successor after checkpoint.
+Current Strategy chooses `continue` or `closeout`; researchers and descendants
+do not pause or suspend the Mission. A local malformed command, unavailable
+artifact, process, tool, provider, sandbox, Session, or Attempt failure is
+reported at its exact scope while unaffected useful work continues. An OPEN
+Candidate A1 pivots broad exploration to focused preservation, independent
+reconstruction, and falsification under `continue`; it surfaces owner attention
+without stopping the service. The external coordinator alone decides whether a
+repair requires a controlled stop, and it first builds and verifies that repair
+before the stop/deploy/retained-resume window.
 
 Checkpoint input remains exactly empty and proof-neutral. Inside the existing
 atomic checkpoint write scope, the owner rereads the exact bound event and
 current Store metadata. If no durable project commit exists after that bound
 event, it rejects the checkpoint without mutation and leaves the Executive
 Epoch and Goal open for correction. A later durable owner write, raw capture,
-or truthful Strategy pause, redirect, or closeout decision can support the
+or truthful Strategy redirect or closeout decision can support the
 handoff. This causal no-op guard prevents an executable checkpoint probe from
 ending an untouched epoch; it is not progress scoring, a minimum-work count, a
 completeness test, or a receipt. A permitted checkpoint may still represent

@@ -99,6 +99,7 @@ from .workspace_paths import (
 )
 from .workspace_store import (
     CandidateA1StoreBinding,
+    RawCaptureArtifactUnavailableError,
     StaleCommandError,
     StaleWriterError,
     WorkspaceIntegrityError,
@@ -401,6 +402,10 @@ def _semantic_owner_failure_code(operation: str, exc: BaseException) -> str:
             return exc.code
     if isinstance(exc, StaleCommandError):
         return "mission_operation_state_conflict"
+    if operation == RETRIEVE and isinstance(
+        exc, RawCaptureArtifactUnavailableError
+    ):
+        return "mission_material_unavailable"
     if isinstance(exc, WorkspaceIntegrityError):
         return "mission_operation_unavailable"
     if (
@@ -1118,18 +1123,22 @@ class MissionInterface:
 
         raw = artifact.content_bytes
         decoded: str | None = None
-        if artifact.encoding is not None:
-            try:
-                candidate = raw.decode(artifact.encoding)
-                if candidate.encode(artifact.encoding) == raw:
-                    decoded = candidate
-            except (LookupError, UnicodeError):
-                decoded = None
+        # Physical CAS metadata is intentionally digest-neutral for formal
+        # output, so a verified text artifact can arrive without a declared
+        # encoding.  Strict UTF-8 round-tripping is a lossless presentation
+        # choice only; it does not add Evidence meaning or rewrite custody.
+        transfer_encoding = artifact.encoding or "utf-8"
+        try:
+            candidate = raw.decode(transfer_encoding)
+            if candidate.encode(transfer_encoding) == raw:
+                decoded = candidate
+        except (LookupError, UnicodeError):
+            decoded = None
         if decoded is not None:
             transfer = {
                 "representation": "text",
                 "media_type": artifact.media_type,
-                "text_encoding": artifact.encoding,
+                "text_encoding": transfer_encoding,
                 "content": decoded,
             }
         else:
@@ -1986,8 +1995,16 @@ class MissionInterface:
             raise MissionInterfaceError(
                 "mission_operation_not_allowed", f"Unsupported operation {operation}."
             )
-        except (MissionOperationContractError, MissionInterfaceError, StaleCommandError,
-                WorkspaceIntegrityError, KeyError, TypeError, ValueError) as exc:
+        except (
+            MissionOperationContractError,
+            MissionInterfaceError,
+            RawCaptureArtifactUnavailableError,
+            StaleCommandError,
+            WorkspaceIntegrityError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
             code = _semantic_owner_failure_code(operation, exc)
             error_message = (
                 f"{exc.location}: {exc.message}"
@@ -2003,7 +2020,8 @@ class MissionInterface:
                     if isinstance(exc, MissionOperationContractError)
                     else None
                 ),
-                unavailable=code == "mission_operation_unavailable",
+                unavailable=code
+                in {"mission_material_unavailable", "mission_operation_unavailable"},
             )
 
     def _commit_candidate_input(
@@ -2946,13 +2964,21 @@ class MissionInterface:
         strategy = read_mission_strategy_head(
             self._store, mission_id=self._mission_id
         )
+        continuation = strategy.record.document["mission_continuation"]
+        if continuation == "pause":
+            raise ValueError(
+                "checkpoint cannot carry forward a historical Strategy pause: "
+                "record a current Strategy continue or closeout decision; runtime "
+                "stop and suspension belong to the external coordinator"
+            )
         open_candidate_a1 = self._current_open_candidate_a1()
         if open_candidate_a1:
-            if strategy.record.document["mission_continuation"] != "pause":
+            if continuation != "continue":
                 raise ValueError(
                     "checkpoint cannot close while a purported complete RH "
-                    "proof or disproof has an OPEN Candidate A1: record a "
-                    "Strategy pause first"
+                    "proof or disproof has an OPEN Candidate A1: record a focused "
+                    "Strategy continue decision for independent reconstruction and "
+                    "adversarial falsification"
                 )
             causal_candidate_refs = {
                 canonical_json_bytes(item["source_ref"])

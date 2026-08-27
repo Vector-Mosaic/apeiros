@@ -310,7 +310,12 @@ class ResearchAttemptAdapterTests(unittest.TestCase):
         bootstrap = captured[0].bootstrap_bytes.decode("utf-8")
         self.assertNotIn(secret_content.decode(), bootstrap)
         self.assertNotIn(attachment.source_path, bootstrap)
-        self.assertEqual(json.loads(bootstrap)["manifest_path"], record.bootstrap_manifest_path)
+        bootstrap_payload = json.loads(bootstrap)
+        self.assertEqual(
+            bootstrap_payload["manifest_path"], record.bootstrap_manifest_path
+        )
+        self.assertIn("mathematical deliverables", bootstrap_payload["instruction"])
+        self.assertIn("intermediate or operational", bootstrap_payload["instruction"])
 
     def test_launch_request_is_durable_and_inputs_reverified_before_effect(self) -> None:
         attachment = self._attachment("context.txt", b"context")

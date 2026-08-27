@@ -131,6 +131,12 @@ _FORMAL_MODEL_CATALOG_RELEASE_RELATIVE_PATH = Path(
     "codex-model-catalog.0.149.1.json"
 )
 _FORMAL_ACTOR = "rh-mission-formal-operation"
+_LEGACY_PROVIDER_OPERATIONAL_OUTPUT_PATHS = frozenset(
+    {
+        "app-server-events.jsonl",
+        "app-server-stderr.log",
+    }
+)
 _ACTIVE_ATTEMPT_STATES = frozenset(
     {
         AttemptState.PREPARED,
@@ -1389,29 +1395,48 @@ def _unique_result_artifacts(
     *,
     accept_trusted: bool,
 ) -> tuple[tuple[OutputArtifact, bool], ...]:
-    """Collapse repeated journal sightings while retaining every unique sealed output."""
+    """Collapse only repeated origins while retaining content-identical aliases."""
 
-    order: list[str] = []
-    by_digest: dict[str, tuple[OutputArtifact, bool]] = {}
+    order: list[tuple[str, str]] = []
+    by_origin: dict[tuple[str, str], tuple[OutputArtifact, bool]] = {}
     for item in result_artifacts:
         artifact = item.artifact
-        accepted = accept_trusted and not item.evidence_only
-        previous = by_digest.get(artifact.sha256)
+        declared_output = artifact.custody_root in {None, "output"} and not (
+            artifact.custody_root == "output"
+            and artifact.relative_path in _LEGACY_PROVIDER_OPERATIONAL_OUTPUT_PATHS
+        )
+        accepted = accept_trusted and not item.evidence_only and declared_output
+        origin = _artifact_origin_key(artifact)
+        previous = by_origin.get(origin)
         if previous is None:
-            order.append(artifact.sha256)
-            by_digest[artifact.sha256] = (artifact, accepted)
+            order.append(origin)
+            by_origin[origin] = (artifact, accepted)
             continue
         previous_artifact, previous_accepted = previous
-        if Path(previous_artifact.path) != Path(artifact.path):
+        if previous_artifact != artifact:
             raise FormalAttemptBridgeError(
-                "sealed_output_digest_ambiguous",
-                "One sealed output digest resolves to multiple Workstation paths.",
+                "sealed_output_origin_ambiguous",
+                "One Workstation artifact origin resolves to conflicting sealed facts.",
             )
-        by_digest[artifact.sha256] = (
+        by_origin[origin] = (
             previous_artifact,
             previous_accepted or accepted,
         )
-    return tuple(by_digest[digest] for digest in order)
+    accepted = tuple(by_origin[key] for key in order if by_origin[key][1])
+    evidence = tuple(by_origin[key] for key in order if not by_origin[key][1])
+    return accepted + evidence
+
+
+def _artifact_origin_key(artifact: OutputArtifact) -> tuple[str, str]:
+    if artifact.custody_root is not None and artifact.relative_path is not None:
+        return artifact.custody_root, artifact.relative_path
+    return "legacy", artifact.name
+
+
+def _artifact_logical_name(artifact: OutputArtifact) -> str:
+    if artifact.custody_root is not None and artifact.relative_path is not None:
+        return f"{artifact.custody_root}/{artifact.relative_path}"
+    return artifact.name
 
 
 def _capture_verified_outputs(
@@ -1432,31 +1457,40 @@ def _capture_verified_outputs(
     if not unique:
         return None, False
 
-    classifications: dict[str, str | None] = {}
+    verified: list[tuple[OutputArtifact, bool, str]] = []
+    quarantine_by_digest: dict[str, str] = {}
     for artifact, _accepted in unique:
         _rehash_artifact(cas, artifact)
-        classifications[artifact.sha256] = cas.classify_exact_file_quarantine(
+        logical_name = _artifact_logical_name(artifact)
+        quarantine_reason = cas.classify_exact_file_quarantine(
             artifact.path,
             expected_sha256=artifact.sha256,
             expected_length=artifact.size_bytes,
-            original_name=artifact.name,
+            original_name=logical_name,
             media_type=artifact.media_type,
         )
+        if quarantine_reason is not None:
+            quarantine_by_digest.setdefault(artifact.sha256, quarantine_reason)
+        verified.append((artifact, _accepted, logical_name))
 
     file_inputs = tuple(
         RawCaptureArtifactFileInput(
             role="accepted_output" if accepted else "evidence_only",
-            logical_name=artifact.name,
+            logical_name=logical_name,
             source_path=Path(artifact.path),
             sha256=artifact.sha256,
             byte_length=artifact.size_bytes,
-            # WC's result digest owns declared output metadata. CAS custody uses
-            # one neutral physical type so aliases cannot conflict physically.
+            # The linked Workstation result owns declared media/encoding.
+            # Physical CAS identity remains digest-only and neutral so the
+            # same bytes cannot be reinterpreted by another filename alias.
             media_type="application/octet-stream",
             encoding=None,
-            quarantine_reason=classifications[artifact.sha256],
+            # Blob quarantine is a physical-byte fact. If any logical alias
+            # requires quarantine, every descriptor sharing those bytes points
+            # at that one conservatively classified CAS Blob.
+            quarantine_reason=quarantine_by_digest.get(artifact.sha256),
         )
-        for artifact, accepted in unique
+        for artifact, accepted, logical_name in verified
     )
     observation_material = {
         "domain": _OBSERVATION_DOMAIN,

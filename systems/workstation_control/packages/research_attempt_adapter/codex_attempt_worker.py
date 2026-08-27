@@ -458,14 +458,13 @@ class _AppServer:
         *,
         argv: list[str],
         cwd: str,
-        output_root: Path,
+        scratch_root: Path,
         polling_cadence_seconds: float,
         delegation_max_depth: int,
         state_directory: Path,
         launch_binding_sha256: str,
         attempt_id: str,
     ) -> None:
-        self.output_root = output_root
         self.polling_cadence_seconds = polling_cadence_seconds
         self.state_directory = state_directory
         self.launch_binding_sha256 = launch_binding_sha256
@@ -511,8 +510,14 @@ class _AppServer:
                     "process_identity": app_identity,
                 },
             )
-            self.events_handle = (output_root / "app-server-events.jsonl").open("xb")
-            self.stderr_handle = (output_root / "app-server-stderr.log").open("xb")
+            # Protocol traffic and stderr are operational evidence, not declared
+            # research output. Keep them in the already-owned scratch channel.
+            self.events_handle = (scratch_root / "app-server-events.jsonl").open(
+                "xb"
+            )
+            self.stderr_handle = (scratch_root / "app-server-stderr.log").open(
+                "xb"
+            )
             self.stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
             self.stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
             self.control_thread = threading.Thread(
@@ -1043,7 +1048,7 @@ def run_worker(state_directory: Path) -> None:
         app_server = _AppServer(
             argv=list(argv),
             cwd=spec.scratch_directory,
-            output_root=output_root,
+            scratch_root=scratch_root,
             polling_cadence_seconds=float(cadence),
             delegation_max_depth=delegation_max_depth,
             state_directory=state_directory,

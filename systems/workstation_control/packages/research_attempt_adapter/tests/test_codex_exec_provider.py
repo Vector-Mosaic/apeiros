@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from systems.workstation_control.packages.research_attempt_adapter import (
     AppSelection,
@@ -535,9 +536,57 @@ class CodexExecProviderTests(unittest.TestCase):
         origins = {(item.custody_root, item.relative_path) for item in artifacts}
         self.assertIn(("output", "nested/deeper/large.bin"), origins)
         self.assertIn(("scratch", "proof/cases/case-256.txt"), origins)
+        text_artifact = next(
+            item
+            for item in artifacts
+            if item.relative_path == "proof/cases/case-256.txt"
+        )
+        self.assertEqual(text_artifact.media_type, "text/plain")
+        self.assertEqual(text_artifact.encoding, "utf-8")
+        binary_artifact = next(
+            item
+            for item in artifacts
+            if item.relative_path == "nested/deeper/large.bin"
+        )
+        self.assertEqual(binary_artifact.media_type, "application/octet-stream")
+        self.assertIsNone(binary_artifact.encoding)
         self.assertGreater(sum(item.size_bytes for item in artifacts), 8 * 1024 * 1024)
 
-    def test_inventory_rejects_hardlinks_instead_of_silently_omitting_them(self) -> None:
+    def test_inventory_hashes_and_checks_utf8_in_one_authoritative_stream(self) -> None:
+        valid = self.output / "result.txt"
+        invalid = self.scratch / "diagnostic.txt"
+        valid.write_bytes("valid UTF-8\n".encode("utf-8"))
+        invalid.write_bytes(b"not UTF-8: \xff\n")
+        read_counts = {valid: 0, invalid: 0}
+        original_open = Path.open
+
+        def counting_open(path: Path, *args, **kwargs):
+            mode = args[0] if args else kwargs.get("mode", "r")
+            if path in read_counts and mode == "rb":
+                read_counts[path] += 1
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", new=counting_open):
+            artifacts = collect_complete_artifacts(self.output, self.scratch)
+
+        by_origin = {
+            (item.custody_root, item.relative_path): item for item in artifacts
+        }
+        self.assertEqual(read_counts, {valid: 1, invalid: 1})
+        self.assertEqual(by_origin[("output", "result.txt")].encoding, "utf-8")
+        self.assertIsNone(by_origin[("scratch", "diagnostic.txt")].encoding)
+        self.assertEqual(
+            by_origin[("output", "result.txt")].sha256,
+            sha256_bytes(valid.read_bytes()),
+        )
+        self.assertEqual(
+            by_origin[("scratch", "diagnostic.txt")].sha256,
+            sha256_bytes(invalid.read_bytes()),
+        )
+
+    def test_inventory_rejects_hardlinks_instead_of_silently_omitting_them(
+        self,
+    ) -> None:
         first = self.output / "first.bin"
         second = self.output / "second.bin"
         first.write_bytes(b"same inode")
@@ -889,12 +938,16 @@ for line in sys.stdin:
         terminal = json.loads((state / "completion.json").read_text(encoding="utf-8"))
         observation = ProviderObservation.from_dict(terminal["observation"])
         self.assertEqual(observation.state, ProviderState.SUCCEEDED)
-        origins = {(item.custody_root, item.relative_path) for item in observation.artifacts}
+        origins = {
+            (item.custody_root, item.relative_path) for item in observation.artifacts
+        }
         self.assertIn(("output", "worker/result.txt"), origins)
         self.assertIn(("scratch", "worker/trace.txt"), origins)
         self.assertIn(("output", "provider-final-message.txt"), origins)
         self.assertIn(("output", "provider-descendant-final-000001.txt"), origins)
         self.assertIn(("output", "provider-descendant-final-000002.txt"), origins)
+        self.assertIn(("scratch", "app-server-events.jsonl"), origins)
+        self.assertIn(("scratch", "app-server-stderr.log"), origins)
         self.assertEqual(
             (self.output / "provider-final-message.txt").read_text(encoding="utf-8"),
             "finished",
@@ -933,8 +986,10 @@ for line in sys.stdin:
         observation = ProviderObservation.from_dict(terminal["observation"])
         self.assertEqual(observation.state, ProviderState.FAILED)
         self.assertEqual(observation.detail_code, "codex_top_level_error")
-        origins = {(item.custody_root, item.relative_path) for item in observation.artifacts}
-        self.assertIn(("output", "app-server-events.jsonl"), origins)
+        origins = {
+            (item.custody_root, item.relative_path) for item in observation.artifacts
+        }
+        self.assertIn(("scratch", "app-server-events.jsonl"), origins)
 
     def test_untrusted_connectors_and_different_containment_are_rejected(self) -> None:
         selected = SelectedCapabilities(

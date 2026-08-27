@@ -141,7 +141,7 @@ lifecycle, wake/lease identity, filesystem/network/process/effect containment,
 process reconciliation,
 requesting and durably transporting a controller-constructed checkpoint after
 the executive has settled consequential handoff meaning in its true owners,
-immediate stop, exact observation and handoff of explicit native assignments
+operator-requested stop, exact observation and handoff of explicit native assignments
 and returned material into the Mathematical Research raw-capture path, and
 factual monitoring through the
 existing Workstation Codex runtime boundary. It cannot select Context,
@@ -464,6 +464,15 @@ material basis, and
 reconsideration conditions are unchanged. Dependency changes expose exact local
 reassessment facts without automatically mutating any owner.
 
+Current Strategy continuation is exactly `continue` or `closeout`. `continue`
+keeps the authorized Mission researching through ordinary checkpoints and
+successors; `closeout` records the executive's substantive decision that this
+Mission should end. Historical `pause` revisions remain readable provenance and
+may seed one undecided reconsideration after an explicit operator start, but a
+researcher, descendant, or current Strategy write cannot create another pause.
+Operational trouble is reported at its exact scope rather than converted into a
+Strategy outcome.
+
 New unassessed Branches appear only as derived unincorporated owner deltas, not
 an automatic fifth attention state. `active`, `available`, `dormant`, and
 `superseded` are attention judgments, never truth, quality, allocation, or
@@ -536,7 +545,7 @@ and epoch open for self-correction. Any later durable project commit can satisfy
 that causal precondition; the guard does not classify whether the commit is
 mathematical progress. Thus a checkpoint with no mathematical delta remains
 valid continuity and zero RH progress after, for example, factual capture or a
-truthful Strategy pause or redirect. There is no checkpoint cadence, score,
+truthful Strategy redirect or closeout. There is no checkpoint cadence, score,
 minimum result or activity count, required choreography, quota, elapsed-time
 trigger, completeness validator, or completed-epoch receipt. Missing or corrupt
 material affects only its exact references and demonstrated dependents unless
@@ -728,13 +737,31 @@ Its operational defect does not erase already captured mathematical material,
 but it cannot settle the Session, clear a hold, trigger an automatic retry, or
 enter Admission as accepted output.
 
-### Pause, recover, and close
+### Contain, recover, and close
 
 Restrictive authority revisions, source drift, provider ambiguity, unknown
 effect, security faults, or invariant violations pause only the work whose
 authority or effect safety they invalidate. Actual provider exhaustion or
 physical capacity is factual input; it is not a productivity verdict or hidden
 research ceiling. Recovery is readback-first and never launches work.
+
+Researchers and descendants never pause the Mission. A malformed command,
+unavailable artifact, rejected operation, failed tool route, failed sandbox,
+failed Session, or failed Attempt is preserved and reported at its exact scope;
+the executive continues every useful line of work that remains possible. An
+OPEN Candidate A1 changes attention from broad exploration to preservation and
+focused independent reconstruction and falsification, while the Mission and
+service remain active.
+
+An external coordinator owns observation and intervention. When an environment
+or code defect materially prevents useful work, the coordinator diagnoses it,
+implements and verifies the repair away from the live Mission, then deliberately
+stops the process only for the deployment window, deploys inactive, verifies
+the same retained Mission state, and resumes that Mission. Explicit operator
+stop or force-stop, provider suspension, shared authority loss, forbidden or
+uncertain effects, and a consistency or safety failure proven Mission-wide
+remain external runtime controls. They are not model-authored Strategy and do
+not create mathematical evidence.
 
 Failure has separate operational-containment, semantic-preservation, and
 correction consequences. A pre-effect call rejection is
@@ -842,16 +869,20 @@ process, or model diversity may strengthen Evidence but does not substitute for
 role separation or a valid proof.
 
 A purported complete proof or disproof enters a preservation-first A1 hold
-atomically with the Candidate write. Fresh-context adversarial review begins
-from the exact sealed Candidate and Evidence. No automatic canonical, public,
-or external effect follows.
+atomically with the Candidate write. Broad exploration pivots immediately to
+fresh-context adversarial review from the exact sealed Candidate and Evidence;
+the executive records that focused `continue` decision, checkpoints, and
+surfaces owner attention without stopping the Mission. No automatic canonical,
+public, or external effect follows.
 
 ## Controls and external effects
 
-Research-control operations may pause, resume, narrow, revoke, or close
-semantic work. Operator-control operations may cancel processes, disable a
-provider, preserve artifacts, or invoke emergency failback. Their identities,
-effects, and audit records remain distinct.
+The external coordinator may narrow or revoke research authority and may
+request the existing operator controls to stop, resume, cancel, force-stop,
+disable a provider, preserve artifacts, or invoke emergency failback. The
+executive may continue, redirect, or close out the Mission's research meaning;
+it cannot invoke those process controls. Their identities, effects, and audit
+records remain distinct.
 
 Those controls constrain and apply requested operations; they do not manage
 Codex cognition or originate the semantic decisions that select Strategy,

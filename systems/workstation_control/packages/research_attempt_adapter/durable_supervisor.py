@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import codecs
 import ctypes
+import hashlib
 import json
 import mimetypes
 import os
@@ -16,7 +18,6 @@ from .models import (
     OutputArtifact,
     canonical_json_bytes,
     sha256_bytes,
-    sha256_file,
 )
 
 
@@ -111,7 +112,14 @@ def require_no_link_components(path: Path, role: str) -> None:
             )
 
 
-def _stable_file(path: Path, role: str) -> tuple[os.stat_result, str]:
+def _stable_file(
+    path: Path,
+    role: str,
+    *,
+    detect_utf8: bool = False,
+) -> tuple[os.stat_result, str, str | None]:
+    """Hash one stable file and opportunistically validate UTF-8 in that stream."""
+
     require_no_link_components(path, role)
     try:
         before = path.lstat()
@@ -127,7 +135,29 @@ def _stable_file(path: Path, role: str) -> tuple[os.stat_result, str]:
         raise ProviderEffectUnknownError(
             "codex_output_unsafe", f"{role} is not a single-link regular file."
         )
-    digest = sha256_file(path)
+    digest = hashlib.sha256()
+    decoder = codecs.getincrementaldecoder("utf-8")("strict") if detect_utf8 else None
+    try:
+        with path.open("rb") as stream:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                if decoder is not None:
+                    try:
+                        decoder.decode(chunk)
+                    except UnicodeDecodeError:
+                        decoder = None
+            if decoder is not None:
+                try:
+                    decoder.decode(b"", final=True)
+                except UnicodeDecodeError:
+                    decoder = None
+    except OSError as exc:
+        raise ProviderEffectUnknownError(
+            "codex_output_unobservable", f"{role} could not be hashed."
+        ) from exc
     try:
         after = path.lstat()
     except OSError as exc:
@@ -152,13 +182,40 @@ def _stable_file(path: Path, role: str) -> tuple[os.stat_result, str]:
         raise ProviderEffectUnknownError(
             "codex_output_changed", f"{role} changed during hashing."
         )
-    return after, digest
+    return after, digest.hexdigest(), "utf-8" if decoder is not None else None
+
+
+_EXPLICIT_TEXT_MEDIA_TYPES = {
+    ".csv": "text/csv",
+    ".jsonl": "application/x-ndjson",
+    ".log": "text/plain",
+    ".ndjson": "application/x-ndjson",
+}
+_UTF8_APPLICATION_MEDIA_TYPES = {
+    "application/javascript",
+    "application/json",
+    "application/sql",
+    "application/x-ndjson",
+    "application/xml",
+}
+
+
+def _artifact_media_type(relative_path: str) -> str:
+    explicit = _EXPLICIT_TEXT_MEDIA_TYPES.get(Path(relative_path).suffix.lower())
+    if explicit is not None:
+        return explicit
+    inferred = mimetypes.guess_type(relative_path, strict=False)[0]
+    return inferred or "application/octet-stream"
+
+
+def _may_be_utf8(media_type: str) -> bool:
+    return media_type.startswith("text/") or media_type in _UTF8_APPLICATION_MEDIA_TYPES
 
 
 def collect_complete_artifacts(
     output_root: Path, scratch_root: Path
 ) -> tuple[OutputArtifact, ...]:
-    """Inventory every file under both worker roots without following links."""
+    """Inventory declared output and operational scratch without following links."""
 
     artifacts: list[OutputArtifact] = []
     file_identities: set[tuple[int, int]] = set()
@@ -208,7 +265,13 @@ def collect_complete_artifacts(
                         "Codex output contains a non-regular filesystem object.",
                     )
         for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
-            details, digest = _stable_file(path, "codex_output_file")
+            relative_path = path.relative_to(root).as_posix()
+            media_type = _artifact_media_type(relative_path)
+            details, digest, encoding = _stable_file(
+                path,
+                "codex_output_file",
+                detect_utf8=_may_be_utf8(media_type),
+            )
             identity = (details.st_dev, details.st_ino)
             if identity in file_identities:
                 raise ProviderEffectUnknownError(
@@ -216,20 +279,22 @@ def collect_complete_artifacts(
                     "Codex output inventory contains aliased file identities.",
                 )
             file_identities.add(identity)
-            relative_path = path.relative_to(root).as_posix()
-            media_type = mimetypes.guess_type(relative_path, strict=False)[0]
             artifacts.append(
                 OutputArtifact(
                     name="artifact-"
                     + sha256_bytes(
                         canonical_json_bytes(
-                            {"custody_root": custody_root, "relative_path": relative_path}
+                            {
+                                "custody_root": custody_root,
+                                "relative_path": relative_path,
+                            }
                         )
                     ),
                     path=str(path),
                     sha256=digest,
                     size_bytes=details.st_size,
-                    media_type=media_type or "application/octet-stream",
+                    media_type=media_type,
+                    encoding=encoding,
                     custody_root=custody_root,
                     relative_path=relative_path,
                 )

@@ -613,6 +613,36 @@ class MissionFrontierTests(unittest.TestCase):
                 integrated_comparison=" ",
             )
 
+        with self.assertRaisesRegex(ValueError, "historical readback"):
+            prepare_strategy_revision(
+                self.store,
+                project_id="project.rh",
+                mission_id="mission.rh",
+                strategy_id="strategy.rh",
+                mission_continuation="pause",
+                integrated_comparison="A researcher cannot stop the Mission runtime.",
+            )
+
+    def test_historical_strategy_pause_remains_readable_but_not_writable(self) -> None:
+        legacy_store = FakeFrontierStore()
+        legacy_payload = deep_thaw(_neutral_strategy_payload())
+        legacy_payload["mission_continuation"] = "pause"
+        legacy_store.seed_strategy(legacy_payload)
+
+        persisted = read_mission_strategy_head(
+            legacy_store, mission_id="mission.rh"
+        )
+        self.assertEqual(persisted.record.document["mission_continuation"], "pause")
+        with self.assertRaisesRegex(ValueError, "external coordinator"):
+            prepare_strategy_revision(
+                legacy_store,
+                project_id="project.rh",
+                mission_id="mission.rh",
+                strategy_id="strategy.rh",
+                mission_continuation="pause",
+                integrated_comparison="Do not author another runtime pause.",
+            )
+
     def test_strategy_semantic_reordering_is_store_noop(self) -> None:
         branch_a = self._branch(branch_id="branch.a", revival=False)
         branch_b = self._branch(branch_id="branch.b", revival=False)

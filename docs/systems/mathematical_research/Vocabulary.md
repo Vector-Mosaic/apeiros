@@ -294,12 +294,12 @@ contract meaning.
 cannot make a proposition false, establish an Exact Refutation, create or
 strengthen a Counterexample Gate, close a theorem edge, or prove that further
 work is hopeless. It may affect attention only through a separately justified
-continue, pause, reframe, or successor decision.
+continue, reframe, closeout, or successor decision.
 
 **Distinctions and relationships.** No-Result differs from invalid derivation,
 which identifies a defect in an argument; Exact Refutation, which changes truth
 at exact scope; and dormancy, which is a Strategy attention judgment. No-Result
-causes no automatic retry, pause, redirection, Branch transition, or Strategy
+causes no automatic retry, process stop or suspension, redirection, Branch transition, or Strategy
 revision. Separately interpreted residue, blocker, prerequisite, non-exclusion,
 changed capability, or changed Context may supply a causal reason for the next
 decision; repeated No-Results count toward nothing.
@@ -384,6 +384,11 @@ Strategy judgments. Strategy revisions, not task transcript, model memory,
 controller state, or provider output, remain the durable non-authoritative
 semantic owner of those decisions. A worker Strategy output is a proposal until
 the coordinating Codex authors or explicitly approves the Strategy revision.
+
+Current Strategy continuation is `continue` or `closeout`. Historical `pause`
+values remain readable provenance for retained-Mission recovery, but no current
+researcher or Strategy write may create one; process stop and suspension belong
+to the external operator boundary.
 
 **Truth and non-claim boundary.** Strategy cannot define or change a Branch's
 mathematical content, canonical verdict, admitted applicability, or proof

@@ -184,10 +184,11 @@ boundary.
 
 The root executive must immediately route a purported complete claim from
 itself or any descendant through `record_candidate`, treat it as unverified,
-pause broad exploration, and cite the exact current Candidate in Strategy
-`causal_inputs`. An OPEN Candidate A1 is a checkpoint guard: checkpoint is
-rejected until current Strategy is `pause` and carries every exact OPEN A1
-Candidate reference. Recovery exposes the proof-neutral A1 projection and its
+redirect broad exploration to focused independent verification, and cite the
+exact current Candidate in Strategy `causal_inputs`. An OPEN Candidate A1 is a
+checkpoint guard: checkpoint is rejected until current Strategy is `continue`,
+carries every exact OPEN A1 Candidate reference, and makes that focused
+verification pivot explicit. Recovery exposes the proof-neutral A1 projection and its
 full Candidate retrieval handle without turning A1 plumbing into a new owner,
 receipt, or semantic operation. The projection is revision-aware: advancing a
 Candidate head neither aliases nor hides an older exact OPEN A1, and a resolved
@@ -209,18 +210,18 @@ Campaign, automatic transition, or proof verdict.
 Only `record_strategy` changes the Mission-wide Strategy head. Strategy records
 integrated comparison, serious alternatives and complements, selected bets,
 qualitative opportunity cost, causal learning, creativity treatment,
-reconsideration/reversal/revival conditions, and `continue`, `pause`, or
-`closeout`. There is no numerical score, quota, fixed portfolio, mandatory
+reconsideration/reversal/revival conditions, and `continue` or `closeout`.
+There is no numerical score, quota, fixed portfolio, mandatory
 worker choreography, or automatic continuation rule.
 
-`pause` stops automatic successor epochs in the current Host process. A later
-explicit operator start may create one undecided Executive Epoch that
-reconsiders the paused Strategy from current owner state; start neither edits
-Strategy nor counts as evidence. `closeout` and an ineffective Mission remain
-terminal. A process, tool-route, provider, sandbox, Session, or Attempt failure
-is not Strategy evidence and cannot by itself authorize pause or closeout.
-Candidate A1 and substantive research judgments retain their existing pause
-meaning. No separate resume record, receipt, or lifecycle owner exists.
+Historical `pause` revisions remain readable and a later explicit operator
+start may create one undecided Executive Epoch that reconsiders such a revision
+from current owner state; start neither edits Strategy nor counts as evidence.
+No current Strategy write accepts `pause`. `closeout` and an ineffective Mission
+remain terminal. A process, tool-route, provider, sandbox, Session, or Attempt
+failure is not Strategy evidence and cannot authorize closeout. Candidate A1
+requires a focused `continue` decision and owner attention, not process stop. No
+separate resume record, receipt, or lifecycle owner exists.
 
 ## Formal Session and Attempt contract
 
@@ -251,7 +252,7 @@ corrected retry is a new Attempt linked to the same Session and includes an
 explicit correction basis; changed semantic work requires a new
 Strategy/Context/Session. `FAILED`, `CANCELLED`, `FORCE_STOPPED`, and `UNKNOWN`
 are operational facts only: they do not weaken or park the Session's selected
-bet, change Strategy, or justify Mission pause or closeout. Unaffected research
+bet, change Strategy, or justify process stop or Strategy closeout. Unaffected research
 continues, and the same operation is retried only after a material correction
 when it remains useful.
 
@@ -266,13 +267,13 @@ Its model input is exactly empty and carries no proof or progress judgment. The
 owner accepts it only when exact Store readback shows at least one durable
 project commit after the Executive Epoch's bound event. Rejection changes no
 owner, event, or checkpoint row and leaves the bound epoch open so the same
-Goal can do or preserve work, or author a truthful Strategy pause, redirect, or
+Goal can do or preserve work, or author a truthful Strategy redirect or
 closeout decision, before retrying. This is a causal guard against using an
 immediate no-op checkpoint call as a terminal probe. It is not a research
 score, activity quota, required choreography, semantic-completeness validator,
 or receipt; it assigns no mathematical value to the intervening commit.
 
-The same checkpoint readback enforces the Candidate A1 pause-and-citation rule
+The same checkpoint readback enforces the Candidate A1 focused-continuation-and-citation rule
 above. This is claim-directed routing, not proof admission or a generic
 completion gate.
 

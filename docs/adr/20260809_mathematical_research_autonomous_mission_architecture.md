@@ -74,9 +74,10 @@ pause or revocation, destructive operations, and public disclosure. Its stable
 select mathematical conclusions, rank Candidates, or act as an Admission vote.
 
 Within an effective envelope, the autonomous Strategy function may select,
-continue, pause, revive, split, merge, or close research work according to
-current Evidence and resource state. Any expansion beyond the envelope needs a
-new owner-root or system-root authority revision. Authority modes are
+continue, reframe, revive, split, merge, assign dormant attention, or close
+research work according to current Evidence. Process pause, suspension,
+revocation, and emergency containment remain external operational controls.
+Any expansion beyond the envelope needs a new owner-root or system-root authority revision. Authority modes are
 `owner_root`, `system_root`, `owner_expansion`, `system_expansion`, and
 `restrictive_descendant`; restrictive descendants may narrow but never restore
 removed rights.

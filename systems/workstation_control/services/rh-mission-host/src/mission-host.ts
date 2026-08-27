@@ -610,6 +610,8 @@ function ownerCorrectionInstruction(correction: unknown): string {
       return 'Run orient, compare the current owner state, and rejudge; retry only if the intended semantics remain valid after refresh.'
     case 'repair_owner_interface':
       return 'Do not retry this semantic call while the owner interface is unavailable; preserve the work and wait for Host repair or recovery.'
+    case 'continue_other_material_and_report_exact_artifact':
+      return 'Continue with other accepted readable material and report the exact unavailable artifact for external coordinator repair; do not repeat completed work or stop the Mission.'
     case 'authorize_fresh_goal':
       return 'Stop semantic calls until the Host authorizes a fresh Goal and Executive Epoch.'
     case 'renew_mission_authorization':
@@ -1671,23 +1673,6 @@ export class MissionHost {
         ))
         return
       }
-      if (continuation === 'pause') {
-        if (openCandidateA1References(reconstruction).length > 0) {
-          return
-        }
-        this.publishNotification(createMissionNotification(
-          attentionOperationId(
-            'strategy-pause',
-            this.config.missionId,
-            String(strategyReference.identity),
-            String(strategyReference.revision),
-            checkpointId,
-          ),
-          'needs_owner',
-          'RH Mission paused for owner',
-          `Mission ${this.config.missionId} paused at Strategy revision ${String(strategyReference.revision)} with checkpoint ${checkpointId}; an explicit owner start is required to reconsider it.`,
-        ))
-      }
     })
   }
 
@@ -2720,7 +2705,7 @@ export class MissionHost {
         : []),
       ...(resumedFromPause
         ? [
-            'This explicit operator start reopens one reconsideration epoch after a Strategy pause. Begin undecided from current mathematical owner state. A prior process, tool-route, provider, sandbox, or formal-Attempt failure is scoped only to that exact operation: it changes neither the mathematical bet nor Strategy and cannot by itself justify another pause. Preserve the operational fact, retry only after a material correction, continue unaffected research, and record continuation from mathematical or genuinely Mission-wide facts.',
+            'This explicit operator start reopens work from a historical Strategy pause. Begin undecided from current mathematical owner state, and replace the historical pause with a current continue or closeout decision before checkpoint. Researchers do not control runtime pause or suspension. A prior process, tool-route, provider, sandbox, or formal-Attempt failure is scoped only to that exact operation: it changes neither the mathematical bet nor Strategy. Preserve the operational fact, retry only after a material correction, and continue unaffected research.',
           ]
         : []),
       'Use orient and lossless retrieve routes for any exact owner material needed beyond this compact opening.',
@@ -2743,17 +2728,18 @@ export class MissionHost {
         'Keep rh_mission usage discovery and every Mission owner-console operation in this root executive. Worker threads cannot access rh_mission and must not be assigned schema or owner-operation work. Begin with the zero-effect usage call, and use targeted usage whenever an exact operation shape is needed.',
         'Before targeted delegation you may rely on, preserve one shared mathematical question and its indispensable owner ground in Context; do not create one Context per worker. If exploratory output unexpectedly becomes consequential, record the relevant question-shaped Context before relying on it. The pinned V1 depth-two boundary permits executive to researcher to leaf-helper delegation, forbids a leaf helper from spawning, and exposes readable assignments and attributable returned plaintext output from both worker levels through Host custody.',
         'Attributable returned plaintext worker output is captured automatically. Resolve one returned result by calling retrieve in search mode with its exact returned child thread id; one intentional orient refresh can expose several capture descriptors. Then retrieve only the exact capture artifact needed for interpretation. This is an intended owner read, not a probe.',
+        'If one capture artifact is unavailable or quarantined, that fact is local to the exact artifact. Inspect its capture descriptor and continue with the other accepted readable outputs; preserve the exact unavailable-artifact fact for external coordinator repair. Do not repeat completed worker work, invalidate the capture or mathematical bet, or stop the Mission runtime because one artifact cannot be read.',
         'Interpret material you rely on before using it in Strategy. Group independently correctable mathematical meaning: one Evidence meaning may cover several captured worker outputs, and pending means captured but not yet selected for meaning rather than bureaucratic debt. Unrelied output may remain pending without an annotation. For consequential source, computation, or other root tool material, use interpret_material with adopted_root_material so the exact selected text enters the existing Raw Capture and Evidence path; do not archive routine tool traffic.',
-        'If you or any descendant produces a purported complete proof or disproof of RH, preserve the exact claim immediately with record_candidate as an unverified, proof-neutral Candidate. Pause broad exploration, make that exact Candidate a causal input to Strategy, checkpoint, and surface it for independent reconstruction and adversarial falsification; neither model confidence nor this escalation establishes RH.',
+        'If you or any descendant produces a purported complete proof or disproof of RH, preserve the exact claim immediately with record_candidate as an unverified, proof-neutral Candidate. Pivot broad exploration into focused independent reconstruction and adversarial falsification, make that exact Candidate a causal input to a Strategy continue decision, checkpoint, and surface it for owner attention; neither model confidence nor this escalation establishes RH, and the Mission process keeps running.',
         'When Context, Evidence, or another owner actually changes Strategy, cite its exact reference in causal_inputs, context_treatment, and owner_refs as applicable. Do not populate references merely for completeness.',
         'For synthesize, inspect both records and indexed rejections. Accepted records are already committed and survive a rejected sibling; never repeat the whole call. Submit only a corrected rejected consequence when its revised mathematical judgment remains warranted.',
         'Use rh_mission as the only Mission semantic console. Its usage command is the zero-effect discovery route; every other operation executes immediately. Use targeted usage rather than guessing an operation input. Call orient or retrieve only when you intend that read, and retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
         'Treat the current Strategy selected bets, discriminators, and reconsideration conditions as active research direction. Execute, challenge, or truthfully revise that direction based on the work; do not treat it as passive history.',
         'A collaboration wait timeout is only a polling wakeup. Elapsed time, currently unfinished work, provider-usage telemetry, worker count, or a desire to finish the epoch is not evidence that an investigation cannot be completed and is not a Strategy reconsideration fact. Continue waiting or do other useful work; redirect or truncate in-flight research only when a concrete mathematical or Strategy reason changes its value. Explicit operator stop, provider-usage suspension, and fatal boundary failure are external lifecycle facts, not mathematical Strategy evidence.',
-        'A failed process, shell command, tool route, provider call, sandbox launch, Session, or formal Attempt establishes only that exact operational outcome. It does not invalidate, weaken, park, or revise a mathematical bet; it does not change Strategy; and it cannot by itself justify Mission pause or closeout. Preserve the failure, retry only after a material correction when still useful, and continue unaffected work.',
+        'A failed process, malformed shell command, tool route, provider call, sandbox launch, Session, or formal Attempt establishes only that exact operational outcome. It does not invalidate, weaken, park, or revise a mathematical bet; it does not change Strategy; and it cannot justify Mission closeout or stop the runtime. Preserve the failure, retry only after a material correction when still useful, and continue unaffected work. Researchers report recoverable environment or code problems through retained output; the external coordinator monitors, repairs and tests locally, and controls any brief deployment stop and same-work resume.',
         'Use rh_formal_attempt only when you explicitly choose to execute the exact formal_request selected by the current Strategy. Copy its owner-derived selected_bet_sha256 from the completed record_strategy result or the Strategy formal_requests projection returned by orient or retrieve; never calculate or invent it. Supply null for the first Attempt and a non-empty correction_basis only for an explicit corrected retry. It is operational execution, never another Mission semantic operation.',
         'When a large owner result uses host_private_json_pages, continue with rh_mission_page at each exact next_offset until complete; concatenate content in order as one JSON result.',
-        'Checkpoint is a terminal handoff after this epoch has durably preserved work or authored a truthful Strategy pause, redirect, or closeout decision. Its input is exactly empty; it is never a probe or a substitute for research or owner writes. If the owner rejects it, continue in the same Goal and correct the missing work or Strategy decision. Strategy alone chooses whether the Mission continues, pauses, or closes out.',
+        'Checkpoint is a terminal epoch handoff after this epoch has durably preserved work or authored a truthful Strategy continue, redirect, or closeout decision. Its input is exactly empty; it is never a probe or a substitute for research or owner writes. If the owner rejects it, continue in the same Goal and correct the missing work or Strategy decision. Researchers choose continue or semantic closeout; explicit operator stop, provider suspension, and genuine Host-wide safety or authority failures remain external runtime controls.',
         ...ownerOrientation,
       ].join('\n'),
       dynamicTools,
@@ -3186,11 +3172,6 @@ export class MissionHost {
     this.bridge = this.bridgeFactory()
     let reconstruction = await this.reconstruct(signal)
     const initialEpoch = epochFromReconstruction(reconstruction)
-    const explicitPausedReconsideration =
-      missionIsEffective(reconstruction) &&
-      missionContinuationFromReconstruction(reconstruction) === 'pause' &&
-      (initialEpoch === null ||
-        ['checkpointed', 'failed_before_checkpoint'].includes(initialEpoch.state))
     if (
       this.state.activeGoal?.phase === 'suspended' &&
       initialEpoch?.state !== 'checkpointed'
@@ -3226,16 +3207,12 @@ export class MissionHost {
       this.publishSemanticStop(reconstruction)
       return { status: 'stopped_semantically' }
     }
-    // A paused Strategy prevents automatic successor epochs within this Host
-    // process.  A later systemd start is operator-explicit (the unit is
-    // disabled with Restart=no), so it reopens exactly one reconsideration
-    // epoch.  Closeout remains terminal.  Without this distinction, nothing
-    // inside the Mission could ever revise a truthful pause.
+    // Historical Strategy pauses remain reconstructable, but they no longer
+    // own process lifecycle. An explicit start reopens work from that retained
+    // state; the epoch must replace it with continue or closeout before
+    // checkpoint. Only semantic closeout stops automatic successor epochs.
     const initialContinuation = missionContinuationFromReconstruction(reconstruction)
-    if (
-      initialContinuation === 'closeout' ||
-      (initialContinuation === 'pause' && !explicitPausedReconsideration)
-    ) {
+    if (initialContinuation === 'closeout') {
       this.publishSemanticStop(reconstruction)
       return { status: 'stopped_semantically' }
     }
@@ -3252,7 +3229,7 @@ export class MissionHost {
         this.publishSemanticStop(reconstruction)
         return { status: 'stopped_semantically' }
       }
-      if (missionContinuationFromReconstruction(reconstruction) !== 'continue') {
+      if (missionContinuationFromReconstruction(reconstruction) === 'closeout') {
         this.publishSemanticStop(reconstruction)
         return { status: 'stopped_semantically' }
       }

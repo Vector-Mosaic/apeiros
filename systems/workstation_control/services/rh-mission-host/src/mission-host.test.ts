@@ -129,14 +129,24 @@ function writeDeterministicFormalMissionBridge(scriptPath: string): void {
     "    provider = FakeAttemptProvider(backend, provider_id='codex_exec')",
     '    def succeed(request):',
     "        output = Path(request.execution_spec.output_directory) / 'formal-result.txt'",
-    "        output.write_text('Deterministic formal fixture result.\\n', encoding='utf-8')",
+    "        output.write_bytes(b'Deterministic formal fixture result.\\n')",
+    "        scratch = Path(request.execution_spec.scratch_directory) / 'app-server-events.jsonl'",
+    "        scratch.write_bytes(b'{\"event\":\"provider trace\",\"credential\":\"' + b's' + b'k-' + b'x' * 24 + b'\"}\\n')",
     '        backend.observations[request.attempt_id] = ProviderObservation(',
     "            provider_id='codex_exec', provider_ref=f'fake:{request.attempt_id}',",
     "            state=ProviderState.SUCCEEDED, detail_code='fake_succeeded', exit_code=0,",
-    '            artifacts=(OutputArtifact(',
-    "                name='formal-result.txt', path=str(output), sha256=sha256_file(output),",
-    "                size_bytes=output.stat().st_size, media_type='text/plain', encoding='utf-8',",
-    '            ),),',
+    '            artifacts=(',
+    '                OutputArtifact(',
+    "                    name='formal-result.txt', path=str(output), sha256=sha256_file(output),",
+    "                    size_bytes=output.stat().st_size, media_type='text/plain', encoding='utf-8',",
+    "                    custody_root='output', relative_path='formal-result.txt',",
+    '                ),',
+    '                OutputArtifact(',
+    "                    name='app-server-events.jsonl', path=str(scratch), sha256=sha256_file(scratch),",
+    "                    size_bytes=scratch.stat().st_size, media_type='application/x-ndjson', encoding='utf-8',",
+    "                    custody_root='scratch', relative_path='app-server-events.jsonl',",
+    '                ),',
+    '            ),',
     '        )',
     '    backend.on_launch = succeed',
     '    source_roots = (context_root,)',
@@ -166,7 +176,7 @@ type EpochScenario =
   | Readonly<{
       kind: 'checkpoint'
       workerCount: number
-      missionContinuation: 'continue' | 'pause' | 'closeout'
+      missionContinuation: 'continue' | 'closeout'
       terminalGoalStatus?: 'complete' | 'blocked'
       goalRemainsActiveAfterCheckpoint?: boolean
       goalBecomesUsageLimitedAfterCheckpoint?: boolean
@@ -290,7 +300,7 @@ function assertSemanticRequestForTest(value: unknown): asserts value is JsonObje
     assert.equal(Array.isArray(input.limitations), true)
     assert.equal(typeof input.significance, 'string')
   } else if (request.operation === 'record_strategy') {
-    assert.equal(['continue', 'pause', 'closeout'].includes(String(input.mission_continuation)), true)
+    assert.equal(['continue', 'closeout'].includes(String(input.mission_continuation)), true)
     assert.equal(typeof input.integrated_comparison, 'string')
     assert.equal(Array.isArray(input.reconsideration_conditions), true)
   } else if (request.operation === 'checkpoint') {
@@ -1080,7 +1090,7 @@ class ScriptedBoundary {
   }
 
   private async recordContinuation(
-    continuation: 'continue' | 'pause' | 'closeout',
+    continuation: 'continue' | 'closeout',
     suffix: string,
   ): Promise<void> {
     await this.requireSuccessfulToolCall(
@@ -1433,6 +1443,118 @@ class ScriptedBoundary {
       assert.equal(this.realFormalReconciliation.session_is_terminal, true)
       assert.equal(this.realFormalReconciliation.result_bound_to_session, true)
       assert.equal(isRecordForTest(this.realFormalReconciliation.raw_capture), true)
+      const captureId = String(
+        (this.realFormalReconciliation.raw_capture as JsonObject).capture_id,
+      )
+      const descriptorCall = await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'retrieve',
+            input: {
+              mode: 'read',
+              purpose: 'Inspect the exact formal capture before interpretation.',
+              ids: [`capture:${captureId}`],
+            },
+          },
+          'real-formal-capture-descriptor',
+        ),
+      )
+      const descriptorEnvelope = JSON.parse(
+        descriptorCall.contentItems[0].text,
+      ) as JsonObject
+      const descriptorItems = (descriptorEnvelope.result as JsonObject).items as JsonObject[]
+      assert.equal(descriptorItems.length, 1)
+      const captureDescriptor = JSON.parse(
+        String(descriptorItems[0]?.readable_content),
+      ) as JsonObject
+      const artifacts = captureDescriptor.artifacts as JsonObject[]
+      assert.equal(artifacts.length, 2)
+      assert.equal(artifacts[0]?.role, 'accepted_output')
+      assert.equal(artifacts[0]?.logical_name, 'output/formal-result.txt')
+      assert.equal(artifacts[1]?.role, 'evidence_only')
+      assert.equal(artifacts[1]?.logical_name, 'scratch/app-server-events.jsonl')
+      const artifactHandle = `capture-artifact:${captureId}#0`
+      const artifactCall = await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'retrieve',
+            input: {
+              mode: 'read',
+              purpose: 'Read the exact accepted formal result.',
+              ids: [artifactHandle],
+            },
+          },
+          'real-formal-artifact',
+        ),
+      )
+      const artifactEnvelope = JSON.parse(artifactCall.contentItems[0].text) as JsonObject
+      const artifactItems = (artifactEnvelope.result as JsonObject).items as JsonObject[]
+      assert.equal(artifactItems.length, 1)
+      const transfer = JSON.parse(String(artifactItems[0]?.readable_content)) as JsonObject
+      assert.equal(transfer.representation, 'text')
+      assert.equal(transfer.content, 'Deterministic formal fixture result.\n')
+      const quarantinedCall = await this.callbacks.onDynamicToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'retrieve',
+            input: {
+              mode: 'read',
+              purpose: 'Confirm the operational sibling stays exact-local.',
+              ids: [`capture-artifact:${captureId}#1`],
+            },
+          },
+          'real-formal-quarantined-sibling',
+        ),
+        { signal: this.operationController.signal },
+      )
+      assert.equal(quarantinedCall.success, false)
+      const quarantinedPayload = JSON.parse(
+        quarantinedCall.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      const localDirective = (quarantinedPayload.correction as JsonObject)
+        .owner_directive as JsonObject
+      assert.equal(localDirective.code, 'mission_material_unavailable')
+      assert.equal(localDirective.failure_scope, 'call')
+      assert.equal(
+        localDirective.correction,
+        'continue_other_material_and_report_exact_artifact',
+      )
+      assert.match(
+        String((quarantinedPayload.correction as JsonObject).instruction),
+        /Continue with other accepted readable material/,
+      )
+      const interpretation = await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'interpret_material',
+            input: {
+              evidence_id: 'evidence:host-cross-language-formal',
+              capture_scopes: [
+                {
+                  captured_material_id: `capture:${captureId}`,
+                  artifact_ordinal: 0,
+                  exact_scope: 'The complete deterministic accepted formal result.',
+                  coverage: 'complete_artifact',
+                },
+              ],
+              interpretation: 'The deterministic formal fixture returned its exact declared result.',
+              scope: 'Only the integrated deterministic formal lifecycle fixture.',
+              strength: 'exact_finite_identity',
+              limitations: ['This fixture establishes transport composition, not RH.'],
+              significance: 'The accepted formal result is retrievable and interpretable before checkpoint.',
+            },
+          },
+          'real-formal-interpretation',
+        ),
+      )
+      const interpretationEnvelope = JSON.parse(
+        interpretation.contentItems[0].text,
+      ) as JsonObject
+      assert.equal(interpretationEnvelope.status, 'completed')
       await this.recordContinuation('continue', 'real-formal-continuation')
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
@@ -1672,7 +1794,7 @@ class ScriptedBoundary {
           'candidate-a1',
         ),
       )
-      await this.recordContinuation('pause', 'candidate-a1-strategy')
+      await this.recordContinuation('continue', 'candidate-a1-strategy')
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
       )
@@ -2389,8 +2511,10 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /purported complete proof or disproof of RH/)
     assert.match(prompt, /preserve the exact claim immediately with record_candidate/)
     assert.match(prompt, /unverified, proof-neutral Candidate/)
-    assert.match(prompt, /Pause broad exploration/)
-    assert.match(prompt, /Candidate a causal input to Strategy/)
+    assert.match(prompt, /Pivot broad exploration into focused independent reconstruction/)
+    assert.match(prompt, /Mission process keeps running/)
+    assert.match(prompt, /external coordinator monitors, repairs and tests locally/)
+    assert.match(prompt, /Candidate a causal input to a Strategy continue decision/)
     assert.match(prompt, /independent reconstruction and adversarial falsification/)
     assert.match(prompt, /preserve one shared mathematical question and its indispensable owner ground in Context/)
     assert.match(prompt, /pinned V1 depth-two boundary permits executive to researcher to leaf-helper delegation/)
@@ -2398,6 +2522,10 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /readable assignments and attributable returned plaintext output from both worker levels/)
     assert.match(prompt, /exact returned child thread id/)
     assert.match(prompt, /one intentional orient refresh can expose several capture descriptors/)
+    assert.match(prompt, /one capture artifact is unavailable or quarantined/)
+    assert.match(prompt, /continue with the other accepted readable outputs/)
+    assert.match(prompt, /Do not repeat completed worker work/)
+    assert.match(prompt, /stop the Mission runtime because one artifact cannot be read/)
     assert.match(prompt, /one Evidence meaning may cover several captured worker outputs/)
     assert.match(prompt, /pending means captured but not yet selected for meaning/)
     assert.match(prompt, /Unrelied output may remain pending without an annotation/)
@@ -2414,7 +2542,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /is not a Strategy reconsideration fact/)
     assert.match(prompt, /only when a concrete mathematical or Strategy reason changes its value/)
     assert.match(prompt, /provider-usage suspension/)
-    assert.match(prompt, /Checkpoint is a terminal handoff/)
+    assert.match(prompt, /Checkpoint is a terminal epoch handoff/)
     assert.match(prompt, /never a probe or a substitute for research or owner writes/)
     assert.match(prompt, /continue in the same Goal and correct/)
     assert.doesNotMatch(prompt, /first substantive|synthesize before|delegation, or wait cycle/i)
@@ -2832,6 +2960,7 @@ test('real TypeScript Host completes Python formal reconciliation before checkpo
       formalBoundary?.realFormalReconciliation,
       formalBoundary?.realFormalFailure ?? formalBoundary?.actFailure ?? undefined,
     )
+    assert.equal(formalBoundary.actFailure, null, formalBoundary.actFailure ?? undefined)
     assert.deepEqual(formalBoundary.checkpointTerminalHandoffs, ['owner_checkpoint'])
     assert.deepEqual(formalBoundary.stopCalls, [
       { threadId: 'thread.0', reason: 'owner_checkpoint' },
@@ -2864,6 +2993,14 @@ test('real TypeScript Host completes Python formal reconciliation before checkpo
     const terminalBinding = sessionSummary.terminal_binding as JsonObject
     assert.equal(isRecordForTest(terminalBinding.attempt_result_ref), true)
     assert.equal(isRecordForTest(terminalBinding.raw_capture_ref), true)
+    const evidenceDeltas = ownerDeltas.filter(
+      (item) => (item.current_reference as JsonObject).kind === 'evidence',
+    )
+    assert.equal(evidenceDeltas.length, 1)
+    assert.equal(
+      (evidenceDeltas[0]?.current_reference as JsonObject).identity,
+      'host-cross-language-formal',
+    )
   } finally {
     if (process.platform === 'win32') {
       await makeFixtureTreeWritable(harness.root)
@@ -2999,21 +3136,22 @@ test('Mission selections are closed and roots cannot escape the immutable releas
   }
 })
 
-test('Strategy pause stops the Host without adding a checkpoint decision field', async () => {
+test('historical Strategy pause is reopened and cannot stop automatic successors', async () => {
   const harness = await createHarness([
     {
       kind: 'checkpoint',
       workerCount: 0,
-      missionContinuation: 'pause',
-      goalBecomesUsageLimitedAfterCheckpoint: true,
+      missionContinuation: 'continue',
     },
+    { kind: 'semantic_stop' },
   ])
+  harness.bridge.setContinuation('pause')
   try {
     const result = await createHost(harness).run()
 
     assert.equal(result.status, 'stopped_semantically')
-    assert.equal(harness.bridge.authorizations.length, 1)
-    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.bridge.authorizations.length, 2)
+    assert.equal(harness.boundaryFactory.requests.length, 2)
     assert.deepEqual(
       harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs,
       ['owner_checkpoint'],
@@ -3023,6 +3161,10 @@ test('Strategy pause stops the Host without adding a checkpoint decision field',
     assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
       { threadId: 'thread.0', reason: 'owner_checkpoint' },
     ])
+    assert.match(
+      String(harness.boundaryFactory.requests[0]?.developerInstructions),
+      /reopens work from a historical Strategy pause/,
+    )
   } finally {
     await cleanup(harness)
   }
@@ -3030,7 +3172,7 @@ test('Strategy pause stops the Host without adding a checkpoint decision field',
 
 test('lagged checkpoint readback preserves the validated terminal for restart instead of recording failure', async () => {
   const harness = await createHarness([
-    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
     { kind: 'recovery' },
     { kind: 'recovery' },
     { kind: 'semantic_stop' },
@@ -3076,7 +3218,7 @@ test('lagged checkpoint readback preserves the validated terminal for restart in
 
 test('conflicting failed readback cannot replace a validated checkpoint terminal', async () => {
   const harness = await createHarness([
-    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
     { kind: 'recovery' },
     { kind: 'recovery' },
     { kind: 'semantic_stop' },
@@ -3114,40 +3256,34 @@ test('conflicting failed readback cannot replace a validated checkpoint terminal
   }
 })
 
-test('explicit Host start can reconsider a pause and continue directly into a successor', async () => {
+test('explicit Host start replaces a historical pause and continues directly into a successor', async () => {
   const harness = await createHarness([
-    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
     { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
     { kind: 'semantic_stop' },
   ])
+  harness.bridge.seedCheckpoint('thread.legacy-pause', 'pause', 'epoch.legacy-pause')
   try {
-    const paused = await createHost(harness).run()
     const reconsidered = await createHost(harness).run()
 
-    assert.equal(paused.status, 'stopped_semantically')
     assert.equal(reconsidered.status, 'stopped_semantically')
-    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1', 'epoch.2'])
-    assert.equal(harness.boundaryFactory.requests.length, 3)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+    assert.equal(harness.boundaryFactory.requests.length, 2)
     assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
     assert.deepEqual(
       harness.boundaryFactory.boundaries.map(({ stopCalls }) => stopCalls),
       [
         [{ threadId: 'thread.0', reason: 'owner_checkpoint' }],
         [{ threadId: 'thread.1', reason: 'owner_checkpoint' }],
-        [{ threadId: 'thread.2', reason: 'owner_checkpoint' }],
       ],
     )
     assert.match(
-      String(harness.boundaryFactory.requests[1]!.developerInstructions),
-      /explicit operator start reopens one reconsideration epoch after a Strategy pause/,
+      String(harness.boundaryFactory.requests[0]!.developerInstructions),
+      /reopens work from a historical Strategy pause/,
     )
     assert.deepEqual(
       harness.bridge.semantics.map(({ request }) =>
         (request as Record<string, unknown>).operation),
       [
-        'interpret_material',
-        'record_strategy',
-        'checkpoint',
         'interpret_material',
         'record_strategy',
         'checkpoint',
@@ -3191,7 +3327,7 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
     assert.equal(harness.boundaryFactory.requests.length, 1)
     assert.match(
       String(harness.boundaryFactory.requests[0]!.developerInstructions),
-      /explicit operator start reopens one reconsideration epoch after a Strategy pause/,
+      /reopens work from a historical Strategy pause/,
     )
     const instructions = String(harness.boundaryFactory.requests[0]!.developerInstructions)
     assert.match(instructions, /Recovery-first task/)
@@ -3208,7 +3344,7 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
     assert.match(instructions, /one useful deterministic shell computation/)
     assert.match(instructions, /do not turn them into synthetic qualification/)
     assert.match(instructions, /changes neither the mathematical bet nor Strategy/)
-    assert.match(instructions, /cannot by itself justify another pause/)
+    assert.match(instructions, /Researchers do not control runtime pause or suspension/)
   } finally {
     await cleanup(harness)
   }
@@ -3231,7 +3367,7 @@ test('explicit Host start does not reopen a Strategy closeout', async () => {
 test('lost Host state terminalizes an owner-authorized epoch without inventing a Goal', async () => {
   const harness = await createHarness([])
   await harness.bridge.authorizeExecutiveEpoch()
-  harness.bridge.setContinuation('pause')
+  harness.bridge.setContinuation('closeout')
   try {
     const result = await createHost(harness).run()
 
@@ -3265,7 +3401,7 @@ test('restart recovers a materialized root from its unique Goal workspace before
     executiveEpochId: 'epoch.0',
     failureReason: null,
   }
-  harness.bridge.setContinuation('pause')
+  harness.bridge.setContinuation('closeout')
   try {
     const result = await createHost(harness).run()
 
@@ -3746,7 +3882,7 @@ test('lost authorization response terminalizes once and preserves the original f
 test('pre-identity Goal start failure waits for an explicit corrected restart', async () => {
   const harness = await createHarness([
     { kind: 'pre_identity_start_failure' },
-    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'closeout' },
   ])
   try {
     await assert.rejects(
@@ -3991,8 +4127,11 @@ test('blocked idle Goal failure stays local when unchanged Strategy continues to
   }
 })
 
-test('blocked idle Goal obeys an independently preexisting Strategy pause', async () => {
-  const harness = await createHarness([{ kind: 'blocked_without_checkpoint' }])
+test('blocked idle Goal failure stays local even under a historical Strategy pause', async () => {
+  const harness = await createHarness([
+    { kind: 'blocked_without_checkpoint' },
+    { kind: 'semantic_stop' },
+  ])
   harness.bridge.setContinuation('pause')
   try {
     const result = await createHost(harness).run()
@@ -4003,6 +4142,7 @@ test('blocked idle Goal obeys an independently preexisting Strategy pause', asyn
       harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
       ['boundary_failure'],
     )
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
   } finally {
     await cleanup(harness)
   }
@@ -4196,8 +4336,10 @@ test('a fresh usage limit while resume activates returns the same epoch to suspe
 })
 
 test('model contract violation retains its exact durable failure cause', async () => {
-  const harness = await createHarness([{ kind: 'model_contract_violation' }])
-  harness.bridge.setContinuation('pause')
+  const harness = await createHarness([
+    { kind: 'model_contract_violation' },
+    { kind: 'semantic_stop' },
+  ])
   try {
     const result = await createHost(harness).run()
 
@@ -4300,7 +4442,7 @@ test('crash after Goal materialization but before owner bind contains the Goal a
   const workspaceRoot = await harness.allocateWorkspace()
   const authorized = await harness.bridge.authorizeExecutiveEpoch()
   const executiveEpochId = String(authorized.executive_epoch_id)
-  harness.bridge.setContinuation('pause')
+  harness.bridge.setContinuation('closeout')
   harness.store.state = {
     ...freshState(harness.config),
     activeGoal: {
@@ -4512,18 +4654,20 @@ test('JSON state store rejects a v6 checkpoint claim mislabeled as legacy state'
 })
 
 test('OPEN Candidate A1 is surfaced once without a redundant generic pause alert', async () => {
-  const harness = await createHarness([{ kind: 'candidate_a1' }])
+  const harness = await createHarness([{ kind: 'candidate_a1' }, { kind: 'semantic_stop' }])
   const notifications = new RecordingNotificationSink()
   try {
     const result = await createHost(harness, notifications).run()
 
     assert.equal(result.status, 'stopped_semantically')
-    assert.equal(notifications.notifications.length, 1)
-    assert.equal(notifications.notifications[0]?.reason, 'critical')
-    assert.equal(notifications.notifications[0]?.title, 'RH Candidate A1 requires review')
-    assert.match(notifications.notifications[0]?.summary ?? '', /complete-rh@1/)
+    const candidateNotifications = notifications.notifications.filter(
+      ({ title }) => title === 'RH Candidate A1 requires review',
+    )
+    assert.equal(candidateNotifications.length, 1)
+    assert.equal(candidateNotifications[0]?.reason, 'critical')
+    assert.match(candidateNotifications[0]?.summary ?? '', /complete-rh@1/)
     assert.match(
-      notifications.notifications[0]?.operationId ?? '',
+      candidateNotifications[0]?.operationId ?? '',
       /^rh-mission:candidate-a1:/,
     )
   } finally {
@@ -4532,7 +4676,7 @@ test('OPEN Candidate A1 is surfaced once without a redundant generic pause alert
 })
 
 test('malformed notification-only Candidate projections cannot rewrite the committed tool or Mission result', async () => {
-  const harness = await createHarness([{ kind: 'candidate_a1' }])
+  const harness = await createHarness([{ kind: 'candidate_a1' }, { kind: 'semantic_stop' }])
   const notifications = new RecordingNotificationSink()
   harness.bridge.malformedCandidateNotificationProjection = true
   try {
@@ -4544,16 +4688,20 @@ test('malformed notification-only Candidate projections cannot rewrite the commi
         isRecordForTest(request) && request.operation === 'record_candidate'),
       true,
     )
-    assert.equal(notifications.notifications.length, 0)
+    assert.equal(
+      notifications.notifications.some(
+        ({ title }) => title === 'RH Candidate A1 requires review',
+      ),
+      false,
+    )
   } finally {
     await cleanup(harness)
   }
 })
 
-test('ordinary Strategy pause without OPEN A1 still asks for owner attention', async () => {
-  const harness = await createHarness([
-    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
-  ])
+test('historical Strategy pause is reopened without a generic owner-attention stop', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  harness.bridge.setContinuation('pause')
   const notifications = new RecordingNotificationSink()
   try {
     const result = await createHost(harness, notifications).run()
@@ -4561,8 +4709,9 @@ test('ordinary Strategy pause without OPEN A1 still asks for owner attention', a
     assert.equal(result.status, 'stopped_semantically')
     assert.deepEqual(
       notifications.notifications.map(({ reason, title }) => ({ reason, title })),
-      [{ reason: 'needs_owner', title: 'RH Mission paused for owner' }],
+      [{ reason: 'completed', title: 'RH Mission requested completion' }],
     )
+    assert.equal(harness.bridge.authorizations.length, 1)
   } finally {
     await cleanup(harness)
   }

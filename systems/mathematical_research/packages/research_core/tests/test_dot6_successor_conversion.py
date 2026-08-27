@@ -205,7 +205,7 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
             "mission_continuation=continue",
             "checkpoint",
             "changes neither the mathematical bet nor Strategy",
-            "cannot justify Mission pause",
+            "do not control runtime pause or suspension",
             "collaboration wait timeout",
             "currently unfinished worker",
             "not a Strategy reconsideration fact",
