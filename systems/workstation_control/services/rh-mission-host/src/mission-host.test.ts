@@ -2985,6 +2985,7 @@ test('lagged checkpoint readback preserves the validated terminal for restart in
     { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
     { kind: 'recovery' },
     { kind: 'recovery' },
+    { kind: 'semantic_stop' },
   ])
   harness.bridge.staleCheckpointReadbacksRemaining = 3
   try {
@@ -3014,6 +3015,10 @@ test('lagged checkpoint readback preserves the validated terminal for restart in
     assert.deepEqual(harness.boundaryFactory.boundaries[2]?.stopCalls, [
       { threadId: 'thread.0', reason: 'owner_checkpoint' },
     ])
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+    assert.deepEqual(harness.boundaryFactory.boundaries[3]?.stopCalls, [
+      { threadId: 'thread.3', reason: 'owner_checkpoint' },
+    ])
     const reconstruction = await harness.bridge.reconstruct()
     assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'checkpointed')
   } finally {
@@ -3026,6 +3031,7 @@ test('conflicting failed readback cannot replace a validated checkpoint terminal
     { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
     { kind: 'recovery' },
     { kind: 'recovery' },
+    { kind: 'semantic_stop' },
   ])
   harness.bridge.failedCheckpointReadbacksRemaining = 3
   try {
@@ -3049,6 +3055,10 @@ test('conflicting failed readback cannot replace a validated checkpoint terminal
     assert.equal(restarted.status, 'stopped_semantically')
     assert.equal(harness.store.state.activeGoal, null)
     assert.deepEqual(harness.bridge.failures, [])
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+    assert.deepEqual(harness.boundaryFactory.boundaries[3]?.stopCalls, [
+      { threadId: 'thread.3', reason: 'owner_checkpoint' },
+    ])
     const reconstruction = await harness.bridge.reconstruct()
     assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'checkpointed')
   } finally {
@@ -4165,6 +4175,41 @@ test('crash recovery trusts the owner checkpoint terminal and resumes with a fre
   }
 })
 
+test('one explicit start reconciles a paused checkpoint crash and opens its fresh successor', async () => {
+  const harness = await createHarness([{ kind: 'recovery' }, { kind: 'semantic_stop' }])
+  try {
+    const threadId = 'thread.archived-paused-checkpoint'
+    const workspaceRoot = await harness.allocateWorkspace()
+    harness.bridge.seedCheckpoint(threadId, 'pause')
+    harness.store.state = {
+      ...freshState(harness.config),
+      activeGoal: {
+        phase: 'checkpointed',
+        threadId,
+        objective: MISSION_OBJECTIVE,
+        workspaceRoot,
+        executiveEpochId: `epoch.${threadId}`,
+        failureReason: null,
+      },
+    }
+
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId, reason: 'owner_checkpoint' },
+    ])
+    assert.deepEqual(harness.boundaryFactory.boundaries[1]?.stopCalls, [
+      { threadId: 'thread.1', reason: 'owner_checkpoint' },
+    ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
 test('crash after Goal materialization but before owner bind contains the Goal and terminalizes authorization', async () => {
   const harness = await createHarness([{ kind: 'recovery' }])
   const threadId = 'thread.pending-before-bind'
@@ -4218,7 +4263,10 @@ test('restart after a durable stop checkpoint starts no new Goal or owner epoch'
 })
 
 test('restart gives a durable owner checkpoint precedence over an unfinished usage suspension', async () => {
-  const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'usageLimited' }])
+  const harness = await createHarness([
+    { kind: 'recovery', stoppedStatus: 'usageLimited' },
+    { kind: 'semantic_stop' },
+  ])
   try {
     const threadId = 'thread.checkpoint-usage-race'
     const workspaceRoot = await harness.allocateWorkspace()
@@ -4240,9 +4288,13 @@ test('restart gives a durable owner checkpoint precedence over an unfinished usa
     assert.equal(result.status, 'stopped_semantically')
     assert.equal(harness.store.state.activeGoal, null)
     assert.deepEqual(harness.bridge.failures, [])
-    assert.equal(harness.bridge.authorizations.length, 0)
+    assert.equal(harness.bridge.authorizations.length, 1)
     assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
       { threadId, reason: 'owner_checkpoint' },
+    ])
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+    assert.deepEqual(harness.boundaryFactory.boundaries[1]?.stopCalls, [
+      { threadId: 'thread.1', reason: 'owner_checkpoint' },
     ])
     const reconstruction = await harness.bridge.reconstruct()
     assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'checkpointed')

@@ -3186,7 +3186,6 @@ export class MissionHost {
     let reconstruction = await this.reconstruct(signal)
     const initialEpoch = epochFromReconstruction(reconstruction)
     const explicitPausedReconsideration =
-      this.state.activeGoal === null &&
       missionIsEffective(reconstruction) &&
       missionContinuationFromReconstruction(reconstruction) === 'pause' &&
       (initialEpoch === null ||
