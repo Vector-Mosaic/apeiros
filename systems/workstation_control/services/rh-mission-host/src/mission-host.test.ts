@@ -3069,6 +3069,14 @@ test('explicit Host start reopens one reconsideration epoch after a checkpointed
     assert.equal(reconsidered.status, 'stopped_semantically')
     assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
     assert.equal(harness.boundaryFactory.requests.length, 2)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+    assert.deepEqual(
+      harness.boundaryFactory.boundaries.map(({ stopCalls }) => stopCalls),
+      [
+        [{ threadId: 'thread.0', reason: 'owner_checkpoint' }],
+        [{ threadId: 'thread.1', reason: 'owner_checkpoint' }],
+      ],
+    )
     assert.match(
       String(harness.boundaryFactory.requests[1]!.developerInstructions),
       /explicit operator start reopens one reconsideration epoch after a Strategy pause/,

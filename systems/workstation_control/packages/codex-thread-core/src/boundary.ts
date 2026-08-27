@@ -3192,6 +3192,62 @@ export class CodexAppServerBoundary
     return runtime
   }
 
+  private async isExactArchivedGoalRoot(threadId: string): Promise<boolean> {
+    const workspaceRoot = path.resolve(this.workspaceRoot)
+    let cursor: string | null = null
+    const seenNextCursors = new Set<string>()
+    while (true) {
+      const response = await this.request('thread/list', {
+        archived: true,
+        limit: 100,
+        sourceKinds: THREAD_SOURCE_KINDS,
+        ...(cursor === null ? {} : { cursor }),
+      })
+      const page = coerceThreadListPage(response)
+      if (
+        page.nextCursor !== null &&
+        (page.nextCursor === cursor || seenNextCursors.has(page.nextCursor))
+      ) {
+        throw new Error('thread/list pagination cursor did not advance')
+      }
+      for (const row of page.data) {
+        const thread = asThreadSummary(row)
+        if (!thread) {
+          throw new Error('thread/list returned an invalid archived thread entry')
+        }
+        if (thread.id !== threadId) {
+          continue
+        }
+        if (typeof row?.parentThreadId === 'string' && row.parentThreadId.length > 0) {
+          throw new Error('archived Goal identity resolves to a descendant thread')
+        }
+        let candidateCwd = thread.cwd
+        if (typeof candidateCwd !== 'string' || candidateCwd.length === 0) {
+          const read = coerceThreadReadResult(
+            await this.request('thread/read', { threadId, includeTurns: false }),
+          )
+          if (read.thread.id !== threadId) {
+            throw new Error('thread/read returned the wrong archived Goal identity')
+          }
+          candidateCwd = read.thread.cwd
+        }
+        if (
+          typeof candidateCwd !== 'string' ||
+          !pathIsWithin(workspaceRoot, candidateCwd) ||
+          !pathIsWithin(candidateCwd, workspaceRoot)
+        ) {
+          throw new Error('archived Goal differs from its durable workspace')
+        }
+        return true
+      }
+      if (page.nextCursor === null) {
+        return false
+      }
+      seenNextCursors.add(page.nextCursor)
+      cursor = page.nextCursor
+    }
+  }
+
   async suspendBoundedGoalEpoch(
     threadId: string,
     recovery?: DeadRunnerRecoveryRequest,
@@ -3377,6 +3433,25 @@ export class CodexAppServerBoundary
     if (!runtime) {
       if (!recovery) {
         throw new Error('bounded Goal epoch is not active in this boundary')
+      }
+      if (reason === 'owner_checkpoint' && await this.isExactArchivedGoalRoot(threadId)) {
+        await this.invokeScopedStopCallback(this.stopContext(threadId, null, reason))
+        const result: GoalEpochStopResult = {
+          threadId,
+          goal: null,
+          interruptedTurnId: null,
+          goalCleared: false,
+          descendantsContained: 0,
+          appServerTerminated: false,
+        }
+        this.terminalStates.set(threadId, {
+          goal: null,
+          threadStatus: 'archived',
+          activeTurnId: null,
+          descendants: [],
+          nativeMaterialObservations: [],
+        })
+        return result
       }
       runtime = await this.reconstructRecoveryRuntime(threadId, recovery)
       if (!runtime) {
