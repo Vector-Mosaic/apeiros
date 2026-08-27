@@ -29,6 +29,11 @@ import {
   type MissionHostState,
   type MissionHostStateStore,
 } from './mission-host.js'
+import type {
+  AgentCommunicationsNotification,
+  AgentCommunicationsNotificationAdmission,
+  MissionNotificationSink,
+} from './agent-communications.js'
 
 type EpochScenario =
   | Readonly<{
@@ -40,6 +45,7 @@ type EpochScenario =
       goalBecomesUsageLimitedAfterCheckpoint?: boolean
     }>
   | Readonly<{ kind: 'semantic_stop'; terminalGoalStatus?: 'complete' | 'blocked' }>
+  | Readonly<{ kind: 'candidate_a1' }>
   | Readonly<{ kind: 'blocked_without_checkpoint' }>
   | Readonly<{ kind: 'usage_limited' }>
   | Readonly<{ kind: 'model_contract_violation' }>
@@ -229,6 +235,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   onBind: ((input: BindExecutiveEpochInput) => void) | null = null
   onFailure: (() => void) | null = null
   recoveryRawCaptures: JsonObject[] = []
+  openCandidateA1: JsonObject[] = []
+  malformedCandidateNotificationProjection = false
 
   private recoveryCut: JsonObject | null = null
   private latestExecutiveEpoch: JsonObject | null = null
@@ -488,7 +496,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
               unincorporated_owner_refs: [],
             }
           : null,
-        open_candidate_a1: [],
+        open_candidate_a1: structuredClone(this.openCandidateA1),
         raw_captures: structuredClone(this.recoveryRawCaptures),
         post_cut_transitions: [],
       },
@@ -665,6 +673,68 @@ class FakeOwnerBridge implements MissionOwnerBridge {
       const continuation = request.input.mission_continuation
       if (['continue', 'pause', 'closeout'].includes(String(continuation))) {
         this.missionContinuation = continuation as 'continue' | 'pause' | 'closeout'
+      }
+    }
+    if (operation === 'record_candidate' && isRecordForTest(request) && isRecordForTest(request.input)) {
+      const recordId = String(request.input.candidate_id)
+      const candidateId = recordId.startsWith('candidate:')
+        ? recordId.slice('candidate:'.length)
+        : recordId
+      this.openCandidateA1 = this.malformedCandidateNotificationProjection
+        ? [{
+            candidate_ref: {
+              kind: 'candidate',
+              identity: candidateId,
+              revision: 'malformed-notification-only-revision',
+            },
+            retrieval_handle: `candidate:${candidateId}@1`,
+            classification: 'malformed-notification-only-classification',
+            hold_lifecycle: 'open',
+            canonical_effect: 'none',
+            mathematical_effect: 'unverified',
+          }]
+        : [{
+        candidate_ref: {
+          kind: 'candidate',
+          identity: candidateId,
+          revision: 1,
+          payload_sha256: 'e'.repeat(64),
+        },
+        retrieval_handle: `candidate:${candidateId}@1`,
+        classification: 'purported_complete_rh_proof_or_disproof',
+        hold_lifecycle: 'open',
+        canonical_effect: 'none',
+        mathematical_effect: 'unverified',
+      }]
+      return {
+        status: 'completed',
+        operation,
+        result: {
+          record_id: recordId,
+          revision: 1,
+          semantic_summary: String(request.input.exact_statement),
+          open_candidate_a1: this.malformedCandidateNotificationProjection
+            ? {
+                candidate_ref: {
+                  kind: 'candidate',
+                  identity: candidateId,
+                  revision: 'malformed-notification-only-revision',
+                },
+                retrieval_handle: `candidate:${candidateId}@1`,
+                classification: 'malformed-notification-only-classification',
+                hold_lifecycle: 'open',
+              }
+            : {
+            candidate_ref: {
+              kind: 'candidate',
+              identity: candidateId,
+              revision: 1,
+            },
+            retrieval_handle: `candidate:${candidateId}@1`,
+            classification: 'purported_complete_rh_proof_or_disproof',
+            hold_lifecycle: 'open',
+          },
+        },
       }
     }
     if (operation === 'checkpoint') {
@@ -1350,6 +1420,31 @@ class ScriptedBoundary {
       )
       return
     }
+    if (this.scenario.kind === 'candidate_a1') {
+      await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'record_candidate',
+            input: {
+              candidate_id: 'candidate:complete-rh',
+              proposal_kind: 'purported proof',
+              exact_statement: 'This candidate purports to prove the Riemann Hypothesis.',
+              standing: {
+                status: 'open',
+                basis: 'An unverified argument requires independent reconstruction.',
+              },
+            },
+          },
+          'candidate-a1',
+        ),
+      )
+      await this.recordContinuation('pause', 'candidate-a1-strategy')
+      await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
+      )
+      return
+    }
     if (this.scenario.kind !== 'checkpoint') {
       return
     }
@@ -1889,7 +1984,10 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
   }
 }
 
-function createHost(harness: Harness): MissionHost {
+function createHost(
+  harness: Harness,
+  notificationSink: MissionNotificationSink | null = null,
+): MissionHost {
   return new MissionHost(
     harness.config,
     () => harness.bridge,
@@ -1897,7 +1995,33 @@ function createHost(harness: Harness): MissionHost {
     harness.store,
     async () => {},
     harness.allocateWorkspace,
+    notificationSink,
   )
+}
+
+class RecordingNotificationSink implements MissionNotificationSink {
+  readonly notifications: AgentCommunicationsNotification[] = []
+
+  admit(
+    notification: AgentCommunicationsNotification,
+  ): AgentCommunicationsNotificationAdmission {
+    this.notifications.push(structuredClone(notification))
+    return {
+      operationId: notification.operationId,
+      disposition: 'admitted',
+    }
+  }
+}
+
+class FailingNotificationSink implements MissionNotificationSink {
+  readonly notifications: AgentCommunicationsNotification[] = []
+
+  admit(
+    notification: AgentCommunicationsNotification,
+  ): AgentCommunicationsNotificationAdmission {
+    this.notifications.push(structuredClone(notification))
+    throw new Error('injected outbox failure')
+  }
 }
 
 async function cleanup(harness: Harness): Promise<void> {
@@ -3895,5 +4019,149 @@ test('JSON state store rejects a v6 checkpoint claim mislabeled as legacy state'
     } finally {
       await cleanup(harness)
     }
+  }
+})
+
+test('OPEN Candidate A1 is surfaced once without a redundant generic pause alert', async () => {
+  const harness = await createHarness([{ kind: 'candidate_a1' }])
+  const notifications = new RecordingNotificationSink()
+  try {
+    const result = await createHost(harness, notifications).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(notifications.notifications.length, 1)
+    assert.equal(notifications.notifications[0]?.reason, 'critical')
+    assert.equal(notifications.notifications[0]?.title, 'RH Candidate A1 requires review')
+    assert.match(notifications.notifications[0]?.summary ?? '', /complete-rh@1/)
+    assert.match(
+      notifications.notifications[0]?.operationId ?? '',
+      /^rh-mission:candidate-a1:/,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('malformed notification-only Candidate projections cannot rewrite the committed tool or Mission result', async () => {
+  const harness = await createHarness([{ kind: 'candidate_a1' }])
+  const notifications = new RecordingNotificationSink()
+  harness.bridge.malformedCandidateNotificationProjection = true
+  try {
+    const result = await createHost(harness, notifications).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(
+      harness.bridge.semantics.some(({ request }) =>
+        isRecordForTest(request) && request.operation === 'record_candidate'),
+      true,
+    )
+    assert.equal(notifications.notifications.length, 0)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('ordinary Strategy pause without OPEN A1 still asks for owner attention', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
+  ])
+  const notifications = new RecordingNotificationSink()
+  try {
+    const result = await createHost(harness, notifications).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.deepEqual(
+      notifications.notifications.map(({ reason, title }) => ({ reason, title })),
+      [{ reason: 'needs_owner', title: 'RH Mission paused for owner' }],
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('healthy successor checkpoint does not notify before requested Mission completion', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  const notifications = new RecordingNotificationSink()
+  try {
+    const result = await createHost(harness, notifications).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.deepEqual(
+      notifications.notifications.map(({ reason, title }) => ({ reason, title })),
+      [{ reason: 'completed', title: 'RH Mission requested completion' }],
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('outbox admission failure never changes Mission lifecycle truth', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const notifications = new FailingNotificationSink()
+  try {
+    const result = await createHost(harness, notifications).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(notifications.notifications.length, 1)
+    assert.equal(notifications.notifications[0]?.reason, 'completed')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('provider usage suspension emits the locked critical alert without abandoning the retained Goal', async () => {
+  const harness = await createHarness([{ kind: 'usage_limited' }])
+  const notifications = new RecordingNotificationSink()
+  try {
+    const result = await createHost(harness, notifications).run()
+
+    assert.equal(result.status, 'usage_limited')
+    assert.equal(notifications.notifications.length, 1)
+    assert.equal(notifications.notifications[0]?.reason, 'critical')
+    assert.equal(notifications.notifications[0]?.title, 'RH Mission usage suspended')
+    assert.match(notifications.notifications[0]?.summary ?? '', /without abandoning/)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('ineffective Mission owner state is surfaced as an abnormal closeout', async () => {
+  const harness = await createHarness([])
+  const notifications = new RecordingNotificationSink()
+  harness.bridge.setMissionState('held', false)
+  try {
+    const result = await createHost(harness, notifications).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(notifications.notifications.length, 1)
+    assert.equal(notifications.notifications[0]?.reason, 'critical')
+    assert.equal(notifications.notifications[0]?.title, 'RH Mission stopped abnormally')
+    assert.match(notifications.notifications[0]?.summary ?? '', /held and ineffective/)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('Mission Host runtime failure is surfaced without exposing a failure body', async () => {
+  const harness = await createHarness([{ kind: 'recovery' }])
+  const notifications = new RecordingNotificationSink()
+  harness.bridge.failBindingResponseAfterCommit = true
+  try {
+    await assert.rejects(
+      createHost(harness, notifications).run(),
+      /simulated lost binding response/,
+    )
+    assert.equal(notifications.notifications.length, 1)
+    assert.equal(notifications.notifications[0]?.reason, 'critical')
+    assert.equal(notifications.notifications[0]?.title, 'RH Mission Host failed')
+    assert.doesNotMatch(
+      notifications.notifications[0]?.summary ?? '',
+      /simulated lost binding response/,
+    )
+  } finally {
+    await cleanup(harness)
   }
 })

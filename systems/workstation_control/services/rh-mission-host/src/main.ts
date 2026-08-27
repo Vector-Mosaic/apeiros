@@ -10,6 +10,11 @@ import {
   type CodexEpochBoundaryFactory,
   type MissionOwnerBridgeFactory,
 } from './mission-host.js'
+import {
+  LocalAgentCommunicationsNotificationOutbox,
+  clearAgentCommunicationsEnvironmentForChildren,
+  readAgentCommunicationsNotificationConfig,
+} from './agent-communications.js'
 
 function safeError(error: unknown): Record<string, unknown> {
   if (error instanceof AggregateError) {
@@ -36,7 +41,17 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
   if (process.argv.length !== 2) {
     throw new Error('RH Mission Host accepts no free-form argv; the dispatcher supplies constrained environment bindings')
   }
+  const notificationConfiguration = readAgentCommunicationsNotificationConfig(env)
   const config = readMissionHostConfigFromEnvironment(env)
+  clearAgentCommunicationsEnvironmentForChildren(process.env)
+  if (notificationConfiguration.warning !== null) {
+    process.stderr.write(`${JSON.stringify({
+      status: 'warning',
+      subsystem: 'agent_communications',
+      event: 'notification_outbox_disabled',
+      reason: notificationConfiguration.warning,
+    })}\n`)
+  }
   const lock = await acquireRuntimeLock(config.lockPath, config.releaseSha)
   const bridgeFactory: MissionOwnerBridgeFactory = () => new PythonMissionBridge(config)
   const boundaryFactory: CodexEpochBoundaryFactory = {
@@ -64,7 +79,20 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
       })
     },
   }
-  const host = new MissionHost(config, bridgeFactory, boundaryFactory)
+  const notificationSink = notificationConfiguration.config === null
+    ? null
+    : new LocalAgentCommunicationsNotificationOutbox(
+        notificationConfiguration.config,
+      )
+  const host = new MissionHost(
+    config,
+    bridgeFactory,
+    boundaryFactory,
+    undefined,
+    undefined,
+    undefined,
+    notificationSink,
+  )
   const abortController = new AbortController()
   const requestStop = () => abortController.abort('operator_stop')
   const requestForceStop = () => abortController.abort('explicit_force_stop')

@@ -20,6 +20,11 @@ import { GoalEpochCancelledError } from '../../../packages/codex-thread-core/dis
 
 import type { MissionHostConfig } from './config.js'
 import {
+  createMissionNotification,
+  type AgentCommunicationsNotification,
+  type MissionNotificationSink,
+} from './agent-communications.js'
+import {
   MissionBridgeCancelledError,
   MissionBridgeError,
   type DirectFailedEpochReconciliation,
@@ -1305,6 +1310,65 @@ function missionContinuationFromReconstruction(reconstruction: JsonObject): Miss
   return continuation as MissionContinuation
 }
 
+function currentOwnerReference(reconstruction: JsonObject, kind: 'mission' | 'strategy'): JsonObject {
+  return requireOwnerReference(
+    uniqueOwnerDelta(reconstruction, kind).current_reference,
+    `current ${kind} owner reference`,
+  )
+}
+
+function openCandidateA1References(reconstruction: JsonObject): JsonObject[] {
+  const openCandidateA1 = recoveryOpening(reconstruction).open_candidate_a1
+  if (!Array.isArray(openCandidateA1)) {
+    throw new Error('recovery opening has no OPEN Candidate A1 inventory')
+  }
+  return openCandidateA1.map((item, index) => {
+    if (
+      !isRecord(item) ||
+      !exactKeys(item, [
+        'candidate_ref',
+        'retrieval_handle',
+        'classification',
+        'hold_lifecycle',
+        'canonical_effect',
+        'mathematical_effect',
+      ]) ||
+      item.classification !== 'purported_complete_rh_proof_or_disproof' ||
+      item.hold_lifecycle !== 'open'
+    ) {
+      throw new Error(`open_candidate_a1[${index}] has the wrong exact projection shape`)
+    }
+    return requireOwnerReference(
+      item.candidate_ref,
+      `open_candidate_a1[${index}].candidate_ref`,
+    )
+  })
+}
+
+function openCandidateA1FromSemanticResult(result: JsonObject): JsonObject | null {
+  if (result.operation !== 'record_candidate' || result.status !== 'completed') {
+    return null
+  }
+  const payload = result.result
+  if (!isRecord(payload)) {
+    throw new Error('record_candidate completed without one result object')
+  }
+  const attention = payload.open_candidate_a1
+  if (attention === null) {
+    return null
+  }
+  if (
+    !isRecord(attention) ||
+    attention.classification !== 'purported_complete_rh_proof_or_disproof' ||
+    attention.hold_lifecycle !== 'open' ||
+    !isRecord(attention.candidate_ref) ||
+    attention.candidate_ref.kind !== 'candidate'
+  ) {
+    throw new Error('record_candidate returned malformed OPEN Candidate A1 attention')
+  }
+  return attention
+}
+
 function epochFromReconstruction(reconstruction: JsonObject): ReconstructedEpoch | null {
   const latest = reconstruction.latest_executive_epoch
   if (latest === null) {
@@ -1409,6 +1473,14 @@ function authorizationOnlyReconciliation(failureReason: string): DirectFailedEpo
   }
 }
 
+function attentionOperationId(event: string, ...identity: Array<string | number>): string {
+  return [
+    'rh-mission',
+    event,
+    ...identity.map((value) => encodeURIComponent(String(value))),
+  ].join(':')
+}
+
 export class MissionHost {
   private state: MissionHostState | null = null
   private bridge: MissionOwnerBridge | null = null
@@ -1418,6 +1490,7 @@ export class MissionHost {
   private usageLimitedGeneration = 0
   private readonly pagedToolResults = new Map<string, PagedToolResult>()
   private readonly historicalEpochBindings = new Map<string, string>()
+  private readonly admittedNotificationOperations = new Set<string>()
 
   constructor(
     private readonly config: MissionHostConfig,
@@ -1426,7 +1499,206 @@ export class MissionHost {
     private readonly stateStore: MissionHostStateStore = new JsonMissionHostStateStore(config),
     private readonly sleep: Sleep = defaultSleep,
     private readonly allocateGoalWorkspace: GoalWorkspaceAllocator = () => allocateEmptyGoalWorkspace(config),
+    private readonly notificationSink: MissionNotificationSink | null = null,
   ) {}
+
+  private publishNotification(notification: AgentCommunicationsNotification): void {
+    if (
+      this.notificationSink === null ||
+      this.admittedNotificationOperations.has(notification.operationId)
+    ) {
+      return
+    }
+    try {
+      const result = this.notificationSink.admit(notification)
+      if (result.operationId !== notification.operationId || result.disposition !== 'admitted') {
+        throw new Error('Agent Communications notification outbox returned the wrong admission')
+      }
+      this.admittedNotificationOperations.add(notification.operationId)
+      process.stderr.write(`${JSON.stringify({
+        status: 'info',
+        subsystem: 'agent_communications',
+        event: 'notification_outbox_admitted',
+        operation_id: notification.operationId,
+        notification_reason: notification.reason,
+        provider_effect_submitted: false,
+      })}\n`)
+    } catch (error) {
+      process.stderr.write(`${JSON.stringify({
+        status: 'warning',
+        subsystem: 'agent_communications',
+        event: 'notification_outbox_admission_failed',
+        notification_reason: notification.reason,
+        error_type: error instanceof Error ? error.name : 'Error',
+      })}\n`)
+    }
+  }
+
+  private publishNotificationProjection(
+    projection: string,
+    deriveAndPublish: () => void,
+  ): void {
+    try {
+      deriveAndPublish()
+    } catch (error) {
+      // Notification-only interpretation is never allowed to rewrite a
+      // committed owner result, fail a tool call, or stop Mission recovery.
+      process.stderr.write(`${JSON.stringify({
+        status: 'warning',
+        subsystem: 'agent_communications',
+        event: 'notification_projection_failed',
+        projection,
+        error_type: error instanceof Error ? error.name : 'Error',
+      })}\n`)
+    }
+  }
+
+  private publishOpenCandidateA1(reconstruction: JsonObject): void {
+    this.publishNotificationProjection('open_candidate_a1_reconstruction', () => {
+      for (const reference of openCandidateA1References(reconstruction)) {
+        const candidateId = requiredText(reference.identity, 'OPEN Candidate A1 identity')
+        const revision = Number(reference.revision)
+        this.publishNotification(
+          createMissionNotification(
+            attentionOperationId(
+              'candidate-a1',
+              this.config.missionId,
+              candidateId,
+              revision,
+            ),
+            'critical',
+            'RH Candidate A1 requires review',
+            `Mission ${this.config.missionId} preserved OPEN Candidate A1 ${candidateId}@${revision}; independent reconstruction and adversarial falsification are required.`,
+          ),
+        )
+      }
+    })
+  }
+
+  private publishOpenCandidateA1Result(result: JsonObject): void {
+    this.publishNotificationProjection('open_candidate_a1_result', () => {
+      const attention = openCandidateA1FromSemanticResult(result)
+      if (attention === null) {
+        return
+      }
+      const reference = attention.candidate_ref as JsonObject
+      const candidateId = requiredText(reference.identity, 'OPEN Candidate A1 identity')
+      const revision = Number(reference.revision)
+      if (!Number.isInteger(revision) || revision < 1) {
+        throw new Error('OPEN Candidate A1 result revision must be positive')
+      }
+      this.publishNotification(
+        createMissionNotification(
+          attentionOperationId(
+            'candidate-a1',
+            this.config.missionId,
+            candidateId,
+            revision,
+          ),
+          'critical',
+          'RH Candidate A1 requires review',
+          `Mission ${this.config.missionId} preserved OPEN Candidate A1 ${candidateId}@${revision}; independent reconstruction and adversarial falsification are required.`,
+        ),
+      )
+    })
+  }
+
+  private publishUsageSuspension(): void {
+    this.publishNotificationProjection('usage_suspension', () => {
+      const active = this.state?.activeGoal ?? this.activeGoal
+      const executiveEpochId = active?.executiveEpochId ?? 'unknown'
+      this.publishNotification(createMissionNotification(
+        attentionOperationId(
+          'usage-suspended',
+          this.config.missionId,
+          executiveEpochId,
+        ),
+        'critical',
+        'RH Mission usage suspended',
+        `Mission ${this.config.missionId} suspended Executive Epoch ${executiveEpochId} without abandoning its retained Goal; provider capacity and an explicit resume are needed.`,
+      ))
+    })
+  }
+
+  private publishSemanticStop(reconstruction: JsonObject): void {
+    this.publishNotificationProjection('semantic_stop', () => {
+      const currentEpoch = epochFromReconstruction(reconstruction)
+      const checkpointId = currentEpoch?.checkpointId ?? 'none'
+      if (!missionIsEffective(reconstruction)) {
+        const missionReference = currentOwnerReference(reconstruction, 'mission')
+        const summary = uniqueOwnerDelta(reconstruction, 'mission').summary
+        const lifecycle = isRecord(summary) ? String(summary.lifecycle) : 'unknown'
+        this.publishNotification(createMissionNotification(
+          attentionOperationId(
+            'abnormal-closeout',
+            this.config.missionId,
+            String(missionReference.identity),
+            String(missionReference.revision),
+            lifecycle,
+            checkpointId,
+          ),
+          'critical',
+          'RH Mission stopped abnormally',
+          `Mission ${this.config.missionId} stopped because Mission owner revision ${String(missionReference.revision)} is ${lifecycle} and ineffective; inspect the retained checkpoint and owner state.`,
+        ))
+        return
+      }
+      const strategyReference = currentOwnerReference(reconstruction, 'strategy')
+      const continuation = missionContinuationFromReconstruction(reconstruction)
+      if (continuation === 'closeout') {
+        this.publishNotification(createMissionNotification(
+          attentionOperationId(
+            'strategy-closeout',
+            this.config.missionId,
+            String(strategyReference.identity),
+            String(strategyReference.revision),
+            checkpointId,
+          ),
+          'completed',
+          'RH Mission requested completion',
+          `Mission ${this.config.missionId} reached Strategy closeout at revision ${String(strategyReference.revision)} with checkpoint ${checkpointId}; this is a coordination decision, not an RH verdict.`,
+        ))
+        return
+      }
+      if (continuation === 'pause') {
+        if (openCandidateA1References(reconstruction).length > 0) {
+          return
+        }
+        this.publishNotification(createMissionNotification(
+          attentionOperationId(
+            'strategy-pause',
+            this.config.missionId,
+            String(strategyReference.identity),
+            String(strategyReference.revision),
+            checkpointId,
+          ),
+          'needs_owner',
+          'RH Mission paused for owner',
+          `Mission ${this.config.missionId} paused at Strategy revision ${String(strategyReference.revision)} with checkpoint ${checkpointId}; an explicit owner start is required to reconsider it.`,
+        ))
+      }
+    })
+  }
+
+  private publishHostFailure(error: unknown): void {
+    this.publishNotificationProjection('host_failure', () => {
+      const active = this.state?.activeGoal ?? this.activeGoal
+      const errorType = error instanceof Error ? error.name : 'Error'
+      this.publishNotification(createMissionNotification(
+        attentionOperationId(
+          'host-failure',
+          this.config.missionId,
+          active?.executiveEpochId ?? 'none',
+          active?.threadId ?? 'none',
+          this.state?.updatedAt ?? 'unknown',
+          errorType,
+        ),
+        'critical',
+        'RH Mission Host failed',
+        `Mission ${this.config.missionId} encountered a ${errorType} failure; inspect the retained Host and owner state before resuming.`,
+      ))
+    })
+  }
 
   private requireState(): MissionHostState {
     if (!this.state) {
@@ -1449,6 +1721,7 @@ export class MissionHost {
       this.config.projectId,
       this.config.missionId,
     )
+    this.publishOpenCandidateA1(reconstruction)
     return reconstruction
   }
 
@@ -2036,6 +2309,9 @@ export class MissionHost {
         await this.saveState()
       }
       const projected = await this.projectDynamicToolResult(active, result, true)
+      if (modelCall.operation === 'record_candidate') {
+        this.publishOpenCandidateA1Result(result)
+      }
       return checkpointed
         ? { ...projected, terminalHandoff: 'owner_checkpoint' }
         : projected
@@ -2935,6 +3211,7 @@ export class MissionHost {
       throw new Error('Mission owner has a live epoch absent from Host pending state')
     }
     if (!missionIsEffective(reconstruction)) {
+      this.publishSemanticStop(reconstruction)
       return { status: 'stopped_semantically' }
     }
     // A paused Strategy prevents automatic successor epochs within this Host
@@ -2947,6 +3224,7 @@ export class MissionHost {
       initialContinuation === 'closeout' ||
       (initialContinuation === 'pause' && !explicitPausedReconsideration)
     ) {
+      this.publishSemanticStop(reconstruction)
       return { status: 'stopped_semantically' }
     }
     while (!signal?.aborted) {
@@ -2959,9 +3237,11 @@ export class MissionHost {
       }
       reconstruction = result.reconstruction
       if (!missionIsEffective(reconstruction)) {
+        this.publishSemanticStop(reconstruction)
         return { status: 'stopped_semantically' }
       }
       if (missionContinuationFromReconstruction(reconstruction) !== 'continue') {
+        this.publishSemanticStop(reconstruction)
         return { status: 'stopped_semantically' }
       }
     }
@@ -2977,7 +3257,11 @@ export class MissionHost {
     }
     signal?.addEventListener('abort', cancelActiveOwnerOperation, { once: true })
     try {
-      return await this.runLoop(signal)
+      const result = await this.runLoop(signal)
+      if (result.status === 'usage_limited') {
+        this.publishUsageSuspension()
+      }
+      return result
     } catch (error) {
       if (
         signal?.aborted &&
@@ -2987,6 +3271,7 @@ export class MissionHost {
           status: 'operator_stopped',
         }
       }
+      this.publishHostFailure(error)
       throw error
     } finally {
       signal?.removeEventListener('abort', cancelActiveOwnerOperation)

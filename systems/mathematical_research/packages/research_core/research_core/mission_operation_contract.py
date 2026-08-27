@@ -914,6 +914,28 @@ _WRITE_RESULT = _closed(
         "semantic_summary": _TEXT,
     }
 )
+_CANDIDATE_A1_RESULT = _closed(
+    {
+        "candidate_ref": _closed(
+            {
+                "kind": {"const": "candidate"},
+                "identity": _TEXT,
+                "revision": {"type": "integer", "minimum": 1},
+            }
+        ),
+        "retrieval_handle": _TEXT,
+        "classification": _enum("purported_complete_rh_proof_or_disproof"),
+        "hold_lifecycle": _enum("open"),
+    }
+)
+_CANDIDATE_WRITE_RESULT = _closed(
+    {
+        "record_id": _TEXT,
+        "revision": {"type": "integer", "minimum": 1},
+        "semantic_summary": _TEXT,
+        "open_candidate_a1": _nullable(_CANDIDATE_A1_RESULT),
+    }
+)
 _INTERPRET_RESULT = _closed(
     {
         "records": _array(_WRITE_RESULT, nonempty=True),
@@ -942,6 +964,7 @@ _CHECKPOINT_RESULT = _closed(
 )
 _RESULT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     **_READ_RESULTS,
+    RECORD_CANDIDATE: _CANDIDATE_WRITE_RESULT,
     INTERPRET_MATERIAL: _INTERPRET_RESULT,
     SYNTHESIZE: _SYNTHESIS_RESULT,
     CHECKPOINT: _CHECKPOINT_RESULT,

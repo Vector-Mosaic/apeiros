@@ -563,6 +563,50 @@ class MissionOperationContractTests(unittest.TestCase):
         ):
             self.assertNotIn(arbitrary_limit, serialized)
 
+    def test_candidate_result_returns_exact_open_a1_fact_or_null(self) -> None:
+        ordinary = {
+            "schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": RECORD_CANDIDATE,
+            "status": "completed",
+            "result": {
+                "record_id": "candidate:local-obstruction",
+                "revision": 1,
+                "semantic_summary": "One scoped obstruction remains open.",
+                "open_candidate_a1": None,
+            },
+            "error": None,
+        }
+        self.assertEqual(
+            deep_thaw(validate_semantic_result(RECORD_CANDIDATE, ordinary)),
+            ordinary,
+        )
+        purported_complete = json.loads(json.dumps(ordinary))
+        purported_complete["result"] = {
+            "record_id": "candidate:complete-rh",
+            "revision": 2,
+            "semantic_summary": "A purported complete proof requires review.",
+            "open_candidate_a1": {
+                "candidate_ref": {
+                    "kind": "candidate",
+                    "identity": "complete-rh",
+                    "revision": 2,
+                },
+                "retrieval_handle": "candidate:complete-rh@2",
+                "classification": "purported_complete_rh_proof_or_disproof",
+                "hold_lifecycle": "open",
+            },
+        }
+        self.assertEqual(
+            deep_thaw(
+                validate_semantic_result(RECORD_CANDIDATE, purported_complete)
+            ),
+            purported_complete,
+        )
+        missing_fact = json.loads(json.dumps(ordinary))
+        del missing_fact["result"]["open_candidate_a1"]
+        with self.assertRaises(MissionOperationContractError):
+            validate_semantic_result(RECORD_CANDIDATE, missing_fact)
+
     def test_synthesis_can_record_zero_or_partially_accepted_consequences(self) -> None:
         semantic_input = {
             "relation_question": "Do these two obstructions compose?",

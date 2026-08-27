@@ -2145,16 +2145,33 @@ class MissionInterface:
             command_id="semantic-candidate:"
             + hashlib.sha256(canonical_json_bytes(parsed)).hexdigest(),
         )
-        return _semantic_result(
-            RECORD_CANDIDATE,
-            result={
-                "record_id": self._record_id(
-                    "candidate", persisted.record.document["candidate_id"]
-                ),
-                "revision": persisted.revision,
-                "semantic_summary": str(persisted.record.document["exact_statement"]),
-            },
+        record_id = self._record_id(
+            "candidate", persisted.record.document["candidate_id"]
         )
+        a1_requirement = candidate_a1_requirement(persisted.record.document)
+        result: dict[str, Any] = {
+            "record_id": record_id,
+            "revision": persisted.revision,
+            "semantic_summary": str(persisted.record.document["exact_statement"]),
+            "open_candidate_a1": (
+                None
+                if a1_requirement is None
+                else {
+                    "candidate_ref": {
+                        "kind": "candidate",
+                        "identity": str(persisted.record.document["candidate_id"]),
+                        "revision": persisted.revision,
+                    },
+                    "retrieval_handle": f"{record_id}@{persisted.revision}",
+                    "classification": str(a1_requirement["classification"]),
+                    "hold_lifecycle": "open",
+                }
+            ),
+        }
+        # The owner has already committed the Candidate and its inseparable
+        # OPEN A1 hold atomically. Returning that exact fact lets the Host
+        # surface attention without issuing a second reconstruction read.
+        return _semantic_result(RECORD_CANDIDATE, result=result)
 
     def _execute_semantic_branch(
         self, parsed: Mapping[str, Any], authority: Any

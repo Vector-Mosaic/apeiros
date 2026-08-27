@@ -2373,6 +2373,78 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             historical["result"]["items"][0]["readable_content"],
         )
 
+    def test_record_candidate_result_surfaces_exact_open_a1_state(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+
+        ordinary = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.direct-result-ordinary",
+                "proposal_kind": "lemma",
+                "exact_statement": (
+                    "The direct result fixture has one bounded local lemma."
+                ),
+                "scope_and_reach": "one bounded local lemma",
+                "standing": {
+                    "status": "open",
+                    "basis": "The local lemma remains to be tested.",
+                },
+                "non_inferences": ["Do not infer a complete RH result."],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(ordinary["status"], "completed", ordinary)
+        self.assertIsNone(ordinary["result"]["open_candidate_a1"])
+
+        purported_complete_input = {
+            "candidate_id": "candidate:candidate.direct-result-complete-rh",
+            "proposal_kind": "proof_architecture",
+            "exact_statement": (
+                "Every nontrivial zero of the Riemann zeta function lies on "
+                "the critical line."
+            ),
+            "mechanism": "A purported unconditional argument proves RH.",
+            "scope_and_reach": "complete proof of the Riemann Hypothesis",
+            "standing": {
+                "status": "open",
+                "basis": "The purported proof requires adversarial review.",
+            },
+            "non_inferences": [
+                "Do not infer that the purported proof has survived review."
+            ],
+        }
+        purported_complete = self._execute(
+            RECORD_CANDIDATE,
+            purported_complete_input,
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(
+            purported_complete["status"], "completed", purported_complete
+        )
+        self.assertEqual(
+            purported_complete["result"]["open_candidate_a1"],
+            {
+                "candidate_ref": {
+                    "kind": "candidate",
+                    "identity": "candidate.direct-result-complete-rh",
+                    "revision": 1,
+                },
+                "retrieval_handle": (
+                    "candidate:candidate.direct-result-complete-rh@1"
+                ),
+                "classification": "purported_complete_rh_proof_or_disproof",
+                "hold_lifecycle": "open",
+            },
+        )
+
+        replay = self._execute(
+            RECORD_CANDIDATE,
+            purported_complete_input,
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(replay, purported_complete)
+
     def test_purported_complete_rh_candidate_atomically_opens_a1(self) -> None:
         epoch_id = self._authorize()
         self._bind(epoch_id)
