@@ -1703,6 +1703,90 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 selected_readback_handles=("strategy:strategy.theta.1@99",)
             )
 
+    def test_reconstruct_selected_readback_reports_one_unavailable_artifact_locally(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        clean_bytes = b"Readable mathematical output.\n"
+        quarantined_bytes = b"Quarantined operational transcript.\n"
+        clean_source = Path(self.temporary.name) / "formal-result.txt"
+        quarantined_source = Path(self.temporary.name) / "app-server-events.jsonl"
+        clean_source.write_bytes(clean_bytes)
+        quarantined_source.write_bytes(quarantined_bytes)
+        record = prepare_raw_capture(
+            self.store,
+            cas=self.cas,
+            mission_id="mission.1",
+            executive_epoch_id=epoch_id,
+            capture_kind="output",
+            observation_id="observation.selected-readback-local-unavailability",
+            assignment_id="child-thread:selected-readback-local-unavailability",
+            provenance={"kind": "direct_interface_test_fixture"},
+            completion={"lifecycle": "completed"},
+            artifacts=(
+                RawCaptureArtifactFileInput(
+                    role="accepted_output",
+                    logical_name="output/formal-result.txt",
+                    source_path=clean_source.resolve(),
+                    sha256=hashlib.sha256(clean_bytes).hexdigest(),
+                    byte_length=len(clean_bytes),
+                    media_type="text/plain",
+                    encoding="utf-8",
+                ),
+                RawCaptureArtifactFileInput(
+                    role="evidence_only",
+                    logical_name="scratch/app-server-events.jsonl",
+                    source_path=quarantined_source.resolve(),
+                    sha256=hashlib.sha256(quarantined_bytes).hexdigest(),
+                    byte_length=len(quarantined_bytes),
+                    media_type="application/x-ndjson",
+                    encoding="utf-8",
+                    quarantine_reason="opaque_restricted",
+                ),
+            ),
+        )
+        commit_raw_capture(
+            self.store,
+            cas=self.cas,
+            record=record,
+            lease=self.store.reissue_writer_lease(attest_current_principal()),
+            actor="direct-mission-interface-test",
+        )
+        handles = (
+            f"capture-artifact:{record.capture_id}#0",
+            f"capture-artifact:{record.capture_id}#1",
+        )
+        before = dict(self.store.read_metadata())
+
+        selected = self.interface.reconstruct(
+            selected_readback_handles=handles
+        )["selected_readback"]
+
+        self.assertEqual(
+            [item["retrieval_handle"] for item in selected],
+            list(handles),
+        )
+        self.assertEqual(selected[0]["readback_kind"], "raw_capture_artifact")
+        self.assertEqual(selected[0]["content"]["content"], clean_bytes.decode())
+        unavailable = selected[1]
+        self.assertEqual(
+            unavailable["readback_kind"], "raw_capture_artifact_unavailable"
+        )
+        self.assertNotIn("content", unavailable)
+        self.assertEqual(unavailable["artifact_metadata"]["ordinal"], 1)
+        self.assertEqual(
+            unavailable["availability"],
+            {
+                "status": "unavailable",
+                "code": "mission_material_unavailable",
+                "disposition": "quarantined",
+                "failure_scope": "call",
+                "correction": "continue_other_material_and_report_exact_artifact",
+            },
+        )
+        self.assertEqual(before, dict(self.store.read_metadata()))
+
     def test_formal_request_selector_projects_resolves_and_rejects_stale_bet(
         self,
     ) -> None:

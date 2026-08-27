@@ -3664,23 +3664,12 @@ class MissionInterface:
                     "selected raw Capture artifact is absent from current Mission custody"
                 )
             _capture_row, artifact_row = inventory
-            artifact = read_raw_capture_artifact(
-                self._store,
-                cas=self._cas,
-                mission_id=self._mission_id,
-                capture_id=capture_id,
-                artifact_ordinal=artifact_ordinal,
-            )
             expected_descriptor = {
                 "ordinal": artifact_ordinal,
                 "role": str(artifact_row["role"]),
                 "logical_name": str(artifact_row["logical_name"]),
                 "blob_sha256": str(artifact_row["blob_sha256"]),
             }
-            if artifact.artifact.to_payload() != expected_descriptor:
-                raise WorkspaceIntegrityError(
-                    "selected recovery readback artifact descriptor drifted"
-                )
             capture = read_raw_capture(self._store, capture_id=capture_id)
             if capture.mission_id != self._mission_id:
                 raise WorkspaceIntegrityError(
@@ -3688,6 +3677,37 @@ class MissionInterface:
                 )
             capture_document = capture.to_payload()
             capture_document["created_at"] = capture.created_at
+            try:
+                artifact = read_raw_capture_artifact(
+                    self._store,
+                    cas=self._cas,
+                    mission_id=self._mission_id,
+                    capture_id=capture_id,
+                    artifact_ordinal=artifact_ordinal,
+                )
+            except RawCaptureArtifactUnavailableError as exc:
+                selected.append(
+                    {
+                        "retrieval_handle": handle,
+                        "readback_kind": "raw_capture_artifact_unavailable",
+                        "capture_document": capture_document,
+                        "artifact_metadata": expected_descriptor,
+                        "availability": {
+                            "status": "unavailable",
+                            "code": "mission_material_unavailable",
+                            "disposition": exc.disposition,
+                            "failure_scope": "call",
+                            "correction": (
+                                "continue_other_material_and_report_exact_artifact"
+                            ),
+                        },
+                    }
+                )
+                continue
+            if artifact.artifact.to_payload() != expected_descriptor:
+                raise WorkspaceIntegrityError(
+                    "selected recovery readback artifact descriptor drifted"
+                )
             selected.append(
                 {
                     "retrieval_handle": handle,
