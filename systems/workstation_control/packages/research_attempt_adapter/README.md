@@ -148,7 +148,8 @@ misrepresented as public-secretless containment.
 
 [Private operational or separate-project material omitted.]
 
-- `shell_environment_policy.inherit="none"`;
+- `shell_environment_policy.inherit="none"` plus the fixed, secretless
+  `/usr/bin:/bin` executable-search path;
 - a permission profile that reads source/staged input, writes only private
   scratch/output, and denies the protected root;
 - live web search for verified PUBLIC execution;

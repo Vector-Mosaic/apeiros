@@ -27,7 +27,7 @@ from .context_revision import (
     read_context_revision,
 )
 from .evidence_store import EvidenceCAS
-from .formal_session import discover_formal_requests
+from .formal_session import discover_formal_requests, read_formal_session_revision
 from .mission_executive import (
     DirectExecutiveEpochAuthority,
     OwnerRevisionRef,
@@ -146,6 +146,13 @@ _RECOVERY_OWNER_SUMMARY_FIELDS = {
         "purpose",
         "question",
     ),
+    "session": (
+        "lifecycle",
+        "strategy_ref",
+        "selected_bet_sha256",
+        "context_ref",
+        "terminal_binding",
+    ),
     "evidence": (
         "exact_scope",
         "rigor",
@@ -160,6 +167,7 @@ _RECOVERY_TYPED_OWNER_KINDS = {
     "branch": IdentityKind.BRANCH,
     "candidate": IdentityKind.CANDIDATE,
     "context": IdentityKind.CONTEXT,
+    "session": IdentityKind.SESSION,
 }
 
 
@@ -3105,6 +3113,30 @@ class MissionInterface:
                     if isinstance(author, Mapping)
                     else None
                 )
+            if kind == "session" and isinstance(mission_id, str) and mission_id:
+                try:
+                    session = read_formal_session_revision(
+                        self._store,
+                        mission_id=mission_id,
+                        session_id=identity,
+                        revision=revision,
+                    )
+                except (StaleCommandError, TypeError, ValueError) as exc:
+                    raise WorkspaceIntegrityError(
+                        "direct recovery Session revision is not one canonical "
+                        "formal Session"
+                    ) from exc
+                canonical_document = deep_thaw(session.record.document)
+                if (
+                    session.revision != revision
+                    or session.record.payload_sha256 != payload_sha256
+                    or canonical_json_bytes(canonical_document)
+                    != canonical_json_bytes(document)
+                ):
+                    raise WorkspaceIntegrityError(
+                        "direct recovery formal Session differs from its canonical readback"
+                    )
+                document = canonical_document
 
         if not isinstance(mission_id, str) or not mission_id:
             raise WorkspaceIntegrityError(

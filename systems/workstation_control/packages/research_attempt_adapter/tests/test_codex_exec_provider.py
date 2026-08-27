@@ -174,7 +174,7 @@ class CodexExecProviderTests(unittest.TestCase):
             "model_catalog_path": self.model_catalog,
             "executable": sys.executable,
             "environment": {
-                "PATH": os.environ.get("PATH", ""),
+                "PATH": "/usr/bin:/bin",
                 "CODEX_HOME": str(self.codex_home),
                 "OPENAI_API_KEY": "must-not-be-inherited",
             },
@@ -301,6 +301,9 @@ class CodexExecProviderTests(unittest.TestCase):
             argv,
         )
         self.assertIn('shell_environment_policy.inherit="none"', joined)
+        self.assertIn(
+            'shell_environment_policy.set.PATH="/usr/bin:/bin"', joined
+        )
         self.assertIn('web_search="live"', joined)
         self.assertIn("features.skill_mcp_dependency_install=false", joined)
         self.assertIn("features.plugins=false", joined)
@@ -323,6 +326,21 @@ class CodexExecProviderTests(unittest.TestCase):
             "shutdown_timeout",
         ):
             self.assertNotIn(forbidden, joined)
+
+    def test_formal_worker_receives_only_fixed_path_and_protected_codex_home(
+        self,
+    ) -> None:
+        observation = self._provider().launch(self.launch_request)
+
+        self.assertEqual(observation.state, ProviderState.RUNNING)
+        self.assertEqual(len(self.launch_calls), 1)
+        self.assertEqual(
+            self.launch_calls[0]["env"],
+            {
+                "PATH": "/usr/bin:/bin",
+                "CODEX_HOME": str(self.codex_home),
+            },
+        )
 
     def test_model_catalog_constructor_rejects_non_absolute_or_unsafe_files(
         self,

@@ -36,7 +36,12 @@ from research_attempt_adapter import (  # noqa: E402
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.candidate_revision import prepare_candidate_revision  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
-from research_core.formal_session import _current_formal_request  # noqa: E402
+from research_core.formal_session import (  # noqa: E402
+    _current_formal_request,
+    commit_formal_session_creation,
+    prepare_formal_session_creation,
+    read_formal_session_revision,
+)
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_attempt_runtime import (  # noqa: E402
     FormalAttemptRuntimeFacts,
@@ -236,6 +241,62 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(current["entry"]["goal_thread_id"], self.goal_thread_id)
         self.assertEqual(
             current["entry"]["workspace_root"], str(self.goal_workspace.resolve())
+        )
+
+    def _assert_recovered_formal_session(
+        self,
+        *,
+        session_id: str,
+        expected_lifecycle: str,
+        expected_revision: int,
+    ) -> None:
+        persisted = read_formal_session_revision(
+            self.store,
+            mission_id="mission.1",
+            session_id=session_id,
+        )
+        self.assertEqual(persisted.revision, expected_revision)
+        self.assertEqual(persisted.record.document["lifecycle"], expected_lifecycle)
+        reconstruction = self.interface.reconstruct()
+        session_deltas = [
+            item
+            for item in reconstruction["recovery_opening"]["owner_deltas"]
+            if item["current_reference"]["kind"] == "session"
+        ]
+        self.assertEqual(len(session_deltas), 1)
+        delta = session_deltas[0]
+        self.assertEqual(delta["current_reference"], persisted.to_reference())
+        self.assertEqual(delta["relation"], "no_prior_cut")
+        self.assertEqual(
+            delta["retrieval_handle"],
+            f"session:{session_id}@{expected_revision}",
+        )
+        self.assertEqual(delta["summary"]["lifecycle"], expected_lifecycle)
+        self.assertEqual(
+            delta["summary"]["strategy_ref"],
+            persisted.record.document["strategy_ref"],
+        )
+        self.assertEqual(
+            delta["summary"]["selected_bet_sha256"],
+            persisted.record.document["selected_bet_sha256"],
+        )
+        self.assertEqual(
+            delta["summary"]["context_ref"],
+            persisted.record.document["context_ref"],
+        )
+        self.assertEqual(
+            delta["summary"]["terminal_binding"],
+            persisted.record.document["terminal_binding"],
+        )
+        selected = self.interface.reconstruct(
+            selected_readback_handles=[delta["retrieval_handle"]]
+        )["selected_readback"]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["readback_kind"], "current_owner_document")
+        self.assertEqual(selected[0]["current_reference"], persisted.to_reference())
+        self.assertEqual(
+            canonical_json_bytes(selected[0]["document"]),
+            canonical_json_bytes(persisted.record.document),
         )
 
     def _assert_checkpoint_rejected(self, epoch_id: str) -> None:
@@ -1749,6 +1810,79 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             )
         )
 
+    def test_open_formal_session_reconstructs_through_canonical_readback(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:context.open-formal-session-recovery",
+                "subject": "One exact construction awaiting formal verification.",
+                "question": "Can the retained construction enter formal execution?",
+                "material": [
+                    {
+                        "id": "mission:mission.1",
+                        "why": "The Mission owns the exact verification scope.",
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(context["status"], "completed", context)
+        strategy = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "The retained construction is ready for formal verification."
+                ),
+                "selected_bets": [
+                    {
+                        "bet": "Execute the retained formal verification.",
+                        "discriminator": "The construction succeeds or fails exactly.",
+                        "formal_request": {
+                            "purpose": "targeted_verification",
+                            "context": {"id": str(context["result"]["record_id"])},
+                        },
+                    }
+                ],
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider after the formal result is retained."}
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(strategy["status"], "completed", strategy)
+        selector = str(strategy["result"]["formal_requests"][0]["selected_bet_sha256"])
+        authority = self.interface._direct_epoch_authority(epoch_id)
+        self.assertIsNotNone(authority)
+        assert authority is not None
+        formal_request = _current_formal_request(
+            self.store,
+            authority=authority,
+            selected_bet_sha256=selector,
+        )[2]
+        prepared = prepare_formal_session_creation(
+            self.store,
+            authority=authority,
+            formal_request=formal_request,
+        )
+        commit_formal_session_creation(
+            self.store,
+            authority=authority,
+            prepared=prepared,
+            lease=self.store.reissue_writer_lease(attest_current_principal()),
+            actor="test.open-formal-session-recovery",
+        )
+
+        self._assert_recovered_formal_session(
+            session_id=str(prepared.record.document["session_id"]),
+            expected_lifecycle="open",
+            expected_revision=1,
+        )
+
     def test_record_strategy_selector_drives_terminal_attempt_then_stales(
         self,
     ) -> None:
@@ -1895,6 +2029,11 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertIsNotNone(completed.raw_capture)
         self.assertEqual(backend.launch_calls, 1)
         self.assertEqual(len(adapter.journal.list_attempts()), 1)
+        self._assert_recovered_formal_session(
+            session_id=completed.attempt_result.session_id,
+            expected_lifecycle="terminal",
+            expected_revision=2,
+        )
 
         second = self._execute(
             RECORD_STRATEGY,

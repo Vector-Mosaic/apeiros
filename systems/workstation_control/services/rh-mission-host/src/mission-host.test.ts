@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import { GoalEpochCancelledError } from '../../../packages/codex-thread-core/dist/index.js'
 
@@ -10,6 +12,7 @@ import type { MissionHostConfig } from './config.js'
 import {
   MissionBridgeCancelledError,
   MissionBridgeError,
+  PythonMissionBridge,
   type BindExecutiveEpochInput,
   type DirectFailedExecutiveEpochInput,
   type ExecutiveEpochBinding,
@@ -35,6 +38,130 @@ import type {
   MissionNotificationSink,
 } from './agent-communications.js'
 
+const SOURCE_REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../../../..',
+)
+
+function resolvePythonExecutable(): string {
+  const completed = spawnSync(
+    'python',
+    ['-c', 'import sys; print(sys.executable)'],
+    { cwd: SOURCE_REPO_ROOT, encoding: 'utf8', windowsHide: true },
+  )
+  assert.equal(completed.status, 0, completed.stderr)
+  const executable = completed.stdout.trim()
+  assert.equal(path.isAbsolute(executable), true)
+  return executable
+}
+
+function initializeRealMissionWorkspace(
+  pythonPath: string,
+  workspaceRoot: string,
+  projectId: string,
+  missionId: string,
+  releaseSha: string,
+): void {
+  const code = [
+    'import sys',
+    'from pathlib import Path',
+    'repo=Path(sys.argv[1])',
+    'workspace=Path(sys.argv[2])',
+    'project_id=sys.argv[3]',
+    'mission_id=sys.argv[4]',
+    'release_sha=sys.argv[5]',
+    "research_root=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
+    "test_root=research_root/'tests'",
+    "wc_packages=repo/'systems'/'workstation_control'/'packages'",
+    'sys.path[:0]=[str(research_root),str(test_root),str(wc_packages)]',
+    'from research_core.canonical_snapshot import load_canonical_snapshot',
+    'from research_core.mission_interface import MissionInterface',
+    'from test_mission_interface_direct import _direct_genesis_fixture',
+    'loaded=load_canonical_snapshot(repo, source_commit=release_sha)',
+    'assert loaded.ok and loaded.value is not None, loaded.failure',
+    'MissionInterface.initialize_from_owner(',
+    ' workspace, project_id=project_id, mission_id=mission_id,',
+    ' canonical_snapshot=loaded.value,',
+    ' genesis_seed=_direct_genesis_fixture(project_id=project_id, mission_id=mission_id),',
+    " owner_command_id='mission-host-cross-language.bootstrap',",
+    ')',
+  ].join('\n')
+  const completed = spawnSync(
+    pythonPath,
+    ['-c', code, SOURCE_REPO_ROOT, workspaceRoot, projectId, missionId, releaseSha],
+    {
+      cwd: SOURCE_REPO_ROOT,
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+    },
+  )
+  assert.equal(completed.status, 0, completed.stderr)
+}
+
+function writeDeterministicFormalMissionBridge(scriptPath: string): void {
+  const sourceRoot = JSON.stringify(SOURCE_REPO_ROOT)
+  const source = [
+    'from __future__ import annotations',
+    'import os',
+    'import runpy',
+    'import sys',
+    'from pathlib import Path',
+    `repo = Path(${sourceRoot})`,
+    "research_root = repo / 'systems' / 'mathematical_research' / 'packages' / 'research_core'",
+    "test_root = research_root / 'tests'",
+    "wc_packages = repo / 'systems' / 'workstation_control' / 'packages'",
+    'sys.path[:0] = [str(research_root), str(test_root), str(wc_packages)]',
+    "assert os.environ.get('PATH') == '/usr/bin:/bin'",
+    "assert 'CODEX_HOME' not in os.environ",
+    "assert 'HOME' not in os.environ",
+    'import research_core.mission_attempt_runtime as runtime_module',
+    'from research_attempt_adapter import (',
+    '    AttemptJournal, FakeAttemptProvider, FakeProviderBackend, FakeSourceVerifier,',
+    '    OutputArtifact, ProviderObservation, ProviderState, ResearchAttemptAdapter, sha256_file,',
+    ')',
+    '',
+    'def build_deterministic_adapter(*, cas, runtime):',
+    '    runtime.state_root.mkdir(parents=True, exist_ok=True, mode=0o700)',
+    "    context_root = runtime.state_root / 'context-packages'",
+    '    context_root.mkdir(mode=0o700, exist_ok=True)',
+    '    backend = FakeProviderBackend()',
+    "    provider = FakeAttemptProvider(backend, provider_id='codex_exec')",
+    '    def succeed(request):',
+    "        output = Path(request.execution_spec.output_directory) / 'formal-result.txt'",
+    "        output.write_text('Deterministic formal fixture result.\\n', encoding='utf-8')",
+    '        backend.observations[request.attempt_id] = ProviderObservation(',
+    "            provider_id='codex_exec', provider_ref=f'fake:{request.attempt_id}',",
+    "            state=ProviderState.SUCCEEDED, detail_code='fake_succeeded', exit_code=0,",
+    '            artifacts=(OutputArtifact(',
+    "                name='formal-result.txt', path=str(output), sha256=sha256_file(output),",
+    "                size_bytes=output.stat().st_size, media_type='text/plain', encoding='utf-8',",
+    '            ),),',
+    '        )',
+    '    backend.on_launch = succeed',
+    '    source_roots = (context_root,)',
+    '    if cas.cas_root.exists():',
+    '        source_roots += (cas.cas_root,)',
+    '    return ResearchAttemptAdapter(',
+    "        journal=AttemptJournal(runtime.state_root / 'attempt-journal.sqlite3'),",
+    '        providers={provider.provider_id: provider},',
+    '        source_verifier=FakeSourceVerifier(),',
+    "        input_stage_store_root=runtime.state_root / 'input-stages',",
+    "        scratch_store_root=runtime.state_root / 'scratch',",
+    "        provider_output_root=runtime.state_root / 'provider-output',",
+    "        artifact_store_root=runtime.state_root / 'sealed-output',",
+    '        protected_root=runtime.codex_home,',
+    '        source_attachment_roots=source_roots,',
+    '        outer_containment=runtime.outer_containment,',
+    '    )',
+    '',
+    'runtime_module.build_formal_attempt_adapter = build_deterministic_adapter',
+    "runpy.run_path(str(repo / 'scripts' / 'tools' / 'rh_mission.py'), run_name='__main__')",
+    '',
+  ].join('\n')
+  fs.writeFileSync(scriptPath, source, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+}
+
 type EpochScenario =
   | Readonly<{
       kind: 'checkpoint'
@@ -59,6 +186,7 @@ type EpochScenario =
   | Readonly<{ kind: 'core_cancel_dynamic' }>
   | Readonly<{ kind: 'core_cancel_material' }>
   | Readonly<{ kind: 'formal_attempt' }>
+  | Readonly<{ kind: 'real_formal_lifecycle' }>
   | Readonly<{ kind: 'corrective_error' }>
   | Readonly<{ kind: 'pre_identity_start_failure'; stopFailure?: string }>
   | Readonly<{ kind: 'resume_contract_failure' }>
@@ -856,7 +984,10 @@ class ScriptedBoundary {
   private request: Record<string, unknown> | null = null
   private acted = false
   private readonly operationController = new AbortController()
+  actFailure: string | null = null
   largeReadResult: JsonObject | null = null
+  realFormalFailure: string | null = null
+  realFormalReconciliation: JsonObject | null = null
   tamperFailureText: string | null = null
   readonly checkpointTerminalHandoffs: Array<string | null> = []
   readonly stopCalls: Array<{ threadId: string; reason: string }> = []
@@ -1201,6 +1332,87 @@ class ScriptedBoundary {
       assert.equal(factual.session_id, 'session.formal.test')
       assert.equal(factual.attempt_id, 'attempt.formal.test')
       await this.recordContinuation('closeout', 'strategy')
+      await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
+      )
+      return
+    }
+    if (this.scenario.kind === 'real_formal_lifecycle') {
+      const contextCall = await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'record_context',
+            input: {
+              context_id: 'context:host-cross-language-formal',
+              subject: 'One deterministic construction for the integrated Host formal lifecycle.',
+              question: 'Does the deterministic formal fixture complete through the owner boundary?',
+              material: [
+                {
+                  id: 'mission:mission.example.rh.fixture6',
+                  why: 'The Mission owns the exact integrated lifecycle scope.',
+                },
+              ],
+            },
+          },
+          'real-formal-context',
+        ),
+      )
+      const contextPayload = JSON.parse(contextCall.contentItems[0].text) as JsonObject
+      assert.equal(contextPayload.status, 'completed')
+      const contextId = String((contextPayload.result as JsonObject).record_id)
+      const strategyCall = await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'record_strategy',
+            input: {
+              mission_continuation: 'continue',
+              integrated_comparison: 'The deterministic formal request is the exact next discriminator.',
+              selected_bets: [
+                {
+                  bet: 'Execute the deterministic integrated formal verification.',
+                  discriminator: 'The real Python owner returns one terminal factual reconciliation.',
+                  formal_request: {
+                    purpose: 'targeted_verification',
+                    context: { id: contextId },
+                  },
+                },
+              ],
+              reconsideration_conditions: [
+                { condition: 'Reconsider after the formal reconciliation is retained.' },
+              ],
+            },
+          },
+          'real-formal-strategy',
+        ),
+      )
+      const strategyPayload = JSON.parse(strategyCall.contentItems[0].text) as JsonObject
+      assert.equal(strategyPayload.status, 'completed')
+      const formalRequests = (strategyPayload.result as JsonObject).formal_requests as JsonObject[]
+      assert.equal(formalRequests.length, 1)
+      const selectedBetSha256 = String(formalRequests[0]?.selected_bet_sha256)
+      assert.match(selectedBetSha256, /^[0-9a-f]{64}$/)
+      const formalCall = await this.callbacks.onDynamicToolCall(
+        this.toolCall(
+          'rh_formal_attempt',
+          { selected_bet_sha256: selectedBetSha256, correction_basis: null },
+          'real-formal-attempt',
+        ),
+        { signal: this.operationController.signal },
+      )
+      if (!formalCall.success) {
+        this.realFormalFailure = formalCall.contentItems.map(({ text }) => text).join('\n')
+        throw new Error(`real formal lifecycle call failed: ${this.realFormalFailure}`)
+      }
+      this.realFormalReconciliation = JSON.parse(formalCall.contentItems[0].text) as JsonObject
+      assert.equal(this.realFormalReconciliation.schema, 'mr.formal_attempt_reconciliation.v1')
+      assert.equal(this.realFormalReconciliation.attempt_state, 'succeeded')
+      assert.equal(this.realFormalReconciliation.provider_effect_certainty, 'known')
+      assert.equal(this.realFormalReconciliation.session_is_terminal, true)
+      assert.equal(this.realFormalReconciliation.result_bound_to_session, true)
+      assert.equal(isRecordForTest(this.realFormalReconciliation.raw_capture), true)
+      await this.recordContinuation('continue', 'real-formal-continuation')
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
       )
@@ -1591,7 +1803,12 @@ class ScriptedBoundary {
   }
 
   async readGoalEpochState(): Promise<any> {
-    await this.act()
+    try {
+      await this.act()
+    } catch (error) {
+      this.actFailure = error instanceof Error ? error.message : String(error)
+      throw error
+    }
     return this.state(this.observedGoalStatus())
   }
 
@@ -2026,6 +2243,16 @@ class FailingNotificationSink implements MissionNotificationSink {
 
 async function cleanup(harness: Harness): Promise<void> {
   await fs.promises.rm(harness.root, { recursive: true, force: true })
+}
+
+async function makeFixtureTreeWritable(root: string): Promise<void> {
+  const details = await fs.promises.lstat(root)
+  if (details.isDirectory() && !details.isSymbolicLink()) {
+    for (const entry of await fs.promises.readdir(root)) {
+      await makeFixtureTreeWritable(path.join(root, entry))
+    }
+  }
+  await fs.promises.chmod(root, 0o700)
 }
 
 test('productive epoch uses adaptive functional pods and preserves useful worker material', async () => {
@@ -2485,6 +2712,114 @@ test('formal execution is one explicit operational tool outside the nine semanti
       /never calculate or invent it/,
     )
   } finally {
+    await cleanup(harness)
+  }
+})
+
+test('real TypeScript Host completes Python formal reconciliation before checkpoint continuation', async () => {
+  const harness = await createHarness([
+    { kind: 'real_formal_lifecycle' },
+    { kind: 'semantic_stop' },
+  ])
+  try {
+    const pythonPath = resolvePythonExecutable()
+    const modelCatalogRelative = path.join(
+      'systems',
+      'workstation_control',
+      'services',
+      'rh-mission-host',
+      'assets',
+      'codex-model-catalog.0.149.1.json',
+    )
+    const modelCatalogPath = path.join(harness.config.repoRoot, modelCatalogRelative)
+    await fs.promises.mkdir(path.dirname(modelCatalogPath), { recursive: true })
+    await fs.promises.copyFile(path.join(SOURCE_REPO_ROOT, modelCatalogRelative), modelCatalogPath)
+    await fs.promises.writeFile(
+      path.join(harness.config.repoRoot, '.vector-mosaic-rh-mission-release.json'),
+      JSON.stringify({
+        schema_version: 'wc.rh_mission_host_release.v1',
+        release_sha: harness.config.releaseSha,
+        bundle_sha256: '7'.repeat(64),
+        bundle_size: 4096,
+        node_version: process.version,
+        pnpm_version: '10.16.1',
+        codex_version: 'codex-cli 0.149.1',
+        service_package: '@workstation-control/rh-mission-host',
+      }),
+    )
+    const missionScriptPath = path.join(harness.root, 'deterministic-rh-mission-bridge.py')
+    writeDeterministicFormalMissionBridge(missionScriptPath)
+    await fs.promises.rmdir(harness.config.missionWorkspaceRoot)
+    initializeRealMissionWorkspace(
+      pythonPath,
+      harness.config.missionWorkspaceRoot,
+      harness.config.projectId,
+      harness.config.missionId,
+      harness.config.releaseSha,
+    )
+    const config: MissionHostConfig = {
+      ...harness.config,
+      pythonPath,
+      codexCliPath: process.execPath,
+      missionScriptPath,
+      modelCatalogPath,
+    }
+    const bridge = new PythonMissionBridge(config)
+    const host = new MissionHost(
+      config,
+      () => bridge,
+      harness.boundaryFactory,
+      harness.store,
+      async () => {},
+      harness.allocateWorkspace,
+    )
+
+    const result = await host.run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    const formalBoundary = harness.boundaryFactory.boundaries[0]
+    assert.ok(
+      formalBoundary?.realFormalReconciliation,
+      formalBoundary?.realFormalFailure ?? formalBoundary?.actFailure ?? undefined,
+    )
+    assert.deepEqual(formalBoundary.checkpointTerminalHandoffs, ['owner_checkpoint'])
+    assert.deepEqual(formalBoundary.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    assert.deepEqual(harness.boundaryFactory.boundaries[1]?.checkpointTerminalHandoffs, [
+      'owner_checkpoint',
+    ])
+    assert.equal(
+      fs.existsSync(path.join(config.runtimeDir, 'formal-attempt', 'attempt-journal.sqlite3')),
+      true,
+    )
+    const reconstruction = await bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as JsonObject).state, 'checkpointed')
+    const ownerDeltas = (reconstruction.recovery_opening as JsonObject).owner_deltas as JsonObject[]
+    const strategyDelta = ownerDeltas.find(
+      (item) => (item.current_reference as JsonObject).kind === 'strategy',
+    )
+    assert.equal((strategyDelta?.summary as JsonObject).mission_continuation, 'closeout')
+    const sessionDeltas = ownerDeltas.filter(
+      (item) => (item.current_reference as JsonObject).kind === 'session',
+    )
+    assert.equal(sessionDeltas.length, 1)
+    const sessionDelta = sessionDeltas[0] as JsonObject
+    assert.equal(sessionDelta.relation, 'unchanged')
+    const sessionReference = sessionDelta.current_reference as JsonObject
+    assert.equal(sessionReference.kind, 'session')
+    assert.match(String(sessionReference.identity), /^session\.formal\./)
+    const sessionSummary = sessionDelta.summary as JsonObject
+    assert.equal(sessionSummary.lifecycle, 'terminal')
+    const terminalBinding = sessionSummary.terminal_binding as JsonObject
+    assert.equal(isRecordForTest(terminalBinding.attempt_result_ref), true)
+    assert.equal(isRecordForTest(terminalBinding.raw_capture_ref), true)
+  } finally {
+    if (process.platform === 'win32') {
+      await makeFixtureTreeWritable(harness.root)
+    }
     await cleanup(harness)
   }
 })

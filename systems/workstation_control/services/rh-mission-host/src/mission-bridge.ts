@@ -9,6 +9,7 @@ const BRIDGE_REQUEST_SCHEMA_VERSION = 'mathematical_research.mission_host_bridge
 const TOOL_RESULT_SCHEMA_VERSION = 'tool_result.v1'
 const TOOL_ID = 'tool.mathematical_research.rh_mission'
 const BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS = 32 * 1024
+const MISSION_BRIDGE_PATH = '/usr/bin:/bin'
 
 export type JsonObject = Record<string, unknown>
 
@@ -337,7 +338,11 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       const result = await this.run(this.config.pythonPath, args, {
         cwd: this.config.repoRoot,
         encoding: 'utf8',
-        env: { PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+        env: {
+          PATH: MISSION_BRIDGE_PATH,
+          PYTHONUTF8: '1',
+          PYTHONDONTWRITEBYTECODE: '1',
+        },
         shell: false,
         windowsHide: true,
         signal,

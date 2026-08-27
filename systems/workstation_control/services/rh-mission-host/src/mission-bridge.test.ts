@@ -141,7 +141,13 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     assert.equal(executable, pythonPath)
     assert.equal(options.shell, false)
     assert.equal(options.cwd, repoRoot)
-    assert.deepEqual(options.env, { PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' })
+    assert.deepEqual(options.env, {
+      PATH: '/usr/bin:/bin',
+      PYTHONUTF8: '1',
+      PYTHONDONTWRITEBYTECODE: '1',
+    })
+    assert.equal('CODEX_HOME' in options.env, false)
+    assert.equal('HOME' in options.env, false)
     assert.equal('timeout' in options, false)
     assert.equal('maxBuffer' in options, false)
     assert.deepEqual(args.slice(0, 2), [missionScriptPath, 'host-bridge'])
