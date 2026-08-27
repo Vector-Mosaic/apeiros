@@ -191,7 +191,7 @@ class FormalAttemptRuntimeFacts:
         object.__setattr__(self, "polling_cadence_seconds", float(cadence))
         _require_ordinary_directory(self.release_root, "immutable release root")
         _require_ordinary_directory(self.codex_home, "protected Codex home")
-        if self.codex_executable.is_symlink() or not self.codex_executable.is_file():
+        if not self.codex_executable.is_file():
             raise ValueError("codex_executable must be one exact existing file")
         roots = (self.release_root, self.state_root, self.codex_home)
         if any(

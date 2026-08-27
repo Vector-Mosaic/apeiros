@@ -474,6 +474,43 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             polling_cadence_seconds=0.125,
         )
 
+    def test_runtime_accepts_host_selected_executable_symlink(self) -> None:
+        facts = self._controller_runtime()
+        executable_link = self.root / "codex"
+        try:
+            executable_link.symlink_to(Path(sys.executable).resolve())
+        except OSError as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+
+        linked_facts = replace(facts, codex_executable=executable_link)
+
+        self.assertEqual(linked_facts.codex_executable, executable_link)
+
+    def test_runtime_rejects_invalid_executable_paths(self) -> None:
+        facts = self._controller_runtime()
+        directory = self.root / "codex-directory"
+        directory.mkdir()
+        for label, executable in (
+            ("missing", self.root / "missing-codex"),
+            ("directory", directory),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(ValueError, "one exact existing file"):
+                    replace(facts, codex_executable=executable)
+
+        with self.assertRaisesRegex(ValueError, "Host-selected absolute path"):
+            replace(facts, codex_executable=Path("relative-codex"))
+
+    def test_runtime_rejects_broken_executable_symlink(self) -> None:
+        facts = self._controller_runtime()
+        broken_link = self.root / "broken-codex"
+        try:
+            broken_link.symlink_to(self.root / "absent-codex-target")
+        except OSError as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+        with self.assertRaisesRegex(ValueError, "one exact existing file"):
+            replace(facts, codex_executable=broken_link)
+
     def test_build_adapter_binds_fixed_pinned_catalog_inside_release(self) -> None:
         facts = self._controller_runtime()
         workspace_root = self.root / "catalog-test-workspace"
