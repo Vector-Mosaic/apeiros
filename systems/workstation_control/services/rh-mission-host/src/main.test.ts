@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import test from 'node:test'
+
+import { serializeErrorForLog } from './main.js'
+import { MissionBridgeError } from './mission-bridge.js'
+
+test('Mission Host error logs remove raw bridge and owner content while retaining safe diagnostics', () => {
+  const stderrTail = 'SECRET_TOKEN proof: hidden_zero_claim'
+  const responseError = 'SECRET_RESPONSE rejected proof body'
+  const error = new MissionBridgeError(
+    'SECRET_EXCEPTION arbitrary bridge message',
+    23,
+    [
+      {
+        code: 'workspace_error',
+        message: 'SECRET_OWNER_BODY unsupported owner kind',
+        proof: 'hidden mathematical content',
+      },
+      {
+        code: 'unsafe code containing SECRET_CODE_BODY',
+        message: 'another secret owner body',
+      },
+    ],
+    'SIGTERM',
+    {
+      exitCode: 23,
+      terminationSignal: 'SIGTERM',
+      stderrTail,
+      stderrTruncated: true,
+      responseError,
+    },
+  )
+
+  const serialized = serializeErrorForLog(error)
+  const output = JSON.stringify(serialized)
+
+  assert.doesNotMatch(
+    output,
+    /SECRET_TOKEN|hidden_zero_claim|SECRET_RESPONSE|SECRET_EXCEPTION|SECRET_OWNER_BODY|hidden mathematical content|SECRET_CODE_BODY|another secret owner body/,
+  )
+  assert.equal(serialized.type, 'MissionBridgeError')
+  assert.equal(serialized.owner_error_count, 2)
+  assert.deepEqual(serialized.owner_error_codes, ['workspace_error'])
+  assert.deepEqual(serialized.process_diagnostic, {
+    exit_code: 23,
+    termination_signal: 'SIGTERM',
+    stderr_tail_present: true,
+    stderr_tail_character_count: Array.from(stderrTail).length,
+    stderr_tail_byte_count: Buffer.byteLength(stderrTail, 'utf8'),
+    stderr_tail_sha256: createHash('sha256').update(stderrTail, 'utf8').digest('hex'),
+    stderr_truncated: true,
+    response_error_present: true,
+  })
+})
+
+test('Mission Host error logs do not trust arbitrary exception names or aggregate messages', () => {
+  const arbitrary = new Error('SECRET_GENERIC_MESSAGE proof body')
+  arbitrary.name = 'SECRET_CONTROLLED_CLASS'
+  const aggregate = new AggregateError(
+    [arbitrary, 'SECRET_NON_ERROR_VALUE'],
+    'SECRET_AGGREGATE_MESSAGE',
+  )
+
+  const serialized = serializeErrorForLog(aggregate)
+  const output = JSON.stringify(serialized)
+
+  assert.doesNotMatch(
+    output,
+    /SECRET_GENERIC_MESSAGE|SECRET_CONTROLLED_CLASS|SECRET_NON_ERROR_VALUE|SECRET_AGGREGATE_MESSAGE/,
+  )
+  assert.deepEqual(serialized, {
+    type: 'AggregateError',
+    cause_count: 2,
+    causes: [{ type: 'Error' }, { type: 'UnknownError' }],
+  })
+})

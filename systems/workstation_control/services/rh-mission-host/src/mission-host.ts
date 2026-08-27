@@ -1540,7 +1540,7 @@ export class MissionHost {
         subsystem: 'agent_communications',
         event: 'notification_outbox_admission_failed',
         notification_reason: notification.reason,
-        error_type: error instanceof Error ? error.name : 'Error',
+        error_type: error instanceof Error ? 'Error' : 'UnknownError',
       })}\n`)
     }
   }
@@ -1559,7 +1559,7 @@ export class MissionHost {
         subsystem: 'agent_communications',
         event: 'notification_projection_failed',
         projection,
-        error_type: error instanceof Error ? error.name : 'Error',
+        error_type: error instanceof Error ? 'Error' : 'UnknownError',
       })}\n`)
     }
   }

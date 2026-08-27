@@ -1,3 +1,8 @@
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import { fileURLToPath } from 'node:url'
+
 import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist/index.js'
 
 import {
@@ -16,31 +21,79 @@ import {
   readAgentCommunicationsNotificationConfig,
 } from './agent-communications.js'
 
-function safeError(error: unknown): Record<string, unknown> {
+const SAFE_TERMINATION_SIGNALS = new Set<string>(Object.keys(os.constants.signals))
+
+function safeTerminationSignal(value: unknown): string | null {
+  return typeof value === 'string' && SAFE_TERMINATION_SIGNALS.has(value) ? value : null
+}
+
+function safeOwnerErrorCodes(ownerErrors: readonly unknown[]): string[] {
+  const codes = new Set<string>()
+  for (const item of ownerErrors) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      continue
+    }
+    const code = (item as Record<string, unknown>).code
+    if (typeof code === 'string' && /^[a-z][a-z0-9_]{0,95}$/.test(code)) {
+      codes.add(code)
+    }
+  }
+  return [...codes]
+}
+
+function stderrTailLogFields(value: string): Record<string, unknown> {
+  const byteCount = Buffer.byteLength(value, 'utf8')
+  return {
+    stderr_tail_present: byteCount > 0,
+    stderr_tail_character_count: Array.from(value).length,
+    stderr_tail_byte_count: byteCount,
+    stderr_tail_sha256:
+      byteCount === 0
+        ? null
+        : createHash('sha256').update(value, 'utf8').digest('hex'),
+  }
+}
+
+export function serializeErrorForLog(error: unknown): Record<string, unknown> {
   if (error instanceof AggregateError) {
     return {
-      type: error.name,
-      message: error.message,
-      causes: error.errors.map((item) => safeError(item)),
+      type: 'AggregateError',
+      cause_count: error.errors.length,
+      causes: error.errors.map((item) => serializeErrorForLog(item)),
     }
   }
   if (error instanceof MissionBridgeError) {
+    const ownerErrorCodes = safeOwnerErrorCodes(error.ownerErrors)
     return {
-      type: error.name,
-      message: error.message,
+      type: 'MissionBridgeError',
       process_diagnostic: {
-        exit_code: error.processDiagnostic.exitCode,
-        termination_signal: error.processDiagnostic.terminationSignal,
-        stderr_tail: error.processDiagnostic.stderrTail || null,
+        exit_code: Number.isSafeInteger(error.processDiagnostic.exitCode)
+          ? error.processDiagnostic.exitCode
+          : null,
+        termination_signal: safeTerminationSignal(error.processDiagnostic.terminationSignal),
+        ...stderrTailLogFields(error.processDiagnostic.stderrTail),
         stderr_truncated: error.processDiagnostic.stderrTruncated,
-        response_error: error.processDiagnostic.responseError,
+        response_error_present:
+          typeof error.processDiagnostic.responseError === 'string' &&
+          error.processDiagnostic.responseError.length > 0,
       },
-      owner_errors: error.ownerErrors,
+      owner_error_count: error.ownerErrors.length,
+      owner_error_codes: ownerErrorCodes,
     }
   }
   return {
-    type: error instanceof Error ? error.name : 'Error',
-    message: error instanceof Error ? error.message : String(error),
+    type: error instanceof Error ? 'Error' : 'UnknownError',
+  }
+}
+
+function isDirectEntryPoint(): boolean {
+  if (typeof process.argv[1] !== 'string') {
+    return false
+  }
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
   }
 }
 
@@ -133,7 +186,9 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
   }
 }
 
-runMissionHostProcess().catch((error: unknown) => {
-  process.stderr.write(`${JSON.stringify({ status: 'error', error: safeError(error) })}\n`)
-  process.exitCode = 1
-})
+if (isDirectEntryPoint()) {
+  runMissionHostProcess().catch((error: unknown) => {
+    process.stderr.write(`${JSON.stringify({ status: 'error', error: serializeErrorForLog(error) })}\n`)
+    process.exitCode = 1
+  })
+}

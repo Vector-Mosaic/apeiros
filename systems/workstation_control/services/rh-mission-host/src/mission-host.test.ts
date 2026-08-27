@@ -2237,7 +2237,9 @@ class FailingNotificationSink implements MissionNotificationSink {
     notification: AgentCommunicationsNotification,
   ): AgentCommunicationsNotificationAdmission {
     this.notifications.push(structuredClone(notification))
-    throw new Error('injected outbox failure')
+    const error = new Error('injected outbox failure SECRET_BODY')
+    error.name = 'SecretBearingCustomErrorName'
+    throw error
   }
 }
 
@@ -4506,13 +4508,23 @@ test('healthy successor checkpoint does not notify before requested Mission comp
 test('outbox admission failure never changes Mission lifecycle truth', async () => {
   const harness = await createHarness([{ kind: 'semantic_stop' }])
   const notifications = new FailingNotificationSink()
+  const stderr: string[] = []
+  const originalWrite = process.stderr.write
+  process.stderr.write = ((chunk: unknown) => {
+    stderr.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk))
+    return true
+  }) as typeof process.stderr.write
   try {
     const result = await createHost(harness, notifications).run()
 
     assert.equal(result.status, 'stopped_semantically')
     assert.equal(notifications.notifications.length, 1)
     assert.equal(notifications.notifications[0]?.reason, 'completed')
+    const output = stderr.join('')
+    assert.doesNotMatch(output, /SECRET_BODY|SecretBearingCustomErrorName/)
+    assert.match(output, /"error_type":"Error"/)
   } finally {
+    process.stderr.write = originalWrite
     await cleanup(harness)
   }
 })

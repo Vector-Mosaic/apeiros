@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -126,11 +127,16 @@ async function waitUntil(predicate: () => boolean, description: string): Promise
   }
 }
 
-function createVersionCanaryCodexCli(root: string, userAgent: string): string {
+function createVersionCanaryCodexCli(
+  root: string,
+  userAgent: string,
+  stderrText = '',
+): string {
   const serverPath = path.join(root, 'version-canary-app-server.mjs')
   const source = [
     "import readline from 'node:readline'",
     `const userAgent = ${JSON.stringify(userAgent)}`,
+    ...(stderrText ? [`process.stderr.write(${JSON.stringify(stderrText)})`] : []),
     "const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })",
     "lines.on('line', (line) => {",
     '  const request = JSON.parse(line)',
@@ -170,6 +176,33 @@ function createVersionCanaryCodexCli(root: string, userAgent: string): string {
     { mode: 0o755 },
   )
   return launcherPath
+}
+
+async function captureProcessOutput(
+  stream: NodeJS.WriteStream,
+  action: () => Promise<void>,
+): Promise<string> {
+  const output: string[] = []
+  const originalWrite = stream.write
+  stream.write = ((chunk: unknown, ...args: unknown[]) => {
+    const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+    if (text.includes('"system":"workstation_control"')) {
+      output.push(text)
+      const callback = args.find((item) => typeof item === 'function')
+      if (typeof callback === 'function') {
+        callback()
+      }
+      return true
+    }
+    return (originalWrite as (...values: unknown[]) => boolean).call(stream, chunk, ...args)
+  }) as typeof stream.write
+  try {
+    await action()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  } finally {
+    stream.write = originalWrite
+  }
+  return output.join('')
 }
 
 class FakeGoalBoundary extends CodexAppServerBoundary {
@@ -844,6 +877,82 @@ test('boundary accepts the pinned version from CLI and Desktop App Server user a
     assert.equal(boundary.isReady(), true)
     await boundary.stop()
   }
+})
+
+test('App Server stderr logs retain content-neutral diagnostics without stderr content', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-stderr-log-boundary-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const workspaceRoot = path.join(root, 'workspace')
+  const readOnlyRoot = path.join(root, 'release')
+  const appServerCwd = path.join(root, 'runtime')
+  const protectedRoot = path.join(root, 'codex-home')
+  for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) {
+    fs.mkdirSync(directory)
+  }
+  const secretStderr = 'SECRET_TOKEN proof: zeta_zero_claim'
+  const cliPath = createVersionCanaryCodexCli(
+    root,
+    'workstation-control-bridge/0.144.1 (test; x86_64)',
+    secretStderr,
+  )
+  const boundary = new CodexAppServerBoundary(cliPath, workspaceRoot, {
+    restartOnUnexpectedExit: false,
+    goalPolicy: {
+      ...GOAL_POLICY,
+      modelCatalogPath: path.join(readOnlyRoot, 'catalog.json'),
+      appServerCwd,
+      protectedRoot,
+      readOnlyRoots: [readOnlyRoot],
+    },
+  })
+
+  const output = await captureProcessOutput(process.stdout, async () => {
+    await boundary.start()
+    await boundary.stop()
+  })
+  const event = output
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .find((item) => item.event === 'bridge.boundary.stderr')
+
+  assert.ok(event)
+  assert.doesNotMatch(output, /SECRET_TOKEN|zeta_zero_claim/)
+  assert.equal(event.stderr_present, true)
+  assert.equal(event.stderr_character_count, Array.from(secretStderr).length)
+  assert.equal(event.stderr_byte_count, Buffer.byteLength(secretStderr, 'utf8'))
+  assert.equal(
+    event.stderr_sha256,
+    createHash('sha256').update(secretStderr, 'utf8').digest('hex'),
+  )
+  assert.equal('message' in event, false)
+})
+
+test('runtime message failures log a fixed error class without arbitrary exception text', async () => {
+  const secretMessage = 'SECRET_TOKEN proof: hidden_counterexample'
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async () => {
+      throw new Error(secretMessage)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+
+  const output = await captureProcessOutput(process.stderr, async () => {
+    await assert.rejects(
+      () => boundary.deliver(spawnItem('failing-observation')),
+      { message: secretMessage },
+    )
+  })
+  const event = output
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .find((item) => item.event === 'bridge.boundary.message_failed')
+
+  assert.ok(event)
+  assert.doesNotMatch(output, /SECRET_TOKEN|hidden_counterexample/)
+  assert.equal(event.error_class, 'Error')
+  assert.equal('message' in event, false)
 })
 
 test('start launches one bounded Goal with pinned root policy and simple state', async () => {

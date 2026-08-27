@@ -1341,6 +1341,49 @@ class GoalDelegationParentError extends Error {
   }
 }
 
+function stderrLogFields(value: unknown): Record<string, unknown> {
+  const stderr = String(value)
+  const byteCount = Buffer.byteLength(stderr, 'utf8')
+  return {
+    stderr_present: byteCount > 0,
+    stderr_character_count: Array.from(stderr).length,
+    stderr_byte_count: byteCount,
+    stderr_sha256:
+      byteCount === 0
+        ? null
+        : createHash('sha256').update(stderr, 'utf8').digest('hex'),
+  }
+}
+
+function boundaryErrorLogFields(error: unknown): Record<string, unknown> {
+  if (error instanceof GoalDelegationDepthError) {
+    return { error_class: 'GoalDelegationDepthError' }
+  }
+  if (error instanceof GoalDelegationParentError) {
+    return { error_class: 'GoalDelegationParentError' }
+  }
+  if (error instanceof GoalEpochCancelledError) {
+    return { error_class: 'GoalEpochCancelledError' }
+  }
+  if (error instanceof GoalEpochStartEffectUnknownError) {
+    return { error_class: 'GoalEpochStartEffectUnknownError' }
+  }
+  if (error instanceof JsonRpcResponseError) {
+    return {
+      error_class: 'JsonRpcResponseError',
+      json_rpc_code:
+        typeof error.jsonRpcCode === 'number' && Number.isSafeInteger(error.jsonRpcCode)
+          ? error.jsonRpcCode
+          : null,
+      json_rpc_code_present: error.jsonRpcCode !== null,
+    }
+  }
+  if (error instanceof AggregateError) {
+    return { error_class: 'AggregateError' }
+  }
+  return { error_class: error instanceof Error ? 'Error' : 'UnknownError' }
+}
+
 export class CodexAppServerBoundary
   extends EventEmitter
   implements CodexBoundary, CodexGoalEpochBoundary
@@ -1422,7 +1465,7 @@ export class CodexAppServerBoundary
     this.childClosed = false
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk) => {
-      this.logger.warn('bridge.boundary.stderr', { message: String(chunk).trim() })
+      this.logger.warn('bridge.boundary.stderr', stderrLogFields(chunk))
     })
     child.once('exit', (code) => {
       this.markProcessExited(code)
@@ -1572,9 +1615,7 @@ export class CodexAppServerBoundary
       this.emit('notification', message)
     })
     this.messageQueue = next.catch((error) => {
-      this.logger.error('bridge.boundary.message_failed', {
-        message: error instanceof Error ? error.message : String(error),
-      })
+      this.logger.error('bridge.boundary.message_failed', boundaryErrorLogFields(error))
       this.triggerFatalContainment(
         error instanceof GoalDelegationDepthError
           ? 'mission_consistency_failure'
