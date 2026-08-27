@@ -1800,7 +1800,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
 
         runtime_root = Path(self.temporary.name) / "formal-attempt-runtime"
-        release_root = runtime_root / "release"
+        release_commit = "b" * 40
+        release_root = runtime_root / release_commit
         state_root = runtime_root / "state"
         codex_home = runtime_root / "codex-home"
         release_root.mkdir(parents=True)
@@ -1810,11 +1811,25 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "immutable formal Attempt source\n",
             encoding="utf-8",
         )
+        (release_root / ".vector-mosaic-rh-mission-release.json").write_bytes(
+            canonical_json_bytes(
+                {
+                    "schema_version": "wc.rh_mission_host_release.v1",
+                    "release_sha": release_commit,
+                    "bundle_sha256": "7" * 64,
+                    "bundle_size": 4096,
+                    "node_version": "v24.8.0",
+                    "pnpm_version": "10.16.1",
+                    "codex_version": "codex-cli 0.149.1",
+                    "service_package": "@workstation-control/rh-mission-host",
+                }
+            )
+        )
         context_root = state_root / "context-packages"
         context_root.mkdir()
         facts = FormalAttemptRuntimeFacts(
             release_root=release_root,
-            release_commit="b" * 40,
+            release_commit=release_commit,
             state_root=state_root,
             codex_executable=Path(sys.executable).resolve(),
             codex_home=codex_home,

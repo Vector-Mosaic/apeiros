@@ -64,7 +64,7 @@ from .formal_session import (
     read_formal_session_revision,
     terminate_formal_session,
 )
-from .json_support import canonical_json_bytes
+from .json_support import canonical_json_bytes, loads_strict_json_object
 from .mission_evidence import (
     RawCaptureArtifactFileInput,
     RawCaptureRecord,
@@ -107,7 +107,21 @@ _ATTEMPT_IDENTITY_DOMAIN = "mathematical_research.formal_attempt.identity.v1"
 _ATTEMPT_READINESS_DOMAIN = "mathematical_research.formal_attempt.readiness.v1"
 _FENCE_IDENTITY_DOMAIN = "mathematical_research.formal_attempt.fence.v1"
 _CONTEXT_PACKAGE_SCHEMA = "mathematical_research.formal_context_package.v1"
-_RELEASE_TREE_SCHEMA = "wc.immutable_release_tree.v1"
+_RELEASE_RECORD_SCHEMA = "wc.rh_mission_host_release.v1"
+_RELEASE_RECORD_RELATIVE_PATH = Path(".vector-mosaic-rh-mission-release.json")
+_RELEASE_RECORD_KEYS = frozenset(
+    {
+        "schema_version",
+        "release_sha",
+        "bundle_sha256",
+        "bundle_size",
+        "node_version",
+        "pnpm_version",
+        "codex_version",
+        "service_package",
+    }
+)
+_RELEASE_SERVICE_PACKAGE = "@workstation-control/rh-mission-host"
 _FORMAL_PROVIDER_ID = "codex_exec"
 _FORMAL_PROVIDER_PROFILE = "codex-provider.v2"
 _FORMAL_MODEL_PROFILE = "gpt-5.6-sol"
@@ -273,80 +287,63 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def immutable_release_tree_digest(root: Path) -> str:
-    """Stream one complete deterministic non-link release inventory."""
+def installed_release_source_digest(root: Path, release_commit: str) -> str:
+    """Read the installer-owned source identity for one enriched release."""
 
     root = Path(os.path.abspath(root))
-    _require_ordinary_directory(root, "immutable release root")
-    entries: list[bytes] = []
-    portable_names: set[str] = set()
-    for directory, directories, files in os.walk(root, followlinks=False):
-        current = Path(directory)
-        directories.sort()
-        files.sort()
-        for name in directories:
-            child = current / name
-            _require_ordinary_directory(child, "immutable release directory")
-            relative = child.relative_to(root).as_posix()
-            portable = relative.casefold()
-            if portable in portable_names:
-                raise FormalAttemptBridgeError(
-                    "release_tree_ambiguous",
-                    "Immutable release paths collide under portable case folding.",
-                )
-            portable_names.add(portable)
-            entries.append(canonical_json_bytes({"kind": "directory", "path": relative}))
-        for name in files:
-            child = current / name
-            before = child.lstat()
-            reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-            if (
-                child.is_symlink()
-                or bool(getattr(before, "st_file_attributes", 0) & reparse)
-                or not stat.S_ISREG(before.st_mode)
-            ):
-                raise FormalAttemptBridgeError(
-                    "release_tree_unsafe",
-                    "Immutable release contains a link or non-regular file.",
-                )
-            relative = child.relative_to(root).as_posix()
-            portable = relative.casefold()
-            if portable in portable_names:
-                raise FormalAttemptBridgeError(
-                    "release_tree_ambiguous",
-                    "Immutable release paths collide under portable case folding.",
-                )
-            portable_names.add(portable)
-            file_digest = _sha256_file(child)
-            after = child.lstat()
-            if (
-                (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
-            ):
-                raise FormalAttemptBridgeError(
-                    "release_tree_changed",
-                    "Immutable release changed while its exact tree was hashed.",
-                )
-            entries.append(
-                canonical_json_bytes(
-                    {
-                        "kind": "file",
-                        "path": relative,
-                        "byte_length": before.st_size,
-                        "sha256": file_digest,
-                    }
-                )
-            )
-    digest = hashlib.sha256()
-    digest.update(canonical_json_bytes({"schema": _RELEASE_TREE_SCHEMA}))
-    for entry in sorted(entries):
-        digest.update(len(entry).to_bytes(8, "big"))
-        digest.update(entry)
-    return digest.hexdigest()
+    _require_ordinary_directory(root, "installed release root")
+    record_path = root / _RELEASE_RECORD_RELATIVE_PATH
+    try:
+        before = record_path.lstat()
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if (
+            record_path.is_symlink()
+            or bool(getattr(before, "st_file_attributes", 0) & reparse)
+            or not stat.S_ISREG(before.st_mode)
+        ):
+            raise ValueError("release record is not one ordinary file")
+        record = loads_strict_json_object(record_path.read_bytes())
+        after = record_path.lstat()
+    except (OSError, TypeError, UnicodeError, ValueError) as exc:
+        raise FormalAttemptBridgeError(
+            "release_source_identity_invalid",
+            "Installed release record is unavailable or invalid.",
+        ) from exc
+    if (
+        (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+    ):
+        raise FormalAttemptBridgeError(
+            "release_source_identity_changed",
+            "Installed release record changed while it was read.",
+        )
+    bundle_sha256 = record.get("bundle_sha256")
+    if (
+        set(record) != _RELEASE_RECORD_KEYS
+        or record.get("schema_version") != _RELEASE_RECORD_SCHEMA
+        or record.get("release_sha") != release_commit
+        or root.name != release_commit
+        or record.get("service_package") != _RELEASE_SERVICE_PACKAGE
+        or not isinstance(bundle_sha256, str)
+        or len(bundle_sha256) != 64
+        or any(character not in "0123456789abcdef" for character in bundle_sha256)
+        or not isinstance(record.get("bundle_size"), int)
+        or isinstance(record.get("bundle_size"), bool)
+        or int(record["bundle_size"]) <= 0
+        or any(
+            not isinstance(record.get(key), str) or not str(record[key]).strip()
+            for key in ("node_version", "pnpm_version", "codex_version")
+        )
+    ):
+        raise FormalAttemptBridgeError(
+            "release_source_identity_invalid",
+            "Installed release record does not bind the exact selected source.",
+        )
+    return bundle_sha256
 
 
-class _ImmutableReleaseSourceVerifier:
-    verifier_id = "immutable_release_tree_sha256_v1"
+class _InstalledReleaseSourceVerifier:
+    verifier_id = "installed_release_bundle_sha256_v1"
 
     def __init__(self, facts: FormalAttemptRuntimeFacts, source_digest: str) -> None:
         self._facts = facts
@@ -362,10 +359,15 @@ class _ImmutableReleaseSourceVerifier:
                 "release_source_binding_mismatch",
                 "Attempt source differs from the Host-selected immutable release.",
             )
-        if immutable_release_tree_digest(self._facts.release_root) != self._source_digest:
+        if (
+            installed_release_source_digest(
+                self._facts.release_root, self._facts.release_commit
+            )
+            != self._source_digest
+        ):
             raise SourceVerificationError(
                 "release_source_changed",
-                "Immutable release tree changed before provider execution.",
+                "Installed release source identity changed before provider execution.",
             )
         return SourceVerification(
             verifier_id=self.verifier_id,
@@ -802,7 +804,9 @@ def build_formal_attempt_adapter(
     _require_ordinary_directory(runtime.state_root, "formal Attempt state root")
     context_root = runtime.state_root / "context-packages"
     context_root.mkdir(mode=0o700, exist_ok=True)
-    source_digest = immutable_release_tree_digest(runtime.release_root)
+    source_digest = installed_release_source_digest(
+        runtime.release_root, runtime.release_commit
+    )
     provider = CodexExecProvider(
         state_root=runtime.state_root / "provider",
         model_catalog_path=(
@@ -828,7 +832,7 @@ def build_formal_attempt_adapter(
     return ResearchAttemptAdapter(
         journal=AttemptJournal(runtime.state_root / "attempt-journal.sqlite3"),
         providers={provider.provider_id: provider},
-        source_verifier=_ImmutableReleaseSourceVerifier(runtime, source_digest),
+        source_verifier=_InstalledReleaseSourceVerifier(runtime, source_digest),
         input_stage_store_root=runtime.state_root / "input-stages",
         scratch_store_root=runtime.state_root / "scratch",
         provider_output_root=runtime.state_root / "provider-output",
@@ -1114,7 +1118,9 @@ def execute_formal_attempt_operation(
         authority=authority,
         runtime=runtime,
     )
-    source_digest = immutable_release_tree_digest(runtime.release_root)
+    source_digest = installed_release_source_digest(
+        runtime.release_root, runtime.release_commit
+    )
     attempt_id, previous_attempt_id, exact_correction_basis = (
         _selected_attempt_lineage(
             adapter,
@@ -1616,7 +1622,7 @@ __all__ = [
     "dispatch_formal_attempt",
     "execute_formal_attempt_operation",
     "formal_session_binding",
-    "immutable_release_tree_digest",
+    "installed_release_source_digest",
     "prepare_formal_attempt",
     "reconcile_and_settle_formal_attempt",
 ]

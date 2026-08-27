@@ -1551,7 +1551,6 @@ def _dispatch_host_bridge_attempt(
                 runtime_payload["polling_cadence_seconds"]
             ),
         )
-        adapter = build_formal_attempt_adapter(cas=interface._cas, runtime=runtime)  # noqa: SLF001
         control = FormalAttemptControl()
         previous_handlers: dict[int, Any] = {}
 
@@ -1566,6 +1565,10 @@ def _dispatch_host_bridge_attempt(
         if explicit_force_signal is not None:
             control_signals.append(explicit_force_signal)
         try:
+            adapter = build_formal_attempt_adapter(  # noqa: SLF001
+                cas=interface._cas,
+                runtime=runtime,
+            )
             for signum in control_signals:
                 previous_handlers[int(signum)] = signal.getsignal(signum)
                 signal.signal(signum, handle_control)

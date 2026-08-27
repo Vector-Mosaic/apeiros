@@ -8,6 +8,7 @@ import type { MissionHostConfig } from './config.js'
 const BRIDGE_REQUEST_SCHEMA_VERSION = 'mathematical_research.mission_host_bridge_request.v1'
 const TOOL_RESULT_SCHEMA_VERSION = 'tool_result.v1'
 const TOOL_ID = 'tool.mathematical_research.rh_mission'
+const BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS = 32 * 1024
 
 export type JsonObject = Record<string, unknown>
 
@@ -38,9 +39,19 @@ export interface BridgeCommandOptions {
 }
 
 export interface BridgeCommandResult {
-  exitCode: number
+  exitCode: number | null
+  terminationSignal: NodeJS.Signals | null
   stdout: string
   stderr: string
+  stderrTruncated: boolean
+}
+
+export interface BridgeProcessDiagnostic {
+  exitCode: number | null
+  terminationSignal: NodeJS.Signals | null
+  stderrTail: string
+  stderrTruncated: boolean
+  responseError: string | null
 }
 
 export type BridgeCommandRunner = (
@@ -89,8 +100,16 @@ export interface GoalStopContext {
 export class MissionBridgeError extends Error {
   constructor(
     message: string,
-    readonly exitCode: number,
+    readonly exitCode: number | null,
     readonly ownerErrors: readonly unknown[] = [],
+    readonly terminationSignal: NodeJS.Signals | null = null,
+    readonly processDiagnostic: BridgeProcessDiagnostic = {
+      exitCode,
+      terminationSignal,
+      stderrTail: '',
+      stderrTruncated: false,
+      responseError: null,
+    },
   ) {
     super(message)
     this.name = 'MissionBridgeError'
@@ -144,7 +163,15 @@ const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
       windowsHide: options.windowsHide,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
-    let spawnFailed = false
+    let stderr = ''
+    let stderrTruncated = false
+    const appendStderr = (chunk: string): void => {
+      const combined = `${stderr}${chunk}`
+      if (combined.length > BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS) {
+        stderrTruncated = true
+      }
+      stderr = combined.slice(-BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS)
+    }
     const requestStop = (): void => {
       const explicitForce = options.signal.reason === 'explicit_force_stop'
       child.kill(
@@ -157,19 +184,48 @@ const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
       options.signal.addEventListener('abort', requestStop, { once: true })
     }
     child.stdout.resume()
-    child.stderr.resume()
-    child.on('error', () => {
-      spawnFailed = true
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => appendStderr(chunk))
+    child.on('error', (error) => {
+      appendStderr(`${error.name}: ${error.message}`)
     })
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       options.signal.removeEventListener('abort', requestStop)
-      resolve({ exitCode: code ?? (spawnFailed ? 1 : 0), stdout: '', stderr: '' })
+      resolve({
+        exitCode: code,
+        terminationSignal: signal,
+        stdout: '',
+        stderr,
+        stderrTruncated,
+      })
     })
   })
 
-function assertClosedToolResult(value: unknown): asserts value is JsonObject {
+function processDiagnostic(
+  result: BridgeCommandResult,
+  responseError: string | null = null,
+): BridgeProcessDiagnostic {
+  return {
+    exitCode: result.exitCode,
+    terminationSignal: result.terminationSignal,
+    stderrTail: result.stderr,
+    stderrTruncated: result.stderrTruncated,
+    responseError,
+  }
+}
+
+function assertClosedToolResult(
+  value: unknown,
+  result: BridgeCommandResult,
+): asserts value is JsonObject {
   if (!isRecord(value)) {
-    throw new MissionBridgeError('RH Mission bridge emitted no JSON result object', 1)
+    throw new MissionBridgeError(
+      'RH Mission bridge emitted no JSON result object',
+      result.exitCode,
+      [],
+      result.terminationSignal,
+      processDiagnostic(result, 'invalid_owner_envelope'),
+    )
   }
   const expectedKeys = ['data', 'errors', 'schema_version', 'status', 'summary', 'tool_id', 'verb', 'warnings']
   const actualKeys = Object.keys(value).sort()
@@ -185,7 +241,13 @@ function assertClosedToolResult(value: unknown): asserts value is JsonObject {
     !Array.isArray(value.warnings) ||
     !Array.isArray(value.errors)
   ) {
-    throw new MissionBridgeError('RH Mission bridge emitted the wrong closed result envelope', 1)
+    throw new MissionBridgeError(
+      'RH Mission bridge emitted the wrong closed result envelope',
+      result.exitCode,
+      [],
+      result.terminationSignal,
+      processDiagnostic(result, 'invalid_owner_envelope'),
+    )
   }
 }
 
@@ -287,14 +349,29 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       try {
         parsed = JSON.parse(await fs.promises.readFile(responsePath, 'utf8'))
       } catch (error) {
-        throw new MissionBridgeError('RH Mission bridge response file was not one JSON object', result.exitCode, [error])
+        throw new MissionBridgeError(
+          'RH Mission bridge response file was not one JSON object',
+          result.exitCode,
+          [],
+          result.terminationSignal,
+          processDiagnostic(
+            result,
+            error instanceof Error && 'code' in error
+              ? String((error as NodeJS.ErrnoException).code)
+              : error instanceof Error
+                ? error.name
+                : 'unknown_response_error',
+          ),
+        )
       }
-      assertClosedToolResult(parsed)
+      assertClosedToolResult(parsed, result)
       if (result.exitCode !== 0 || parsed.status !== 'ok') {
         throw new MissionBridgeError(
           `RH Mission owner rejected host action ${action}`,
           result.exitCode,
           parsed.errors as readonly unknown[],
+          result.terminationSignal,
+          processDiagnostic(result),
         )
       }
       return parsed.data as JsonObject

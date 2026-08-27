@@ -16,10 +16,14 @@ not copy the question, purpose, expected result, Branch ontology, or a
 delegation policy into a competing Session contract.
 
 `AttemptIntent` is operational. It binds one new Attempt identity to the
-Session, readiness state, coordination and authorization, exact source
-commit/tree digest, provider/model/effort, actual requested resources, baseline
-capabilities, exact selected capabilities, network boundary reference,
-immutable input files, and launch worktree. The selected-capability projection
+Session, readiness state, coordination and authorization, exact source commit
+and source-owner digest, provider/model/effort, actual requested resources,
+baseline capabilities, exact selected capabilities, network boundary reference,
+immutable input files, and launch worktree. For the RH Mission Host the
+source-owner digest is the deterministic prepared Git-archive SHA-256 from the
+installer-owned root record, paired with the exact commit and physical
+commit-named release root. It does not claim to digest the later runtime
+enrichment. The selected-capability projection
 is the Mission/Host shape: local skill/plugin release roots, exact MCP-server
 and app tool allowlists, and an optional
 `isolated_ephemeral_unauthenticated` browser. It has no credential, command, or

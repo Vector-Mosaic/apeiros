@@ -38,6 +38,7 @@ from research_attempt_adapter import (  # noqa: E402
     ResourceRequest,
     SelectedCapabilities,
     SourceAttachment,
+    SourceVerificationError,
     sha256_file,
 )
 from research_core.context_revision import (  # noqa: E402
@@ -61,6 +62,7 @@ from research_core.mission_attempt_runtime import (  # noqa: E402
     dispatch_formal_attempt,
     execute_formal_attempt_operation,
     formal_session_binding,
+    installed_release_source_digest,
     prepare_formal_attempt,
     reconcile_and_settle_formal_attempt,
 )
@@ -443,10 +445,25 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         )
 
     def _controller_runtime(self) -> FormalAttemptRuntimeFacts:
-        release_root = self.root / "controller-release"
+        release_commit = "a" * 40
+        release_root = self.root / release_commit
         codex_home = self.root / "controller-codex-home"
         release_root.mkdir(exist_ok=True)
         codex_home.mkdir(exist_ok=True)
+        (release_root / ".vector-mosaic-rh-mission-release.json").write_bytes(
+            canonical_json_bytes(
+                {
+                    "schema_version": "wc.rh_mission_host_release.v1",
+                    "release_sha": release_commit,
+                    "bundle_sha256": "7" * 64,
+                    "bundle_size": 4096,
+                    "node_version": "v24.8.0",
+                    "pnpm_version": "10.16.1",
+                    "codex_version": "codex-cli 0.149.1",
+                    "service_package": "@workstation-control/rh-mission-host",
+                }
+            )
+        )
         model_catalog = (
             release_root
             / "systems"
@@ -464,7 +481,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         )
         return FormalAttemptRuntimeFacts(
             release_root=release_root,
-            release_commit="a" * 40,
+            release_commit=release_commit,
             state_root=self.root / "controller-state",
             codex_executable=Path(sys.executable).resolve(),
             codex_home=codex_home,
@@ -534,6 +551,52 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             ).resolve(),
         )
 
+    def test_installed_release_source_identity_allows_runtime_symlinks(self) -> None:
+        facts = self._controller_runtime()
+        executable = facts.release_root / "node_modules" / "package" / "tool.js"
+        executable.parent.mkdir(parents=True)
+        executable.write_text("export default true\n", encoding="utf-8")
+        bin_directory = facts.release_root / "node_modules" / ".bin"
+        bin_directory.mkdir()
+        tool_link = bin_directory / "tool"
+        try:
+            tool_link.symlink_to(Path("../package/tool.js"))
+        except OSError as exc:
+            self.skipTest(f"symlink creation unavailable: {exc}")
+
+        self.assertEqual(
+            installed_release_source_digest(
+                facts.release_root, facts.release_commit
+            ),
+            "7" * 64,
+        )
+
+    def test_installed_release_source_reverification_rejects_changed_record(
+        self,
+    ) -> None:
+        facts = self._controller_runtime()
+        workspace_root = self.root / "release-change-workspace"
+        workspace_root.mkdir()
+        cas = EvidenceCAS(WorkspacePaths.from_root(workspace_root))
+        cas.initialize()
+        adapter = build_formal_attempt_adapter(cas=cas, runtime=facts)
+        intent = replace(
+            self._intent("attempt.formal.release-change"),
+            working_directory=str(facts.release_root),
+            source_commit=facts.release_commit,
+            source_digest="7" * 64,
+            provider_id="codex_exec",
+        )
+        record_path = facts.release_root / ".vector-mosaic-rh-mission-release.json"
+        record_path.write_bytes(
+            record_path.read_bytes().replace(b"7" * 64, b"8" * 64)
+        )
+
+        with self.assertRaises(SourceVerificationError) as raised:
+            adapter.source_verifier.verify(intent)
+
+        self.assertEqual(raised.exception.code, "release_source_changed")
+
     def _controller_adapter(
         self,
         facts: FormalAttemptRuntimeFacts,
@@ -586,11 +649,6 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                 runtime,
                 "_mission_policy_and_capabilities",
                 return_value=((), SelectedCapabilities()),
-            ),
-            patch.object(
-                runtime,
-                "immutable_release_tree_digest",
-                return_value="7" * 64,
             ),
         ):
             return execute_formal_attempt_operation(
@@ -671,11 +729,6 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                     ("shell", "web_search", "native_delegation"),
                     SelectedCapabilities(),
                 ),
-            ),
-            patch.object(
-                runtime,
-                "immutable_release_tree_digest",
-                return_value="7" * 64,
             ),
             patch.object(runtime, "prepare_formal_attempt", side_effect=prepare_attempt),
             patch.object(
@@ -798,11 +851,6 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                     runtime,
                     "_mission_policy_and_capabilities",
                     return_value=((), SelectedCapabilities()),
-                ),
-                patch.object(
-                    runtime,
-                    "immutable_release_tree_digest",
-                    return_value="7" * 64,
                 ),
                 patch.object(
                     runtime,

@@ -28,6 +28,13 @@ function safeError(error: unknown): Record<string, unknown> {
     return {
       type: error.name,
       message: error.message,
+      process_diagnostic: {
+        exit_code: error.processDiagnostic.exitCode,
+        termination_signal: error.processDiagnostic.terminationSignal,
+        stderr_tail: error.processDiagnostic.stderrTail || null,
+        stderr_truncated: error.processDiagnostic.stderrTruncated,
+        response_error: error.processDiagnostic.responseError,
+      },
       owner_errors: error.ownerErrors,
     }
   }

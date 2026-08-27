@@ -1,15 +1,79 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import {
   MissionBridgeCancelledError,
+  MissionBridgeError,
   PythonMissionBridge,
   type BridgeCommandRunner,
   type MissionBridgeConfig,
 } from './mission-bridge.js'
+
+const SOURCE_REPO_ROOT = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../../../..',
+)
+
+function resolvePythonExecutable(): string {
+  const completed = spawnSync(
+    'python',
+    ['-c', 'import sys; print(sys.executable)'],
+    { cwd: SOURCE_REPO_ROOT, encoding: 'utf8', windowsHide: true },
+  )
+  assert.equal(completed.status, 0, completed.stderr)
+  const executable = completed.stdout.trim()
+  assert.equal(path.isAbsolute(executable), true)
+  return executable
+}
+
+function initializeRealMissionWorkspace(
+  pythonPath: string,
+  workspaceRoot: string,
+  projectId: string,
+  missionId: string,
+  releaseSha: string,
+): void {
+  const code = [
+    'import sys',
+    'from pathlib import Path',
+    'repo=Path(sys.argv[1])',
+    'workspace=Path(sys.argv[2])',
+    'project_id=sys.argv[3]',
+    'mission_id=sys.argv[4]',
+    'release_sha=sys.argv[5]',
+    "research_root=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
+    "test_root=research_root/'tests'",
+    "wc_packages=repo/'systems'/'workstation_control'/'packages'",
+    'sys.path[:0]=[str(research_root),str(test_root),str(wc_packages)]',
+    'from research_core.canonical_snapshot import load_canonical_snapshot',
+    'from research_core.mission_interface import MissionInterface',
+    'from test_mission_interface_direct import _direct_genesis_fixture',
+    'loaded=load_canonical_snapshot(repo, source_commit=release_sha)',
+    "assert loaded.ok and loaded.value is not None, loaded.failure",
+    'MissionInterface.initialize_from_owner(',
+    ' workspace, project_id=project_id, mission_id=mission_id,',
+    ' canonical_snapshot=loaded.value,',
+    ' genesis_seed=_direct_genesis_fixture(project_id=project_id, mission_id=mission_id),',
+    " owner_command_id='mission-bridge-cross-language.bootstrap',",
+    ')',
+  ].join('\n')
+  const completed = spawnSync(
+    pythonPath,
+    ['-c', code, SOURCE_REPO_ROOT, workspaceRoot, projectId, missionId, releaseSha],
+    {
+      cwd: SOURCE_REPO_ROOT,
+      encoding: 'utf8',
+      windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+    },
+  )
+  assert.equal(completed.status, 0, completed.stderr)
+}
 
 function ownerEnvelope(data: Record<string, unknown>): Record<string, unknown> {
   return {
@@ -88,8 +152,10 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     writeResponse(args, ownerEnvelope({ accepted: true }))
     return {
       exitCode: 0,
+      terminationSignal: null,
       stdout: '',
       stderr: '',
+      stderrTruncated: false,
     }
   }
 
@@ -272,11 +338,166 @@ test('Python bridge rejects a successful process with a non-owner result envelop
     },
     async (_executable, args) => {
       writeResponse(args, { status: 'ok' })
-      return { exitCode: 0, stdout: '', stderr: '' }
+      return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
     },
   )
 
-  await assert.rejects(() => bridge.reconstruct(), /wrong closed result envelope/)
+  await assert.rejects(
+    () => bridge.reconstruct(),
+    (error: unknown) => {
+      assert.ok(error instanceof MissionBridgeError)
+      assert.match(error.message, /wrong closed result envelope/)
+      assert.equal(error.exitCode, 0)
+      assert.equal(error.terminationSignal, null)
+      return true
+    },
+  )
+})
+
+test('real TypeScript-to-Python formal bridge accepts an install-shaped release and returns owner failures', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-cross-language-')
+  const releaseSha = 'a'.repeat(40)
+  const releaseRoot = path.join(fixture.root, releaseSha)
+  const runtimeDir = path.join(fixture.root, 'real-runtime')
+  const codexHome = path.join(fixture.root, 'real-codex-home')
+  const missionWorkspaceRoot = path.join(fixture.root, 'real-workspace')
+  const goalWorkspaceRoot = path.join(fixture.root, 'goal-workspace')
+  const projectId = 'project.rh.bridge'
+  const missionId = 'mission.rh.bridge'
+  const pythonPath = resolvePythonExecutable()
+  fs.mkdirSync(releaseRoot)
+  fs.mkdirSync(runtimeDir)
+  fs.mkdirSync(codexHome)
+  fs.mkdirSync(goalWorkspaceRoot)
+  const modelCatalogRelative = path.join(
+    'systems',
+    'workstation_control',
+    'services',
+    'rh-mission-host',
+    'assets',
+    'codex-model-catalog.0.149.1.json',
+  )
+  const modelCatalogPath = path.join(releaseRoot, modelCatalogRelative)
+  fs.mkdirSync(path.dirname(modelCatalogPath), { recursive: true })
+  fs.copyFileSync(path.join(SOURCE_REPO_ROOT, modelCatalogRelative), modelCatalogPath)
+  fs.writeFileSync(
+    path.join(releaseRoot, '.vector-mosaic-rh-mission-release.json'),
+    JSON.stringify({
+      schema_version: 'wc.rh_mission_host_release.v1',
+      release_sha: releaseSha,
+      bundle_sha256: '7'.repeat(64),
+      bundle_size: 4096,
+      node_version: process.version,
+      pnpm_version: '10.16.1',
+      codex_version: 'codex-cli 0.149.1',
+      service_package: '@workstation-control/rh-mission-host',
+    }),
+  )
+  const packageDirectory = path.join(releaseRoot, 'node_modules', 'package')
+  fs.mkdirSync(packageDirectory, { recursive: true })
+  fs.writeFileSync(path.join(packageDirectory, 'index.js'), 'export default true\n')
+  fs.symlinkSync(
+    packageDirectory,
+    path.join(releaseRoot, 'node_modules', '.linked-package'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+  initializeRealMissionWorkspace(
+    pythonPath,
+    missionWorkspaceRoot,
+    projectId,
+    missionId,
+    releaseSha,
+  )
+  const config: MissionBridgeConfig = {
+    ...fixture.config,
+    repoRoot: releaseRoot,
+    releaseSha,
+    missionWorkspaceRoot,
+    runtimeDir,
+    codexHome,
+    pythonPath,
+    codexCliPath: process.execPath,
+    missionScriptPath: path.join(SOURCE_REPO_ROOT, 'scripts', 'tools', 'rh_mission.py'),
+    projectId,
+    missionId,
+  }
+  const bridge = new PythonMissionBridge(config)
+  const authorized = await bridge.authorizeExecutiveEpoch()
+  const executiveEpochId = String(authorized.executive_epoch_id)
+  const rootThreadId = 'thread.rh.bridge'
+  await bridge.bindExecutiveEpoch({
+    executiveEpochId,
+    rootThreadId,
+    workspaceRoot: goalWorkspaceRoot,
+  })
+
+  await assert.rejects(
+    () => bridge.executeFormalAttempt(
+      { selected_bet_sha256: 'c'.repeat(64), correction_basis: null },
+      { executiveEpochId, rootThreadId },
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof MissionBridgeError)
+      assert.equal(
+        error.exitCode,
+        2,
+        JSON.stringify({
+          ownerErrors: error.ownerErrors,
+          processDiagnostic: error.processDiagnostic,
+        }),
+      )
+      assert.equal(error.terminationSignal, null)
+      assert.deepEqual(
+        error.ownerErrors.map((item) => (item as Record<string, unknown>).code),
+        ['invalid_invocation'],
+      )
+      return true
+    },
+  )
+
+  assert.equal(
+    fs.existsSync(path.join(runtimeDir, 'formal-attempt', 'attempt-journal.sqlite3')),
+    true,
+  )
+  assert.deepEqual(
+    fs.readdirSync(runtimeDir).filter((name) => name.startsWith('mission-bridge-')),
+    [],
+  )
+
+  const unsafeRuntimeDir = path.join(fixture.root, 'unsafe-runtime')
+  const unsafeTarget = path.join(fixture.root, 'unsafe-input-target')
+  const unsafeInputStages = path.join(
+    unsafeRuntimeDir,
+    'formal-attempt',
+    'input-stages',
+  )
+  fs.mkdirSync(path.dirname(unsafeInputStages), { recursive: true })
+  fs.mkdirSync(unsafeTarget)
+  fs.symlinkSync(
+    unsafeTarget,
+    unsafeInputStages,
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+  const unsafeBridge = new PythonMissionBridge({ ...config, runtimeDir: unsafeRuntimeDir })
+  await assert.rejects(
+    () => unsafeBridge.executeFormalAttempt(
+      { selected_bet_sha256: 'c'.repeat(64), correction_basis: null },
+      { executiveEpochId, rootThreadId },
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof MissionBridgeError)
+      assert.deepEqual(
+        error.ownerErrors.map((item) => (item as Record<string, unknown>).code),
+        ['unsafe_path_component'],
+      )
+      assert.equal(error.processDiagnostic.responseError, null)
+      return true
+    },
+  )
+  assert.deepEqual(
+    fs.readdirSync(unsafeRuntimeDir).filter((name) => name.startsWith('mission-bridge-')),
+    [],
+  )
 })
 
 test('Python bridge has no hidden deadline beyond the former 120 second boundary', async () => {
@@ -296,7 +517,7 @@ test('Python bridge has no hidden deadline beyond the former 120 second boundary
     await gate
     assert.equal(simulatedElapsedMs, 120_001)
     writeResponse(args, ownerEnvelope({ reconstructed: true }))
-    return { exitCode: 0, stdout: '', stderr: '' }
+    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
   })
 
   const pending = bridge.reconstruct()
@@ -346,6 +567,63 @@ test('Python bridge transports request, response, and streamed stdout beyond fou
   assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
 })
 
+test('Python bridge preserves a bounded stderr tail and exact nonzero exit', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-stderr-')
+  const helperPath = path.join(fixture.config.repoRoot, 'bridge-helper.cjs')
+  fs.writeFileSync(
+    helperPath,
+    "process.stderr.write('x'.repeat(40 * 1024) + ':stderr-tail-sentinel'); process.exit(23)\n",
+  )
+  const bridge = new PythonMissionBridge({
+    ...fixture.config,
+    pythonPath: process.execPath,
+    missionScriptPath: helperPath,
+  })
+
+  await assert.rejects(
+    () => bridge.reconstruct(),
+    (error: unknown) => {
+      assert.ok(error instanceof MissionBridgeError)
+      assert.equal(error.exitCode, 23)
+      assert.equal(error.terminationSignal, null)
+      assert.equal(error.processDiagnostic.stderrTruncated, true)
+      assert.ok(error.processDiagnostic.stderrTail.length <= 32 * 1024)
+      assert.match(error.processDiagnostic.stderrTail, /:stderr-tail-sentinel$/)
+      assert.deepEqual(error.ownerErrors, [])
+      return true
+    },
+  )
+})
+
+test(
+  'Python bridge preserves the exact process termination signal',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const fixture = bridgeFixture('rh-mission-bridge-signal-')
+    const helperPath = path.join(fixture.config.repoRoot, 'bridge-helper.cjs')
+    fs.writeFileSync(
+      helperPath,
+      "process.stderr.write('signal-sentinel'); process.kill(process.pid, 'SIGTERM')\n",
+    )
+    const bridge = new PythonMissionBridge({
+      ...fixture.config,
+      pythonPath: process.execPath,
+      missionScriptPath: helperPath,
+    })
+
+    await assert.rejects(
+      () => bridge.reconstruct(),
+      (error: unknown) => {
+        assert.ok(error instanceof MissionBridgeError)
+        assert.equal(error.exitCode, null)
+        assert.equal(error.terminationSignal, 'SIGTERM')
+        assert.equal(error.processDiagnostic.stderrTail, 'signal-sentinel')
+        return true
+      },
+    )
+  },
+)
+
 test('Python bridge explicit cancellation terminates and drains every outstanding owner process', async () => {
   const fixture = bridgeFixture('rh-mission-bridge-cancel-')
   let started!: () => void
@@ -357,7 +635,7 @@ test('Python bridge explicit cancellation terminates and drains every outstandin
     await new Promise<void>((resolve) => {
       options.signal.addEventListener('abort', () => resolve(), { once: true })
     })
-    return { exitCode: 1, stdout: '', stderr: '' }
+    return { exitCode: 1, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
   })
 
   const pending = bridge.reconstruct()
