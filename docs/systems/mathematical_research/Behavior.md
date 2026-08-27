@@ -220,6 +220,12 @@ it is not evidence and does not preselect `continue`. A pause reached during
 that new epoch stops the process again. `closeout` and an ineffective Mission
 are not reopened by start.
 
+Pause remains a semantic Strategy decision, including the Candidate A1 route;
+it is not the default response to an operational failure. A local process,
+tool, provider, sandbox, Session, or Attempt failure cannot supply its causal
+basis. If productive work remains, Strategy records `continue` and the Host
+allocates the ordinary successor after checkpoint.
+
 Checkpoint input remains exactly empty and proof-neutral. Inside the existing
 atomic checkpoint write scope, the owner rereads the exact bound event and
 current Store metadata. If no durable project commit exists after that bound

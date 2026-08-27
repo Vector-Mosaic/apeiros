@@ -423,12 +423,16 @@ Strategy changes only when the current decision, a material basis for it, or a
 reconsideration condition changes. A resolved discriminator, corrected
 mathematics, synthesis, interface gap, satisfied revival condition, detected
 duplication or circularity, or consequential source, capability, or Context
-change may cause reassessment. No-Result, elapsed time, tokens, compute,
-attempts, workers, agreement, result count, checkpoint creation, and a desire
-for variety do not. Identical decision, basis, and reconsideration is a no-op.
-Local failure may rule out only the unchanged mechanism under its proved
-conditions; it cannot become a global penalty for a Branch family, method,
-model, or worker.
+change may cause reassessment when independently established at the scope that
+actually bears on the research decision. No-Result, one failed process or tool
+invocation, elapsed time, tokens, compute, attempts, workers, agreement, result
+count, checkpoint creation, and a desire for variety do not. Identical
+decision, basis, and reconsideration is a no-op. A mathematical failure may
+rule out only the exact proposition or unchanged method under its proved
+conditions. An operational failure instead calls for diagnosis, correction,
+or a narrower operational claim; it cannot weaken, park, or revise a bet,
+change Strategy, justify pause or closeout, or become a global penalty for a
+Branch family, method, model, or worker.
 
 Productive research progress is a derived exact-scope relation: an owner-level
 semantic delta improves either the mathematical frontier or a consequential

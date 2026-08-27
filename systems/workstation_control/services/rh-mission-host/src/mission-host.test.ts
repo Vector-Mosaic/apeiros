@@ -186,6 +186,7 @@ type EpochScenario =
   | Readonly<{ kind: 'core_cancel_dynamic' }>
   | Readonly<{ kind: 'core_cancel_material' }>
   | Readonly<{ kind: 'formal_attempt' }>
+  | Readonly<{ kind: 'formal_attempt_failed_continue' }>
   | Readonly<{ kind: 'real_formal_lifecycle' }>
   | Readonly<{ kind: 'corrective_error' }>
   | Readonly<{ kind: 'pre_identity_start_failure'; stopFailure?: string }>
@@ -361,7 +362,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   onReconstructStarted: (() => void) | null = null
   onAuthorize: (() => void) | null = null
   onBind: ((input: BindExecutiveEpochInput) => void) | null = null
-  onFailure: (() => void) | null = null
+  formalAttemptState: 'succeeded' | 'failed' = 'succeeded'
   recoveryRawCaptures: JsonObject[] = []
   openCandidateA1: JsonObject[] = []
   malformedCandidateNotificationProjection = false
@@ -921,13 +922,13 @@ class FakeOwnerBridge implements MissionOwnerBridge {
       schema: 'mr.formal_attempt_reconciliation.v1',
       session_id: 'session.formal.test',
       attempt_id: 'attempt.formal.test',
-      attempt_state: 'succeeded',
+      attempt_state: this.formalAttemptState,
       provider_effect_certainty: 'known',
       result_digest_sha256: 'd'.repeat(64),
       raw_capture: null,
       session_was_terminal: false,
-      session_is_terminal: true,
-      result_bound_to_session: true,
+      session_is_terminal: this.formalAttemptState === 'succeeded',
+      result_bound_to_session: this.formalAttemptState === 'succeeded',
       terminal_transition_replayed: false,
     }
   }
@@ -972,7 +973,6 @@ class FakeOwnerBridge implements MissionOwnerBridge {
       ? this.latestExecutiveEpoch.goal_thread_id
       : null
     this.seedFailure(threadId, reason, input.executiveEpochId)
-    this.onFailure?.()
     return {
       executive_epoch_id: input.executiveEpochId,
       state: 'failed_before_checkpoint',
@@ -1332,6 +1332,27 @@ class ScriptedBoundary {
       assert.equal(factual.session_id, 'session.formal.test')
       assert.equal(factual.attempt_id, 'attempt.formal.test')
       await this.recordContinuation('closeout', 'strategy')
+      await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
+      )
+      return
+    }
+    if (this.scenario.kind === 'formal_attempt_failed_continue') {
+      const projected = await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_formal_attempt',
+          {
+            selected_bet_sha256: 'f'.repeat(64),
+            correction_basis: null,
+          },
+          'formal-attempt-failed',
+        ),
+      )
+      const factual = JSON.parse(projected.contentItems[0].text) as JsonObject
+      assert.equal(factual.attempt_state, 'failed')
+      assert.equal(factual.session_is_terminal, false)
+      assert.equal(factual.result_bound_to_session, false)
+      await this.recordContinuation('continue', 'formal-failure-local')
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
       )
@@ -2718,6 +2739,31 @@ test('formal execution is one explicit operational tool outside the nine semanti
   }
 })
 
+test('failed formal execution does not block an explicit continue decision or its successor', async () => {
+  const harness = await createHarness([
+    { kind: 'formal_attempt_failed_continue' },
+    { kind: 'semantic_stop' },
+  ])
+  harness.bridge.formalAttemptState = 'failed'
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.bridge.formalAttempts.length, 1)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(
+      harness.bridge.semantics.map(({ request }) =>
+        isRecordForTest(request) ? request.operation : null,
+      ),
+      ['record_strategy', 'checkpoint', 'record_strategy', 'checkpoint'],
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
 test('real TypeScript Host completes Python formal reconciliation before checkpoint continuation', async () => {
   const harness = await createHarness([
     { kind: 'real_formal_lifecycle' },
@@ -3068,9 +3114,10 @@ test('conflicting failed readback cannot replace a validated checkpoint terminal
   }
 })
 
-test('explicit Host start reopens one reconsideration epoch after a checkpointed Strategy pause', async () => {
+test('explicit Host start can reconsider a pause and continue directly into a successor', async () => {
   const harness = await createHarness([
     { kind: 'checkpoint', workerCount: 0, missionContinuation: 'pause' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
     { kind: 'semantic_stop' },
   ])
   try {
@@ -3079,14 +3126,15 @@ test('explicit Host start reopens one reconsideration epoch after a checkpointed
 
     assert.equal(paused.status, 'stopped_semantically')
     assert.equal(reconsidered.status, 'stopped_semantically')
-    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
-    assert.equal(harness.boundaryFactory.requests.length, 2)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1', 'epoch.2'])
+    assert.equal(harness.boundaryFactory.requests.length, 3)
     assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
     assert.deepEqual(
       harness.boundaryFactory.boundaries.map(({ stopCalls }) => stopCalls),
       [
         [{ threadId: 'thread.0', reason: 'owner_checkpoint' }],
         [{ threadId: 'thread.1', reason: 'owner_checkpoint' }],
+        [{ threadId: 'thread.2', reason: 'owner_checkpoint' }],
       ],
     )
     assert.match(
@@ -3096,7 +3144,16 @@ test('explicit Host start reopens one reconsideration epoch after a checkpointed
     assert.deepEqual(
       harness.bridge.semantics.map(({ request }) =>
         (request as Record<string, unknown>).operation),
-      ['interpret_material', 'record_strategy', 'checkpoint', 'record_strategy', 'checkpoint'],
+      [
+        'interpret_material',
+        'record_strategy',
+        'checkpoint',
+        'interpret_material',
+        'record_strategy',
+        'checkpoint',
+        'record_strategy',
+        'checkpoint',
+      ],
     )
     assert.deepEqual(Object.keys(harness.store.state).sort(), [
       'activeGoal',
@@ -3144,10 +3201,14 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
     assert.match(instructions, /capture-artifact:<capture_id>#<ordinal>/)
     assert.match(instructions, /Do not repeat a computation or source lookup/)
     assert.match(instructions, /Delegate only for an exact conflict or missing link/)
-    assert.match(instructions, /record truthful Strategy, checkpoint, and pause/)
+    assert.match(instructions, /record truthful Strategy, and checkpoint/)
+    assert.match(instructions, /predecessor failure alone is not a reason to pause/)
+    assert.doesNotMatch(instructions, /checkpoint, and pause/)
     assert.match(instructions, /one relevant public-source lookup/)
     assert.match(instructions, /one useful deterministic shell computation/)
     assert.match(instructions, /do not turn them into synthetic qualification/)
+    assert.match(instructions, /changes neither the mathematical bet nor Strategy/)
+    assert.match(instructions, /cannot by itself justify another pause/)
   } finally {
     await cleanup(harness)
   }
@@ -3170,7 +3231,7 @@ test('explicit Host start does not reopen a Strategy closeout', async () => {
 test('lost Host state terminalizes an owner-authorized epoch without inventing a Goal', async () => {
   const harness = await createHarness([])
   await harness.bridge.authorizeExecutiveEpoch()
-  harness.bridge.onFailure = () => harness.bridge.setContinuation('pause')
+  harness.bridge.setContinuation('pause')
   try {
     const result = await createHost(harness).run()
 
@@ -3204,7 +3265,7 @@ test('restart recovers a materialized root from its unique Goal workspace before
     executiveEpochId: 'epoch.0',
     failureReason: null,
   }
-  harness.bridge.onFailure = () => harness.bridge.setContinuation('pause')
+  harness.bridge.setContinuation('pause')
   try {
     const result = await createHost(harness).run()
 
@@ -3909,9 +3970,30 @@ test('Strategy continue at a blocked idle Goal starts a fresh successor', async 
   }
 })
 
-test('blocked idle Goal is directly failed and then obeys Strategy pause', async () => {
+test('blocked idle Goal failure stays local when unchanged Strategy continues to a successor', async () => {
+  const harness = await createHarness([
+    { kind: 'blocked_without_checkpoint' },
+    { kind: 'semantic_stop' },
+  ])
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    assert.deepEqual(
+      harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
+      ['boundary_failure'],
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('blocked idle Goal obeys an independently preexisting Strategy pause', async () => {
   const harness = await createHarness([{ kind: 'blocked_without_checkpoint' }])
-  harness.bridge.onFailure = () => harness.bridge.setContinuation('pause')
+  harness.bridge.setContinuation('pause')
   try {
     const result = await createHost(harness).run()
 
@@ -4115,7 +4197,7 @@ test('a fresh usage limit while resume activates returns the same epoch to suspe
 
 test('model contract violation retains its exact durable failure cause', async () => {
   const harness = await createHarness([{ kind: 'model_contract_violation' }])
-  harness.bridge.onFailure = () => harness.bridge.setContinuation('pause')
+  harness.bridge.setContinuation('pause')
   try {
     const result = await createHost(harness).run()
 
@@ -4218,7 +4300,7 @@ test('crash after Goal materialization but before owner bind contains the Goal a
   const workspaceRoot = await harness.allocateWorkspace()
   const authorized = await harness.bridge.authorizeExecutiveEpoch()
   const executiveEpochId = String(authorized.executive_epoch_id)
-  harness.bridge.onFailure = () => harness.bridge.setContinuation('pause')
+  harness.bridge.setContinuation('pause')
   harness.store.state = {
     ...freshState(harness.config),
     activeGoal: {

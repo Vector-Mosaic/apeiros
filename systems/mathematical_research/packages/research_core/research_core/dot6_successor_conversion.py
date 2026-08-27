@@ -39,15 +39,17 @@ OPENING_SMOKE_DISCRIMINATOR = (
     "truthful next mathematical decision, whether the result advances, redirects, "
     "or leaves the frontier unchanged."
 )
-OPENING_SMOKE_STOP_CONDITION = (
+OPENING_RESEARCH_HANDOFF_CONDITION = (
     "After the selected source, computation, and independent check have produced "
     "inspectable material and their exact decision consequences and limitations have "
-    "been interpreted and synthesized, record the current Strategy with "
-    "mission_continuation=pause and then checkpoint. If a concrete mathematical or "
-    "capability fact makes one selected input genuinely unavailable, truthfully revise "
-    "Strategy from that fact before pause/checkpoint. Elapsed time, a collaboration "
-    "wait timeout, a currently unfinished worker, provider-usage telemetry, worker "
-    "count, or a desire to finish the epoch is not such a fact."
+    "been interpreted and synthesized, record the current Strategy and checkpoint. "
+    "Keep mission_continuation=continue whenever productive research remains. A failed "
+    "process, tool route, formal Attempt, or temporarily unavailable capability changes "
+    "neither the mathematical bet nor Strategy and cannot justify Mission pause; preserve "
+    "that exact operational failure, retry only after a material correction, and continue "
+    "unaffected work. Elapsed time, a collaboration wait timeout, a currently unfinished "
+    "worker, provider-usage telemetry, worker count, or a desire to finish the epoch is "
+    "also not a Strategy reconsideration fact."
 )
 
 _OWNER_KINDS = frozenset(
@@ -450,7 +452,7 @@ def convert_dot6_successor(
         "creativity_treatment": [],
         "reconsideration_conditions": [
             {
-                "condition": OPENING_SMOKE_STOP_CONDITION,
+                "condition": OPENING_RESEARCH_HANDOFF_CONDITION,
                 "owner_refs": [],
             }
         ],
@@ -536,7 +538,7 @@ __all__ = [
     "NEUTRAL_STRATEGY_INTEGRATED_COMPARISON",
     "OPENING_SMOKE_DISCRIMINATOR",
     "OPENING_SMOKE_SELECTED_BET",
-    "OPENING_SMOKE_STOP_CONDITION",
+    "OPENING_RESEARCH_HANDOFF_CONDITION",
     "OwnerRevisionRef",
     "SuccessorConversionError",
     "SuccessorConversionResult",

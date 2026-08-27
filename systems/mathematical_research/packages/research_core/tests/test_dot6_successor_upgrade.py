@@ -27,7 +27,7 @@ from research_core.dot6_successor_conversion import (  # noqa: E402
     DOT6_TARGET_CONTRACT,
     OPENING_SMOKE_DISCRIMINATOR,
     OPENING_SMOKE_SELECTED_BET,
-    OPENING_SMOKE_STOP_CONDITION,
+    OPENING_RESEARCH_HANDOFF_CONDITION,
 )
 from research_core.evidence_store import BlobRecord, cas_relative_path  # noqa: E402
 from research_core.mission_interface import MissionInterface  # noqa: E402
@@ -1209,19 +1209,23 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                 successor_payload["reconsideration_conditions"],
                 [
                     {
-                        "condition": OPENING_SMOKE_STOP_CONDITION,
+                        "condition": OPENING_RESEARCH_HANDOFF_CONDITION,
                         "owner_refs": [],
                     }
                 ],
             )
-            persisted_stop_condition = successor_payload["reconsideration_conditions"][0][
+            persisted_handoff_condition = successor_payload["reconsideration_conditions"][0][
                 "condition"
             ]
-            self.assertIn("collaboration wait timeout", persisted_stop_condition)
-            self.assertIn("currently unfinished worker", persisted_stop_condition)
-            self.assertIn("not such a fact", persisted_stop_condition)
-            self.assertNotIn("opening smoke", persisted_stop_condition)
-            self.assertNotIn("cannot be completed", persisted_stop_condition)
+            self.assertIn("collaboration wait timeout", persisted_handoff_condition)
+            self.assertIn("currently unfinished worker", persisted_handoff_condition)
+            self.assertIn(
+                "changes neither the mathematical bet nor Strategy",
+                persisted_handoff_condition,
+            )
+            self.assertIn("cannot justify Mission pause", persisted_handoff_condition)
+            self.assertNotIn("opening smoke", persisted_handoff_condition)
+            self.assertNotIn("cannot be completed", persisted_handoff_condition)
             self.assertEqual(
                 tuple(
                     connection.execute(

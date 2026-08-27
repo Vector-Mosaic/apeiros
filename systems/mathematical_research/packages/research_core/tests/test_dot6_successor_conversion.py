@@ -179,7 +179,7 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
                 "creativity_treatment": [],
                 "reconsideration_conditions": [
                     {
-                        "condition": conversion_module.OPENING_SMOKE_STOP_CONDITION,
+                        "condition": conversion_module.OPENING_RESEARCH_HANDOFF_CONDITION,
                         "owner_refs": [],
                     }
                 ],
@@ -202,11 +202,13 @@ class Dot6SuccessorConversionTests(unittest.TestCase):
             "independent delegated check",
             "interpret",
             "synthesize",
-            "mission_continuation=pause",
+            "mission_continuation=continue",
             "checkpoint",
+            "changes neither the mathematical bet nor Strategy",
+            "cannot justify Mission pause",
             "collaboration wait timeout",
             "currently unfinished worker",
-            "not such a fact",
+            "not a Strategy reconsideration fact",
         ):
             self.assertIn(required_meaning, opening_text)
         for ambiguous_shortcut in (

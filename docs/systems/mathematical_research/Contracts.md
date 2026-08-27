@@ -217,7 +217,10 @@ worker choreography, or automatic continuation rule.
 explicit operator start may create one undecided Executive Epoch that
 reconsiders the paused Strategy from current owner state; start neither edits
 Strategy nor counts as evidence. `closeout` and an ineffective Mission remain
-terminal. No separate resume record, receipt, or lifecycle owner exists.
+terminal. A process, tool-route, provider, sandbox, Session, or Attempt failure
+is not Strategy evidence and cannot by itself authorize pause or closeout.
+Candidate A1 and substantive research judgments retain their existing pause
+meaning. No separate resume record, receipt, or lifecycle owner exists.
 
 ## Formal Session and Attempt contract
 
@@ -246,7 +249,11 @@ Restart reconciliation never relaunches an Attempt whose effect is unknown.
 is preservable only as a factual raw capture until explicit interpretation. A
 corrected retry is a new Attempt linked to the same Session and includes an
 explicit correction basis; changed semantic work requires a new
-Strategy/Context/Session.
+Strategy/Context/Session. `FAILED`, `CANCELLED`, `FORCE_STOPPED`, and `UNKNOWN`
+are operational facts only: they do not weaken or park the Session's selected
+bet, change Strategy, or justify Mission pause or closeout. Unaffected research
+continues, and the same operation is retried only after a material correction
+when it remains useful.
 
 ## Checkpoint and recovery contract
 

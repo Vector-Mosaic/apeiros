@@ -149,9 +149,10 @@ old writer/coordinator meaning.
 The successor Strategy begins launchable and selects one genuine opening
 investigation: a real public source lookup, a useful deterministic computation,
 and an independent delegated check must be interpreted and synthesized. Its
-semantic terminal condition is then to record Strategy with
-`mission_continuation=pause` and checkpoint. Those are parts of one research
-bet and stop meaning, not token, time, epoch, worker, or activity budgets.
+handoff condition is then to record Strategy and checkpoint while keeping
+`mission_continuation=continue` whenever productive research remains. This is
+part of the research bet's continuation meaning, not a token, time, epoch,
+worker, or activity budget.
 
 Conversion, inactive upgrade, deployment, and runtime start are separate
 actions. A successful local conversion test neither changes a remote workspace

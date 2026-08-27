@@ -290,6 +290,13 @@ payload, or cumulative-cost budget. Unknown effect remains unsettled and is not
 relaunched. A corrected retry is explicit, uses a new Attempt identity, and
 states the material correction basis.
 
+A failed process, tool route, provider call, sandbox launch, Session, or formal
+Attempt proves only that exact operation failed. Preserve and diagnose it,
+correct the causal boundary, and retry only if the operation remains useful.
+Do not weaken, park, or revise the selected bet, change Strategy, or pause or
+close out the Mission because of that operational fact; continue unaffected
+research.
+
 ## Checkpoint and successor
 
 Checkpoint when a concise reconstruction will preserve a consequential
