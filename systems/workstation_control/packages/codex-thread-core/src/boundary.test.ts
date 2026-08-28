@@ -928,11 +928,19 @@ test('App Server stderr logs retain content-neutral diagnostics without stderr c
   assert.equal('message' in event, false)
 })
 
-test('runtime message failures log a fixed error class without arbitrary exception text', async () => {
+test('runtime material message failures stay local and later material still delivers', async () => {
   const secretMessage = 'SECRET_TOKEN proof: hidden_counterexample'
+  const observedChildren: string[] = []
+  const stopContexts: GoalEpochStopContext[] = []
   const boundary = new FakeGoalBoundary({
-    onNativeMaterialObserved: async () => {
-      throw new Error(secretMessage)
+    onNativeMaterialObserved: async (observation) => {
+      if (observation.childThreadId === 'failing-observation') {
+        throw new Error(secretMessage)
+      }
+      observedChildren.push(observation.childThreadId)
+    },
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
     },
   })
   await boundary.startBoundedGoalEpoch(request())
@@ -942,6 +950,7 @@ test('runtime message failures log a fixed error class without arbitrary excepti
       () => boundary.deliver(spawnItem('failing-observation')),
       { message: secretMessage },
     )
+    await boundary.deliver(spawnItem('delivered-after-failure'))
   })
   const event = output
     .trim()
@@ -953,6 +962,12 @@ test('runtime message failures log a fixed error class without arbitrary excepti
   assert.doesNotMatch(output, /SECRET_TOKEN|hidden_counterexample/)
   assert.equal(event.error_class, 'Error')
   assert.equal('message' in event, false)
+  await boundary.waitForFatalBoundaryFence()
+  assert.deepEqual(observedChildren, ['delivered-after-failure'])
+  assert.deepEqual(stopContexts, [])
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'active')
+
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
 test('start launches one bounded Goal with pinned root policy and simple state', async () => {

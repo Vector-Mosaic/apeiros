@@ -1624,12 +1624,9 @@ export class CodexAppServerBoundary
     })
     this.messageQueue = next.catch((error) => {
       this.logger.error('bridge.boundary.message_failed', boundaryErrorLogFields(error))
-      this.triggerFatalContainment(
-        error instanceof GoalDelegationDepthError
-          ? 'mission_consistency_failure'
-          : 'boundary_failure',
-        error,
-      )
+      if (error instanceof GoalDelegationDepthError) {
+        this.triggerFatalContainment('mission_consistency_failure', error)
+      }
     })
     return next
   }
