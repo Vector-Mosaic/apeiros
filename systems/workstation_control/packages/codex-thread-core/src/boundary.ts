@@ -15,6 +15,7 @@ import type {
 import { createLogger } from './logger.js'
 
 type PendingRequest = {
+  method: string
   resolve: (value: any) => void
   reject: (error: Error) => void
   cleanup: () => void
@@ -1340,12 +1341,14 @@ function coerceDynamicToolResult(value: DynamicToolCallResult): DynamicToolCallR
 
 class JsonRpcResponseError extends Error {
   readonly jsonRpcCode: number | string | null
+  readonly jsonRpcMethod: string
 
-  constructor(error: any) {
+  constructor(method: string, error: any) {
     super(typeof error?.message === 'string' ? error.message : 'Codex App Server request failed')
     this.name = 'JsonRpcResponseError'
     this.jsonRpcCode =
       typeof error?.code === 'number' || typeof error?.code === 'string' ? error.code : null
+    this.jsonRpcMethod = method
   }
 }
 
@@ -1624,7 +1627,7 @@ export class CodexAppServerBoundary
       this.pending.delete(requestId)
       pending.cleanup()
       if (message.error) {
-        pending.reject(new JsonRpcResponseError(message.error))
+        pending.reject(new JsonRpcResponseError(pending.method, message.error))
       } else {
         pending.resolve(message)
       }
@@ -1692,7 +1695,7 @@ export class CodexAppServerBoundary
           abortListener = null
         }
       }
-      const pending: PendingRequest = { resolve, reject, cleanup }
+      const pending: PendingRequest = { method, resolve, reject, cleanup }
       if (signal) {
         abortListener = () => {
           if (this.pending.get(id) !== pending) {

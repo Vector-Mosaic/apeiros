@@ -33,6 +33,20 @@ const SAFE_ERROR_CLASSES = new Set([
   'JsonRpcResponseError',
   'UnknownError',
 ])
+const SAFE_JSON_RPC_METHODS = new Set([
+  'config/read',
+  'initialize',
+  'thread/archive',
+  'thread/goal/clear',
+  'thread/goal/get',
+  'thread/goal/set',
+  'thread/list',
+  'thread/read',
+  'thread/resume',
+  'thread/start',
+  'turn/interrupt',
+  'turn/start',
+])
 const FORCE_STOP_PENDING_FILE = 'force-stop.pending'
 
 type PendingForceStopReconciler = Pick<MissionHost, 'reconcilePendingExplicitForceStop'>
@@ -131,11 +145,19 @@ export function jsonRpcErrorFieldsForLog(error: unknown): Record<string, unknown
   if (errorClassForLog(error) !== 'JsonRpcResponseError') {
     return {}
   }
-  const code = (error as Error & { jsonRpcCode?: unknown }).jsonRpcCode
+  const responseError = error as Error & {
+    jsonRpcCode?: unknown
+    jsonRpcMethod?: unknown
+  }
+  const code = responseError.jsonRpcCode
+  const method = responseError.jsonRpcMethod
   return {
     json_rpc_code:
       typeof code === 'number' && Number.isSafeInteger(code) ? code : null,
     json_rpc_code_present: code !== null && code !== undefined,
+    ...(typeof method === 'string' && SAFE_JSON_RPC_METHODS.has(method)
+      ? { json_rpc_method: method }
+      : {}),
   }
 }
 

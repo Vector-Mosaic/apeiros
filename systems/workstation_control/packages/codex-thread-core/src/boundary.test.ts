@@ -504,6 +504,10 @@ class RpcLifecycleBoundary extends CodexAppServerBoundary {
   deliverResponse(id: string, result: unknown): void {
     this.dispatchDecodedMessage({ jsonrpc: '2.0', id, result })
   }
+
+  deliverError(id: string, error: unknown): void {
+    this.dispatchDecodedMessage({ jsonrpc: '2.0', id, error })
+  }
 }
 
 function spawnItem(
@@ -3580,6 +3584,41 @@ test('explicit RPC cancellation is typed and a late reply cannot satisfy another
   const next = boundary.rpc('thread/read', { threadId: 'next-thread' })
   boundary.deliverResponse('req-2', { thread: { id: 'next-thread' } })
   assert.deepEqual((await next).result, { thread: { id: 'next-thread' } })
+
+  const stopPromise = boundary.stop()
+  fakeProcess.exit(0)
+  fakeProcess.close(0)
+  await stopPromise
+})
+
+test('JSON-RPC response errors carry only the exact outgoing method and safe error fields', async () => {
+  const fakeProcess = new FakeAppServerProcess()
+  const boundary = new RpcLifecycleBoundary(fakeProcess)
+  const failed = boundary.rpc('thread/read', {
+    threadId: 'private-thread-id',
+    content: 'private-request-content',
+  })
+
+  boundary.deliverError('req-1', {
+    code: -32602,
+    message: 'request rejected',
+    data: { content: 'private-response-content' },
+  })
+
+  await assert.rejects(failed, (error: unknown) => {
+    assert.ok(error instanceof Error)
+    const rpcError = error as Error & {
+      jsonRpcCode?: unknown
+      jsonRpcMethod?: unknown
+    }
+    assert.equal(rpcError.name, 'JsonRpcResponseError')
+    assert.equal(rpcError.jsonRpcCode, -32602)
+    assert.equal(rpcError.jsonRpcMethod, 'thread/read')
+    assert.equal('params' in rpcError, false)
+    assert.equal('data' in rpcError, false)
+    assert.equal(JSON.stringify(rpcError).includes('private-'), false)
+    return true
+  })
 
   const stopPromise = boundary.stop()
   fakeProcess.exit(0)

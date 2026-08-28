@@ -90,17 +90,46 @@ test('Mission Host error logs do not trust arbitrary exception names or aggregat
 test('Mission Host error logs retain only an allowlisted concrete error class', () => {
   class JsonRpcResponseError extends Error {
     readonly jsonRpcCode = -32602
+
+    constructor(readonly jsonRpcMethod: unknown) {
+      super('SECRET_RPC_RESPONSE_BODY')
+    }
   }
   class SecretControlledClass extends Error {}
 
-  const responseError = new JsonRpcResponseError()
+  const responseError = new JsonRpcResponseError('thread/resume')
   assert.equal(errorClassForLog(responseError), 'JsonRpcResponseError')
   assert.deepEqual(jsonRpcErrorFieldsForLog(responseError), {
     json_rpc_code: -32602,
     json_rpc_code_present: true,
+    json_rpc_method: 'thread/resume',
   })
   assert.deepEqual(jsonRpcErrorFieldsForLog(new Error()), {})
   assert.equal(errorClassForLog(new SecretControlledClass()), 'Error')
+})
+
+test('Mission Host RPC error logs omit arbitrary outgoing method strings', () => {
+  class JsonRpcResponseError extends Error {
+    readonly jsonRpcCode = -32601
+
+    constructor(readonly jsonRpcMethod: unknown) {
+      super('SECRET_RPC_RESPONSE_BODY')
+    }
+  }
+
+  const fields = jsonRpcErrorFieldsForLog(
+    new JsonRpcResponseError('SECRET_ARBITRARY_RPC_METHOD'),
+  )
+
+  assert.deepEqual(fields, {
+    json_rpc_code: -32601,
+    json_rpc_code_present: true,
+  })
+  assert.doesNotMatch(JSON.stringify(fields), /SECRET_ARBITRARY_RPC_METHOD|SECRET_RPC_RESPONSE_BODY/)
+  assert.deepEqual(jsonRpcErrorFieldsForLog(new JsonRpcResponseError(null)), {
+    json_rpc_code: -32601,
+    json_rpc_code_present: true,
+  })
 })
 
 test('failed pending force reconciliation retains the marker and does not create a normal Host', async () => {
