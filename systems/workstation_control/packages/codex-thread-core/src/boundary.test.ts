@@ -1176,7 +1176,7 @@ test('cancellation with no thread/start reply reports an unknown durable effect'
   assert.equal(boundary.requests.some(({ method }) => method === 'thread/archive'), false)
 })
 
-test('cancellation drains Goal activation before containing the known root', async () => {
+test('operator cancellation drains Goal activation before suspending the known root', async () => {
   const boundary = new FakeGoalBoundary()
   const blocker = boundary.blockMethod('thread/goal/set')
   const controller = new AbortController()
@@ -1196,11 +1196,12 @@ test('cancellation drains Goal activation before containing the known root', asy
     boundary.requests.some(
       ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
     ),
-    true,
+    false,
   )
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'paused')
 })
 
-test('cancellation interrupts an unstarted first turn after Goal activation', async () => {
+test('operator cancellation suspends an unstarted first turn after Goal activation', async () => {
   const boundary = new FakeGoalBoundary()
   boundary.suppressAutomaticTurnStart = true
   const controller = new AbortController()
@@ -1217,8 +1218,9 @@ test('cancellation interrupts an unstarted first turn after Goal activation', as
     boundary.requests.some(
       ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
     ),
-    true,
+    false,
   )
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'paused')
 })
 
 test('Goal state reads propagate explicit cancellation instead of accepting stale fallback state', async () => {
@@ -2830,7 +2832,45 @@ test('provider usage limits suspend without clearing or archiving the root Goal'
   assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'usageLimited')
 })
 
-test('explicit stop arriving during usage suspension escalates to terminal containment', async () => {
+test('operator suspension preserves and resumes the exact root Goal without a successor', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
+    },
+  })
+  const goalRequest = request()
+  await boundary.startBoundedGoalEpoch(goalRequest)
+  const startsBeforeSuspension = boundary.requests.filter(
+    ({ method }) => method === 'thread/start',
+  ).length
+
+  const suspended = await boundary.pauseAndInterruptGoalEpoch(ROOT_THREAD_ID)
+
+  assert.equal(suspended.goal?.status, 'paused')
+  assert.equal(suspended.goalCleared, false)
+  assert.deepEqual(stopContexts.map(({ reason }) => reason), ['operator_stop'])
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) =>
+        (method === 'thread/goal/clear' || method === 'thread/archive') &&
+        params.threadId === ROOT_THREAD_ID,
+    ),
+    false,
+  )
+
+  const resumed = await boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, goalRequest)
+
+  assert.equal(resumed.threadId, ROOT_THREAD_ID)
+  assert.equal(
+    boundary.requests.filter(({ method }) => method === 'thread/start').length,
+    startsBeforeSuspension,
+  )
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'active')
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'boundary_failure')
+})
+
+test('ordinary operator stop arriving during usage suspension preserves the resumable root', async () => {
   let enteredUsageCallback!: () => void
   const usageCallbackEntered = new Promise<void>((resolve) => {
     enteredUsageCallback = resolve
@@ -2857,17 +2897,134 @@ test('explicit stop arriving during usage suspension escalates to terminal conta
   })
   await usageCallbackEntered
 
-  const stopping = boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  const stopping = boundary.suspendBoundedGoalEpoch(
+    ROOT_THREAD_ID,
+    undefined,
+    'operator_stop',
+  )
   releaseUsageCallback()
   const stopped = await stopping
 
-  assert.equal(stopped.goalCleared, true)
-  assert.deepEqual(stopContexts.map(({ reason }) => reason), ['usage_limited', 'operator_stop'])
+  assert.equal(stopped.goalCleared, false)
+  assert.deepEqual(stopContexts.map(({ reason }) => reason), ['usage_limited'])
   assert.equal(
     boundary.requests.some(
       ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
     ),
-    true,
+    false,
+  )
+})
+
+test('explicit force-stop terminalizes an already operator-suspended root', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.pauseAndInterruptGoalEpoch(ROOT_THREAD_ID)
+
+  const forced = await boundary.stopBoundedGoalEpoch(
+    ROOT_THREAD_ID,
+    'explicit_force_stop',
+  )
+
+  assert.equal(forced.goalCleared, false)
+  assert.deepEqual(stopContexts.map(({ reason }) => reason), [
+    'operator_stop',
+    'explicit_force_stop',
+  ])
+  assert.equal(
+    boundary.requests.some(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ),
+    false,
+  )
+})
+
+test('direct explicit force-stop kills the active App Server before control RPC containment', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
+    },
+  })
+  const fakeProcess = new FakeAppServerProcess()
+  const internals = boundary as unknown as {
+    child: FakeAppServerProcess
+    childClosed: boolean
+    markProcessExited: (code: number | null) => void
+    onProcessClose: (code: number | null) => Promise<void>
+  }
+  internals.child = fakeProcess
+  internals.childClosed = false
+  fakeProcess.once('exit', (code: number | null) => internals.markProcessExited(code))
+  fakeProcess.once('close', (code: number | null) => {
+    void internals.onProcessClose(code)
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const requestsBeforeForce = boundary.requests.length
+  boundary.blockMethod('thread/list')
+
+  const forcing = boundary.stopBoundedGoalEpoch(
+    ROOT_THREAD_ID,
+    'explicit_force_stop',
+  )
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  assert.deepEqual(fakeProcess.killSignals, ['SIGKILL'])
+  assert.deepEqual(boundary.requests.slice(requestsBeforeForce), [])
+
+  fakeProcess.exit(null)
+  fakeProcess.close(null)
+  const forced = await forcing
+
+  assert.equal(forced.goalCleared, false)
+  assert.equal(forced.appServerTerminated, true)
+  assert.deepEqual(stopContexts.map(({ reason }) => reason), ['explicit_force_stop'])
+  assert.deepEqual(boundary.requests.slice(requestsBeforeForce), [])
+  await boundary.stop()
+})
+
+test('explicit force-stop terminalizes an in-flight operator suspension', async () => {
+  let enteredOperatorCallback!: () => void
+  const operatorCallbackEntered = new Promise<void>((resolve) => {
+    enteredOperatorCallback = resolve
+  })
+  let releaseOperatorCallback!: () => void
+  const operatorCallbackRelease = new Promise<void>((resolve) => {
+    releaseOperatorCallback = resolve
+  })
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
+      if (context.reason === 'operator_stop') {
+        enteredOperatorCallback()
+        await operatorCallbackRelease
+      }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const suspending = boundary.pauseAndInterruptGoalEpoch(ROOT_THREAD_ID)
+  await operatorCallbackEntered
+
+  const forcing = boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'explicit_force_stop')
+  releaseOperatorCallback()
+  await suspending
+  const forced = await forcing
+
+  assert.equal(forced.goalCleared, false)
+  assert.deepEqual(stopContexts.map(({ reason }) => reason), [
+    'operator_stop',
+    'explicit_force_stop',
+  ])
+  assert.equal(
+    boundary.requests.filter(
+      ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
+    ).length,
+    0,
   )
 })
 
@@ -3022,9 +3179,9 @@ test('cancellation drains a late thread/resume reply before containing the exact
     boundary.requests
       .filter(({ method }) => method === 'thread/archive')
       .map(({ params }) => params.threadId),
-    [ROOT_THREAD_ID],
+    [],
   )
-  assert.equal(boundary.goals.has(ROOT_THREAD_ID), false)
+  assert.equal(boundary.goals.has(ROOT_THREAD_ID), true)
   assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'usageLimited')
   await new Promise<void>((resolve) => setImmediate(resolve))
   assert.equal(
@@ -3059,7 +3216,7 @@ test('resume contract drift leaves the usage suspension managed until explicit t
   )
 })
 
-test('operator abort during resume terminally contains instead of re-suspending as usage', async () => {
+test('operator abort during resume returns the exact root to nonterminal suspension', async () => {
   const boundary = new FakeGoalBoundary()
   await boundary.startBoundedGoalEpoch(request())
   const limitedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
@@ -3085,7 +3242,7 @@ test('operator abort during resume terminally contains instead of re-suspending 
     boundary.requests.some(
       ({ method, params }) => method === 'thread/archive' && params.threadId === ROOT_THREAD_ID,
     ),
-    true,
+    false,
   )
 })
 
@@ -3345,6 +3502,31 @@ test('graceful stop sends TERM and waits for process close without a hidden dead
   fakeProcess.close(0)
   await stopPromise
   assert.equal(settled, true)
+})
+
+test('explicit force-stop escalates TERM to KILL and releases a hung control RPC', async () => {
+  const fakeProcess = new FakeAppServerProcess()
+  const boundary = new RpcLifecycleBoundary(fakeProcess)
+  const pending = boundary.rpc('thread/goal/get', { threadId: ROOT_THREAD_ID })
+  const rejected = assert.rejects(pending, /explicit force-stop test|stopped/)
+  const gracefulStop = boundary.stop()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(fakeProcess.killSignals, ['SIGTERM'])
+
+  const forceTerminate = (
+    boundary as unknown as {
+      forceTerminateDedicatedAppServer: (reason: string) => Promise<void>
+    }
+  ).forceTerminateDedicatedAppServer('explicit force-stop test')
+
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(fakeProcess.killSignals, ['SIGTERM', 'SIGKILL'])
+
+  fakeProcess.exit(null)
+  fakeProcess.close(null)
+  await forceTerminate
+  await gracefulStop
+  await rejected
 })
 
 test('graceful stop tolerates a false TERM return followed by authoritative process close', async () => {

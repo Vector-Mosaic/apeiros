@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 
-import { serializeErrorForLog } from './main.js'
+import { consumePendingForceStop, serializeErrorForLog } from './main.js'
 import { MissionBridgeError } from './mission-bridge.js'
 
 test('Mission Host error logs remove raw bridge and owner content while retaining safe diagnostics', () => {
@@ -74,4 +77,29 @@ test('Mission Host error logs do not trust arbitrary exception names or aggregat
     cause_count: 2,
     causes: [{ type: 'Error' }, { type: 'UnknownError' }],
   })
+})
+
+test('failed pending force reconciliation retains the marker and does not create a normal Host', async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-force-intent-'))
+  const markerPath = path.join(root, 'force-stop.pending')
+  await fs.promises.writeFile(markerPath, '', { flag: 'wx' })
+  let hostCount = 0
+  try {
+    await assert.rejects(
+      consumePendingForceStop(root, () => {
+        hostCount += 1
+        return {
+          async reconcilePendingExplicitForceStop(): Promise<void> {
+            throw new Error('owner reconciliation failed')
+          },
+        }
+      }),
+      /owner reconciliation failed/,
+    )
+
+    assert.equal(hostCount, 1)
+    assert.equal(fs.existsSync(markerPath), true)
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
 })

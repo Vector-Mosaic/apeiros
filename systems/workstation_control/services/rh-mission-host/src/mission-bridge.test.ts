@@ -651,3 +651,44 @@ test('Python bridge explicit cancellation terminates and drains every outstandin
   await rejected
   assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
 })
+
+test('Python bridge force cancellation escalates an outstanding graceful cancellation', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-force-escalation-')
+  let started!: () => void
+  const didStart = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  let cancelled!: () => void
+  const didCancel = new Promise<void>((resolve) => {
+    cancelled = resolve
+  })
+  let forced!: () => void
+  const didForce = new Promise<void>((resolve) => {
+    forced = resolve
+  })
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, _args, options) => {
+    started()
+    options.signal.addEventListener('abort', cancelled, { once: true })
+    await new Promise<void>((resolve) => {
+      options.forceSignal.addEventListener('abort', () => {
+        forced()
+        resolve()
+      }, { once: true })
+    })
+    return { exitCode: 1, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+
+  const pending = bridge.reconstruct()
+  const rejected = assert.rejects(pending, (error: unknown) => {
+    assert.ok(error instanceof MissionBridgeCancelledError)
+    assert.equal(error.reason, 'explicit_force_stop')
+    return true
+  })
+  await didStart
+  const graceful = bridge.cancelOutstanding('operator_stop')
+  await didCancel
+  const force = bridge.cancelOutstanding('explicit_force_stop')
+  await didForce
+  await Promise.all([graceful, force, rejected])
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})

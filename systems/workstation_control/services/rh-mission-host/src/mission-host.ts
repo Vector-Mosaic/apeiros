@@ -15,6 +15,7 @@ import type {
   GoalEpochStopContext as CodexGoalStopContext,
   GoalEpochStopReason,
   GoalEpochStopResult,
+  GoalEpochSuspensionReason,
 } from '../../../packages/codex-thread-core/dist/index.js'
 import { GoalEpochCancelledError } from '../../../packages/codex-thread-core/dist/index.js'
 
@@ -54,6 +55,7 @@ const GOAL_STOP_REASONS = new Set<string>([
   'owner_checkpoint',
   'usage_limited',
   'operator_stop',
+  'explicit_force_stop',
   'boundary_shutdown',
   'turn_start_failure',
   'model_contract_violation',
@@ -85,6 +87,7 @@ export interface CodexEpochBoundary {
       phase: 'pending' | 'registered'
       expectedObjective: string
     }>,
+    reason?: GoalEpochSuspensionReason,
   ): Promise<GoalEpochStopResult>
   stopBoundedGoalEpoch(
     threadId: string,
@@ -150,6 +153,17 @@ type EpochMonitorResult =
   | Readonly<{ status: 'completed'; reconstruction: JsonObject }>
   | Readonly<{ status: 'usage_limited' }>
   | Readonly<{ status: 'operator_stop' }>
+
+type GoalSuspensionResult =
+  | Readonly<{
+      status: 'suspended'
+      reason: GoalEpochSuspensionReason
+      reconstruction: JsonObject
+    }>
+  | Readonly<{
+      status: 'checkpointed' | 'force_stopped'
+      reconstruction: JsonObject
+    }>
 
 type ReconstructedEpoch = Readonly<{
   executiveEpochId: string
@@ -298,6 +312,10 @@ function goalStopReason(value: string | null): GoalEpochStopReason {
     : 'boundary_failure'
 }
 
+function isExplicitForceStop(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true && signal.reason === 'explicit_force_stop'
+}
+
 function exactKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
   const actual = Object.keys(value).sort()
   const wanted = [...expected].sort()
@@ -366,8 +384,11 @@ function assertActiveGoal(value: unknown, config: MissionHostConfig): asserts va
   if (value.failureReason !== null) {
     requiredText(value.failureReason, 'active Goal failureReason')
   }
-  if (value.phase === 'suspended' && value.failureReason !== USAGE_LIMITED_REASON) {
-    throw new Error('suspended Goal must retain its exact usage-limit reason')
+  if (
+    value.phase === 'suspended' &&
+    ![USAGE_LIMITED_REASON, 'operator_stop'].includes(String(value.failureReason))
+  ) {
+    throw new Error('suspended Goal must retain its exact suspension reason')
   }
   if (value.phase === 'checkpointed' && value.failureReason !== null) {
     throw new Error('checkpointed Goal cannot retain a failure reason')
@@ -1501,6 +1522,8 @@ export class MissionHost {
   private activeBoundary: CodexEpochBoundary | null = null
   private operatorSignal: AbortSignal | undefined
   private usageLimitedGeneration = 0
+  private explicitForceStopRequested = false
+  private explicitForceStopOperation: Promise<JsonObject | null> | null = null
   private readonly pagedToolResults = new Map<string, PagedToolResult>()
   private readonly historicalEpochBindings = new Map<string, string>()
   private readonly admittedNotificationOperations = new Set<string>()
@@ -1514,6 +1537,118 @@ export class MissionHost {
     private readonly allocateGoalWorkspace: GoalWorkspaceAllocator = () => allocateEmptyGoalWorkspace(config),
     private readonly notificationSink: MissionNotificationSink | null = null,
   ) {}
+
+  private async beginExplicitForceStop(
+    recovery?: Readonly<{
+      phase: 'pending' | 'registered'
+      expectedObjective: string
+    }>,
+  ): Promise<JsonObject | null> {
+    this.explicitForceStopRequested = true
+    if (this.explicitForceStopOperation) {
+      return this.explicitForceStopOperation
+    }
+    const boundary = this.activeBoundary
+    const bridge = this.bridge
+    const active = this.activeGoal
+    const threadId = active?.threadId ?? null
+    const operation = (async () => {
+      if (boundary && threadId !== null) {
+        const contained = await this.containActive(
+          boundary,
+          'explicit_force_stop',
+          'explicit_force_stop',
+          recovery,
+        )
+        return contained.reconstruction
+      }
+      if (
+        bridge &&
+        active?.phase === 'suspended' &&
+        threadId !== null
+      ) {
+        return this.withBoundary(active.workspaceRoot, async (recoveryBoundary) => {
+          // The retained Goal is not resumed here. Re-enter only the registered
+          // recovery phase so the terminal callback can durably replace the
+          // suspension reason while the force-stop boundary owns containment.
+          active.phase = 'registered'
+          await this.saveState()
+          const contained = await this.containActive(
+            recoveryBoundary,
+            'explicit_force_stop',
+            'explicit_force_stop',
+            {
+              phase: 'registered',
+              expectedObjective: active.objective,
+            },
+          )
+          return contained.reconstruction
+        })
+      }
+      if (bridge) {
+        await bridge.cancelOutstanding('explicit_force_stop')
+      }
+      return null
+    })()
+    this.explicitForceStopOperation = operation
+    try {
+      const result = await operation
+      if (result === null && this.explicitForceStopOperation === operation) {
+        this.explicitForceStopOperation = null
+      }
+      return result
+    } catch (error) {
+      if (this.explicitForceStopOperation === operation) {
+        this.explicitForceStopOperation = null
+      }
+      throw error
+    }
+  }
+
+  async requestExplicitForceStop(): Promise<void> {
+    await this.beginExplicitForceStop()
+  }
+
+  async reconcilePendingExplicitForceStop(): Promise<void> {
+    this.explicitForceStopRequested = true
+    this.state = await this.stateStore.load()
+    this.activeGoal = this.state.activeGoal
+    if (this.activeGoal === null) {
+      return
+    }
+    this.bridge = this.bridgeFactory()
+    const active = this.requireActive()
+    const reconstruction = await this.reconstruct()
+    const epoch = epochFromReconstruction(reconstruction)
+    if (
+      active.threadId !== null &&
+      active.executiveEpochId !== null &&
+      epoch?.state === 'checkpointed' &&
+      epoch.executiveEpochId === active.executiveEpochId &&
+      epoch.epochThreadId === active.threadId
+    ) {
+      active.phase = 'checkpointed'
+      active.failureReason = null
+      await this.saveState()
+      await this.withBoundary(active.workspaceRoot, (boundary) => this.containActive(
+        boundary,
+        'owner_checkpoint',
+        'owner_checkpoint',
+        {
+          phase: 'registered',
+          expectedObjective: active.objective,
+        },
+      ))
+      return
+    }
+    if (active.phase === 'suspended' && active.threadId !== null) {
+      await this.beginExplicitForceStop()
+      return
+    }
+    const forceSignal = new AbortController()
+    forceSignal.abort('explicit_force_stop')
+    await this.reconcilePersistedCancellation(forceSignal.signal)
+  }
 
   private publishNotification(notification: AgentCommunicationsNotification): void {
     if (
@@ -2115,7 +2250,6 @@ export class MissionHost {
       failed = true
       failure = error
     }
-    this.activeBoundary = null
     try {
       await boundary.stop()
     } catch (error) {
@@ -2126,6 +2260,8 @@ export class MissionHost {
           )
         : error
       failed = true
+    } finally {
+      this.activeBoundary = null
     }
     if (failed) {
       throw failure
@@ -2180,7 +2316,10 @@ export class MissionHost {
     await this.saveState()
   }
 
-  async onEpochIdentityMaterialized(identity: GoalEpochMaterializedIdentity): Promise<void> {
+  async onEpochIdentityMaterialized(
+    identity: GoalEpochMaterializedIdentity,
+    bindingSignal: AbortSignal | null = this.operatorSignal ?? null,
+  ): Promise<void> {
     const active = this.requireActive()
     const state = this.requireState()
     if (
@@ -2208,7 +2347,7 @@ export class MissionHost {
         rootThreadId,
         workspaceRoot: active.workspaceRoot,
       },
-      this.operatorSignal,
+      bindingSignal ?? undefined,
     )
     if (
       !exactKeys(bound, [
@@ -2378,10 +2517,18 @@ export class MissionHost {
     const resourceFailureReason =
       context.reason === 'usage_limited'
         ? USAGE_LIMITED_REASON
+        : context.reason === 'operator_stop'
+          ? context.reason
+          : context.reason === 'explicit_force_stop'
+            ? context.reason
         : context.reason === 'model_contract_violation'
           ? context.reason
           : null
-    if (resourceFailureReason && active.failureReason === null) {
+    if (
+      resourceFailureReason &&
+      active.phase !== 'checkpointed' &&
+      (active.failureReason === null || context.reason === 'explicit_force_stop')
+    ) {
       active.failureReason = resourceFailureReason
       await this.saveState()
     }
@@ -2525,22 +2672,46 @@ export class MissionHost {
       phase: 'pending' | 'registered'
       expectedObjective: string
     }>,
-  ): Promise<JsonObject> {
+    reason: GoalEpochSuspensionReason = 'usage_limited',
+  ): Promise<GoalSuspensionResult> {
     const active = this.requireActive()
     if (active.threadId === null || active.executiveEpochId === null) {
       throw new Error('cannot suspend an Executive Epoch before Goal binding')
     }
-    const suspended = await boundary.suspendBoundedGoalEpoch(active.threadId, recovery)
+    const suspended = await boundary.suspendBoundedGoalEpoch(active.threadId, recovery, reason)
+    if (this.explicitForceStopRequested) {
+      const forcedReconstruction = await this.beginExplicitForceStop(recovery)
+      if (forcedReconstruction !== null) {
+        return { status: 'force_stopped', reconstruction: forcedReconstruction }
+      }
+    }
+    const suspendedGoal = suspended.goal
     if (
       suspended.threadId !== active.threadId ||
-      suspended.goal?.status !== 'usageLimited' ||
-      suspended.goal.objective !== active.objective ||
+      suspendedGoal === null ||
+      !['usageLimited', 'paused'].includes(suspendedGoal.status) ||
+      suspendedGoal.objective !== active.objective ||
       suspended.goalCleared
     ) {
-      throw new Error('Codex boundary did not retain the exact usage-limited Goal')
+      throw new Error('Codex boundary did not retain the exact suspended Goal')
     }
+    const actualReason: GoalEpochSuspensionReason =
+      suspendedGoal.status === 'usageLimited' ? 'usage_limited' : 'operator_stop'
     const reconstruction = await this.reconstruct()
     const epoch = epochFromReconstruction(reconstruction)
+    if (
+      epoch?.state === 'checkpointed' &&
+      epoch.executiveEpochId === active.executiveEpochId &&
+      epoch.epochThreadId === active.threadId
+    ) {
+      const contained = await this.containActive(
+        boundary,
+        'owner_checkpoint',
+        'owner_checkpoint',
+        recovery,
+      )
+      return { status: 'checkpointed', reconstruction: contained.reconstruction }
+    }
     if (
       epoch?.state !== 'bound' ||
       epoch.executiveEpochId !== active.executiveEpochId ||
@@ -2549,9 +2720,71 @@ export class MissionHost {
       throw new Error('owner reconstruction did not retain the exact bound suspended epoch')
     }
     active.phase = 'suspended'
-    active.failureReason = USAGE_LIMITED_REASON
+    active.failureReason = actualReason === 'usage_limited' ? USAGE_LIMITED_REASON : 'operator_stop'
     await this.saveState()
-    return reconstruction
+    return { status: 'suspended', reason: actualReason, reconstruction }
+  }
+
+  private resultFromSuspension(suspended: GoalSuspensionResult): EpochMonitorResult {
+    if (suspended.status !== 'suspended') {
+      return { status: 'completed', reconstruction: suspended.reconstruction }
+    }
+    return suspended.reason === 'usage_limited'
+      ? { status: 'usage_limited' }
+      : { status: 'operator_stop' }
+  }
+
+  private async reconcileOperatorStop(
+    boundary: CodexEpochBoundary,
+    signal: AbortSignal,
+    recovery?: Readonly<{
+      phase: 'pending' | 'registered'
+      expectedObjective: string
+    }>,
+  ): Promise<EpochMonitorResult> {
+    if (isExplicitForceStop(signal) || this.explicitForceStopRequested) {
+      const forcedReconstruction = await this.beginExplicitForceStop(recovery)
+      return forcedReconstruction === null
+        ? { status: 'operator_stop' }
+        : { status: 'completed', reconstruction: forcedReconstruction }
+    }
+    const active = this.requireActive()
+    const reconstruction = await this.reconstruct()
+    const epoch = epochFromReconstruction(reconstruction)
+    if (
+      epoch?.state === 'checkpointed' &&
+      epoch.executiveEpochId === active.executiveEpochId &&
+      epoch.epochThreadId === active.threadId
+    ) {
+      const contained = await this.containActive(
+        boundary,
+        'owner_checkpoint',
+        'owner_checkpoint',
+        recovery,
+      )
+      return { status: 'completed', reconstruction: contained.reconstruction }
+    }
+    if (
+      epoch?.state === 'bound' &&
+      epoch.executiveEpochId === active.executiveEpochId &&
+      epoch.epochThreadId === active.threadId
+    ) {
+      const suspended = await this.suspendActive(boundary, recovery, 'operator_stop')
+      if (this.explicitForceStopRequested) {
+        const forcedReconstruction = await this.beginExplicitForceStop(recovery)
+        if (forcedReconstruction !== null) {
+          return { status: 'completed', reconstruction: forcedReconstruction }
+        }
+      }
+      return this.resultFromSuspension(suspended)
+    }
+    const contained = await this.containActive(
+      boundary,
+      'operator_stop',
+      'operator_stop',
+      recovery,
+    )
+    return { status: 'completed', reconstruction: contained.reconstruction }
   }
 
   private async reconcileUnmaterializedStart(
@@ -2767,13 +3000,12 @@ export class MissionHost {
       return { status: 'completed', reconstruction: contained.reconstruction }
     }
     for (;;) {
-      if (signal?.aborted) {
-        await this.containActive(boundary, 'operator_stop', 'operator_stop')
-        return { status: 'operator_stop' }
-      }
       const committedBeforeRead = await completeCommittedCheckpoint()
       if (committedBeforeRead) {
         return committedBeforeRead
+      }
+      if (signal?.aborted) {
+        return this.reconcileOperatorStop(boundary, signal)
       }
       const observed = await boundary.readGoalEpochState(identity.threadId, signal)
       const committedDuringRead = await completeCommittedCheckpoint()
@@ -2809,8 +3041,8 @@ export class MissionHost {
       if (observed.goal?.status === 'usageLimited' || active.failureReason === USAGE_LIMITED_REASON) {
         active.failureReason = USAGE_LIMITED_REASON
         await this.saveState()
-        await this.suspendActive(boundary)
-        return { status: 'usage_limited' }
+        const suspended = await this.suspendActive(boundary)
+        return this.resultFromSuspension(suspended)
       }
       if (!observed.goal || ['paused', 'blocked'].includes(observed.goal.status)) {
         throw new Error(`Executive Epoch reached non-success terminal ${observed.goal?.status ?? 'goal_absent'}`)
@@ -2839,13 +3071,12 @@ export class MissionHost {
       } catch (error) {
         if (this.activeGoal?.threadId !== null && this.activeGoal?.phase !== 'authorized') {
           try {
-            const reason = signal?.aborted ? 'operator_stop' : 'turn_start_failure'
-            await this.containActive(boundary, reason, reason)
+            if (signal?.aborted) {
+              return await this.reconcileOperatorStop(boundary, signal)
+            }
+            await this.containActive(boundary, 'turn_start_failure', 'turn_start_failure')
           } catch (containmentError) {
             throw new AggregateError([error, containmentError], 'Goal start failed and containment failed')
-          }
-          if (signal?.aborted) {
-            return { status: 'operator_stop' }
           }
           throw error
         } else if (
@@ -2853,7 +3084,11 @@ export class MissionHost {
           this.activeGoal?.phase === 'authorized'
         ) {
           const active = this.activeGoal
-          const reason = signal?.aborted ? 'operator_stop' : 'turn_start_failure'
+          const reason = signal?.aborted
+            ? isExplicitForceStop(signal) || this.explicitForceStopRequested
+              ? 'explicit_force_stop'
+              : 'operator_stop'
+            : 'turn_start_failure'
           let reconciled: Readonly<{ reconstruction: JsonObject; terminalized: boolean }>
           try {
             reconciled = await this.reconcileUnmaterializedStart(active, reason)
@@ -2886,17 +3121,21 @@ export class MissionHost {
       } catch (error) {
         if (this.activeGoal) {
           if (this.requireActive().phase === 'checkpointed') {
-            throw error
+            const contained = await this.containActive(
+              boundary,
+              'owner_checkpoint',
+              'owner_checkpoint',
+            )
+            return { status: 'completed', reconstruction: contained.reconstruction }
           }
           try {
             if (signal?.aborted) {
-              await this.containActive(boundary, 'operator_stop', 'operator_stop')
-              return { status: 'operator_stop' }
+              return await this.reconcileOperatorStop(boundary, signal)
             }
             const retainedReason = this.requireActive().failureReason
             if (retainedReason === USAGE_LIMITED_REASON) {
-              await this.suspendActive(boundary)
-              return { status: 'usage_limited' }
+              const suspended = await this.suspendActive(boundary)
+              return this.resultFromSuspension(suspended)
             }
             const failureReason = retainedReason ?? 'boundary_failure'
             const contained = await this.containActive(
@@ -2941,9 +3180,9 @@ export class MissionHost {
     return this.withBoundary(active.workspaceRoot, async (boundary) => {
       // `registered` opens only the Host-side callback lane. The boundary still
       // denies tools until the resumed Goal emits its next turn/started event.
-      // Keep the usage marker durable until activation succeeds. A crash before
-      // that point is recovered by finishing suspension, never by treating the
-      // owner-bound epoch as an ordinary dead runner.
+      // Keep the suspension reason durable until activation succeeds. A crash
+      // before that point is recovered by finishing suspension, never by
+      // treating the owner-bound epoch as an ordinary dead runner.
       active.phase = 'registered'
       await this.saveState()
       const usageGeneration = this.usageLimitedGeneration
@@ -2968,16 +3207,21 @@ export class MissionHost {
           throw error
         }
         if (this.requireActive().phase === 'checkpointed') {
-          throw error
+          const contained = await this.containActive(
+            boundary,
+            'owner_checkpoint',
+            'owner_checkpoint',
+            recovery,
+          )
+          return { status: 'completed', reconstruction: contained.reconstruction }
         }
         try {
           if (signal?.aborted) {
-            await this.containActive(boundary, 'operator_stop', 'operator_stop', recovery)
-            return { status: 'operator_stop' }
+            return await this.reconcileOperatorStop(boundary, signal, recovery)
           }
           if (this.usageLimitedGeneration !== usageGeneration) {
-            await this.suspendActive(boundary, recovery)
-            return { status: 'usage_limited' }
+            const suspended = await this.suspendActive(boundary, recovery)
+            return this.resultFromSuspension(suspended)
           }
           await this.containActive(boundary, 'boundary_failure', 'boundary_failure', recovery)
         } catch (containmentError) {
@@ -2991,33 +3235,41 @@ export class MissionHost {
     }, signal)
   }
 
-  private async durableGoalRequiresUsageSuspension(
+  private async durableGoalSuspensionReason(
     boundary: CodexEpochBoundary,
     active: ActiveGoalState,
-  ): Promise<boolean> {
+  ): Promise<GoalEpochSuspensionReason | null> {
     const threadId = boundThreadId(active)
     const goal = await boundary.getThreadGoal(threadId)
     if (goal === null) {
-      return false
+      return null
     }
     if (goal.threadId !== threadId || goal.objective !== active.objective) {
       throw new Error('persisted Codex Goal differs from the owner-bound Executive Epoch')
     }
-    if (goal.status !== 'usageLimited') {
-      return false
+    if (goal.status === 'usageLimited') {
+      active.failureReason = USAGE_LIMITED_REASON
+      await this.saveState()
+      return 'usage_limited'
     }
-    active.failureReason = USAGE_LIMITED_REASON
-    await this.saveState()
-    return true
+    if (goal.status === 'paused') {
+      active.failureReason = 'operator_stop'
+      await this.saveState()
+      return 'operator_stop'
+    }
+    return null
   }
 
   private async recoverActiveGoal(
     reconstruction: JsonObject,
     signal?: AbortSignal,
-  ): Promise<Readonly<{ reconstruction: JsonObject; usageLimited: boolean }>> {
+  ): Promise<Readonly<{
+    reconstruction: JsonObject
+    suspension: GoalEpochSuspensionReason | null
+  }>> {
     const active = this.requireState().activeGoal
     if (!active) {
-      return { reconstruction, usageLimited: false }
+      return { reconstruction, suspension: null }
     }
     this.activeGoal = active
     const ownerEpoch = epochFromReconstruction(reconstruction)
@@ -3048,16 +3300,18 @@ export class MissionHost {
         ),
         signal,
       )
-      return { reconstruction: contained.reconstruction, usageLimited: false }
+      return { reconstruction: contained.reconstruction, suspension: null }
     }
     if (active.phase === 'suspended') {
       throw new Error('suspended Goal must use the explicit resume lifecycle')
     }
     if (
-      active.failureReason === USAGE_LIMITED_REASON &&
+      [USAGE_LIMITED_REASON, 'operator_stop'].includes(String(active.failureReason)) &&
       active.threadId !== null &&
       active.executiveEpochId !== null
     ) {
+      const suspension: GoalEpochSuspensionReason =
+        active.failureReason === USAGE_LIMITED_REASON ? 'usage_limited' : 'operator_stop'
       const rootThreadId = active.threadId
       this.historicalEpochBindings.set(rootThreadId, active.executiveEpochId)
       const observed = epochFromReconstruction(reconstruction)
@@ -3066,28 +3320,30 @@ export class MissionHost {
         observed.executiveEpochId !== active.executiveEpochId ||
         observed.epochThreadId !== rootThreadId
       ) {
-        throw new Error('owner reconstruction cannot identify the interrupted usage suspension')
+        throw new Error('owner reconstruction cannot identify the interrupted Goal suspension')
       }
       const phase = active.phase === 'pending' ? 'pending' : 'registered'
-      const suspendedReconstruction = await this.withBoundary(
+      const suspended = await this.withBoundary(
         active.workspaceRoot,
         (boundary) => this.suspendActive(boundary, {
           phase,
           expectedObjective: active.objective,
-        }),
+        }, suspension),
         signal,
       )
-      return { reconstruction: suspendedReconstruction, usageLimited: true }
+      return {
+        reconstruction: suspended.reconstruction,
+        suspension: suspended.status === 'suspended' ? suspended.reason : null,
+      }
     }
     if (active.phase === 'planned') {
       const reconciled = await this.reconcileUnmaterializedStart(
         active,
         active.failureReason ?? 'dead_runner_recovery',
       )
-      const terminal = epochFromReconstruction(reconciled.reconstruction)
       return {
         reconstruction: reconciled.reconstruction,
-        usageLimited: terminal?.failureReason === USAGE_LIMITED_REASON,
+        suspension: null,
       }
     }
     if (active.phase === 'authorized' || active.threadId === null) {
@@ -3098,22 +3354,25 @@ export class MissionHost {
             active,
             active.failureReason ?? 'dead_runner_recovery',
           )
-          const terminal = epochFromReconstruction(reconciled.reconstruction)
           return {
             reconstruction: reconciled.reconstruction,
-            usageLimited: terminal?.failureReason === USAGE_LIMITED_REASON,
+            suspension: null,
           }
         }
         await this.onEpochIdentityMaterialized({
           threadId: materialized.threadId,
           workspaceRoot: active.workspaceRoot,
         })
-        if (await this.durableGoalRequiresUsageSuspension(boundary, active)) {
-          const suspendedReconstruction = await this.suspendActive(boundary, {
+        const suspension = await this.durableGoalSuspensionReason(boundary, active)
+        if (suspension !== null) {
+          const suspended = await this.suspendActive(boundary, {
             phase: 'pending',
             expectedObjective: active.objective,
-          })
-          return { reconstruction: suspendedReconstruction, usageLimited: true }
+          }, suspension)
+          return {
+            reconstruction: suspended.reconstruction,
+            suspension: suspended.status === 'suspended' ? suspended.reason : null,
+          }
         }
         const contained = await this.containActive(
           boundary,
@@ -3126,7 +3385,7 @@ export class MissionHost {
         )
         return {
           reconstruction: contained.reconstruction,
-          usageLimited: contained.terminal.failureReason === USAGE_LIMITED_REASON,
+          suspension: null,
         }
       }, signal)
     }
@@ -3143,12 +3402,16 @@ export class MissionHost {
       throw new Error('owner reconstruction cannot identify the persisted active Goal')
     }
     return this.withBoundary(active.workspaceRoot, async (boundary) => {
-      if (await this.durableGoalRequiresUsageSuspension(boundary, active)) {
-        const suspendedReconstruction = await this.suspendActive(boundary, {
+      const suspension = await this.durableGoalSuspensionReason(boundary, active)
+      if (suspension !== null) {
+        const suspended = await this.suspendActive(boundary, {
           phase: recoveryPhase,
           expectedObjective: active.objective,
-        })
-        return { reconstruction: suspendedReconstruction, usageLimited: true }
+        }, suspension)
+        return {
+          reconstruction: suspended.reconstruction,
+          suspension: suspended.status === 'suspended' ? suspended.reason : null,
+        }
       }
       const contained = await this.containActive(
         boundary,
@@ -3161,13 +3424,65 @@ export class MissionHost {
       )
       return {
         reconstruction: contained.reconstruction,
-        usageLimited: contained.terminal.failureReason === USAGE_LIMITED_REASON,
+        suspension: null,
       }
     }, signal)
   }
 
+  private async reconcilePersistedCancellation(
+    signal: AbortSignal,
+  ): Promise<MissionHostRunResult> {
+    const persisted = this.requireState().activeGoal
+    if (persisted === null) {
+      return { status: 'operator_stopped' }
+    }
+    this.activeGoal = persisted
+    const forceRequested = isExplicitForceStop(signal) || this.explicitForceStopRequested
+    const failureReason = forceRequested ? 'explicit_force_stop' : 'operator_stop'
+    if (persisted.phase === 'suspended' && !forceRequested) {
+      return persisted.failureReason === USAGE_LIMITED_REASON
+        ? { status: 'usage_limited' }
+        : { status: 'operator_stopped' }
+    }
+    if (persisted.phase === 'planned') {
+      await this.reconcileUnmaterializedStart(persisted, failureReason)
+      return { status: 'operator_stopped' }
+    }
+    return this.withBoundary(persisted.workspaceRoot, async (boundary) => {
+      let active = this.requireActive()
+      if (active.phase === 'authorized' && active.threadId === null) {
+        const materialized = await boundary.findMaterializedGoalEpoch()
+        if (materialized === null) {
+          await this.reconcileUnmaterializedStart(active, failureReason)
+          return { status: 'operator_stopped' }
+        }
+        await this.onEpochIdentityMaterialized(
+          {
+            threadId: materialized.threadId,
+            workspaceRoot: active.workspaceRoot,
+          },
+          null,
+        )
+        active = this.requireActive()
+      }
+      if (active.threadId === null) {
+        await this.reconcileUnmaterializedStart(active, failureReason)
+        return { status: 'operator_stopped' }
+      }
+      const recovery = {
+        phase: active.phase === 'pending' ? 'pending' as const : 'registered' as const,
+        expectedObjective: active.objective,
+      }
+      const reconciled = await this.reconcileOperatorStop(boundary, signal, recovery)
+      return reconciled.status === 'usage_limited'
+        ? { status: 'usage_limited' }
+        : { status: 'operator_stopped' }
+    })
+  }
+
   private async runLoop(signal?: AbortSignal): Promise<MissionHostRunResult> {
     this.state = await this.stateStore.load()
+    this.activeGoal = this.state.activeGoal
     await this.cleanupStalePagedToolResults()
     this.bridge = this.bridgeFactory()
     let reconstruction = await this.reconstruct(signal)
@@ -3187,8 +3502,11 @@ export class MissionHost {
     } else {
       const recovered = await this.recoverActiveGoal(reconstruction, signal)
       reconstruction = recovered.reconstruction
-      if (recovered.usageLimited) {
+      if (recovered.suspension === 'usage_limited') {
         return { status: 'usage_limited' }
+      }
+      if (recovered.suspension === 'operator_stop') {
+        return { status: 'operator_stopped' }
       }
     }
     let currentEpoch = epochFromReconstruction(reconstruction)
@@ -3256,6 +3574,18 @@ export class MissionHost {
         signal?.aborted &&
         (error instanceof MissionBridgeCancelledError || error instanceof GoalEpochCancelledError)
       ) {
+        if (this.state?.activeGoal !== null && this.state?.activeGoal !== undefined) {
+          try {
+            return await this.reconcilePersistedCancellation(signal)
+          } catch (reconciliationError) {
+            const failure = new AggregateError(
+              [error, reconciliationError],
+              'RH Mission Host cancellation could not reconcile its retained Goal',
+            )
+            this.publishHostFailure(failure)
+            throw failure
+          }
+        }
         return {
           status: 'operator_stopped',
         }

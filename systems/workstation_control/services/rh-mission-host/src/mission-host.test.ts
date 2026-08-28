@@ -6,9 +6,13 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { GoalEpochCancelledError } from '../../../packages/codex-thread-core/dist/index.js'
+import {
+  GoalEpochCancelledError,
+  type GoalEpochStopReason,
+} from '../../../packages/codex-thread-core/dist/index.js'
 
 import type { MissionHostConfig } from './config.js'
+import { consumePendingForceStop } from './main.js'
 import {
   MissionBridgeCancelledError,
   MissionBridgeError,
@@ -343,6 +347,7 @@ class MemoryStateStore implements MissionHostStateStore {
 class FakeOwnerBridge implements MissionOwnerBridge {
   readonly authorizations: string[] = []
   readonly bindings: BindExecutiveEpochInput[] = []
+  readonly bindingSignals: AbortSignal[] = []
   readonly semantics: Array<{ request: unknown; binding: SemanticOperationBinding }> = []
   readonly formalAttempts: Array<{
     request: FormalAttemptRequest
@@ -533,6 +538,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   async reconstruct(): Promise<JsonObject> {
     this.onReconstructStarted?.()
     if (this.blockReconstructionResponse) {
+      this.blockReconstructionResponse = false
       await this.waitForCancellation()
     }
     const cutDocument = isRecordForTest(this.recoveryCut?.document)
@@ -666,7 +672,16 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     }
   }
 
-  async bindExecutiveEpoch(input: BindExecutiveEpochInput): Promise<JsonObject> {
+  async bindExecutiveEpoch(
+    input: BindExecutiveEpochInput,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    if (signal) {
+      this.bindingSignals.push(signal)
+      if (signal.aborted) {
+        throw new MissionBridgeCancelledError(signal.reason)
+      }
+    }
     this.onBind?.(input)
     this.bindings.push(structuredClone(input))
     assert.equal(this.latestExecutiveEpoch?.executive_epoch_id, input.executiveEpochId)
@@ -1957,17 +1972,15 @@ class ScriptedBoundary {
 
   async stopBoundedGoalEpoch(
     threadId = this.threadId,
-    reason = 'operator_stop',
+    reason: GoalEpochStopReason = 'operator_stop',
   ): Promise<any> {
     this.stopCalls.push({ threadId, reason })
-    if (reason === 'owner_checkpoint') {
-      await this.callbacks.onGoalTermination({
-        threadId,
-        turnId: `turn.${threadId}`,
-        reason: 'owner_checkpoint',
-        containmentScope: 'goal_local',
-      })
-    }
+    await this.callbacks.onGoalTermination({
+      threadId,
+      turnId: `turn.${threadId}`,
+      reason,
+      containmentScope: 'goal_local',
+    })
     const status = this.scenario.kind === 'recovery' ? this.scenario.stoppedStatus ?? 'complete' : 'complete'
     return {
       threadId: this.threadId,
@@ -1982,6 +1995,7 @@ class ScriptedBoundary {
   async suspendBoundedGoalEpoch(
     threadId: string,
     recovery?: { expectedObjective?: string },
+    reason: 'usage_limited' | 'operator_stop' = 'usage_limited',
   ): Promise<any> {
     this.threadId = threadId
     if (typeof recovery?.expectedObjective === 'string') {
@@ -1990,12 +2004,12 @@ class ScriptedBoundary {
     await this.callbacks.onGoalTermination({
       threadId: this.threadId,
       turnId: `turn.${this.threadId}`,
-      reason: 'usage_limited',
+      reason,
       containmentScope: 'goal_local',
     })
     return {
       threadId: this.threadId,
-      goal: this.state('usageLimited').goal,
+      goal: this.state(reason === 'usage_limited' ? 'usageLimited' : 'paused').goal,
       interruptedTurnId: `turn.${this.threadId}`,
       goalCleared: false,
       descendantsContained: 0,
@@ -2063,6 +2077,7 @@ type BoundaryCancellationPhase = 'start' | 'goal_start' | 'goal_start_known' | '
 class SignalBlockingBoundary implements CodexEpochBoundary {
   receivedSignal: AbortSignal | undefined
   stopCalls: Array<{ threadId: string; reason: string }> = []
+  suspendCalls: Array<{ threadId: string; reason: string }> = []
   stopCount = 0
 
   constructor(
@@ -2070,6 +2085,8 @@ class SignalBlockingBoundary implements CodexEpochBoundary {
     private readonly callbacks: CodexEpochBoundaryCallbacks,
     private readonly phase: BoundaryCancellationPhase,
     private readonly entered: () => void,
+    private readonly suspensionStatus: 'usageLimited' | 'paused' | null = null,
+    private readonly afterSuspension: (() => Promise<void> | void) | null = null,
   ) {}
 
   private async waitForCancellation(signal: AbortSignal | undefined, phase: string): Promise<never> {
@@ -2157,19 +2174,27 @@ class SignalBlockingBoundary implements CodexEpochBoundary {
     }
   }
 
-  async suspendBoundedGoalEpoch(threadId: string): Promise<any> {
+  async suspendBoundedGoalEpoch(
+    threadId: string,
+    _recovery?: unknown,
+    reason: 'usage_limited' | 'operator_stop' = 'usage_limited',
+  ): Promise<any> {
+    this.suspendCalls.push({ threadId, reason })
+    const status = this.suspensionStatus ?? (reason === 'usage_limited' ? 'usageLimited' : 'paused')
+    const actualReason = status === 'usageLimited' ? 'usage_limited' : 'operator_stop'
     await this.callbacks.onGoalTermination({
       threadId,
       turnId: null,
-      reason: 'usage_limited',
+      reason: actualReason,
       containmentScope: 'goal_local',
     })
+    await this.afterSuspension?.()
     return {
       threadId,
       goal: {
         threadId,
         objective: MISSION_OBJECTIVE,
-        status: 'usageLimited',
+        status,
       },
       interruptedTurnId: null,
       goalCleared: false,
@@ -2188,7 +2213,11 @@ class SignalBlockingBoundaryFactory implements CodexEpochBoundaryFactory {
   readonly entered: Promise<void>
   private resolveEntered!: () => void
 
-  constructor(private readonly phase: BoundaryCancellationPhase) {
+  constructor(
+    private readonly phase: BoundaryCancellationPhase,
+    private readonly suspensionStatus: 'usageLimited' | 'paused' | null = null,
+    private readonly afterSuspension: (() => Promise<void> | void) | null = null,
+  ) {
     this.entered = new Promise<void>((resolve) => {
       this.resolveEntered = resolve
     })
@@ -2203,6 +2232,8 @@ class SignalBlockingBoundaryFactory implements CodexEpochBoundaryFactory {
       callbacks,
       this.phase,
       this.resolveEntered,
+      this.suspensionStatus,
+      this.afterSuspension,
     )
     return this.boundary
   }
@@ -3807,6 +3838,280 @@ test('explicit force-stop reason remains distinct while draining an owner operat
   }
 })
 
+test('initial reconstruction cancellation suspends a persisted bound Goal instead of swallowing it', async () => {
+  const harness = await createHarness([])
+  const threadId = 'thread.persisted-initial-stop'
+  const workspaceRoot = await harness.allocateWorkspace()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const executiveEpochId = String(authorized.executive_epoch_id)
+  await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
+  harness.store.state = {
+    ...freshState(harness.config),
+    activeGoal: {
+      phase: 'registered',
+      threadId,
+      objective: MISSION_OBJECTIVE,
+      workspaceRoot,
+      executiveEpochId,
+      failureReason: null,
+    },
+  }
+  harness.bridge.blockReconstructionResponse = true
+  let started!: () => void
+  const reconstructionStarted = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  harness.bridge.onReconstructStarted = started
+  const boundaryFactory = new SignalBlockingBoundaryFactory('read')
+  const controller = new AbortController()
+  const host = new MissionHost(
+    harness.config,
+    () => harness.bridge,
+    boundaryFactory,
+    harness.store,
+    async () => {},
+    harness.allocateWorkspace,
+  )
+  try {
+    const running = host.run(controller.signal)
+    await reconstructionStarted
+    controller.abort('operator_stop')
+    const result = await running
+
+    assert.equal(result.status, 'operator_stopped')
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.threadId, threadId)
+    assert.equal(harness.store.state.activeGoal?.failureReason, 'operator_stop')
+    assert.deepEqual(boundaryFactory.boundary?.suspendCalls, [
+      { threadId, reason: 'operator_stop' },
+    ])
+    assert.deepEqual(harness.bridge.failures, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('force during initial reconstruction terminalizes the persisted bound Goal', async () => {
+  const harness = await createHarness([])
+  const threadId = 'thread.persisted-initial-force'
+  const workspaceRoot = await harness.allocateWorkspace()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const executiveEpochId = String(authorized.executive_epoch_id)
+  await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
+  harness.store.state = {
+    ...freshState(harness.config),
+    activeGoal: {
+      phase: 'registered',
+      threadId,
+      objective: MISSION_OBJECTIVE,
+      workspaceRoot,
+      executiveEpochId,
+      failureReason: null,
+    },
+  }
+  harness.bridge.blockReconstructionResponse = true
+  let started!: () => void
+  const reconstructionStarted = new Promise<void>((resolve) => {
+    started = resolve
+  })
+  harness.bridge.onReconstructStarted = started
+  const boundaryFactory = new SignalBlockingBoundaryFactory('read')
+  const controller = new AbortController()
+  const host = new MissionHost(
+    harness.config,
+    () => harness.bridge,
+    boundaryFactory,
+    harness.store,
+    async () => {},
+    harness.allocateWorkspace,
+  )
+  try {
+    const running = host.run(controller.signal)
+    await reconstructionStarted
+    controller.abort('operator_stop')
+    await host.requestExplicitForceStop()
+    const result = await running
+
+    assert.equal(result.status, 'operator_stopped')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(boundaryFactory.boundary?.stopCalls, [
+      { threadId, reason: 'explicit_force_stop' },
+    ])
+    assert.deepEqual(
+      harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
+      ['explicit_force_stop'],
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('initial cancellation reconciles a late materialized root from persisted authorization', async (t) => {
+  for (const mode of ['ordinary', 'force'] as const) {
+    await t.test(mode, async () => {
+      const harness = await createHarness([
+        { kind: 'recovery', discoverMaterializedStart: true },
+      ])
+      const workspaceRoot = await harness.allocateWorkspace()
+      const authorized = await harness.bridge.authorizeExecutiveEpoch()
+      const executiveEpochId = String(authorized.executive_epoch_id)
+      harness.store.state = {
+        ...freshState(harness.config),
+        activeGoal: {
+          phase: 'authorized',
+          threadId: null,
+          objective: MISSION_OBJECTIVE,
+          workspaceRoot,
+          executiveEpochId,
+          failureReason: null,
+        },
+      }
+      harness.bridge.blockReconstructionResponse = true
+      let started!: () => void
+      const reconstructionStarted = new Promise<void>((resolve) => {
+        started = resolve
+      })
+      harness.bridge.onReconstructStarted = started
+      const controller = new AbortController()
+      const host = createHost(harness)
+      try {
+        const running = host.run(controller.signal)
+        await reconstructionStarted
+        controller.abort('operator_stop')
+        if (mode === 'force') {
+          await host.requestExplicitForceStop()
+        }
+        const result = await running
+
+        assert.equal(result.status, 'operator_stopped')
+        assert.deepEqual(harness.bridge.bindings, [
+          {
+            executiveEpochId,
+            rootThreadId: 'thread.0',
+            workspaceRoot,
+          },
+        ])
+        assert.equal(harness.bridge.bindingSignals.length, 0)
+        if (mode === 'ordinary') {
+          assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+          assert.equal(harness.store.state.activeGoal?.threadId, 'thread.0')
+          assert.equal(harness.store.state.activeGoal?.failureReason, 'operator_stop')
+          assert.deepEqual(harness.bridge.failures, [])
+        } else {
+          assert.equal(harness.store.state.activeGoal, null)
+          assert.deepEqual(
+            harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
+            ['explicit_force_stop'],
+          )
+        }
+      } finally {
+        await cleanup(harness)
+      }
+    })
+  }
+})
+
+test('cancellation during persisted recovery boundary startup still suspends the exact root', async () => {
+  const harness = await createHarness([])
+  const threadId = 'thread.persisted-boundary-start'
+  const workspaceRoot = await harness.allocateWorkspace()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const executiveEpochId = String(authorized.executive_epoch_id)
+  await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
+  harness.store.state = {
+    ...freshState(harness.config),
+    activeGoal: {
+      phase: 'registered',
+      threadId,
+      objective: MISSION_OBJECTIVE,
+      workspaceRoot,
+      executiveEpochId,
+      failureReason: null,
+    },
+  }
+  const interruptedFactory = new SignalBlockingBoundaryFactory('start')
+  const recoveryFactory = new SignalBlockingBoundaryFactory('read')
+  let factoryCall = 0
+  const boundaryFactory: CodexEpochBoundaryFactory = {
+    create: (root, callbacks) => {
+      factoryCall += 1
+      return factoryCall === 1
+        ? interruptedFactory.create(root, callbacks)
+        : recoveryFactory.create(root, callbacks)
+    },
+  }
+  const controller = new AbortController()
+  const host = new MissionHost(
+    harness.config,
+    () => harness.bridge,
+    boundaryFactory,
+    harness.store,
+    async () => {},
+    harness.allocateWorkspace,
+  )
+  try {
+    const running = host.run(controller.signal)
+    await interruptedFactory.entered
+    controller.abort('operator_stop')
+    const result = await running
+
+    assert.equal(result.status, 'operator_stopped')
+    assert.equal(factoryCall, 2)
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.threadId, threadId)
+    assert.equal(harness.store.state.activeGoal?.failureReason, 'operator_stop')
+    assert.deepEqual(recoveryFactory.boundary?.suspendCalls, [
+      { threadId, reason: 'operator_stop' },
+    ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('cancellation during suspended exact-thread resume leaves that suspension intact', async () => {
+  const harness = await createHarness([])
+  const threadId = 'thread.persisted-resume-start'
+  const workspaceRoot = await harness.allocateWorkspace()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const executiveEpochId = String(authorized.executive_epoch_id)
+  await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
+  harness.store.state = {
+    ...freshState(harness.config),
+    activeGoal: {
+      phase: 'suspended',
+      threadId,
+      objective: MISSION_OBJECTIVE,
+      workspaceRoot,
+      executiveEpochId,
+      failureReason: 'operator_stop',
+    },
+  }
+  const boundaryFactory = new SignalBlockingBoundaryFactory('start')
+  const controller = new AbortController()
+  const host = new MissionHost(
+    harness.config,
+    () => harness.bridge,
+    boundaryFactory,
+    harness.store,
+    async () => {},
+    harness.allocateWorkspace,
+  )
+  try {
+    const running = host.run(controller.signal)
+    await boundaryFactory.entered
+    controller.abort('operator_stop')
+    const result = await running
+
+    assert.equal(result.status, 'operator_stopped')
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.threadId, threadId)
+    assert.equal(harness.store.state.activeGoal?.failureReason, 'operator_stop')
+    assert.deepEqual(harness.bridge.failures, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
 test('operator cancellation reaches boundary startup and pre-identity Goal startup', async (t) => {
   for (const phase of ['start', 'goal_start'] as const) {
     await t.test(phase, async () => {
@@ -3966,7 +4271,7 @@ test('lost owner bind response terminalizes once and preserves the original fail
   }
 })
 
-test('operator cancellation interrupts Goal-state reads and contains the materialized root', async () => {
+test('operator cancellation interrupts Goal-state reads and suspends the materialized root', async () => {
   const harness = await createHarness([])
   const boundaryFactory = new SignalBlockingBoundaryFactory('read')
   const controller = new AbortController()
@@ -3988,17 +4293,322 @@ test('operator cancellation interrupts Goal-state reads and contains the materia
     const result = await running
 
     assert.equal(result.status, 'operator_stopped')
-    assert.deepEqual(boundaryFactory.boundary?.stopCalls, [
+    assert.deepEqual(boundaryFactory.boundary?.suspendCalls, [
       { threadId: 'thread.signal-cancellation', reason: 'operator_stop' },
     ])
     assert.equal(boundaryFactory.boundary?.stopCount, 1)
-    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.threadId, 'thread.signal-cancellation')
+    assert.equal(harness.store.state.activeGoal?.failureReason, 'operator_stop')
+    assert.deepEqual(harness.bridge.failures, [])
   } finally {
     await cleanup(harness)
   }
 })
 
-test('operator cancellation during known-root Goal startup preserves the operator-stop reason', async () => {
+test('provider usage suspension wins a race with ordinary operator cancellation', async () => {
+  const harness = await createHarness([])
+  const boundaryFactory = new SignalBlockingBoundaryFactory('read', 'usageLimited')
+  const controller = new AbortController()
+  const host = new MissionHost(
+    harness.config,
+    () => harness.bridge,
+    boundaryFactory,
+    harness.store,
+    async () => {},
+    harness.allocateWorkspace,
+  )
+  try {
+    const running = host.run(controller.signal)
+    await boundaryFactory.entered
+
+    controller.abort('operator_stop')
+    const result = await running
+
+    assert.equal(result.status, 'usage_limited')
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.threadId, 'thread.signal-cancellation')
+    assert.equal(harness.store.state.activeGoal?.failureReason, 'usageLimited')
+    assert.deepEqual(harness.bridge.failures, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('explicit force-stop terminalizes an active bound Goal', async () => {
+  const harness = await createHarness([])
+  const boundaryFactory = new SignalBlockingBoundaryFactory('read')
+  const controller = new AbortController()
+  const host = new MissionHost(
+    harness.config,
+    () => harness.bridge,
+    boundaryFactory,
+    harness.store,
+    async () => {},
+    harness.allocateWorkspace,
+  )
+  try {
+    const running = host.run(controller.signal)
+    await boundaryFactory.entered
+
+    controller.abort('explicit_force_stop')
+    const result = await running
+
+    assert.equal(result.status, 'operator_stopped')
+    assert.deepEqual(boundaryFactory.boundary?.stopCalls, [
+      { threadId: 'thread.signal-cancellation', reason: 'explicit_force_stop' },
+    ])
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(
+      harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
+      ['explicit_force_stop'],
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('explicit force-stop escalates an in-flight ordinary suspension', async () => {
+  const harness = await createHarness([])
+  let suspensionEntered!: () => void
+  const enteredSuspension = new Promise<void>((resolve) => {
+    suspensionEntered = resolve
+  })
+  let releaseSuspension!: () => void
+  const suspensionRelease = new Promise<void>((resolve) => {
+    releaseSuspension = resolve
+  })
+  const boundaryFactory = new SignalBlockingBoundaryFactory(
+    'read',
+    null,
+    async () => {
+      suspensionEntered()
+      await suspensionRelease
+    },
+  )
+  const controller = new AbortController()
+  const host = new MissionHost(
+    harness.config,
+    () => harness.bridge,
+    boundaryFactory,
+    harness.store,
+    async () => {},
+    harness.allocateWorkspace,
+  )
+  try {
+    const running = host.run(controller.signal)
+    await boundaryFactory.entered
+
+    controller.abort('operator_stop')
+    await enteredSuspension
+    const forcing = host.requestExplicitForceStop()
+    await forcing
+    releaseSuspension()
+    const result = await running
+
+    assert.equal(result.status, 'operator_stopped')
+    assert.deepEqual(boundaryFactory.boundary?.suspendCalls, [
+      { threadId: 'thread.signal-cancellation', reason: 'operator_stop' },
+    ])
+    assert.deepEqual(boundaryFactory.boundary?.stopCalls, [
+      { threadId: 'thread.signal-cancellation', reason: 'explicit_force_stop' },
+    ])
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(
+      harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
+      ['explicit_force_stop'],
+    )
+  } finally {
+    releaseSuspension?.()
+    await cleanup(harness)
+  }
+})
+
+test('explicit force-stop terminalizes a Goal after ordinary suspension has already returned', async () => {
+  const harness = await createHarness([])
+  const suspensionFactory = new SignalBlockingBoundaryFactory('read')
+  const forceFactory = new SignalBlockingBoundaryFactory('read')
+  let boundaryCount = 0
+  const boundaryFactory: CodexEpochBoundaryFactory = {
+    create: (workspaceRoot, callbacks) => {
+      boundaryCount += 1
+      return (boundaryCount === 1 ? suspensionFactory : forceFactory).create(
+        workspaceRoot,
+        callbacks,
+      )
+    },
+  }
+  const controller = new AbortController()
+  const host = new MissionHost(
+    harness.config,
+    () => harness.bridge,
+    boundaryFactory,
+    harness.store,
+    async () => {},
+    harness.allocateWorkspace,
+  )
+  try {
+    const running = host.run(controller.signal)
+    await suspensionFactory.entered
+
+    controller.abort('operator_stop')
+    const result = await running
+    const suspensionBoundary = suspensionFactory.boundary
+
+    assert.equal(result.status, 'operator_stopped')
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.deepEqual(suspensionBoundary?.suspendCalls, [
+      { threadId: 'thread.signal-cancellation', reason: 'operator_stop' },
+    ])
+
+    await host.requestExplicitForceStop()
+    const forceBoundary = forceFactory.boundary
+
+    assert.notEqual(forceBoundary, suspensionBoundary)
+    assert.equal(boundaryCount, 2)
+    assert.deepEqual(forceBoundary?.stopCalls, [
+      { threadId: 'thread.signal-cancellation', reason: 'explicit_force_stop' },
+    ])
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(
+      harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
+      ['explicit_force_stop'],
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a committed owner checkpoint keeps precedence over explicit force-stop', async () => {
+  const harness = await createHarness([])
+  const boundaryFactory = new SignalBlockingBoundaryFactory('read')
+  const controller = new AbortController()
+  const host = new MissionHost(
+    harness.config,
+    () => harness.bridge,
+    boundaryFactory,
+    harness.store,
+    async () => {},
+    harness.allocateWorkspace,
+  )
+  try {
+    const running = host.run(controller.signal)
+    await boundaryFactory.entered
+    const binding = harness.bridge.bindings.at(-1)
+    assert.ok(binding)
+    harness.bridge.seedCheckpoint(
+      'thread.signal-cancellation',
+      'closeout',
+      binding.executiveEpochId,
+    )
+
+    controller.abort('explicit_force_stop')
+    const result = await running
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.failures, [])
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as JsonObject).state, 'checkpointed')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a pending force marker terminalizes the retained suspension before a fresh Host starts', async () => {
+  const harness = await createHarness([{ kind: 'recovery' }, { kind: 'semantic_stop' }])
+  const markerPath = path.join(harness.config.runtimeDir, 'force-stop.pending')
+  const threadId = 'thread.pending-force-intent'
+  const workspaceRoot = await harness.allocateWorkspace()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const executiveEpochId = String(authorized.executive_epoch_id)
+  await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
+  harness.store.state = {
+    ...freshState(harness.config),
+    activeGoal: {
+      phase: 'suspended',
+      threadId,
+      objective: MISSION_OBJECTIVE,
+      workspaceRoot,
+      executiveEpochId,
+      failureReason: 'operator_stop',
+    },
+  }
+  await fs.promises.writeFile(markerPath, '', { flag: 'wx' })
+  let hostCount = 0
+  const createFreshHost = () => {
+    hostCount += 1
+    return createHost(harness)
+  }
+  try {
+    await consumePendingForceStop(harness.config.runtimeDir, createFreshHost)
+
+    assert.equal(fs.existsSync(markerPath), false)
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(
+      harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
+      ['explicit_force_stop'],
+    )
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId, reason: 'explicit_force_stop' },
+    ])
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+
+    const result = await createFreshHost().run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(hostCount, 2)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+    assert.equal(harness.bridge.authorizations.length, 2)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a pending force marker preserves a committed owner checkpoint before fresh startup', async () => {
+  const harness = await createHarness([{ kind: 'recovery' }, { kind: 'semantic_stop' }])
+  const markerPath = path.join(harness.config.runtimeDir, 'force-stop.pending')
+  const threadId = 'thread.pending-force-checkpoint'
+  const workspaceRoot = await harness.allocateWorkspace()
+  const terminal = harness.bridge.seedCheckpoint(threadId, 'continue')
+  harness.store.state = {
+    ...freshState(harness.config),
+    activeGoal: {
+      phase: 'suspended',
+      threadId,
+      objective: MISSION_OBJECTIVE,
+      workspaceRoot,
+      executiveEpochId: terminal.executiveEpochId,
+      failureReason: 'operator_stop',
+    },
+  }
+  await fs.promises.writeFile(markerPath, '', { flag: 'wx' })
+  try {
+    await consumePendingForceStop(
+      harness.config.runtimeDir,
+      () => createHost(harness),
+    )
+
+    assert.equal(fs.existsSync(markerPath), false)
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId, reason: 'owner_checkpoint' },
+    ])
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as JsonObject).state, 'checkpointed')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('operator cancellation during known-root Goal startup preserves the resumable root', async () => {
   const harness = await createHarness([])
   const boundaryFactory = new SignalBlockingBoundaryFactory('goal_start_known')
   const controller = new AbortController()
@@ -4020,10 +4630,13 @@ test('operator cancellation during known-root Goal startup preserves the operato
     const result = await running
 
     assert.equal(result.status, 'operator_stopped')
-    assert.deepEqual(boundaryFactory.boundary?.stopCalls, [
+    assert.deepEqual(boundaryFactory.boundary?.suspendCalls, [
       { threadId: 'thread.signal-cancellation', reason: 'operator_stop' },
     ])
-    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.threadId, 'thread.signal-cancellation')
+    assert.equal(harness.store.state.activeGoal?.failureReason, 'operator_stop')
+    assert.deepEqual(harness.bridge.failures, [])
   } finally {
     await cleanup(harness)
   }
@@ -4044,7 +4657,7 @@ test('operator cancellation after an owner checkpoint commit reconciles without 
     controller.abort('operator_stop')
     const cancelled = await running
 
-    assert.equal(cancelled.status, 'operator_stopped')
+    assert.equal(cancelled.status, 'stopped_semantically')
     assert.equal(harness.bridge.failures.length, 0)
     assert.ok(harness.bridge.cancellations.length >= 1)
     assert.equal(harness.store.state.activeGoal, null)
@@ -4055,6 +4668,48 @@ test('operator cancellation after an owner checkpoint commit reconciles without 
     assert.equal(harness.bridge.authorizations.length, 1)
     assert.equal(harness.boundaryFactory.requests.length, 1)
     assert.equal(harness.bridge.failures.length, 0)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('owner checkpoint committing during operator suspension wins without a failure terminal', async () => {
+  const harness = await createHarness([])
+  const boundaryFactory = new SignalBlockingBoundaryFactory(
+    'read',
+    'paused',
+    () => {
+      const binding = harness.bridge.bindings.at(-1)
+      assert.ok(binding)
+      harness.bridge.seedCheckpoint(
+        'thread.signal-cancellation',
+        'closeout',
+        binding.executiveEpochId,
+      )
+    },
+  )
+  const controller = new AbortController()
+  const host = new MissionHost(
+    harness.config,
+    () => harness.bridge,
+    boundaryFactory,
+    harness.store,
+    async () => {},
+    harness.allocateWorkspace,
+  )
+  try {
+    const running = host.run(controller.signal)
+    await boundaryFactory.entered
+
+    controller.abort('operator_stop')
+    const result = await running
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(boundaryFactory.boundary?.stopCalls, [
+      { threadId: 'thread.signal-cancellation', reason: 'owner_checkpoint' },
+    ])
   } finally {
     await cleanup(harness)
   }
@@ -4216,6 +4871,50 @@ test('a later explicit Host start resumes the same suspended thread and owner ep
     assert.equal(
       (reconstruction.latest_executive_epoch as any)?.executive_epoch_id,
       suspended?.executiveEpochId,
+    )
+    assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'checkpointed')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a later Host start resumes the exact operator-suspended thread and owner epoch', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  try {
+    const threadId = 'thread.operator-suspended'
+    const workspaceRoot = await harness.allocateWorkspace()
+    const authorized = await harness.bridge.authorizeExecutiveEpoch()
+    const executiveEpochId = String(authorized.executive_epoch_id)
+    await harness.bridge.bindExecutiveEpoch({
+      executiveEpochId,
+      rootThreadId: threadId,
+      workspaceRoot,
+    })
+    harness.store.state = {
+      ...freshState(harness.config),
+      activeGoal: {
+        phase: 'suspended',
+        threadId,
+        objective: MISSION_OBJECTIVE,
+        workspaceRoot,
+        executiveEpochId,
+        failureReason: 'operator_stop',
+      },
+    }
+
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 0)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 1)
+    assert.equal(harness.boundaryFactory.resumeRequests[0]?.threadId, threadId)
+    assert.deepEqual(harness.bridge.failures, [])
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal(
+      (reconstruction.latest_executive_epoch as any)?.executive_epoch_id,
+      executiveEpochId,
     )
     assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'checkpointed')
   } finally {
@@ -4581,6 +5280,32 @@ test('JSON state store rejects unsupported state schemas', async () => {
     )
     const store = new JsonMissionHostStateStore(harness.config)
     await assert.rejects(store.load(), /lean current schema/)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('JSON state store preserves an operator-suspended Goal for exact-thread resume', async () => {
+  const harness = await createHarness([])
+  try {
+    const workspaceRoot = await harness.allocateWorkspace()
+    const state: MissionHostState = {
+      ...freshState(harness.config),
+      activeGoal: {
+        phase: 'suspended',
+        threadId: 'thread.operator-suspended-json',
+        objective: MISSION_OBJECTIVE,
+        workspaceRoot,
+        executiveEpochId: 'epoch.operator-suspended-json',
+        failureReason: 'operator_stop',
+      },
+    }
+    const store = new JsonMissionHostStateStore(harness.config)
+
+    await store.save(state)
+    const loaded = await store.load()
+
+    assert.deepEqual(loaded.activeGoal, state.activeGoal)
   } finally {
     await cleanup(harness)
   }

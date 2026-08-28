@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist/index.js'
@@ -22,6 +23,26 @@ import {
 } from './agent-communications.js'
 
 const SAFE_TERMINATION_SIGNALS = new Set<string>(Object.keys(os.constants.signals))
+const FORCE_STOP_PENDING_FILE = 'force-stop.pending'
+
+type PendingForceStopReconciler = Pick<MissionHost, 'reconcilePendingExplicitForceStop'>
+
+export async function consumePendingForceStop(
+  runtimeDir: string,
+  createHost: () => PendingForceStopReconciler,
+): Promise<void> {
+  const markerPath = path.join(runtimeDir, FORCE_STOP_PENDING_FILE)
+  try {
+    await fs.promises.lstat(markerPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return
+    }
+    throw error
+  }
+  await createHost().reconcilePendingExplicitForceStop()
+  await fs.promises.unlink(markerPath)
+}
 
 function safeTerminationSignal(value: unknown): string | null {
   return typeof value === 'string' && SAFE_TERMINATION_SIGNALS.has(value) ? value : null
@@ -144,7 +165,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
     : new LocalAgentCommunicationsNotificationOutbox(
         notificationConfiguration.config,
       )
-  const host = new MissionHost(
+  const createHost = () => new MissionHost(
     config,
     bridgeFactory,
     boundaryFactory,
@@ -153,12 +174,19 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
     undefined,
     notificationSink,
   )
+  await consumePendingForceStop(config.runtimeDir, createHost)
+  const host = createHost()
   const abortController = new AbortController()
+  let forceStopPromise: Promise<void> | null = null
   const requestStop = () => abortController.abort('operator_stop')
-  const requestForceStop = () => abortController.abort('explicit_force_stop')
+  const requestForceStop = () => {
+    abortController.abort('explicit_force_stop')
+    forceStopPromise ??= host.requestExplicitForceStop()
+    void forceStopPromise.catch(() => undefined)
+  }
   process.once('SIGINT', requestStop)
   process.once('SIGTERM', requestStop)
-  process.once('SIGUSR2', requestForceStop)
+  process.on('SIGUSR2', requestForceStop)
 
   let failure: unknown
   let failed = false
@@ -168,11 +196,20 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
   } catch (error) {
     failed = true
     failure = error
-  } finally {
-    process.off('SIGINT', requestStop)
-    process.off('SIGTERM', requestStop)
-    process.off('SIGUSR2', requestForceStop)
   }
+  if (forceStopPromise !== null) {
+    try {
+      await forceStopPromise
+    } catch (error) {
+      failure = failed
+        ? new AggregateError([failure, error], 'RH Mission Host failed during explicit force-stop')
+        : error
+      failed = true
+    }
+  }
+  process.off('SIGINT', requestStop)
+  process.off('SIGTERM', requestStop)
+  process.off('SIGUSR2', requestForceStop)
   try {
     await lock.release()
   } catch (error) {

@@ -37,6 +37,7 @@ export interface BridgeCommandOptions {
   shell: false
   windowsHide: true
   signal: AbortSignal
+  forceSignal: AbortSignal
 }
 
 export interface BridgeCommandResult {
@@ -174,15 +175,20 @@ const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
       stderr = combined.slice(-BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS)
     }
     const requestStop = (): void => {
-      const explicitForce = options.signal.reason === 'explicit_force_stop'
-      child.kill(
-        explicitForce && process.platform !== 'win32' ? 'SIGUSR2' : 'SIGTERM',
-      )
+      child.kill('SIGTERM')
+    }
+    const requestForceStop = (): void => {
+      child.kill(process.platform !== 'win32' ? 'SIGUSR2' : 'SIGTERM')
     }
     if (options.signal.aborted) {
       requestStop()
     } else {
       options.signal.addEventListener('abort', requestStop, { once: true })
+    }
+    if (options.forceSignal.aborted) {
+      requestForceStop()
+    } else {
+      options.forceSignal.addEventListener('abort', requestForceStop, { once: true })
     }
     child.stdout.resume()
     child.stderr.setEncoding('utf8')
@@ -192,6 +198,7 @@ const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
     })
     child.on('close', (code, signal) => {
       options.signal.removeEventListener('abort', requestStop)
+      options.forceSignal.removeEventListener('abort', requestForceStop)
       resolve({
         exitCode: code,
         terminationSignal: signal,
@@ -254,7 +261,11 @@ function assertClosedToolResult(
 
 export class PythonMissionBridge implements MissionOwnerBridge {
   private readonly config: MissionBridgeConfig
-  private readonly activeInvocations = new Map<AbortController, Promise<unknown>>()
+  private readonly activeInvocations = new Set<Readonly<{
+    cancelController: AbortController
+    forceController: AbortController
+    pending: Promise<unknown>
+  }>>()
 
   constructor(config: MissionBridgeConfig | MissionHostConfig, private readonly run: BridgeCommandRunner = defaultCommandRunner) {
     this.config = {
@@ -276,30 +287,57 @@ export class PythonMissionBridge implements MissionOwnerBridge {
   }
 
   async cancelOutstanding(reason: unknown = 'operator_stop'): Promise<void> {
-    const active = [...this.activeInvocations.entries()]
-    for (const [controller] of active) {
-      controller.abort(reason)
+    const active = [...this.activeInvocations]
+    for (const invocation of active) {
+      if (reason === 'explicit_force_stop') {
+        invocation.forceController.abort(reason)
+      } else {
+        invocation.cancelController.abort(reason)
+      }
     }
-    await Promise.allSettled(active.map(([, pending]) => pending))
+    await Promise.allSettled(active.map(({ pending }) => pending))
   }
 
   private invoke(action: string, payload: JsonObject, callerSignal?: AbortSignal): Promise<JsonObject> {
-    const controller = new AbortController()
-    const relayAbort = (): void => controller.abort(callerSignal?.reason)
+    const cancelController = new AbortController()
+    const forceController = new AbortController()
+    const relayAbort = (): void => {
+      if (callerSignal?.reason === 'explicit_force_stop') {
+        forceController.abort(callerSignal.reason)
+      } else {
+        cancelController.abort(callerSignal?.reason)
+      }
+    }
     if (callerSignal?.aborted) {
       relayAbort()
     } else {
       callerSignal?.addEventListener('abort', relayAbort, { once: true })
     }
-    const pending = this.invokeOnce(action, payload, controller.signal).finally(() => {
+    let invocation: Readonly<{
+      cancelController: AbortController
+      forceController: AbortController
+      pending: Promise<unknown>
+    }>
+    const pending = this.invokeOnce(
+      action,
+      payload,
+      cancelController.signal,
+      forceController.signal,
+    ).finally(() => {
       callerSignal?.removeEventListener('abort', relayAbort)
-      this.activeInvocations.delete(controller)
+      this.activeInvocations.delete(invocation)
     })
-    this.activeInvocations.set(controller, pending)
+    invocation = { cancelController, forceController, pending }
+    this.activeInvocations.add(invocation)
     return pending
   }
 
-  private async invokeOnce(action: string, payload: JsonObject, signal: AbortSignal): Promise<JsonObject> {
+  private async invokeOnce(
+    action: string,
+    payload: JsonObject,
+    signal: AbortSignal,
+    forceSignal: AbortSignal,
+  ): Promise<JsonObject> {
     const request = {
       schema_version: BRIDGE_REQUEST_SCHEMA_VERSION,
       action,
@@ -346,7 +384,11 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         shell: false,
         windowsHide: true,
         signal,
+        forceSignal,
       })
+      if (forceSignal.aborted) {
+        throw new MissionBridgeCancelledError(forceSignal.reason)
+      }
       if (signal.aborted) {
         throw new MissionBridgeCancelledError(signal.reason)
       }

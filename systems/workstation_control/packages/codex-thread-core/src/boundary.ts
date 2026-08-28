@@ -196,6 +196,7 @@ export type GoalEpochStopReason =
   | 'owner_checkpoint'
   | 'usage_limited'
   | 'operator_stop'
+  | 'explicit_force_stop'
   | 'boundary_shutdown'
   | 'turn_start_failure'
   | 'model_contract_violation'
@@ -204,6 +205,8 @@ export type GoalEpochStopReason =
   | 'unknown_effect'
   | 'mission_consistency_failure'
   | 'dead_runner_recovery'
+
+export type GoalEpochSuspensionReason = 'usage_limited' | 'operator_stop'
 
 export type GoalEpochContainmentScope = 'goal_local' | 'mission_fence'
 
@@ -250,6 +253,7 @@ export interface CodexGoalEpochBoundary {
   suspendBoundedGoalEpoch(
     threadId: string,
     recovery?: DeadRunnerRecoveryRequest,
+    reason?: GoalEpochSuspensionReason,
   ): Promise<GoalEpochStopResult>
   stopBoundedGoalEpoch(
     threadId: string,
@@ -377,6 +381,10 @@ const THREAD_SOURCE_KINDS = [
 
 function cancellationError(signal: AbortSignal, phase: string): GoalEpochCancelledError {
   return new GoalEpochCancelledError(phase, signal.reason)
+}
+
+function isExplicitForceStop(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true && signal.reason === 'explicit_force_stop'
 }
 
 function throwIfCancelled(signal: AbortSignal | undefined, phase: string): void {
@@ -2504,7 +2512,7 @@ export class CodexAppServerBoundary
     this.suspensionErrors.delete(threadId)
     this.activeGoals.set(threadId, runtime)
     try {
-      await this.stopBoundedGoalEpoch(threadId, 'operator_stop')
+      await this.containCancelledGoal(threadId, signal)
     } catch (error) {
       throw new AggregateError(
         [cancellation, error],
@@ -2512,6 +2520,15 @@ export class CodexAppServerBoundary
       )
     }
     throw cancellation
+  }
+
+  private containCancelledGoal(
+    threadId: string,
+    signal: AbortSignal,
+  ): Promise<GoalEpochStopResult> {
+    return isExplicitForceStop(signal)
+      ? this.stopBoundedGoalEpoch(threadId, 'explicit_force_stop')
+      : this.suspendBoundedGoalEpoch(threadId, undefined, 'operator_stop')
   }
 
   async startBoundedGoalEpoch(
@@ -2633,11 +2650,11 @@ export class CodexAppServerBoundary
       }
       runtime.goal = goal
       if (signal?.aborted) {
-        await this.stopBoundedGoalEpoch(threadId, 'operator_stop')
+        await this.containCancelledGoal(threadId, signal)
         throw cancellationError(signal, 'Goal activation reconciliation')
       }
       const requestSignalStop = (): void => {
-        signalStopPromise ??= this.stopBoundedGoalEpoch(threadId, 'operator_stop')
+        signalStopPromise ??= this.containCancelledGoal(threadId, signal!)
         void signalStopPromise.catch(() => undefined)
       }
       signal?.addEventListener('abort', requestSignalStop, { once: true })
@@ -2660,10 +2677,9 @@ export class CodexAppServerBoundary
       try {
         await (
           signalStopPromise ??
-          this.stopBoundedGoalEpoch(
-            threadId,
-            signal?.aborted ? 'operator_stop' : 'turn_start_failure',
-          )
+          (signal?.aborted
+            ? this.containCancelledGoal(threadId, signal)
+            : this.stopBoundedGoalEpoch(threadId, 'turn_start_failure'))
         )
       } catch (stopError) {
         containmentError = stopError
@@ -2702,7 +2718,7 @@ export class CodexAppServerBoundary
       throw new Error('a terminal bounded Goal cannot be resumed')
     }
     if (this.suspensionErrors.has(threadId)) {
-      throw new Error('usage-limited Goal has not completed safe suspension reconciliation')
+      throw new Error('suspended Goal has not completed safe suspension reconciliation')
     }
     await this.ensureReady(signal)
     throwIfCancelled(signal, 'before thread/resume')
@@ -2785,9 +2801,9 @@ export class CodexAppServerBoundary
       !goal ||
       goal.threadId !== threadId ||
       goal.objective !== request.objective ||
-      goal.status !== 'usageLimited'
+      !['usageLimited', 'paused'].includes(goal.status)
     ) {
-      throw new Error('thread/resume did not recover the exact usage-limited Goal')
+      throw new Error('thread/resume did not recover the exact suspended Goal')
     }
     if (signal?.aborted) {
       await this.containCancelledResume(
@@ -2821,7 +2837,7 @@ export class CodexAppServerBoundary
       }
       runtime.goal = activated
       const requestSignalStop = (): void => {
-        signalStopPromise ??= this.stopBoundedGoalEpoch(threadId, 'operator_stop')
+        signalStopPromise ??= this.containCancelledGoal(threadId, signal!)
         void signalStopPromise.catch(() => undefined)
       }
       signal?.addEventListener('abort', requestSignalStop, { once: true })
@@ -2832,7 +2848,7 @@ export class CodexAppServerBoundary
         await runtime.firstTurn
         if (runtime.stopPromise) {
           await runtime.stopPromise
-          throw new Error('resumed Goal returned to usage-limited suspension before admission opened')
+          throw new Error('resumed Goal returned to suspension before admission opened')
         }
         if (signal?.aborted) {
           requestSignalStop()
@@ -2849,7 +2865,7 @@ export class CodexAppServerBoundary
         try {
           await (
             signal?.aborted
-              ? signalStopPromise ?? this.stopBoundedGoalEpoch(threadId, 'operator_stop')
+              ? signalStopPromise ?? this.containCancelledGoal(threadId, signal)
               : runtime.stopPromise ?? this.stopBoundedGoalEpoch(threadId, 'turn_start_failure')
           )
         } catch (caught) {
@@ -3035,51 +3051,7 @@ export class CodexAppServerBoundary
   }
 
   async pauseAndInterruptGoalEpoch(threadId: string): Promise<GoalEpochStopResult> {
-    const runtime = this.activeGoals.get(threadId)
-    if (!runtime) {
-      const suspended = this.suspendedStates.get(threadId)
-      if (suspended) {
-        return {
-          threadId,
-          goal: suspended.goal,
-          interruptedTurnId: null,
-          goalCleared: false,
-          descendantsContained: suspended.descendants.length,
-          appServerTerminated: false,
-        }
-      }
-      const terminal = this.terminalStates.get(threadId)
-      if (!terminal) {
-        throw new Error('bounded Goal is not owned by this boundary')
-      }
-      return {
-        threadId,
-        goal: terminal.goal,
-        interruptedTurnId: null,
-        goalCleared: terminal.goal === null,
-        descendantsContained: terminal.descendants.length,
-        appServerTerminated: false,
-      }
-    }
-    let goal = await this.getThreadGoal(threadId).catch(() => runtime.goal)
-    if (goal?.status === 'active') {
-      const response = await this.request('thread/goal/set', { threadId, status: 'paused' })
-      goal = coerceThreadGoal(extractThreadResult(response).goal)
-      runtime.goal = goal
-    }
-    const interruptedTurnId = runtime.activeTurnId
-    if (interruptedTurnId) {
-      await this.request('turn/interrupt', { threadId, turnId: interruptedTurnId })
-      runtime.activeTurnId = null
-    }
-    return {
-      threadId,
-      goal,
-      interruptedTurnId,
-      goalCleared: false,
-      descendantsContained: 0,
-      appServerTerminated: false,
-    }
+    return this.suspendBoundedGoalEpoch(threadId, undefined, 'operator_stop')
   }
 
   private async discoverDescendants(runtime: GoalRuntime): Promise<void> {
@@ -3292,6 +3264,7 @@ export class CodexAppServerBoundary
   async suspendBoundedGoalEpoch(
     threadId: string,
     recovery?: DeadRunnerRecoveryRequest,
+    requestedReason: GoalEpochSuspensionReason = 'usage_limited',
   ): Promise<GoalEpochStopResult> {
     const suspended = this.suspendedStates.get(threadId)
     if (suspended) {
@@ -3319,52 +3292,61 @@ export class CodexAppServerBoundary
       }
       runtime = await this.reconstructRecoveryRuntime(threadId, recovery)
       if (!runtime) {
-        throw new Error('usage-limited Goal recovery found no materialized root thread')
+        throw new Error('suspended Goal recovery found no materialized root thread')
       }
     }
     if (runtime.stopPromise) {
       return runtime.stopPromise
     }
     this.closeAdmission(runtime)
-    runtime.rejectFirstTurn(new Error('bounded Goal suspended before its first turn: usage_limited'))
-    this.cancelRuntimeDynamicOperations(runtime, 'bounded Goal owner operation cancelled: usage_limited')
+    runtime.rejectFirstTurn(
+      new Error('bounded Goal suspended before its first turn: ' + requestedReason),
+    )
+    this.cancelRuntimeDynamicOperations(
+      runtime,
+      'bounded Goal owner operation cancelled: ' + requestedReason,
+    )
     const suspensionWork = (async () => {
       await this.drainRuntimeMessagesAndMaterials(runtime!)
-      let callbackError: unknown = null
-      try {
-        await this.invokeScopedStopCallback(
-          this.stopContext(threadId, runtime!.activeTurnId, 'usage_limited'),
-        )
-      } catch (error) {
-        callbackError = error
-      }
       let goalError: unknown = null
       let goal = await this.getThreadGoal(threadId).catch((error) => {
         goalError = error
         return runtime!.goal
       })
+      const reason: GoalEpochSuspensionReason =
+        goal?.status === 'usageLimited' ? 'usage_limited' : requestedReason
+      const targetStatus: ThreadGoalStatus =
+        reason === 'usage_limited' ? 'usageLimited' : 'paused'
+      let callbackError: unknown = null
+      try {
+        await this.invokeScopedStopCallback(
+          this.stopContext(threadId, runtime!.activeTurnId, reason),
+        )
+      } catch (error) {
+        callbackError = error
+      }
       if (goal && goal.objective !== runtime!.expectedObjective) {
-        goalError = new Error('usage-limited Goal differs from its bounded objective')
-      } else if (goal?.status !== 'usageLimited') {
+        goalError = new Error('suspended Goal differs from its bounded objective')
+      } else if (goal?.status !== targetStatus) {
         try {
-          const limited = await this.request('thread/goal/set', {
+          const suspendedGoal = await this.request('thread/goal/set', {
             threadId,
-            status: 'usageLimited',
+            status: targetStatus,
           })
-          goal = coerceThreadGoal(extractThreadResult(limited).goal)
+          goal = coerceThreadGoal(extractThreadResult(suspendedGoal).goal)
           if (
             goal.threadId !== threadId ||
             goal.objective !== runtime!.expectedObjective ||
-            goal.status !== 'usageLimited'
+            goal.status !== targetStatus
           ) {
-            throw new Error('thread/goal/set did not preserve the usage-limited Goal')
+            throw new Error('thread/goal/set did not preserve the suspended Goal')
           }
         } catch (error) {
           goalError = error
         }
       }
       if (goal) {
-        runtime!.goal = { ...goal, status: 'usageLimited' }
+        runtime!.goal = { ...goal, status: targetStatus }
       }
       const containment = await this.containThreads(runtime!)
       await this.drainRuntimeMessagesAndMaterials(runtime!)
@@ -3372,7 +3354,9 @@ export class CodexAppServerBoundary
         containment.appServerTerminated = true
       }
       if (containment.appServerTerminated) {
-        await this.terminateDedicatedAppServer('usage-limited Goal containment required process termination')
+        await this.terminateDedicatedAppServer(
+          'suspended Goal containment required process termination',
+        )
       }
       this.suspendedStates.set(
         threadId,
@@ -3392,7 +3376,7 @@ export class CodexAppServerBoundary
       if (errors.length > 0) {
         const suspensionError = new AggregateError(
           errors,
-          'usage-limited Goal was locally suspended with reconciliation errors',
+          'Goal was locally suspended with reconciliation errors',
         )
         this.suspensionErrors.set(threadId, suspensionError)
         throw suspensionError
@@ -3431,6 +3415,24 @@ export class CodexAppServerBoundary
           goalCleared: false,
           descendantsContained: suspended.descendants.length,
           appServerTerminated: false,
+        }
+      }
+      if (reason === 'explicit_force_stop') {
+        this.suspendedStates.delete(threadId)
+        this.suspendedObjectives.delete(threadId)
+        this.suspensionErrors.delete(threadId)
+        await this.forceTerminateDedicatedAppServer(
+          'explicit force-stop interrupted Goal suspension',
+        )
+        await this.invokeScopedStopCallback(this.stopContext(threadId, null, reason))
+        this.terminalStates.set(threadId, structuredClone(suspended))
+        return {
+          threadId,
+          goal: suspended.goal,
+          interruptedTurnId: null,
+          goalCleared: false,
+          descendantsContained: suspended.descendants.length,
+          appServerTerminated: true,
         }
       }
       this.suspendedStates.delete(threadId)
@@ -3521,6 +3523,11 @@ export class CodexAppServerBoundary
         reason !== 'boundary_shutdown'
       ) {
         this.cancelRuntimeOperations(runtime, 'bounded Goal operation cancelled: ' + reason)
+        if (reason === 'explicit_force_stop') {
+          await this.forceTerminateDedicatedAppServer(
+            'explicit force-stop interrupted an in-flight Goal suspension',
+          )
+        }
         let suspensionError: unknown = null
         try {
           await runtime.stopPromise
@@ -3534,7 +3541,7 @@ export class CodexAppServerBoundary
           if (suspensionError) {
             throw new AggregateError(
               [suspensionError, error],
-              'usage suspension and requested terminal containment both reported errors',
+              'Goal suspension and requested terminal containment both reported errors',
             )
           }
           throw error
@@ -3542,7 +3549,7 @@ export class CodexAppServerBoundary
         if (suspensionError) {
           throw new AggregateError(
             [suspensionError],
-            'requested terminal containment completed after usage suspension reported an error',
+            'requested terminal containment completed after Goal suspension reported an error',
           )
         }
         return terminalResult
@@ -3553,13 +3560,27 @@ export class CodexAppServerBoundary
     runtime.acceptingTools = false
     runtime.rejectFirstTurn(new Error('bounded Goal stopped before its first turn: ' + reason))
     const ownerCheckpoint = reason === 'owner_checkpoint'
+    const explicitForceStop = reason === 'explicit_force_stop'
     if (ownerCheckpoint) {
       this.cancelRuntimeDynamicOperations(runtime, 'bounded Goal owner operation cancelled: ' + reason)
     } else {
       this.cancelRuntimeOperations(runtime, 'bounded Goal operation cancelled: ' + reason)
     }
     const stopPromise = (async () => {
-      if (ownerCheckpoint) {
+      let containment = {
+        descendantsContained: runtime!.descendants.size,
+        rootInterruptedTurnId: runtime!.activeTurnId,
+        appServerTerminated: explicitForceStop,
+      }
+      if (explicitForceStop) {
+        await this.forceTerminateDedicatedAppServer(
+          'explicit force-stop terminated the active Goal App Server',
+        )
+        runtime!.activeTurnId = null
+        for (const descendant of runtime!.descendants.values()) {
+          descendant.activeTurnId = null
+        }
+      } else if (ownerCheckpoint) {
         await this.drainRuntimeMessagesAndMaterials(runtime!)
       } else {
         await this.messageQueue
@@ -3571,14 +3592,18 @@ export class CodexAppServerBoundary
       } catch (error) {
         callbackError = error
       }
-      const containment = await this.containThreads(runtime!)
-      if (ownerCheckpoint) {
+      if (!explicitForceStop) {
+        containment = await this.containThreads(runtime!)
+      }
+      if (ownerCheckpoint && !explicitForceStop) {
         await this.drainRuntimeMessagesAndMaterials(runtime!)
       }
-      let goal = await this.getThreadGoal(threadId).catch(() => runtime!.goal)
+      let goal = explicitForceStop
+        ? runtime!.goal
+        : await this.getThreadGoal(threadId).catch(() => runtime!.goal)
       if (goal && ownerCheckpoint) {
         goal = { ...goal, status: 'complete' }
-      } else if (goal?.status === 'active') {
+      } else if (!explicitForceStop && goal?.status === 'active') {
         const paused = await this.request('thread/goal/set', { threadId, status: 'paused' }).catch(
           () => null,
         )
@@ -3591,17 +3616,19 @@ export class CodexAppServerBoundary
       }
       runtime!.goal = goal
       let goalCleared = false
-      try {
-        goalCleared = await this.clearThreadGoal(threadId)
-      } catch {
-        containment.appServerTerminated = true
+      if (!explicitForceStop) {
+        try {
+          goalCleared = await this.clearThreadGoal(threadId)
+        } catch {
+          containment.appServerTerminated = true
+        }
+        try {
+          await this.request('thread/archive', { threadId })
+        } catch {
+          containment.appServerTerminated = true
+        }
       }
-      try {
-        await this.request('thread/archive', { threadId })
-      } catch {
-        containment.appServerTerminated = true
-      }
-      if (containment.appServerTerminated) {
+      if (containment.appServerTerminated && !explicitForceStop) {
         await this.terminateDedicatedAppServer('Goal containment required process termination')
       }
       this.saveTerminalState(runtime!)
@@ -3847,16 +3874,20 @@ export class CodexAppServerBoundary
     return () => this.off('notification', listener)
   }
 
-  private async stopNativeAppServerProcess(): Promise<void> {
+  private async stopNativeAppServerProcess(signal: NodeJS.Signals = 'SIGTERM'): Promise<void> {
     const child = this.child
     if (!child || this.childClosed) {
       return
     }
     const closed = new Promise<void>((resolve) => child.once('close', () => resolve()))
-    if (child.exitCode === null && child.signalCode === null && !child.killed) {
+    if (
+      child.exitCode === null &&
+      child.signalCode === null &&
+      (signal === 'SIGKILL' || !child.killed)
+    ) {
       // A false return can race a natural child exit. `close` is the authoritative
       // lifecycle edge because it also proves the stdio streams have drained.
-      child.kill('SIGTERM')
+      child.kill(signal)
     }
     await closed
   }
@@ -3866,6 +3897,14 @@ export class CodexAppServerBoundary
     this.ready = false
     this.readyReason = reason
     await this.stopNativeAppServerProcess()
+    this.cancelPendingRequests(reason)
+  }
+
+  private async forceTerminateDedicatedAppServer(reason: string): Promise<void> {
+    this.intentionalTerminationReason = reason
+    this.ready = false
+    this.readyReason = reason
+    await this.stopNativeAppServerProcess('SIGKILL')
     this.cancelPendingRequests(reason)
   }
 
