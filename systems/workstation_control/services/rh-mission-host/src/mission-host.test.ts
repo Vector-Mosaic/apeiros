@@ -4768,6 +4768,34 @@ test('native material binding mismatch remains an explicit Mission consistency f
   }
 })
 
+test('confirmed shared material integrity failure remains a Mission-wide authority loss', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const host = createHost(harness)
+  try {
+    const result = await host.run()
+    assert.equal(result.status, 'stopped_semantically')
+    harness.bridge.captureFailuresRemaining = 1
+    harness.bridge.captureFailureCode = 'mission_shared_integrity_failure'
+
+    await assert.rejects(
+      host.onNativeMaterialObserved(
+        {
+          observationId: 'late.shared-integrity-failure',
+          materialKind: 'output',
+          content: 'Late material whose shared custody path reports integrity loss.',
+          rootThreadId: 'thread.0',
+          parentThreadId: 'thread.0',
+          childThreadId: 'thread.0.child.shared-integrity-failure',
+        },
+        { signal: new AbortController().signal },
+      ),
+      { name: 'GoalEpochSharedAuthorityLossError' },
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
 test('Strategy continue at a blocked idle Goal starts a fresh successor', async () => {
   const harness = await createHarness([
     {

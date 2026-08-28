@@ -166,6 +166,13 @@ export class GoalEpochMissionConsistencyError extends Error {
   }
 }
 
+export class GoalEpochSharedAuthorityLossError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'GoalEpochSharedAuthorityLossError'
+  }
+}
+
 export type GoalEpochDescendantStatus =
   | 'pending'
   | 'active'
@@ -1386,6 +1393,9 @@ function boundaryErrorLogFields(error: unknown): Record<string, unknown> {
   if (error instanceof GoalEpochMissionConsistencyError) {
     return { error_class: 'GoalEpochMissionConsistencyError' }
   }
+  if (error instanceof GoalEpochSharedAuthorityLossError) {
+    return { error_class: 'GoalEpochSharedAuthorityLossError' }
+  }
   if (error instanceof JsonRpcResponseError) {
     return {
       error_class: 'JsonRpcResponseError',
@@ -1634,7 +1644,9 @@ export class CodexAppServerBoundary
     })
     this.messageQueue = next.catch((error) => {
       this.logger.error('bridge.boundary.message_failed', boundaryErrorLogFields(error))
-      if (
+      if (error instanceof GoalEpochSharedAuthorityLossError) {
+        this.triggerFatalContainment('shared_authority_loss', error)
+      } else if (
         error instanceof GoalDelegationDepthError ||
         error instanceof GoalDelegationParentError ||
         error instanceof GoalEpochMissionConsistencyError

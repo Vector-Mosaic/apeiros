@@ -2262,6 +2262,54 @@ class RhMissionCliTests(unittest.TestCase):
         )
         self.assertIn("owner material kind", result["errors"][0]["message"])
 
+    def test_host_bridge_distinguishes_confirmed_shared_capture_integrity_loss(
+        self,
+    ) -> None:
+        epoch, epoch_handle = _epoch_projection()
+        observation = {
+            "observationId": "observation.shared-integrity",
+            "materialKind": "output",
+            "content": "Exact observed material.",
+            "rootThreadId": "thread.root",
+            "parentThreadId": "thread.root",
+            "childThreadId": "thread.child.shared-integrity",
+        }
+        request = _bridge_request(
+            "capture_native_material_observation",
+            {
+                "observation": observation,
+                "binding": {
+                    "rootThreadId": "thread.root",
+                    "executiveEpochId": epoch_handle,
+                },
+            },
+        )
+
+        for failure in (
+            TOOL.WorkspaceIntegrityError("shared Store integrity changed"),
+            TOOL.IntegrityFreeze("blob_conflict", "shared CAS bytes conflict"),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                def reject_integrity(
+                    _observation: object,
+                    *,
+                    executive_epoch_id: str,
+                    captured_failure: Exception = failure,
+                ) -> dict[str, object]:
+                    self.assertEqual(executive_epoch_id, epoch_handle)
+                    raise captured_failure
+
+                facade = SimpleNamespace(
+                    current_epoch=lambda: epoch,
+                    capture_native_material_observation=reject_integrity,
+                )
+                exit_code, result = self._run_bridge(request, facade)
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(
+                    result["errors"][0]["code"],
+                    "mission_shared_integrity_failure",
+                )
+
     def test_host_bridge_dispatches_callable_without_capability_self_description(
         self,
     ) -> None:

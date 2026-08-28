@@ -20,6 +20,7 @@ import type {
 import {
   GoalEpochCancelledError,
   GoalEpochMissionConsistencyError,
+  GoalEpochSharedAuthorityLossError,
 } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type { MissionHostConfig } from './config.js'
@@ -1893,7 +1894,9 @@ export class MissionHost {
         executiveEpochId,
       }
     }
-    throw new Error('native material has no retained direct Executive Epoch binding')
+    throw new GoalEpochMissionConsistencyError(
+      'native material has no retained direct Executive Epoch binding',
+    )
   }
 
   private async saveState(): Promise<void> {
@@ -2489,6 +2492,12 @@ export class MissionHost {
         operationSignal(this.operatorSignal, context),
       )
     } catch (error) {
+      if (materialCaptureHasOwnerCode(error, 'mission_shared_integrity_failure')) {
+        throw new GoalEpochSharedAuthorityLossError(
+          'native material capture detected shared Store/CAS integrity loss',
+          { cause: error },
+        )
+      }
       if (materialCaptureHasOwnerCode(error, 'mission_host_bridge_binding_mismatch')) {
         throw new GoalEpochMissionConsistencyError(
           'native material capture differs from its retained Executive Epoch binding',

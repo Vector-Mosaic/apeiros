@@ -42,6 +42,7 @@ from research_core.dot6_successor_upgrade import (  # noqa: E402
 from research_core.json_support import (  # noqa: E402
     loads_strict_json_object,
 )
+from research_core.evidence_store import IntegrityFreeze  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
     MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
@@ -1605,10 +1606,16 @@ def _dispatch_host_bridge_attempt(
             executive_epoch_id=binding["executiveEpochId"],
         )
     elif action == "capture_native_material_observation":
-        result = method(
-            attempt_payload["observation"],
-            executive_epoch_id=binding["executiveEpochId"],
-        )
+        try:
+            result = method(
+                attempt_payload["observation"],
+                executive_epoch_id=binding["executiveEpochId"],
+            )
+        except (WorkspaceIntegrityError, IntegrityFreeze) as exc:
+            raise MissionInterfaceError(
+                "mission_shared_integrity_failure",
+                "Native material capture detected shared Store/CAS integrity loss.",
+            ) from exc
     elif action == "fence_mission":
         result = method(
             attempt_payload["context"],

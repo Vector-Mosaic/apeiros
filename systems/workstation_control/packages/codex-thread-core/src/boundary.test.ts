@@ -9,6 +9,7 @@ import test from 'node:test'
 import {
   CodexAppServerBoundary,
   GoalEpochCancelledError,
+  GoalEpochSharedAuthorityLossError,
   GoalEpochStartEffectUnknownError,
   goalConfigArgs,
   type BoundedGoalEpochRequest,
@@ -968,6 +969,27 @@ test('runtime material message failures stay local and later material still deli
   assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'active')
 
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('confirmed shared material custody loss retains its Mission-wide fence', async () => {
+  const fenceContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async () => {
+      throw new GoalEpochSharedAuthorityLossError('shared Store/CAS integrity loss')
+    },
+    onMissionFence: async (context) => {
+      fenceContexts.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+
+  await assert.rejects(
+    boundary.deliver(spawnItem('shared-integrity-failure')),
+    { name: 'GoalEpochSharedAuthorityLossError' },
+  )
+  await boundary.waitForFatalBoundaryFence()
+
+  assert.equal(fenceContexts[0]?.reason, 'shared_authority_loss')
 })
 
 test('start launches one bounded Goal with pinned root policy and simple state', async () => {
