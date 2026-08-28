@@ -5,7 +5,12 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { consumePendingForceStop, errorClassForLog, serializeErrorForLog } from './main.js'
+import {
+  consumePendingForceStop,
+  errorClassForLog,
+  jsonRpcErrorFieldsForLog,
+  serializeErrorForLog,
+} from './main.js'
 import { MissionBridgeError } from './mission-bridge.js'
 
 test('Mission Host error logs remove raw bridge and owner content while retaining safe diagnostics', () => {
@@ -83,10 +88,18 @@ test('Mission Host error logs do not trust arbitrary exception names or aggregat
 })
 
 test('Mission Host error logs retain only an allowlisted concrete error class', () => {
-  class JsonRpcResponseError extends Error {}
+  class JsonRpcResponseError extends Error {
+    readonly jsonRpcCode = -32602
+  }
   class SecretControlledClass extends Error {}
 
-  assert.equal(errorClassForLog(new JsonRpcResponseError()), 'JsonRpcResponseError')
+  const responseError = new JsonRpcResponseError()
+  assert.equal(errorClassForLog(responseError), 'JsonRpcResponseError')
+  assert.deepEqual(jsonRpcErrorFieldsForLog(responseError), {
+    json_rpc_code: -32602,
+    json_rpc_code_present: true,
+  })
+  assert.deepEqual(jsonRpcErrorFieldsForLog(new Error()), {})
   assert.equal(errorClassForLog(new SecretControlledClass()), 'Error')
 })
 

@@ -127,6 +127,18 @@ export function errorClassForLog(error: unknown): string {
     : 'Error'
 }
 
+export function jsonRpcErrorFieldsForLog(error: unknown): Record<string, unknown> {
+  if (errorClassForLog(error) !== 'JsonRpcResponseError') {
+    return {}
+  }
+  const code = (error as Error & { jsonRpcCode?: unknown }).jsonRpcCode
+  return {
+    json_rpc_code:
+      typeof code === 'number' && Number.isSafeInteger(code) ? code : null,
+    json_rpc_code_present: code !== null && code !== undefined,
+  }
+}
+
 function isDirectEntryPoint(): boolean {
   if (typeof process.argv[1] !== 'string') {
     return false
@@ -248,6 +260,7 @@ if (isDirectEntryPoint()) {
     process.stderr.write(`${JSON.stringify({
       status: 'error',
       error_class: errorClassForLog(error),
+      ...jsonRpcErrorFieldsForLog(error),
       error: serializeErrorForLog(error),
     })}\n`)
     process.exitCode = 1
