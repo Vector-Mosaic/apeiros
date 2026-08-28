@@ -155,9 +155,9 @@ _OWNER_SELECTOR_RECORD_ID = _prefixed_record_id(
     "evidence",
     description=(
         "One direct-owner id copied from orient in <kind>:<identity> form. "
-        "Keep id unsuffixed; when selecting historical meaning, put the positive "
-        "revision in the adjacent revision field rather than copying id@revision "
-        "from retrieve."
+        "Keep id unsuffixed; an adjacent positive revision selects that exact "
+        "meaning and is dependency-bound when still current, otherwise historical. "
+        "Do not copy id@revision from retrieve into id."
     ),
     examples=("evidence:current-obstruction", "candidate:normalized-obstruction"),
 )
@@ -168,7 +168,8 @@ _INTERPRETED_OWNER_SELECTOR_RECORD_ID = _prefixed_record_id(
     "candidate",
     description=(
         "One interpreted-owner id copied from orient. Keep id unsuffixed and use "
-        "the adjacent revision field for an exact historical revision."
+        "the adjacent revision field for exact meaning; it is dependency-bound "
+        "when still current and historical otherwise."
     ),
     examples=("evidence:current-obstruction", "candidate:normalized-obstruction"),
 )
@@ -177,7 +178,8 @@ _SYNTHESIS_INPUT_RECORD_ID = _prefixed_record_id(
     "candidate",
     description=(
         "One Evidence or Candidate id copied from orient. Keep id unsuffixed and "
-        "use the adjacent revision field for an exact historical revision."
+        "use the adjacent revision field for exact meaning; it is dependency-bound "
+        "when still current and historical otherwise."
     ),
     examples=("evidence:first-obstruction", "candidate:normalized-obstruction"),
 )
@@ -267,8 +269,8 @@ def _existing_owner_id(
         kind,
         description=(
             f"Copy one existing {label} id from orient in {kind}:<identity> "
-            "form. Keep id unsuffixed and put an exact historical revision in "
-            "the adjacent revision field."
+            "form. Keep id unsuffixed; an adjacent revision selects exact meaning "
+            "and is dependency-bound when still current, otherwise historical."
         ),
         examples=(example,),
     )

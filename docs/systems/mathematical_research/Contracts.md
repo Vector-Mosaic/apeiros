@@ -108,7 +108,9 @@ Every owner, selector, Capture, and retrieval-handle field publishes its actual
 Store/parser grammar and a valid example. Target IDs use the exact owner-kind
 prefix and a Store-safe identity. Ordinary owner selectors are exactly
 `{id, revision?}`: `id` is an unsuffixed `kind:<identity>` copied from `orient`,
-and a positive adjacent `revision` deliberately selects historical meaning.
+and a positive adjacent `revision` selects that immutable exact meaning. If the
+selected revision is still the current head, the same write dependency-binds
+it; after a later head exists, the same selector is historical and unbound.
 Only `synthesize.inputs[]` additionally requires `role`, because synthesis
 actually persists the role in its mathematical relation. `retrieve.read.ids[]`
 instead accepts the exact readable handles returned by search or orientation,

@@ -3051,8 +3051,16 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "Does the distinct mechanism survive the revision-one observation?"
                 ),
                 "inputs": [
-                    {"id": candidate_a["record_id"], "role": "observation"},
-                    {"id": candidate_b["record_id"], "role": "mechanism"},
+                    {
+                        "id": candidate_a["record_id"],
+                        "revision": candidate_a["revision"],
+                        "role": "observation",
+                    },
+                    {
+                        "id": candidate_b["record_id"],
+                        "revision": candidate_b["revision"],
+                        "role": "mechanism",
+                    },
                 ],
                 "compatibility_analysis": (
                     "The two exact Candidate meanings are compatible but inconclusive."
@@ -3184,6 +3192,60 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertNotIn(
             "This sentence belongs only to Candidate revision two.",
             historical["result"]["items"][0]["readable_content"],
+        )
+
+        mixed = self._execute(
+            SYNTHESIZE,
+            {
+                "relation_question": (
+                    "How does the revised observation differ from its exact first revision?"
+                ),
+                "inputs": [
+                    {
+                        "id": candidate_a["record_id"],
+                        "role": "current observation",
+                    },
+                    {
+                        "id": candidate_a["record_id"],
+                        "revision": candidate_a["revision"],
+                        "role": "historical observation",
+                    },
+                ],
+                "compatibility_analysis": (
+                    "The two exact revisions are comparable and remain distinct."
+                ),
+                "derivation_or_incompatibility": (
+                    "Revision two adds one gap while revision one remains unchanged."
+                ),
+                "scope": "Candidate A revisions one and two only.",
+                "strength": "exact_finite_identity",
+                "edge_survival": "The exact revision distinction survives.",
+                "consequences": [
+                    {
+                        "kind": "evidence",
+                        "evidence_id": "evidence:evidence.direct-mixed-revisions",
+                        "statement": (
+                            "Candidate A revision two differs from exact revision one."
+                        ),
+                        "scope": "Candidate A revisions one and two only.",
+                        "strength": "exact_finite_identity",
+                        "semantic_role": "revision_comparison",
+                        "non_inferences": ["Do not infer any mathematical claim."],
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(mixed["status"], "completed", mixed)
+        self.assertEqual(len(mixed["result"]["records"]), 1)
+        self.assertEqual(mixed["result"]["rejections"], [])
+        mixed_evidence = read_evidence_meaning(
+            self.store,
+            evidence_id="evidence.direct-mixed-revisions",
+        )
+        self.assertEqual(
+            {item.revision for item in mixed_evidence.interpreted_inputs},
+            {1, 2},
         )
 
     def test_record_candidate_result_surfaces_exact_open_a1_state(self) -> None:

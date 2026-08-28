@@ -939,8 +939,9 @@ class MissionInterface:
         """Resolve one model selector to an exact direct-owner revision.
 
         Omitting ``revision`` selects and dependency-binds the current head.
-        Supplying ``revision`` deliberately selects immutable historical meaning
-        and therefore does not pretend that revision is the current head.
+        Supplying ``revision`` selects immutable exact meaning.  When that exact
+        revision is also the current head, bind it for the same write; once a
+        later head exists, the same selector remains historical and unbound.
         """
 
         if not isinstance(value, Mapping):
@@ -1022,9 +1023,18 @@ class MissionInterface:
             "revision": selected_revision,
             "payload_sha256": payload_digest,
         }
+        selected_is_current = revision is None
+        if revision is not None:
+            current, _ = self._resolve_owner_selector(
+                {"id": value["id"]}, allowed_kinds=allowed_kinds
+            )
+            selected_is_current = (
+                int(current["revision"]) == selected_revision
+                and str(current["payload_sha256"]) == payload_digest
+            )
         dependency = (
             (f"{kind}:{identity}", (selected_revision, payload_digest))
-            if revision is None
+            if selected_is_current
             else None
         )
         return exact, dependency
