@@ -497,6 +497,15 @@ class RpcLifecycleBoundary extends CodexAppServerBoundary {
     })
   }
 
+  markReadyForGoalRequest(): void {
+    const internals = this as unknown as {
+      ready: boolean
+      readyReason: string | null
+    }
+    internals.ready = true
+    internals.readyReason = null
+  }
+
   rpc(method: string, params: unknown, signal?: AbortSignal): Promise<any> {
     return this.request(method, params, signal, 'test lifecycle RPC')
   }
@@ -3619,6 +3628,95 @@ test('JSON-RPC response errors carry only the exact outgoing method and safe err
     assert.equal(JSON.stringify(rpcError).includes('private-'), false)
     return true
   })
+
+  const stopPromise = boundary.stop()
+  fakeProcess.exit(0)
+  fakeProcess.close(0)
+  await stopPromise
+})
+
+test('thread/goal/get -32600 returns null for the exact workspace-bound archived root', async () => {
+  const fakeProcess = new FakeAppServerProcess()
+  const boundary = new RpcLifecycleBoundary(fakeProcess)
+  boundary.markReadyForGoalRequest()
+
+  const pending = boundary.getThreadGoal(ROOT_THREAD_ID)
+  await waitUntil(() => fakeProcess.writes.length === 1, 'thread/goal/get request')
+  const goalRequest = JSON.parse(fakeProcess.writes[0]!)
+  assert.deepEqual(
+    { method: goalRequest.method, params: goalRequest.params },
+    { method: 'thread/goal/get', params: { threadId: ROOT_THREAD_ID } },
+  )
+  boundary.deliverError(goalRequest.id, { code: -32600, message: 'Invalid Request' })
+
+  await waitUntil(() => fakeProcess.writes.length === 2, 'archived thread/list request')
+  const listRequest = JSON.parse(fakeProcess.writes[1]!)
+  assert.equal(listRequest.method, 'thread/list')
+  boundary.deliverResponse(listRequest.id, {
+    data: [{ id: ROOT_THREAD_ID, parentThreadId: null, cwd: WORKSPACE }],
+    nextCursor: null,
+  })
+
+  assert.equal(await pending, null)
+
+  const stopPromise = boundary.stop()
+  fakeProcess.exit(0)
+  fakeProcess.close(0)
+  await stopPromise
+})
+
+test('thread/goal/get -32600 propagates when no exact archived root exists', async () => {
+  const fakeProcess = new FakeAppServerProcess()
+  const boundary = new RpcLifecycleBoundary(fakeProcess)
+  boundary.markReadyForGoalRequest()
+
+  const pending = boundary.getThreadGoal(ROOT_THREAD_ID)
+  const rejected = assert.rejects(pending, (error: unknown) => {
+    assert.ok(error instanceof Error)
+    const rpcError = error as Error & {
+      jsonRpcCode?: unknown
+      jsonRpcMethod?: unknown
+    }
+    assert.equal(rpcError.name, 'JsonRpcResponseError')
+    assert.equal(rpcError.jsonRpcCode, -32600)
+    assert.equal(rpcError.jsonRpcMethod, 'thread/goal/get')
+    return true
+  })
+  await waitUntil(() => fakeProcess.writes.length === 1, 'thread/goal/get request')
+  boundary.deliverError('req-1', { code: -32600, message: 'Invalid Request' })
+  await waitUntil(() => fakeProcess.writes.length === 2, 'archived thread/list request')
+  boundary.deliverResponse('req-2', { data: [], nextCursor: null })
+
+  await rejected
+
+  const stopPromise = boundary.stop()
+  fakeProcess.exit(0)
+  fakeProcess.close(0)
+  await stopPromise
+})
+
+test('thread/goal/get errors other than -32600 propagate without archived lookup', async () => {
+  const fakeProcess = new FakeAppServerProcess()
+  const boundary = new RpcLifecycleBoundary(fakeProcess)
+  boundary.markReadyForGoalRequest()
+
+  const pending = boundary.getThreadGoal(ROOT_THREAD_ID)
+  const rejected = assert.rejects(pending, (error: unknown) => {
+    assert.ok(error instanceof Error)
+    const rpcError = error as Error & {
+      jsonRpcCode?: unknown
+      jsonRpcMethod?: unknown
+    }
+    assert.equal(rpcError.name, 'JsonRpcResponseError')
+    assert.equal(rpcError.jsonRpcCode, -32601)
+    assert.equal(rpcError.jsonRpcMethod, 'thread/goal/get')
+    return true
+  })
+  await waitUntil(() => fakeProcess.writes.length === 1, 'thread/goal/get request')
+  boundary.deliverError('req-1', { code: -32601, message: 'Method not found' })
+
+  await rejected
+  assert.equal(fakeProcess.writes.length, 1)
 
   const stopPromise = boundary.stop()
   fakeProcess.exit(0)

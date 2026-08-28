@@ -210,6 +210,7 @@ type EpochScenario =
       kind: 'recovery'
       stoppedStatus?: 'complete' | 'usageLimited'
       discoverMaterializedStart?: boolean
+      goalAbsent?: boolean
     }>
 
 type LargePageDescriptor = Readonly<{
@@ -1017,6 +1018,11 @@ class ScriptedBoundary {
   tamperFailureText: string | null = null
   readonly checkpointTerminalHandoffs: Array<string | null> = []
   readonly stopCalls: Array<{ threadId: string; reason: string }> = []
+  readonly recoveryCalls: Array<{
+    threadId: string
+    reason: string
+    recovery: { phase: 'pending' | 'registered'; expectedObjective: string }
+  }> = []
 
   constructor(
     readonly workspaceRoot: string,
@@ -1954,6 +1960,9 @@ class ScriptedBoundary {
 
   async getThreadGoal(threadId: string): Promise<any> {
     this.threadId = threadId
+    if (this.scenario.kind === 'recovery' && this.scenario.goalAbsent === true) {
+      return null
+    }
     const status =
       this.scenario.kind === 'recovery'
         ? this.scenario.stoppedStatus ?? 'complete'
@@ -1974,8 +1983,12 @@ class ScriptedBoundary {
   async stopBoundedGoalEpoch(
     threadId = this.threadId,
     reason: GoalEpochStopReason = 'operator_stop',
+    recovery?: { phase: 'pending' | 'registered'; expectedObjective: string },
   ): Promise<any> {
     this.stopCalls.push({ threadId, reason })
+    if (recovery) {
+      this.recoveryCalls.push({ threadId, reason, recovery: structuredClone(recovery) })
+    }
     await this.callbacks.onGoalTermination({
       threadId,
       turnId: `turn.${threadId}`,
@@ -1985,7 +1998,9 @@ class ScriptedBoundary {
     const status = this.scenario.kind === 'recovery' ? this.scenario.stoppedStatus ?? 'complete' : 'complete'
     return {
       threadId: this.threadId,
-      goal: this.state(status).goal,
+      goal: this.scenario.kind === 'recovery' && this.scenario.goalAbsent === true
+        ? null
+        : this.state(status).goal,
       interruptedTurnId: null,
       goalCleared: true,
       descendantsContained: true,
@@ -5124,6 +5139,64 @@ test('Mission fence still permits the exact direct failed-before-checkpoint term
       harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
       ['mission_consistency_failure'],
     )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('restart reconciles an already-archived registered root and continues to a fresh successor', async () => {
+  const harness = await createHarness([
+    { kind: 'recovery', goalAbsent: true },
+    { kind: 'semantic_stop' },
+  ])
+  const threadId = 'thread.archived-registered-root'
+  const workspaceRoot = await harness.allocateWorkspace()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const executiveEpochId = String(authorized.executive_epoch_id)
+  await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
+  harness.store.state = {
+    ...freshState(harness.config),
+    activeGoal: {
+      phase: 'registered',
+      threadId,
+      objective: MISSION_OBJECTIVE,
+      workspaceRoot,
+      executiveEpochId,
+      failureReason: null,
+    },
+  }
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.failures, [
+      {
+        executiveEpochId,
+        reconciliation: {
+          stage: 'goal_runtime',
+          failure_reason: 'dead_runner_recovery',
+        },
+      },
+    ])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.recoveryCalls, [
+      {
+        threadId,
+        reason: 'dead_runner_recovery',
+        recovery: {
+          phase: 'registered',
+          expectedObjective: MISSION_OBJECTIVE,
+        },
+      },
+    ])
+    assert.equal(harness.bridge.authorizations.length, 2)
+    assert.deepEqual(harness.bridge.bindings.map(({ rootThreadId }) => rootThreadId), [
+      threadId,
+      'thread.1',
+    ])
+    assert.deepEqual(harness.boundaryFactory.boundaries[1]?.stopCalls, [
+      { threadId: 'thread.1', reason: 'owner_checkpoint' },
+    ])
   } finally {
     await cleanup(harness)
   }

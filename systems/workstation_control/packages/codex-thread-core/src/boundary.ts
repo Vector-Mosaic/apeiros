@@ -2996,7 +2996,20 @@ export class CodexAppServerBoundary
       return terminal.goal
     }
     await this.ensureReady()
-    const response = await this.request('thread/goal/get', { threadId })
+    let response: any
+    try {
+      response = await this.request('thread/goal/get', { threadId })
+    } catch (error) {
+      if (
+        error instanceof JsonRpcResponseError &&
+        error.jsonRpcMethod === 'thread/goal/get' &&
+        error.jsonRpcCode === -32600 &&
+        await this.isExactArchivedGoalRoot(threadId)
+      ) {
+        return null
+      }
+      throw error
+    }
     const goal = extractThreadResult(response).goal
     return goal == null ? null : coerceThreadGoal(goal)
   }
