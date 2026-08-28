@@ -81,6 +81,42 @@ include:
 An opportunity remains serious only while its causal premise and decision
 consequence are explicit.
 
+## Accepted target: bounded historical advisory assignments
+
+The [historical advisory access ADR](../../../adr/20260828_mathematical_research_historical_advisory_access.md)
+accepts two future executive-delegated assignment modes: Historical
+Opportunity Scout and Lifecycle Historian. This target is not implemented or
+available in the current Mission runtime. The roles are ordinary temporary
+assignments, not persisted entities, coordinators, writers, proof authorities,
+monitors, queues, or standing workers. The executive remains the sole
+integrator and keeps the full nine-operation Mission console; the target
+specialists receive only zero-effect `usage` plus read-only `orient` and
+`retrieve` through the owner-generated historical projection.
+
+The executive performs a lightweight historical-relevance evaluation at every
+successor orientation and reevaluates after a relevant representation,
+normalization, or target-object change; a new lemma; repeated obstruction; a
+serious route's first exact obstruction; consequential abandonment or
+supersession; affected closeout; or checkpoint continuity. The Host exposes
+factual lifecycle events, and this protocol requires the executive to perform
+the relevance evaluation; the Host never decides that a trigger fired or
+spawns either role. Dispatch remains an executive judgment rather than an
+automatic schedule, successor-opening gate, or worker-completion ritual. Only
+the affected decision may wait; unrelated research and successor transition
+continue. An absent trigger, failed advisory read, or no-delta result creates
+no assignment requirement, coverage claim, or delay.
+
+The executive gives a Scout one bounded current mathematical lens without
+preselecting historical candidates. A Scout return remains captured plaintext
+advice and cannot mutate an owner. Before the executive relies on a Scout
+proposal for a consequential lifecycle decision, a separate Lifecycle
+Historian tests the decision and its retained lineage. A promising bridge then
+goes to an ordinary proof worker and a separate hostile checker. Only the
+executive may interpret those returns into Context,
+Evidence, Branch, Candidate, Strategy, checkpoint, closeout, or successor
+meaning; the advisory sequence creates no automatic owner mutation or
+successor gate.
+
 ## Select deliberately different bets
 
 Strategy may select any number of bets that fit current machine/provider

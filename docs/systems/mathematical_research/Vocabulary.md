@@ -50,10 +50,11 @@ The terms form three connected groups:
    Admission, Evidence Item, Exact Refutation, and No-Result.
 2. **Non-authoritative research work:** Discovery Branch, Strategy Item,
    Candidate, Context, conditional Research Session, Mission, Executive Epoch,
-   and Mission Host. Opportunity, research bet, creativity operator,
-   mathematical residue, cross-result synthesis, targeted historical recovery,
-   and productive progress are subordinate roles or derived judgments carried
-   by these owners rather than peer entities.
+   and Mission Host. Historical Opportunity Scout and Lifecycle Historian are
+   named advisory assignment modes, not peer entities. Opportunity, research
+   bet, creativity operator, mathematical residue, cross-result synthesis,
+   targeted historical recovery, and productive progress are subordinate roles
+   or derived judgments carried by the owners above.
 3. **Historical coordination provenance:** Native Research Campaign and its
    Campaign-v4 records, which remain readable but hold no current execution
    authority under the direct Mission model.
@@ -497,6 +498,15 @@ independence or anti-anchoring treatment; restrictions; and dependency-local
 invalidation. It need not enumerate every available, viewed, included, or
 omitted record.
 
+For a delegated historical advisory assignment, Context distinguishes current
+head-sensitive dependencies, immutable exact historical owner references,
+untrusted source or capture locators, the semantic discovery scope and
+authorized source families, and known omissions and coverage limits. Only the
+current dependencies participate in mutable-head invalidation. A fixed
+project-commit read cut is derived in the assignment grant after the Context
+revision exists; it is not self-authored inside the revision that creates that
+commit.
+
 **Truth and non-claim boundary.** Material that is available, active in
 attention, actually inspected, or genuinely depended upon occupies four
 different relations. Exposure is not applicability or proof, and omission is
@@ -530,6 +540,92 @@ preserves only the historical rendering assurance.
 not active. This term chooses no universal paging, packet, index, API, or
 storage mechanism and imposes no repository token, byte, reference,
 attachment, retrieval, profile, or worker ceiling.
+
+### Historical Opportunity Scout
+
+**Purpose.** Search retained Mission history for a serious mathematical
+opportunity that the current frontier has not selected, so the Mission
+executive can make a stronger Strategy decision without first having to know
+which historical records contain the opportunity.
+
+**Definition and scope.** A Historical Opportunity Scout is an ordinary,
+temporary advisory assignment. Given one current bottleneck, target object,
+missing property, representation, or other bounded mathematical lens, it
+independently searches its authorized historical scope for an overlooked
+combination, transfer, application, complementary residue, or newly satisfied
+revival condition. The executive supplies current definitions, hypotheses,
+normalization, domain, proof-strength boundary, portfolio, and known exclusions
+but does not preselect the historical candidates.
+
+Its return identifies exact current and historical references, the proposed
+relationship, what is already compatible, the unresolved bridge or interface,
+which known failures do and do not apply, the smallest useful falsifier, and
+the possible Strategy consequence. A precise incompatibility or no useful
+historical delta is a valid return. An analogy without an exact interface and
+falsifier is not a finding.
+
+**Truth and non-claim boundary.** A Scout finding is untrusted advisory
+material. It is not Evidence, synthesis, proof, Strategy, a revival, or a
+decision to pursue work. It cannot write any owner, coordinate another worker,
+certify its own proposal, checkpoint, close out, or acquire canonical or
+public-effect authority.
+
+**Distinctions and relationships.** A synthesizer receives already selected
+items and asks how they relate; the Scout searches for the previously
+unselected items or application. A Lifecycle Historian asks whether prior work
+changes one named pending decision. Before the executive relies on a Scout
+proposal for a consequential lifecycle decision, a separate Lifecycle
+Historian must test that decision and lineage. A promising mathematical bridge
+then goes to ordinary proof workers and a separate hostile checker.
+
+**Applying owners.** [Architecture](Architecture.md) owns the advisory role,
+historical-read semantics, and executive integration boundary. The
+[historical advisory access ADR](../../adr/20260828_mathematical_research_historical_advisory_access.md)
+owns the cross-system access decision. [Status](Status.md) owns whether that
+access exists in current code or deployment.
+
+**Intentionally deferred.** This term creates no persisted Scout entity,
+standing worker, automatic schedule, monitor, queue, score, coverage target,
+history service, graph, or mandatory assignment. Transport names, schema
+layout, and the exact pinned-runtime projection remain implementation choices
+inside the accepted authority boundary.
+
+### Lifecycle Historian
+
+**Purpose.** Protect one consequential Mission decision from overlooking prior
+work that could materially reverse, narrow, strengthen, or qualify it.
+
+**Definition and scope.** A Lifecycle Historian is an ordinary, temporary
+advisory assignment bounded to one named Strategy, supersession, abandonment,
+continuation, checkpoint-continuity, or closeout decision and its relevant
+lineage. It reconstructs what previously failed and why, what useful residue or
+non-exclusion survived, what has materially changed, which pieces can now
+compose, what remains incompatible, and one smallest discriminating experiment
+or a truthful no-useful-historical-delta result. It states the exact read cut,
+source families, fields, pages, omissions, and boundary of any completeness
+claim.
+
+**Truth and non-claim boundary.** The Historian advises; it does not decide.
+It cannot certify mathematics, author or persist Strategy, alter Context or
+Evidence, direct researchers, checkpoint, stop, suspend, or close out the
+Mission. A historical relationship is not current applicability merely because
+the Historian recovered it.
+
+**Distinctions and relationships.** The Scout discovers an opportunity nobody
+selected; the Historian challenges a specific decision with relevant history;
+the synthesizer relates selected mathematical records; the hostile checker
+attacks a currently relied-upon claim. These roles may be sequenced by the
+executive but do not transfer authority among themselves.
+
+**Applying owners.** [Architecture](Architecture.md) owns lifecycle relevance,
+advisory flow, and executive judgment. The [historical advisory access
+ADR](../../adr/20260828_mathematical_research_historical_advisory_access.md)
+owns the cross-system access decision. [Status](Status.md) owns current
+implementation and activation truth.
+
+**Intentionally deferred.** This term creates no persisted Historian entity,
+second coordinator, decision gate, standing review service, automatic spawn,
+global history audit, completion receipt, or delay to unrelated research.
 
 ### Research Session
 
@@ -649,6 +745,12 @@ with lossless access to complete current and historical owner revisions. The
 panorama is a regenerable orientation layer, not a minimum packet or archive
 dump.
 
+At every successor orientation the executive performs a lightweight
+historical-relevance evaluation. Dispatching a Historical Opportunity Scout or
+Lifecycle Historian remains conditional and is not an opening disposition gate.
+An absent trigger, unavailable advisory read, or no-delta return cannot block
+the successor transition or unrelated research.
+
 A Continuation Checkpoint is an immutable proof-neutral handoff cut over the
 exact current owner revisions and pending captured material on which the next
 decision depends, exact pending-capture and unresolved-owner references, and one
@@ -711,7 +813,10 @@ Research raw-capture path before destructive cleanup. Formal Attempt artifacts,
 effects, journals, and telemetry remain Workstation Control-owned. The Host
 cannot author or repair capture interpretation or checkpoint meaning. It does
 not enforce repository research budgets or stop useful work on a hidden
-deadline.
+deadline. It may mechanically enforce an owner-generated exact-direct-child
+historical-read grant and expose its read projection, but it cannot decide that
+a historical advisory trigger fired, select the search lens or records, spawn
+the role automatically, or interpret the return.
 
 **Truth and non-claim boundary.** A Mission Host cannot select mathematical
 Context, originate or rank Strategy, construct semantic worker assignments,

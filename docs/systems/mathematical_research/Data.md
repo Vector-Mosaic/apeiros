@@ -68,6 +68,46 @@ independent. An unchanged owner does not receive a synthetic revision merely
 because another owner advanced. Read-only panoramas and opportunity portfolios
 are regenerated from current heads and are not persisted as authority.
 
+## Accepted target: historical advisory Context and fixed-cut reads
+
+The [historical advisory access ADR](../../adr/20260828_mathematical_research_historical_advisory_access.md)
+accepts a future logical data model for bounded direct-child historical reads.
+It is not implemented in the current Store, Context schema, retrieval path, or
+Mission runtime.
+
+Context becomes version-dispatched logical v2 while historical v1 remains
+readable. The logical form distinguishes:
+
+- current head-sensitive dependencies;
+- immutable exact historical owner references;
+- untrusted capture and source locators;
+- semantic discovery scope and authorized source families; and
+- known omissions and coverage limits.
+
+Only current dependencies become mutable Store dependency-head guards. After
+the Context revision commits, Mathematical Research derives a delegated
+Context/grant envelope containing the exact project-commit read cut. Keeping
+the cut in that derived envelope avoids requiring Context to contain the commit
+that creates itself.
+
+The first implementation reuses the existing Store, immutable revisions, CAS
+facts, owner references, and authoritative journal origins. Each delegated
+read opens a short verified Store snapshot, reconstructs the fixed cut, and
+exposes only revisions or captures whose authoritative origin is at or before
+that cut, including retired or headless history within scope. Later executive
+writes remain invisible to the grant. Deterministic Store scanning supplies
+paged inventory, search, exact reads, one-hop explicit relationship traversal,
+and a stable continuation cursor that is valid only with the same injected
+grant, query, and cut. Results carry exact handles, trust and match/edge
+provenance, cut and scope, continuation, omissions, and bounded coverage
+meaning.
+
+This target adds no SQLite migration, second Store, historical service, FTS
+database, vector index, global graph, all-pairs scan, queue, ledger, or
+persisted advisory-role entity. Physical schema and current owner authority
+remain unchanged until implementation and focused verification establish the
+target.
+
 ## Raw capture and Evidence CAS
 
 A raw capture contains factual provenance and one or more readable artifacts.

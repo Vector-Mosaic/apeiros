@@ -149,6 +149,88 @@ originate Strategy, define worker meaning,
 interpret Evidence, author continuation, or construct a mathematical successor
 prompt.
 
+### Delegated historical-read ownership and implementation target
+
+The Historical Opportunity Scout and Lifecycle Historian remain ordinary
+executive-delegated advisory assignments. They are not new Store entities,
+controllers, services, queues, workers, or writer roles. The root executive
+keeps the full nine-operation Mission console and sole semantic-write
+authority. An exact registered direct child may receive only the zero-effect
+`usage` handshake plus `orient` and `retrieve` through an owner-generated
+read projection.
+
+`mission_operation_contract.py` remains the one operation-schema owner and
+must generate that ordered read subset rather than duplicate it. Before the
+first implementation chooses tool exposure, a focused probe against the pinned
+App Server must establish whether a caller-specific same-name projection can
+be attached atomically before a child first infers, remains exact through
+resume, is absent from ungranted children, and cannot be widened by the child.
+Unless every property is proved, the Host exposes a globally registered narrow
+same-owner alias such as `rh_mission_history`; server-side caller/grant checks,
+not tool visibility, authorize use.
+
+The executive first records the exact current Context, registers the direct
+child, and requests a root-only Workstation Control grant. It may bootstrap the
+registered child, issue the grant, and only then send the substantive advisory
+assignment. The grant binds the
+Mission, Executive Epoch, root, child, direct parent, advisory assignment,
+Context revision, allowed read operations, source families, raw-body treatment,
+and one project-commit read cut. A one-shot spawn binding is permitted only if
+the protocol probe proves it atomic. Prompt prose, task names, nicknames, and
+model-supplied tokens are never authorization inputs. Grants do not propagate
+to leaf helpers and are revoked on child termination, checkpoint, suspension,
+stop, containment, or Host restart.
+
+`MissionInterface` must factor one shared read implementation from the root
+path and add a closed delegated-read entrypoint that validates the authenticated
+caller/grant and has no writer-lease route. Delegated `orient` derives only the
+authorized current-at-cut panorama. `retrieve` preserves existing root calls
+and adds paged historical inventory, fielded or full-text search, exact reads,
+and one-hop explicit relationship traversal. `workspace_store.py` derives the
+inventory and stable cursors bound to the same caller, grant, query, and cut
+from the existing immutable revisions, CAS facts, and journal-origin
+validation, including retired or headless history that lies inside the cut.
+Reopening short verified snapshots for each call preserves one fixed cut
+without holding a database transaction across a model turn.
+
+`context_revision.py` introduces a version-dispatched logical Context form
+while retaining v1 readability. It separates current dependency heads,
+immutable historical references, untrusted source/capture locators, declared
+discovery scope and source families, omissions, and coverage limits. Only
+current dependencies participate in mutable-head checks. The exact project-
+commit cut belongs to the derived grant envelope created after Context commit;
+no SQLite schema migration is required.
+
+The Workstation Host bridge adds distinct grant-issuance and delegated-read
+actions with closed bindings. Codex thread Core supplies authenticated root,
+actual caller, parent, depth, active turn, and grant identity; it rejects
+ungranted, sibling, leaf, write, full-console, formal-Attempt, and grant-action
+calls before owner dispatch. Replay identity includes root, caller, and call
+ID. Delegated result pages bind root, caller, epoch, and grant and are deleted
+on revocation or restart; existing root effectful-page retention is unchanged.
+Read-only denial, changed read replay, and read-handler failure remain local,
+while effectful root ambiguity and shared authority or containment failures
+retain existing Mission fencing.
+
+The focused implementation sequence is:
+
+1. probe the pinned App Server and choose same-name projection only if the
+   caller-specific atomicity properties pass;
+2. implement the canonical read subset, Context form, fixed-cut Store reads,
+   retrieval variants, and shared root/delegated read core;
+3. add closed Python/TypeScript bridge actions;
+4. add Codex Core caller/grant policy, replay identity, and revocation;
+5. add Host alias, grant dispatch, page custody, projection generation, and
+   inactive-release packaging; and
+6. prove unseeded Scout discovery, Historian lineage reconstruction, fixed-cut
+   stability, truthful coverage limits, denied-write locality, caller isolation,
+   revocation, untrusted-content treatment, and unchanged root behavior before
+   current-contract or runbook activation.
+
+No implementation step may introduce a second Store, historical service,
+global graph, vector or FTS database, queue, ledger, monitor, semantic operation,
+automatic role spawn, automatic owner mutation, or new proof/public authority.
+
 ### Workstation Control
 
 Workstation Control owns:
@@ -1123,4 +1205,7 @@ Source integration, exact deployment, live smoke, and any long Mission are
 separate claims. [Status](Status.md) owns the current exact release, retained
 `mission.example.rh.fixture6` Workspace, live-smoke findings, inert service, and
 repair/recovery-smoke frontier. Canonical admission, canonical mutation, and
-public disclosure remain unavailable.
+public disclosure remain unavailable. The delegated historical-read projection,
+grant, fixed-cut retrieval variants, Context expansion, and caller-bound pages
+described above are accepted target architecture but do not yet exist in the
+current source or deployed Host.

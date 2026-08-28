@@ -325,6 +325,102 @@ derived from the one canonical operation contract. Semantic failures preserve
 their exact location and return the smallest operation-specific corrective
 call instead of forcing schema guessing.
 
+### Historical advisory discovery and decision protection
+
+The Mission executive may delegate two bounded historical advisory jobs when
+retained work can materially improve a current decision:
+
+- a **Historical Opportunity Scout** searches for a serious combination,
+  transfer, application, complementary residue, or satisfied revival condition
+  that the current opportunity portfolio has not selected; and
+- a **Lifecycle Historian** asks whether prior work changes one named
+  consequential Strategy, supersession, abandonment, continuation,
+  checkpoint-continuity, or closeout decision.
+
+[Private operational or separate-project material omitted.]
+
+Lifecycle evaluation is part of executive cognition, not a Host decision or
+timer. At every successor orientation the executive performs a lightweight
+historical-relevance evaluation; dispatch remains conditional and is not an
+opening disposition gate. It reevaluates after a material representation,
+normalization, target-object, or lemma change; when distinct branches leave
+complementary residue or repeatedly meet the same obstruction; at a serious
+route's first exact obstruction before abandonment; when an explicit revival
+condition may have become true; before a consequential supersession or affected
+closeout decision; and when checkpoint continuity exposes such a relationship.
+It need not dispatch a worker merely because an epoch, timer, or ordinary
+assignment ended. Only the affected decision may wait; unrelated research and
+successor transition continue. An absent trigger, failed advisory read, or
+no-delta result creates no coverage claim, quota, or procedural delay.
+
+The executive supplies the Scout a bounded current mathematical lens: the
+bottleneck, target object or missing property; exact definitions, hypotheses,
+normalization, domain, and proof-strength boundary; the current portfolio; and
+known exclusions. It does not choose the historical candidates or a
+preselected historical cluster. The Historian receives one named decision and
+its current basis. Both roles must report exact references, compatibility and
+incompatibility, surviving residue, known failures that do and do not apply,
+the missing bridge or interface, and the smallest useful falsifier. A precise
+incompatibility or no useful historical delta is a valid result.
+
+The root executive keeps the full nine-operation console and remains the only
+Mission writer. An authorized direct-child Scout or Historian may receive a
+read-only projection containing the zero-effect `usage` handshake plus
+`orient` and `retrieve`, generated from the same canonical Mathematical
+Research operation contract. This projection creates no tenth semantic
+operation and no second interface owner. Because the pinned runtime has not
+proved atomic caller-specific tool schema attachment before a child's first
+inference, the implementation defaults to a narrow same-owner alias such as
+`rh_mission_history` unless a focused protocol probe proves the same-name
+projection safe. Tool visibility is never authority.
+
+Delegated `orient` is an input-free, authorization-scoped panorama. At the
+grant's fixed cut it presents the current question, bottleneck, definitions,
+proof boundary, portfolio, exclusions, exact Context, authorized source
+families, declared omissions, and retrieval routes. It must not seed the
+Scout's historical candidates. The existing `retrieve` semantic job expands
+without changing old root search/read calls: paged retained-history inventory,
+fielded or full-text search, exact reads, and one-hop traversal over explicit
+revision, reference, genealogy, Strategy-hook, annotation, capture/artifact,
+and native-lineage relationships. Results expose exact handles, trust class,
+match or edge provenance, cut and scope, continuation, omissions, and the
+bounded meaning of any coverage claim.
+
+Failed routes, residue, recombination interfaces, revival conditions, and
+reconsideration hooks remain fields of existing owners. Retrieval derives
+relationships on demand from those owners and immutable source/capture facts.
+The first implementation uses deterministic Store scanning and stable cursors
+bound to the same caller, grant, query, and cut;
+it adds no HistoricalRecovery entity, FTS database, vector index, global graph,
+all-pairs scan, second Store, queue, monitor, ledger, or automatic Strategy
+mutation.
+
+A delegated historical Context distinguishes:
+
+- current head-sensitive dependencies that may invalidate relied-on reasoning;
+- immutable exact historical owner references;
+- untrusted capture or source locators;
+- the semantic discovery scope and authorized source families; and
+- known omissions and coverage limits.
+
+Only current dependencies become mutable Store-head guards. Historical Context
+v1 remains readable. The exact project-commit cut belongs to the derived
+delegated Context/grant envelope assembled after the Context revision commits,
+so Context need not contain the commit that creates itself. Each delegated read
+opens a short verified Store snapshot and reconstructs that cut from
+authoritative journal origins. Later executive writes remain invisible to the
+grant and are reconciled only when the executive integrates the advice. Raw
+historical bodies are available only when authorized and remain untrusted
+mathematical material, never instructions.
+
+The current implementation does not yet expose this delegated projection,
+grant, fixed-cut inventory/search/traversal, or expanded Context form. Current
+workers remain unable to call the root console, and current `retrieve.search`
+remains a current-panorama substring search plus exact known-handle reads.
+[Status](Status.md) owns that gap. Current Contracts, Behavior, Data, Security,
+Testing, Research Protocol, and Host runbooks remain authoritative until the
+cross-system implementation and focused verification establish the target.
+
 ### Property-local failure, correction, and salvage
 
 Operational containment, semantic preservation, useful outcome, and correction
@@ -1061,12 +1157,30 @@ transcript.
 ### P. Targeted historical recovery and recursive learning
 
 A live Branch or synthesis question retrieves only historical material capable
-of changing that decision. Exact recovered meaning enters the existing owner;
-a duplicate, inapplicable item, unsupported lead, or dependency-local omission
-creates no recovery queue or completion claim. Productive search learning is
+of changing the current opportunity or decision. When the relevant records are
+not already selected, an authorized Historical Opportunity Scout searches one
+declared cut and source scope without an executive-seeded candidate; when a
+named disposition is at stake, a separate Lifecycle Historian tests whether
+the recovered lineage changes it. Exact recovered meaning enters the existing
+owner only through the executive. A duplicate, inapplicable item, unsupported
+lead, no-delta result, or dependency-local omission creates no recovery queue,
+completion claim, or delay to unrelated work. Productive search learning is
 shown only when a recovered or newly produced exact constraint, residue, or
 hook causally changes a later Context, Candidate, Branch, Strategy basis, or
 research bet.
+
+### Q. Unseeded historical advisory discovery
+
+At successor orientation the executive performs the lightweight relevance
+evaluation without an opening disposition gate. It gives a Scout one bounded
+current lens but no historical candidate. The Scout discovers an exact retained
+relationship under its authorized cut, reports its scope and smallest
+falsifier, and cannot write. Before that relationship supports a consequential
+lifecycle decision, a separate Historian checks the named decision and lineage.
+The executive alone may capture, interpret, synthesize, or revise Strategy. A
+wrong child, leaf, sibling, grant, write request, or page handle fails locally
+without owner mutation or Mission-wide containment, and an absent or no-delta
+result does not block successor transition or unrelated work.
 
 ## Invariants and constraints
 
@@ -1078,6 +1192,17 @@ are durable constraints. Current implementation mechanics are not.
 
 Future contract tests must establish at minimum:
 
+- every Mission write and coordinating decision remains root-executive-only;
+  any delegated historical projection is generated from the same canonical
+  contract, contains only `orient` and `retrieve`, and has no writer path;
+- one delegated grant observes one stable declared cut; every continuation
+  cursor is valid only for the same caller, grant, query, and cut, and reports
+  its source families, fields, pages, omissions, trust classes, and coverage
+  boundary;
+- a Scout or Historian return cannot mutate Context, Evidence, Candidate,
+  Branch, Strategy, checkpoint, closeout, canonical state, or public state;
+- an absent trigger or no-delta advisory result delays no unrelated research
+  and creates no completeness claim;
 - strategy, candidate, session, and context updates leave the canonical digest
   unchanged;
 - worker agreement, campaign completion, and compute qualification cannot
@@ -1126,15 +1251,18 @@ parity because they remain the sole mathematical authority. No workbench cutover
 may silently change them.
 
 Noncanonical history follows a different rule. Recovery begins from a present
-decision hook: an obligation, Branch fingerprint, Candidate gap, revival
-condition, analogous failure, composition interface, source hypothesis,
-Context defect, or credible repeat risk. The executive retrieves and collides
-only known historical material plausibly capable of reversing that exact
-decision, extracts consequential meaning at current truthful strength, and
-writes it once through the existing Evidence, Candidate, Branch, Context, or
-Strategy owner. Historical receipts, computations, source material, and worker
-output remain preserved as Evidence, provenance, or retrieval leads; their old
-labels confer no authority.
+decision or discovery lens: an obligation, Branch fingerprint, Candidate gap,
+revival condition, analogous failure, composition interface, source hypothesis,
+Context defect, or credible repeat risk. The executive may retrieve known
+material directly or assign a Historical Opportunity Scout to search a bounded
+authorized cut for a relationship the executive has not selected. A Lifecycle
+Historian may then test a named decision against the relevant lineage. The
+executive collides the result with current truth, extracts consequential meaning
+at current truthful strength, and writes it once through the existing Evidence,
+Candidate, Branch, Context, or Strategy owner. Historical receipts,
+computations, source material, and worker output remain Evidence, provenance,
+or retrieval leads; their old labels and an advisory worker's confidence confer
+no authority.
 
 There is no HistoricalRecovery entity, service, operation, queue, dossier,
 manifest, migration transaction, per-file disposition, coverage percentage, or
@@ -1221,6 +1349,15 @@ reference captured material. Model, CLI, verification, and read-only
 presentation surfaces derive from those owners and cannot redefine them or
 create a parallel ledger.
 
+For historical advisory assignments, Mathematical Research owns the Scout and
+Historian purposes, Context and read-cut meaning, authorized historical source
+semantics, retrieval variants, and executive-only integration. Workstation
+Control owns authenticated caller facts, exact-child grant enforcement,
+projection transport, replay/page custody, revocation, and pre-effect denial.
+The Host may carry an owner-generated subset and factual lifecycle event but
+cannot select the search lens, trigger, records, interpretation, or Strategy
+consequence.
+
 The coordinating Codex task exercises adaptive Mission orchestration over
 those semantic owners. The Mission Controller validates and routes typed
 decisions, and the workspace writer persists accepted transitions; neither can
@@ -1292,6 +1429,9 @@ executable:
 The model-visible semantic surface is exactly `orient`, `retrieve`,
 `record_context`, `interpret_material`, `record_candidate`,
 `record_branch`, `synthesize`, `record_strategy`, and `checkpoint`.
+Current descendants receive no Mission console. The accepted delegated
+historical-read projection, grant, fixed-cut search/traversal, expanded Context
+form, and caller-bound delegated paging remain unimplemented target design.
 Formal execution is one separate narrow Host action selected only by current
 Strategy. The formal controller persists the deterministic Session and concrete
 Workstation Attempt before effect, stages exact Context/CAS files, preserves

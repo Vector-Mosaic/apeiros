@@ -52,8 +52,9 @@ The successor uses one owner per semantic job:
 - Candidate owns one mathematical proposal, argument graph, genealogy,
   objections, dependencies, status, and protection state.
 - Discovery Branch owns one research line, its exact failure scope, residue,
-  relations, revival conditions, and attention state.
-- Strategy owns integrated comparison, selected bets, formal requests,
+  relations, revival conditions, and lifecycle.
+- Strategy owns integrated comparison, Branch-relative attention, selected
+  bets, formal requests,
   creativity treatment, causal learning, reconsideration/reversal conditions,
   and Mission continuation.
 - Continuation Checkpoint owns one concise reconstruction from current owner
@@ -135,6 +136,12 @@ current Goal binding. Host lifecycle, raw-capture, reconstruction, failure,
 and formal-execution actions are operational plumbing and are not additional
 semantic operations.
 
+Current descendants receive no Mission projection. The accepted
+[delegated historical-read target](../../adr/20260828_mathematical_research_historical_advisory_access.md)
+is not part of the current contract: current `retrieve.search` remains a
+current-panorama substring search, and historical exact reads require already
+known handles. The semantic operation ID set remains exactly nine.
+
 ## Context contract
 
 A Context names a subject, question, and at least one selected material item
@@ -198,8 +205,8 @@ A1 remains readable history but is not a checkpoint blocker.
 
 ## Branch, synthesis, and Strategy contract
 
-Only `record_branch` changes Branch identity, genealogy, relations, attention,
-or lifecycle. Failure records preserve exact cause, affected scope, what was
+Only `record_branch` changes Branch identity, genealogy, relations, or
+lifecycle. Failure records preserve exact cause, affected scope, what was
 not excluded, surviving lemmas or constraints, revival conditions, and
 composition hooks. A linked successor is used for a changed mathematical bet
 whose identity should not silently overwrite its predecessor.
@@ -210,7 +217,8 @@ transfer, narrowing, or a new question. It does not create an aggregate
 Campaign, automatic transition, or proof verdict.
 
 Only `record_strategy` changes the Mission-wide Strategy head. Strategy records
-integrated comparison, serious alternatives and complements, selected bets,
+integrated comparison, serious alternatives and complements, Branch-relative
+`active`, `available`, `dormant`, or `superseded` attention, selected bets,
 qualitative opportunity cost, causal learning, creativity treatment,
 reconsideration/reversal/revival conditions, and `continue` or `closeout`.
 There is no numerical score, quota, fixed portfolio, mandatory
