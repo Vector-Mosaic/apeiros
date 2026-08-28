@@ -1703,6 +1703,57 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 selected_readback_handles=("strategy:strategy.theta.1@99",)
             )
 
+    def test_reconstruct_selected_readback_preserves_historical_owner_handles(
+        self,
+    ) -> None:
+        epoch_id, _exact_text, _exact_binary, _record = (
+            self._prepare_exact_retrieval_fixture()
+        )
+        compact = self.interface.reconstruct()
+        strategy_delta = next(
+            item
+            for item in compact["recovery_opening"]["owner_deltas"]
+            if item["current_reference"]["kind"] == "strategy"
+        )
+        historical_handle = strategy_delta["retrieval_handle"]
+        historical_reference = strategy_delta["current_reference"]
+
+        advanced = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "A later Strategy revision makes the exact prior revision "
+                    "historical without making its handle unreadable."
+                ),
+                "reconsideration_conditions": [
+                    {
+                        "condition": (
+                            "Reconsider after the next exact mathematical result."
+                        )
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(advanced["status"], "completed", advanced)
+
+        reconstruction = self.interface.reconstruct(
+            selected_readback_handles=(historical_handle,)
+        )
+        selected = reconstruction["selected_readback"]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0]["retrieval_handle"], historical_handle)
+        self.assertEqual(
+            selected[0]["readback_kind"],
+            "historical_owner_document",
+        )
+        self.assertEqual(
+            selected[0]["historical_reference"],
+            historical_reference,
+        )
+        self.assertEqual(selected[0]["document"]["kind"], "mission_strategy")
+
     def test_reconstruct_selected_readback_reports_one_unavailable_artifact_locally(
         self,
     ) -> None:

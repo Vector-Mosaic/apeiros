@@ -265,8 +265,11 @@ selected Evidence, unresolved questions, risks, causal Strategy, next
 reassessment, and invalidation conditions. It is concise reconstruction, not a
 receipt inventory or transcript digest.
 
-Exact recovery readback preserves every requested handle in order. A verified
-artifact that is quarantined, missing, or otherwise locally unavailable is
+Exact recovery readback preserves every requested handle in order. An exact
+owner handle remains readable after a later revision becomes current and is
+returned as a `historical_owner_document`; current-owner and OPEN-A1 readback
+retain their existing explicit kinds. A verified artifact that is quarantined,
+missing, or otherwise locally unavailable is
 returned as an explicit `raw_capture_artifact_unavailable` item with its exact
 descriptor, disposition, and `continue_other_material_and_report_exact_artifact`
 correction but no content bytes. Readable siblings remain present in the same

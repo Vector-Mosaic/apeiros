@@ -3581,8 +3581,11 @@ class MissionInterface:
         candidate_a1_by_ref: Mapping[
             tuple[str, int, str], CandidateA1StoreBinding
         ],
+        candidate_a1_by_evidence: Mapping[
+            tuple[str, int, str], CandidateA1StoreBinding
+        ],
     ) -> list[Mapping[str, Any]]:
-        """Read current owners, OPEN-A1 Candidate revisions, or raw artifacts."""
+        """Read exact owner revisions or raw artifacts requested by handle."""
 
         artifact_inventory: dict[
             tuple[str, int], tuple[Mapping[str, Any], Mapping[str, Any]]
@@ -3654,10 +3657,41 @@ class MissionInterface:
                         )
                         binding.verify_issued()
                         continue
-                raise StaleCommandError(
-                    f"selected owner is not current or an exact OPEN A1: "
-                    f"{kind}:{identity}@{revision}"
+
+                if kind == "evidence":
+                    self._store.read_evidence_meaning_revision(
+                        identity,
+                        revision=revision,
+                    )
+                else:
+                    identity_kind = _RECOVERY_TYPED_OWNER_KINDS.get(kind)
+                    if identity_kind is None or self._store.get_revision(
+                        RevisionRef(TypedWorkspaceId(identity_kind, identity), revision)
+                    ) is None:
+                        raise StaleCommandError(
+                            "selected owner revision is absent: "
+                            f"{kind}:{identity}@{revision}"
+                        )
+                stored = self._read_recovery_owner_revision(
+                    kind=kind,
+                    identity=identity,
+                    revision=revision,
+                    candidate_a1_by_evidence=candidate_a1_by_evidence,
                 )
+                if stored["mission_id"] != self._mission_id:
+                    raise StaleCommandError(
+                        "selected owner revision belongs to another Mission: "
+                        f"{kind}:{identity}@{revision}"
+                    )
+                selected.append(
+                    {
+                        "retrieval_handle": handle,
+                        "readback_kind": "historical_owner_document",
+                        "historical_reference": deep_thaw(stored["reference"]),
+                        "document": deep_thaw(stored["document"]),
+                    }
+                )
+                continue
 
             if kind != "capture-artifact" or revision is not None:
                 raise MissionInterfaceError(
@@ -4225,6 +4259,7 @@ class MissionInterface:
                         current_owners=current_owners,
                         raw_captures=capture_rows,
                         candidate_a1_by_ref=candidate_a1_by_ref,
+                        candidate_a1_by_evidence=candidate_a1_by_evidence,
                     )
                 )
             return reconstruction
