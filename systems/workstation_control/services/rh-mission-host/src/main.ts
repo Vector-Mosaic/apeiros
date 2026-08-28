@@ -23,6 +23,16 @@ import {
 } from './agent-communications.js'
 
 const SAFE_TERMINATION_SIGNALS = new Set<string>(Object.keys(os.constants.signals))
+const SAFE_ERROR_CLASSES = new Set([
+  'AggregateError',
+  'Error',
+  'GoalDelegationDepthError',
+  'GoalDelegationParentError',
+  'GoalEpochCancelledError',
+  'GoalEpochStartEffectUnknownError',
+  'JsonRpcResponseError',
+  'UnknownError',
+])
 const FORCE_STOP_PENDING_FILE = 'force-stop.pending'
 
 type PendingForceStopReconciler = Pick<MissionHost, 'reconcilePendingExplicitForceStop'>
@@ -105,6 +115,16 @@ export function serializeErrorForLog(error: unknown): Record<string, unknown> {
   return {
     type: error instanceof Error ? 'Error' : 'UnknownError',
   }
+}
+
+export function errorClassForLog(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return 'UnknownError'
+  }
+  const constructorName = error.constructor?.name
+  return typeof constructorName === 'string' && SAFE_ERROR_CLASSES.has(constructorName)
+    ? constructorName
+    : 'Error'
 }
 
 function isDirectEntryPoint(): boolean {
@@ -225,7 +245,11 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
 
 if (isDirectEntryPoint()) {
   runMissionHostProcess().catch((error: unknown) => {
-    process.stderr.write(`${JSON.stringify({ status: 'error', error: serializeErrorForLog(error) })}\n`)
+    process.stderr.write(`${JSON.stringify({
+      status: 'error',
+      error_class: errorClassForLog(error),
+      error: serializeErrorForLog(error),
+    })}\n`)
     process.exitCode = 1
   })
 }

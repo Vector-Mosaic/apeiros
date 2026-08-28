@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { consumePendingForceStop, serializeErrorForLog } from './main.js'
+import { consumePendingForceStop, errorClassForLog, serializeErrorForLog } from './main.js'
 import { MissionBridgeError } from './mission-bridge.js'
 
 test('Mission Host error logs remove raw bridge and owner content while retaining safe diagnostics', () => {
@@ -77,6 +77,17 @@ test('Mission Host error logs do not trust arbitrary exception names or aggregat
     cause_count: 2,
     causes: [{ type: 'Error' }, { type: 'UnknownError' }],
   })
+  assert.equal(errorClassForLog(arbitrary), 'Error')
+  assert.equal(errorClassForLog(aggregate), 'AggregateError')
+  assert.equal(errorClassForLog('SECRET_NON_ERROR_VALUE'), 'UnknownError')
+})
+
+test('Mission Host error logs retain only an allowlisted concrete error class', () => {
+  class JsonRpcResponseError extends Error {}
+  class SecretControlledClass extends Error {}
+
+  assert.equal(errorClassForLog(new JsonRpcResponseError()), 'JsonRpcResponseError')
+  assert.equal(errorClassForLog(new SecretControlledClass()), 'Error')
 })
 
 test('failed pending force reconciliation retains the marker and does not create a normal Host', async () => {
