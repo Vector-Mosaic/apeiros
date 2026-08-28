@@ -2568,25 +2568,67 @@ test('fresh recovery treats the exact archived checkpoint root as already contai
   )
 })
 
-test('archived checkpoint recovery rejects a root from the wrong workspace without resuming it', async () => {
-  const boundary = new FakeGoalBoundary()
-  boundary.threadListPageOverride = () => ({
-    data: [{ id: ROOT_THREAD_ID, parentThreadId: null, cwd: path.join(WORKSPACE, 'other') }],
-    nextCursor: null,
+test('fresh dead-runner recovery treats the exact archived root as already contained', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      stopContexts.push(context)
+    },
   })
+  boundary.threadListPageOverride = (params) => {
+    assert.equal(params.archived, true)
+    return {
+      data: [{ id: ROOT_THREAD_ID, parentThreadId: null, cwd: WORKSPACE }],
+      nextCursor: null,
+    }
+  }
 
-  await assert.rejects(
-    boundary.stopBoundedGoalEpoch(
-      ROOT_THREAD_ID,
-      'owner_checkpoint',
-      { phase: 'registered', expectedObjective: request().objective },
-    ),
-    /archived Goal differs from its durable workspace/,
+  const stopped = await boundary.stopBoundedGoalEpoch(
+    ROOT_THREAD_ID,
+    'dead_runner_recovery',
+    { phase: 'registered', expectedObjective: request().objective },
   )
+
+  assert.deepEqual(stopContexts.map(({ threadId, reason }) => ({ threadId, reason })), [
+    { threadId: ROOT_THREAD_ID, reason: 'dead_runner_recovery' },
+  ])
+  assert.equal(stopped.threadId, ROOT_THREAD_ID)
+  assert.equal(stopped.appServerTerminated, false)
   assert.equal(
     boundary.requests.some(({ method }) => method === 'thread/resume'),
     false,
   )
+  assert.equal(
+    boundary.requests.some(({ method }) => method === 'thread/unarchive'),
+    false,
+  )
+  assert.equal(
+    boundary.requests.some(({ method }) => method === 'thread/archive'),
+    false,
+  )
+})
+
+test('archived recovery rejects a root from the wrong workspace without resuming it', async () => {
+  for (const reason of ['owner_checkpoint', 'dead_runner_recovery'] as const) {
+    const boundary = new FakeGoalBoundary()
+    boundary.threadListPageOverride = () => ({
+      data: [{ id: ROOT_THREAD_ID, parentThreadId: null, cwd: path.join(WORKSPACE, 'other') }],
+      nextCursor: null,
+    })
+
+    await assert.rejects(
+      boundary.stopBoundedGoalEpoch(
+        ROOT_THREAD_ID,
+        reason,
+        { phase: 'registered', expectedObjective: request().objective },
+      ),
+      /archived Goal differs from its durable workspace/,
+    )
+    assert.equal(
+      boundary.requests.some(({ method }) => method === 'thread/resume'),
+      false,
+    )
+  }
 })
 
 test('dynamic tool results larger than four MiB are returned without a repository byte ceiling', async () => {

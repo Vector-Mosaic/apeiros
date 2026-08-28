@@ -3504,7 +3504,10 @@ export class CodexAppServerBoundary
       if (!recovery) {
         throw new Error('bounded Goal epoch is not active in this boundary')
       }
-      if (reason === 'owner_checkpoint' && await this.isExactArchivedGoalRoot(threadId)) {
+      if (
+        (reason === 'owner_checkpoint' || reason === 'dead_runner_recovery') &&
+        await this.isExactArchivedGoalRoot(threadId)
+      ) {
         await this.invokeScopedStopCallback(this.stopContext(threadId, null, reason))
         const result: GoalEpochStopResult = {
           threadId,
