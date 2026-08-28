@@ -1379,6 +1379,9 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             recovery = store.read_direct_recovery_facts(
                 cut_project_commit=source_project_commit
             )
+            retained_index = store.read_retained_history_index(
+                cut_project_commit=result.project_commit
+            )
 
         self.assertEqual(integrity.schema_version, 9)
         self.assertEqual(result.project_commit, source_project_commit + 1)
@@ -1399,6 +1402,16 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
         self.assertNotIn(("branch", DOT6_OBSOLETE_BRANCH_ID), histories)
         self.assertNotIn(("strategy", DOT6_OBSOLETE_STRATEGY_ID), histories)
         self.assertNotIn(("strategy", headless_strategy_id), histories)
+        headless_history = [
+            item
+            for item in retained_index["records"]
+            if item["source_family"] == "strategies"
+            and item["identity"] == headless_strategy_id
+        ]
+        self.assertEqual(len(headless_history), 1)
+        self.assertEqual(headless_history[0]["revision"], 1)
+        self.assertEqual(headless_history[0]["project_commit"], 0)
+        self.assertRegex(headless_history[0]["payload_digest"], r"^[0-9a-f]{64}$")
         self.assertEqual(len(recovery["post_cut_transitions"]), 1)
         self.assertEqual(
             {

@@ -24,6 +24,7 @@ from .candidate_revision import (
 from .context_revision import (
     commit_context_revision,
     issue_context_revision,
+    issue_context_revision_v2,
     read_context_revision,
 )
 from .evidence_store import EvidenceCAS
@@ -75,6 +76,13 @@ from .mission_owner import (
 )
 from .mission_operation_contract import (
     CHECKPOINT,
+    HISTORICAL_ASSIGNMENT_MODES,
+    HISTORICAL_RAW_BODY_POLICIES,
+    HISTORICAL_READ_OPERATIONS,
+    HISTORICAL_RELATIONSHIP_KINDS,
+    HISTORICAL_RETRIEVE_MODES,
+    HISTORICAL_SEARCH_FIELDS,
+    HISTORICAL_SOURCE_FAMILIES,
     INTERPRET_MATERIAL,
     MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
     ORIENT,
@@ -87,11 +95,13 @@ from .mission_operation_contract import (
     MissionOperationContractError,
     mission_operation,
     project_operation_capabilities,
+    validate_historical_read_grant_request,
+    validate_historical_read_request,
     validate_semantic_request,
     validate_semantic_result,
 )
 from .json_support import canonical_json_bytes, loads_strict_json
-from .research_model import CanonicalStateSnapshot, deep_thaw
+from .research_model import CanonicalStateSnapshot, deep_freeze, deep_thaw
 from .workspace_paths import (
     WorkspacePaths,
     attest_current_principal,
@@ -170,6 +180,37 @@ _RECOVERY_TYPED_OWNER_KINDS = {
     "context": IdentityKind.CONTEXT,
     "session": IdentityKind.SESSION,
 }
+_HISTORICAL_READ_BINDING_KEYS = {
+    "project_id",
+    "mission_id",
+    "executive_epoch_id",
+    "root_thread_id",
+    "actual_child_thread_id",
+    "actual_parent_thread_id",
+    "actual_depth",
+}
+_HISTORICAL_READ_GRANT_KEYS = {
+    "schema_version",
+    "grant_id",
+    "project_id",
+    "mission_id",
+    "executive_epoch_id",
+    "root_thread_id",
+    "child_thread_id",
+    "parent_thread_id",
+    "direct_depth",
+    "assignment_id",
+    "assignment_mode",
+    "assignment",
+    "context",
+    "allowed_operations",
+    "source_families",
+    "raw_body_policy",
+    "project_commit_cut",
+}
+_HISTORICAL_READ_GRANT_SCHEMA_VERSION = (
+    "mathematical_research.historical_read_grant.v1"
+)
 
 
 def _require_text(value: Any, location: str) -> str:
@@ -767,6 +808,263 @@ class MissionInterface:
             },
         }
 
+    @staticmethod
+    def _validated_historical_read_binding(
+        binding: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        if not isinstance(binding, Mapping) or set(binding) != (
+            _HISTORICAL_READ_BINDING_KEYS
+        ):
+            raise MissionInterfaceError(
+                "historical_read_binding_invalid",
+                "Historical read Host binding has the wrong closed shape.",
+            )
+        normalized = {
+            key: _require_text(binding[key], f"binding.{key}")
+            for key in _HISTORICAL_READ_BINDING_KEYS
+            if key != "actual_depth"
+        }
+        depth = binding["actual_depth"]
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth != 1:
+            raise MissionInterfaceError(
+                "historical_read_binding_invalid",
+                "Historical read caller must be one exact direct child.",
+            )
+        normalized["actual_depth"] = 1
+        return deep_freeze(normalized)
+
+    @staticmethod
+    def _historical_read_grant_id(material: Mapping[str, Any]) -> str:
+        return hashlib.sha256(canonical_json_bytes(material)).hexdigest()
+
+    def issue_historical_read_grant(
+        self,
+        request: Mapping[str, Any],
+        *,
+        binding: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Derive one fixed-cut read grant for an exact registered direct child."""
+
+        try:
+            validated_request = validate_historical_read_grant_request(request)
+        except MissionOperationContractError as exc:
+            raise MissionInterfaceError(exc.code, exc.message) from exc
+        trusted = self._validated_historical_read_binding(binding)
+        authority = self._direct_epoch_authority(
+            str(trusted["executive_epoch_id"])
+        )
+        if authority is None:
+            raise MissionInterfaceError(
+                "executive_epoch_unavailable",
+                "No current Executive Epoch authorizes a historical read grant.",
+            )
+        if (
+            trusted["project_id"] != self.project_id
+            or trusted["mission_id"] != self._mission_id
+            or trusted["root_thread_id"] != authority.goal_thread_id
+            or trusted["actual_parent_thread_id"] != authority.goal_thread_id
+            or trusted["actual_child_thread_id"]
+            != validated_request["child_thread_id"]
+        ):
+            raise MissionInterfaceError(
+                "historical_read_binding_mismatch",
+                "Historical read grant facts differ from the current root/direct child.",
+            )
+        context_kind, context_id = self._parse_record_id(
+            validated_request["context"]["id"]
+        )
+        if context_kind != "context":
+            raise MissionInterfaceError(
+                "historical_read_context_invalid",
+                "Historical read grant must name one exact Context revision.",
+            )
+        persisted_context = read_context_revision(
+            self._store,
+            context_id=context_id,
+            revision=int(validated_request["context"]["revision"]),
+        )
+        context_document = persisted_context.record.document
+        if (
+            context_document["project_id"] != self.project_id
+            or context_document["mission_id"] != self._mission_id
+            or context_document.get("schema_version") != 2
+        ):
+            raise MissionInterfaceError(
+                "historical_read_context_invalid",
+                "Historical read grant Context is not a current-Mission v2 advisory Context.",
+            )
+        scope = context_document["historical_advisory_scope"]
+        requested_families = tuple(sorted(validated_request["source_families"]))
+        if (
+            scope["assignment_mode"] != validated_request["assignment_mode"]
+            or scope["search_lens"] != validated_request["assignment"]
+            or tuple(scope["source_families"]) != requested_families
+        ):
+            raise MissionInterfaceError(
+                "historical_read_context_mismatch",
+                "Historical read grant differs from its exact advisory Context scope.",
+            )
+        metadata = self._store.read_metadata()
+        assignment_id = "historical-assignment:" + hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "mission_id": self._mission_id,
+                    "executive_epoch_id": authority.executive_epoch_id,
+                    "root_thread_id": authority.goal_thread_id,
+                    "child_thread_id": str(trusted["actual_child_thread_id"]),
+                    "assignment_mode": validated_request["assignment_mode"],
+                    "assignment": validated_request["assignment"],
+                    "context_id": f"context:{context_id}",
+                    "context_revision": persisted_context.revision,
+                }
+            )
+        ).hexdigest()
+        material = {
+            "schema_version": _HISTORICAL_READ_GRANT_SCHEMA_VERSION,
+            "project_id": self.project_id,
+            "mission_id": self._mission_id,
+            "executive_epoch_id": authority.executive_epoch_id,
+            "root_thread_id": authority.goal_thread_id,
+            "child_thread_id": str(trusted["actual_child_thread_id"]),
+            "parent_thread_id": str(trusted["actual_parent_thread_id"]),
+            "direct_depth": 1,
+            "assignment_id": assignment_id,
+            "assignment_mode": str(validated_request["assignment_mode"]),
+            "assignment": str(validated_request["assignment"]),
+            "context": {
+                "id": f"context:{context_id}",
+                "revision": persisted_context.revision,
+                "payload_sha256": persisted_context.payload_digest,
+            },
+            "allowed_operations": list(HISTORICAL_READ_OPERATIONS),
+            "source_families": list(requested_families),
+            "raw_body_policy": str(validated_request["raw_body_policy"]),
+            "project_commit_cut": int(metadata["current_project_commit"]),
+        }
+        return deep_freeze(
+            {
+                **material,
+                "grant_id": self._historical_read_grant_id(material),
+            }
+        )
+
+    def _validated_historical_read_grant(
+        self,
+        grant: Mapping[str, Any],
+        *,
+        binding: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        if not isinstance(grant, Mapping) or set(grant) != _HISTORICAL_READ_GRANT_KEYS:
+            raise MissionInterfaceError(
+                "historical_read_grant_invalid",
+                "Historical read grant has the wrong closed shape.",
+            )
+        trusted = self._validated_historical_read_binding(binding)
+        material = {key: deep_thaw(value) for key, value in grant.items() if key != "grant_id"}
+        allowed_operations = grant["allowed_operations"]
+        source_families = grant["source_families"]
+        if (
+            grant["schema_version"] != _HISTORICAL_READ_GRANT_SCHEMA_VERSION
+            or grant["grant_id"] != self._historical_read_grant_id(material)
+            or not isinstance(allowed_operations, (list, tuple))
+            or tuple(allowed_operations) != HISTORICAL_READ_OPERATIONS
+            or not isinstance(source_families, (list, tuple))
+            or not source_families
+            or tuple(sorted(source_families)) != tuple(source_families)
+            or len(set(source_families)) != len(source_families)
+            or any(item not in HISTORICAL_SOURCE_FAMILIES for item in source_families)
+            or grant["assignment_mode"] not in HISTORICAL_ASSIGNMENT_MODES
+            or grant["raw_body_policy"] not in HISTORICAL_RAW_BODY_POLICIES
+            or isinstance(grant["direct_depth"], bool)
+            or not isinstance(grant["direct_depth"], int)
+            or grant["direct_depth"] != 1
+        ):
+            raise MissionInterfaceError(
+                "historical_read_grant_invalid",
+                "Historical read grant owner binding is invalid.",
+            )
+        for key in (
+            "project_id",
+            "mission_id",
+            "executive_epoch_id",
+            "root_thread_id",
+            "child_thread_id",
+            "parent_thread_id",
+            "assignment_id",
+            "assignment",
+            "grant_id",
+        ):
+            _require_text(grant[key], f"grant.{key}")
+        cut = grant["project_commit_cut"]
+        if isinstance(cut, bool) or not isinstance(cut, int) or cut < 0:
+            raise MissionInterfaceError(
+                "historical_read_grant_invalid",
+                "Historical read grant project commit cut is invalid.",
+            )
+        if (
+            grant["project_id"] != self.project_id
+            or grant["mission_id"] != self._mission_id
+            or grant["executive_epoch_id"] != trusted["executive_epoch_id"]
+            or grant["root_thread_id"] != trusted["root_thread_id"]
+            or grant["child_thread_id"] != trusted["actual_child_thread_id"]
+            or grant["parent_thread_id"] != trusted["actual_parent_thread_id"]
+            or trusted["actual_depth"] != 1
+        ):
+            raise MissionInterfaceError(
+                "historical_read_binding_mismatch",
+                "Historical read caller differs from the issued grant.",
+            )
+        authority = self._direct_epoch_authority(str(grant["executive_epoch_id"]))
+        if authority is None or authority.goal_thread_id != grant["root_thread_id"]:
+            raise MissionInterfaceError(
+                "historical_read_grant_inactive",
+                "Historical read grant no longer belongs to the active Executive Epoch.",
+            )
+        context = grant["context"]
+        if not isinstance(context, Mapping) or set(context) != {
+            "id",
+            "revision",
+            "payload_sha256",
+        }:
+            raise MissionInterfaceError(
+                "historical_read_grant_invalid",
+                "Historical read grant Context binding is invalid.",
+            )
+        context_revision = context["revision"]
+        if (
+            isinstance(context_revision, bool)
+            or not isinstance(context_revision, int)
+            or context_revision < 1
+        ):
+            raise MissionInterfaceError(
+                "historical_read_grant_invalid",
+                "Historical read grant Context revision is invalid.",
+            )
+        _require_text(context["payload_sha256"], "grant.context.payload_sha256")
+        context_kind, context_id = self._parse_record_id(context["id"])
+        if context_kind != "context":
+            raise MissionInterfaceError(
+                "historical_read_grant_invalid",
+                "Historical read grant Context identity is invalid.",
+            )
+        persisted_context = read_context_revision(
+            self._store,
+            context_id=context_id,
+            revision=context_revision,
+        )
+        if persisted_context.payload_digest != context["payload_sha256"]:
+            raise MissionInterfaceError(
+                "historical_read_grant_invalid",
+                "Historical read grant Context digest has drifted.",
+            )
+        metadata = self._store.read_metadata()
+        if int(metadata["current_project_commit"]) < cut:
+            raise MissionInterfaceError(
+                "historical_read_grant_invalid",
+                "Historical read grant cut is ahead of the current Store.",
+            )
+        return deep_freeze(deep_thaw(grant))
+
     def _writer_lease(self) -> Any:
         return self._store.reissue_writer_lease(attest_current_principal())
 
@@ -1187,7 +1485,12 @@ class MissionInterface:
             "child_thread_id": child_thread_id,
         }
 
-    def _direct_readable_item(self, value: Any) -> Mapping[str, Any] | None:
+    def _direct_readable_item(
+        self,
+        value: Any,
+        *,
+        include_raw_body: bool = True,
+    ) -> Mapping[str, Any] | None:
         kind, identity, revision = self._parse_retrieval_id(value)
         title = identity
         literal_readable_content: str | None = None
@@ -1264,17 +1567,39 @@ class MissionInterface:
             capture_id, artifact_ordinal = (
                 self._parse_raw_capture_artifact_identity(identity)
             )
-            artifact = read_raw_capture_artifact(
-                self._store,
-                cas=self._cas,
-                mission_id=self._mission_id,
-                capture_id=capture_id,
-                artifact_ordinal=artifact_ordinal,
-            )
-            document = {}
-            selected_revision = None
-            title = artifact.artifact.logical_name
-            literal_readable_content = self._lossless_raw_artifact_content(artifact)
+            if include_raw_body:
+                artifact = read_raw_capture_artifact(
+                    self._store,
+                    cas=self._cas,
+                    mission_id=self._mission_id,
+                    capture_id=capture_id,
+                    artifact_ordinal=artifact_ordinal,
+                )
+                document = {}
+                selected_revision = None
+                title = artifact.artifact.logical_name
+                literal_readable_content = self._lossless_raw_artifact_content(artifact)
+            else:
+                capture = read_raw_capture(self._store, capture_id=capture_id)
+                if capture.mission_id != self._mission_id:
+                    raise ValueError("raw Capture artifact belongs to another Mission")
+                descriptor = next(
+                    (
+                        item
+                        for item in capture.artifacts
+                        if item.ordinal == artifact_ordinal
+                    ),
+                    None,
+                )
+                if descriptor is None:
+                    raise ValueError("raw Capture artifact ordinal is absent")
+                document = {
+                    "capture_id": capture_id,
+                    "artifact": descriptor.to_payload(),
+                    "raw_body": "withheld by delegated historical read policy",
+                }
+                selected_revision = None
+                title = descriptor.logical_name
         elif kind == "capture":
             if revision is not None:
                 raise ValueError("immutable raw Capture has no revision selector")
@@ -1325,6 +1650,836 @@ class MissionInterface:
 
         visit(value)
         return tuple(found[key] for key in sorted(found))
+
+    @staticmethod
+    def _historical_record_id(record: Mapping[str, Any]) -> str:
+        family = str(record["source_family"])
+        identity = str(record["identity"])
+        revision = record["revision"]
+        prefixes = {
+            "branches": "branch",
+            "candidates": "candidate",
+            "strategies": "strategy",
+            "contexts": "context",
+            "evidence": "evidence",
+            "capture_annotations": "capture-annotation",
+            "captures": "capture",
+            "capture_artifacts": "capture-artifact",
+        }
+        prefix = prefixes.get(family)
+        if prefix is None:
+            raise ValueError("retained historical source family is unsupported")
+        result = f"{prefix}:{identity}"
+        if revision is not None:
+            result += f"@{int(revision)}"
+        return result
+
+    @staticmethod
+    def _historical_source_family(record_id: str) -> str:
+        kind, _identity, _revision = MissionInterface._parse_retrieval_id(record_id)
+        families = {
+            "branch": "branches",
+            "candidate": "candidates",
+            "strategy": "strategies",
+            "context": "contexts",
+            "evidence": "evidence",
+            "capture-annotation": "capture_annotations",
+            "capture": "captures",
+            "capture-artifact": "capture_artifacts",
+        }
+        family = families.get(kind)
+        if family is None:
+            raise ValueError("historical record id has no authorized source family")
+        return family
+
+    @staticmethod
+    def _historical_trust_class(source_family: str) -> str:
+        if source_family == "captures":
+            return "immutable_capture"
+        if source_family == "capture_artifacts":
+            return "untrusted_mathematical_material"
+        return "canonical_semantic_owner"
+
+    def _historical_item_from_record(
+        self,
+        record: Mapping[str, Any],
+        *,
+        include_raw_body: bool,
+    ) -> Mapping[str, Any] | None:
+        record_id = self._historical_record_id(record)
+        try:
+            readable = self._direct_readable_item(
+                record_id,
+                include_raw_body=include_raw_body,
+            )
+        except (StaleCommandError, ValueError) as exc:
+            if "another Mission" in str(exc) or "absent from Mission" in str(exc):
+                return None
+            raise
+        if readable is None:
+            raise WorkspaceIntegrityError(
+                "retained historical record has no direct readable owner"
+            )
+        return {
+            **deep_thaw(readable),
+            "trust_class": self._historical_trust_class(
+                str(record["source_family"])
+            ),
+            "match_provenance": [],
+            "edge_provenance": [],
+        }
+
+    def _historical_current_frontier_at_cut(
+        self,
+        *,
+        project_commit_cut: int,
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Project current semantic frontier owners at the grant's exact cut."""
+
+        with self._store.direct_recovery_read_scope():
+            facts = self._store.read_direct_recovery_facts(
+                cut_project_commit=project_commit_cut,
+            )
+        items: list[Mapping[str, Any]] = []
+        strategies: list[Any] = []
+        branches: list[Any] = []
+        candidate_refs: list[Mapping[str, Any]] = []
+        for head in facts["head_history"]:
+            kind = str(head["kind"])
+            revision = head["at_cut_revision"]
+            if kind not in {"branch", "candidate", "strategy"} or revision is None:
+                continue
+            identity = str(head["identity"])
+            record_id = f"{kind}:{identity}@{int(revision)}"
+            try:
+                readable = self._direct_readable_item(record_id)
+                if kind == "strategy":
+                    persisted = read_strategy_revision(
+                        self._store,
+                        mission_id=self._mission_id,
+                        strategy_id=identity,
+                        revision=int(revision),
+                    )
+                    strategies.append(persisted)
+                elif kind == "branch":
+                    persisted = read_branch_revision(
+                        self._store,
+                        mission_id=self._mission_id,
+                        branch_id=identity,
+                        revision=int(revision),
+                    )
+                    branches.append(persisted)
+                else:
+                    persisted = read_candidate_revision(
+                        self._store,
+                        mission_id=self._mission_id,
+                        candidate_id=identity,
+                        revision=int(revision),
+                    )
+                    candidate_refs.append(
+                        {
+                            "kind": "candidate",
+                            "identity": identity,
+                            "revision": persisted.revision,
+                            "payload_sha256": persisted.payload_digest,
+                        }
+                    )
+            except (StaleCommandError, ValueError) as exc:
+                if "another Mission" in str(exc) or "absent from Mission" in str(exc):
+                    continue
+                raise
+            if readable is not None:
+                items.append(readable)
+
+        if len(strategies) == 1:
+            strategy = strategies[0]
+            incorporated = {
+                canonical_json_bytes(item)
+                for item in self._exact_references_in(strategy.record.document)
+            }
+            frontier_refs = [branch.to_reference() for branch in branches]
+            frontier_refs.extend(candidate_refs)
+            portfolio = derive_opportunity_portfolio(
+                strategy=strategy,
+                branch_heads=branches,
+                unincorporated_owner_refs=[
+                    item
+                    for item in frontier_refs
+                    if canonical_json_bytes(item) not in incorporated
+                ],
+            )
+            items.append(
+                {
+                    "id": "view:opportunity-portfolio",
+                    "kind": "opportunity_portfolio_view",
+                    "title": "Current opportunity portfolio at the fixed cut",
+                    "readable_content": _readable_content(portfolio),
+                    "completeness": "structured_view",
+                }
+            )
+        if not items:
+            raise WorkspaceIntegrityError(
+                "historical advisory Context has no current frontier at its fixed cut"
+            )
+        return tuple(sorted(items, key=lambda item: str(item["id"])))
+
+    def _historical_authoritative_document(self, record_id: str) -> Any:
+        """Read exact retained meaning for relationship extraction only."""
+
+        kind, identity, revision = self._parse_retrieval_id(record_id)
+        if kind == "candidate":
+            return deep_thaw(
+                read_candidate_revision(
+                    self._store,
+                    mission_id=self._mission_id,
+                    candidate_id=identity,
+                    revision=revision,
+                ).record.document
+            )
+        if kind == "branch":
+            return deep_thaw(
+                read_branch_revision(
+                    self._store,
+                    mission_id=self._mission_id,
+                    branch_id=identity,
+                    revision=revision,
+                ).record.document
+            )
+        if kind == "strategy":
+            return deep_thaw(
+                read_strategy_revision(
+                    self._store,
+                    mission_id=self._mission_id,
+                    strategy_id=identity,
+                    revision=revision,
+                ).record.document
+            )
+        if kind == "context":
+            persisted = read_context_revision(
+                self._store,
+                context_id=identity,
+                revision=revision,
+            )
+            if persisted.record.document["mission_id"] != self._mission_id:
+                raise ValueError("Context belongs to another Mission")
+            return deep_thaw(persisted.record.document)
+        if kind == "evidence":
+            persisted = read_evidence_meaning(
+                self._store,
+                evidence_id=identity,
+                revision=revision,
+            )
+            if persisted.evidence.subject.get("mission_id") != self._mission_id:
+                raise ValueError("Evidence belongs to another Mission")
+            return persisted.evidence.to_payload()
+        if kind == "capture-annotation":
+            annotation = read_capture_scope_annotation(
+                self._store,
+                annotation_id=identity,
+                revision=revision,
+            )
+            capture = read_raw_capture(self._store, capture_id=annotation.capture_id)
+            if capture.mission_id != self._mission_id:
+                raise ValueError("capture annotation belongs to another Mission")
+            return {
+                "annotation_id": annotation.annotation_id,
+                "capture_id": annotation.capture_id,
+                "exact_scope": deep_thaw(annotation.exact_scope),
+            }
+        if kind == "capture":
+            capture = read_raw_capture(self._store, capture_id=identity)
+            if capture.mission_id != self._mission_id:
+                raise ValueError("raw Capture belongs to another Mission")
+            document = capture.to_payload()
+            lineage = self._native_capture_lineage(document)
+            if lineage is not None:
+                document["native_lineage"] = lineage
+            return document
+        if kind == "capture-artifact":
+            capture_id, ordinal = self._parse_raw_capture_artifact_identity(identity)
+            capture = read_raw_capture(self._store, capture_id=capture_id)
+            if capture.mission_id != self._mission_id:
+                raise ValueError("raw Capture artifact belongs to another Mission")
+            descriptor = next(
+                (item for item in capture.artifacts if item.ordinal == ordinal),
+                None,
+            )
+            if descriptor is None:
+                raise ValueError("raw Capture artifact ordinal is absent")
+            return {
+                "capture_id": capture_id,
+                "artifact": descriptor.to_payload(),
+            }
+        return None
+
+    @staticmethod
+    def _historical_document(item: Mapping[str, Any]) -> Any:
+        try:
+            return loads_strict_json(str(item["readable_content"]))
+        except (TypeError, UnicodeError, ValueError):
+            return None
+
+    @staticmethod
+    def _historical_explicit_edges(
+        item: Mapping[str, Any],
+        relationship_kinds: Sequence[str],
+        *,
+        authoritative_document: Any | None = None,
+    ) -> tuple[Mapping[str, Any], ...]:
+        allowed = set(relationship_kinds)
+        source_id = str(item["id"])
+        source_kind, source_identity, source_revision = MissionInterface._parse_retrieval_id(
+            source_id
+        )
+        document = (
+            MissionInterface._historical_document(item)
+            if authoritative_document is None
+            else authoritative_document
+        )
+        edges: dict[bytes, Mapping[str, Any]] = {}
+
+        def add(kind: str, target_id: str, path: str) -> None:
+            if kind not in allowed:
+                return
+            edge = {
+                "relationship_kind": kind,
+                "source_id": source_id,
+                "target_id": target_id,
+                "source_path": path,
+            }
+            edges.setdefault(canonical_json_bytes(edge), edge)
+
+        if source_revision is not None and source_revision > 1:
+            add(
+                "revision_predecessor",
+                f"{source_kind}:{source_identity}@{source_revision - 1}",
+                "/revision/predecessor",
+            )
+
+        def visit(value: Any, path: str) -> None:
+            if isinstance(value, Mapping):
+                target_kind: str | None = None
+                target_identity: str | None = None
+                target_revision: int | None = None
+                reference_keys = set(value)
+                if reference_keys == {
+                    "kind",
+                    "identity",
+                    "revision",
+                    "payload_sha256",
+                }:
+                    target_kind = str(value["kind"])
+                    target_identity = str(value["identity"])
+                    target_revision = int(value["revision"])
+                elif reference_keys == {
+                    "kind",
+                    "id",
+                    "revision",
+                    "digest_sha256",
+                }:
+                    # Candidate v2 stores exact interpreted-owner references in
+                    # this closed shape. Other authoritative owners may retain
+                    # the same exact reference without changing its kind.
+                    target_kind = str(value["kind"])
+                    target_identity = str(value["id"])
+                    target_revision = int(value["revision"])
+                elif (
+                    source_kind == "candidate"
+                    and path.endswith("/candidate_ref")
+                    and reference_keys
+                    == {"candidate_id", "revision", "digest_sha256"}
+                ):
+                    # Candidate genealogy deliberately omits a redundant kind.
+                    target_kind = "candidate"
+                    target_identity = str(value["candidate_id"])
+                    target_revision = int(value["revision"])
+                if target_kind is not None:
+                    if target_kind not in {
+                        "branch",
+                        "candidate",
+                        "strategy",
+                        "context",
+                        "evidence",
+                        "capture-annotation",
+                    }:
+                        return
+                    relation = "owner_reference"
+                    lowered_path = path.casefold()
+                    if source_kind == "branch" and any(
+                        marker in lowered_path
+                        for marker in ("genealog", "parent", "predecessor")
+                    ):
+                        relation = "branch_genealogy"
+                    elif source_kind == "candidate" and any(
+                        marker in lowered_path
+                        for marker in ("genealog", "parent", "predecessor")
+                    ):
+                        relation = "candidate_genealogy"
+                    elif source_kind == "strategy" and any(
+                        marker in lowered_path
+                        for marker in (
+                            "/revival_conditions/",
+                            "/reconsideration_conditions/",
+                            "/reversal_conditions/",
+                        )
+                    ):
+                        relation = "strategy_hook"
+                    add(
+                        relation,
+                        f"{target_kind}:{target_identity}@{target_revision}",
+                        path or "/",
+                    )
+                    return
+                for key, nested in value.items():
+                    escaped = str(key).replace("~", "~0").replace("/", "~1")
+                    visit(nested, f"{path}/{escaped}")
+            elif isinstance(value, (list, tuple)):
+                for index, nested in enumerate(value):
+                    visit(nested, f"{path}/{index}")
+
+        visit(document, "")
+        if source_kind == "capture-annotation" and isinstance(document, Mapping):
+            capture_id = document.get("capture_id")
+            if isinstance(capture_id, str) and capture_id:
+                add(
+                    "capture_annotation",
+                    f"capture:{capture_id}",
+                    "/capture_id",
+                )
+        if source_kind == "capture" and isinstance(document, Mapping):
+            artifacts = document.get("artifacts")
+            if isinstance(artifacts, list):
+                for index, artifact in enumerate(artifacts):
+                    if isinstance(artifact, Mapping) and isinstance(
+                        artifact.get("ordinal"), int
+                    ):
+                        add(
+                            "capture_artifact",
+                            f"capture-artifact:{source_identity}#{artifact['ordinal']}",
+                            f"/artifacts/{index}",
+                        )
+        if source_kind == "capture-artifact" and isinstance(document, Mapping):
+            capture_id = document.get("capture_id")
+            if isinstance(capture_id, str) and capture_id:
+                add(
+                    "capture_lineage",
+                    f"capture:{capture_id}",
+                    "/capture_id",
+                )
+        return tuple(edges[key] for key in sorted(edges))
+
+    def execute_delegated_read(
+        self,
+        request: Mapping[str, Any],
+        *,
+        grant: Mapping[str, Any],
+        binding: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Execute one fixed-cut advisory read with no writer-lease route."""
+
+        validated_grant = self._validated_historical_read_grant(
+            grant,
+            binding=binding,
+        )
+        try:
+            parsed = validate_historical_read_request(request)
+        except MissionOperationContractError as exc:
+            raise MissionInterfaceError(exc.code, exc.message) from exc
+        operation = str(parsed["operation"])
+        semantic_input = deep_thaw(parsed["input"])
+
+        if operation == ORIENT:
+            mode = "orient"
+            query_mode = "history_inventory"
+            purpose = str(validated_grant["assignment"])
+            requested_families = tuple(validated_grant["source_families"])
+            page_size = 50
+            cursor = None
+            normalized_query = {
+                "mode": "history_inventory",
+                "source_families": list(requested_families),
+                "page_size": page_size,
+            }
+            include_raw_bodies = False
+            requested_ids: tuple[str, ...] = ()
+            requested_fields: tuple[str, ...] = ()
+            relationship_kinds: tuple[str, ...] = ()
+            search_query = ""
+        else:
+            input_mode = str(semantic_input["mode"])
+            if input_mode == "search":
+                query_mode = "history_search"
+                mode = query_mode
+                requested_fields = ("title", "content")
+                semantic_input = {
+                    "mode": query_mode,
+                    "purpose": semantic_input["purpose"],
+                    "query": semantic_input["query"],
+                    "fields": list(requested_fields),
+                }
+            elif input_mode == "read":
+                query_mode = "history_read"
+                mode = query_mode
+                semantic_input = {
+                    "mode": query_mode,
+                    "purpose": semantic_input["purpose"],
+                    "ids": semantic_input["ids"],
+                    "include_raw_bodies": False,
+                }
+            else:
+                query_mode = input_mode
+                mode = input_mode
+            if query_mode not in HISTORICAL_RETRIEVE_MODES:
+                raise MissionInterfaceError(
+                    "historical_read_mode_invalid",
+                    "Delegated retrieve mode is not a fixed-cut historical read.",
+                )
+            purpose = str(semantic_input["purpose"])
+            requested_families = tuple(
+                family
+                for family in HISTORICAL_SOURCE_FAMILIES
+                if family
+                in semantic_input.get(
+                    "source_families",
+                    validated_grant["source_families"],
+                )
+            )
+            supplied_families = set(
+                semantic_input.get(
+                    "source_families",
+                    validated_grant["source_families"],
+                )
+            )
+            if supplied_families - set(validated_grant["source_families"]):
+                raise MissionInterfaceError(
+                    "historical_read_scope_denied",
+                    "Historical read requested a source family outside its grant.",
+                )
+            page_size = int(semantic_input.get("page_size", 50))
+            cursor = semantic_input.get("cursor")
+            requested_ids = tuple(str(item) for item in semantic_input.get("ids", ()))
+            requested_fields = tuple(
+                field
+                for field in HISTORICAL_SEARCH_FIELDS
+                if field in semantic_input.get("fields", ())
+            )
+            relationship_kinds = tuple(
+                kind
+                for kind in HISTORICAL_RELATIONSHIP_KINDS
+                if kind in semantic_input.get("relationship_kinds", ())
+            )
+            search_query = str(semantic_input.get("query", ""))
+            include_raw_bodies = bool(
+                semantic_input.get("include_raw_bodies", False)
+            )
+            normalized_query = {
+                "mode": query_mode,
+                "source_families": list(requested_families),
+            }
+            if query_mode == "history_search":
+                normalized_query.update(
+                    {
+                        "query": search_query,
+                        "fields": list(requested_fields),
+                        "page_size": page_size,
+                    }
+                )
+            elif query_mode == "history_inventory":
+                normalized_query["page_size"] = page_size
+            elif query_mode == "history_read":
+                normalized_query.update(
+                    {
+                        "ids": sorted(requested_ids),
+                        "include_raw_bodies": include_raw_bodies,
+                    }
+                )
+            else:
+                normalized_query.update(
+                    {
+                        "ids": sorted(requested_ids),
+                        "relationship_kinds": list(relationship_kinds),
+                        "page_size": page_size,
+                    }
+                )
+
+        if include_raw_bodies and validated_grant["raw_body_policy"] != (
+            "allow_untrusted_material"
+        ):
+            raise MissionInterfaceError(
+                "historical_read_raw_body_denied",
+                "Historical read grant allows metadata only.",
+            )
+
+        cursor_scope = {
+            "schema_version": "mathematical_research.historical_read_cursor_scope.v1",
+            "grant_id": validated_grant["grant_id"],
+            "caller": {
+                "child_thread_id": validated_grant["child_thread_id"],
+                "parent_thread_id": validated_grant["parent_thread_id"],
+                "direct_depth": validated_grant["direct_depth"],
+            },
+            "project_commit_cut": validated_grant["project_commit_cut"],
+            "source_families": list(validated_grant["source_families"]),
+            "raw_body_policy": validated_grant["raw_body_policy"],
+            "query": normalized_query,
+        }
+        position = 0
+        if cursor is not None:
+            try:
+                position = self._store.read_historical_read_cursor(
+                    str(cursor),
+                    grant_id=str(validated_grant["grant_id"]),
+                    scope=cursor_scope,
+                )
+            except ValueError as exc:
+                raise MissionInterfaceError(
+                    "historical_read_cursor_invalid",
+                    str(exc),
+                ) from exc
+
+        context_id = str(validated_grant["context"]["id"]).removeprefix(
+            "context:"
+        )
+        context = read_context_revision(
+            self._store,
+            context_id=context_id,
+            revision=int(validated_grant["context"]["revision"]),
+        ).record.document
+        advisory_scope = context["historical_advisory_scope"]
+        coverage = {
+            "meaning": (
+                "Complete deterministic scan of the authorized retained source "
+                "families at the fixed WorkspaceStore project-commit cut; no "
+                "claim is made about material outside that scope."
+            ),
+            "omissions": list(advisory_scope["known_omissions"]),
+            "limits": list(advisory_scope["coverage_limits"]),
+        }
+        if operation == ORIENT:
+            def current_reference(reference: Mapping[str, Any]) -> Mapping[str, Any]:
+                return {
+                    "id": f"{reference['kind']}:{reference['identity']}",
+                    "revision": int(reference["revision"]),
+                }
+
+            current_frontier = self._historical_current_frontier_at_cut(
+                project_commit_cut=int(validated_grant["project_commit_cut"]),
+            )
+            return _semantic_result(
+                operation,
+                result={
+                    "view": "historical",
+                    "purpose": purpose,
+                    "mode": "orient",
+                    "project_commit_cut": int(
+                        validated_grant["project_commit_cut"]
+                    ),
+                    "source_families": list(requested_families),
+                    "raw_body_policy": str(
+                        validated_grant["raw_body_policy"]
+                    ),
+                    "coverage": coverage,
+                    "orientation": {
+                        "context_id": str(validated_grant["context"]["id"]),
+                        "context_revision": int(
+                            validated_grant["context"]["revision"]
+                        ),
+                        "context_purpose": str(context["purpose"]),
+                        "question": str(context["question"]),
+                        "bottleneck_or_search_lens": str(
+                            advisory_scope["search_lens"]
+                        ),
+                        "assignment_mode": str(
+                            validated_grant["assignment_mode"]
+                        ),
+                        "assignment": str(validated_grant["assignment"]),
+                        "source_families": list(requested_families),
+                        "indispensable_ground": [
+                            {
+                                **current_reference(item["reference"]),
+                                "why": str(item["why"]),
+                            }
+                            for item in context["indispensable_ground"]
+                        ],
+                        "current_owner_references": [
+                            {
+                                **current_reference(item["reference"]),
+                                "retrieval": str(item["retrieval"]),
+                                "provenance": str(item["provenance"]),
+                            }
+                            for item in context["owner_source_references"]
+                        ],
+                        "known_omissions": list(context["known_omissions"]),
+                        "restricted_uses": list(context["restricted_uses"]),
+                        "restrictions": list(context["restrictions"]),
+                        "invalidation_conditions": [
+                            {
+                                **current_reference(item["reference"]),
+                                "condition": str(item["condition"]),
+                            }
+                            for item in context["invalidation_conditions"]
+                        ],
+                        "coverage_limits": list(
+                            advisory_scope["coverage_limits"]
+                        ),
+                        "current_frontier": [
+                            deep_thaw(item) for item in current_frontier
+                        ],
+                        "retrieval_routes": [
+                            "history_inventory: page the authorized retained handles at the fixed cut",
+                            "history_search: search authorized id, title, content, or explicit relationships",
+                            "history_read: read exact returned handles with grant-bounded raw treatment",
+                            "history_traverse: follow one hop of explicit retained relationships",
+                        ],
+                    },
+                    "items": [],
+                    "next_cursor": None,
+                },
+            )
+
+        with self._store.direct_recovery_read_scope():
+            history = self._store.read_retained_history_index(
+                cut_project_commit=int(validated_grant["project_commit_cut"]),
+            )
+            records = [
+                item
+                for item in history["records"]
+                if item["source_family"] in requested_families
+            ]
+            records.sort(key=lambda item: self._historical_record_id(item))
+            items_by_id: dict[str, Mapping[str, Any]] = {}
+            records_by_id: dict[str, Mapping[str, Any]] = {}
+            documents_by_id: dict[str, Any] = {}
+            latest_by_unsuffixed_id: dict[str, tuple[int, str]] = {}
+            for record in records:
+                record_id = self._historical_record_id(record)
+                item = self._historical_item_from_record(
+                    record,
+                    include_raw_body=False,
+                )
+                if item is None:
+                    continue
+                items_by_id[record_id] = item
+                records_by_id[record_id] = record
+                documents_by_id[record_id] = self._historical_authoritative_document(
+                    record_id
+                )
+                kind, identity, revision = self._parse_retrieval_id(record_id)
+                if revision is not None:
+                    unsuffixed = f"{kind}:{identity}"
+                    prior = latest_by_unsuffixed_id.get(unsuffixed)
+                    if prior is None or revision > prior[0]:
+                        latest_by_unsuffixed_id[unsuffixed] = (revision, record_id)
+
+            def resolve_requested_id(record_id: str) -> str:
+                if record_id in items_by_id:
+                    return record_id
+                selected = latest_by_unsuffixed_id.get(record_id)
+                if selected is not None:
+                    return selected[1]
+                raise MissionInterfaceError(
+                    "historical_read_material_unavailable",
+                    f"Historical record {record_id!r} is outside this grant/cut.",
+                )
+
+            selected_items: list[Mapping[str, Any]]
+            if query_mode == "history_inventory":
+                selected_items = [items_by_id[key] for key in sorted(items_by_id)]
+            elif query_mode == "history_search":
+                folded_query = search_query.casefold()
+                selected_items = []
+                for key in sorted(items_by_id):
+                    item = items_by_id[key]
+                    matches: list[Mapping[str, Any]] = []
+                    field_values = {
+                        "id": str(item["id"]),
+                        "title": str(item["title"]),
+                        "content": str(item["readable_content"]),
+                        "relationships": canonical_json_bytes(
+                            self._historical_explicit_edges(
+                                item,
+                                HISTORICAL_RELATIONSHIP_KINDS,
+                                authoritative_document=documents_by_id[key],
+                            )
+                        ).decode("utf-8"),
+                    }
+                    for field in requested_fields:
+                        if folded_query in field_values[field].casefold():
+                            matches.append({"field": field, "query": search_query})
+                    if matches:
+                        selected_items.append(
+                            {**deep_thaw(item), "match_provenance": matches}
+                        )
+            elif query_mode == "history_read":
+                selected_items = []
+                for requested_id in requested_ids:
+                    resolved = resolve_requested_id(requested_id)
+                    record = records_by_id[resolved]
+                    item = self._historical_item_from_record(
+                        record,
+                        include_raw_body=include_raw_bodies,
+                    )
+                    if item is None:
+                        raise MissionInterfaceError(
+                            "historical_read_material_unavailable",
+                            f"Historical record {requested_id!r} is unavailable.",
+                        )
+                    selected_items.append(item)
+            else:
+                target_edges: dict[str, list[Mapping[str, Any]]] = {}
+                for requested_id in requested_ids:
+                    source_id = resolve_requested_id(requested_id)
+                    source = items_by_id[source_id]
+                    for edge in self._historical_explicit_edges(
+                        source,
+                        relationship_kinds,
+                        authoritative_document=documents_by_id[source_id],
+                    ):
+                        target_id = str(edge["target_id"])
+                        if target_id in items_by_id:
+                            target_edges.setdefault(target_id, []).append(edge)
+                selected_items = [
+                    {
+                        **deep_thaw(items_by_id[target_id]),
+                        "edge_provenance": sorted(
+                            target_edges[target_id],
+                            key=canonical_json_bytes,
+                        ),
+                    }
+                    for target_id in sorted(target_edges)
+                ]
+
+            if query_mode == "history_read":
+                page = selected_items
+                next_cursor = None
+            else:
+                page = selected_items[position : position + page_size]
+                next_position = position + len(page)
+                next_cursor = (
+                    None
+                    if next_position >= len(selected_items)
+                    else self._store.issue_historical_read_cursor(
+                        grant_id=str(validated_grant["grant_id"]),
+                        scope=cursor_scope,
+                        position=next_position,
+                    )
+                )
+
+        return _semantic_result(
+            operation,
+            result={
+                "view": "historical",
+                "purpose": purpose,
+                "mode": mode,
+                "project_commit_cut": int(validated_grant["project_commit_cut"]),
+                "source_families": list(requested_families),
+                "raw_body_policy": str(validated_grant["raw_body_policy"]),
+                "coverage": coverage,
+                "orientation": None,
+                "items": page,
+                "next_cursor": next_cursor,
+            },
+        )
 
     @staticmethod
     def _direct_owner_refs(
@@ -1911,25 +3066,23 @@ class MissionInterface:
                             "independence treatment claimed"
                         )
                     }
-                context = issue_context_revision(
-                    authority=authority,
-                    context_id=context_id,
-                    purpose=semantic_input["subject"],
-                    question=semantic_input["question"],
-                    indispensable_ground=[
+                common_context = {
+                    "authority": authority,
+                    "context_id": context_id,
+                    "purpose": semantic_input["subject"],
+                    "question": semantic_input["question"],
+                    "indispensable_ground": [
                         {"reference": reference, "why": item["why"]}
-                        for item, reference in zip(
-                            material, material_references
-                        )
+                        for item, reference in zip(material, material_references)
                     ],
-                    owner_source_references=list(
+                    "owner_source_references": list(
                         owner_sources_by_reference.values()
                     ),
-                    known_omissions=semantic_input.get("known_omissions", ()),
-                    restricted_uses=semantic_input.get("restricted_uses", ()),
-                    independence_treatment=independence,
-                    restrictions=semantic_input.get("restrictions", ()),
-                    invalidation_conditions=[
+                    "known_omissions": semantic_input.get("known_omissions", ()),
+                    "restricted_uses": semantic_input.get("restricted_uses", ()),
+                    "independence_treatment": independence,
+                    "restrictions": semantic_input.get("restrictions", ()),
+                    "invalidation_conditions": [
                         {
                             "reference": reference,
                             "condition": (
@@ -1943,7 +3096,53 @@ class MissionInterface:
                             context_dependencies, dependency_references
                         )
                     ],
-                )
+                }
+                historical_advisory = semantic_input.get("historical_advisory")
+                if historical_advisory is None:
+                    context = issue_context_revision(**common_context)
+                else:
+                    immutable_historical_references = []
+                    for historical in historical_advisory[
+                        "historical_references"
+                    ]:
+                        reference, _ignored_dependency = self._resolve_owner_selector(
+                            {
+                                "id": historical["id"],
+                                "revision": historical["revision"],
+                            }
+                        )
+                        immutable_historical_references.append(
+                            {
+                                "reference": reference,
+                                "why": historical["why"],
+                            }
+                        )
+                    context = issue_context_revision_v2(
+                        **common_context,
+                        immutable_historical_references=(
+                            immutable_historical_references
+                        ),
+                        untrusted_material_locators=list(
+                            historical_advisory[
+                                "untrusted_material_locators"
+                            ]
+                        ),
+                        historical_advisory_scope={
+                            "assignment_mode": historical_advisory[
+                                "assignment_mode"
+                            ],
+                            "search_lens": historical_advisory["search_lens"],
+                            "source_families": historical_advisory[
+                                "source_families"
+                            ],
+                            "known_omissions": historical_advisory[
+                                "known_omissions"
+                            ],
+                            "coverage_limits": historical_advisory[
+                                "coverage_limits"
+                            ],
+                        },
+                    )
                 commit_context_revision(
                     self._store,
                     authority=authority,

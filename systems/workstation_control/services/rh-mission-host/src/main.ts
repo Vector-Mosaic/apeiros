@@ -211,6 +211,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
         onGoalTermination: callbacks.onGoalTermination,
         onMissionFence: callbacks.onMissionFence,
         onGoalEpochIdentityMaterialized: callbacks.onEpochIdentityMaterialized,
+        onDescendantToolGrantRevoked: callbacks.onDescendantToolGrantRevoked,
       })
     },
   }

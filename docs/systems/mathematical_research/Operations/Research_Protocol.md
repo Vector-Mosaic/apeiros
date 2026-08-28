@@ -81,12 +81,13 @@ include:
 An opportunity remains serious only while its causal premise and decision
 consequence are explicit.
 
-## Accepted target: bounded historical advisory assignments
+## Bounded historical advisory assignments
 
 The [historical advisory access ADR](../../../adr/20260828_mathematical_research_historical_advisory_access.md)
-accepts two future executive-delegated assignment modes: Historical
-Opportunity Scout and Lifecycle Historian. This target is not implemented or
-available in the current Mission runtime. The roles are ordinary temporary
+defines two executive-delegated assignment modes: Historical Opportunity Scout
+and Lifecycle Historian. Repository source implements their read-only Mission
+capability; the installed Mission runtime has not been deployed or activated
+with it. The roles are ordinary temporary
 assignments, not persisted entities, coordinators, writers, proof authorities,
 monitors, queues, or standing workers. The executive remains the sole
 integrator and keeps the full nine-operation Mission console; the target

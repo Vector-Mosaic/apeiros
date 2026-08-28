@@ -12,6 +12,7 @@ export const RH_MISSION_POLL_INTERVAL_MS = 2000 as const
 export const RH_MISSION_TRUSTED_MCP_SERVER_IDS: readonly string[] = []
 export const RH_MISSION_TRUSTED_APP_IDS: readonly string[] = []
 
+const HOST_MODEL_PROJECTION_SCHEMA_VERSION = 'mathematical_research.mission_host_model_projection.v1'
 const MODEL_PROJECTION_SCHEMA_VERSION = 'mathematical_research.mission_model_projection.v2'
 const MODEL_USAGE_SCHEMA_VERSION = 'mathematical_research.mission_model_usage.v1'
 const SEMANTIC_REQUEST_SCHEMA_VERSION = 'mathematical_research.mission_semantic_request.v1'
@@ -33,6 +34,25 @@ const REQUIRED_OPERATIONS = [
   'synthesize',
   'record_strategy',
   'checkpoint',
+] as const
+const HISTORICAL_READ_OPERATIONS = ['orient', 'retrieve'] as const
+const HISTORICAL_ASSIGNMENT_MODES = [
+  'historical_opportunity_scout',
+  'lifecycle_historian',
+] as const
+const HISTORICAL_SOURCE_FAMILIES = [
+  'branches',
+  'candidates',
+  'strategies',
+  'contexts',
+  'evidence',
+  'capture_annotations',
+  'captures',
+  'capture_artifacts',
+] as const
+const HISTORICAL_RAW_BODY_POLICIES = [
+  'metadata_only',
+  'allow_untrusted_material',
 ] as const
 const RELEASE_SHA = /^[0-9a-f]{40}$/
 const MISSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
@@ -75,6 +95,8 @@ export interface MissionHostConfig {
   missionScriptPath: string
   missionModelProjectionPath: string
   missionModelProjection: MissionModelProjection
+  historicalReadModelProjection: MissionModelProjection
+  historicalReadGrantInputSchema: Record<string, unknown>
   projectId: string
   missionId: string
   pollIntervalMs: number
@@ -205,11 +227,14 @@ function readJsonFile(filePath: string, label: string): unknown {
   }
 }
 
-function loadMissionModelProjection(projectionPath: string): MissionModelProjection {
-  requireRootOwnedImmutablePath(projectionPath, 'file', 'RH Mission model projection')
-  const value = readJsonFile(projectionPath, 'RH Mission model projection')
+function parseMissionModelProjection(
+  value: unknown,
+  requiredOperations: readonly string[],
+  toolName: string,
+  label: string,
+): MissionModelProjection {
   if (!isRecord(value)) {
-    throw new Error('RH Mission model projection must be an object')
+    throw new Error(`${label} must be an object`)
   }
   const allowedOperations = value.allowed_operations
   const inputSchema = value.input_schema
@@ -217,17 +242,17 @@ function loadMissionModelProjection(projectionPath: string): MissionModelProject
   requireExactKeys(
     value,
     ['allowed_operations', 'input_schema', 'schema_version', 'semantic_request_schema_version', 'usage'],
-    'RH Mission model projection',
+    label,
   )
   if (
     value.schema_version !== MODEL_PROJECTION_SCHEMA_VERSION ||
     value.semantic_request_schema_version !== SEMANTIC_REQUEST_SCHEMA_VERSION ||
     !Array.isArray(allowedOperations) ||
-    canonicalJson(allowedOperations) !== canonicalJson(REQUIRED_OPERATIONS) ||
+    canonicalJson(allowedOperations) !== canonicalJson(requiredOperations) ||
     !isRecord(inputSchema) ||
     !isRecord(usage)
   ) {
-    throw new Error('RH Mission model projection differs from the pinned owner contract')
+    throw new Error(`${label} differs from the pinned owner contract`)
   }
   requireExactKeys(usage, ['index', 'operation_guides'], 'RH Mission model usage projection')
   const usageIndex = usage.index
@@ -235,12 +260,12 @@ function loadMissionModelProjection(projectionPath: string): MissionModelProject
   if (!isRecord(usageIndex) || !isRecord(operationGuides)) {
     throw new Error('RH Mission model usage projection differs from the pinned owner contract')
   }
-  requireExactKeys(operationGuides, REQUIRED_OPERATIONS, 'RH Mission model operation guides')
+  requireExactKeys(operationGuides, requiredOperations, `${label} operation guides`)
   if (
     usageIndex.schema_version !== MODEL_USAGE_SCHEMA_VERSION ||
-    usageIndex.tool !== 'rh_mission' ||
+    usageIndex.tool !== toolName ||
     usageIndex.status !== 'ok' ||
-    usageIndex.semantic_operation_count !== REQUIRED_OPERATIONS.length ||
+    usageIndex.semantic_operation_count !== requiredOperations.length ||
     !Array.isArray(usageIndex.operations)
   ) {
     throw new Error('RH Mission model usage index differs from the pinned owner contract')
@@ -256,18 +281,18 @@ function loadMissionModelProjection(projectionPath: string): MissionModelProject
     'oneOf' in inputSchema ||
     !isRecord(properties.operation) ||
     !isRecord(properties.input) ||
-    canonicalJson(properties.operation.enum) !== canonicalJson([MODEL_USAGE_OPERATION, ...REQUIRED_OPERATIONS]) ||
+    canonicalJson(properties.operation.enum) !== canonicalJson([MODEL_USAGE_OPERATION, ...requiredOperations]) ||
     properties.input.type !== 'object' ||
     canonicalJson(inputSchema.required) !== canonicalJson(['operation', 'input'])
   ) {
     throw new Error('RH Mission model front door differs from the compact command grammar')
   }
-  for (const operation of REQUIRED_OPERATIONS) {
+  for (const operation of requiredOperations) {
     const guide = operationGuides[operation]
     if (
       !isRecord(guide) ||
       guide.schema_version !== MODEL_USAGE_SCHEMA_VERSION ||
-      guide.tool !== 'rh_mission' ||
+      guide.tool !== toolName ||
       guide.status !== 'ok' ||
       guide.operation !== operation ||
       !isRecord(guide.input_schema) ||
@@ -281,6 +306,148 @@ function loadMissionModelProjection(projectionPath: string): MissionModelProject
     semanticRequestSchemaVersion: SEMANTIC_REQUEST_SCHEMA_VERSION,
     usageIndex,
     operationGuides: operationGuides as Record<string, Record<string, unknown>>,
+  }
+}
+
+function requireEnumSchema(
+  value: unknown,
+  expected: readonly string[],
+  label: string,
+): void {
+  if (
+    !isRecord(value) ||
+    value.type !== 'string' ||
+    canonicalJson(value.enum) !== canonicalJson(expected)
+  ) {
+    throw new Error(`${label} differs from the pinned owner contract`)
+  }
+}
+
+function validateHistoricalReadGrantInputSchema(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new Error('RH Mission historical-read grant input schema must be an object')
+  }
+  requireExactKeys(
+    value,
+    ['additionalProperties', 'properties', 'required', 'type'],
+    'RH Mission historical-read grant input schema',
+  )
+  const properties = value.properties
+  if (
+    value.type !== 'object' ||
+    value.additionalProperties !== false ||
+    !isRecord(properties) ||
+    canonicalJson(value.required) !== canonicalJson([
+      'child_thread_id',
+      'assignment_mode',
+      'assignment',
+      'context',
+      'source_families',
+      'raw_body_policy',
+    ])
+  ) {
+    throw new Error('RH Mission historical-read grant input schema differs from the pinned owner contract')
+  }
+  requireExactKeys(
+    properties,
+    ['assignment', 'assignment_mode', 'child_thread_id', 'context', 'raw_body_policy', 'source_families'],
+    'RH Mission historical-read grant input properties',
+  )
+  for (const key of ['child_thread_id', 'assignment'] as const) {
+    const schema = properties[key]
+    if (!isRecord(schema) || schema.type !== 'string' || schema.minLength !== 1) {
+      throw new Error(`RH Mission historical-read grant ${key} schema differs from the pinned owner contract`)
+    }
+  }
+  requireEnumSchema(properties.assignment_mode, HISTORICAL_ASSIGNMENT_MODES, 'historical assignment mode')
+  requireEnumSchema(properties.raw_body_policy, HISTORICAL_RAW_BODY_POLICIES, 'historical raw-body policy')
+  const context = properties.context
+  if (!isRecord(context) || context.type !== 'object' || context.additionalProperties !== false) {
+    throw new Error('RH Mission historical-read grant Context schema differs from the pinned owner contract')
+  }
+  const contextProperties = context.properties
+  if (
+    !isRecord(contextProperties) ||
+    canonicalJson(context.required) !== canonicalJson(['id', 'revision'])
+  ) {
+    throw new Error('RH Mission historical-read grant Context schema differs from the pinned owner contract')
+  }
+  requireExactKeys(contextProperties, ['id', 'revision'], 'RH Mission historical-read grant Context properties')
+  const contextId = contextProperties.id
+  const contextRevision = contextProperties.revision
+  if (
+    !isRecord(contextId) ||
+    contextId.type !== 'string' ||
+    typeof contextId.pattern !== 'string' ||
+    !isRecord(contextRevision) ||
+    contextRevision.type !== 'integer' ||
+    contextRevision.minimum !== 1
+  ) {
+    throw new Error('RH Mission historical-read grant Context schema differs from the pinned owner contract')
+  }
+  const sourceFamilies = properties.source_families
+  if (
+    !isRecord(sourceFamilies) ||
+    sourceFamilies.type !== 'array' ||
+    sourceFamilies.minItems !== 1 ||
+    sourceFamilies.uniqueItems !== true ||
+    !isRecord(sourceFamilies.items)
+  ) {
+    throw new Error('RH Mission historical-read source-family schema differs from the pinned owner contract')
+  }
+  requireEnumSchema(sourceFamilies.items, HISTORICAL_SOURCE_FAMILIES, 'historical source families')
+  return value
+}
+
+function loadMissionModelProjection(projectionPath: string): Readonly<{
+  root: MissionModelProjection
+  historicalRead: MissionModelProjection
+  historicalReadGrantInputSchema: Record<string, unknown>
+}> {
+  requireRootOwnedImmutablePath(projectionPath, 'file', 'RH Mission model projection')
+  const value = readJsonFile(projectionPath, 'RH Mission model projection')
+  if (!isRecord(value)) {
+    throw new Error('RH Mission model projection must be an object')
+  }
+  requireExactKeys(
+    value,
+    ['historical_read_tool', 'root_tool', 'schema_version'],
+    'RH Mission Host model projection',
+  )
+  const rootTool = value.root_tool
+  const historicalReadTool = value.historical_read_tool
+  if (
+    value.schema_version !== HOST_MODEL_PROJECTION_SCHEMA_VERSION ||
+    !isRecord(rootTool) ||
+    !isRecord(historicalReadTool)
+  ) {
+    throw new Error('RH Mission Host model projection differs from the pinned owner contract')
+  }
+  requireExactKeys(rootTool, ['model_projection', 'name'], 'RH Mission root-tool projection')
+  requireExactKeys(
+    historicalReadTool,
+    ['grant_input_schema', 'model_projection', 'name'],
+    'RH Mission historical-read-tool projection',
+  )
+  if (rootTool.name !== 'rh_mission' || historicalReadTool.name !== 'rh_mission_history') {
+    throw new Error('RH Mission Host tool names differ from the pinned owner contract')
+  }
+  return {
+    root: parseMissionModelProjection(
+      rootTool.model_projection,
+      REQUIRED_OPERATIONS,
+      'rh_mission',
+      'RH Mission root model projection',
+    ),
+    historicalRead: parseMissionModelProjection(
+      historicalReadTool.model_projection,
+      HISTORICAL_READ_OPERATIONS,
+      'rh_mission_history',
+      'RH Mission historical-read model projection',
+    ),
+    historicalReadGrantInputSchema: validateHistoricalReadGrantInputSchema(
+      historicalReadTool.grant_input_schema,
+    ),
   }
 }
 
@@ -365,7 +532,7 @@ export function readMissionHostConfig(
   requireRootOwnedImmutablePath(missionSeedPath, 'file', 'RH autonomous Mission genesis seed')
   requireRootOwnedImmutablePath(missionModelProjectionPath, 'file', 'RH Mission model projection')
   loadPinnedCodexModelCatalog(modelCatalogPath)
-  const missionModelProjection = loadMissionModelProjection(missionModelProjectionPath)
+  const modelProjections = loadMissionModelProjection(missionModelProjectionPath)
   if (
     pathsOverlap(goalsRoot, missionWorkspaceRoot) ||
     pathsOverlap(goalsRoot, repoRoot) ||
@@ -397,7 +564,9 @@ export function readMissionHostConfig(
     modelCatalogPath,
     missionScriptPath,
     missionModelProjectionPath,
-    missionModelProjection,
+    missionModelProjection: modelProjections.root,
+    historicalReadModelProjection: modelProjections.historicalRead,
+    historicalReadGrantInputSchema: modelProjections.historicalReadGrantInputSchema,
     projectId: RH_PROJECT_ID,
     missionId,
     pollIntervalMs: RH_MISSION_POLL_INTERVAL_MS,

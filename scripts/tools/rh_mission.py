@@ -44,6 +44,7 @@ from research_core.json_support import (  # noqa: E402
 )
 from research_core.evidence_store import IntegrityFreeze  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
+    HISTORICAL_READ_OPERATIONS,
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
     MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
     MissionOperationContractError,
@@ -51,6 +52,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     project_cli_operations,
     project_model_operations,
     project_operation_capabilities,
+    validate_historical_read_grant_request,
     validate_semantic_request,
     validate_semantic_result,
 )
@@ -141,6 +143,29 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
         "binding_keys": {
             "rootThreadId",
             "executiveEpochId",
+        },
+    },
+    "issue_historical_read_grant": {
+        "owner_method": "issue_historical_read_grant",
+        "payload_keys": {"request", "binding"},
+        "binding_keys": {
+            "rootThreadId",
+            "executiveEpochId",
+            "childThreadId",
+            "parentThreadId",
+            "depth",
+        },
+    },
+    "execute_delegated_read": {
+        "owner_method": "execute_delegated_read",
+        "payload_keys": {"request", "grant", "binding"},
+        "binding_keys": {
+            "rootThreadId",
+            "executiveEpochId",
+            "callerThreadId",
+            "parentThreadId",
+            "depth",
+            "turnId",
         },
     },
     "execute_formal_attempt": {
@@ -1144,6 +1169,33 @@ def _validate_host_binding(
     if action in {"execute_semantic_operation", "execute_formal_attempt"}:
         for key in ("rootThreadId", "executiveEpochId"):
             _require_host_text(value[key], location=f"payload.binding.{key}")
+    elif action == "issue_historical_read_grant":
+        for key in (
+            "rootThreadId",
+            "executiveEpochId",
+            "childThreadId",
+            "parentThreadId",
+        ):
+            _require_host_text(value[key], location=f"payload.binding.{key}")
+        if value["depth"] != 1:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "Historical-read grants require one authenticated direct child.",
+            )
+    elif action == "execute_delegated_read":
+        for key in (
+            "rootThreadId",
+            "executiveEpochId",
+            "callerThreadId",
+            "parentThreadId",
+            "turnId",
+        ):
+            _require_host_text(value[key], location=f"payload.binding.{key}")
+        if value["depth"] != 1:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "Delegated historical reads require one authenticated direct child.",
+            )
     elif action == "capture_native_material_observation":
         for key in ("rootThreadId", "executiveEpochId"):
             _require_host_text(value[key], location=f"payload.binding.{key}")
@@ -1454,6 +1506,42 @@ def _parse_host_bridge_request(
         )
         payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
         payload["binding"] = deep_thaw(causal)
+    elif action == "issue_historical_read_grant":
+        causal = _validate_host_binding(payload["binding"], action=action)
+        payload["request"] = deep_thaw(
+            validate_historical_read_grant_request(payload["request"])
+        )
+        if payload["request"]["child_thread_id"] != causal["childThreadId"]:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "Historical-read grant target differs from the authenticated direct child.",
+            )
+        if causal["parentThreadId"] != causal["rootThreadId"]:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "Historical-read grant target is not a direct child of the root executive.",
+            )
+        payload["binding"] = deep_thaw(causal)
+    elif action == "execute_delegated_read":
+        causal = _validate_host_binding(payload["binding"], action=action)
+        if causal["parentThreadId"] != causal["rootThreadId"]:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "Historical-read caller is not a direct child of the root executive.",
+            )
+        payload["request"] = deep_thaw(
+            validate_semantic_request(
+                payload["request"],
+                allowed_operations=HISTORICAL_READ_OPERATIONS,
+            )
+        )
+        if not isinstance(payload["grant"], Mapping):
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "payload.grant must be the exact owner-issued grant envelope.",
+            )
+        payload["grant"] = deep_thaw(payload["grant"])
+        payload["binding"] = deep_thaw(causal)
     elif action == "reconstruct" and "selected_readback_handles" in payload:
         handles = payload["selected_readback_handles"]
         if (
@@ -1605,6 +1693,35 @@ def _dispatch_host_bridge_attempt(
             attempt_payload["request"],
             executive_epoch_id=binding["executiveEpochId"],
         )
+    elif action == "issue_historical_read_grant":
+        owner_binding = {
+            "project_id": project_id,
+            "mission_id": mission_id,
+            "executive_epoch_id": binding["executiveEpochId"],
+            "root_thread_id": binding["rootThreadId"],
+            "actual_child_thread_id": binding["childThreadId"],
+            "actual_parent_thread_id": binding["parentThreadId"],
+            "actual_depth": binding["depth"],
+        }
+        result = method(
+            attempt_payload["request"],
+            binding=owner_binding,
+        )
+    elif action == "execute_delegated_read":
+        owner_binding = {
+            "project_id": project_id,
+            "mission_id": mission_id,
+            "executive_epoch_id": binding["executiveEpochId"],
+            "root_thread_id": binding["rootThreadId"],
+            "actual_child_thread_id": binding["callerThreadId"],
+            "actual_parent_thread_id": binding["parentThreadId"],
+            "actual_depth": binding["depth"],
+        }
+        result = method(
+            attempt_payload["request"],
+            grant=attempt_payload["grant"],
+            binding=owner_binding,
+        )
     elif action == "capture_native_material_observation":
         try:
             result = method(
@@ -1637,7 +1754,7 @@ def _dispatch_host_bridge_attempt(
             "mission_host_bridge_result_invalid",
             f"MissionInterface.{method_name} returned no result object.",
         )
-    if action == "execute_semantic_operation":
+    if action in {"execute_semantic_operation", "execute_delegated_read"}:
         return deep_thaw(
             validate_semantic_result(attempt_payload["request"]["operation"], result)
         )

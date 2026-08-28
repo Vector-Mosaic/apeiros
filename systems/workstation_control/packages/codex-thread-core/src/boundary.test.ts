@@ -16,7 +16,9 @@ import {
   type CodexAppServerBoundaryOptions,
   type DynamicToolCallResult,
   type GoalEpochCapabilitySelections,
+  type GoalEpochDescendantToolGrantRevocation,
   type GoalEpochNativeMaterialObservation,
+  type GoalEpochOperationContext,
   type GoalEpochStopContext,
   type GoalProcessConfig,
   type ThreadGoal,
@@ -55,6 +57,35 @@ const DYNAMIC_TOOL = {
     additionalProperties: false,
   },
 }
+
+const HISTORY_TOOL_NAME = 'rh_mission_history'
+const HISTORY_PAGE_TOOL_NAME = 'rh_mission_history_page'
+const HISTORY_GRANT_TOOL_NAME = 'rh_mission_history_grant'
+const ROOT_MISSION_TOOL_NAME = 'rh_mission'
+const FORMAL_TOOL_NAME = 'rh_formal_attempt'
+
+function stringValueTool(name: string) {
+  return {
+    type: 'function' as const,
+    name,
+    description: `Exercise ${name}.`,
+    inputSchema: {
+      type: 'object',
+      properties: { value: { type: 'string' } },
+      required: ['value'],
+      additionalProperties: false,
+    },
+  }
+}
+
+const HISTORY_DYNAMIC_TOOLS = [
+  stringValueTool(HISTORY_TOOL_NAME),
+  stringValueTool(HISTORY_PAGE_TOOL_NAME),
+  stringValueTool(HISTORY_GRANT_TOOL_NAME),
+  stringValueTool(ROOT_MISSION_TOOL_NAME),
+  stringValueTool(FORMAL_TOOL_NAME),
+  DYNAMIC_TOOL,
+]
 
 type RpcRecord = Readonly<{
   method: string
@@ -656,15 +687,17 @@ function dynamicToolRequest(
   threadId: string,
   callId: string,
   value: string,
+  tool = DYNAMIC_TOOL.name,
+  turnId = threadId === ROOT_THREAD_ID ? ROOT_TURN_ID : 'child-turn',
 ): Record<string, unknown> {
   return {
     id: requestId,
     method: 'item/tool/call',
     params: {
       threadId,
-      turnId: threadId === ROOT_THREAD_ID ? ROOT_TURN_ID : 'child-turn',
+      turnId,
       callId,
-      tool: 'preserve_effect',
+      tool,
       namespace: null,
       arguments: { value },
     },
@@ -2775,7 +2808,157 @@ test('changed replay identity contains the unknown effect without executing it t
   assert.match(boundary.getReadyReason() ?? '', /contained a fatal condition/)
 })
 
-test('a child cannot invoke an effectful root tool', async () => {
+test('root calls to descendant-only history aliases are denied locally without containment', async () => {
+  let handlerCalls = 0
+  let missionFenceCalls = 0
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => {
+      handlerCalls += 1
+      return { success: true, contentItems: [{ type: 'inputText', text: 'unexpected' }] }
+    },
+    onMissionFence: async () => {
+      missionFenceCalls += 1
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
+
+  await boundary.deliver(
+    dynamicToolRequest('root-history-alias', ROOT_THREAD_ID, 'root-history-call', 'x', HISTORY_TOOL_NAME),
+  )
+  await boundary.deliver(
+    dynamicToolRequest(
+      'root-history-page-alias',
+      ROOT_THREAD_ID,
+      'root-history-page-call',
+      'x',
+      HISTORY_PAGE_TOOL_NAME,
+    ),
+  )
+
+  assert.equal(handlerCalls, 0)
+  assert.equal(missionFenceCalls, 0)
+  assert.equal(boundary.responses[0]?.result.success, false)
+  assert.equal(boundary.responses[1]?.result.success, false)
+  assert.match(
+    boundary.responses[0]?.result.contentItems[0]?.text ?? '',
+    /outside the active Goal authority/,
+  )
+  assert.match(
+    boundary.responses[1]?.result.contentItems[0]?.text ?? '',
+    /outside the active Goal authority/,
+  )
+  assert.doesNotMatch(boundary.getReadyReason() ?? '', /contained a fatal condition/)
+})
+
+test('an exact direct child grant admits only its authenticated active caller context', async () => {
+  const contexts: GoalEpochOperationContext[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (_call, context) => {
+      contexts.push(context)
+      return { success: true, contentItems: [{ type: 'inputText', text: 'historical-read' }] }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
+  await boundary.deliver(spawnItem('history-child'))
+
+  assert.deepEqual(
+    boundary.resolveDirectChildToolGrantTarget({
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'history-child',
+    }),
+    {
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'history-child',
+      parentThreadId: ROOT_THREAD_ID,
+      depth: 1,
+      status: 'pending',
+      activeTurnId: null,
+    },
+  )
+  const installed = boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'history-child',
+    grantId: 'grant.history-child.1',
+    assignmentId: 'assignment.history-child.1',
+    allowedToolNames: [HISTORY_PAGE_TOOL_NAME, HISTORY_TOOL_NAME],
+  })
+  assert.deepEqual(installed, {
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'history-child',
+    parentThreadId: ROOT_THREAD_ID,
+    depth: 1,
+    status: 'pending',
+    activeTurnId: null,
+    grantId: 'grant.history-child.1',
+    assignmentId: 'assignment.history-child.1',
+    allowedToolNames: [HISTORY_TOOL_NAME, HISTORY_PAGE_TOOL_NAME],
+  })
+  assert.deepEqual(
+    boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'history-child',
+      grantId: 'grant.history-child.1',
+      assignmentId: 'assignment.history-child.1',
+      allowedToolNames: [HISTORY_TOOL_NAME, HISTORY_PAGE_TOOL_NAME],
+    }),
+    installed,
+  )
+  assert.throws(
+    () => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'history-child',
+      grantId: 'grant.history-child.changed',
+      assignmentId: 'assignment.history-child.1',
+      allowedToolNames: [HISTORY_TOOL_NAME],
+    }),
+    /already has a different historical read grant/,
+  )
+
+  await boundary.deliver({
+    method: 'turn/started',
+    params: { threadId: 'history-child', turn: { id: 'turn.history-child' } },
+  })
+  await boundary.deliver(
+    dynamicToolRequest(
+      'history-read',
+      'history-child',
+      'history-call',
+      'query',
+      HISTORY_TOOL_NAME,
+      'turn.history-child',
+    ),
+  )
+
+  assert.equal(boundary.responses[0]?.result.success, true)
+  assert.equal(contexts.length, 1)
+  assert.deepEqual(
+    {
+      rootThreadId: contexts[0]?.rootThreadId,
+      callerThreadId: contexts[0]?.callerThreadId,
+      parentThreadId: contexts[0]?.parentThreadId,
+      depth: contexts[0]?.depth,
+      turnId: contexts[0]?.turnId,
+      status: contexts[0]?.status,
+      grantId: contexts[0]?.grantId,
+      assignmentId: contexts[0]?.assignmentId,
+      signalAborted: contexts[0]?.signal.aborted,
+    },
+    {
+      rootThreadId: ROOT_THREAD_ID,
+      callerThreadId: 'history-child',
+      parentThreadId: ROOT_THREAD_ID,
+      depth: 1,
+      turnId: 'turn.history-child',
+      status: 'active',
+      grantId: 'grant.history-child.1',
+      assignmentId: 'assignment.history-child.1',
+      signalAborted: false,
+    },
+  )
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('ungranted siblings, leaves, and root-authority tools fail locally before the handler', async () => {
   let handlerCalls = 0
   const stopContexts: GoalEpochStopContext[] = []
   const boundary = new FakeGoalBoundary({
@@ -2787,15 +2970,414 @@ test('a child cannot invoke an effectful root tool', async () => {
       stopContexts.push(context)
     },
   })
-  await boundary.startBoundedGoalEpoch(request({ dynamicTools: [DYNAMIC_TOOL] }))
-  await boundary.deliver(spawnItem('child-effect'))
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
+  await boundary.deliver(spawnItem('granted-child'))
+  await boundary.deliver(spawnItem('ungranted-sibling'))
+  await boundary.deliver(nestedSpawnItem('granted-child', 'leaf-helper'))
+  for (const childThreadId of ['granted-child', 'ungranted-sibling', 'leaf-helper']) {
+    await boundary.deliver({
+      method: 'turn/started',
+      params: { threadId: childThreadId, turn: { id: `turn.${childThreadId}` } },
+    })
+  }
+  boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'granted-child',
+    grantId: 'grant.granted-child',
+    assignmentId: 'assignment.granted-child',
+    allowedToolNames: [HISTORY_TOOL_NAME, HISTORY_PAGE_TOOL_NAME],
+  })
+  assert.throws(
+    () => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'leaf-helper',
+      grantId: 'grant.leaf',
+      assignmentId: 'assignment.leaf',
+      allowedToolNames: [HISTORY_TOOL_NAME],
+    }),
+    /not one exact live direct child/,
+  )
+  assert.throws(
+    () => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'ungranted-sibling',
+      grantId: 'grant.invalid-tool',
+      assignmentId: 'assignment.invalid-tool',
+      allowedToolNames: [HISTORY_GRANT_TOOL_NAME],
+    }),
+    /historical read-tool subset/,
+  )
 
-  await boundary.deliver(dynamicToolRequest('server-child', 'child-effect', 'effect-child', 'x'))
+  const deniedCalls = [
+    ['ungranted-sibling', HISTORY_TOOL_NAME],
+    ['leaf-helper', HISTORY_TOOL_NAME],
+    ['granted-child', DYNAMIC_TOOL.name],
+    ['granted-child', ROOT_MISSION_TOOL_NAME],
+    ['granted-child', FORMAL_TOOL_NAME],
+    ['granted-child', HISTORY_GRANT_TOOL_NAME],
+  ] as const
+  for (const [childThreadId, tool] of deniedCalls) {
+    await boundary.deliver(
+      dynamicToolRequest(
+        `denied.${childThreadId}.${tool}`,
+        childThreadId,
+        `call.${childThreadId}.${tool}`,
+        'x',
+        tool,
+        `turn.${childThreadId}`,
+      ),
+    )
+  }
+
+  assert.equal(handlerCalls, 0)
+  assert.equal(boundary.responses.length, deniedCalls.length)
+  assert.equal(boundary.responses.every(({ result }) => result.success === false), true)
+  assert.deepEqual(stopContexts, [])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('delegated replay is caller-scoped and delegated replay or handler failures remain local', async () => {
+  const calls: string[] = []
+  const missionFences: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (call) => {
+      const value = String(paramsOf(call.arguments).value)
+      calls.push(`${call.threadId}:${value}`)
+      if (value === 'explode') {
+        throw new Error('delegated read failed')
+      }
+      return { success: true, contentItems: [{ type: 'inputText', text: value }] }
+    },
+    onMissionFence: async (context) => {
+      missionFences.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
+  for (const childThreadId of ['history-a', 'history-b']) {
+    await boundary.deliver(spawnItem(childThreadId))
+    boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId,
+      grantId: `grant.${childThreadId}`,
+      assignmentId: `assignment.${childThreadId}`,
+      allowedToolNames: [HISTORY_TOOL_NAME],
+    })
+    await boundary.deliver({
+      method: 'turn/started',
+      params: { threadId: childThreadId, turn: { id: `turn.${childThreadId}` } },
+    })
+  }
+
+  await boundary.deliver(
+    dynamicToolRequest('read-a', 'history-a', 'shared-call-id', 'a', HISTORY_TOOL_NAME, 'turn.history-a'),
+  )
+  await boundary.deliver(
+    dynamicToolRequest('read-b', 'history-b', 'shared-call-id', 'b', HISTORY_TOOL_NAME, 'turn.history-b'),
+  )
+  await boundary.deliver(
+    dynamicToolRequest('changed-a', 'history-a', 'shared-call-id', 'changed', HISTORY_TOOL_NAME, 'turn.history-a'),
+  )
+  await boundary.deliver(
+    dynamicToolRequest('failed-b', 'history-b', 'failed-call', 'explode', HISTORY_TOOL_NAME, 'turn.history-b'),
+  )
+
+  assert.deepEqual(calls, ['history-a:a', 'history-b:b', 'history-b:explode'])
+  assert.deepEqual(
+    boundary.responses.map(({ result }) => result.success),
+    [true, true, false, false],
+  )
+  assert.match(boundary.responses[2]?.result.contentItems[0]?.text ?? '', /changed on replay/)
+  assert.match(boundary.responses[3]?.result.contentItems[0]?.text ?? '', /delegated read failed/)
+  assert.deepEqual(missionFences, [])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('root handler failure retains unknown-effect Mission containment', async () => {
+  const missionFences: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => {
+      throw new Error('root owner operation failed after dispatch')
+    },
+    onMissionFence: async (context) => {
+      missionFences.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: [DYNAMIC_TOOL] }))
+  await boundary.deliver(
+    dynamicToolRequest('root-handler-failure', ROOT_THREAD_ID, 'root-handler-call', 'x'),
+  )
   await boundary.waitForFatalBoundaryFence()
+
+  assert.equal(boundary.responses[0]?.result.success, false)
+  assert.equal(missionFences[0]?.reason, 'unknown_effect')
+  assert.equal(missionFences[0]?.containmentScope, 'mission_fence')
+})
+
+test('child completion revokes its grant before any later tool admission', async () => {
+  const revocations: GoalEpochDescendantToolGrantRevocation[] = []
+  let handlerCalls = 0
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => {
+      handlerCalls += 1
+      return { success: true, contentItems: [{ type: 'inputText', text: 'unexpected' }] }
+    },
+    onDescendantToolGrantRevoked: async (event) => {
+      revocations.push(event)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
+  await boundary.deliver(spawnItem('completed-history-child'))
+  boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'completed-history-child',
+    grantId: 'grant.completed-child',
+    assignmentId: 'assignment.completed-child',
+    allowedToolNames: [HISTORY_TOOL_NAME],
+  })
+  await boundary.deliver({
+    method: 'turn/started',
+    params: { threadId: 'completed-history-child', turn: { id: 'turn.completed-child' } },
+  })
+  await boundary.deliver({
+    method: 'turn/completed',
+    params: {
+      threadId: 'completed-history-child',
+      turn: { id: 'turn.completed-child', status: 'completed' },
+    },
+  })
+  await boundary.deliver(
+    dynamicToolRequest(
+      'after-child-completion',
+      'completed-history-child',
+      'after-completion-call',
+      'x',
+      HISTORY_TOOL_NAME,
+      'turn.completed-child',
+    ),
+  )
 
   assert.equal(handlerCalls, 0)
   assert.equal(boundary.responses[0]?.result.success, false)
-  assert.equal(stopContexts[0]?.reason, 'mission_consistency_failure')
+  assert.deepEqual(revocations, [
+    {
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'completed-history-child',
+      parentThreadId: ROOT_THREAD_ID,
+      depth: 1,
+      grantId: 'grant.completed-child',
+      assignmentId: 'assignment.completed-child',
+      reason: 'child_turn_completed',
+    },
+  ])
+  assert.throws(
+    () => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'completed-history-child',
+      grantId: 'grant.after-completion',
+      assignmentId: 'assignment.after-completion',
+      allowedToolNames: [HISTORY_TOOL_NAME],
+    }),
+    /not one exact live direct child/,
+  )
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('root checkpoint revokes every live child grant before its success response', async () => {
+  const revocations: GoalEpochDescendantToolGrantRevocation[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => ({
+      success: true,
+      contentItems: [{ type: 'inputText', text: 'checkpointed' }],
+      terminalHandoff: 'owner_checkpoint',
+    }),
+    onDescendantToolGrantRevoked: async (event) => {
+      revocations.push(event)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
+  await boundary.deliver(spawnItem('checkpoint-history-child'))
+  boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'checkpoint-history-child',
+    grantId: 'grant.checkpoint-child',
+    assignmentId: 'assignment.checkpoint-child',
+    allowedToolNames: [HISTORY_TOOL_NAME],
+  })
+  boundary.afterServerResponse = (requestId) => {
+    if (requestId === 'checkpoint-with-child-grant') {
+      assert.deepEqual(revocations.map(({ reason }) => reason), ['root_checkpoint'])
+    }
+  }
+
+  await boundary.deliver(
+    dynamicToolRequest(
+      'checkpoint-with-child-grant',
+      ROOT_THREAD_ID,
+      'checkpoint-with-grant-call',
+      'checkpoint',
+    ),
+  )
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'owner_checkpoint')
+
+  assert.deepEqual(revocations.map(({ reason }) => reason), ['root_checkpoint'])
+})
+
+test('suspension revokes grants and resume reconstructs no descendant authority', async () => {
+  const revocations: GoalEpochDescendantToolGrantRevocation[] = []
+  let handlerCalls = 0
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => {
+      handlerCalls += 1
+      return { success: true, contentItems: [{ type: 'inputText', text: 'unexpected' }] }
+    },
+    onDescendantToolGrantRevoked: async (event) => {
+      revocations.push(event)
+    },
+  })
+  const goalRequest = request({ dynamicTools: HISTORY_DYNAMIC_TOOLS })
+  await boundary.startBoundedGoalEpoch(goalRequest)
+  await boundary.deliver(spawnItem('resumed-history-child'))
+  boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'resumed-history-child',
+    grantId: 'grant.before-suspension',
+    assignmentId: 'assignment.before-suspension',
+    allowedToolNames: [HISTORY_TOOL_NAME],
+  })
+  const liveProjection = JSON.stringify(await boundary.readGoalEpochState(ROOT_THREAD_ID))
+  assert.equal(liveProjection.includes('grant.before-suspension'), false)
+  assert.equal(liveProjection.includes('assignment.before-suspension'), false)
+  boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  assert.deepEqual(revocations.map(({ reason }) => reason), ['goal_suspended'])
+  await boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, goalRequest)
+  await boundary.deliver({
+    method: 'thread/started',
+    params: {
+      thread: { id: 'resumed-history-child', parentThreadId: ROOT_THREAD_ID },
+    },
+  })
+  await boundary.deliver({
+    method: 'turn/started',
+    params: { threadId: 'resumed-history-child', turn: { id: 'turn.resumed-child' } },
+  })
+  await boundary.deliver(
+    dynamicToolRequest(
+      'resumed-without-grant',
+      'resumed-history-child',
+      'resumed-without-grant-call',
+      'x',
+      HISTORY_TOOL_NAME,
+      'turn.resumed-child',
+    ),
+  )
+
+  assert.equal(handlerCalls, 0)
+  assert.equal(boundary.responses.at(-1)?.result.success, false)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('terminal containment revokes and aborts an in-flight delegated read without a Mission fence', async () => {
+  const revocations: GoalEpochDescendantToolGrantRevocation[] = []
+  const missionFences: GoalEpochStopContext[] = []
+  let delegatedSignal: AbortSignal | null = null
+  let resolveStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    resolveStarted = resolve
+  })
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (_call, context) => {
+      delegatedSignal = context.signal
+      resolveStarted()
+      return new Promise<DynamicToolCallResult>((_resolve, reject) => {
+        const abort = (): void => reject(
+          context.signal.reason instanceof Error
+            ? context.signal.reason
+            : new Error('delegated operation aborted'),
+        )
+        if (context.signal.aborted) {
+          abort()
+        } else {
+          context.signal.addEventListener('abort', abort, { once: true })
+        }
+      })
+    },
+    onDescendantToolGrantRevoked: async (event) => {
+      revocations.push(event)
+    },
+    onMissionFence: async (context) => {
+      missionFences.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
+  await boundary.deliver(spawnItem('contained-history-child'))
+  boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'contained-history-child',
+    grantId: 'grant.contained-child',
+    assignmentId: 'assignment.contained-child',
+    allowedToolNames: [HISTORY_TOOL_NAME],
+  })
+  await boundary.deliver({
+    method: 'turn/started',
+    params: { threadId: 'contained-history-child', turn: { id: 'turn.contained-child' } },
+  })
+  const delivery = boundary.deliver(
+    dynamicToolRequest(
+      'contained-read',
+      'contained-history-child',
+      'contained-read-call',
+      'x',
+      HISTORY_TOOL_NAME,
+      'turn.contained-child',
+    ),
+  )
+  await started
+  const stopped = boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  await Promise.all([delivery, stopped])
+
+  assert.equal((delegatedSignal as AbortSignal | null)?.aborted, true)
+  assert.equal(boundary.responses[0]?.result.success, false)
+  assert.deepEqual(revocations.map(({ reason }) => reason), ['goal_stopped'])
+  assert.deepEqual(missionFences, [])
+})
+
+test('successful finalization revokes a remaining direct-child grant', async () => {
+  const revocations: GoalEpochDescendantToolGrantRevocation[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => ({
+      success: true,
+      contentItems: [{ type: 'inputText', text: 'unused' }],
+    }),
+    onDescendantToolGrantRevoked: async (event) => {
+      revocations.push(event)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
+  await boundary.deliver(spawnItem('finalized-history-child'))
+  boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'finalized-history-child',
+    grantId: 'grant.finalized-child',
+    assignmentId: 'assignment.finalized-child',
+    allowedToolNames: [HISTORY_TOOL_NAME],
+  })
+  const completeGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'complete')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, goal: completeGoal },
+  })
+  await boundary.deliver({
+    method: 'turn/completed',
+    params: {
+      threadId: ROOT_THREAD_ID,
+      turn: { id: ROOT_TURN_ID, status: 'completed' },
+    },
+  })
+
+  await boundary.finalizeCompletedGoalEpoch(ROOT_THREAD_ID)
+  assert.deepEqual(revocations.map(({ reason }) => reason), ['goal_finalized'])
 })
 
 test('child spawn model metadata does not become a fatal containment gate', async () => {

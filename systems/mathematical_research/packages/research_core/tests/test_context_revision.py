@@ -17,6 +17,7 @@ from research_core.context_revision import (  # noqa: E402
     ContextRevisionRecord,
     commit_context_revision,
     issue_context_revision,
+    issue_context_revision_v2,
     read_context_revision,
 )
 from research_core.json_support import canonical_json_bytes  # noqa: E402
@@ -182,6 +183,85 @@ class _ContextStore:
 
 
 class DirectContextRevisionTests(unittest.TestCase):
+    def test_v2_retains_advisory_history_without_new_mutable_head_guards(self) -> None:
+        authority = _authority()
+        mission_ref = deep_thaw(authority.mission_root)
+        historical_ref = {
+            "kind": "branch",
+            "identity": "branch.retained",
+            "revision": 2,
+            "payload_sha256": "2" * 64,
+        }
+        record = issue_context_revision_v2(
+            authority=authority,
+            context_id=CONTEXT_ID,
+            purpose="Search retained work for an overlooked bridge.",
+            question="Can retained branch residue discharge the current premise?",
+            indispensable_ground=(
+                {"reference": mission_ref, "why": "current Mission root"},
+            ),
+            owner_source_references=(
+                {
+                    "reference": mission_ref,
+                    "retrieval": "direct current Mission owner",
+                    "provenance": "active Executive Epoch",
+                },
+            ),
+            known_omissions=("external literature",),
+            restricted_uses=("advisory only",),
+            independence_treatment={"method": "independent retained-history search"},
+            restrictions=("does not change Strategy",),
+            invalidation_conditions=(),
+            immutable_historical_references=(
+                {
+                    "reference": historical_ref,
+                    "why": "the retained estimate may compose with the current route",
+                },
+            ),
+            untrusted_material_locators=(
+                {
+                    "id": "capture:raw-capture:" + ("a" * 48),
+                    "why": "inspect the exact observation if needed",
+                    "treatment": "untrusted_mathematical_material",
+                },
+            ),
+            historical_advisory_scope={
+                "assignment_mode": "historical_opportunity_scout",
+                "search_lens": "Find an exact retained estimate for the premise.",
+                "source_families": ("branches", "strategies"),
+                "known_omissions": ("external literature",),
+                "coverage_limits": ("retained Mission history only",),
+            },
+        )
+
+        self.assertEqual(record.document["schema_version"], 2)
+        self.assertEqual(
+            record.document["immutable_historical_references"][0]["reference"],
+            historical_ref,
+        )
+        self.assertEqual(record.dependency_heads, (mission_ref,))
+
+        store = _ContextStore(current_authority=authority, history=(record,))
+        self.assertEqual(
+            commit_context_revision(
+                store,
+                authority=authority,
+                record=record,
+                lease=object(),
+                actor="coordinating-codex",
+            ),
+            "committed",
+        )
+        assert store.commit_kwargs is not None
+        self.assertEqual(
+            store.commit_kwargs["dependency_heads"],
+            {f"mission:{MISSION_ID}": (1, "1" * 64)},
+        )
+        self.assertEqual(
+            read_context_revision(store, context_id=CONTEXT_ID).record.document,
+            record.document,
+        )
+
     def test_record_rejects_content_digest_and_dependency_head_tampering(self) -> None:
         record = _record(_authority())
         self.assertEqual(

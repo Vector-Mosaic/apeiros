@@ -342,6 +342,818 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         return record.capture_id
 
+    def test_delegated_history_is_fixed_cut_scoped_and_cross_open_cursor_safe(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        capture_id = self._capture_pending_material(epoch_id)
+
+        candidate = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.history-source",
+                "proposal_kind": "lemma",
+                "exact_statement": "A retained candidate supplies the exact bridge term.",
+                "standing": {
+                    "status": "open",
+                    "basis": "The bridge remains to be tested.",
+                },
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(candidate["status"], "completed", candidate)
+        derived_candidate = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.history-derived",
+                "proposal_kind": "lemma",
+                "exact_statement": "A derived candidate applies the retained bridge term.",
+                "standing": {
+                    "status": "open",
+                    "basis": "The derived application remains to be tested.",
+                },
+                "genealogy": [
+                    {
+                        "relation": "derived_from",
+                        "candidate": {
+                            "id": "candidate:candidate.history-source"
+                        },
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(derived_candidate["status"], "completed", derived_candidate)
+        first_branch = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.history-lineage",
+                "question": "Does the retained route expose the bridge?",
+                "leverage_fingerprint": "history-lineage",
+                "target_hook": "Test the retained candidate bridge.",
+                "retained_residue": [
+                    {
+                        "residue": "the seeded lineage retains its original local term",
+                        "owner_refs": [
+                            {"id": "candidate:candidate.history-source"}
+                        ],
+                    }
+                ],
+                "owner_refs": [{"id": "candidate:candidate.history-source"}],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(first_branch["status"], "completed", first_branch)
+        self.assertEqual(first_branch["result"]["revision"], 1)
+        second_branch = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.history-lineage",
+                "question": "Does the retained route expose the bridge?",
+                "leverage_fingerprint": "history-lineage",
+                "target_hook": "Test the retained candidate bridge.",
+                "retained_residue": [
+                    {
+                        "residue": "the revised route retains a different local term",
+                        "owner_refs": [
+                            {"id": "candidate:candidate.history-source"}
+                        ],
+                    }
+                ],
+                "owner_refs": [{"id": "candidate:candidate.history-source"}],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(second_branch["status"], "completed", second_branch)
+        self.assertEqual(second_branch["result"]["revision"], 2)
+        unseeded_branch = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.history-overlooked",
+                "question": "Can an unselected retained route expose a bridge?",
+                "leverage_fingerprint": "history-overlooked",
+                "target_hook": "Search independently of executive-selected history.",
+                "retained_residue": [
+                    {
+                        "residue": "historical-first-route-phrase remains available",
+                        "owner_refs": [
+                            {"id": "candidate:candidate.history-source"}
+                        ],
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(unseeded_branch["status"], "completed", unseeded_branch)
+        self.assertEqual(unseeded_branch["result"]["revision"], 1)
+        current_unseeded_branch = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.history-overlooked",
+                "question": "Can an unselected retained route expose a bridge?",
+                "leverage_fingerprint": "history-overlooked",
+                "target_hook": "Search independently of executive-selected history.",
+                "retained_residue": [
+                    {
+                        "residue": "The current route retains a replacement term.",
+                        "owner_refs": [
+                            {"id": "candidate:candidate.history-source"}
+                        ],
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(
+            current_unseeded_branch["status"],
+            "completed",
+            current_unseeded_branch,
+        )
+        self.assertEqual(current_unseeded_branch["result"]["revision"], 2)
+
+        context_id = "context:context.history-advisory"
+        recorded = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": context_id,
+                "subject": "Retained-history opportunity search",
+                "question": "Can retained branch residue discharge the current bridge?",
+                "material": [
+                    {
+                        "id": "branch:branch.history-lineage",
+                        "why": "The current branch states the exact bottleneck.",
+                    }
+                ],
+                "known_omissions": ["current external normalization literature"],
+                "restricted_uses": ["Do not treat a retained analogy as a proof."],
+                "restrictions": ["Use the current exact domain and normalization."],
+                "dependencies": [
+                    {
+                        "id": "candidate:candidate.history-source",
+                        "change_that_matters": "The bridge statement is revised.",
+                        "dependent_judgment": "The historical search lens changes.",
+                    }
+                ],
+                "historical_advisory": {
+                    "assignment_mode": "historical_opportunity_scout",
+                    "search_lens": "Find an overlooked retained bridge for the current branch.",
+                    "source_families": [
+                        "branches",
+                        "candidates",
+                        "capture_artifacts",
+                    ],
+                    "historical_references": [
+                        {
+                            "id": "branch:branch.history-lineage",
+                            "revision": 1,
+                            "why": "The original route may retain complementary residue.",
+                        }
+                    ],
+                    "untrusted_material_locators": [
+                        {
+                            "id": f"capture-artifact:{capture_id}#0",
+                            "why": "The exact raw observation may be inspected if authorized.",
+                            "treatment": "untrusted_mathematical_material",
+                        }
+                    ],
+                    "known_omissions": ["external literature"],
+                    "coverage_limits": ["retained Mission material at the fixed cut"],
+                },
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(recorded["status"], "completed", recorded)
+
+        child_thread_id = "child-thread:history-scout"
+        binding = {
+            "project_id": "project.rh",
+            "mission_id": "mission.1",
+            "executive_epoch_id": epoch_id,
+            "root_thread_id": self.goal_thread_id,
+            "actual_child_thread_id": child_thread_id,
+            "actual_parent_thread_id": self.goal_thread_id,
+            "actual_depth": 1,
+        }
+        grant = self.interface.issue_historical_read_grant(
+            {
+                "child_thread_id": child_thread_id,
+                "assignment_mode": "historical_opportunity_scout",
+                "assignment": "Find an overlooked retained bridge for the current branch.",
+                "context": {"id": context_id, "revision": 1},
+                "source_families": [
+                    "branches",
+                    "candidates",
+                    "capture_artifacts",
+                ],
+                "raw_body_policy": "metadata_only",
+            },
+            binding=binding,
+        )
+        cut = int(grant["project_commit_cut"])
+
+        oriented = self.interface.execute_delegated_read(
+            self._request(ORIENT, {}),
+            grant=grant,
+            binding=binding,
+        )
+        self.assertEqual(oriented["status"], "completed", oriented)
+        orientation = oriented["result"]["orientation"]
+        self.assertEqual(orientation["context_id"], context_id)
+        self.assertEqual(
+            orientation["question"],
+            "Can retained branch residue discharge the current bridge?",
+        )
+        self.assertEqual(oriented["result"]["items"], [])
+        self.assertEqual(len(orientation["retrieval_routes"]), 4)
+        self.assertEqual(
+            orientation["context_purpose"],
+            "Retained-history opportunity search",
+        )
+        self.assertEqual(
+            orientation["indispensable_ground"],
+            [
+                {
+                    "id": "branch:branch.history-lineage",
+                    "revision": 2,
+                    "why": "The current branch states the exact bottleneck.",
+                }
+            ],
+        )
+        self.assertEqual(
+            orientation["known_omissions"],
+            ["current external normalization literature"],
+        )
+        self.assertEqual(
+            orientation["restricted_uses"],
+            ["Do not treat a retained analogy as a proof."],
+        )
+        self.assertEqual(
+            orientation["restrictions"],
+            ["Use the current exact domain and normalization."],
+        )
+        self.assertEqual(
+            orientation["invalidation_conditions"],
+            [
+                {
+                    "id": "candidate:candidate.history-source",
+                    "revision": 1,
+                    "condition": (
+                        "Change that matters: The bridge statement is revised. "
+                        "Dependent judgment: The historical search lens changes."
+                    ),
+                }
+            ],
+        )
+        frontier_ids = {item["id"] for item in orientation["current_frontier"]}
+        self.assertIn("view:opportunity-portfolio", frontier_ids)
+        self.assertIn("branch:branch.history-lineage@2", frontier_ids)
+        self.assertIn("branch:branch.history-overlooked@2", frontier_ids)
+        orientation_text = json.dumps(orientation, sort_keys=True)
+        self.assertNotIn("immutable_historical_references", orientation_text)
+        self.assertNotIn("branch:branch.history-lineage@1", orientation_text)
+        self.assertNotIn("branch:branch.history-overlooked@1", orientation_text)
+        self.assertNotIn("historical-first-route-phrase", orientation_text)
+        self.assertNotIn(f"capture-artifact:{capture_id}#0", orientation_text)
+
+        searched = self.interface.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_search",
+                    "purpose": "Find the unseeded first-route phrase.",
+                    "query": "historical-first-route-phrase",
+                    "fields": ["content"],
+                },
+            ),
+            grant=grant,
+            binding=binding,
+        )
+        self.assertEqual(
+            [item["id"] for item in searched["result"]["items"]],
+            ["branch:branch.history-overlooked@1"],
+        )
+        self.assertEqual(
+            searched["result"]["items"][0]["match_provenance"],
+            [{"field": "content", "query": "historical-first-route-phrase"}],
+        )
+
+        traversed = self.interface.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_traverse",
+                    "purpose": "Follow exact retained lineage and owner references.",
+                    "ids": ["branch:branch.history-lineage@2"],
+                    "relationship_kinds": [
+                        "revision_predecessor",
+                        "owner_reference",
+                    ],
+                },
+            ),
+            grant=grant,
+            binding=binding,
+        )
+        traversed_ids = {item["id"] for item in traversed["result"]["items"]}
+        self.assertEqual(
+            traversed_ids,
+            {
+                "branch:branch.history-lineage@1",
+                "candidate:candidate.history-source@1",
+            },
+        )
+        edge_kinds = {
+            edge["relationship_kind"]
+            for item in traversed["result"]["items"]
+            for edge in item["edge_provenance"]
+        }
+        self.assertEqual(edge_kinds, {"revision_predecessor", "owner_reference"})
+
+        candidate_lineage = self.interface.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_traverse",
+                    "purpose": "Follow the exact Candidate derived_from edge.",
+                    "ids": ["candidate:candidate.history-derived@1"],
+                    "relationship_kinds": ["candidate_genealogy"],
+                },
+            ),
+            grant=grant,
+            binding=binding,
+        )
+        self.assertEqual(
+            [item["id"] for item in candidate_lineage["result"]["items"]],
+            ["candidate:candidate.history-source@1"],
+        )
+        self.assertEqual(
+            candidate_lineage["result"]["items"][0]["edge_provenance"],
+            [
+                {
+                    "relationship_kind": "candidate_genealogy",
+                    "source_id": "candidate:candidate.history-derived@1",
+                    "target_id": "candidate:candidate.history-source@1",
+                    "source_path": "/genealogy/0/candidate_ref",
+                }
+            ],
+        )
+
+        inventory_request = self._request(
+            RETRIEVE,
+            {
+                "mode": "history_inventory",
+                "purpose": "Page retained history.",
+                "page_size": 1,
+            },
+        )
+        first_page = self.interface.execute_delegated_read(
+            inventory_request,
+            grant=grant,
+            binding=binding,
+        )
+        cursor = first_page["result"]["next_cursor"]
+        self.assertIsInstance(cursor, str)
+        reopened = MissionInterface.open(
+            self.interface.workspace_root,
+            expected_project_id="project.rh",
+            expected_mission_id="mission.1",
+        )
+        second_page_request = self._request(
+            RETRIEVE,
+            {
+                "mode": "history_inventory",
+                "purpose": "Page retained history after a fresh open.",
+                "page_size": 1,
+                "cursor": cursor,
+            },
+        )
+        second_page = reopened.execute_delegated_read(
+            second_page_request,
+            grant=grant,
+            binding=binding,
+        )
+        self.assertNotEqual(
+            first_page["result"]["items"][0]["id"],
+            second_page["result"]["items"][0]["id"],
+        )
+        with self.assertRaisesRegex(MissionInterfaceError, "binding mismatch"):
+            reopened.execute_delegated_read(
+                self._request(
+                    RETRIEVE,
+                    {
+                        "mode": "history_inventory",
+                        "purpose": "Change the normalized query.",
+                        "page_size": 2,
+                        "cursor": cursor,
+                    },
+                ),
+                grant=grant,
+                binding=binding,
+            )
+
+        before_denials = int(self.store.read_metadata()["current_project_commit"])
+        with self.assertRaisesRegex(MissionInterfaceError, "metadata only"):
+            reopened.execute_delegated_read(
+                self._request(
+                    RETRIEVE,
+                    {
+                        "mode": "history_read",
+                        "purpose": "Attempt a denied raw-body read.",
+                        "ids": [f"capture-artifact:{capture_id}#0"],
+                        "include_raw_bodies": True,
+                    },
+                ),
+                grant=grant,
+                binding=binding,
+            )
+        with self.assertRaises(MissionInterfaceError):
+            reopened.execute_delegated_read(
+                self._request(RECORD_BRANCH, {}),
+                grant=grant,
+                binding=binding,
+            )
+        self.assertEqual(
+            int(self.store.read_metadata()["current_project_commit"]), before_denials
+        )
+        raw_grant = self.interface.issue_historical_read_grant(
+            {
+                "child_thread_id": child_thread_id,
+                "assignment_mode": "historical_opportunity_scout",
+                "assignment": "Find an overlooked retained bridge for the current branch.",
+                "context": {"id": context_id, "revision": 1},
+                "source_families": [
+                    "branches",
+                    "candidates",
+                    "capture_artifacts",
+                ],
+                "raw_body_policy": "allow_untrusted_material",
+            },
+            binding=binding,
+        )
+        raw_read = reopened.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_read",
+                    "purpose": "Read the explicitly authorized raw observation.",
+                    "ids": [f"capture-artifact:{capture_id}#0"],
+                    "include_raw_bodies": True,
+                },
+            ),
+            grant=raw_grant,
+            binding=binding,
+        )
+        raw_item = raw_read["result"]["items"][0]
+        self.assertEqual(raw_item["trust_class"], "untrusted_mathematical_material")
+        self.assertEqual(raw_item["kind"], "capture-artifact")
+        self.assertEqual(raw_item["title"], "pending-output.txt")
+        self.assertEqual(
+            json.loads(raw_item["readable_content"])["content"],
+            "Pending factual output before checkpoint.",
+        )
+
+        postcut = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.postcut-only",
+                "question": "Does postcut-only-needle exist?",
+                "leverage_fingerprint": "postcut-only-fingerprint",
+                "target_hook": "This branch must remain invisible to the old grant.",
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(postcut["status"], "completed", postcut)
+        self.assertGreater(
+            int(self.store.read_metadata()["current_project_commit"]), cut
+        )
+        invisible = reopened.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_search",
+                    "purpose": "Check fixed-cut invisibility.",
+                    "query": "postcut-only-needle",
+                    "fields": ["content"],
+                },
+            ),
+            grant=grant,
+            binding=binding,
+        )
+        self.assertEqual(invisible["result"]["items"], [])
+
+    def test_lifecycle_historian_reconstructs_exact_strategy_decision_lineage(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        generic_owner = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.lifecycle-owner",
+                "proposal_kind": "lemma",
+                "exact_statement": "The generic decision input remains exact.",
+                "standing": {"status": "open", "basis": "Retained for comparison."},
+            },
+            executive_epoch_id=epoch_id,
+        )
+        hook_owner = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.lifecycle-revival",
+                "proposal_kind": "lemma",
+                "exact_statement": "A revival premise may reopen the prior route.",
+                "standing": {"status": "open", "basis": "Retained as a hook."},
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(generic_owner["status"], "completed", generic_owner)
+        self.assertEqual(hook_owner["status"], "completed", hook_owner)
+        first = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "historian-first-decision retained the original route."
+                ),
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider if the original route loses its premise."}
+                ],
+                "revival_conditions": [
+                    {
+                        "condition": "Revive if the retained premise becomes usable.",
+                        "owner_refs": [
+                            {"id": "candidate:candidate.lifecycle-revival"}
+                        ],
+                    }
+                ],
+                "owner_refs": [{"id": "candidate:candidate.lifecycle-owner"}],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(first["status"], "completed", first)
+        second = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "historian-second-decision redirects attention after a new lemma."
+                ),
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider if the new lemma fails at exact scope."}
+                ],
+                "revival_conditions": [
+                    {
+                        "condition": "Revive if the retained premise becomes usable.",
+                        "owner_refs": [
+                            {"id": "candidate:candidate.lifecycle-revival"}
+                        ],
+                    }
+                ],
+                "owner_refs": [{"id": "candidate:candidate.lifecycle-owner"}],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(second["status"], "completed", second)
+        strategy_id = str(second["result"]["record_id"])
+        first_revision = int(first["result"]["revision"])
+        second_revision = int(second["result"]["revision"])
+        self.assertEqual(second_revision, first_revision + 1)
+
+        context_id = "context:context.lifecycle-history"
+        context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": context_id,
+                "subject": "A pending Strategy decision with retained lineage.",
+                "question": "Did the new lemma justify redirecting Strategy attention?",
+                "material": [
+                    {
+                        "id": strategy_id,
+                        "why": "The current Strategy owns the pending decision.",
+                    }
+                ],
+                "historical_advisory": {
+                    "assignment_mode": "lifecycle_historian",
+                    "search_lens": "Reconstruct the exact Strategy decision change.",
+                    "source_families": ["candidates", "strategies"],
+                    "historical_references": [
+                        {
+                            "id": strategy_id,
+                            "revision": first_revision,
+                            "why": "This is the exact prior decision revision.",
+                        }
+                    ],
+                    "untrusted_material_locators": [],
+                    "known_omissions": ["external literature and unretained deliberation"],
+                    "coverage_limits": [
+                        "Strategy revisions retained by this Mission at the fixed cut"
+                    ],
+                },
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(context["status"], "completed", context)
+
+        child_thread_id = "child-thread:lifecycle-historian"
+        binding = {
+            "project_id": "project.rh",
+            "mission_id": "mission.1",
+            "executive_epoch_id": epoch_id,
+            "root_thread_id": self.goal_thread_id,
+            "actual_child_thread_id": child_thread_id,
+            "actual_parent_thread_id": self.goal_thread_id,
+            "actual_depth": 1,
+        }
+        assignment = "Reconstruct the exact Strategy decision change."
+        grant = self.interface.issue_historical_read_grant(
+            {
+                "child_thread_id": child_thread_id,
+                "assignment_mode": "lifecycle_historian",
+                "assignment": assignment,
+                "context": {"id": context_id, "revision": 1},
+                "source_families": ["candidates", "strategies"],
+                "raw_body_policy": "metadata_only",
+            },
+            binding=binding,
+        )
+        expected_cut = int(self.store.read_metadata()["current_project_commit"])
+        self.assertEqual(grant["project_commit_cut"], expected_cut)
+
+        oriented = self.interface.execute_delegated_read(
+            self._request(ORIENT, {}),
+            grant=grant,
+            binding=binding,
+        )["result"]
+        self.assertEqual(oriented["project_commit_cut"], expected_cut)
+        self.assertEqual(
+            oriented["source_families"],
+            ["candidates", "strategies"],
+        )
+        self.assertEqual(
+            oriented["coverage"]["omissions"],
+            ["external literature and unretained deliberation"],
+        )
+        self.assertEqual(
+            oriented["coverage"]["limits"],
+            ["Strategy revisions retained by this Mission at the fixed cut"],
+        )
+        self.assertEqual(
+            oriented["orientation"]["assignment_mode"],
+            "lifecycle_historian",
+        )
+        self.assertEqual(oriented["orientation"]["assignment"], assignment)
+
+        searched = self.interface.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_search",
+                    "purpose": "Find the exact prior decision wording.",
+                    "query": "historian-first-decision",
+                    "fields": ["content"],
+                    "source_families": ["strategies"],
+                    "page_size": 1,
+                },
+            ),
+            grant=grant,
+            binding=binding,
+        )["result"]
+        self.assertEqual(searched["project_commit_cut"], expected_cut)
+        self.assertEqual(searched["source_families"], ["strategies"])
+        self.assertEqual(
+            searched["items"][0]["match_provenance"],
+            [{"field": "content", "query": "historian-first-decision"}],
+        )
+        self.assertEqual(
+            searched["items"][0]["id"],
+            f"{strategy_id}@{first_revision}",
+        )
+
+        first_page = self.interface.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_inventory",
+                    "purpose": "Page the retained Strategy decision lineage.",
+                    "source_families": ["strategies"],
+                    "page_size": 1,
+                },
+            ),
+            grant=grant,
+            binding=binding,
+        )["result"]
+        self.assertIsInstance(first_page["next_cursor"], str)
+        second_page = self.interface.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_inventory",
+                    "purpose": "Continue the retained Strategy lineage page.",
+                    "source_families": ["strategies"],
+                    "page_size": 1,
+                    "cursor": first_page["next_cursor"],
+                },
+            ),
+            grant=grant,
+            binding=binding,
+        )["result"]
+        self.assertNotEqual(
+            first_page["items"][0]["id"],
+            second_page["items"][0]["id"],
+        )
+        self.assertEqual(second_page["project_commit_cut"], expected_cut)
+
+        exact = self.interface.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_read",
+                    "purpose": "Read both exact Strategy decision revisions.",
+                    "ids": [
+                        f"{strategy_id}@{first_revision}",
+                        f"{strategy_id}@{second_revision}",
+                    ],
+                    "include_raw_bodies": False,
+                },
+            ),
+            grant=grant,
+            binding=binding,
+        )["result"]
+        exact_content = {
+            item["id"]: json.loads(item["readable_content"])[
+                "integrated_comparison"
+            ]
+            for item in exact["items"]
+        }
+        self.assertIn(
+            "historian-first-decision",
+            exact_content[f"{strategy_id}@{first_revision}"],
+        )
+        self.assertIn(
+            "historian-second-decision",
+            exact_content[f"{strategy_id}@{second_revision}"],
+        )
+
+        lineage = self.interface.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_traverse",
+                    "purpose": "Follow the exact prior Strategy decision revision.",
+                    "ids": [f"{strategy_id}@{second_revision}"],
+                    "relationship_kinds": ["revision_predecessor"],
+                },
+            ),
+            grant=grant,
+            binding=binding,
+        )["result"]
+        self.assertEqual(
+            [item["id"] for item in lineage["items"]],
+            [f"{strategy_id}@{first_revision}"],
+        )
+        self.assertEqual(
+            lineage["items"][0]["edge_provenance"][0]["source_path"],
+            "/revision/predecessor",
+        )
+        classified_refs = self.interface.execute_delegated_read(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "history_traverse",
+                    "purpose": "Distinguish generic Strategy refs from lifecycle hooks.",
+                    "ids": [f"{strategy_id}@{second_revision}"],
+                    "relationship_kinds": ["owner_reference", "strategy_hook"],
+                },
+            ),
+            grant=grant,
+            binding=binding,
+        )["result"]
+        classified = {
+            item["id"]: item["edge_provenance"] for item in classified_refs["items"]
+        }
+        self.assertEqual(
+            classified["candidate:candidate.lifecycle-owner@1"],
+            [
+                {
+                    "relationship_kind": "owner_reference",
+                    "source_id": f"{strategy_id}@{second_revision}",
+                    "target_id": "candidate:candidate.lifecycle-owner@1",
+                    "source_path": "/owner_refs/0",
+                }
+            ],
+        )
+        self.assertEqual(
+            classified["candidate:candidate.lifecycle-revival@1"],
+            [
+                {
+                    "relationship_kind": "strategy_hook",
+                    "source_id": f"{strategy_id}@{second_revision}",
+                    "target_id": "candidate:candidate.lifecycle-revival@1",
+                    "source_path": "/revival_conditions/0/owner_refs/0",
+                }
+            ],
+        )
+
     def _assert_compact_recovery_projection(
         self, reconstruction: dict[str, object]
     ) -> None:

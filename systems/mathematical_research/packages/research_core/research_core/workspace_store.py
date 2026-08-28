@@ -6,6 +6,7 @@ this module intentionally exposes no public raw-SQL mutation hook.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import os
@@ -90,6 +91,8 @@ from .workspace_schema import (
     schema_object_digest,
     verify_schema,
 )
+
+
 
 if TYPE_CHECKING:
     from .workspace_recovery import TakeoverPermit
@@ -9594,6 +9597,111 @@ def _direct_recovery_facts_from_connection(
                 }
             )
 
+    retained_history: list[Mapping[str, Any]] = []
+    typed_family = {
+        IdentityKind.BRANCH: "branches",
+        IdentityKind.CANDIDATE: "candidates",
+        IdentityKind.STRATEGY: "strategies",
+        IdentityKind.CONTEXT: "contexts",
+    }
+    for (kind, identity), history in typed_history.items():
+        family = typed_family.get(kind)
+        if family is None:
+            continue
+        for item in history:
+            revision = int(item["revision"])
+            retained_history.append(
+                {
+                    "source_family": family,
+                    "identity": identity,
+                    "revision": revision,
+                    "project_commit": int(item["project_commit"]),
+                    "payload_digest": typed_revision_digests[(kind, identity, revision)],
+                }
+            )
+    for kind, identity, revision in sorted(
+        inert_retained_revisions,
+        key=lambda item: (item[0].value, item[1], item[2]),
+    ):
+        family = typed_family.get(kind)
+        if family is None:
+            raise WorkspaceIntegrityError(
+                "direct recovery inert retained revision has no historical family"
+            )
+        retained_history.append(
+            {
+                "source_family": family,
+                "identity": identity,
+                "revision": revision,
+                # The authenticated cutover source proves this revision existed
+                # before journaled project commits. It remains inert history and
+                # is never reintroduced into head_history or current authority.
+                "project_commit": 0,
+                "payload_digest": typed_revision_digests[(kind, identity, revision)],
+            }
+        )
+    for evidence_id, history in evidence_history.items():
+        for item in history:
+            revision = int(item["revision"])
+            retained_history.append(
+                {
+                    "source_family": "evidence",
+                    "identity": evidence_id,
+                    "revision": revision,
+                    "project_commit": int(item["project_commit"]),
+                    "payload_digest": evidence_digests[(evidence_id, revision)],
+                }
+            )
+    for capture in raw_capture_origins:
+        retained_history.append(
+            {
+                "source_family": "captures",
+                "identity": str(capture["capture_id"]),
+                "revision": None,
+                "project_commit": int(capture["project_commit"]),
+                "payload_digest": None,
+            }
+        )
+    auxiliary_history_families = {
+        AuxiliaryTable.RAW_CAPTURE_ARTIFACT: (
+            "capture_artifacts",
+            ("capture_id", "ordinal"),
+        ),
+        AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION: (
+            "capture_annotations",
+            ("annotation_id", "revision"),
+        ),
+    }
+    for (table, primary_key_items), origins in auxiliary_origins.items():
+        family_spec = auxiliary_history_families.get(table)
+        if family_spec is None:
+            continue
+        if len(origins) != 1:
+            raise WorkspaceIntegrityError(
+                "direct recovery retained history has ambiguous journal origins"
+            )
+        family, required_keys = family_spec
+        primary_key = dict(primary_key_items)
+        if set(primary_key) != set(required_keys):
+            raise WorkspaceIntegrityError(
+                "direct recovery retained history primary key has drifted"
+            )
+        if table is AuxiliaryTable.RAW_CAPTURE_ARTIFACT:
+            identity = f"{primary_key['capture_id']}#{int(primary_key['ordinal'])}"
+            revision = None
+        else:
+            identity = str(primary_key["annotation_id"])
+            revision = int(primary_key["revision"])
+        retained_history.append(
+            {
+                "source_family": family,
+                "identity": identity,
+                "revision": revision,
+                "project_commit": int(origins[0]),
+                "payload_digest": None,
+            }
+        )
+
     return deep_freeze(
         {
             "observed_project_commit": observed_commit,
@@ -9602,6 +9710,16 @@ def _direct_recovery_facts_from_connection(
                 sorted(
                     head_history,
                     key=lambda item: (str(item["kind"]), str(item["identity"])),
+                )
+            ),
+            "retained_history": tuple(
+                sorted(
+                    retained_history,
+                    key=lambda item: (
+                        str(item["source_family"]),
+                        str(item["identity"]),
+                        -1 if item["revision"] is None else int(item["revision"]),
+                    ),
                 )
             ),
             "raw_capture_origins": tuple(raw_capture_origins),
@@ -10567,6 +10685,97 @@ class WorkspaceStore:
                 project_id=self.project_id,
                 cut_project_commit=cut_project_commit,
             )
+
+    def read_retained_history_index(
+        self,
+        *,
+        cut_project_commit: int,
+    ) -> Mapping[str, Any]:
+        """Return the journal-derived retained records eligible at one fixed cut."""
+
+        facts = self.read_direct_recovery_facts(
+            cut_project_commit=cut_project_commit,
+        )
+        return deep_freeze(
+            {
+                "observed_project_commit": int(facts["observed_project_commit"]),
+                "project_commit_cut": cut_project_commit,
+                "records": tuple(
+                    item
+                    for item in facts["retained_history"]
+                    if int(item["project_commit"]) <= cut_project_commit
+                ),
+            }
+        )
+
+    @staticmethod
+    def issue_historical_read_cursor(
+        *,
+        grant_id: str,
+        scope: Mapping[str, Any],
+        position: int,
+    ) -> str:
+        """Seal a cross-process continuation with its Host-only grant identity."""
+
+        grant_id = _require_text(grant_id, "historical read grant_id")
+        if isinstance(position, bool) or not isinstance(position, int) or position < 0:
+            raise ValueError("historical read cursor position must be non-negative")
+        scope_digest = hashlib.sha256(canonical_json_bytes(scope)).hexdigest()
+        payload = canonical_json_bytes(
+            {
+                "schema_version": "mathematical_research.historical_read_cursor.v1",
+                "scope_sha256": scope_digest,
+                "position": position,
+            }
+        )
+        key = hashlib.sha256(
+            f"mathematical-research:historical-read-cursor:{grant_id}".encode("utf-8")
+        ).digest()
+        tag = hmac.new(key, payload, hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(payload + tag).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def read_historical_read_cursor(
+        cursor: str,
+        *,
+        grant_id: str,
+        scope: Mapping[str, Any],
+    ) -> int:
+        """Verify a continuation against the exact caller/grant/query/cut scope."""
+
+        cursor = _require_text(cursor, "historical read cursor")
+        grant_id = _require_text(grant_id, "historical read grant_id")
+        try:
+            padded = cursor + ("=" * (-len(cursor) % 4))
+            sealed = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except (UnicodeEncodeError, ValueError) as exc:
+            raise ValueError("historical read cursor is malformed") from exc
+        if len(sealed) <= hashlib.sha256().digest_size:
+            raise ValueError("historical read cursor is malformed")
+        payload = sealed[: -hashlib.sha256().digest_size]
+        supplied_tag = sealed[-hashlib.sha256().digest_size :]
+        key = hashlib.sha256(
+            f"mathematical-research:historical-read-cursor:{grant_id}".encode("utf-8")
+        ).digest()
+        expected_tag = hmac.new(key, payload, hashlib.sha256).digest()
+        if not hmac.compare_digest(supplied_tag, expected_tag):
+            raise ValueError("historical read cursor binding mismatch")
+        try:
+            document = loads_strict_json_object(payload)
+        except (TypeError, UnicodeError, ValueError) as exc:
+            raise ValueError("historical read cursor is malformed") from exc
+        if set(document) != {"schema_version", "scope_sha256", "position"} or (
+            document["schema_version"]
+            != "mathematical_research.historical_read_cursor.v1"
+        ):
+            raise ValueError("historical read cursor has the wrong closed shape")
+        expected_scope_digest = hashlib.sha256(canonical_json_bytes(scope)).hexdigest()
+        if document["scope_sha256"] != expected_scope_digest:
+            raise ValueError("historical read cursor binding mismatch")
+        position = document["position"]
+        if isinstance(position, bool) or not isinstance(position, int) or position < 0:
+            raise ValueError("historical read cursor position is invalid")
+        return position
 
     @staticmethod
     def _reject_retired_observer_workspace(

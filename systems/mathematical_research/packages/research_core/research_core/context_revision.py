@@ -18,6 +18,22 @@ from .research_model import deep_freeze, deep_thaw
 
 
 CONTEXT_REVISION_SCHEMA_VERSION = 1
+CONTEXT_REVISION_SCHEMA_VERSION_V2 = 2
+
+HISTORICAL_ADVISORY_ASSIGNMENT_MODES = (
+    "historical_opportunity_scout",
+    "lifecycle_historian",
+)
+HISTORICAL_ADVISORY_SOURCE_FAMILIES = (
+    "branches",
+    "candidates",
+    "strategies",
+    "contexts",
+    "evidence",
+    "capture_annotations",
+    "captures",
+    "capture_artifacts",
+)
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _REFERENCE_KEYS = {"kind", "identity", "revision", "payload_sha256"}
@@ -37,9 +53,23 @@ _CONTEXT_REVISION_KEYS = {
     "restrictions",
     "invalidation_conditions",
 }
+_CONTEXT_REVISION_V2_KEYS = _CONTEXT_REVISION_KEYS | {
+    "immutable_historical_references",
+    "untrusted_material_locators",
+    "historical_advisory_scope",
+}
 _CONTEXT_GROUND_KEYS = {"reference", "why"}
 _CONTEXT_SOURCE_KEYS = {"reference", "retrieval", "provenance"}
 _CONTEXT_INVALIDATION_KEYS = {"reference", "condition"}
+_CONTEXT_HISTORICAL_REFERENCE_KEYS = {"reference", "why"}
+_CONTEXT_UNTRUSTED_LOCATOR_KEYS = {"id", "why", "treatment"}
+_CONTEXT_HISTORICAL_SCOPE_KEYS = {
+    "assignment_mode",
+    "search_lens",
+    "source_families",
+    "known_omissions",
+    "coverage_limits",
+}
 
 
 def _sha256(value: Any) -> str:
@@ -120,10 +150,20 @@ def context_reference_key(
 
 
 def _validate_first_class_context_document(document: Mapping[str, Any]) -> None:
-    if not isinstance(document, Mapping) or set(document) != _CONTEXT_REVISION_KEYS:
+    if not isinstance(document, Mapping):
         raise ValueError("first-class Context has the wrong closed shape")
-    if document["schema_version"] != CONTEXT_REVISION_SCHEMA_VERSION:
+    schema_version = document.get("schema_version")
+    expected_keys = (
+        _CONTEXT_REVISION_KEYS
+        if schema_version == CONTEXT_REVISION_SCHEMA_VERSION
+        else _CONTEXT_REVISION_V2_KEYS
+        if schema_version == CONTEXT_REVISION_SCHEMA_VERSION_V2
+        else None
+    )
+    if expected_keys is None:
         raise ValueError("first-class Context schema version is unsupported")
+    if set(document) != expected_keys:
+        raise ValueError("first-class Context has the wrong closed shape")
     if document["kind"] != "first_class_context":
         raise ValueError("first-class Context kind is invalid")
     for key in ("project_id", "mission_id", "context_id", "purpose", "question"):
@@ -203,6 +243,76 @@ def _validate_first_class_context_document(document: Mapping[str, Any]) -> None:
         _require_text(
             item["condition"],
             f"invalidation_conditions[{index}].condition",
+        )
+
+    if schema_version == CONTEXT_REVISION_SCHEMA_VERSION_V2:
+        historical = _require_mapping_sequence(
+            document["immutable_historical_references"],
+            "immutable_historical_references",
+        )
+        historical_keys: set[tuple[str, str, int, str]] = set()
+        for index, item in enumerate(historical):
+            if set(item) != _CONTEXT_HISTORICAL_REFERENCE_KEYS:
+                raise ValueError(
+                    f"immutable_historical_references[{index}] has the wrong closed shape"
+                )
+            reference_key = context_reference_key(item["reference"])
+            if reference_key in historical_keys:
+                raise ValueError(
+                    "immutable_historical_references must not repeat a reference"
+                )
+            historical_keys.add(reference_key)
+            _require_text(
+                item["why"],
+                f"immutable_historical_references[{index}].why",
+            )
+
+        locators = _require_mapping_sequence(
+            document["untrusted_material_locators"],
+            "untrusted_material_locators",
+        )
+        locator_ids: set[str] = set()
+        for index, item in enumerate(locators):
+            if set(item) != _CONTEXT_UNTRUSTED_LOCATOR_KEYS:
+                raise ValueError(
+                    f"untrusted_material_locators[{index}] has the wrong closed shape"
+                )
+            locator_id = _require_text(
+                item["id"], f"untrusted_material_locators[{index}].id"
+            )
+            if locator_id in locator_ids:
+                raise ValueError("untrusted_material_locators must not repeat an id")
+            locator_ids.add(locator_id)
+            _require_text(
+                item["why"], f"untrusted_material_locators[{index}].why"
+            )
+            if item["treatment"] != "untrusted_mathematical_material":
+                raise ValueError(
+                    "untrusted material locator treatment must be "
+                    "untrusted_mathematical_material"
+                )
+
+        scope = document["historical_advisory_scope"]
+        if not isinstance(scope, Mapping) or set(scope) != _CONTEXT_HISTORICAL_SCOPE_KEYS:
+            raise ValueError("historical_advisory_scope has the wrong closed shape")
+        if scope["assignment_mode"] not in HISTORICAL_ADVISORY_ASSIGNMENT_MODES:
+            raise ValueError("historical_advisory_scope assignment_mode is unsupported")
+        _require_text(scope["search_lens"], "historical_advisory_scope.search_lens")
+        families = _require_text_sequence(
+            scope["source_families"],
+            "historical_advisory_scope.source_families",
+        )
+        if not families:
+            raise ValueError("historical_advisory_scope.source_families must not be empty")
+        if any(item not in HISTORICAL_ADVISORY_SOURCE_FAMILIES for item in families):
+            raise ValueError("historical_advisory_scope source family is unsupported")
+        _require_text_sequence(
+            scope["known_omissions"],
+            "historical_advisory_scope.known_omissions",
+        )
+        _require_text_sequence(
+            scope["coverage_limits"],
+            "historical_advisory_scope.coverage_limits",
         )
 
 
@@ -372,6 +482,109 @@ def issue_context_revision(
             invalidation_conditions,
             "invalidation_conditions",
         ),
+    }
+    return _record_from_document(document)
+
+
+def issue_context_revision_v2(
+    *,
+    authority: DirectExecutiveEpochAuthority,
+    context_id: str,
+    purpose: str,
+    question: str,
+    indispensable_ground: Sequence[Mapping[str, Any]],
+    owner_source_references: Sequence[Mapping[str, Any]],
+    known_omissions: Sequence[str],
+    restricted_uses: Sequence[str],
+    independence_treatment: Mapping[str, Any],
+    restrictions: Sequence[str],
+    invalidation_conditions: Sequence[Mapping[str, Any]],
+    immutable_historical_references: Sequence[Mapping[str, Any]],
+    untrusted_material_locators: Sequence[Mapping[str, Any]],
+    historical_advisory_scope: Mapping[str, Any],
+) -> ContextRevisionRecord:
+    """Issue one v2 Context with advisory-history scope and immutable references."""
+
+    authority = _require_direct_authority(
+        authority,
+        action="first-class Context",
+    )
+
+    def ordered_mapping_sequence(
+        values: Sequence[Mapping[str, Any]],
+        label: str,
+    ) -> list[Mapping[str, Any]]:
+        items = _require_mapping_sequence(values, label)
+        return [deep_thaw(item) for item in sorted(items, key=canonical_json_bytes)]
+
+    def ordered_text_sequence(values: Sequence[str], label: str) -> list[str]:
+        if isinstance(values, (str, bytes, bytearray)):
+            raise ValueError(f"{label} must be an array")
+        result = tuple(_require_text(item, label) for item in values)
+        if len(result) != len(set(result)):
+            raise ValueError(f"{label} must not contain duplicates")
+        return sorted(result)
+
+    scope = _require_object(historical_advisory_scope, "historical_advisory_scope")
+    if set(scope) != _CONTEXT_HISTORICAL_SCOPE_KEYS:
+        raise ValueError("historical_advisory_scope has the wrong closed shape")
+    normalized_scope = {
+        "assignment_mode": scope["assignment_mode"],
+        "search_lens": scope["search_lens"],
+        "source_families": ordered_text_sequence(
+            scope["source_families"],
+            "historical_advisory_scope.source_families",
+        ),
+        "known_omissions": ordered_text_sequence(
+            scope["known_omissions"],
+            "historical_advisory_scope.known_omissions",
+        ),
+        "coverage_limits": ordered_text_sequence(
+            scope["coverage_limits"],
+            "historical_advisory_scope.coverage_limits",
+        ),
+    }
+    document = {
+        "schema_version": CONTEXT_REVISION_SCHEMA_VERSION_V2,
+        "kind": "first_class_context",
+        "project_id": authority.project_id,
+        "mission_id": authority.mission_id,
+        "context_id": _require_text(context_id, "context_id"),
+        "purpose": _require_text(purpose, "purpose"),
+        "question": _require_text(question, "question"),
+        "indispensable_ground": ordered_mapping_sequence(
+            indispensable_ground,
+            "indispensable_ground",
+        ),
+        "owner_source_references": ordered_mapping_sequence(
+            owner_source_references,
+            "owner_source_references",
+        ),
+        "known_omissions": ordered_text_sequence(
+            known_omissions,
+            "known_omissions",
+        ),
+        "restricted_uses": ordered_text_sequence(
+            restricted_uses,
+            "restricted_uses",
+        ),
+        "independence_treatment": deep_thaw(
+            _require_object(independence_treatment, "independence_treatment")
+        ),
+        "restrictions": ordered_text_sequence(restrictions, "restrictions"),
+        "invalidation_conditions": ordered_mapping_sequence(
+            invalidation_conditions,
+            "invalidation_conditions",
+        ),
+        "immutable_historical_references": ordered_mapping_sequence(
+            immutable_historical_references,
+            "immutable_historical_references",
+        ),
+        "untrusted_material_locators": ordered_mapping_sequence(
+            untrusted_material_locators,
+            "untrusted_material_locators",
+        ),
+        "historical_advisory_scope": normalized_scope,
     }
     return _record_from_document(document)
 

@@ -136,11 +136,7 @@ current Goal binding. Host lifecycle, raw-capture, reconstruction, failure,
 and formal-execution actions are operational plumbing and are not additional
 semantic operations.
 
-Current descendants receive no Mission projection. The accepted
-[delegated historical-read target](../../adr/20260828_mathematical_research_historical_advisory_access.md)
-is not part of the current contract: current `retrieve.search` remains a
-current-panorama substring search, and historical exact reads require already
-known handles. The semantic operation ID set remains exactly nine.
+[Private operational or separate-project material omitted.]
 
 ## Context contract
 

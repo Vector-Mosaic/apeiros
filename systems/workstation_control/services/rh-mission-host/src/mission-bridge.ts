@@ -10,6 +10,8 @@ const TOOL_RESULT_SCHEMA_VERSION = 'tool_result.v1'
 const TOOL_ID = 'tool.mathematical_research.rh_mission'
 const BRIDGE_DIAGNOSTIC_TAIL_CHARACTERS = 32 * 1024
 const MISSION_BRIDGE_PATH = '/usr/bin:/bin'
+const MISSION_BRIDGE_RUNTIME_FILE =
+  /^mission-bridge-(?:request|response)\.[1-9]\d*\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/
 
 export type JsonObject = Record<string, unknown>
 
@@ -62,6 +64,8 @@ export type BridgeCommandRunner = (
   options: BridgeCommandOptions,
 ) => Promise<BridgeCommandResult>
 
+type BridgeRequestWriter = (filePath: string, encoded: string) => Promise<void>
+
 export interface ExecutiveEpochBinding {
   rootThreadId: string
   executiveEpochId: string
@@ -86,6 +90,19 @@ export interface DirectFailedExecutiveEpochInput {
 export interface SemanticOperationBinding {
   rootThreadId: string
   executiveEpochId: string
+}
+
+export interface HistoricalReadGrantBinding extends ExecutiveEpochBinding {
+  childThreadId: string
+  parentThreadId: string
+  depth: number
+}
+
+export interface DelegatedReadBinding extends ExecutiveEpochBinding {
+  callerThreadId: string
+  parentThreadId: string
+  depth: number
+  turnId: string
 }
 
 export interface FormalAttemptRequest {
@@ -133,6 +150,17 @@ export interface MissionOwnerBridge {
   executeSemanticOperation(
     request: unknown,
     binding: SemanticOperationBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  issueHistoricalReadGrant(
+    request: unknown,
+    binding: HistoricalReadGrantBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  executeDelegatedRead(
+    request: unknown,
+    grant: JsonObject,
+    binding: DelegatedReadBinding,
     signal?: AbortSignal,
   ): Promise<JsonObject>
   executeFormalAttempt(
@@ -209,6 +237,10 @@ const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
     })
   })
 
+const defaultRequestWriter: BridgeRequestWriter = async (filePath, encoded) => {
+  await fs.promises.writeFile(filePath, encoded, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+}
+
 function processDiagnostic(
   result: BridgeCommandResult,
   responseError: string | null = null,
@@ -261,13 +293,18 @@ function assertClosedToolResult(
 
 export class PythonMissionBridge implements MissionOwnerBridge {
   private readonly config: MissionBridgeConfig
+  private staleFileReconciliation: Promise<void> | null = null
   private readonly activeInvocations = new Set<Readonly<{
     cancelController: AbortController
     forceController: AbortController
     pending: Promise<unknown>
   }>>()
 
-  constructor(config: MissionBridgeConfig | MissionHostConfig, private readonly run: BridgeCommandRunner = defaultCommandRunner) {
+  constructor(
+    config: MissionBridgeConfig | MissionHostConfig,
+    private readonly run: BridgeCommandRunner = defaultCommandRunner,
+    private readonly writeRequest: BridgeRequestWriter = defaultRequestWriter,
+  ) {
     this.config = {
       repoRoot: config.repoRoot,
       releaseSha: config.releaseSha,
@@ -296,6 +333,45 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       }
     }
     await Promise.allSettled(active.map(({ pending }) => pending))
+  }
+
+  private reconcileStaleBridgeFiles(): Promise<void> {
+    if (this.staleFileReconciliation === null) {
+      this.staleFileReconciliation = this.reconcileStaleBridgeFilesOnce()
+    }
+    return this.staleFileReconciliation
+  }
+
+  private async reconcileStaleBridgeFilesOnce(): Promise<void> {
+    for (const entry of await fs.promises.readdir(this.config.runtimeDir, { withFileTypes: true })) {
+      if (
+        !entry.isFile() ||
+        entry.isSymbolicLink() ||
+        !MISSION_BRIDGE_RUNTIME_FILE.test(entry.name)
+      ) {
+        continue
+      }
+      const filePath = path.join(this.config.runtimeDir, entry.name)
+      let stat: fs.Stats
+      try {
+        stat = await fs.promises.lstat(filePath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          continue
+        }
+        throw error
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        continue
+      }
+      try {
+        await fs.promises.unlink(filePath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          throw error
+        }
+      }
+    }
   }
 
   private invoke(action: string, payload: JsonObject, callerSignal?: AbortSignal): Promise<JsonObject> {
@@ -349,14 +425,15 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     }
     const encoded = `${JSON.stringify(request)}\n`
     await fs.promises.mkdir(this.config.runtimeDir, { recursive: true, mode: 0o700 })
+    await this.reconcileStaleBridgeFiles()
     const invocationId = `${process.pid}.${randomUUID()}`
     const requestPath = path.join(
       this.config.runtimeDir,
       `mission-bridge-request.${invocationId}.json`,
     )
     const responsePath = path.join(this.config.runtimeDir, `mission-bridge-response.${invocationId}.json`)
-    await fs.promises.writeFile(requestPath, encoded, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
     try {
+      await this.writeRequest(requestPath, encoded)
       const args = [
         this.config.missionScriptPath,
         'host-bridge',
@@ -463,6 +540,43 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       binding: {
         rootThreadId: binding.rootThreadId,
         executiveEpochId: binding.executiveEpochId,
+      },
+    }, signal)
+  }
+
+  issueHistoricalReadGrant(
+    request: unknown,
+    binding: HistoricalReadGrantBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('issue_historical_read_grant', {
+      request,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        childThreadId: binding.childThreadId,
+        parentThreadId: binding.parentThreadId,
+        depth: binding.depth,
+      },
+    }, signal)
+  }
+
+  executeDelegatedRead(
+    request: unknown,
+    grant: JsonObject,
+    binding: DelegatedReadBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('execute_delegated_read', {
+      request,
+      grant,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        callerThreadId: binding.callerThreadId,
+        parentThreadId: binding.parentThreadId,
+        depth: binding.depth,
+        turnId: binding.turnId,
       },
     }, signal)
   }

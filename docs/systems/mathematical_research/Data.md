@@ -68,14 +68,13 @@ independent. An unchanged owner does not receive a synthetic revision merely
 because another owner advanced. Read-only panoramas and opportunity portfolios
 are regenerated from current heads and are not persisted as authority.
 
-## Accepted target: historical advisory Context and fixed-cut reads
+## Historical advisory Context and fixed-cut reads
 
 The [historical advisory access ADR](../../adr/20260828_mathematical_research_historical_advisory_access.md)
-accepts a future logical data model for bounded direct-child historical reads.
-It is not implemented in the current Store, Context schema, retrieval path, or
-Mission runtime.
+is implemented in repository source as a bounded direct-child historical-read
+data path. It is not deployed or active on the installed Mission runtime.
 
-Context becomes version-dispatched logical v2 while historical v1 remains
+Context is version-dispatched logical v2 while historical v1 remains
 readable. The logical form distinguishes:
 
 - current head-sensitive dependencies;
@@ -90,7 +89,7 @@ Context/grant envelope containing the exact project-commit read cut. Keeping
 the cut in that derived envelope avoids requiring Context to contain the commit
 that creates itself.
 
-The first implementation reuses the existing Store, immutable revisions, CAS
+The implementation reuses the existing Store, immutable revisions, CAS
 facts, owner references, and authoritative journal origins. Each delegated
 read opens a short verified Store snapshot, reconstructs the fixed cut, and
 exposes only revisions or captures whose authoritative origin is at or before
@@ -102,11 +101,17 @@ grant, query, and cut. Results carry exact handles, trust and match/edge
 provenance, cut and scope, continuation, omissions, and bounded coverage
 meaning.
 
-This target adds no SQLite migration, second Store, historical service, FTS
+The fixed-cut result is not persisted as another Mathematical Research owner,
+but any model-visible tool result becomes part of the specialist's protected
+Codex/App Server thread history under Workstation Control custody. Grant
+revocation removes future read authority, not that existing conversation
+history. Raw-body authorization therefore accepts the current thread-retention
+boundary as well as the grant's source and egress boundaries.
+
+This implementation adds no SQLite migration, second Store, historical service, FTS
 database, vector index, global graph, all-pairs scan, queue, ledger, or
-persisted advisory-role entity. Physical schema and current owner authority
-remain unchanged until implementation and focused verification establish the
-target.
+persisted advisory-role entity. Physical schema and owner authority remain
+unchanged; deployment and live activation remain separate decisions.
 
 ## Raw capture and Evidence CAS
 

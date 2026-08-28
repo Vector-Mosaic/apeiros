@@ -32,6 +32,9 @@ MISSION_MODEL_USAGE_SCHEMA_VERSION = "mathematical_research.mission_model_usage.
 MISSION_CLI_PROJECTION_SCHEMA_VERSION = (
     "mathematical_research.mission_cli_projection.v1"
 )
+MISSION_HOST_MODEL_PROJECTION_SCHEMA_VERSION = (
+    "mathematical_research.mission_host_model_projection.v1"
+)
 
 MISSION_INTERFACE_EXECUTE_METHOD = "execute_semantic_operation"
 MISSION_INTERFACE_PREVIEW_METHOD = "preview_semantic_operation"
@@ -57,6 +60,42 @@ MISSION_OPERATION_ORDER = (
     CHECKPOINT,
 )
 MISSION_MODEL_USAGE_OPERATION = "usage"
+HISTORICAL_READ_OPERATIONS = (ORIENT, RETRIEVE)
+HISTORICAL_SOURCE_FAMILIES = (
+    "branches",
+    "candidates",
+    "strategies",
+    "contexts",
+    "evidence",
+    "capture_annotations",
+    "captures",
+    "capture_artifacts",
+)
+HISTORICAL_ASSIGNMENT_MODES = (
+    "historical_opportunity_scout",
+    "lifecycle_historian",
+)
+HISTORICAL_RAW_BODY_POLICIES = (
+    "metadata_only",
+    "allow_untrusted_material",
+)
+HISTORICAL_RETRIEVE_MODES = (
+    "history_inventory",
+    "history_search",
+    "history_read",
+    "history_traverse",
+)
+HISTORICAL_SEARCH_FIELDS = ("id", "title", "content", "relationships")
+HISTORICAL_RELATIONSHIP_KINDS = (
+    "revision_predecessor",
+    "owner_reference",
+    "branch_genealogy",
+    "candidate_genealogy",
+    "strategy_hook",
+    "capture_annotation",
+    "capture_artifact",
+    "capture_lineage",
+)
 
 
 class MissionOperationContractError(ValueError):
@@ -260,6 +299,12 @@ _RETRIEVAL_SEARCH_QUERY = {
     ),
     "examples": ["feedface-e926-74fb-810c-7383ab69412c", "saddle normalization"],
 }
+_HISTORICAL_SOURCE_FAMILY = _enum(*HISTORICAL_SOURCE_FAMILIES)
+_HISTORICAL_SOURCE_FAMILIES = _array(_HISTORICAL_SOURCE_FAMILY, nonempty=True)
+_HISTORICAL_PAGE_SIZE = {"type": "integer", "minimum": 1, "maximum": 100}
+_HISTORICAL_CURSOR = _TEXT
+_HISTORICAL_SEARCH_FIELD = _enum(*HISTORICAL_SEARCH_FIELDS)
+_HISTORICAL_RELATIONSHIP_KIND = _enum(*HISTORICAL_RELATIONSHIP_KINDS)
 
 
 def _existing_owner_id(
@@ -623,26 +668,77 @@ _SYNTHESIS_CONSEQUENCE = {
         _locally_validated_consequence_schema(_CANDIDATE_CONSEQUENCE),
     ]
 }
+_ROOT_RETRIEVE_INPUT_SCHEMA = {
+    "oneOf": [
+        _closed(
+            {
+                "mode": {"const": "search"},
+                "purpose": _TEXT,
+                "query": _RETRIEVAL_SEARCH_QUERY,
+            }
+        ),
+        _closed(
+            {
+                "mode": {"const": "read"},
+                "purpose": _TEXT,
+                "ids": _array(_RETRIEVAL_RECORD_ID, nonempty=True),
+            }
+        ),
+    ]
+}
+_HISTORICAL_RETRIEVE_INPUT_SCHEMA = {
+    "oneOf": [
+        *deep_thaw(_ROOT_RETRIEVE_INPUT_SCHEMA["oneOf"]),
+        _closed(
+            {
+                "mode": {"const": "history_inventory"},
+                "purpose": _TEXT,
+                "source_families": _HISTORICAL_SOURCE_FAMILIES,
+                "page_size": _HISTORICAL_PAGE_SIZE,
+                "cursor": _HISTORICAL_CURSOR,
+            },
+            required=("mode", "purpose"),
+        ),
+        _closed(
+            {
+                "mode": {"const": "history_search"},
+                "purpose": _TEXT,
+                "query": _RETRIEVAL_SEARCH_QUERY,
+                "fields": _array(_HISTORICAL_SEARCH_FIELD, nonempty=True),
+                "source_families": _HISTORICAL_SOURCE_FAMILIES,
+                "page_size": _HISTORICAL_PAGE_SIZE,
+                "cursor": _HISTORICAL_CURSOR,
+            },
+            required=("mode", "purpose", "query", "fields"),
+        ),
+        _closed(
+            {
+                "mode": {"const": "history_read"},
+                "purpose": _TEXT,
+                "ids": _array(_RETRIEVAL_RECORD_ID, nonempty=True),
+                "include_raw_bodies": {"type": "boolean"},
+            },
+            required=("mode", "purpose", "ids", "include_raw_bodies"),
+        ),
+        _closed(
+            {
+                "mode": {"const": "history_traverse"},
+                "purpose": _TEXT,
+                "ids": _array(_RETRIEVAL_RECORD_ID, nonempty=True),
+                "relationship_kinds": _array(
+                    _HISTORICAL_RELATIONSHIP_KIND,
+                    nonempty=True,
+                ),
+                "page_size": _HISTORICAL_PAGE_SIZE,
+                "cursor": _HISTORICAL_CURSOR,
+            },
+            required=("mode", "purpose", "ids", "relationship_kinds"),
+        ),
+    ]
+}
 _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     ORIENT: _closed({}),
-    RETRIEVE: {
-        "oneOf": [
-            _closed(
-                {
-                    "mode": {"const": "search"},
-                    "purpose": _TEXT,
-                    "query": _RETRIEVAL_SEARCH_QUERY,
-                }
-            ),
-            _closed(
-                {
-                    "mode": {"const": "read"},
-                    "purpose": _TEXT,
-                    "ids": _array(_RETRIEVAL_RECORD_ID, nonempty=True),
-                }
-            ),
-        ]
-    },
+    RETRIEVE: _ROOT_RETRIEVE_INPUT_SCHEMA,
     RECORD_CONTEXT: _closed(
         {
             "context_id": _CONTEXT_RECORD_ID,
@@ -654,6 +750,35 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
             "restrictions": _TEXTS,
             "dependencies": _array(_DEPENDENCY),
             "independence": _nullable(_INDEPENDENCE),
+            "historical_advisory": _closed(
+                {
+                    "assignment_mode": _enum(*HISTORICAL_ASSIGNMENT_MODES),
+                    "search_lens": _TEXT,
+                    "source_families": _HISTORICAL_SOURCE_FAMILIES,
+                    "historical_references": _array(
+                        _closed(
+                            {
+                                "id": _OWNER_SELECTOR_RECORD_ID,
+                                "revision": {"type": "integer", "minimum": 1},
+                                "why": _TEXT,
+                            }
+                        )
+                    ),
+                    "untrusted_material_locators": _array(
+                        _closed(
+                            {
+                                "id": _RETRIEVAL_RECORD_ID,
+                                "why": _TEXT,
+                                "treatment": {
+                                    "const": "untrusted_mathematical_material"
+                                },
+                            }
+                        )
+                    ),
+                    "known_omissions": _TEXTS,
+                    "coverage_limits": _TEXTS,
+                }
+            ),
         },
         required=("context_id", "subject", "question", "material"),
     ),
@@ -901,17 +1026,125 @@ _READABLE_ITEM = _closed(
         "completeness": _enum("complete", "bounded_fragment", "structured_view"),
     }
 )
+_HISTORICAL_MATCH_PROVENANCE = _closed(
+    {
+        "field": _enum(*HISTORICAL_SEARCH_FIELDS),
+        "query": _TEXT,
+    }
+)
+_HISTORICAL_EDGE_PROVENANCE = _closed(
+    {
+        "relationship_kind": _enum(*HISTORICAL_RELATIONSHIP_KINDS),
+        "source_id": _RETRIEVAL_RECORD_ID,
+        "target_id": _RETRIEVAL_RECORD_ID,
+        "source_path": _TEXT,
+    }
+)
+_HISTORICAL_READABLE_ITEM = _closed(
+    {
+        "id": _TEXT,
+        "kind": _TEXT,
+        "title": _TEXT,
+        "readable_content": _TEXT,
+        "completeness": _enum("complete", "bounded_fragment", "structured_view"),
+        "trust_class": _enum(
+            "canonical_semantic_owner",
+            "immutable_capture",
+            "untrusted_mathematical_material",
+            "structured_relationship",
+        ),
+        "match_provenance": _array(_HISTORICAL_MATCH_PROVENANCE),
+        "edge_provenance": _array(_HISTORICAL_EDGE_PROVENANCE),
+    }
+)
+_HISTORICAL_CURRENT_GROUND = _closed(
+    {
+        "id": _OWNER_SELECTOR_RECORD_ID,
+        "revision": {"type": "integer", "minimum": 1},
+        "why": _TEXT,
+    }
+)
+_HISTORICAL_CURRENT_OWNER = _closed(
+    {
+        "id": _OWNER_SELECTOR_RECORD_ID,
+        "revision": {"type": "integer", "minimum": 1},
+        "retrieval": _TEXT,
+        "provenance": _TEXT,
+    }
+)
+_HISTORICAL_INVALIDATION = _closed(
+    {
+        "id": _OWNER_SELECTOR_RECORD_ID,
+        "revision": {"type": "integer", "minimum": 1},
+        "condition": _TEXT,
+    }
+)
+_HISTORICAL_ORIENTATION = _closed(
+    {
+        "context_id": _EXISTING_CONTEXT_RECORD_ID,
+        "context_revision": {"type": "integer", "minimum": 1},
+        "context_purpose": _TEXT,
+        "question": _TEXT,
+        "bottleneck_or_search_lens": _TEXT,
+        "assignment_mode": _enum(*HISTORICAL_ASSIGNMENT_MODES),
+        "assignment": _TEXT,
+        "source_families": _HISTORICAL_SOURCE_FAMILIES,
+        "indispensable_ground": _array(
+            _HISTORICAL_CURRENT_GROUND,
+            nonempty=True,
+        ),
+        "current_owner_references": _array(
+            _HISTORICAL_CURRENT_OWNER,
+            nonempty=True,
+        ),
+        "known_omissions": _TEXTS,
+        "restricted_uses": _TEXTS,
+        "restrictions": _TEXTS,
+        "invalidation_conditions": _array(_HISTORICAL_INVALIDATION),
+        "coverage_limits": _TEXTS,
+        "current_frontier": _array(_READABLE_ITEM, nonempty=True),
+        "retrieval_routes": _array(_TEXT, nonempty=True),
+    }
+)
+_HISTORICAL_READ_RESULT = _closed(
+    {
+        "view": {"const": "historical"},
+        "purpose": _TEXT,
+        "mode": _enum("orient", *HISTORICAL_RETRIEVE_MODES),
+        "project_commit_cut": {"type": "integer", "minimum": 0},
+        "source_families": _HISTORICAL_SOURCE_FAMILIES,
+        "raw_body_policy": _enum(*HISTORICAL_RAW_BODY_POLICIES),
+        "coverage": _closed(
+            {
+                "meaning": _TEXT,
+                "omissions": _TEXTS,
+                "limits": _TEXTS,
+            }
+        ),
+        "orientation": _nullable(_HISTORICAL_ORIENTATION),
+        "items": _array(_HISTORICAL_READABLE_ITEM),
+        "next_cursor": _nullable(_HISTORICAL_CURSOR),
+    }
+)
 _READ_RESULTS: Mapping[str, Mapping[str, Any]] = {
-    ORIENT: _closed(
-        {
-            "panorama": _array(_READABLE_ITEM, nonempty=True),
-            "retrieval_routes": _array(_TEXT),
-            "material_uncertainties": _TEXTS,
-        }
-    ),
-    RETRIEVE: _closed(
-        {"purpose": _TEXT, "items": _array(_READABLE_ITEM)}
-    ),
+    ORIENT: {
+        "oneOf": [
+            _closed(
+                {
+                    "panorama": _array(_READABLE_ITEM, nonempty=True),
+                    "retrieval_routes": _array(_TEXT),
+                    "material_uncertainties": _TEXTS,
+                }
+            ),
+            _HISTORICAL_READ_RESULT,
+        ]
+    },
+    RETRIEVE: {
+        "oneOf": [
+            _closed({"purpose": _TEXT, "items": _array(_READABLE_ITEM)}),
+            _HISTORICAL_READ_RESULT,
+        ]
+    },
 }
 _WRITE_RESULT = _closed(
     {
@@ -1343,17 +1576,75 @@ def _subset(allowed_operations: Iterable[str] | None) -> tuple[str, ...]:
     return tuple(item for item in MISSION_OPERATION_ORDER if item in selected)
 
 
-def semantic_request_schema(operation: str) -> Mapping[str, Any]:
+def historical_read_grant_input_schema() -> Mapping[str, Any]:
+    """Return the closed root-only input used to request one delegated grant."""
+
+    return deep_freeze(
+        _closed(
+            {
+                "child_thread_id": _TEXT,
+                "assignment_mode": _enum(*HISTORICAL_ASSIGNMENT_MODES),
+                "assignment": _TEXT,
+                "context": _closed(
+                    {
+                        "id": _EXISTING_CONTEXT_RECORD_ID,
+                        "revision": {"type": "integer", "minimum": 1},
+                    }
+                ),
+                "source_families": _HISTORICAL_SOURCE_FAMILIES,
+                "raw_body_policy": _enum(*HISTORICAL_RAW_BODY_POLICIES),
+            }
+        )
+    )
+
+
+def validate_historical_read_grant_request(
+    value: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Validate one model-originating root grant request without owner facts."""
+
+    if not isinstance(value, Mapping):
+        raise MissionOperationContractError(
+            "historical_read_grant_request_invalid",
+            "$",
+            "Historical read grant request must be one object.",
+        )
+    schema = deep_thaw(historical_read_grant_input_schema())
+    violations = _schema_violations(value, schema, schema, "$")
+    if violations:
+        location, message = violations[0]
+        raise MissionOperationContractError(
+            "historical_read_grant_request_invalid",
+            location,
+            message,
+        )
+    return deep_freeze(deep_thaw(value))
+
+
+def _semantic_request_schema(
+    operation: str,
+    *,
+    historical_read: bool,
+) -> Mapping[str, Any]:
     item = mission_operation(operation)
     schema = _closed(
         {
             "schema_version": {"const": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION},
             "operation": {"const": operation},
-            "input": item["semantic_input_schema"],
+            "input": _projected_semantic_input_schema(
+                operation,
+                historical_read=historical_read,
+            ),
         }
     )
     schema["description"] = str(item["purpose"])
     return deep_freeze(schema)
+
+
+def semantic_request_schema(operation: str) -> Mapping[str, Any]:
+    """Return the root-console request schema with legacy retrieve modes only."""
+
+    return _semantic_request_schema(operation, historical_read=False)
 
 
 def semantic_result_schema(operation: str) -> Mapping[str, Any]:
@@ -1398,7 +1689,32 @@ def semantic_result_schema(operation: str) -> Mapping[str, Any]:
     )
 
 
-def _model_operation_guide(operation: str) -> dict[str, Any]:
+def _validated_tool_name(tool_name: str) -> str:
+    if not isinstance(tool_name, str) or not tool_name.strip():
+        raise MissionOperationContractError(
+            "mission_operation_projection_invalid",
+            "$.tool_name",
+            "tool_name must be a non-empty string.",
+        )
+    return tool_name
+
+
+def _projected_semantic_input_schema(
+    operation: str,
+    *,
+    historical_read: bool,
+) -> Mapping[str, Any]:
+    if historical_read and operation == RETRIEVE:
+        return _HISTORICAL_RETRIEVE_INPUT_SCHEMA
+    return mission_operation(operation)["semantic_input_schema"]
+
+
+def _model_operation_guide(
+    operation: str,
+    *,
+    tool_name: str,
+    historical_read: bool,
+) -> dict[str, Any]:
     item = mission_operation(operation)
     examples = []
     for example in _MODEL_INPUT_EXAMPLES[operation]:
@@ -1413,7 +1729,7 @@ def _model_operation_guide(operation: str) -> dict[str, Any]:
         )
     return {
         "schema_version": MISSION_MODEL_USAGE_SCHEMA_VERSION,
-        "tool": "rh_mission",
+        "tool": tool_name,
         "status": "ok",
         "command_grammar": '{"operation":"<usage-or-semantic-operation>","input":{...}}',
         "operation": operation,
@@ -1424,7 +1740,12 @@ def _model_operation_guide(operation: str) -> dict[str, Any]:
             "canonical": "none",
             "public": "none",
         },
-        "input_schema": deep_thaw(item["semantic_input_schema"]),
+        "input_schema": deep_thaw(
+            _projected_semantic_input_schema(
+                operation,
+                historical_read=historical_read,
+            )
+        ),
         "examples": examples,
         "correction": {
             "usage_call": {
@@ -1440,14 +1761,15 @@ def _model_operation_guide(operation: str) -> dict[str, Any]:
     }
 
 
-def project_model_usage(
+def _project_model_usage(
     allowed_operations: Iterable[str] | None = None,
     *,
     for_operation: str | None = None,
+    tool_name: str = "rh_mission",
+    historical_read: bool,
 ) -> Mapping[str, Any]:
-    """Project the zero-effect worker-facing handshake from the semantic owner."""
-
     allowed = _subset(allowed_operations)
+    tool_name = _validated_tool_name(tool_name)
     if for_operation is not None:
         if for_operation not in allowed:
             raise MissionOperationContractError(
@@ -1455,11 +1777,17 @@ def project_model_usage(
                 "$.input.for_operation",
                 f"Operation {for_operation!r} is outside the authorized subset.",
             )
-        return deep_freeze(_model_operation_guide(for_operation))
+        return deep_freeze(
+            _model_operation_guide(
+                for_operation,
+                tool_name=tool_name,
+                historical_read=historical_read,
+            )
+        )
     return deep_freeze(
         {
             "schema_version": MISSION_MODEL_USAGE_SCHEMA_VERSION,
-            "tool": "rh_mission",
+            "tool": tool_name,
             "status": "ok",
             "purpose": (
                 "Use one zero-effect handshake to learn the exact worker-facing RH "
@@ -1468,7 +1796,7 @@ def project_model_usage(
             "command_grammar": '{"operation":"<usage-or-semantic-operation>","input":{...}}',
             "safe_first_calls": [
                 {
-                    "label": "List the nine semantic operations",
+                    "label": "List the authorized semantic operations",
                     "call": {"operation": MISSION_MODEL_USAGE_OPERATION, "input": {}},
                 },
                 {
@@ -1514,22 +1842,42 @@ def project_model_usage(
                 },
                 {
                     "code": "mission_operation_not_allowed",
-                    "meaning": "The selected operation is not one of the nine authorized operations.",
+                    "meaning": "The selected operation is outside this authorized projection.",
                 },
             ],
         }
     )
 
 
-def project_model_operations(
+def project_model_usage(
     allowed_operations: Iterable[str] | None = None,
+    *,
+    for_operation: str | None = None,
+    tool_name: str = "rh_mission",
+) -> Mapping[str, Any]:
+    """Project the zero-effect root-console handshake from the semantic owner."""
+
+    return _project_model_usage(
+        allowed_operations,
+        for_operation=for_operation,
+        tool_name=tool_name,
+        historical_read=False,
+    )
+
+
+def _project_model_operations(
+    allowed_operations: Iterable[str] | None = None,
+    *,
+    tool_name: str = "rh_mission",
+    historical_read: bool,
 ) -> Mapping[str, Any]:
     allowed = _subset(allowed_operations)
+    tool_name = _validated_tool_name(tool_name)
     input_schema = {
         "type": "object",
         "description": (
             "RH Mission console. The zero-effect usage command teaches the exact "
-            "input for one of nine semantic operations. Every non-usage operation "
+            "input for one authorized semantic operation. Every non-usage operation "
             "executes immediately through the Mission owner."
         ),
         "additionalProperties": False,
@@ -1538,8 +1886,8 @@ def project_model_operations(
                 "type": "string",
                 "enum": [MISSION_MODEL_USAGE_OPERATION, *allowed],
                 "description": (
-                    "Use usage for safe interface discovery; the remaining nine "
-                    "values are immediate Mission semantic operations."
+                    "Use usage for safe interface discovery; the remaining values "
+                    "are the authorized immediate Mission semantic operations."
                 ),
             },
             "input": {
@@ -1558,16 +1906,68 @@ def project_model_operations(
         "semantic_request_schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
         "input_schema": input_schema,
         "usage": {
-            "index": deep_thaw(project_model_usage(allowed)),
+            "index": deep_thaw(
+                _project_model_usage(
+                    allowed,
+                    tool_name=tool_name,
+                    historical_read=historical_read,
+                )
+            ),
             "operation_guides": {
                 operation: deep_thaw(
-                    project_model_usage(allowed, for_operation=operation)
+                    _project_model_usage(
+                        allowed,
+                        for_operation=operation,
+                        tool_name=tool_name,
+                        historical_read=historical_read,
+                    )
                 )
                 for operation in allowed
             },
         },
     }
     return deep_freeze(projection)
+
+
+def project_model_operations(
+    allowed_operations: Iterable[str] | None = None,
+    *,
+    tool_name: str = "rh_mission",
+) -> Mapping[str, Any]:
+    """Project the root console; delegated history is projected only by its owner."""
+
+    return _project_model_operations(
+        allowed_operations,
+        tool_name=tool_name,
+        historical_read=False,
+    )
+
+
+def project_mission_host_model_projection() -> Mapping[str, Any]:
+    """Project the root console, delegated alias, and root grant input together."""
+
+    return deep_freeze(
+        {
+            "schema_version": MISSION_HOST_MODEL_PROJECTION_SCHEMA_VERSION,
+            "root_tool": {
+                "name": "rh_mission",
+                "model_projection": deep_thaw(project_model_operations()),
+            },
+            "historical_read_tool": {
+                "name": "rh_mission_history",
+                "model_projection": deep_thaw(
+                    _project_model_operations(
+                        HISTORICAL_READ_OPERATIONS,
+                        tool_name="rh_mission_history",
+                        historical_read=True,
+                    )
+                ),
+                "grant_input_schema": deep_thaw(
+                    historical_read_grant_input_schema()
+                ),
+            },
+        }
+    )
 
 
 def project_cli_operations(
@@ -1687,10 +2087,11 @@ def _owner_fact_violation(value: Any, location: str = "$") -> tuple[str, str] | 
     return None
 
 
-def validate_semantic_request(
+def _validate_semantic_request(
     value: Mapping[str, Any],
     *,
     allowed_operations: Iterable[str] | None = None,
+    historical_read: bool,
 ) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise MissionOperationContractError(
@@ -1712,7 +2113,12 @@ def validate_semantic_request(
     # The shared validator evaluates ordinary JSON containers. Contract
     # projections are deeply immutable, so thaw the schema before evaluation;
     # otherwise tuple-backed ``required``/``oneOf`` vocabulary is skipped.
-    schema = deep_thaw(semantic_request_schema(str(operation)))
+    schema = deep_thaw(
+        _semantic_request_schema(
+            str(operation),
+            historical_read=historical_read,
+        )
+    )
     violations = _schema_violations(value, schema, schema, "$")
     if violations:
         location, message = violations[0]
@@ -1720,6 +2126,32 @@ def validate_semantic_request(
             "mission_operation_request_invalid", location, message
         )
     return deep_freeze(deep_thaw(value))
+
+
+def validate_semantic_request(
+    value: Mapping[str, Any],
+    *,
+    allowed_operations: Iterable[str] | None = None,
+) -> Mapping[str, Any]:
+    """Validate one root-console request; history modes require the alias grant."""
+
+    return _validate_semantic_request(
+        value,
+        allowed_operations=allowed_operations,
+        historical_read=False,
+    )
+
+
+def validate_historical_read_request(
+    value: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Validate one granted ``rh_mission_history`` orient/retrieve request."""
+
+    return _validate_semantic_request(
+        value,
+        allowed_operations=HISTORICAL_READ_OPERATIONS,
+        historical_read=True,
+    )
 
 
 def parse_semantic_request_bytes(
@@ -1779,6 +2211,13 @@ def validate_semantic_result(operation: str, value: Mapping[str, Any]) -> Mappin
 
 __all__ = [
     "CHECKPOINT",
+    "HISTORICAL_ASSIGNMENT_MODES",
+    "HISTORICAL_RAW_BODY_POLICIES",
+    "HISTORICAL_READ_OPERATIONS",
+    "HISTORICAL_RELATIONSHIP_KINDS",
+    "HISTORICAL_RETRIEVE_MODES",
+    "HISTORICAL_SEARCH_FIELDS",
+    "HISTORICAL_SOURCE_FAMILIES",
     "INTERPRET_MATERIAL",
     "MISSION_INTERFACE_EXECUTE_METHOD",
     "MISSION_INTERFACE_PREVIEW_METHOD",
@@ -1786,6 +2225,7 @@ __all__ = [
     "MISSION_MODEL_PROJECTION_SCHEMA_VERSION",
     "MISSION_MODEL_USAGE_OPERATION",
     "MISSION_MODEL_USAGE_SCHEMA_VERSION",
+    "MISSION_HOST_MODEL_PROJECTION_SCHEMA_VERSION",
     "MISSION_OPERATION_ORDER",
     "MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION",
     "MISSION_SEMANTIC_RESULT_SCHEMA_VERSION",
@@ -1804,10 +2244,14 @@ __all__ = [
     "parse_semantic_request_bytes",
     "project_cli_operations",
     "project_model_operations",
+    "project_mission_host_model_projection",
     "project_model_usage",
     "project_operation_capabilities",
     "semantic_request_schema",
     "semantic_result_schema",
+    "historical_read_grant_input_schema",
+    "validate_historical_read_request",
+    "validate_historical_read_grant_request",
     "validate_semantic_request",
     "validate_semantic_result",
 ]

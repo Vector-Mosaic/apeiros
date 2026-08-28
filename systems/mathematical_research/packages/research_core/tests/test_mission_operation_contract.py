@@ -12,6 +12,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 from research_core.mission_operation_contract import (  # noqa: E402
     CHECKPOINT,
+    HISTORICAL_READ_OPERATIONS,
     INTERPRET_MATERIAL,
     MISSION_MODEL_USAGE_OPERATION,
     MISSION_OPERATION_CONTRACT_SCHEMA_VERSION,
@@ -29,11 +30,14 @@ from research_core.mission_operation_contract import (  # noqa: E402
     mission_operation,
     mission_operation_contract,
     parse_semantic_request_bytes,
+    project_mission_host_model_projection,
     project_cli_operations,
     project_model_operations,
     project_model_usage,
     project_operation_capabilities,
     semantic_request_schema,
+    validate_historical_read_grant_request,
+    validate_historical_read_request,
     validate_semantic_request,
     validate_semantic_result,
 )
@@ -49,6 +53,97 @@ def _request(operation: str, input_value: dict[str, object]) -> dict[str, object
 
 
 class MissionOperationContractTests(unittest.TestCase):
+    def test_host_projection_derives_exact_read_alias_and_closed_grant_input(self) -> None:
+        projection = deep_thaw(project_mission_host_model_projection())
+        self.assertEqual(
+            set(projection),
+            {"schema_version", "root_tool", "historical_read_tool"},
+        )
+        self.assertEqual(projection["root_tool"]["name"], "rh_mission")
+        self.assertEqual(
+            projection["root_tool"]["model_projection"]["allowed_operations"],
+            list(MISSION_OPERATION_ORDER),
+        )
+        historical = projection["historical_read_tool"]
+        self.assertEqual(historical["name"], "rh_mission_history")
+        self.assertEqual(
+            historical["model_projection"]["allowed_operations"],
+            list(HISTORICAL_READ_OPERATIONS),
+        )
+        self.assertEqual(
+            historical["model_projection"]["usage"]["index"]["tool"],
+            "rh_mission_history",
+        )
+        root_retrieve = projection["root_tool"]["model_projection"]["usage"][
+            "operation_guides"
+        ][RETRIEVE]["input_schema"]
+        historical_retrieve = historical["model_projection"]["usage"][
+            "operation_guides"
+        ][RETRIEVE]["input_schema"]
+        def retrieve_modes(schema: dict[str, object]) -> set[str]:
+            return {
+                branch["properties"]["mode"]["const"]  # type: ignore[index]
+                for branch in schema["oneOf"]  # type: ignore[union-attr]
+            }
+        self.assertEqual(retrieve_modes(root_retrieve), {"search", "read"})
+        self.assertEqual(
+            retrieve_modes(historical_retrieve),
+            {
+                "search",
+                "read",
+                "history_inventory",
+                "history_search",
+                "history_read",
+                "history_traverse",
+            },
+        )
+        root_search = _request(
+            RETRIEVE,
+            {
+                "mode": "search",
+                "purpose": "Search the current panorama.",
+                "query": "current branch",
+            },
+        )
+        root_read = _request(
+            RETRIEVE,
+            {
+                "mode": "read",
+                "purpose": "Read one current owner.",
+                "ids": ["branch:current-branch@1"],
+            },
+        )
+        historical_search = _request(
+            RETRIEVE,
+            {
+                "mode": "history_search",
+                "purpose": "Search the granted fixed-cut history.",
+                "query": "retained bridge",
+                "fields": ["content"],
+            },
+        )
+        self.assertEqual(deep_thaw(validate_semantic_request(root_search)), root_search)
+        self.assertEqual(deep_thaw(validate_semantic_request(root_read)), root_read)
+        with self.assertRaises(MissionOperationContractError):
+            validate_semantic_request(historical_search)
+        self.assertEqual(
+            deep_thaw(validate_historical_read_request(historical_search)),
+            historical_search,
+        )
+        grant = {
+            "child_thread_id": "child:historian",
+            "assignment_mode": "lifecycle_historian",
+            "assignment": "Determine whether retained work changes this decision.",
+            "context": {"id": "context:history-review", "revision": 2},
+            "source_families": ["branches", "strategies"],
+            "raw_body_policy": "metadata_only",
+        }
+        self.assertEqual(
+            deep_thaw(validate_historical_read_grant_request(grant)), grant
+        )
+        with self.assertRaises(MissionOperationContractError):
+            validate_historical_read_grant_request({**grant, "grant_id": "forbidden"})
+
     def test_one_owner_has_exactly_nine_distinct_capabilities(self) -> None:
         self.assertEqual(
             MISSION_OPERATION_ORDER,

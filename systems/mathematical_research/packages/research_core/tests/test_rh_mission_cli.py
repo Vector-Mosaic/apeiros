@@ -187,6 +187,12 @@ class RhMissionCliTests(unittest.TestCase):
                 "execute_semantic_operation": {
                     "owner_method": "execute_semantic_operation"
                 },
+                "issue_historical_read_grant": {
+                    "owner_method": "issue_historical_read_grant"
+                },
+                "execute_delegated_read": {
+                    "owner_method": "execute_delegated_read"
+                },
                 "execute_formal_attempt": {
                     "owner_method": "formal_attempt_runtime"
                 },
@@ -1815,6 +1821,214 @@ class RhMissionCliTests(unittest.TestCase):
                 ("failed", failed_payload),
             ],
         )
+
+    def test_host_bridge_issues_and_executes_exact_delegated_historical_reads(
+        self,
+    ) -> None:
+        epoch, epoch_handle = _epoch_projection()
+        grant_request = {
+            "child_thread_id": "thread.history",
+            "assignment_mode": "historical_opportunity_scout",
+            "assignment": "Search prior branches for a missing compatible estimate.",
+            "context": {"id": "context:history-search", "revision": 1},
+            "source_families": ["branches", "evidence"],
+            "raw_body_policy": "metadata_only",
+        }
+        grant_binding = {
+            "rootThreadId": "thread.root",
+            "executiveEpochId": epoch_handle,
+            "childThreadId": "thread.history",
+            "parentThreadId": "thread.root",
+            "depth": 1,
+        }
+        grant = {
+            "schema_version": "mathematical_research.historical_read_grant.v1",
+            "grant_id": "a" * 64,
+            "assignment_id": "b" * 64,
+        }
+        delegated_request = _request("orient", {})
+        delegated_binding = {
+            "rootThreadId": "thread.root",
+            "executiveEpochId": epoch_handle,
+            "callerThreadId": "thread.history",
+            "parentThreadId": "thread.root",
+            "depth": 1,
+            "turnId": "turn.history.1",
+        }
+        grant_owner_binding = {
+            "project_id": "project.rh",
+            "mission_id": "mission.1",
+            "executive_epoch_id": epoch_handle,
+            "root_thread_id": "thread.root",
+            "actual_child_thread_id": "thread.history",
+            "actual_parent_thread_id": "thread.root",
+            "actual_depth": 1,
+        }
+        delegated_owner_binding = {
+            **grant_owner_binding,
+            "actual_child_thread_id": "thread.history",
+        }
+        delegated_result = {
+            "schema_version": TOOL.MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": "orient",
+            "status": "completed",
+            "result": {
+                "view": "historical",
+                "purpose": "Orient the bounded historical assignment.",
+                "mode": "orient",
+                "project_commit_cut": 7,
+                "source_families": ["branches", "evidence"],
+                "raw_body_policy": "metadata_only",
+                "coverage": {
+                    "meaning": "All authorized retained items at the fixed cut.",
+                    "omissions": [],
+                    "limits": ["No raw capture bodies were authorized."],
+                },
+                "orientation": {
+                    "context_id": "context:history-search",
+                    "context_revision": 1,
+                    "context_purpose": "Test one bounded historical opportunity.",
+                    "question": "Which retained route now composes?",
+                    "bottleneck_or_search_lens": (
+                        "Search prior branches for a missing compatible estimate."
+                    ),
+                    "assignment_mode": "historical_opportunity_scout",
+                    "assignment": (
+                        "Search prior branches for a missing compatible estimate."
+                    ),
+                    "source_families": ["branches", "evidence"],
+                    "indispensable_ground": [
+                        {
+                            "id": "branch:active-route",
+                            "revision": 1,
+                            "why": "Defines the current missing estimate.",
+                        }
+                    ],
+                    "current_owner_references": [
+                        {
+                            "id": "branch:active-route",
+                            "revision": 1,
+                            "retrieval": "exact owner revision",
+                            "provenance": "current Context ground",
+                        }
+                    ],
+                    "known_omissions": [],
+                    "restricted_uses": [],
+                    "restrictions": [],
+                    "invalidation_conditions": [],
+                    "coverage_limits": ["No raw capture bodies were authorized."],
+                    "current_frontier": [
+                        {
+                            "id": "branch:active-route@1",
+                            "kind": "branch",
+                            "title": "Active route",
+                            "readable_content": "Current route boundary.",
+                            "completeness": "structured_view",
+                        }
+                    ],
+                    "retrieval_routes": [
+                        "history_inventory: page the authorized retained handles at the fixed cut"
+                    ],
+                },
+                "items": [],
+                "next_cursor": None,
+            },
+            "error": None,
+        }
+        calls: list[tuple[str, object]] = []
+
+        class Facade:
+            @staticmethod
+            def current_epoch() -> dict[str, object]:
+                return epoch
+
+            @staticmethod
+            def issue_historical_read_grant(
+                request: object, *, binding: object
+            ) -> dict[str, object]:
+                calls.append(("grant", {"request": request, "binding": binding}))
+                return grant
+
+            @staticmethod
+            def execute_delegated_read(
+                request: object, *, grant: object, binding: object
+            ) -> dict[str, object]:
+                calls.append(
+                    (
+                        "read",
+                        {"request": request, "grant": grant, "binding": binding},
+                    )
+                )
+                return delegated_result
+
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "issue_historical_read_grant",
+                {"request": grant_request, "binding": grant_binding},
+            ),
+            Facade(),
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"], grant)
+
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "execute_delegated_read",
+                {
+                    "request": delegated_request,
+                    "grant": grant,
+                    "binding": delegated_binding,
+                },
+            ),
+            Facade(),
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"], delegated_result)
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "grant",
+                    {"request": grant_request, "binding": grant_owner_binding},
+                ),
+                (
+                    "read",
+                    {
+                        "request": delegated_request,
+                        "grant": grant,
+                        "binding": delegated_owner_binding,
+                    },
+                ),
+            ],
+        )
+
+        wrong_child = json.loads(
+            json.dumps({"request": grant_request, "binding": grant_binding})
+        )
+        wrong_child["binding"]["childThreadId"] = "thread.sibling"
+        exit_code, result = self._run_bridge(
+            _bridge_request("issue_historical_read_grant", wrong_child),
+            Facade(),
+        )
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            result["errors"][0]["code"], "mission_host_bridge_binding_mismatch"
+        )
+
+        write_request = _strategy_request()
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "execute_delegated_read",
+                {
+                    "request": write_request,
+                    "grant": grant,
+                    "binding": delegated_binding,
+                },
+            ),
+            Facade(),
+        )
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(result["errors"][0]["code"], "mission_operation_not_allowed")
 
     def test_formal_host_action_keeps_runtime_facts_server_owned_and_maps_control(
         self,

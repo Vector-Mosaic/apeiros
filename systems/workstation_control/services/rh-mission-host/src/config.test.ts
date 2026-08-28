@@ -24,18 +24,7 @@ const PINNED_MODEL_CATALOG_SOURCE = path.resolve(
 )
 const PINNED_MODEL_CATALOG_SHA256 = 'afc476350aee69efab63a9c5560c534e358f341e9dd6b0b4b45a00fdc0de91f1'
 
-function modelProjection(): Record<string, unknown> {
-  const operations = [
-    'orient',
-    'retrieve',
-    'record_context',
-    'interpret_material',
-    'record_candidate',
-    'record_branch',
-    'synthesize',
-    'record_strategy',
-    'checkpoint',
-  ]
+function oneToolProjection(tool: string, operations: string[]): Record<string, unknown> {
   const inputSchema = {
     type: 'object',
     properties: {
@@ -59,7 +48,7 @@ function modelProjection(): Record<string, unknown> {
     usage: {
       index: {
         schema_version: 'mathematical_research.mission_model_usage.v1',
-        tool: 'rh_mission',
+        tool,
         status: 'ok',
         semantic_operation_count: operations.length,
         operations: operations.map((operation) => ({ operation })),
@@ -69,7 +58,7 @@ function modelProjection(): Record<string, unknown> {
           operation,
           {
             schema_version: 'mathematical_research.mission_model_usage.v1',
-            tool: 'rh_mission',
+            tool,
             status: 'ok',
             operation,
             input_schema: { type: 'object' },
@@ -77,6 +66,82 @@ function modelProjection(): Record<string, unknown> {
           },
         ]),
       ),
+    },
+  }
+}
+
+function modelProjection(): Record<string, unknown> {
+  const rootOperations = [
+    'orient',
+    'retrieve',
+    'record_context',
+    'interpret_material',
+    'record_candidate',
+    'record_branch',
+    'synthesize',
+    'record_strategy',
+    'checkpoint',
+  ]
+  return {
+    schema_version: 'mathematical_research.mission_host_model_projection.v1',
+    root_tool: {
+      name: 'rh_mission',
+      model_projection: oneToolProjection('rh_mission', rootOperations),
+    },
+    historical_read_tool: {
+      name: 'rh_mission_history',
+      model_projection: oneToolProjection('rh_mission_history', ['orient', 'retrieve']),
+      grant_input_schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          child_thread_id: { type: 'string', minLength: 1 },
+          assignment_mode: {
+            type: 'string',
+            enum: ['historical_opportunity_scout', 'lifecycle_historian'],
+          },
+          assignment: { type: 'string', minLength: 1 },
+          context: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string', pattern: '^context:' },
+              revision: { type: 'integer', minimum: 1 },
+            },
+            required: ['id', 'revision'],
+          },
+          source_families: {
+            type: 'array',
+            items: {
+              type: 'string',
+              enum: [
+                'branches',
+                'candidates',
+                'strategies',
+                'contexts',
+                'evidence',
+                'capture_annotations',
+                'captures',
+                'capture_artifacts',
+              ],
+            },
+            minItems: 1,
+            uniqueItems: true,
+          },
+          raw_body_policy: {
+            type: 'string',
+            enum: ['metadata_only', 'allow_untrusted_material'],
+          },
+        },
+        required: [
+          'child_thread_id',
+          'assignment_mode',
+          'assignment',
+          'context',
+          'source_families',
+          'raw_body_policy',
+        ],
+      },
     },
   }
 }
@@ -183,6 +248,10 @@ test('config owns only fixed transport identity and model launch facts', () => {
   )
   assert.equal(config.missionModelProjection.semanticRequestSchemaVersion, 'mathematical_research.mission_semantic_request.v1')
   assert.equal(config.missionModelProjection.usageIndex.semantic_operation_count, 9)
+  assert.deepEqual(Object.keys(config.historicalReadModelProjection.operationGuides), ['orient', 'retrieve'])
+  assert.equal(config.historicalReadModelProjection.usageIndex.tool, 'rh_mission_history')
+  assert.equal(config.historicalReadModelProjection.usageIndex.semantic_operation_count, 2)
+  assert.equal(config.historicalReadGrantInputSchema.additionalProperties, false)
   assert.deepEqual(config.trustedMcpServerIds, [])
   assert.deepEqual(config.trustedAppIds, [])
 })
@@ -311,7 +380,7 @@ test('config rejects a model catalog that switches static V1 to Multi-Agent V2',
 test('config validates model-facing owner structure directly', () => {
   const built = fixture()
   const projection = modelProjection()
-  delete projection.input_schema
+  delete projection.root_tool
   fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
   assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /wrong closed shape/)
 })
@@ -319,14 +388,18 @@ test('config validates model-facing owner structure directly', () => {
 test('config rejects a top-level oneOf or model-authored schema version at the front door', () => {
   const built = fixture()
   const projection = modelProjection()
-  const inputSchema = projection.input_schema as Record<string, unknown>
+  const rootTool = projection.root_tool as Record<string, unknown>
+  const rootProjection = rootTool.model_projection as Record<string, unknown>
+  const inputSchema = rootProjection.input_schema as Record<string, unknown>
   inputSchema.oneOf = []
   fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
   assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /compact command grammar/)
 
   const second = fixture()
   const secondProjection = modelProjection()
-  const secondInputSchema = secondProjection.input_schema as Record<string, unknown>
+  const secondRootTool = secondProjection.root_tool as Record<string, unknown>
+  const secondRootProjection = secondRootTool.model_projection as Record<string, unknown>
+  const secondInputSchema = secondRootProjection.input_schema as Record<string, unknown>
   const properties = secondInputSchema.properties as Record<string, unknown>
   properties.schema_version = { type: 'string' }
   fs.writeFileSync(second.projectionPath, JSON.stringify(secondProjection))
@@ -336,7 +409,9 @@ test('config rejects a top-level oneOf or model-authored schema version at the f
 test('config rejects the obsolete six-operation model projection', () => {
   const built = fixture()
   const projection = modelProjection()
-  projection.allowed_operations = [
+  const rootTool = projection.root_tool as Record<string, unknown>
+  const rootProjection = rootTool.model_projection as Record<string, unknown>
+  rootProjection.allowed_operations = [
     'orient',
     'retrieve',
     'record_strategy',
@@ -346,6 +421,24 @@ test('config rejects the obsolete six-operation model projection', () => {
   ]
   fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
   assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /pinned owner contract/)
+})
+
+test('config rejects historical alias or grant-contract drift', () => {
+  const aliasFixture = fixture()
+  const aliasProjection = modelProjection()
+  const historicalTool = aliasProjection.historical_read_tool as Record<string, unknown>
+  historicalTool.name = 'rh_mission'
+  fs.writeFileSync(aliasFixture.projectionPath, JSON.stringify(aliasProjection))
+  assert.throws(() => readMissionHostConfig('mission.rh', aliasFixture.overrides), /tool names differ/)
+
+  const grantFixture = fixture()
+  const grantProjection = modelProjection()
+  const grantTool = grantProjection.historical_read_tool as Record<string, unknown>
+  const grantSchema = grantTool.grant_input_schema as Record<string, unknown>
+  const properties = grantSchema.properties as Record<string, unknown>
+  delete properties.raw_body_policy
+  fs.writeFileSync(grantFixture.projectionPath, JSON.stringify(grantProjection))
+  assert.throws(() => readMissionHostConfig('mission.rh', grantFixture.overrides), /grant input properties/)
 })
 
 test('runtime lock rejects a second live owner and releases by token', async () => {

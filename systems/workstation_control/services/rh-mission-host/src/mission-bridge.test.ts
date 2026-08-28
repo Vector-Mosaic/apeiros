@@ -123,6 +123,159 @@ function bridgeFixture(prefix: string): { root: string; config: MissionBridgeCon
   }
 }
 
+test('Python bridge reconciles only exact stale bridge files before its first invocation', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-stale-files-')
+  const staleRequestPath = path.join(
+    fixture.config.runtimeDir,
+    'mission-bridge-request.41.feedface-74cb-45cc-859a-c8216972b6de.json',
+  )
+  const staleResponsePath = path.join(
+    fixture.config.runtimeDir,
+    'mission-bridge-response.42.feedface-8613-4806-81ab-e7698286dd36.json',
+  )
+  const unrelatedPaths = [
+    path.join(fixture.config.runtimeDir, 'mission-host-state.json'),
+    path.join(
+      fixture.config.runtimeDir,
+      'mission-bridge-request.43.feedface-0b99-4ce2-8289-23101a0303e3.json.backup',
+    ),
+    path.join(
+      fixture.config.runtimeDir,
+      'mission-bridge-input.44.feedface-0573-473e-8471-54f7f4a7d6e5.json',
+    ),
+  ]
+  fs.writeFileSync(staleRequestPath, 'full-server-grant')
+  fs.writeFileSync(staleResponsePath, 'raw-untrusted-history')
+  for (const unrelatedPath of unrelatedPaths) {
+    fs.writeFileSync(unrelatedPath, 'preserve')
+  }
+  const linkedTarget = path.join(fixture.root, 'linked-runtime-target')
+  const linkedBridgePath = path.join(
+    fixture.config.runtimeDir,
+    'mission-bridge-response.45.feedface-ab65-4451-8f7d-0786feb328cd.json',
+  )
+  fs.mkdirSync(linkedTarget)
+  fs.writeFileSync(path.join(linkedTarget, 'sentinel.txt'), 'preserve')
+  fs.symlinkSync(
+    linkedTarget,
+    linkedBridgePath,
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+
+  let invocationCount = 0
+  let firstRequestPath: string | null = null
+  let markFirstStarted!: () => void
+  const firstStarted = new Promise<void>((resolve) => {
+    markFirstStarted = resolve
+  })
+  let markSecondStarted!: () => void
+  const secondStarted = new Promise<void>((resolve) => {
+    markSecondStarted = resolve
+  })
+  let releaseFirst!: () => void
+  const firstMayFinish = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    invocationCount += 1
+    const requestPath = args[args.indexOf('--request') + 1]
+    assert.equal(typeof requestPath, 'string')
+    assert.equal(fs.existsSync(staleRequestPath), false)
+    assert.equal(fs.existsSync(staleResponsePath), false)
+    for (const unrelatedPath of unrelatedPaths) {
+      assert.equal(fs.readFileSync(unrelatedPath, 'utf8'), 'preserve')
+    }
+    assert.equal(fs.lstatSync(linkedBridgePath).isSymbolicLink(), true)
+    assert.equal(fs.readFileSync(path.join(linkedTarget, 'sentinel.txt'), 'utf8'), 'preserve')
+    if (invocationCount === 1) {
+      firstRequestPath = requestPath!
+      markFirstStarted()
+      await firstMayFinish
+    } else {
+      markSecondStarted()
+      assert.equal(firstRequestPath === null ? false : fs.existsSync(firstRequestPath), true)
+    }
+    writeResponse(args, ownerEnvelope({ accepted: true }))
+    return {
+      exitCode: 0,
+      terminationSignal: null,
+      stdout: '',
+      stderr: '',
+      stderrTruncated: false,
+    }
+  })
+
+  const first = bridge.reconstruct()
+  await firstStarted
+  const second = bridge.authorizeExecutiveEpoch()
+  await secondStarted
+  releaseFirst()
+  await Promise.all([first, second])
+
+  assert.equal(invocationCount, 2)
+  assert.equal(firstRequestPath === null ? false : fs.existsSync(firstRequestPath), false)
+  assert.equal(fs.existsSync(staleRequestPath), false)
+  assert.equal(fs.existsSync(staleResponsePath), false)
+  for (const unrelatedPath of unrelatedPaths) {
+    assert.equal(fs.readFileSync(unrelatedPath, 'utf8'), 'preserve')
+  }
+  assert.equal(fs.lstatSync(linkedBridgePath).isSymbolicLink(), true)
+  assert.equal(fs.readFileSync(path.join(linkedTarget, 'sentinel.txt'), 'utf8'), 'preserve')
+})
+
+test('Python bridge cleans a partially created request when its request write rejects', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-partial-request-')
+  let failAfterCreate = true
+  let createdRequestPath: string | null = null
+  let commandRuns = 0
+  const bridge = new PythonMissionBridge(
+    fixture.config,
+    async (_executable, args) => {
+      commandRuns += 1
+      writeResponse(args, ownerEnvelope({ accepted: true }))
+      return {
+        exitCode: 0,
+        terminationSignal: null,
+        stdout: '',
+        stderr: '',
+        stderrTruncated: false,
+      }
+    },
+    async (filePath, encoded) => {
+      await fs.promises.writeFile(filePath, encoded, {
+        encoding: 'utf8',
+        flag: 'wx',
+        mode: 0o600,
+      })
+      if (failAfterCreate) {
+        failAfterCreate = false
+        createdRequestPath = filePath
+        assert.equal(fs.existsSync(filePath), true)
+        throw Object.assign(new Error('simulated partial request write failure'), { code: 'EIO' })
+      }
+    },
+  )
+
+  await assert.rejects(
+    () => bridge.reconstruct(),
+    /simulated partial request write failure/,
+  )
+  assert.notEqual(createdRequestPath, null)
+  assert.equal(createdRequestPath === null ? true : fs.existsSync(createdRequestPath), false)
+  assert.deepEqual(
+    fs.readdirSync(fixture.config.runtimeDir).filter((name) => name.startsWith('mission-bridge-')),
+    [],
+  )
+  assert.equal(commandRuns, 0)
+
+  assert.deepEqual(await bridge.reconstruct(), { accepted: true })
+  assert.equal(commandRuns, 1)
+  assert.deepEqual(
+    fs.readdirSync(fixture.config.runtimeDir).filter((name) => name.startsWith('mission-bridge-')),
+    [],
+  )
+})
+
 test('Python bridge invokes only host-bridge through an exact shell-free JSON-file command', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-mission-bridge-'))
   const runtimeDir = path.join(root, 'runtime')
@@ -207,6 +360,75 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
       binding: {
         rootThreadId: 'thread.root',
         executiveEpochId: 'epoch.root',
+      },
+    },
+  })
+
+  const grantRequest = {
+    child_thread_id: 'thread.history',
+    assignment_mode: 'historical_opportunity_scout',
+    assignment: 'Search retained history for one overlooked composable route.',
+    context: { id: 'context:history-scout', revision: 1 },
+    source_families: ['branches', 'evidence'],
+    raw_body_policy: 'metadata_only',
+  }
+  capturedRequest = undefined
+  await bridge.issueHistoricalReadGrant(grantRequest, {
+    rootThreadId: 'thread.root',
+    executiveEpochId: 'epoch.root',
+    childThreadId: 'thread.history',
+    parentThreadId: 'thread.root',
+    depth: 1,
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'issue_historical_read_grant',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      request: grantRequest,
+      binding: {
+        rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
+        childThreadId: 'thread.history',
+        parentThreadId: 'thread.root',
+        depth: 1,
+      },
+    },
+  })
+
+  const grant = {
+    grant_id: 'grant.history.1',
+    assignment_id: 'assignment.history.1',
+  }
+  capturedRequest = undefined
+  await bridge.executeDelegatedRead(request, grant, {
+    rootThreadId: 'thread.root',
+    executiveEpochId: 'epoch.root',
+    callerThreadId: 'thread.history',
+    parentThreadId: 'thread.root',
+    depth: 1,
+    turnId: 'turn.history.1',
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'execute_delegated_read',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      request,
+      grant,
+      binding: {
+        rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
+        callerThreadId: 'thread.history',
+        parentThreadId: 'thread.root',
+        depth: 1,
+        turnId: 'turn.history.1',
       },
     },
   })
