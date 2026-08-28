@@ -362,6 +362,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   readonly formalSignals: AbortSignal[] = []
   readonly nativeMaterialSignals: AbortSignal[] = []
   captureFailuresRemaining = 0
+  captureFailureCode = 'invalid_invocation'
   largeReadContent: string | null = null
   blockCheckpointResponse = false
   blockReconstructionResponse = false
@@ -972,7 +973,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     if (this.captureFailuresRemaining > 0) {
       this.captureFailuresRemaining -= 1
       throw new MissionBridgeError('owner rejected one material capture', 2, [
-        { code: 'invalid_invocation' },
+        { code: this.captureFailureCode },
       ])
     }
     this.nativeBindings.push(structuredClone(binding))
@@ -4733,6 +4734,34 @@ test('one rejected material capture does not discard the rest of a productive ep
     assert.deepEqual(
       harness.bridge.semantics.map(({ request }) => (request as Record<string, unknown>).operation),
       ['interpret_material', 'record_strategy', 'checkpoint', 'record_strategy', 'checkpoint'],
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('native material binding mismatch remains an explicit Mission consistency failure', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const host = createHost(harness)
+  try {
+    const result = await host.run()
+    assert.equal(result.status, 'stopped_semantically')
+    harness.bridge.captureFailuresRemaining = 1
+    harness.bridge.captureFailureCode = 'mission_host_bridge_binding_mismatch'
+
+    await assert.rejects(
+      host.onNativeMaterialObserved(
+        {
+          observationId: 'late.binding-mismatch',
+          materialKind: 'output',
+          content: 'Late material with a contradictory owner binding.',
+          rootThreadId: 'thread.0',
+          parentThreadId: 'thread.0',
+          childThreadId: 'thread.0.child.binding-mismatch',
+        },
+        { signal: new AbortController().signal },
+      ),
+      { name: 'GoalEpochMissionConsistencyError' },
     )
   } finally {
     await cleanup(harness)

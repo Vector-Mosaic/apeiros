@@ -159,6 +159,13 @@ export class GoalEpochStartEffectUnknownError extends Error {
   }
 }
 
+export class GoalEpochMissionConsistencyError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'GoalEpochMissionConsistencyError'
+  }
+}
+
 export type GoalEpochDescendantStatus =
   | 'pending'
   | 'active'
@@ -1376,6 +1383,9 @@ function boundaryErrorLogFields(error: unknown): Record<string, unknown> {
   if (error instanceof GoalEpochStartEffectUnknownError) {
     return { error_class: 'GoalEpochStartEffectUnknownError' }
   }
+  if (error instanceof GoalEpochMissionConsistencyError) {
+    return { error_class: 'GoalEpochMissionConsistencyError' }
+  }
   if (error instanceof JsonRpcResponseError) {
     return {
       error_class: 'JsonRpcResponseError',
@@ -1624,7 +1634,11 @@ export class CodexAppServerBoundary
     })
     this.messageQueue = next.catch((error) => {
       this.logger.error('bridge.boundary.message_failed', boundaryErrorLogFields(error))
-      if (error instanceof GoalDelegationDepthError) {
+      if (
+        error instanceof GoalDelegationDepthError ||
+        error instanceof GoalDelegationParentError ||
+        error instanceof GoalEpochMissionConsistencyError
+      ) {
         this.triggerFatalContainment('mission_consistency_failure', error)
       }
     })
@@ -1724,7 +1738,9 @@ export class CodexAppServerBoundary
     const existing = this.findBinding(threadId)
     if (existing) {
       if (!existing.descendant || existing.descendant.parentThreadId !== parentThreadId) {
-        throw new Error('native child identity changed its Goal parent')
+        throw new GoalEpochMissionConsistencyError(
+          'native child identity changed its Goal parent',
+        )
       }
       return existing
     }
@@ -1761,7 +1777,9 @@ export class CodexAppServerBoundary
     const existing = runtime.materials.get(observationId)
     if (existing) {
       if (stableJson(existing) !== stableJson({ observationId, ...input })) {
-        return Promise.reject(new Error('native material identity changed on replay'))
+        return Promise.reject(
+          new GoalEpochMissionConsistencyError('native material identity changed on replay'),
+        )
       }
       return runtime.pendingMaterials.get(observationId) ?? Promise.resolve()
     }
@@ -2165,7 +2183,7 @@ export class CodexAppServerBoundary
       }
       const goal = coerceThreadGoal(message?.params?.goal)
       if (goal.threadId !== runtime.threadId || goal.objective !== runtime.expectedObjective) {
-        throw new Error('Goal update changed the bounded objective')
+        throw new GoalEpochMissionConsistencyError('Goal update changed the bounded objective')
       }
       runtime.goal = goal
       if (goal.status !== 'active') {
@@ -2219,11 +2237,11 @@ export class CodexAppServerBoundary
 
   protected async handleServerRequest(message: any): Promise<void> {
     if (message?.method !== 'item/tool/call') {
+      this.triggerFatalContainment('unknown_effect', new Error('unsupported server request'))
       this.respondToServerRequest(message.id, {
         success: false,
         contentItems: [{ type: 'inputText', text: 'unsupported server request' }],
       })
-      this.triggerFatalContainment('unknown_effect', new Error('unsupported server request'))
       return
     }
     let call: DynamicToolCall
@@ -2244,16 +2262,16 @@ export class CodexAppServerBoundary
       !binding.runtime.toolNames.has(call.tool) ||
       !this.options.dynamicToolHandler
     ) {
-      this.respondToServerRequest(message.id, {
-        success: false,
-        contentItems: [{ type: 'inputText', text: 'dynamic tool call is outside the active Goal authority' }],
-      })
       if (binding?.descendant) {
         this.triggerFatalContainment(
           'mission_consistency_failure',
           new Error('native child attempted an effectful root tool'),
         )
       }
+      this.respondToServerRequest(message.id, {
+        success: false,
+        contentItems: [{ type: 'inputText', text: 'dynamic tool call is outside the active Goal authority' }],
+      })
       return
     }
     const key = binding.rootThreadId + '\u0000' + call.callId
@@ -2265,14 +2283,14 @@ export class CodexAppServerBoundary
     })
     const cached = this.dynamicToolCalls.get(key)
     if (cached && cached.fingerprint !== fingerprint) {
-      this.respondToServerRequest(message.id, {
-        success: false,
-        contentItems: [{ type: 'inputText', text: 'dynamic tool call id changed on replay' }],
-      })
       this.triggerFatalContainment(
         'unknown_effect',
         new Error('dynamic tool call id changed after an effect may have occurred'),
       )
+      this.respondToServerRequest(message.id, {
+        success: false,
+        contentItems: [{ type: 'inputText', text: 'dynamic tool call id changed on replay' }],
+      })
       return
     }
     const operationSignal = binding.runtime.dynamicOperationController.signal

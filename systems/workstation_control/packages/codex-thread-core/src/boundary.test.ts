@@ -2234,6 +2234,31 @@ test('a depth-three thread-start event fails closed even without a collaboration
   assert.match(boundary.getReadyReason() ?? '', /maximum depth 2/)
 })
 
+test('a child thread changing its registered parent remains a Mission consistency failure', async () => {
+  const stopContexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onMissionFence: async (context) => {
+      stopContexts.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('registered-child'))
+
+  await assert.rejects(
+    boundary.deliver({
+      method: 'thread/started',
+      params: {
+        thread: { id: 'registered-child', parentThreadId: 'different-parent' },
+      },
+    }),
+    /changed its Goal parent/,
+  )
+  await boundary.waitForFatalBoundaryFence()
+
+  assert.equal(stopContexts[0]?.reason, 'mission_consistency_failure')
+  assert.match(boundary.getReadyReason() ?? '', /changed its Goal parent/)
+})
+
 test('unexpected legacy V2 malformed envelopes do not create custody or reparent children', async () => {
   const observed: GoalEpochNativeMaterialObservation[] = []
   const boundary = new FakeGoalBoundary({

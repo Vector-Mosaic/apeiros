@@ -17,7 +17,10 @@ import type {
   GoalEpochStopResult,
   GoalEpochSuspensionReason,
 } from '../../../packages/codex-thread-core/dist/index.js'
-import { GoalEpochCancelledError } from '../../../packages/codex-thread-core/dist/index.js'
+import {
+  GoalEpochCancelledError,
+  GoalEpochMissionConsistencyError,
+} from '../../../packages/codex-thread-core/dist/index.js'
 
 import type { MissionHostConfig } from './config.js'
 import {
@@ -702,18 +705,12 @@ function modelMissionUsage(
   }
 }
 
-function isLocalMaterialCaptureRejection(error: unknown): boolean {
-  if (!(error instanceof MissionBridgeError) || error.ownerErrors.length === 0) {
+function materialCaptureHasOwnerCode(error: unknown, expectedCode: string): boolean {
+  if (!(error instanceof MissionBridgeError)) {
     return false
   }
-  const localCodes = new Set([
-    'invalid_invocation',
-    'mission_host_bridge_request_invalid',
-    'mission_operation_request_invalid',
-    'stale_command',
-  ])
-  return error.ownerErrors.every(
-    (item) => isRecord(item) && typeof item.code === 'string' && localCodes.has(item.code),
+  return error.ownerErrors.some(
+    (item) => isRecord(item) && item.code === expectedCode,
   )
 }
 
@@ -2492,8 +2489,11 @@ export class MissionHost {
         operationSignal(this.operatorSignal, context),
       )
     } catch (error) {
-      if (!isLocalMaterialCaptureRejection(error)) {
-        throw error
+      if (materialCaptureHasOwnerCode(error, 'mission_host_bridge_binding_mismatch')) {
+        throw new GoalEpochMissionConsistencyError(
+          'native material capture differs from its retained Executive Epoch binding',
+          { cause: error },
+        )
       }
       console.error(JSON.stringify({
         timestamp: new Date().toISOString(),
