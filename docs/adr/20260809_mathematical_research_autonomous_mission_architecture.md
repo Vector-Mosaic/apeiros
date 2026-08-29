@@ -65,6 +65,26 @@ complete proof or disproof opens a preservation-first A1 hold and fresh-context
 adversarial review. It does not automatically move proof state or trigger
 public disclosure.
 
+Candidate A1 triage is a proof-neutral membrane before Admission. One
+role-disjoint directly assigned reviewer receives the exact frozen Candidate
+revision and only the transitive mathematical owner revisions that Candidate
+actually cites as support. The review may end only as `invalidated` or
+`admission_ready`. `invalidated` requires a concrete preserved mathematical
+defect sufficient, if correct, to defeat that exact complete-target claim; the
+captured review submission and its reserved Evidence revision preserve that
+newly discovered defect without requiring it to have existed as prior Candidate
+Evidence. Author withdrawal, reduced confidence, generic uncertainty, theorem
+significance, desire for more review, or missing independent confirmation does
+not resolve the exact A1. `admission_ready` records that no material objection
+remains but keeps the A1 protected for a separate Admission decision. Neither
+disposition changes Strategy, canonical truth, or public state, and neither
+requires a quorum or another mandatory review round.
+
+Admission binds that exact Candidate revision and the transitive mathematical
+basis it actually relies upon. Additional related material elsewhere in the
+Workspace cannot enlarge the Admission case or create a new readiness
+obligation merely because it exists.
+
 ### Operational authority
 
 An exact owner decision or an applicable system policy controls maximum spend,

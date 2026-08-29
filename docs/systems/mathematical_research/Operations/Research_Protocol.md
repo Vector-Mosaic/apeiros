@@ -382,6 +382,29 @@ judgment and cannot write Mission state or establish truth. A later Candidate
 revision may explicitly retract, demote, or correct its current complete-target
 reach with mathematical basis; the earlier revision and A1 remain preserved.
 
+Assign one role-disjoint direct-child Candidate A1 triage reviewer to the exact
+frozen Candidate and only the transitive mathematical owner revisions that the
+Candidate itself cites. The reviewer may use only `usage`, `retrieve`, and
+`submit`. Treat the exact captured submission as the source for the reserved
+triage Evidence; optional cited Evidence must already be inside that frozen
+closure. Do not expand the review or any later Admission case merely because
+related Workspace material exists.
+
+The reviewer may submit only:
+
+- `invalidated`, with a concrete mathematical defect and exact explanation of
+  why it defeats that complete-target claim; or
+- `admission_ready`, with no remaining material objection at this triage
+  boundary and no concrete defect.
+
+Generic skepticism, uncertainty, low confidence, theorem significance, desire
+for more review, author withdrawal, or missing independent confirmation cannot
+invalidate or otherwise resolve A1. Do not add a second mandatory reviewer,
+quorum, score, or review round. `invalidated` resolves only the exact reviewed
+A1 while preserving immutable history. `admission_ready` leaves the A1 OPEN
+for the separate Admission authority. Neither disposition changes Strategy,
+canonical mathematics, Mission lifecycle, or public state.
+
 Before any canonical admission could be considered, require:
 
 - exact statement, hypotheses, domain, normalization, and dependency graph;

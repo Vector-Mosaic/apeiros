@@ -96,6 +96,8 @@ HISTORICAL_RELATIONSHIP_KINDS = (
     "capture_artifact",
     "capture_lineage",
 )
+CANDIDATE_A1_REVIEW_MODES = ("usage", "retrieve", "submit")
+CANDIDATE_A1_REVIEW_DISPOSITIONS = ("invalidated", "admission_ready")
 
 
 class MissionOperationContractError(ValueError):
@@ -1643,6 +1645,134 @@ def validate_historical_read_grant_request(
     return deep_freeze(deep_thaw(value))
 
 
+def candidate_a1_review_grant_input_schema() -> Mapping[str, Any]:
+    """Return the closed root input for one exact direct-child A1 review."""
+
+    return deep_freeze(
+        _closed(
+            {
+                "child_thread_id": _TEXT,
+                "assignment": _TEXT,
+                "context": _closed(
+                    {
+                        "id": _EXISTING_CONTEXT_RECORD_ID,
+                        "revision": {"type": "integer", "minimum": 1},
+                    }
+                ),
+                "candidate_ref": _closed(
+                    {
+                        "id": _EXISTING_CANDIDATE_RECORD_ID,
+                        "revision": {"type": "integer", "minimum": 1},
+                        "payload_sha256": _LOWER_SHA256,
+                    }
+                ),
+            }
+        )
+    )
+
+
+def validate_candidate_a1_review_grant_request(
+    value: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Validate one root-originating A1 review grant request without owner facts."""
+
+    if not isinstance(value, Mapping):
+        raise MissionOperationContractError(
+            "candidate_a1_review_grant_request_invalid",
+            "$",
+            "Candidate A1 review grant request must be one object.",
+        )
+    schema = deep_thaw(candidate_a1_review_grant_input_schema())
+    violations = _schema_violations(value, schema, schema, "$")
+    if violations:
+        location, message = violations[0]
+        raise MissionOperationContractError(
+            "candidate_a1_review_grant_request_invalid",
+            location,
+            message,
+        )
+    return deep_freeze(deep_thaw(value))
+
+
+def candidate_a1_review_request_schema() -> Mapping[str, Any]:
+    """Return the closed child request union for the separate A1 review plane."""
+
+    evidence_ref = _closed(
+        {
+            "id": _EVIDENCE_RECORD_ID,
+            "revision": {"type": "integer", "minimum": 1},
+            "payload_sha256": _LOWER_SHA256,
+        }
+    )
+    concrete_defect = _closed(
+        {
+            "exact_defect": _TEXT,
+            "affected_scope": _TEXT,
+            "sufficiency_basis": _TEXT,
+        }
+    )
+    return deep_freeze(
+        {
+            "oneOf": [
+                _closed({"mode": {"const": "usage"}}),
+                _closed(
+                    {
+                        "mode": {"const": "retrieve"},
+                        "page_size": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 50,
+                        },
+                        "cursor": _TEXT,
+                    },
+                    required=("mode",),
+                ),
+                _closed(
+                    {
+                        "mode": {"const": "submit"},
+                        "disposition": _enum(*CANDIDATE_A1_REVIEW_DISPOSITIONS),
+                        "review_finding": _TEXT,
+                        "cited_basis": _array(evidence_ref),
+                        "concrete_defects": _array(concrete_defect),
+                        "no_remaining_material_objection": {"type": "boolean"},
+                        "limitations": _TEXTS,
+                        "non_inferences": _TEXTS,
+                    },
+                    required=(
+                        "mode",
+                        "disposition",
+                        "review_finding",
+                        "no_remaining_material_objection",
+                    ),
+                ),
+            ]
+        }
+    )
+
+
+def validate_candidate_a1_review_request(
+    value: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Validate one child-originating request without accepting caller facts."""
+
+    if not isinstance(value, Mapping):
+        raise MissionOperationContractError(
+            "candidate_a1_review_request_invalid",
+            "$",
+            "Candidate A1 review request must be one object.",
+        )
+    schema = deep_thaw(candidate_a1_review_request_schema())
+    violations = _schema_violations(value, schema, schema, "$")
+    if violations:
+        location, message = violations[0]
+        raise MissionOperationContractError(
+            "candidate_a1_review_request_invalid",
+            location,
+            message,
+        )
+    return deep_freeze(deep_thaw(value))
+
+
 def _semantic_request_schema(
     operation: str,
     *,
@@ -1966,7 +2096,7 @@ def project_model_operations(
 
 
 def project_mission_host_model_projection() -> Mapping[str, Any]:
-    """Project the root console, delegated alias, and root grant input together."""
+    """Project the root console and its separate delegated specialist planes."""
 
     return deep_freeze(
         {
@@ -1987,6 +2117,15 @@ def project_mission_host_model_projection() -> Mapping[str, Any]:
                 "grant_input_schema": deep_thaw(
                     historical_read_grant_input_schema()
                 ),
+            },
+            "candidate_a1_review_tool": {
+                "name": "rh_mission_a1_review",
+                "grant_tool_name": "rh_mission_a1_review_grant",
+                "page_tool_name": "rh_mission_a1_review_page",
+                "grant_input_schema": deep_thaw(
+                    candidate_a1_review_grant_input_schema()
+                ),
+                "request_schema": deep_thaw(candidate_a1_review_request_schema()),
             },
         }
     )
@@ -2239,6 +2378,8 @@ def validate_semantic_result(operation: str, value: Mapping[str, Any]) -> Mappin
 
 
 __all__ = [
+    "CANDIDATE_A1_REVIEW_DISPOSITIONS",
+    "CANDIDATE_A1_REVIEW_MODES",
     "CHECKPOINT",
     "HISTORICAL_ASSIGNMENT_MODES",
     "HISTORICAL_RAW_BODY_POLICIES",
@@ -2278,7 +2419,11 @@ __all__ = [
     "project_operation_capabilities",
     "semantic_request_schema",
     "semantic_result_schema",
+    "candidate_a1_review_grant_input_schema",
+    "candidate_a1_review_request_schema",
     "historical_read_grant_input_schema",
+    "validate_candidate_a1_review_grant_request",
+    "validate_candidate_a1_review_request",
     "validate_historical_read_request",
     "validate_historical_read_grant_request",
     "validate_semantic_request",

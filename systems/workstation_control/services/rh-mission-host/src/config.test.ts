@@ -70,6 +70,86 @@ function oneToolProjection(tool: string, operations: string[]): Record<string, u
   }
 }
 
+function closedSchema(
+  properties: Record<string, unknown>,
+  required: string[] = Object.keys(properties),
+): Record<string, unknown> {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    properties,
+    required,
+  }
+}
+
+function exactRefSchema(prefix: 'candidate' | 'evidence'): Record<string, unknown> {
+  return closedSchema({
+    id: { type: 'string', pattern: `^(?:${prefix}):` },
+    revision: { type: 'integer', minimum: 1 },
+    payload_sha256: { type: 'string', pattern: '^[0-9a-f]{64}(?![\\s\\S])' },
+  })
+}
+
+function ownerArraySchema(items: Record<string, unknown>, minItems = 0): Record<string, unknown> {
+  return {
+    type: 'array',
+    items,
+    minItems,
+    uniqueItems: true,
+  }
+}
+
+function candidateA1ReviewProjection(): Record<string, unknown> {
+  const text = { type: 'string', minLength: 1 }
+  const evidenceRef = exactRefSchema('evidence')
+  return {
+    name: 'rh_mission_a1_review',
+    grant_tool_name: 'rh_mission_a1_review_grant',
+    page_tool_name: 'rh_mission_a1_review_page',
+    grant_input_schema: closedSchema({
+      child_thread_id: text,
+      assignment: text,
+      context: closedSchema({
+        id: { type: 'string', pattern: '^(?:context):' },
+        revision: { type: 'integer', minimum: 1 },
+      }),
+      candidate_ref: exactRefSchema('candidate'),
+    }),
+    request_schema: {
+      oneOf: [
+        closedSchema({ mode: { const: 'usage' } }),
+        closedSchema(
+          {
+            mode: { const: 'retrieve' },
+            page_size: { type: 'integer', minimum: 1, maximum: 50 },
+            cursor: text,
+          },
+          ['mode'],
+        ),
+        closedSchema(
+          {
+            mode: { const: 'submit' },
+            disposition: { type: 'string', enum: ['invalidated', 'admission_ready'] },
+            review_finding: text,
+            cited_basis: ownerArraySchema(evidenceRef),
+            concrete_defects: ownerArraySchema(
+              closedSchema({
+                exact_defect: text,
+                affected_scope: text,
+                sufficiency_basis: text,
+              }),
+            ),
+            no_remaining_material_objection: { type: 'boolean' },
+            limitations: ownerArraySchema(text),
+            non_inferences: ownerArraySchema(text),
+          },
+          ['mode', 'disposition', 'review_finding', 'no_remaining_material_objection'],
+        ),
+      ],
+    },
+  }
+}
+
 function modelProjection(): Record<string, unknown> {
   const rootOperations = [
     'orient',
@@ -143,6 +223,7 @@ function modelProjection(): Record<string, unknown> {
         ],
       },
     },
+    candidate_a1_review_tool: candidateA1ReviewProjection(),
   }
 }
 
@@ -252,6 +333,14 @@ test('config owns only fixed transport identity and model launch facts', () => {
   assert.equal(config.historicalReadModelProjection.usageIndex.tool, 'rh_mission_history')
   assert.equal(config.historicalReadModelProjection.usageIndex.semantic_operation_count, 2)
   assert.equal(config.historicalReadGrantInputSchema.additionalProperties, false)
+  assert.equal(config.candidateA1ReviewGrantInputSchema.additionalProperties, false)
+  assert.deepEqual(
+    ((config.candidateA1ReviewRequestSchema.oneOf as Array<Record<string, unknown>>).map(
+      (branch) =>
+        ((branch.properties as Record<string, Record<string, unknown>>).mode).const,
+    )),
+    ['usage', 'retrieve', 'submit'],
+  )
   assert.deepEqual(config.trustedMcpServerIds, [])
   assert.deepEqual(config.trustedAppIds, [])
 })
@@ -439,6 +528,42 @@ test('config rejects historical alias or grant-contract drift', () => {
   delete properties.raw_body_policy
   fs.writeFileSync(grantFixture.projectionPath, JSON.stringify(grantProjection))
   assert.throws(() => readMissionHostConfig('mission.rh', grantFixture.overrides), /grant input properties/)
+})
+
+test('config rejects Candidate A1 review tool or owner schema drift', () => {
+  const toolFixture = fixture()
+  const toolProjection = modelProjection()
+  const reviewTool = toolProjection.candidate_a1_review_tool as Record<string, unknown>
+  reviewTool.page_tool_name = 'rh_mission_page'
+  fs.writeFileSync(toolFixture.projectionPath, JSON.stringify(toolProjection))
+  assert.throws(() => readMissionHostConfig('mission.rh', toolFixture.overrides), /tool names differ/)
+
+  const grantFixture = fixture()
+  const grantProjection = modelProjection()
+  const grantTool = grantProjection.candidate_a1_review_tool as Record<string, unknown>
+  const grantSchema = grantTool.grant_input_schema as Record<string, unknown>
+  const grantProperties = grantSchema.properties as Record<string, unknown>
+  delete grantProperties.candidate_ref
+  fs.writeFileSync(grantFixture.projectionPath, JSON.stringify(grantProjection))
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', grantFixture.overrides),
+    /grant input schema properties has the wrong closed shape/,
+  )
+
+  const requestFixture = fixture()
+  const requestProjection = modelProjection()
+  const requestTool = requestProjection.candidate_a1_review_tool as Record<string, unknown>
+  const requestSchema = requestTool.request_schema as Record<string, unknown>
+  const branches = requestSchema.oneOf as Array<Record<string, unknown>>
+  const submit = branches[2]!
+  const submitProperties = submit.properties as Record<string, unknown>
+  const disposition = submitProperties.disposition as Record<string, unknown>
+  disposition.enum = ['invalidated']
+  fs.writeFileSync(requestFixture.projectionPath, JSON.stringify(requestProjection))
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', requestFixture.overrides),
+    /disposition schema differs from the pinned owner contract/,
+  )
 })
 
 test('runtime lock rejects a second live owner and releases by token', async () => {

@@ -1552,6 +1552,416 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             [name for name in removed if hasattr(MissionInterface, name)]
         )
 
+    def test_candidate_a1_review_grant_is_transitive_bounded_and_replayable(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        basis_context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:context.a1-basis",
+                "subject": "Exact mathematical basis for one A1 fixture",
+                "question": "Which exact normalization does the premise use?",
+                "material": [
+                    {
+                        "id": "mission:mission.1",
+                        "why": "The current Mission fixes the target and normalization.",
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(basis_context["status"], "completed", basis_context)
+        premise = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.a1-premise",
+                "proposal_kind": "lemma",
+                "exact_statement": "The normalized premise has the required sign.",
+                "standing": {
+                    "status": "open",
+                    "basis": "The exact premise remains under review.",
+                },
+                "supporting_refs": [{"id": "context:context.a1-basis"}],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        auxiliary = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.a1-auxiliary",
+                "proposal_kind": "lemma",
+                "exact_statement": "The auxiliary estimate is compatible with the premise.",
+                "standing": {
+                    "status": "open",
+                    "basis": "The synthesis determines only local compatibility.",
+                },
+            },
+            executive_epoch_id=epoch_id,
+        )
+        unrelated = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.a1-unrelated",
+                "proposal_kind": "lemma",
+                "exact_statement": "This workspace-near record is unrelated.",
+                "standing": {
+                    "status": "open",
+                    "basis": "It is deliberately outside the A1 basis.",
+                },
+            },
+            executive_epoch_id=epoch_id,
+        )
+        for response in (premise, auxiliary, unrelated):
+            self.assertEqual(response["status"], "completed", response)
+        synthesis = self._execute(
+            SYNTHESIZE,
+            {
+                "relation_question": "Do the premise and auxiliary estimate compose?",
+                "inputs": [
+                    {
+                        "id": "candidate:candidate.a1-premise",
+                        "role": "normalized premise",
+                    },
+                    {
+                        "id": "candidate:candidate.a1-auxiliary",
+                        "role": "auxiliary estimate",
+                    },
+                ],
+                "compatibility_analysis": "The two exact meanings share one normalization.",
+                "derivation_or_incompatibility": "They yield one local composition claim.",
+                "scope": "The two exact Candidate revisions only.",
+                "strength": "proof_outline",
+                "edge_survival": "The local composition survives this exact check.",
+                "consequences": [
+                    {
+                        "kind": "evidence",
+                        "evidence_id": "evidence:evidence.a1-composition",
+                        "statement": "The exact premise and auxiliary estimate compose locally.",
+                        "scope": "The two exact Candidate inputs.",
+                        "strength": "proof_outline",
+                        "semantic_role": "composition",
+                        "limitations": ["No complete RH conclusion follows by itself."],
+                        "non_inferences": ["Do not infer RH from this local composition."],
+                        "decision_consequence": "The complete Candidate may cite this basis.",
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(synthesis["status"], "completed", synthesis)
+        complete = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.a1-complete",
+                "proposal_kind": "mathematical_statement",
+                "exact_statement": "The cited exact composition completes a proof of RH.",
+                "scope_and_reach": "complete unconditional proof of RH",
+                "complete_target_claim": {
+                    "target": "riemann_hypothesis",
+                    "disposition": "proof",
+                },
+                "standing": {
+                    "status": "open",
+                    "basis": "Purported complete-target claim awaiting independent triage.",
+                },
+                "supporting_refs": [{"id": "evidence:evidence.a1-composition"}],
+                "genealogy": [
+                    {
+                        "relation": "derived_from",
+                        "candidate": {
+                            "id": "candidate:candidate.a1-unrelated"
+                        },
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(complete["status"], "completed", complete)
+        a1_ref = complete["result"]["open_candidate_a1"]["candidate_ref"]
+        review_context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:context.a1-review",
+                "subject": "Independent exact Candidate A1 review",
+                "question": "Does the frozen complete claim survive reconstruction?",
+                "material": [
+                    {
+                        "id": "candidate:candidate.a1-complete",
+                        "why": "This is the exact frozen complete-target claim.",
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(review_context["status"], "completed", review_context)
+        child_thread_id = "child-thread:candidate-a1-reviewer"
+        owner_binding = {
+            "project_id": "project.rh",
+            "mission_id": "mission.1",
+            "executive_epoch_id": epoch_id,
+            "root_thread_id": self.goal_thread_id,
+            "actual_child_thread_id": child_thread_id,
+            "actual_parent_thread_id": self.goal_thread_id,
+            "actual_depth": 1,
+        }
+        grant = self.interface.issue_candidate_a1_review_grant(
+            {
+                "child_thread_id": child_thread_id,
+                "assignment": "Independently reconstruct the exact frozen A1.",
+                "context": {"id": "context:context.a1-review", "revision": 1},
+                "candidate_ref": {
+                    "id": "candidate:candidate.a1-complete",
+                    "revision": a1_ref["revision"],
+                    "payload_sha256": a1_ref["payload_sha256"],
+                },
+            },
+            binding=owner_binding,
+        )
+        closure_ids = {
+            f"{item['kind']}:{item['identity']}"
+            for item in grant["source_closure"]
+        }
+        self.assertEqual(
+            closure_ids,
+            {
+                "evidence:evidence.a1-composition",
+                "candidate:candidate.a1-premise",
+                "candidate:candidate.a1-auxiliary",
+                "context:context.a1-basis",
+            },
+        )
+        self.assertNotIn("candidate:candidate.a1-unrelated", closure_ids)
+
+        usage = self.interface.execute_candidate_a1_review(
+            {"mode": "usage"}, grant=grant, binding=owner_binding
+        )
+        self.assertEqual(usage["allowed_modes"], ("usage", "retrieve", "submit"))
+        retrieved_ids: set[str] = set()
+        cursor = None
+        while True:
+            retrieve_request = {"mode": "retrieve", "page_size": 2}
+            if cursor is not None:
+                retrieve_request["cursor"] = cursor
+            retrieved = self.interface.execute_candidate_a1_review(
+                retrieve_request,
+                grant=grant,
+                binding=owner_binding,
+            )
+            retrieved_ids.update(
+                f"{item['reference']['kind']}:{item['reference']['identity']}"
+                for item in retrieved["items"]
+            )
+            cursor = retrieved["next_cursor"]
+            if cursor is None:
+                break
+        self.assertEqual(
+            retrieved_ids,
+            {
+                "candidate:candidate.a1-complete",
+                "context:context.a1-review",
+                *closure_ids,
+            },
+        )
+
+        submission = {
+            "mode": "submit",
+            "disposition": "admission_ready",
+            "review_finding": (
+                "Independent reconstruction found no remaining material objection."
+            ),
+            "no_remaining_material_objection": True,
+            "limitations": ["This triage has no canonical or public effect."],
+        }
+        first = self.interface.execute_candidate_a1_review(
+            submission,
+            grant=grant,
+            binding=owner_binding,
+        )
+        self.assertFalse(first["replayed"])
+        triaged = next(
+            item
+            for item in self.store.list_mission_candidate_a1_bindings("mission.1")
+            if item.candidate_id == "candidate.a1-complete"
+        )
+        self.assertEqual(triaged.triage_disposition, "admission_ready")
+        self.assertEqual(triaged.hold_lifecycle, "open")
+        reopened = MissionInterface.open(
+            self.interface.workspace_root,
+            expected_project_id="project.rh",
+            expected_mission_id="mission.1",
+        )
+        replay = reopened.execute_candidate_a1_review(
+            submission,
+            grant=grant,
+            binding=owner_binding,
+        )
+        self.assertTrue(replay["replayed"])
+        admission_ready_projection = next(
+            item
+            for item in reopened.reconstruct()["recovery_opening"][
+                "open_candidate_a1"
+            ]
+            if item["candidate_ref"]["identity"] == "candidate.a1-complete"
+        )
+        self.assertEqual(
+            admission_ready_projection["triage"]["disposition"],
+            "admission_ready",
+        )
+        admission_ready_readbacks = reopened.reconstruct(
+            selected_readback_handles=[
+                admission_ready_projection["retrieval_handle"],
+                admission_ready_projection["triage"]["retrieval_handle"],
+            ]
+        )["selected_readback"]
+        self.assertEqual(
+            admission_ready_readbacks[0]["candidate_a1"]["triage"],
+            admission_ready_projection["triage"],
+        )
+        self.assertEqual(
+            admission_ready_readbacks[1]["document"]["subject"]["disposition"],
+            "admission_ready",
+        )
+        before_changed = int(self.store.read_metadata()["current_project_commit"])
+        with self.assertRaises((StaleCommandError, ValueError)):
+            self.interface.execute_candidate_a1_review(
+                {
+                    **submission,
+                    "review_finding": "Changed replay must remain inert.",
+                },
+                grant=grant,
+                binding=owner_binding,
+            )
+        self.assertEqual(
+            int(self.store.read_metadata()["current_project_commit"]),
+            before_changed,
+        )
+
+        invalid_candidate = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.a1-invalidated",
+                "proposal_kind": "mathematical_statement",
+                "exact_statement": "A second exact composition purports to prove RH.",
+                "scope_and_reach": "complete unconditional proof of RH",
+                "complete_target_claim": {
+                    "target": "riemann_hypothesis",
+                    "disposition": "proof",
+                },
+                "standing": {
+                    "status": "open",
+                    "basis": "Purported complete-target claim awaiting review.",
+                },
+                "supporting_refs": [{"id": "evidence:evidence.a1-composition"}],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(invalid_candidate["status"], "completed", invalid_candidate)
+        invalid_ref = invalid_candidate["result"]["open_candidate_a1"][
+            "candidate_ref"
+        ]
+        invalid_context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:context.a1-invalidation-review",
+                "subject": "Independent review of the second frozen A1",
+                "question": "Does one newly discovered defect defeat the claim?",
+                "material": [
+                    {
+                        "id": "candidate:candidate.a1-invalidated",
+                        "why": "This is the exact Candidate under review.",
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(invalid_context["status"], "completed", invalid_context)
+        invalid_child = "child-thread:candidate-a1-invalidator"
+        invalid_binding = {
+            **owner_binding,
+            "actual_child_thread_id": invalid_child,
+        }
+        invalid_grant = self.interface.issue_candidate_a1_review_grant(
+            {
+                "child_thread_id": invalid_child,
+                "assignment": "Independently test the second frozen A1.",
+                "context": {
+                    "id": "context:context.a1-invalidation-review",
+                    "revision": 1,
+                },
+                "candidate_ref": {
+                    "id": "candidate:candidate.a1-invalidated",
+                    "revision": invalid_ref["revision"],
+                    "payload_sha256": invalid_ref["payload_sha256"],
+                },
+            },
+            binding=invalid_binding,
+        )
+        invalidated = self.interface.execute_candidate_a1_review(
+            {
+                "mode": "submit",
+                "disposition": "invalidated",
+                "review_finding": "A quantified implication fails at its stated domain.",
+                "concrete_defects": [
+                    {
+                        "exact_defect": "The implication omits the required boundary case.",
+                        "affected_scope": "The claimed unconditional final implication.",
+                        "sufficiency_basis": (
+                            "Without that boundary case, the conclusion does not follow."
+                        ),
+                    }
+                ],
+                "no_remaining_material_objection": False,
+            },
+            grant=invalid_grant,
+            binding=invalid_binding,
+        )
+        self.assertEqual(invalidated["disposition"], "invalidated")
+        invalid_binding_state = next(
+            item
+            for item in self.store.list_mission_candidate_a1_bindings("mission.1")
+            if item.candidate_id == "candidate.a1-invalidated"
+        )
+        self.assertEqual(invalid_binding_state.triage_disposition, "invalidated")
+        self.assertEqual(invalid_binding_state.hold_lifecycle, "resolved")
+        invalid_candidate_handle = (
+            "candidate:candidate.a1-invalidated@"
+            f"{invalid_ref['revision']}"
+        )
+        invalid_triage_handle = (
+            f"evidence:{invalidated['triage_evidence_ref']['evidence_id']}"
+            f"@{invalidated['triage_evidence_ref']['revision']}"
+        )
+        invalid_readbacks = MissionInterface.open(
+            self.interface.workspace_root,
+            expected_project_id="project.rh",
+            expected_mission_id="mission.1",
+        ).reconstruct(
+            selected_readback_handles=[
+                invalid_candidate_handle,
+                invalid_triage_handle,
+            ]
+        )["selected_readback"]
+        self.assertEqual(
+            invalid_readbacks[0]["candidate_a1"]["hold_lifecycle"],
+            "resolved",
+        )
+        self.assertEqual(
+            invalid_readbacks[0]["candidate_a1"]["triage"]["disposition"],
+            "invalidated",
+        )
+        self.assertEqual(
+            invalid_readbacks[0]["candidate_a1"]["triage"]["retrieval_handle"],
+            invalid_triage_handle,
+        )
+        self.assertEqual(
+            invalid_readbacks[1]["document"]["subject"]["concrete_defects"][0][
+                "exact_defect"
+            ],
+            "The implication omits the required boundary case.",
+        )
+
     def test_semantic_validation_failures_are_scoped_and_write_nothing(self) -> None:
         before_absent = dict(self.store.read_metadata())
         absent = self._execute(

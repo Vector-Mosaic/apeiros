@@ -212,6 +212,17 @@ revision of the same Candidate does not hide, relabel, or discharge an earlier
 exact A1: recovery and the checkpoint guard enumerate each still-OPEN Candidate
 revision independently; resolved holds remain historical and cease blocking.
 
+Current source can assign one exact registered direct child as an independent
+Candidate A1 triage reviewer. Its caller-bound projection supports only
+`usage`, paged `retrieve`, and one `submit` over the frozen Candidate revision
+and the transitive mathematical owner revisions the Candidate itself cites.
+Related Workspace material does not expand this review basis. The exact
+submission is captured once as Raw Capture source material and deterministically
+becomes the reserved triage Evidence; optional `cited_basis` entries may name
+only Evidence already inside that frozen closure.
+
+[Private operational or separate-project material omitted.]
+
 ## Strategy-controlled formal execution
 
 A formal Session exists only when current Strategy contains one deliberately

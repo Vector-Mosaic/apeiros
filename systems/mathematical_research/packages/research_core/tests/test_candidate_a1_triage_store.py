@@ -507,7 +507,6 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
                         "The omitted residue defeats the equality required by the "
                         "complete-target implication."
                     ),
-                    supporting_evidence=(support,),
                 ),
             ),
             no_remaining_material_objection=False,

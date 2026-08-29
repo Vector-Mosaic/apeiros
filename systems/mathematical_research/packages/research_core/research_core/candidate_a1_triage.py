@@ -275,29 +275,17 @@ class CandidateA1ConcreteDefect:
     exact_defect: str
     affected_scope: str
     sufficiency_basis: str
-    supporting_evidence: tuple[EvidenceRevisionRef, ...]
 
     def __post_init__(self) -> None:
         _require_text(self.exact_defect, "concrete defect")
         _require_text(self.affected_scope, "concrete defect scope")
         _require_text(self.sufficiency_basis, "concrete defect sufficiency basis")
-        supporting = tuple(self.supporting_evidence)
-        if not supporting:
-            raise ValueError("a concrete defect requires supporting Evidence")
-        if any(type(item) is not EvidenceRevisionRef for item in supporting):
-            raise TypeError("defect support requires exact EvidenceRevisionRef values")
-        if len(supporting) != len(set(supporting)):
-            raise ValueError("defect supporting Evidence must not contain duplicates")
-        object.__setattr__(self, "supporting_evidence", tuple(sorted(supporting)))
 
     def to_payload(self) -> dict[str, Any]:
         return {
             "exact_defect": self.exact_defect,
             "affected_scope": self.affected_scope,
             "sufficiency_basis": self.sufficiency_basis,
-            "supporting_evidence": [
-                item.to_payload() for item in self.supporting_evidence
-            ],
         }
 
     @classmethod
@@ -309,23 +297,14 @@ class CandidateA1ConcreteDefect:
                     "exact_defect",
                     "affected_scope",
                     "sufficiency_basis",
-                    "supporting_evidence",
                 }
             ),
             location="concrete defect",
         )
-        supporting = payload["supporting_evidence"]
-        if not isinstance(supporting, Sequence) or isinstance(
-            supporting, (str, bytes, bytearray)
-        ):
-            raise ValueError("concrete defect supporting_evidence must be an array")
         return cls(
             exact_defect=payload["exact_defect"],
             affected_scope=payload["affected_scope"],
             sufficiency_basis=payload["sufficiency_basis"],
-            supporting_evidence=tuple(
-                EvidenceRevisionRef.from_payload(item) for item in supporting
-            ),
         )
 
 
@@ -376,8 +355,6 @@ def _normalize_evidence_refs(
 
 def _normalize_defects(
     values: Sequence[CandidateA1ConcreteDefect],
-    *,
-    mission_id: str,
 ) -> tuple[CandidateA1ConcreteDefect, ...]:
     if isinstance(values, (str, bytes, bytearray)):
         raise ValueError("concrete_defects must be an array")
@@ -386,12 +363,6 @@ def _normalize_defects(
         raise TypeError(
             "concrete_defects requires exact CandidateA1ConcreteDefect values"
         )
-    if any(
-        reference.mission_id != mission_id
-        for defect in defects
-        for reference in defect.supporting_evidence
-    ):
-        raise ValueError("defect support must belong to the Candidate Mission")
     keyed = [(canonical_json_bytes(item.to_payload()), item) for item in defects]
     if len(keyed) != len({key for key, _ in keyed}):
         raise ValueError("concrete_defects must not contain duplicates")
@@ -466,7 +437,6 @@ class CandidateA1TriageRecord:
         )
         defects = _normalize_defects(
             self.concrete_defects,
-            mission_id=self.candidate_ref.mission_id,
         )
         limitations = _normalize_texts(self.limitations, "limitations")
         non_inferences = _normalize_texts(self.non_inferences, "non_inferences")
@@ -487,12 +457,6 @@ class CandidateA1TriageRecord:
                 raise ValueError(
                     "admission_ready must state no remaining material objection"
                 )
-        defect_support = {
-            reference for defect in defects for reference in defect.supporting_evidence
-        }
-        if not defect_support.issubset(set(basis)):
-            raise ValueError("every defect support ref must appear in cited_basis")
-
         object.__setattr__(self, "cited_basis", basis)
         object.__setattr__(self, "concrete_defects", defects)
         object.__setattr__(self, "limitations", limitations)
@@ -574,25 +538,13 @@ def prepare_candidate_a1_triage(
         raise TypeError("reviewer requires exact CandidateA1ReviewerProvenance")
     defects = _normalize_defects(
         concrete_defects,
-        mission_id=candidate_ref.mission_id,
     )
     supplied_basis = _normalize_evidence_refs(
         cited_basis,
         mission_id=candidate_ref.mission_id,
         location="cited_basis",
     )
-    basis = tuple(
-        sorted(
-            {
-                *supplied_basis,
-                *(
-                    reference
-                    for defect in defects
-                    for reference in defect.supporting_evidence
-                ),
-            }
-        )
-    )
+    basis = supplied_basis
     normalized_limitations = _normalize_texts(limitations, "limitations")
     normalized_non_inferences = _normalize_texts(non_inferences, "non_inferences")
     normalized_non_inferences = tuple(

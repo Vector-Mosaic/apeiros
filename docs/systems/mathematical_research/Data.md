@@ -72,7 +72,8 @@ are regenerated from current heads and are not persisted as authority.
 
 The [historical advisory access ADR](../../adr/20260828_mathematical_research_historical_advisory_access.md)
 is implemented in repository source as a bounded direct-child historical-read
-data path. It is not deployed or active on the installed Mission runtime.
+data path and is deployed in exact release
+`0000000000000000000000000000000000000000`.
 
 Context is version-dispatched logical v2 while historical v1 remains
 readable. The logical form distinguishes:
@@ -178,6 +179,26 @@ Mission, formal-result, or operator record can clear it.
 Any future independent admission or disclosure review must reference the exact
 Candidate revision and supporting Evidence while leaving the preserved
 noncanonical record intact.
+
+The source-side Candidate A1 triage path reuses the existing Raw Capture/CAS,
+Evidence, and A1-resolution owners rather than adding a triage table or ledger.
+One exact direct-child submission is the sole Raw Capture source for one
+deterministically identified reserved triage Evidence revision. The Evidence
+binds the frozen Candidate identity, revision, and digest; reviewer and grant
+provenance; disposition; finding; exact concrete defects when invalidated;
+optional exact cited Evidence; limitations; and non-inferences. Optional cited
+Evidence must already occur in the Candidate-authored transitive mathematical
+closure. A newly discovered concrete defect does not need a preexisting
+Evidence object because the captured review submission itself supplies the
+source for the reserved Evidence.
+
+`invalidated` creates one immutable exact-A1 resolution while preserving the
+Candidate and A1 history. `admission_ready` persists the triage Evidence but
+leaves that A1 OPEN. Author withdrawal, uncertainty, and missing confirmation
+do not create either terminal disposition. Neither record is an Admission Case
+or canonical/public result. Additional related Workspace material cannot
+enlarge a later Admission Case beyond the exact Candidate and the transitive
+mathematical basis that claim actually relies upon.
 
 ## Formal Session and Attempt data
 

@@ -66,7 +66,8 @@ The target does not:
 - require ordinary native-subagent cognition to become a Workstation Attempt;
 - require case-by-case owner intervention for mathematics inside an effective
   Mission envelope; or
-- claim that a real RH Mission is active.
+- infer live RH Mission state from source or design; [Status](../../Status.md)
+  owns the current runtime fact.
 
 Campaign v4 and Card 11 remain historical provenance only. The direct Mission
 route is the sole current coordinator in local source; no historical
@@ -149,9 +150,9 @@ originate Strategy, define worker meaning,
 interpret Evidence, author continuation, or construct a mathematical successor
 prompt.
 
-### Delegated historical-read ownership and implementation target
+### Delegated historical-read and Candidate A1 triage ownership
 
-The Historical Opportunity Scout and Lifecycle Historian remain ordinary
+The deployed Historical Opportunity Scout and Lifecycle Historian remain ordinary
 executive-delegated advisory assignments. They are not new Store entities,
 controllers, services, queues, workers, or writer roles. The root executive
 keeps the full nine-operation Mission console and sole semantic-write
@@ -160,14 +161,11 @@ authority. An exact registered direct child may receive only the zero-effect
 read projection.
 
 `mission_operation_contract.py` remains the one operation-schema owner and
-must generate that ordered read subset rather than duplicate it. Before the
-first implementation chooses tool exposure, a focused probe against the pinned
-App Server must establish whether a caller-specific same-name projection can
-be attached atomically before a child first infers, remains exact through
-resume, is absent from ungranted children, and cannot be widened by the child.
-Unless every property is proved, the Host exposes a globally registered narrow
-same-owner alias such as `rh_mission_history`; server-side caller/grant checks,
-not tool visibility, authorize use.
+generates that ordered read subset rather than duplicating it. A focused pinned-
+App-Server probe did not establish safe caller-specific same-name attachment,
+so the Host exposes the globally registered narrow same-owner
+`rh_mission_history` alias. Server-side caller/grant checks, not tool visibility,
+authorize use.
 
 The executive first records the exact current Context, registers the direct
 child, and requests a root-only Workstation Control grant. It may bootstrap the
@@ -181,8 +179,8 @@ model-supplied tokens are never authorization inputs. Grants do not propagate
 to leaf helpers and are revoked on child termination, checkpoint, suspension,
 stop, containment, or Host restart.
 
-`MissionInterface` must factor one shared read implementation from the root
-path and add a closed delegated-read entrypoint that validates the authenticated
+`MissionInterface` factors one shared read implementation from the root path
+and exposes a closed delegated-read entrypoint that validates the authenticated
 caller/grant and has no writer-lease route. Delegated `orient` derives only the
 authorized current-at-cut panorama. `retrieve` preserves existing root calls
 and adds paged historical inventory, fielded or full-text search, exact reads,
@@ -193,7 +191,7 @@ validation, including retired or headless history that lies inside the cut.
 Reopening short verified snapshots for each call preserves one fixed cut
 without holding a database transaction across a model turn.
 
-`context_revision.py` introduces a version-dispatched logical Context form
+`context_revision.py` provides a version-dispatched logical Context form
 while retaining v1 readability. It separates current dependency heads,
 immutable historical references, untrusted source/capture locators, declared
 discovery scope and source families, omissions, and coverage limits. Only
@@ -201,7 +199,7 @@ current dependencies participate in mutable-head checks. The exact project-
 commit cut belongs to the derived grant envelope created after Context commit;
 no SQLite schema migration is required.
 
-The Workstation Host bridge adds distinct grant-issuance and delegated-read
+The Workstation Host bridge uses distinct grant-issuance and delegated-read
 actions with closed bindings. Codex thread Core supplies authenticated root,
 actual caller, parent, depth, active turn, and grant identity; it rejects
 ungranted, sibling, leaf, write, full-console, formal-Attempt, and grant-action
@@ -212,24 +210,42 @@ Read-only denial, changed read replay, and read-handler failure remain local,
 while effectful root ambiguity and shared authority or containment failures
 retain existing Mission fencing.
 
-The focused implementation sequence is:
+The implemented historical-advisory boundary preserves this dependency order:
 
-1. probe the pinned App Server and choose same-name projection only if the
-   caller-specific atomicity properties pass;
-2. implement the canonical read subset, Context form, fixed-cut Store reads,
+1. probe the pinned App Server and select a separate alias when the
+   caller-specific same-name atomicity properties are not proved;
+2. use the canonical read subset, Context form, fixed-cut Store reads,
    retrieval variants, and shared root/delegated read core;
-3. add closed Python/TypeScript bridge actions;
-4. add Codex Core caller/grant policy, replay identity, and revocation;
-5. add Host alias, grant dispatch, page custody, projection generation, and
+3. use closed Python/TypeScript bridge actions;
+4. enforce Codex Core caller/grant policy, replay identity, and revocation;
+5. use the Host alias, grant dispatch, page custody, projection generation, and
    inactive-release packaging; and
-6. prove unseeded Scout discovery, Historian lineage reconstruction, fixed-cut
+6. verify unseeded Scout discovery, Historian lineage reconstruction, fixed-cut
    stability, truthful coverage limits, denied-write locality, caller isolation,
    revocation, untrusted-content treatment, and unchanged root behavior before
    current-contract or runbook activation.
 
-No implementation step may introduce a second Store, historical service,
+The implementation introduces no second Store, historical service,
 global graph, vector or FTS database, queue, ledger, monitor, semantic operation,
 automatic role spawn, automatic owner mutation, or new proof/public authority.
+
+Current source also adds a separate direct-child Candidate A1 triage reviewer.
+One caller-bound grant freezes one exact OPEN Candidate identity/revision/digest,
+its Context and assignment, and only the Candidate-authored transitive
+mathematical basis. The child receives the separate `rh_mission_a1_review`
+capability with only `usage`, `retrieve`, and `submit`; it receives neither the
+root console nor historical-advisory authority by implication.
+
+The reviewer may return only `invalidated` or `admission_ready`.
+`invalidated` requires a concrete preserved mathematical defect sufficient to
+defeat the exact claim; generic skepticism, uncertainty, author withdrawal,
+confidence, theorem significance, further-review preference, or missing
+confirmation is insufficient. The exact captured submission is the sole source
+for deterministic reserved triage Evidence, while optional cited Evidence is
+limited to the frozen closure. `admission_ready` keeps A1 OPEN for later
+Admission. Neither disposition affects Strategy, canonical or public state,
+and no second reviewer, quorum, or review round is added. This T029B3 path is
+source-only and is not deployed.
 
 ### Workstation Control
 
@@ -970,6 +986,12 @@ the executive records that focused `continue` decision, checkpoints, and
 surfaces owner attention without stopping the Mission. No automatic canonical,
 public, or external effect follows.
 
+The source-side direct-child triage reviewer is the proof-neutral disposition
+boundary before Admission, not an Admission role. `invalidated` resolves only
+the exact A1 and preserves its Candidate/history; `admission_ready` leaves it
+OPEN. Related Workspace material cannot enlarge this review basis or any later
+Admission Case merely because it exists.
+
 ## Controls and external effects
 
 The external coordinator may narrow or revoke research authority and may
@@ -1195,6 +1217,10 @@ The direct successor's current source route has:
 - direct owner-head orientation, retrieval, synthesis, Strategy, and
   checkpoint/reconstruction;
 - Candidate A1 preservation for purported complete RH proof/disproof material;
+- the deployed exact-child Historical Opportunity Scout/Lifecycle Historian
+  fixed-cut read path without changing the nine-operation root console;
+- source-only exact-child Candidate A1 triage with `usage`, `retrieve`, and
+  `submit`, not yet deployed;
 - Strategy-selected formal execution through a separate narrow Host action,
   deterministic Session-before-effect, Workstation-owned Attempt custody,
   restart reconciliation without relaunch, and explicit correction basis;
@@ -1214,11 +1240,9 @@ caller tracing. Historical rows, schemas, migrations, fixtures, backups,
 receipts, raw outputs, Git history, ADRs, and mathematical records remain
 read-only provenance.
 
-Source integration, exact deployment, live smoke, and any long Mission are
-separate claims. [Status](Status.md) owns the current exact release, retained
-`mission.example.rh.fixture6` Workspace, live-smoke findings, inert service, and
-repair/recovery-smoke frontier. Canonical admission, canonical mutation, and
-public disclosure remain unavailable. The delegated historical-read projection,
-grant, fixed-cut retrieval variants, Context expansion, and caller-bound pages
-described above are accepted target architecture but do not yet exist in the
-current source or deployed Host.
+Source integration, exact deployment, live smoke, and long-Mission health are
+separate claims. [Status](../../Status.md) owns exact release and runtime truth.
+Canonical Admission, canonical mutation, and public disclosure remain
+unavailable. The historical-read projection described above is deployed in
+release `0000000000000000000000000000000000000000`; the Candidate A1 triage
+reviewer is implemented only in later source.

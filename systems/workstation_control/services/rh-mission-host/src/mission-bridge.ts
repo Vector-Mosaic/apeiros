@@ -98,7 +98,20 @@ export interface HistoricalReadGrantBinding extends ExecutiveEpochBinding {
   depth: number
 }
 
+export interface CandidateA1ReviewGrantBinding extends ExecutiveEpochBinding {
+  childThreadId: string
+  parentThreadId: string
+  depth: number
+}
+
 export interface DelegatedReadBinding extends ExecutiveEpochBinding {
+  callerThreadId: string
+  parentThreadId: string
+  depth: number
+  turnId: string
+}
+
+export interface CandidateA1ReviewBinding extends ExecutiveEpochBinding {
   callerThreadId: string
   parentThreadId: string
   depth: number
@@ -157,10 +170,21 @@ export interface MissionOwnerBridge {
     binding: HistoricalReadGrantBinding,
     signal?: AbortSignal,
   ): Promise<JsonObject>
+  issueCandidateA1ReviewGrant(
+    request: unknown,
+    binding: CandidateA1ReviewGrantBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
   executeDelegatedRead(
     request: unknown,
     grant: JsonObject,
     binding: DelegatedReadBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  executeCandidateA1Review(
+    request: unknown,
+    grant: JsonObject,
+    binding: CandidateA1ReviewBinding,
     signal?: AbortSignal,
   ): Promise<JsonObject>
   executeFormalAttempt(
@@ -561,6 +585,23 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     }, signal)
   }
 
+  issueCandidateA1ReviewGrant(
+    request: unknown,
+    binding: CandidateA1ReviewGrantBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('issue_candidate_a1_review_grant', {
+      request,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        childThreadId: binding.childThreadId,
+        parentThreadId: binding.parentThreadId,
+        depth: binding.depth,
+      },
+    }, signal)
+  }
+
   executeDelegatedRead(
     request: unknown,
     grant: JsonObject,
@@ -568,6 +609,26 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     signal?: AbortSignal,
   ): Promise<JsonObject> {
     return this.invoke('execute_delegated_read', {
+      request,
+      grant,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        callerThreadId: binding.callerThreadId,
+        parentThreadId: binding.parentThreadId,
+        depth: binding.depth,
+        turnId: binding.turnId,
+      },
+    }, signal)
+  }
+
+  executeCandidateA1Review(
+    request: unknown,
+    grant: JsonObject,
+    binding: CandidateA1ReviewBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('execute_candidate_a1_review', {
       request,
       grant,
       binding: {

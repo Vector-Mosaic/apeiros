@@ -722,6 +722,18 @@ independent reconstruction or falsification while unrelated research
 continues. Admission optimizes correctness and remains the sole route to a
 canonical verdict.
 
+The source-side A1 triage route gives one role-disjoint direct child a
+caller-bound read/review capability over the exact frozen Candidate and only
+the Candidate-authored transitive mathematical basis. The reviewer may use
+only `usage`, `retrieve`, and `submit`. It may resolve that exact A1 as
+`invalidated` only by preserving a concrete source-backed mathematical defect
+sufficient to defeat the complete-target claim. Author withdrawal, uncertainty,
+low confidence, theorem significance, desire for more review, or missing
+independent confirmation is not invalidation. `admission_ready` preserves the
+A1 as OPEN for later Admission. The reviewer neither coordinates the Mission
+nor changes Strategy, canonical mathematics, or public state, and no second
+mandatory reviewer, quorum, or review round follows from its finding.
+
 An older Candidate revision's complete-target assertion and resulting A1
 remain immutable history. A later Candidate revision may explicitly retract,
 demote, or correct the current claimed reach with its mathematical basis; that
@@ -1457,12 +1469,14 @@ executable:
    checkpoint rather than inheriting a transcript or repeating the previous
    prompt.
 
-The model-visible semantic surface is exactly `orient`, `retrieve`,
+The root model-visible semantic surface is exactly `orient`, `retrieve`,
 `record_context`, `interpret_material`, `record_candidate`,
 `record_branch`, `synthesize`, `record_strategy`, and `checkpoint`.
-Current descendants receive no Mission console. The accepted delegated
-historical-read projection, grant, fixed-cut search/traversal, expanded Context
-form, and caller-bound delegated paging remain unimplemented target design.
+Descendants receive no root Mission console. The deployed historical-advisory
+path gives an exact authorized direct child only its caller-bound read
+projection. Current source additionally implements the separate exact-child A1
+triage projection described above; that T029B3 route is not yet deployed and
+does not add a semantic Mission operation.
 Formal execution is one separate narrow Host action selected only by current
 Strategy. The formal controller persists the deterministic Session and concrete
 Workstation Attempt before effect, stages exact Context/CAS files, preserves
@@ -1492,6 +1506,18 @@ Candidate A1 is preserved: any purported complete RH proof or disproof remains
 private noncanonical material until separately authorized independent review,
 canonical admission, and disclosure decisions. No Mission operation, formal
 result, or test can bypass that boundary.
+
+Current source can preserve one exact role-disjoint triage outcome as reserved
+Evidence. Its sole source is the exact captured reviewer submission. Optional
+cited Evidence is limited to the Candidate-authored transitive basis, while a
+newly identified concrete defect needs no preexisting Evidence object before
+the captured submission becomes its inspectable Evidence. `invalidated`
+resolves only the exact reviewed A1; `admission_ready` keeps it OPEN. This
+triage disposition and its exact Evidence reference/retrieval handle remain
+visible in restart reconstruction and exact Candidate A1 readback, including
+resolved invalidation history. This
+source capability has no Strategy, Admission, canonical, or public effect and
+is not part of the deployed release yet.
 
 Researchers and descendants never pause the Mission. They report operational
 errors at their exact scope and continue useful work; an OPEN Candidate A1

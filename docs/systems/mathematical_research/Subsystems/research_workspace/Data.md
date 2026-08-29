@@ -28,7 +28,8 @@ Store schema 9 persists independent immutable revisions and current heads for:
 
 - Mission and Executive Epoch;
 - Context;
-- raw capture and Evidence meaning/annotation;
+- raw capture and Evidence meaning/annotation, including the reserved
+  Candidate A1 triage Evidence subtype;
 - Candidate and Candidate A1 protection;
 - Discovery Branch and Mission-wide Strategy;
 - Continuation Checkpoint; and
@@ -75,6 +76,15 @@ A complete artifact may instead receive a no-current-delta annotation.
 Candidate records exact mathematical content, argument/dependency edges,
 Evidence, objections, limitations, nonclaims, status, and genealogy. Candidate
 A1 is committed atomically for purported complete RH proof/disproof material.
+Current source can bind one exact OPEN A1 to one direct-child reviewer and one
+Candidate-authored transitive mathematical closure. The review submission is
+captured through the existing Raw Capture/CAS owner and is the sole source for
+the deterministic reserved triage Evidence. Optional cited Evidence must
+already be in that closure; a newly discovered concrete defect requires no
+preexisting Evidence because the captured submission supplies its source.
+`invalidated` appends one immutable resolution for only that exact A1, while
+`admission_ready` leaves it OPEN. No new triage table, ledger, or Mission
+operation is introduced.
 
 Branch records one research line, its relations and attention, exact failure
 scope and non-exclusions, surviving residue, composition hooks, revival
@@ -140,6 +150,9 @@ the complete successor. Retention is not a compatibility lane.
 
 ## Current boundary
 
-The local data implementation is not a remote deployment or active Mission.
-Current implementation evidence lives in [Status](Status.md) and
-[Testing](Testing.md). No workspace record by itself proves a theorem or RH.
+Current implementation and deployment evidence lives in [Status](Status.md)
+and [Testing](Testing.md). The historical-advisory, Candidate-v3,
+checkpoint-stop, and capture-recovery data paths are deployed in exact release
+`0000000000000000000000000000000000000000`. Candidate A1 triage is later
+source-only work and is not deployed. No workspace record by itself proves a
+theorem or RH.

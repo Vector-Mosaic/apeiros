@@ -22,6 +22,15 @@ from .candidate_revision import (
     prepare_candidate_revision_v3,
     read_candidate_revision,
 )
+from .candidate_a1_triage import (
+    CANDIDATE_A1_TRIAGE_ADMISSION_READY,
+    CANDIDATE_A1_TRIAGE_INVALIDATED,
+    CandidateA1ConcreteDefect,
+    CandidateA1Ref,
+    CandidateA1ReviewerProvenance,
+    EvidenceRevisionRef,
+    prepare_candidate_a1_triage,
+)
 from .context_revision import (
     commit_context_revision,
     issue_context_revision,
@@ -76,6 +85,7 @@ from .mission_owner import (
     successor_mission_contract,
 )
 from .mission_operation_contract import (
+    CANDIDATE_A1_REVIEW_MODES,
     CHECKPOINT,
     HISTORICAL_ASSIGNMENT_MODES,
     HISTORICAL_RAW_BODY_POLICIES,
@@ -96,6 +106,8 @@ from .mission_operation_contract import (
     MissionOperationContractError,
     mission_operation,
     project_operation_capabilities,
+    validate_candidate_a1_review_grant_request,
+    validate_candidate_a1_review_request,
     validate_historical_read_grant_request,
     validate_historical_read_request,
     validate_semantic_request,
@@ -211,6 +223,39 @@ _HISTORICAL_READ_GRANT_KEYS = {
 }
 _HISTORICAL_READ_GRANT_SCHEMA_VERSION = (
     "mathematical_research.historical_read_grant.v1"
+)
+_CANDIDATE_A1_REVIEW_BINDING_KEYS = _HISTORICAL_READ_BINDING_KEYS
+_CANDIDATE_A1_REVIEW_GRANT_SCHEMA_VERSION = (
+    "mathematical_research.candidate_a1_review_grant.v1"
+)
+_CANDIDATE_A1_REVIEW_GRANT_KEYS = {
+    "schema_version",
+    "grant_id",
+    "grant_digest_sha256",
+    "project_id",
+    "mission_id",
+    "executive_epoch_id",
+    "root_thread_id",
+    "child_thread_id",
+    "parent_thread_id",
+    "direct_depth",
+    "assignment_id",
+    "assignment",
+    "reviewer_identity",
+    "context",
+    "candidate_ref",
+    "source_closure",
+    "allowed_modes",
+    "project_commit_cut",
+}
+_CANDIDATE_A1_REVIEW_USAGE_SCHEMA_VERSION = (
+    "mathematical_research.candidate_a1_review_usage.v1"
+)
+_CANDIDATE_A1_REVIEW_RETRIEVAL_SCHEMA_VERSION = (
+    "mathematical_research.candidate_a1_review_retrieval.v1"
+)
+_CANDIDATE_A1_REVIEW_SUBMISSION_SCHEMA_VERSION = (
+    "mathematical_research.candidate_a1_review_submission.v1"
 )
 
 
@@ -1065,6 +1110,757 @@ class MissionInterface:
                 "Historical read grant cut is ahead of the current Store.",
             )
         return deep_freeze(deep_thaw(grant))
+
+    @staticmethod
+    def _validated_candidate_a1_review_binding(
+        binding: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        if not isinstance(binding, Mapping) or set(binding) != (
+            _CANDIDATE_A1_REVIEW_BINDING_KEYS
+        ):
+            raise MissionInterfaceError(
+                "candidate_a1_review_binding_invalid",
+                "Candidate A1 review Host binding has the wrong closed shape.",
+            )
+        normalized = {
+            key: _require_text(binding[key], f"binding.{key}")
+            for key in _CANDIDATE_A1_REVIEW_BINDING_KEYS
+            if key != "actual_depth"
+        }
+        depth = binding["actual_depth"]
+        if isinstance(depth, bool) or not isinstance(depth, int) or depth != 1:
+            raise MissionInterfaceError(
+                "candidate_a1_review_binding_invalid",
+                "Candidate A1 reviewer must be one exact direct child.",
+            )
+        if (
+            normalized["actual_parent_thread_id"] != normalized["root_thread_id"]
+            or normalized["actual_child_thread_id"] == normalized["root_thread_id"]
+        ):
+            raise MissionInterfaceError(
+                "candidate_a1_review_binding_invalid",
+                "Candidate A1 reviewer must be role-disjoint from the root.",
+            )
+        normalized["actual_depth"] = 1
+        return deep_freeze(normalized)
+
+    @staticmethod
+    def _candidate_a1_review_grant_digest(material: Mapping[str, Any]) -> str:
+        return hashlib.sha256(canonical_json_bytes(material)).hexdigest()
+
+    def _candidate_a1_binding_for_ref(
+        self,
+        *,
+        candidate_id: str,
+        revision: int,
+        payload_sha256: str,
+        permit_committed_triage: bool,
+    ) -> CandidateA1StoreBinding:
+        matches = tuple(
+            item
+            for item in self._store.list_mission_candidate_a1_bindings(
+                self._mission_id
+            )
+            if (
+                item.candidate_id == candidate_id
+                and item.candidate_revision == revision
+                and item.candidate_digest == payload_sha256
+            )
+        )
+        if len(matches) != 1:
+            raise MissionInterfaceError(
+                "candidate_a1_review_candidate_invalid",
+                "Candidate A1 review does not bind one exact retained A1.",
+            )
+        binding = matches[0]
+        binding.verify_issued()
+        if binding.triage_disposition is not None:
+            if not permit_committed_triage:
+                raise MissionInterfaceError(
+                    "candidate_a1_review_already_completed",
+                    "The exact Candidate A1 already has an immutable triage finding.",
+                )
+        elif binding.hold_lifecycle != "open":
+            raise MissionInterfaceError(
+                "candidate_a1_review_candidate_closed",
+                "The exact Candidate A1 is no longer OPEN for independent triage.",
+            )
+        return binding
+
+    def _candidate_a1_review_candidate(
+        self,
+        reference: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        return self._read_recovery_owner_revision(
+            kind="candidate",
+            identity=str(reference["candidate_id"]),
+            revision=int(reference["revision"]),
+        )
+
+    def _candidate_a1_review_source_closure(
+        self,
+        candidate: Mapping[str, Any],
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Project only the transitive mathematical owner basis bound by Candidate."""
+
+        allowed_kinds = {"evidence", "context", "branch", "candidate"}
+
+        def mathematical_outgoing(
+            reference: OwnerRevisionRef,
+            resolved: ResolvedOwnerRevision,
+        ) -> tuple[OwnerRevisionRef, ...]:
+            if reference.kind == "candidate":
+                document = resolved.validated_document
+                rows = list(document.get("supporting_refs", ()))
+                for edge in document.get("argument_edges", ()):
+                    rows.extend(edge["authority"].get("refs", ()))
+                return tuple(
+                    OwnerRevisionRef(
+                        kind=str(item["kind"]),
+                        identity=str(item["id"]),
+                        revision=int(item["revision"]),
+                        payload_sha256=str(item["digest_sha256"]),
+                    )
+                    for item in rows
+                    if item["kind"] in allowed_kinds
+                )
+            if reference.kind == "branch":
+                return tuple(
+                    item
+                    for item in self._direct_owner_refs(
+                        list(
+                            self._exact_references_in(
+                                resolved.validated_document.get("owner_refs", ())
+                            )
+                        )
+                    )
+                    if item.kind in allowed_kinds
+                )
+            return tuple(
+                item
+                for item in resolved.outgoing_refs
+                if item.kind in allowed_kinds
+            )
+
+        root_reference = owner_revision_ref_from_mapping(candidate["reference"])
+        persisted_root = self._resolve_direct_checkpoint_owner(root_reference)
+        if persisted_root.reference != root_reference:
+            raise WorkspaceIntegrityError(
+                "Candidate A1 differs from its exact retained owner"
+            )
+        pending = {
+            canonical_json_bytes(reference.to_mapping()): reference
+            for reference in mathematical_outgoing(root_reference, persisted_root)
+            if reference != root_reference
+        }
+        closure: dict[bytes, OwnerRevisionRef] = {}
+        root_key = canonical_json_bytes(root_reference.to_mapping())
+        while pending:
+            key = min(pending)
+            reference = pending.pop(key)
+            if key in closure or key == root_key:
+                continue
+            resolved = self._resolve_direct_checkpoint_owner(reference)
+            if resolved.reference != reference:
+                raise WorkspaceIntegrityError(
+                    "Candidate A1 mathematical basis differs from its exact owner"
+                )
+            closure[key] = reference
+            for nested in mathematical_outgoing(reference, resolved):
+                nested_key = canonical_json_bytes(nested.to_mapping())
+                if nested_key not in closure and nested_key != root_key:
+                    pending[nested_key] = nested
+        return tuple(
+            deep_freeze(closure[key].to_mapping()) for key in sorted(closure)
+        )
+
+    def _candidate_a1_author_root_thread(
+        self,
+        document: Mapping[str, Any],
+    ) -> str | None:
+        provenance = document.get("provenance")
+        if not isinstance(provenance, Mapping):
+            return None
+        executive_epoch_id = provenance.get("executive_epoch_id")
+        if provenance.get("kind") != "native_executive_epoch" or not isinstance(
+            executive_epoch_id, str
+        ):
+            return None
+        chain = self._store.read_executive_epoch_events(
+            executive_epoch_id=executive_epoch_id,
+            mission_id=self._mission_id,
+        )
+        bound = tuple(item for item in chain if item["event_kind"] == "bound")
+        if len(bound) != 1:
+            raise WorkspaceIntegrityError(
+                "Candidate A1 author provenance has no exact bound root thread"
+            )
+        return str(bound[0]["event"]["goal_thread_id"])
+
+    def issue_candidate_a1_review_grant(
+        self,
+        request: Mapping[str, Any],
+        *,
+        binding: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Issue one ephemeral direct-child grant for a frozen OPEN A1."""
+
+        try:
+            validated_request = validate_candidate_a1_review_grant_request(request)
+        except MissionOperationContractError as exc:
+            raise MissionInterfaceError(exc.code, exc.message) from exc
+        trusted = self._validated_candidate_a1_review_binding(binding)
+        authority = self._direct_epoch_authority(
+            str(trusted["executive_epoch_id"])
+        )
+        if authority is None:
+            raise MissionInterfaceError(
+                "executive_epoch_unavailable",
+                "No current Executive Epoch authorizes a Candidate A1 review.",
+            )
+        if (
+            trusted["project_id"] != self.project_id
+            or trusted["mission_id"] != self._mission_id
+            or trusted["root_thread_id"] != authority.goal_thread_id
+            or trusted["actual_parent_thread_id"] != authority.goal_thread_id
+            or trusted["actual_child_thread_id"]
+            != validated_request["child_thread_id"]
+        ):
+            raise MissionInterfaceError(
+                "candidate_a1_review_binding_mismatch",
+                "Candidate A1 review grant facts differ from the current direct child.",
+            )
+        candidate_selector = validated_request["candidate_ref"]
+        candidate_kind, candidate_id = self._parse_record_id(
+            candidate_selector["id"]
+        )
+        if candidate_kind != "candidate":
+            raise MissionInterfaceError(
+                "candidate_a1_review_candidate_invalid",
+                "Candidate A1 review requires one exact Candidate reference.",
+            )
+        candidate_ref = {
+            "candidate_id": candidate_id,
+            "revision": int(candidate_selector["revision"]),
+            "payload_sha256": str(candidate_selector["payload_sha256"]),
+        }
+        self._candidate_a1_binding_for_ref(
+            **candidate_ref,
+            permit_committed_triage=False,
+        )
+        candidate = self._candidate_a1_review_candidate(candidate_ref)
+        if candidate["reference"]["payload_sha256"] != candidate_ref["payload_sha256"]:
+            raise MissionInterfaceError(
+                "candidate_a1_review_candidate_invalid",
+                "Candidate A1 review Candidate digest is stale.",
+            )
+        author_root = self._candidate_a1_author_root_thread(candidate["document"])
+        if trusted["actual_child_thread_id"] == author_root:
+            raise MissionInterfaceError(
+                "candidate_a1_review_role_conflict",
+                "The Candidate author cannot independently review the same A1.",
+            )
+        context_kind, context_id = self._parse_record_id(
+            validated_request["context"]["id"]
+        )
+        if context_kind != "context":
+            raise MissionInterfaceError(
+                "candidate_a1_review_context_invalid",
+                "Candidate A1 review requires one exact Context revision.",
+            )
+        persisted_context = read_context_revision(
+            self._store,
+            context_id=context_id,
+            revision=int(validated_request["context"]["revision"]),
+        )
+        if persisted_context.record.document["mission_id"] != self._mission_id:
+            raise MissionInterfaceError(
+                "candidate_a1_review_context_invalid",
+                "Candidate A1 review Context belongs to another Mission.",
+            )
+        source_closure = self._candidate_a1_review_source_closure(candidate)
+        assignment_id = "candidate-a1-review-assignment:" + hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "mission_id": self._mission_id,
+                    "candidate_ref": candidate_ref,
+                    "context_id": f"context:{context_id}",
+                    "context_revision": persisted_context.revision,
+                    "child_thread_id": trusted["actual_child_thread_id"],
+                }
+            )
+        ).hexdigest()
+        metadata = self._store.read_metadata()
+        material = {
+            "schema_version": _CANDIDATE_A1_REVIEW_GRANT_SCHEMA_VERSION,
+            "project_id": self.project_id,
+            "mission_id": self._mission_id,
+            "executive_epoch_id": authority.executive_epoch_id,
+            "root_thread_id": authority.goal_thread_id,
+            "child_thread_id": str(trusted["actual_child_thread_id"]),
+            "parent_thread_id": str(trusted["actual_parent_thread_id"]),
+            "direct_depth": 1,
+            "assignment_id": assignment_id,
+            "assignment": str(validated_request["assignment"]),
+            "reviewer_identity": (
+                "candidate-a1-reviewer:" + str(trusted["actual_child_thread_id"])
+            ),
+            "context": {
+                "id": f"context:{context_id}",
+                "revision": persisted_context.revision,
+                "payload_sha256": persisted_context.payload_digest,
+            },
+            "candidate_ref": candidate_ref,
+            "source_closure": [deep_thaw(item) for item in source_closure],
+            "allowed_modes": list(CANDIDATE_A1_REVIEW_MODES),
+            "project_commit_cut": int(metadata["current_project_commit"]),
+        }
+        digest = self._candidate_a1_review_grant_digest(material)
+        return deep_freeze(
+            {
+                **material,
+                "grant_id": digest,
+                "grant_digest_sha256": digest,
+            }
+        )
+
+    def _validated_candidate_a1_review_grant(
+        self,
+        grant: Mapping[str, Any],
+        *,
+        binding: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        if not isinstance(grant, Mapping) or set(grant) != (
+            _CANDIDATE_A1_REVIEW_GRANT_KEYS
+        ):
+            raise MissionInterfaceError(
+                "candidate_a1_review_grant_invalid",
+                "Candidate A1 review grant has the wrong closed shape.",
+            )
+        trusted = self._validated_candidate_a1_review_binding(binding)
+        material = {
+            key: deep_thaw(value)
+            for key, value in grant.items()
+            if key not in {"grant_id", "grant_digest_sha256"}
+        }
+        digest = self._candidate_a1_review_grant_digest(material)
+        if (
+            grant["schema_version"] != _CANDIDATE_A1_REVIEW_GRANT_SCHEMA_VERSION
+            or grant["grant_id"] != digest
+            or grant["grant_digest_sha256"] != digest
+            or tuple(grant["allowed_modes"]) != CANDIDATE_A1_REVIEW_MODES
+            or grant["direct_depth"] != 1
+        ):
+            raise MissionInterfaceError(
+                "candidate_a1_review_grant_invalid",
+                "Candidate A1 review grant authority is invalid.",
+            )
+        for key in (
+            "project_id",
+            "mission_id",
+            "executive_epoch_id",
+            "root_thread_id",
+            "child_thread_id",
+            "parent_thread_id",
+            "assignment_id",
+            "assignment",
+            "reviewer_identity",
+            "grant_id",
+            "grant_digest_sha256",
+        ):
+            _require_text(grant[key], f"grant.{key}")
+        if (
+            grant["project_id"] != self.project_id
+            or grant["mission_id"] != self._mission_id
+            or grant["executive_epoch_id"] != trusted["executive_epoch_id"]
+            or grant["root_thread_id"] != trusted["root_thread_id"]
+            or grant["child_thread_id"] != trusted["actual_child_thread_id"]
+            or grant["parent_thread_id"] != trusted["actual_parent_thread_id"]
+            or trusted["actual_depth"] != 1
+        ):
+            raise MissionInterfaceError(
+                "candidate_a1_review_binding_mismatch",
+                "Candidate A1 review caller differs from the issued grant.",
+            )
+        authority = self._direct_epoch_authority(str(grant["executive_epoch_id"]))
+        if authority is None or authority.goal_thread_id != grant["root_thread_id"]:
+            raise MissionInterfaceError(
+                "candidate_a1_review_grant_inactive",
+                "Candidate A1 review grant no longer belongs to the active epoch.",
+            )
+        context = grant["context"]
+        candidate_ref = grant["candidate_ref"]
+        if not isinstance(context, Mapping) or set(context) != {
+            "id",
+            "revision",
+            "payload_sha256",
+        }:
+            raise MissionInterfaceError(
+                "candidate_a1_review_grant_invalid",
+                "Candidate A1 review Context binding is invalid.",
+            )
+        if not isinstance(candidate_ref, Mapping) or set(candidate_ref) != {
+            "candidate_id",
+            "revision",
+            "payload_sha256",
+        }:
+            raise MissionInterfaceError(
+                "candidate_a1_review_grant_invalid",
+                "Candidate A1 review Candidate binding is invalid.",
+            )
+        context_kind, context_id = self._parse_record_id(context["id"])
+        if context_kind != "context":
+            raise MissionInterfaceError(
+                "candidate_a1_review_grant_invalid",
+                "Candidate A1 review Context identity is invalid.",
+            )
+        persisted_context = read_context_revision(
+            self._store,
+            context_id=context_id,
+            revision=int(context["revision"]),
+        )
+        if persisted_context.payload_digest != context["payload_sha256"]:
+            raise MissionInterfaceError(
+                "candidate_a1_review_grant_invalid",
+                "Candidate A1 review Context digest has drifted.",
+            )
+        binding_record = self._candidate_a1_binding_for_ref(
+            candidate_id=str(candidate_ref["candidate_id"]),
+            revision=int(candidate_ref["revision"]),
+            payload_sha256=str(candidate_ref["payload_sha256"]),
+            permit_committed_triage=True,
+        )
+        candidate = self._candidate_a1_review_candidate(candidate_ref)
+        expected_closure = self._candidate_a1_review_source_closure(candidate)
+        if tuple(grant["source_closure"]) != expected_closure:
+            raise MissionInterfaceError(
+                "candidate_a1_review_grant_invalid",
+                "Candidate A1 review source closure differs from the frozen Candidate.",
+            )
+        if binding_record.triage_record is not None:
+            subject = binding_record.triage_record.get("subject")
+            reviewer = subject.get("reviewer") if isinstance(subject, Mapping) else None
+            grant_ref = (
+                reviewer.get("grant_ref") if isinstance(reviewer, Mapping) else None
+            )
+            if not isinstance(grant_ref, Mapping) or (
+                grant_ref.get("grant_id") != grant["grant_id"]
+                or grant_ref.get("digest_sha256") != grant["grant_digest_sha256"]
+            ):
+                raise MissionInterfaceError(
+                    "candidate_a1_review_already_completed",
+                    "The exact Candidate A1 was triaged under another grant.",
+                )
+        cut = grant["project_commit_cut"]
+        metadata = self._store.read_metadata()
+        if (
+            isinstance(cut, bool)
+            or not isinstance(cut, int)
+            or cut < 0
+            or int(metadata["current_project_commit"]) < cut
+        ):
+            raise MissionInterfaceError(
+                "candidate_a1_review_grant_invalid",
+                "Candidate A1 review project cut is invalid.",
+            )
+        return deep_freeze(deep_thaw(grant))
+
+    @staticmethod
+    def _candidate_a1_review_cursor(
+        *, grant_id: str, page_size: int, position: int
+    ) -> str:
+        return hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "grant_id": grant_id,
+                    "page_size": page_size,
+                    "position": position,
+                }
+            )
+        ).hexdigest()
+
+    def _candidate_a1_review_retrieve(
+        self,
+        request: Mapping[str, Any],
+        grant: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        candidate = self._candidate_a1_review_candidate(grant["candidate_ref"])
+        context_kind, context_id = self._parse_record_id(grant["context"]["id"])
+        if context_kind != "context":
+            raise WorkspaceIntegrityError(
+                "Candidate A1 review grant carries a non-Context review boundary"
+            )
+        context = self._read_recovery_owner_revision(
+            kind="context",
+            identity=context_id,
+            revision=int(grant["context"]["revision"]),
+        )
+        if context["reference"]["payload_sha256"] != grant["context"][
+            "payload_sha256"
+        ]:
+            raise WorkspaceIntegrityError(
+                "Candidate A1 review Context differs from its grant"
+            )
+        items = [
+            {
+                "role": "frozen_candidate_a1",
+                "reference": deep_thaw(candidate["reference"]),
+                "document": deep_thaw(candidate["document"]),
+            },
+            {
+                "role": "review_context",
+                "reference": deep_thaw(context["reference"]),
+                "document": deep_thaw(context["document"]),
+            },
+        ]
+        for reference in grant["source_closure"]:
+            persisted = self._read_recovery_owner_revision(
+                kind=str(reference["kind"]),
+                identity=str(reference["identity"]),
+                revision=int(reference["revision"]),
+            )
+            if persisted["reference"] != reference:
+                raise WorkspaceIntegrityError(
+                    "Candidate A1 review basis differs from its grant"
+                )
+            items.append(
+                {
+                    "role": "candidate_authored_mathematical_basis",
+                    "reference": deep_thaw(persisted["reference"]),
+                    "document": deep_thaw(persisted["document"]),
+                }
+            )
+        page_size = int(request.get("page_size", 25))
+        cursor = request.get("cursor")
+        position = 0
+        if cursor is not None:
+            matches = tuple(
+                index
+                for index in range(len(items) + 1)
+                if cursor
+                == self._candidate_a1_review_cursor(
+                    grant_id=str(grant["grant_id"]),
+                    page_size=page_size,
+                    position=index,
+                )
+            )
+            if len(matches) != 1:
+                raise MissionInterfaceError(
+                    "candidate_a1_review_cursor_invalid",
+                    "Candidate A1 review cursor differs from its exact grant/page.",
+                )
+            position = matches[0]
+        selected = items[position : position + page_size]
+        next_position = position + len(selected)
+        next_cursor = (
+            None
+            if next_position >= len(items)
+            else self._candidate_a1_review_cursor(
+                grant_id=str(grant["grant_id"]),
+                page_size=page_size,
+                position=next_position,
+            )
+        )
+        return deep_freeze(
+            {
+                "schema_version": _CANDIDATE_A1_REVIEW_RETRIEVAL_SCHEMA_VERSION,
+                "mode": "retrieve",
+                "grant_id": grant["grant_id"],
+                "candidate_ref": deep_thaw(grant["candidate_ref"]),
+                "context": deep_thaw(grant["context"]),
+                "source_closure": "frozen_candidate_authored_exact_owner_refs",
+                "items": selected,
+                "next_cursor": next_cursor,
+                "canonical_effect": "none",
+                "public_effect": "none",
+            }
+        )
+
+    @staticmethod
+    def _candidate_a1_review_evidence_ref(
+        value: Mapping[str, Any],
+        *,
+        mission_id: str,
+        authorized: set[tuple[str, int, str]],
+    ) -> EvidenceRevisionRef:
+        kind, evidence_id = MissionInterface._parse_record_id(value["id"])
+        key = (
+            f"{kind}:{evidence_id}",
+            int(value["revision"]),
+            str(value["payload_sha256"]),
+        )
+        if kind != "evidence" or key not in authorized:
+            raise MissionInterfaceError(
+                "candidate_a1_review_basis_denied",
+                "Candidate A1 review cited Evidence outside its frozen source closure.",
+            )
+        return EvidenceRevisionRef(
+            mission_id=mission_id,
+            evidence_id=evidence_id,
+            revision=key[1],
+            digest_sha256=key[2],
+        )
+
+    def _candidate_a1_review_submit(
+        self,
+        request: Mapping[str, Any],
+        grant: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        authorized = {
+            (
+                f"{item['kind']}:{item['identity']}",
+                int(item["revision"]),
+                str(item["payload_sha256"]),
+            )
+            for item in grant["source_closure"]
+            if item["kind"] == "evidence"
+        }
+        cited_basis = tuple(
+            self._candidate_a1_review_evidence_ref(
+                item,
+                mission_id=str(grant["mission_id"]),
+                authorized=authorized,
+            )
+            for item in request.get("cited_basis", ())
+        )
+        concrete_defects = tuple(
+            CandidateA1ConcreteDefect(
+                exact_defect=str(item["exact_defect"]),
+                affected_scope=str(item["affected_scope"]),
+                sufficiency_basis=str(item["sufficiency_basis"]),
+            )
+            for item in request.get("concrete_defects", ())
+        )
+        candidate_ref = CandidateA1Ref(
+            mission_id=str(grant["mission_id"]),
+            candidate_id=str(grant["candidate_ref"]["candidate_id"]),
+            revision=int(grant["candidate_ref"]["revision"]),
+            digest_sha256=str(grant["candidate_ref"]["payload_sha256"]),
+        )
+        reviewer = CandidateA1ReviewerProvenance(
+            reviewer_identity=str(grant["reviewer_identity"]),
+            reviewer_thread_id=str(grant["child_thread_id"]),
+            root_thread_id=str(grant["root_thread_id"]),
+            parent_thread_id=str(grant["parent_thread_id"]),
+            assignment_id=str(grant["assignment_id"]),
+            context_id=str(grant["context"]["id"]),
+            context_revision=int(grant["context"]["revision"]),
+            context_digest_sha256=str(grant["context"]["payload_sha256"]),
+            grant_id=str(grant["grant_id"]),
+            grant_digest_sha256=str(grant["grant_digest_sha256"]),
+        )
+        record = prepare_candidate_a1_triage(
+            candidate_ref=candidate_ref,
+            disposition=str(request["disposition"]),
+            reviewer=reviewer,
+            review_finding=str(request["review_finding"]),
+            cited_basis=cited_basis,
+            concrete_defects=concrete_defects,
+            no_remaining_material_objection=bool(
+                request["no_remaining_material_objection"]
+            ),
+            limitations=tuple(str(item) for item in request.get("limitations", ())),
+            non_inferences=tuple(
+                str(item) for item in request.get("non_inferences", ())
+            ),
+        )
+        observation_id = "candidate-a1-triage-" + str(grant["grant_id"])
+        capture = self.capture_native_material_observation(
+            {
+                "observationId": observation_id,
+                "materialKind": "output",
+                "content": canonical_json_bytes(request).decode("utf-8"),
+                "rootThreadId": grant["root_thread_id"],
+                "parentThreadId": grant["parent_thread_id"],
+                "childThreadId": grant["child_thread_id"],
+            },
+            executive_epoch_id=str(grant["executive_epoch_id"]),
+        )
+        capture_kind, capture_id = self._parse_record_id(capture["material_id"])
+        if capture_kind != "capture":
+            raise WorkspaceIntegrityError(
+                "Candidate A1 review capture returned the wrong material identity"
+            )
+        outcome = self._store.commit_candidate_a1_triage_revision(
+            executive_epoch_id=str(grant["executive_epoch_id"]),
+            record=record,
+            source={
+                "capture_id": capture_id,
+                "artifact_ordinal": 0,
+                "exact_scope": {
+                    "kind": "candidate_a1_triage_submission",
+                    "candidate_id": candidate_ref.candidate_id,
+                    "candidate_revision": candidate_ref.revision,
+                    "candidate_digest": candidate_ref.digest_sha256,
+                    "grant_id": reviewer.grant_id,
+                },
+            },
+            lease=self._writer_lease(),
+            command_id="candidate-a1-triage:" + str(grant["grant_id"]),
+            actor=reviewer.reviewer_identity,
+            expected_canonical_authority_digest=str(
+                self._store.read_metadata()["canonical_authority_digest"]
+            ),
+        )
+        return deep_freeze(
+            {
+                "schema_version": _CANDIDATE_A1_REVIEW_SUBMISSION_SCHEMA_VERSION,
+                "mode": "submit",
+                "status": "completed",
+                "disposition": record.disposition,
+                "candidate_ref": candidate_ref.to_payload(),
+                "triage_evidence_ref": {
+                    "evidence_id": record.evidence.evidence_id,
+                    "revision": 1,
+                    "payload_sha256": record.payload_digest,
+                },
+                "replayed": outcome.replayed,
+                "canonical_effect": "none",
+                "public_effect": "none",
+            }
+        )
+
+    def execute_candidate_a1_review(
+        self,
+        request: Mapping[str, Any],
+        *,
+        grant: Mapping[str, Any],
+        binding: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Execute usage, exact bounded retrieval, or one proof-neutral finding."""
+
+        validated_grant = self._validated_candidate_a1_review_grant(
+            grant,
+            binding=binding,
+        )
+        try:
+            parsed = validate_candidate_a1_review_request(request)
+        except MissionOperationContractError as exc:
+            raise MissionInterfaceError(exc.code, exc.message) from exc
+        mode = str(parsed["mode"])
+        if mode == "usage":
+            return deep_freeze(
+                {
+                    "schema_version": _CANDIDATE_A1_REVIEW_USAGE_SCHEMA_VERSION,
+                    "mode": "usage",
+                    "purpose": (
+                        "Independently review one frozen OPEN Candidate A1 using only "
+                        "its exact Candidate-authored mathematical basis."
+                    ),
+                    "allowed_modes": list(CANDIDATE_A1_REVIEW_MODES),
+                    "candidate_ref": deep_thaw(validated_grant["candidate_ref"]),
+                    "context": deep_thaw(validated_grant["context"]),
+                    "dispositions": [
+                        CANDIDATE_A1_TRIAGE_INVALIDATED,
+                        CANDIDATE_A1_TRIAGE_ADMISSION_READY,
+                    ],
+                    "canonical_effect": "none",
+                    "public_effect": "none",
+                }
+            )
+        if mode == "retrieve":
+            return self._candidate_a1_review_retrieve(parsed, validated_grant)
+        return self._candidate_a1_review_submit(parsed, validated_grant)
 
     def _writer_lease(self) -> Any:
         return self._store.reissue_writer_lease(attest_current_principal())
@@ -4509,7 +5305,7 @@ class MissionInterface:
             "revision": binding.candidate_revision,
             "payload_sha256": binding.candidate_digest,
         }
-        return {
+        projection = {
             "candidate_ref": candidate_ref,
             "retrieval_handle": (
                 f"candidate:{binding.candidate_id}@{binding.candidate_revision}"
@@ -4520,6 +5316,29 @@ class MissionInterface:
             "canonical_effect": binding.canonical_effect,
             "mathematical_effect": binding.mathematical_effect,
         }
+        if binding.triage_disposition is not None:
+            if (
+                binding.triage_evidence_id is None
+                or binding.triage_evidence_revision is None
+                or binding.triage_evidence_payload_digest is None
+            ):
+                raise WorkspaceIntegrityError(
+                    "Candidate A1 triage projection lacks its exact Evidence reference"
+                )
+            projection["triage"] = {
+                "disposition": binding.triage_disposition,
+                "evidence_ref": {
+                    "kind": "evidence",
+                    "identity": binding.triage_evidence_id,
+                    "revision": binding.triage_evidence_revision,
+                    "payload_sha256": binding.triage_evidence_payload_digest,
+                },
+                "retrieval_handle": (
+                    f"evidence:{binding.triage_evidence_id}"
+                    f"@{binding.triage_evidence_revision}"
+                ),
+            }
+        return projection
 
     def _current_open_candidate_a1(self) -> tuple[Mapping[str, Any], ...]:
         """Expose every exact OPEN proof-neutral A1 through its Candidate revision."""
@@ -4602,10 +5421,9 @@ class MissionInterface:
                 )
             if binding is not None:
                 binding.verify_issued()
-                if binding.hold_lifecycle == "open":
-                    projection = dict(self._candidate_a1_projection(binding))
-                    projection.pop("retrieval_handle")
-                    summary["candidate_a1"] = projection
+                projection = dict(self._candidate_a1_projection(binding))
+                projection.pop("retrieval_handle")
+                summary["candidate_a1"] = projection
         return summary
 
     @staticmethod
@@ -4914,14 +5732,25 @@ class MissionInterface:
                     )
                 owner = current_owners.get((kind, identity))
                 if owner is not None and int(owner["reference"]["revision"]) == revision:
-                    selected.append(
-                        {
-                            "retrieval_handle": handle,
-                            "readback_kind": "current_owner_document",
-                            "current_reference": deep_thaw(owner["reference"]),
-                            "document": deep_thaw(owner["document"]),
-                        }
-                    )
+                    current_readback = {
+                        "retrieval_handle": handle,
+                        "readback_kind": "current_owner_document",
+                        "current_reference": deep_thaw(owner["reference"]),
+                        "document": deep_thaw(owner["document"]),
+                    }
+                    if kind == "candidate":
+                        binding = candidate_a1_by_ref.get(
+                            (
+                                identity,
+                                revision,
+                                str(owner["reference"]["payload_sha256"]),
+                            )
+                        )
+                        if binding is not None:
+                            current_readback["candidate_a1"] = deep_thaw(
+                                self._candidate_a1_projection(binding)
+                            )
+                    selected.append(current_readback)
                     continue
                 if kind == "candidate":
                     matching = [
@@ -4945,6 +5774,7 @@ class MissionInterface:
                             raise WorkspaceIntegrityError(
                                 "selected OPEN-A1 Candidate revision digest drifted"
                             )
+                        binding.verify_issued()
                         selected.append(
                             {
                                 "retrieval_handle": handle,
@@ -4956,9 +5786,11 @@ class MissionInterface:
                                     "payload_sha256": key[2],
                                 },
                                 "document": deep_thaw(stored["document"]),
+                                "candidate_a1": deep_thaw(
+                                    self._candidate_a1_projection(binding)
+                                ),
                             }
                         )
-                        binding.verify_issued()
                         continue
 
                 if kind == "evidence":
@@ -4986,14 +5818,25 @@ class MissionInterface:
                         "selected owner revision belongs to another Mission: "
                         f"{kind}:{identity}@{revision}"
                     )
-                selected.append(
-                    {
-                        "retrieval_handle": handle,
-                        "readback_kind": "historical_owner_document",
-                        "historical_reference": deep_thaw(stored["reference"]),
-                        "document": deep_thaw(stored["document"]),
-                    }
-                )
+                historical_readback = {
+                    "retrieval_handle": handle,
+                    "readback_kind": "historical_owner_document",
+                    "historical_reference": deep_thaw(stored["reference"]),
+                    "document": deep_thaw(stored["document"]),
+                }
+                if kind == "candidate":
+                    binding = candidate_a1_by_ref.get(
+                        (
+                            identity,
+                            revision,
+                            str(stored["reference"]["payload_sha256"]),
+                        )
+                    )
+                    if binding is not None:
+                        historical_readback["candidate_a1"] = deep_thaw(
+                            self._candidate_a1_projection(binding)
+                        )
+                selected.append(historical_readback)
                 continue
 
             if kind != "capture-artifact" or revision is not None:

@@ -54,6 +54,8 @@ const HISTORICAL_RAW_BODY_POLICIES = [
   'metadata_only',
   'allow_untrusted_material',
 ] as const
+const CANDIDATE_A1_REVIEW_MODES = ['usage', 'retrieve', 'submit'] as const
+const CANDIDATE_A1_REVIEW_DISPOSITIONS = ['invalidated', 'admission_ready'] as const
 const RELEASE_SHA = /^[0-9a-f]{40}$/
 const MISSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
 const DEFAULT_WORKSPACE_ROOT = '/example/research-state/rh-mission/projects'
@@ -97,6 +99,8 @@ export interface MissionHostConfig {
   missionModelProjection: MissionModelProjection
   historicalReadModelProjection: MissionModelProjection
   historicalReadGrantInputSchema: Record<string, unknown>
+  candidateA1ReviewGrantInputSchema: Record<string, unknown>
+  candidateA1ReviewRequestSchema: Record<string, unknown>
   projectId: string
   missionId: string
   pollIntervalMs: number
@@ -399,10 +403,236 @@ function validateHistoricalReadGrantInputSchema(value: unknown): Record<string, 
   return value
 }
 
+function requireTextSchema(value: unknown, label: string): void {
+  if (!isRecord(value) || value.type !== 'string' || value.minLength !== 1) {
+    throw new Error(`${label} differs from the pinned owner contract`)
+  }
+}
+
+function requireClosedObjectSchema(
+  value: unknown,
+  expectedProperties: readonly string[],
+  expectedRequired: readonly string[],
+  label: string,
+): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new Error(`${label} must be an object`)
+  }
+  requireExactKeys(
+    value,
+    ['additionalProperties', 'properties', 'required', 'type'],
+    label,
+  )
+  if (
+    value.type !== 'object' ||
+    value.additionalProperties !== false ||
+    !isRecord(value.properties) ||
+    canonicalJson(value.required) !== canonicalJson(expectedRequired)
+  ) {
+    throw new Error(`${label} differs from the pinned owner contract`)
+  }
+  requireExactKeys(value.properties, expectedProperties, `${label} properties`)
+  return value.properties
+}
+
+function requireRecordReferenceSchema(value: unknown, prefix: string, label: string): void {
+  const properties = requireClosedObjectSchema(
+    value,
+    ['id', 'payload_sha256', 'revision'],
+    ['id', 'revision', 'payload_sha256'],
+    label,
+  )
+  const id = properties.id
+  const revision = properties.revision
+  const payloadSha256 = properties.payload_sha256
+  if (
+    !isRecord(id) ||
+    id.type !== 'string' ||
+    typeof id.pattern !== 'string' ||
+    !id.pattern.startsWith(`^(?:${prefix}):`) ||
+    !isRecord(revision) ||
+    revision.type !== 'integer' ||
+    revision.minimum !== 1 ||
+    !isRecord(payloadSha256) ||
+    payloadSha256.type !== 'string' ||
+    payloadSha256.pattern !== '^[0-9a-f]{64}(?![\\s\\S])'
+  ) {
+    throw new Error(`${label} differs from the pinned owner contract`)
+  }
+}
+
+function requireOwnerArraySchema(
+  value: unknown,
+  minimumItems: number,
+  label: string,
+): Record<string, unknown> {
+  if (
+    !isRecord(value) ||
+    value.type !== 'array' ||
+    value.minItems !== minimumItems ||
+    value.uniqueItems !== true ||
+    !isRecord(value.items)
+  ) {
+    throw new Error(`${label} differs from the pinned owner contract`)
+  }
+  return value.items
+}
+
+function validateCandidateA1ReviewGrantInputSchema(value: unknown): Record<string, unknown> {
+  const properties = requireClosedObjectSchema(
+    value,
+    ['assignment', 'candidate_ref', 'child_thread_id', 'context'],
+    ['child_thread_id', 'assignment', 'context', 'candidate_ref'],
+    'RH Mission Candidate A1 review grant input schema',
+  )
+  requireTextSchema(properties.child_thread_id, 'RH Mission Candidate A1 review child_thread_id schema')
+  requireTextSchema(properties.assignment, 'RH Mission Candidate A1 review assignment schema')
+  const contextProperties = requireClosedObjectSchema(
+    properties.context,
+    ['id', 'revision'],
+    ['id', 'revision'],
+    'RH Mission Candidate A1 review Context schema',
+  )
+  const contextId = contextProperties.id
+  const contextRevision = contextProperties.revision
+  if (
+    !isRecord(contextId) ||
+    contextId.type !== 'string' ||
+    typeof contextId.pattern !== 'string' ||
+    !contextId.pattern.startsWith('^(?:context):') ||
+    !isRecord(contextRevision) ||
+    contextRevision.type !== 'integer' ||
+    contextRevision.minimum !== 1
+  ) {
+    throw new Error('RH Mission Candidate A1 review Context schema differs from the pinned owner contract')
+  }
+  requireRecordReferenceSchema(
+    properties.candidate_ref,
+    'candidate',
+    'RH Mission Candidate A1 review Candidate reference schema',
+  )
+  return value as Record<string, unknown>
+}
+
+function validateCandidateA1ReviewRequestSchema(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new Error('RH Mission Candidate A1 review request schema must be an object')
+  }
+  requireExactKeys(value, ['oneOf'], 'RH Mission Candidate A1 review request schema')
+  const branches = value.oneOf
+  if (!Array.isArray(branches) || branches.length !== CANDIDATE_A1_REVIEW_MODES.length) {
+    throw new Error('RH Mission Candidate A1 review request schema differs from the pinned owner contract')
+  }
+
+  const byMode = new Map<string, Record<string, unknown>>()
+  for (const branch of branches) {
+    if (!isRecord(branch) || !isRecord(branch.properties) || !isRecord(branch.properties.mode)) {
+      throw new Error('RH Mission Candidate A1 review request branch differs from the pinned owner contract')
+    }
+    const mode = branch.properties.mode.const
+    if (typeof mode !== 'string' || byMode.has(mode)) {
+      throw new Error('RH Mission Candidate A1 review request modes differ from the pinned owner contract')
+    }
+    byMode.set(mode, branch)
+  }
+  if (canonicalJson([...byMode.keys()]) !== canonicalJson(CANDIDATE_A1_REVIEW_MODES)) {
+    throw new Error('RH Mission Candidate A1 review request modes differ from the pinned owner contract')
+  }
+
+  const usageProperties = requireClosedObjectSchema(
+    byMode.get('usage'),
+    ['mode'],
+    ['mode'],
+    'RH Mission Candidate A1 review usage request',
+  )
+  if (!isRecord(usageProperties.mode) || canonicalJson(usageProperties.mode) !== '{"const":"usage"}') {
+    throw new Error('RH Mission Candidate A1 review usage request differs from the pinned owner contract')
+  }
+
+  const retrieveProperties = requireClosedObjectSchema(
+    byMode.get('retrieve'),
+    ['cursor', 'mode', 'page_size'],
+    ['mode'],
+    'RH Mission Candidate A1 review retrieve request',
+  )
+  const retrieveMode = retrieveProperties.mode
+  const pageSize = retrieveProperties.page_size
+  if (
+    !isRecord(retrieveMode) ||
+    retrieveMode.const !== 'retrieve' ||
+    !isRecord(pageSize) ||
+    pageSize.type !== 'integer' ||
+    pageSize.minimum !== 1 ||
+    pageSize.maximum !== 50
+  ) {
+    throw new Error('RH Mission Candidate A1 review retrieve request differs from the pinned owner contract')
+  }
+  requireTextSchema(retrieveProperties.cursor, 'RH Mission Candidate A1 review cursor schema')
+
+  const submitProperties = requireClosedObjectSchema(
+    byMode.get('submit'),
+    [
+      'cited_basis',
+      'concrete_defects',
+      'disposition',
+      'limitations',
+      'mode',
+      'no_remaining_material_objection',
+      'non_inferences',
+      'review_finding',
+    ],
+    ['mode', 'disposition', 'review_finding', 'no_remaining_material_objection'],
+    'RH Mission Candidate A1 review submit request',
+  )
+  if (
+    !isRecord(submitProperties.mode) ||
+    submitProperties.mode.const !== 'submit' ||
+    !isRecord(submitProperties.no_remaining_material_objection) ||
+    submitProperties.no_remaining_material_objection.type !== 'boolean'
+  ) {
+    throw new Error('RH Mission Candidate A1 review submit request differs from the pinned owner contract')
+  }
+  requireEnumSchema(
+    submitProperties.disposition,
+    CANDIDATE_A1_REVIEW_DISPOSITIONS,
+    'RH Mission Candidate A1 review disposition schema',
+  )
+  requireTextSchema(submitProperties.review_finding, 'RH Mission Candidate A1 review finding schema')
+  requireRecordReferenceSchema(
+    requireOwnerArraySchema(submitProperties.cited_basis, 0, 'RH Mission Candidate A1 cited basis schema'),
+    'evidence',
+    'RH Mission Candidate A1 cited basis reference schema',
+  )
+  const defectProperties = requireClosedObjectSchema(
+    requireOwnerArraySchema(
+      submitProperties.concrete_defects,
+      0,
+      'RH Mission Candidate A1 concrete defects schema',
+    ),
+    ['affected_scope', 'exact_defect', 'sufficiency_basis'],
+    ['exact_defect', 'affected_scope', 'sufficiency_basis'],
+    'RH Mission Candidate A1 concrete defect schema',
+  )
+  requireTextSchema(defectProperties.exact_defect, 'RH Mission Candidate A1 exact defect schema')
+  requireTextSchema(defectProperties.affected_scope, 'RH Mission Candidate A1 affected scope schema')
+  requireTextSchema(defectProperties.sufficiency_basis, 'RH Mission Candidate A1 sufficiency basis schema')
+  for (const key of ['limitations', 'non_inferences'] as const) {
+    const item = requireOwnerArraySchema(
+      submitProperties[key],
+      0,
+      `RH Mission Candidate A1 ${key} schema`,
+    )
+    requireTextSchema(item, `RH Mission Candidate A1 ${key} item schema`)
+  }
+  return value
+}
+
 function loadMissionModelProjection(projectionPath: string): Readonly<{
   root: MissionModelProjection
   historicalRead: MissionModelProjection
   historicalReadGrantInputSchema: Record<string, unknown>
+  candidateA1ReviewGrantInputSchema: Record<string, unknown>
+  candidateA1ReviewRequestSchema: Record<string, unknown>
 }> {
   requireRootOwnedImmutablePath(projectionPath, 'file', 'RH Mission model projection')
   const value = readJsonFile(projectionPath, 'RH Mission model projection')
@@ -411,15 +641,17 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
   }
   requireExactKeys(
     value,
-    ['historical_read_tool', 'root_tool', 'schema_version'],
+    ['candidate_a1_review_tool', 'historical_read_tool', 'root_tool', 'schema_version'],
     'RH Mission Host model projection',
   )
   const rootTool = value.root_tool
   const historicalReadTool = value.historical_read_tool
+  const candidateA1ReviewTool = value.candidate_a1_review_tool
   if (
     value.schema_version !== HOST_MODEL_PROJECTION_SCHEMA_VERSION ||
     !isRecord(rootTool) ||
-    !isRecord(historicalReadTool)
+    !isRecord(historicalReadTool) ||
+    !isRecord(candidateA1ReviewTool)
   ) {
     throw new Error('RH Mission Host model projection differs from the pinned owner contract')
   }
@@ -429,7 +661,18 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
     ['grant_input_schema', 'model_projection', 'name'],
     'RH Mission historical-read-tool projection',
   )
-  if (rootTool.name !== 'rh_mission' || historicalReadTool.name !== 'rh_mission_history') {
+  requireExactKeys(
+    candidateA1ReviewTool,
+    ['grant_input_schema', 'grant_tool_name', 'name', 'page_tool_name', 'request_schema'],
+    'RH Mission Candidate A1 review-tool projection',
+  )
+  if (
+    rootTool.name !== 'rh_mission' ||
+    historicalReadTool.name !== 'rh_mission_history' ||
+    candidateA1ReviewTool.name !== 'rh_mission_a1_review' ||
+    candidateA1ReviewTool.grant_tool_name !== 'rh_mission_a1_review_grant' ||
+    candidateA1ReviewTool.page_tool_name !== 'rh_mission_a1_review_page'
+  ) {
     throw new Error('RH Mission Host tool names differ from the pinned owner contract')
   }
   return {
@@ -447,6 +690,12 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
     ),
     historicalReadGrantInputSchema: validateHistoricalReadGrantInputSchema(
       historicalReadTool.grant_input_schema,
+    ),
+    candidateA1ReviewGrantInputSchema: validateCandidateA1ReviewGrantInputSchema(
+      candidateA1ReviewTool.grant_input_schema,
+    ),
+    candidateA1ReviewRequestSchema: validateCandidateA1ReviewRequestSchema(
+      candidateA1ReviewTool.request_schema,
     ),
   }
 }
@@ -567,6 +816,8 @@ export function readMissionHostConfig(
     missionModelProjection: modelProjections.root,
     historicalReadModelProjection: modelProjections.historicalRead,
     historicalReadGrantInputSchema: modelProjections.historicalReadGrantInputSchema,
+    candidateA1ReviewGrantInputSchema: modelProjections.candidateA1ReviewGrantInputSchema,
+    candidateA1ReviewRequestSchema: modelProjections.candidateA1ReviewRequestSchema,
     projectId: RH_PROJECT_ID,
     missionId,
     pollIntervalMs: RH_MISSION_POLL_INTERVAL_MS,

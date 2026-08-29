@@ -52,6 +52,8 @@ from research_core.mission_operation_contract import (  # noqa: E402
     project_cli_operations,
     project_model_operations,
     project_operation_capabilities,
+    validate_candidate_a1_review_grant_request,
+    validate_candidate_a1_review_request,
     validate_historical_read_grant_request,
     validate_semantic_request,
     validate_semantic_result,
@@ -158,6 +160,29 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     },
     "execute_delegated_read": {
         "owner_method": "execute_delegated_read",
+        "payload_keys": {"request", "grant", "binding"},
+        "binding_keys": {
+            "rootThreadId",
+            "executiveEpochId",
+            "callerThreadId",
+            "parentThreadId",
+            "depth",
+            "turnId",
+        },
+    },
+    "issue_candidate_a1_review_grant": {
+        "owner_method": "issue_candidate_a1_review_grant",
+        "payload_keys": {"request", "binding"},
+        "binding_keys": {
+            "rootThreadId",
+            "executiveEpochId",
+            "childThreadId",
+            "parentThreadId",
+            "depth",
+        },
+    },
+    "execute_candidate_a1_review": {
+        "owner_method": "execute_candidate_a1_review",
         "payload_keys": {"request", "grant", "binding"},
         "binding_keys": {
             "rootThreadId",
@@ -1169,7 +1194,10 @@ def _validate_host_binding(
     if action in {"execute_semantic_operation", "execute_formal_attempt"}:
         for key in ("rootThreadId", "executiveEpochId"):
             _require_host_text(value[key], location=f"payload.binding.{key}")
-    elif action == "issue_historical_read_grant":
+    elif action in {
+        "issue_historical_read_grant",
+        "issue_candidate_a1_review_grant",
+    }:
         for key in (
             "rootThreadId",
             "executiveEpochId",
@@ -1180,9 +1208,12 @@ def _validate_host_binding(
         if value["depth"] != 1:
             raise MissionInterfaceError(
                 "mission_host_bridge_binding_mismatch",
-                "Historical-read grants require one authenticated direct child.",
+                "Delegated grants require one authenticated direct child.",
             )
-    elif action == "execute_delegated_read":
+    elif action in {
+        "execute_delegated_read",
+        "execute_candidate_a1_review",
+    }:
         for key in (
             "rootThreadId",
             "executiveEpochId",
@@ -1194,7 +1225,7 @@ def _validate_host_binding(
         if value["depth"] != 1:
             raise MissionInterfaceError(
                 "mission_host_bridge_binding_mismatch",
-                "Delegated historical reads require one authenticated direct child.",
+                "Delegated specialist calls require one authenticated direct child.",
             )
     elif action == "capture_native_material_observation":
         for key in ("rootThreadId", "executiveEpochId"):
@@ -1522,6 +1553,22 @@ def _parse_host_bridge_request(
                 "Historical-read grant target is not a direct child of the root executive.",
             )
         payload["binding"] = deep_thaw(causal)
+    elif action == "issue_candidate_a1_review_grant":
+        causal = _validate_host_binding(payload["binding"], action=action)
+        payload["request"] = deep_thaw(
+            validate_candidate_a1_review_grant_request(payload["request"])
+        )
+        if payload["request"]["child_thread_id"] != causal["childThreadId"]:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "Candidate A1 review grant target differs from the authenticated child.",
+            )
+        if causal["parentThreadId"] != causal["rootThreadId"]:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "Candidate A1 reviewer is not a direct child of the root executive.",
+            )
+        payload["binding"] = deep_thaw(causal)
     elif action == "execute_delegated_read":
         causal = _validate_host_binding(payload["binding"], action=action)
         if causal["parentThreadId"] != causal["rootThreadId"]:
@@ -1539,6 +1586,23 @@ def _parse_host_bridge_request(
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
                 "payload.grant must be the exact owner-issued grant envelope.",
+            )
+        payload["grant"] = deep_thaw(payload["grant"])
+        payload["binding"] = deep_thaw(causal)
+    elif action == "execute_candidate_a1_review":
+        causal = _validate_host_binding(payload["binding"], action=action)
+        if causal["parentThreadId"] != causal["rootThreadId"]:
+            raise MissionInterfaceError(
+                "mission_host_bridge_binding_mismatch",
+                "Candidate A1 reviewer is not a direct child of the root executive.",
+            )
+        payload["request"] = deep_thaw(
+            validate_candidate_a1_review_request(payload["request"])
+        )
+        if not isinstance(payload["grant"], Mapping):
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "payload.grant must be the exact Candidate A1 review grant.",
             )
         payload["grant"] = deep_thaw(payload["grant"])
         payload["binding"] = deep_thaw(causal)
@@ -1707,7 +1771,36 @@ def _dispatch_host_bridge_attempt(
             attempt_payload["request"],
             binding=owner_binding,
         )
+    elif action == "issue_candidate_a1_review_grant":
+        owner_binding = {
+            "project_id": project_id,
+            "mission_id": mission_id,
+            "executive_epoch_id": binding["executiveEpochId"],
+            "root_thread_id": binding["rootThreadId"],
+            "actual_child_thread_id": binding["childThreadId"],
+            "actual_parent_thread_id": binding["parentThreadId"],
+            "actual_depth": binding["depth"],
+        }
+        result = method(
+            attempt_payload["request"],
+            binding=owner_binding,
+        )
     elif action == "execute_delegated_read":
+        owner_binding = {
+            "project_id": project_id,
+            "mission_id": mission_id,
+            "executive_epoch_id": binding["executiveEpochId"],
+            "root_thread_id": binding["rootThreadId"],
+            "actual_child_thread_id": binding["callerThreadId"],
+            "actual_parent_thread_id": binding["parentThreadId"],
+            "actual_depth": binding["depth"],
+        }
+        result = method(
+            attempt_payload["request"],
+            grant=attempt_payload["grant"],
+            binding=owner_binding,
+        )
+    elif action == "execute_candidate_a1_review":
         owner_binding = {
             "project_id": project_id,
             "mission_id": mission_id,

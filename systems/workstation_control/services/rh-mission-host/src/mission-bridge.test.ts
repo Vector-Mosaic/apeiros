@@ -399,6 +399,43 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     },
   })
 
+  const candidateA1GrantRequest = {
+    child_thread_id: 'thread.a1-review',
+    assignment: 'Independently reconstruct the exact frozen complete-target claim.',
+    context: { id: 'context:a1-review', revision: 1 },
+    candidate_ref: {
+      id: 'candidate:complete-rh',
+      revision: 2,
+      payload_sha256: 'a'.repeat(64),
+    },
+  }
+  capturedRequest = undefined
+  await bridge.issueCandidateA1ReviewGrant(candidateA1GrantRequest, {
+    rootThreadId: 'thread.root',
+    executiveEpochId: 'epoch.root',
+    childThreadId: 'thread.a1-review',
+    parentThreadId: 'thread.root',
+    depth: 1,
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'issue_candidate_a1_review_grant',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      request: candidateA1GrantRequest,
+      binding: {
+        rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
+        childThreadId: 'thread.a1-review',
+        parentThreadId: 'thread.root',
+        depth: 1,
+      },
+    },
+  })
+
   const grant = {
     grant_id: 'grant.history.1',
     assignment_id: 'assignment.history.1',
@@ -429,6 +466,41 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
         parentThreadId: 'thread.root',
         depth: 1,
         turnId: 'turn.history.1',
+      },
+    },
+  })
+
+  const candidateA1Grant = {
+    grant_id: 'grant.a1-review.1',
+    assignment_id: 'assignment.a1-review.1',
+  }
+  const candidateA1ReviewRequest = { mode: 'retrieve' }
+  capturedRequest = undefined
+  await bridge.executeCandidateA1Review(candidateA1ReviewRequest, candidateA1Grant, {
+    rootThreadId: 'thread.root',
+    executiveEpochId: 'epoch.root',
+    callerThreadId: 'thread.a1-review',
+    parentThreadId: 'thread.root',
+    depth: 1,
+    turnId: 'turn.a1-review.1',
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'execute_candidate_a1_review',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      request: candidateA1ReviewRequest,
+      grant: candidateA1Grant,
+      binding: {
+        rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
+        callerThreadId: 'thread.a1-review',
+        parentThreadId: 'thread.root',
+        depth: 1,
+        turnId: 'turn.a1-review.1',
       },
     },
   })

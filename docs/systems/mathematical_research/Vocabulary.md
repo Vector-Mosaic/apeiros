@@ -175,9 +175,11 @@ owns the exact case/review/decision and effect boundary. The
 owns the current implementation direction without claiming that its persistence
 or canonical writer is already implemented.
 
-**Intentionally deferred.** The active case/review/decision persistence owner,
-role-scoped review interface, and atomic canonical writer are not yet current
-implementation. Retained schema-9 Admission tables and their legacy JSON
+**Intentionally deferred.** The active Admission-case/review/decision
+persistence owner, role-scoped Admission interface, and atomic canonical writer
+are not yet current implementation. The separate source-side Candidate A1
+triage reviewer described below is not Admission. Retained schema-9 Admission
+tables and their legacy JSON
 schemas are historical provenance, not storage or contract authority for that
 route. Canonical `research_state.json` remains tracked read-only authority until
 the accepted atomic transition route is implemented and qualified. Public
@@ -481,6 +483,19 @@ Those facts govern later verification, not triage. The historical fact that a
 revision made the claim is immutable, while a later revision may explicitly
 correct or demote current reach without erasing the earlier revision or A1.
 
+One role-disjoint direct-child **Candidate A1 triage reviewer** may inspect the
+exact frozen Candidate revision and only the transitive mathematical owner
+revisions that Candidate actually cites. Its closed work is `usage`,
+`retrieve`, and `submit`, and its only dispositions are `invalidated` and
+`admission_ready`. `invalidated` requires a concrete preserved mathematical
+defect sufficient to defeat that exact complete-target claim. Generic
+skepticism, uncertainty, low confidence, theorem significance, desire for more
+review, author withdrawal, or missing independent confirmation cannot resolve
+A1. `admission_ready` means no material objection remains at this triage
+boundary; it keeps the exact A1 OPEN for the separate, stronger Admission
+authority. No second mandatory reviewer, quorum, score, or review round is
+implied.
+
 **Distinctions and relationships.** Candidate is distinct from a Discovery
 Branch, which owns the durable question; a Research Session, which performs one
 assignment; Evidence, which records support or challenge; and a Canonical
@@ -494,15 +509,16 @@ not manufacture Session/Attempt ancestry merely to issue a Candidate.
 **Applying owners.** [Architecture](Architecture.md) owns the general Candidate
 identity and proof boundary. [Research Protocol](Operations/Research_Protocol.md)
 owns candidate handling and potential-proof protection. [Contracts](Contracts.md),
-`candidate_revision.py`, and the direct `record_candidate` operation own
-current Candidate persistence, including Candidate A1. [Reference Model
+`candidate_revision.py`, `candidate_a1_triage.py`, and the direct
+`record_candidate` operation own current Candidate persistence and source-side
+triage, including Candidate A1. [Reference Model
 Qualification](Reference_Model_Qualification.md) preserves only historical
 synthetic assurance. [Security](Security.md) owns sensitive potential-proof
 handling.
 
 **Intentionally deferred.** No automatic completeness classifier, autonomous
 Admission runtime, canonical writer, or public-release workflow is established
-by this entry.
+by this entry. The Candidate A1 triage source route is not yet deployed.
 
 ### Context
 

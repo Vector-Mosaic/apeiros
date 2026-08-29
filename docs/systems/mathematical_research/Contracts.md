@@ -242,6 +242,35 @@ a new owner, receipt, or semantic operation. Advancing a Candidate head neither
 aliases nor hides an older exact OPEN A1, and a resolved A1 remains readable
 history but is not a checkpoint blocker.
 
+Candidate A1 triage is a separate role-scoped plane and does not enlarge the
+exact nine root Mission operations. One grant binds one registered direct-child
+reviewer to one exact OPEN Candidate identity, revision, payload digest,
+Context, assignment, and Candidate-authored transitive mathematical owner
+closure. The child has only `usage`, `retrieve`, and `submit`; sibling, leaf,
+successor, cross-grant, root-console, and unrelated-workspace access is denied.
+
+The only accepted dispositions are `invalidated` and `admission_ready`.
+`invalidated` requires at least one concrete mathematical defect whose exact
+scope and sufficiency basis defeat that frozen complete-target claim. Generic
+skepticism, uncertainty, confidence, theorem significance, desire for further
+review, author withdrawal, or missing independent confirmation is insufficient.
+No second mandatory reviewer, quorum, score, or review round is required.
+`admission_ready` requires no remaining material objection and no concrete
+defect, but it keeps the exact A1 OPEN for the separate Admission authority.
+
+One `submit` request is captured exactly once through the existing Raw
+Capture/CAS owner and is the sole source material for the deterministic
+reserved triage Evidence revision. That captured submission is the preserved,
+inspectable support for a newly identified defect; preexisting Evidence is not
+required. Optional `cited_basis` references may name only exact Evidence already
+inside the frozen Candidate-authored closure. `invalidated` resolves only that
+exact A1 revision. Neither disposition mutates the Candidate bytes or Strategy,
+and neither creates canonical, Admission, Mission-lifecycle, or public effect.
+The OPEN-A1 projection and exact Candidate A1 readback expose any committed
+triage disposition plus its exact Evidence reference and retrieval handle after
+restart; resolved invalidation history remains exact-readable by the same
+Candidate and Evidence handles.
+
 ## Branch, synthesis, and Strategy contract
 
 Only `record_branch` changes Branch identity, genealogy, relations, or
@@ -352,12 +381,13 @@ cannot add Strategy meaning, a timer, or a research gate.
 
 The active noncanonical Mission has no Admission writer. Recognition and
 Candidate A1 preserve possible complete proof/disproof claims, but neither
-automatically creates an Admission Case. A persisted Case binds one exact frozen
-Candidate identity, revision, and digest. Its basis contains only the exact
-transitive owner revisions that Candidate actually relies upon, resolved through
-existing owner references. It is not all current heads, all related Evidence, a
-workspace snapshot, a semantic-closure dossier, or a coverage/completeness
-assertion. Additional related workspace material does not enlarge the Case.
+automatically creates an Admission Case. A persisted Case binds one exact
+frozen Candidate identity, revision, and digest. Its basis contains only the
+exact Candidate-authored transitive mathematical owner revisions that the claim
+actually relies upon, resolved through existing owner references. It is not all
+current heads, all related Evidence, a workspace snapshot, a semantic-closure
+dossier, or a coverage/completeness assertion. Additional related Workspace
+material does not enlarge the Case or create a readiness obligation.
 
 Independent review preserves exact reviewer identity and role separation,
 disposition, findings, concrete blocking objections, non-inferences, and cited

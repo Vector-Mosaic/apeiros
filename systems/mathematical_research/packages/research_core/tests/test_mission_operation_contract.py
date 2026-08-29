@@ -36,6 +36,8 @@ from research_core.mission_operation_contract import (  # noqa: E402
     project_model_usage,
     project_operation_capabilities,
     semantic_request_schema,
+    validate_candidate_a1_review_grant_request,
+    validate_candidate_a1_review_request,
     validate_historical_read_grant_request,
     validate_historical_read_request,
     validate_semantic_request,
@@ -53,11 +55,81 @@ def _request(operation: str, input_value: dict[str, object]) -> dict[str, object
 
 
 class MissionOperationContractTests(unittest.TestCase):
+    def test_candidate_a1_review_plane_is_closed_and_not_a_tenth_operation(self) -> None:
+        grant_request = {
+            "child_thread_id": "child:a1-reviewer",
+            "assignment": "Independently reconstruct this frozen A1.",
+            "context": {"id": "context:a1-review", "revision": 2},
+            "candidate_ref": {
+                "id": "candidate:complete-rh-claim",
+                "revision": 4,
+                "payload_sha256": "a" * 64,
+            },
+        }
+        self.assertEqual(
+            deep_thaw(validate_candidate_a1_review_grant_request(grant_request)),
+            grant_request,
+        )
+        with self.assertRaises(MissionOperationContractError):
+            validate_candidate_a1_review_grant_request(
+                {**grant_request, "source_families": ["all"]}
+            )
+
+        evidence_ref = {
+            "id": "evidence:contour-defect",
+            "revision": 1,
+            "payload_sha256": "b" * 64,
+        }
+        invalidated = {
+            "mode": "submit",
+            "disposition": "invalidated",
+            "review_finding": "One exact contour step is false.",
+            "cited_basis": [evidence_ref],
+            "concrete_defects": [
+                {
+                    "exact_defect": "The contour crosses an uncancelled pole.",
+                    "affected_scope": "The equality used for the RH conclusion.",
+                    "sufficiency_basis": "The omitted residue defeats that equality.",
+                }
+            ],
+            "no_remaining_material_objection": False,
+        }
+        self.assertEqual(
+            deep_thaw(validate_candidate_a1_review_request(invalidated)),
+            invalidated,
+        )
+        self.assertEqual(
+            deep_thaw(validate_candidate_a1_review_request({"mode": "usage"})),
+            {"mode": "usage"},
+        )
+        self.assertEqual(
+            deep_thaw(
+                validate_candidate_a1_review_request(
+                    {"mode": "retrieve", "page_size": 1}
+                )
+            ),
+            {"mode": "retrieve", "page_size": 1},
+        )
+        with self.assertRaises(MissionOperationContractError):
+            validate_candidate_a1_review_request(
+                {**invalidated, "root_thread_id": "forbidden-caller-fact"}
+            )
+        with self.assertRaises(MissionOperationContractError):
+            validate_candidate_a1_review_request(
+                {**invalidated, "disposition": "withdrawn"}
+            )
+        self.assertEqual(len(MISSION_OPERATION_ORDER), 9)
+
     def test_host_projection_derives_exact_read_alias_and_closed_grant_input(self) -> None:
         projection = deep_thaw(project_mission_host_model_projection())
         self.assertEqual(
             set(projection),
-            {"schema_version", "root_tool", "historical_read_tool"},
+            {
+                "schema_version",
+                "root_tool",
+                "historical_read_tool",
+                "candidate_a1_review_tool",
+            },
         )
         self.assertEqual(projection["root_tool"]["name"], "rh_mission")
         self.assertEqual(
@@ -73,6 +145,24 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             historical["model_projection"]["usage"]["index"]["tool"],
             "rh_mission_history",
+        )
+        a1_review = projection["candidate_a1_review_tool"]
+        self.assertEqual(
+            set(a1_review),
+            {
+                "name",
+                "grant_tool_name",
+                "page_tool_name",
+                "grant_input_schema",
+                "request_schema",
+            },
+        )
+        self.assertEqual(a1_review["name"], "rh_mission_a1_review")
+        self.assertEqual(
+            a1_review["grant_tool_name"], "rh_mission_a1_review_grant"
+        )
+        self.assertEqual(
+            a1_review["page_tool_name"], "rh_mission_a1_review_page"
         )
         root_retrieve = projection["root_tool"]["model_projection"]["usage"][
             "operation_guides"

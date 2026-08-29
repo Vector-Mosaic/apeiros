@@ -193,6 +193,12 @@ class RhMissionCliTests(unittest.TestCase):
                 "execute_delegated_read": {
                     "owner_method": "execute_delegated_read"
                 },
+                "issue_candidate_a1_review_grant": {
+                    "owner_method": "issue_candidate_a1_review_grant"
+                },
+                "execute_candidate_a1_review": {
+                    "owner_method": "execute_candidate_a1_review"
+                },
                 "execute_formal_attempt": {
                     "owner_method": "formal_attempt_runtime"
                 },
@@ -2029,6 +2035,147 @@ class RhMissionCliTests(unittest.TestCase):
         )
         self.assertEqual(exit_code, 1)
         self.assertEqual(result["errors"][0]["code"], "mission_operation_not_allowed")
+
+    def test_host_bridge_issues_and_executes_exact_candidate_a1_review(self) -> None:
+        epoch, epoch_handle = _epoch_projection()
+        grant_request = {
+            "child_thread_id": "thread.a1-review",
+            "assignment": "Independently reconstruct the frozen Candidate A1.",
+            "context": {"id": "context:a1-review", "revision": 3},
+            "candidate_ref": {
+                "id": "candidate:purported-rh-proof",
+                "revision": 2,
+                "payload_sha256": "a" * 64,
+            },
+        }
+        grant_binding = {
+            "rootThreadId": "thread.root",
+            "executiveEpochId": epoch_handle,
+            "childThreadId": "thread.a1-review",
+            "parentThreadId": "thread.root",
+            "depth": 1,
+        }
+        grant = {
+            "schema_version": "mathematical_research.candidate_a1_review_grant.v1",
+            "grant_id": "b" * 64,
+            "grant_digest_sha256": "b" * 64,
+        }
+        review_request = {
+            "mode": "submit",
+            "disposition": "admission_ready",
+            "review_finding": "No remaining material objection was identified.",
+            "no_remaining_material_objection": True,
+        }
+        review_binding = {
+            "rootThreadId": "thread.root",
+            "executiveEpochId": epoch_handle,
+            "callerThreadId": "thread.a1-review",
+            "parentThreadId": "thread.root",
+            "depth": 1,
+            "turnId": "turn.a1-review.1",
+        }
+        owner_binding = {
+            "project_id": "project.rh",
+            "mission_id": "mission.1",
+            "executive_epoch_id": epoch_handle,
+            "root_thread_id": "thread.root",
+            "actual_child_thread_id": "thread.a1-review",
+            "actual_parent_thread_id": "thread.root",
+            "actual_depth": 1,
+        }
+        submission = {
+            "schema_version": (
+                "mathematical_research.candidate_a1_review_submission.v1"
+            ),
+            "status": "completed",
+            "canonical_effect": "none",
+            "public_effect": "none",
+        }
+        calls: list[tuple[str, object]] = []
+
+        class Facade:
+            @staticmethod
+            def current_epoch() -> dict[str, object]:
+                return epoch
+
+            @staticmethod
+            def issue_candidate_a1_review_grant(
+                request: object, *, binding: object
+            ) -> dict[str, object]:
+                calls.append(("grant", {"request": request, "binding": binding}))
+                return grant
+
+            @staticmethod
+            def execute_candidate_a1_review(
+                request: object, *, grant: object, binding: object
+            ) -> dict[str, object]:
+                calls.append(
+                    (
+                        "review",
+                        {"request": request, "grant": grant, "binding": binding},
+                    )
+                )
+                return submission
+
+        facade = Facade()
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "issue_candidate_a1_review_grant",
+                {"request": grant_request, "binding": grant_binding},
+            ),
+            facade,
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"], grant)
+
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "execute_candidate_a1_review",
+                {
+                    "request": review_request,
+                    "grant": grant,
+                    "binding": review_binding,
+                },
+            ),
+            facade,
+        )
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"], submission)
+        self.assertEqual(
+            calls,
+            [
+                ("grant", {"request": grant_request, "binding": owner_binding}),
+                (
+                    "review",
+                    {
+                        "request": review_request,
+                        "grant": grant,
+                        "binding": owner_binding,
+                    },
+                ),
+            ],
+        )
+
+        self_asserting = json.loads(
+            json.dumps(
+                {
+                    "request": {
+                        **review_request,
+                        "reviewer_thread_id": "thread.a1-review",
+                    },
+                    "grant": grant,
+                    "binding": review_binding,
+                }
+            )
+        )
+        exit_code, result = self._run_bridge(
+            _bridge_request("execute_candidate_a1_review", self_asserting),
+            facade,
+        )
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            result["errors"][0]["code"], "candidate_a1_review_request_invalid"
+        )
 
     def test_formal_host_action_keeps_runtime_facts_server_owned_and_maps_control(
         self,

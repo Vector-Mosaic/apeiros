@@ -77,7 +77,6 @@ class CandidateA1TriageTests(unittest.TestCase):
                 "The missing nonzero residue defeats the equality on which the "
                 "complete RH implication depends."
             ),
-            "supporting_evidence": (self.evidence_ref(),),
         }
         values.update(overrides)
         return CandidateA1ConcreteDefect(**values)
@@ -90,6 +89,7 @@ class CandidateA1TriageTests(unittest.TestCase):
             "review_finding": (
                 "Independent reconstruction found one exact defeating contour defect."
             ),
+            "cited_basis": (self.evidence_ref(),),
             "concrete_defects": (self.defect(),),
             "no_remaining_material_objection": False,
             "limitations": ("review is scoped to this exact Candidate revision",),
@@ -206,11 +206,21 @@ class CandidateA1TriageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported"):
             self.admission_ready(disposition="remains_live")
 
-    def test_invalidated_requires_concrete_supported_defect(self) -> None:
+    def test_invalidated_requires_source_backed_concrete_defect(self) -> None:
         with self.assertRaisesRegex(ValueError, "at least one concrete defect"):
             self.invalidated(concrete_defects=())
-        with self.assertRaisesRegex(ValueError, "requires supporting Evidence"):
-            self.defect(supporting_evidence=())
+        defect = self.defect()
+        record = self.invalidated(concrete_defects=(defect,), cited_basis=())
+        self.assertEqual(record.concrete_defects, (defect,))
+        self.assertEqual(record.cited_basis, ())
+        self.assertEqual(
+            set(deep_thaw(record.evidence.subject)["concrete_defects"][0]),
+            {"exact_defect", "affected_scope", "sufficiency_basis"},
+        )
+        self.assertEqual(
+            candidate_a1_triage_from_evidence(record.evidence),
+            record,
+        )
         with self.assertRaisesRegex(ValueError, "no objection remains"):
             self.invalidated(no_remaining_material_objection=True)
 
@@ -220,13 +230,10 @@ class CandidateA1TriageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no remaining material objection"):
             self.admission_ready(no_remaining_material_objection=False)
 
-    def test_all_cited_and_defect_evidence_is_same_mission(self) -> None:
+    def test_all_cited_evidence_is_same_mission(self) -> None:
         foreign = self.evidence_ref(mission_id="mission.other")
         with self.assertRaisesRegex(ValueError, "Candidate Mission"):
             self.admission_ready(cited_basis=(foreign,))
-        foreign_defect = self.defect(supporting_evidence=(foreign,))
-        with self.assertRaisesRegex(ValueError, "Candidate Mission"):
-            self.invalidated(concrete_defects=(foreign_defect,))
 
     def test_reviewer_provenance_requires_disjoint_direct_child(self) -> None:
         with self.assertRaisesRegex(ValueError, "direct child"):
