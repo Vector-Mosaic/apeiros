@@ -350,15 +350,43 @@ cannot add Strategy meaning, a timer, or a research gate.
 
 ## Admission, canonical mutation, and disclosure boundary
 
-The active noncanonical Mission has no admission writer. Candidate A1 and the
-proof constitution preserve potential proof/disproof material for independent
-review. A future canonical admission must be separately directed, must compare
-an exact Candidate and Evidence basis against canonical state, must be role-
-separated from authorship, and must apply one exact atomic canonical delta.
+The active noncanonical Mission has no Admission writer. Recognition and
+Candidate A1 preserve possible complete proof/disproof claims, but neither
+automatically creates an Admission Case. A persisted Case binds one exact frozen
+Candidate identity, revision, and digest. Its basis contains only the exact
+transitive owner revisions that Candidate actually relies upon, resolved through
+existing owner references. It is not all current heads, all related Evidence, a
+workspace snapshot, a semantic-closure dossier, or a coverage/completeness
+assertion. Additional related workspace material does not enlarge the Case.
 
-Canonical admission, proof status, and public disclosure are different
-decisions. No Mission operation, MCP call, verification target, remote receipt,
-formal Attempt, or operator checkpoint authorizes any of them.
+Independent review preserves exact reviewer identity and role separation,
+disposition, findings, concrete blocking objections, non-inferences, and cited
+basis. The Admission Decision binds the exact Case, Candidate, and relied review
+revisions and preserves its disposition and basis. The admitting role is
+disjoint from both Candidate authorship and the independent reviewer for that
+exact Candidate. Persisting a Case, review, or decision has
+`canonical_effect=none`, `mathematical_effect=none`, no Mission or public effect,
+and cannot by itself resolve Candidate A1. A formal Session,
+Attempt, result envelope, Context manifest, output Evidence, or output closure
+is included only when independently required by actual formal execution or
+material custody; none is mandatory Admission ancestry.
+
+The retained schema-9 `admission_case`, `admission_review`,
+`admission_decision`, `admission_canonical_transaction`, and `hold_resolution`
+tables are historical surfaces and are forbidden as current write targets for
+the new route. Their six legacy Admission JSON schemas—`admission_case.v1`,
+`admission_review.v1`, `admission_decision.v1`,
+`research_admission_case_outcome.v1`, `research_admission_review_outcome.v1`,
+and `research_admission_decision_outcome.v1`—are likewise not current contracts.
+The exact nine Mission operations remain unchanged; Admission is a separate
+Mathematical-Research-owned plane, not a tenth operation.
+
+Only a role-disjoint Admission Decision may authorize one exact atomic internal
+canonical delta. Canonical admission creates the canonical result; that result
+may then warrant Strategy closeout. Canonical proof status and public disclosure
+remain different effects. No Mission operation, MCP call, Candidate/A1 fact,
+review consensus, verification target, remote receipt, formal Attempt, operator
+checkpoint, or closeout authorizes canonical or public effect.
 
 ## Execution-policy contract
 

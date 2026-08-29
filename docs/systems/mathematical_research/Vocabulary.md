@@ -136,14 +136,18 @@ workflow, and physical program store are not established by this entry.
 authorize a change to canonical mathematics.
 
 **Definition and scope.** Admission is the ordered system process:
-`case and Evidence -> role-separated autonomous review -> final Admission
-Decision -> atomic canonical commit -> context invalidation and derived
-regeneration -> Strategy reaction`. An **Admission Case** contains the exact
-subject, Evidence, objections, assumptions, dependencies, provenance, claimed
-scope, proposed canonical delta, and review record. An **Admission Decision**
-is the independently grounded final disposition that may authorize that exact
-delta. Neither is a second verdict store. A Candidate author cannot admit that
-Candidate.
+`exact frozen Candidate and actually relied mathematical basis -> role-separated
+independent review -> author-disjoint Admission Decision -> exact atomic
+canonical commit -> Strategy reaction`. An **Admission Case** binds one exact
+Candidate identity, revision, and digest to only the transitive owner revisions
+on which that claim actually relies. Additional related workspace material does
+not enlarge the case or create a readiness obligation. Review preserves its
+exact findings, objections, non-inferences, cited basis, and reviewer identity.
+An **Admission Decision** is the independently grounded final disposition that
+may authorize the exact canonical delta. These records are proof-neutral
+decision inputs rather than a second canonical verdict store. A Candidate
+author cannot admit that Candidate, and the independent reviewer cannot admit
+the same Candidate it reviewed.
 
 **Truth and non-claim boundary.** Only the final independently grounded
 Admission Decision may authorize canonical change, and the canonical
@@ -153,20 +157,31 @@ or post-commit rebind cannot decide mathematical truth. A rejected case changes
 no canonical mathematics, although its Evidence may be retained.
 
 **Distinctions and relationships.** Admission is the enduring mathematical
-membrane, not an alias for a Candidate, review, or potential-proof hold. The
-current successor exposes no Admission writer or whole-document canonical
-transaction. Any future writer must remain independently authorized and atomic;
-Mission, Strategy, Candidate, and review cannot substitute for it.
+membrane, not an alias for Recognition, a Candidate, A1 triage, review, or a
+potential-proof hold. Persisting a Case, review, or decision alone has no
+canonical, mathematical, Mission, A1-resolution, or public effect. A formal Session,
+Attempt, result envelope, Context manifest, output Evidence, or output closure
+appears only when the underlying mathematics or custody actually requires it;
+none is mandatory Admission ancestry. The current successor exposes no active
+Admission writer or atomic canonical writer. Any such writer must remain
+independently authorized and atomic; Mission, Strategy, Candidate, review, and
+checkpoint cannot substitute for it.
 
 **Applying owners.** [Architecture](Architecture.md) owns the enduring ordering,
 independence, correction, and failure model. [Research Protocol](Operations/Research_Protocol.md)
-owns research handling, potential-proof protection, and pre-admission evidence
-requirements. [Contracts](Contracts.md) owns the current no-writer boundary.
-The [Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-preserves the separately authorized future Admission boundary without claiming
-an implemented preparation, rebind, or decision route.
+owns research handling and potential-proof protection. [Contracts](Contracts.md)
+owns the exact case/review/decision and effect boundary. The
+[Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
+owns the current implementation direction without claiming that its persistence
+or canonical writer is already implemented.
 
-[Private operational or separate-project material omitted.]
+**Intentionally deferred.** The active case/review/decision persistence owner,
+role-scoped review interface, and atomic canonical writer are not yet current
+implementation. Retained schema-9 Admission tables and their legacy JSON
+schemas are historical provenance, not storage or contract authority for that
+route. Canonical `research_state.json` remains tracked read-only authority until
+the accepted atomic transition route is implemented and qualified. Public
+disclosure remains separately owner-authorized.
 
 ### Evidence Item
 

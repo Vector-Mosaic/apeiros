@@ -38,6 +38,13 @@ Project commits, writer leases, command idempotency, source bindings, CAS
 availability, backup/restore, migration, and recovery facts support these
 owners. They do not become additional semantic owner families.
 
+The accepted Admission direction requires a private immutable
+Case/review/decision owner family, but its current physical owner and write route
+are not yet implemented. It must not be mapped onto the retained schema-9
+`admission_case`, `admission_review`, `admission_decision`,
+`admission_canonical_transaction`, or `hold_resolution` tables. Those tables
+are neither current owner heads nor authoritative seeds for the new route.
+
 ## Mission and checkpoint data
 
 Mission records purpose, proof standard, non-goals, closeout conditions,
@@ -114,7 +121,19 @@ Earlier aggregate Mission, Session/result-envelope, Admission, workbench,
 ResearchControl, Campaign, Card 11, qualification, receipt, and compatibility
 rows/files remain where schema migration, retained backups, raw provenance, or
 Git history requires them. Current writers do not accept them as command
-sources and current projections do not treat them as owner heads.
+sources and current projections do not treat them as owner heads. In
+particular, the five retained Admission/A1-resolution tables and the six legacy
+Admission JSON schemas are historical provenance, not current write contracts.
+Current resolved-A1 reconstruction conditionally reads historical
+`hold_resolution` and `admission_decision` rows without making either table a
+current writer, owner head, or authoritative seed.
+
+Current implementation preserves those rows, migration-created tables, and
+legacy schemas unchanged. Physical deletion, conversion, or archival requires a
+later row-aware migration that establishes occupancy, journal and foreign-key
+effects, resolved-A1 compatibility, and exact preservation. Migrations `0001`
+and `0006` are immutable history; any physical disposition requires a new
+migration and corresponding schema/digest update.
 
 The inactive `.6` upgrade preserves those bytes and records while constructing
 the complete successor. Retention is not a compatibility lane.

@@ -936,23 +936,36 @@ Strategy or Branch attention.
 
 ## Autonomous Admission
 
-Admission is a role-separated autonomous membrane:
+Admission is a role-separated mathematical membrane. It begins only when one
+exact frozen Candidate is explicitly advanced. Existing owner references are
+traversed mechanically to resolve only the transitive mathematical revisions
+actually relied upon by that claim. Case preparation copies no workspace-wide
+dossier, creates no semantic-closure manifest, and does not expand the basis
+because other related material exists.
 
-1. a Candidate author or synthesizer prepares an exact Admission Case;
-2. independent reviewer roles attempt falsification, dependency checking,
-   assumption checking, scope checking, and source verification;
-3. deterministic or formal checkers run where applicable;
-4. an admission role that did not author the Candidate decides the exact case;
-5. the canonical writer applies the exact authorized delta atomically;
-6. Context and derived projections invalidate and regenerate after commit.
+An independent reviewer owns exact findings, concrete objections,
+non-inferences, cited basis, and a proof-neutral disposition. Deterministic or
+formal checking is conditional: when the mathematics requires it, its exact
+result enters through ordinary custody and Evidence and may be cited; it does
+not define Admission ancestry. An Admission role disjoint from both the
+Candidate author and the independent reviewer makes the exact Admission
+Decision. Provider, process, or model diversity may
+strengthen Evidence but does not substitute for role separation or a valid
+proof.
 
-Author and admitting roles must be disjoint for the same Candidate. Provider,
-process, or model diversity may strengthen Evidence but does not substitute for
-role separation or a valid proof.
+Case, review, and decision persistence stops before canonical mutation, A1
+resolution, Mission closeout or rebind, Context invalidation, derived
+regeneration, or disclosure. A separately authorized canonical writer may later
+apply only the exact admitted delta atomically; the canonical result, never
+closeout, then warrants Strategy reaction. The retained schema-9
+`admission_case`, `admission_review`, `admission_decision`,
+`admission_canonical_transaction`, and `hold_resolution` surfaces are not
+reactivated for this route.
 
-A purported complete proof or disproof enters a preservation-first A1 hold
+A purported complete proof or disproof enters preservation-first A1 protection
 atomically with the Candidate write. Broad exploration pivots immediately to
-fresh-context adversarial review from the exact sealed Candidate and Evidence;
+fresh-context adversarial review from the exact frozen Candidate and only its
+mechanically resolved, actually relied-on transitive mathematical basis;
 the executive records that focused `continue` decision, checkpoints, and
 surfaces owner attention without stopping the Mission. No automatic canonical,
 public, or external effect follows.
