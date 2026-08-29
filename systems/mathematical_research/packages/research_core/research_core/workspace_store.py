@@ -22,6 +22,15 @@ from time import perf_counter
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
+from .candidate_a1_triage import (
+    CANDIDATE_A1_TRIAGE_ADMISSION_READY,
+    CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX,
+    CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE,
+    CANDIDATE_A1_TRIAGE_INVALIDATED,
+    CandidateA1TriageRecord,
+    candidate_a1_triage_evidence_id,
+    candidate_a1_triage_from_evidence,
+)
 from .evidence_store import (
     BlobRecord,
     ClosureManifest,
@@ -455,11 +464,11 @@ def _verified_live_canonical_authority(
         )
     authority = snapshot.authority_vector.to_mapping()
     if set(authority) != {
-        "binding_version",
-        "source_class",
-        "canonical_state_path",
-        "canonical_state_sha256",
-        "source_commit",
+            "binding_version",
+            "source_class",
+            "canonical_state_path",
+            "canonical_state_sha256",
+            "source_commit",
     } or authority["source_commit"] is None:
         raise WorkspaceIntegrityError(
             "Mission runtime canonical snapshot lacks exact v2 release authority"
@@ -717,6 +726,14 @@ class EvidenceHeadAdvance:
 _SUCCESSOR_LOCAL_PROJECT_COMMIT_SENTINEL = 0
 _SUCCESSOR_LOCAL_ROOT_DIGEST_SENTINEL = "0" * 64
 _RAW_CAPTURE_CANONICAL_AUTHORITY_SENTINEL = "0" * 64
+_EVIDENCE_MEANING_COMMAND_KIND = "commit_evidence_meaning_revision"
+_CANDIDATE_A1_TRIAGE_COMMAND_KIND = "commit_candidate_a1_triage_revision"
+_EVIDENCE_REVISION_COMMAND_KINDS = frozenset(
+    {
+        _EVIDENCE_MEANING_COMMAND_KIND,
+        _CANDIDATE_A1_TRIAGE_COMMAND_KIND,
+    }
+)
 _SUCCESSOR_STORAGE_COMMAND_KINDS = frozenset(
     {
         "authorize_executive_epoch",
@@ -724,7 +741,7 @@ _SUCCESSOR_STORAGE_COMMAND_KINDS = frozenset(
         "checkpoint_executive_epoch",
         "fail_executive_epoch_before_checkpoint",
         "commit_raw_capture",
-        "commit_evidence_meaning_revision",
+        *_EVIDENCE_REVISION_COMMAND_KINDS,
         "commit_capture_scope_annotation_revision",
         "commit_context_revision",
         "commit_formal_session_revision",
@@ -1348,6 +1365,12 @@ class CandidateA1StoreBinding:
     hold_id: str
     scope: tuple[str, ...]
     hold_lifecycle: str
+    triage_disposition: str | None
+    triage_evidence_id: str | None
+    triage_evidence_revision: int | None
+    triage_evidence_payload_digest: str | None
+    triage_record: Mapping[str, Any] | None
+    triage_source: Mapping[str, Any] | None
     resolution_id: str | None
     resolution_authorization: Mapping[str, Any] | None
     resolution: Mapping[str, Any] | None
@@ -1368,6 +1391,18 @@ class CandidateA1StoreBinding:
             )
         if self.resolution is not None:
             object.__setattr__(self, "resolution", deep_freeze(self.resolution))
+        if self.triage_record is not None:
+            object.__setattr__(
+                self,
+                "triage_record",
+                deep_freeze(self.triage_record),
+            )
+        if self.triage_source is not None:
+            object.__setattr__(
+                self,
+                "triage_source",
+                deep_freeze(self.triage_source),
+            )
         for label, value in (
             ("root digest", self.root_digest),
             ("canonical authority", self.canonical_authority_digest),
@@ -1389,7 +1424,25 @@ class CandidateA1StoreBinding:
         if self.hold_lifecycle not in {"open", "resolved"}:
             raise ValueError("Candidate A1 lifecycle must be open or resolved")
         has_resolution = self.resolution_id is not None
-        if has_resolution != (self.hold_lifecycle == "resolved") or any(
+        triage_values = (
+            self.triage_disposition,
+            self.triage_evidence_id,
+            self.triage_evidence_revision,
+            self.triage_evidence_payload_digest,
+            self.triage_record,
+            self.triage_source,
+        )
+        has_triage = self.triage_disposition is not None
+        if any((value is None) != (not has_triage) for value in triage_values):
+            raise ValueError("Candidate A1 triage fields are not exact")
+        if has_resolution and has_triage:
+            raise ValueError(
+                "Candidate A1 cannot have retired resolution and current triage"
+            )
+        triage_invalidated = self.triage_disposition == CANDIDATE_A1_TRIAGE_INVALIDATED
+        if (self.hold_lifecycle == "resolved") != (
+            has_resolution or triage_invalidated
+        ) or any(
             (value is None) != (not has_resolution)
             for value in (
                 self.resolution_authorization,
@@ -1398,6 +1451,52 @@ class CandidateA1StoreBinding:
             )
         ):
             raise ValueError("Candidate A1 resolution fields are not exact")
+        if has_triage:
+            if self.triage_disposition not in {
+                CANDIDATE_A1_TRIAGE_INVALIDATED,
+                CANDIDATE_A1_TRIAGE_ADMISSION_READY,
+            }:
+                raise ValueError("Candidate A1 triage disposition is not closed")
+            if self.triage_evidence_revision != 1:
+                raise ValueError("Candidate A1 triage revision must be exactly 1")
+            if (
+                not isinstance(self.triage_evidence_payload_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", self.triage_evidence_payload_digest)
+                is None
+            ):
+                raise ValueError("Candidate A1 triage digest is invalid")
+            expected_id = candidate_a1_triage_evidence_id(
+                candidate_id=self.candidate_id,
+                candidate_revision=self.candidate_revision,
+                candidate_digest_sha256=self.candidate_digest,
+            )
+            if self.triage_evidence_id != expected_id:
+                raise ValueError("Candidate A1 triage Evidence identity is stale")
+            record = self.triage_record
+            assert record is not None
+            evidence = EvidenceItemRevision(
+                evidence_id=str(record["evidence_id"]),
+                revision=int(record["revision"]),
+                subtype=str(record["subtype"]),
+                subject=record["subject"],
+                exact_scope=str(record["exact_scope"]),
+                rigor=str(record["rigor"]),
+                limitations=tuple(str(item) for item in record["limitations"]),
+                non_inferences=tuple(str(item) for item in record["non_inferences"]),
+                security_classification=str(record["security_classification"]),
+                retention=str(record["retention"]),
+                blob_roles=tuple(
+                    (str(item[0]), str(item[1])) for item in record["blob_roles"]
+                ),
+                availability_state=str(record["availability_state"]),
+                canonical_effect=str(record["canonical_effect"]),
+            )
+            triage = candidate_a1_triage_from_evidence(evidence)
+            if (
+                triage.disposition != self.triage_disposition
+                or triage.payload_digest != self.triage_evidence_payload_digest
+            ):
+                raise ValueError("Candidate A1 triage readback is stale")
         if has_resolution:
             if set(self.resolution_authorization or {}) != {
                 "command_request_digest",
@@ -1459,6 +1558,12 @@ class CandidateA1StoreBinding:
             "hold_id": self.hold_id,
             "scope": list(self.scope),
             "hold_lifecycle": self.hold_lifecycle,
+            "triage_disposition": self.triage_disposition,
+            "triage_evidence_id": self.triage_evidence_id,
+            "triage_evidence_revision": self.triage_evidence_revision,
+            "triage_evidence_payload_digest": self.triage_evidence_payload_digest,
+            "triage_record": deep_thaw(self.triage_record),
+            "triage_source": deep_thaw(self.triage_source),
             "resolution_id": self.resolution_id,
             "resolution_authorization": deep_thaw(self.resolution_authorization),
             "resolution": deep_thaw(self.resolution),
@@ -1756,9 +1861,7 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
                     "fail_executive_epoch_before_checkpoint",
                 }
             ),
-            RevisionCommandFamily.EVIDENCE: frozenset(
-                {"commit_evidence_meaning_revision"}
-            ),
+            RevisionCommandFamily.EVIDENCE: _EVIDENCE_REVISION_COMMAND_KINDS,
         }
     )
 )
@@ -3855,7 +3958,7 @@ def _validate_successor_epoch_transaction(
             raise StaleCommandError(
                 "capture annotation source belongs to another Mission or is absent"
             )
-    if source.command_kind == "commit_evidence_meaning_revision":
+    if source.command_kind in _EVIDENCE_REVISION_COMMAND_KINDS:
         for item in prepared_auxiliary:
             if item.table is not AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE:
                 continue
@@ -4333,7 +4436,7 @@ def _resolve_successor_auxiliary_semantics(
         connection,
         source.target_head_key,
     )
-    if source.command_kind == "commit_evidence_meaning_revision":
+    if source.command_kind in _EVIDENCE_REVISION_COMMAND_KINDS:
         evidence_id = source.target_head_key.removeprefix("evidence:")
         existing = (
             _successor_evidence_payload_from_connection(
@@ -4841,7 +4944,7 @@ def _validate_interpreted_evidence_inputs(
 ) -> None:
     """Resolve every derived-Evidence premise to one exact persisted owner revision."""
 
-    if source.command_kind != "commit_evidence_meaning_revision":
+    if source.command_kind != _EVIDENCE_MEANING_COMMAND_KIND:
         return
     raw_inputs = source.semantic_payload.get("interpreted_inputs", ())
     if not raw_inputs:
@@ -4901,6 +5004,253 @@ def _validate_interpreted_evidence_inputs(
         ):
             raise StaleCommandError(
                 f"current derived Evidence premise is not dependency-bound: {head_key}"
+            )
+
+
+_EVIDENCE_SEMANTIC_RECORD_KEYS = frozenset(
+    {
+        "evidence_id",
+        "subtype",
+        "subject",
+        "exact_scope",
+        "rigor",
+        "limitations",
+        "non_inferences",
+        "security_classification",
+        "retention",
+        "blob_roles",
+        "availability_state",
+        "canonical_effect",
+    }
+)
+
+
+def _evidence_from_semantic_record(
+    value: object,
+    *,
+    revision: int,
+) -> EvidenceItemRevision:
+    if not isinstance(value, Mapping) or set(value) != _EVIDENCE_SEMANTIC_RECORD_KEYS:
+        raise WorkspaceIntegrityError(
+            "Evidence semantic record has the wrong closed shape"
+        )
+    return EvidenceItemRevision(
+        evidence_id=str(value["evidence_id"]),
+        revision=revision,
+        subtype=str(value["subtype"]),
+        subject=value["subject"],
+        exact_scope=str(value["exact_scope"]),
+        rigor=str(value["rigor"]),
+        limitations=tuple(str(item) for item in value["limitations"]),
+        non_inferences=tuple(str(item) for item in value["non_inferences"]),
+        security_classification=str(value["security_classification"]),
+        retention=str(value["retention"]),
+        blob_roles=tuple((str(item[0]), str(item[1])) for item in value["blob_roles"]),
+        availability_state=str(value["availability_state"]),
+        canonical_effect=str(value["canonical_effect"]),
+    )
+
+
+def _candidate_author_root_thread(
+    connection: sqlite3.Connection,
+    candidate: Mapping[str, Any],
+) -> str | None:
+    provenance = candidate.get("provenance")
+    if not isinstance(provenance, Mapping):
+        return None
+    executive_epoch_id = provenance.get("executive_epoch_id")
+    if provenance.get("kind") != "native_executive_epoch" or not isinstance(
+        executive_epoch_id, str
+    ):
+        return None
+    chain = _read_executive_epoch_events_from_connection(
+        connection,
+        executive_epoch_id=executive_epoch_id,
+    )
+    bound = tuple(item for item in chain if str(item["event_kind"]) == "bound")
+    if len(bound) != 1:
+        raise WorkspaceIntegrityError(
+            "Candidate A1 author provenance has no exact bound root thread"
+        )
+    return str(bound[0]["event"]["goal_thread_id"])
+
+
+def _validate_candidate_a1_triage_inputs(
+    store: "WorkspaceStore",
+    connection: sqlite3.Connection,
+    source: _SuccessorStorageCommandSource,
+    prepared_auxiliary: Sequence[AuxiliaryWrite | _PreparedAuxiliary],
+) -> None:
+    """Bind one reserved triage finding to its exact A1, reviewer, and sources."""
+
+    if source.command_kind != _CANDIDATE_A1_TRIAGE_COMMAND_KIND:
+        return
+    evidence = _evidence_from_semantic_record(
+        source.semantic_payload.get("record"),
+        revision=1,
+    )
+    try:
+        triage = candidate_a1_triage_from_evidence(evidence)
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage Evidence is not the exact reserved contract"
+        ) from exc
+    if source.target_head_key != f"evidence:{triage.evidence.evidence_id}":
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage target differs from its deterministic Evidence identity"
+        )
+    candidate_ref = triage.candidate_ref
+    candidate_row = connection.execute(
+        "SELECT payload_json, payload_digest FROM candidate_revision "
+        "WHERE object_id = ? AND revision = ?",
+        (candidate_ref.candidate_id, candidate_ref.revision),
+    ).fetchone()
+    if candidate_row is None or str(candidate_row["payload_digest"]) != (
+        candidate_ref.digest_sha256
+    ):
+        raise StaleCommandError(
+            "Candidate A1 triage does not bind one exact persisted Candidate revision"
+        )
+    candidate = loads_strict_json_object(str(candidate_row["payload_json"]))
+    candidate_mission_id = candidate.get("mission_id")
+    if candidate_mission_id is None:
+        author = candidate.get("author")
+        candidate_mission_id = (
+            author.get("mission_id") if isinstance(author, Mapping) else None
+        )
+    if candidate_mission_id != candidate_ref.mission_id:
+        raise StaleCommandError("Candidate A1 triage belongs to another Mission")
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("Candidate A1 triage has no workspace metadata")
+    _candidate_a1_material(
+        store,
+        connection,
+        candidate=candidate,
+        candidate_revision=candidate_ref.revision,
+        candidate_digest=candidate_ref.digest_sha256,
+        metadata=metadata,
+        require_open=True,
+    )
+
+    chain = _read_executive_epoch_events_from_connection(
+        connection,
+        executive_epoch_id=str(source.executive_epoch_id),
+        mission_id=candidate_ref.mission_id,
+    )
+    bound = tuple(item for item in chain if str(item["event_kind"]) == "bound")
+    if len(bound) != 1:
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage requires one exact active root thread"
+        )
+    root_thread_id = str(bound[0]["event"]["goal_thread_id"])
+    reviewer = triage.reviewer
+    if (
+        reviewer.root_thread_id != root_thread_id
+        or reviewer.parent_thread_id != root_thread_id
+        or reviewer.reviewer_thread_id == root_thread_id
+    ):
+        raise StaleCommandError(
+            "Candidate A1 triage reviewer is not the active root's exact direct child"
+        )
+    candidate_author_root = _candidate_author_root_thread(connection, candidate)
+    historical_author = candidate.get("author")
+    historical_principal = (
+        historical_author.get("principal_id")
+        if isinstance(historical_author, Mapping)
+        else None
+    )
+    if reviewer.reviewer_thread_id == candidate_author_root or (
+        isinstance(historical_principal, str)
+        and reviewer.reviewer_identity == historical_principal
+    ):
+        raise StaleCommandError(
+            "Candidate A1 triage reviewer cannot be the Candidate author"
+        )
+
+    context_key = reviewer.context_id
+    if not context_key.startswith("context:"):
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage reviewer Context identity is not typed"
+        )
+    context_id = context_key.removeprefix("context:")
+    context_row = connection.execute(
+        "SELECT payload_json, payload_digest FROM context_revision "
+        "WHERE object_id = ? AND revision = ?",
+        (context_id, reviewer.context_revision),
+    ).fetchone()
+    if context_row is None or str(context_row["payload_digest"]) != (
+        reviewer.context_digest_sha256
+    ):
+        raise StaleCommandError(
+            "Candidate A1 triage reviewer Context is absent or stale"
+        )
+    context = loads_strict_json_object(str(context_row["payload_json"]))
+    if context.get("mission_id") != candidate_ref.mission_id:
+        raise StaleCommandError(
+            "Candidate A1 triage reviewer Context belongs to another Mission"
+        )
+
+    source_rows = tuple(
+        item
+        for item in prepared_auxiliary
+        if item.table is AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE
+    )
+    if len(source_rows) != 1:
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage requires one exact captured reviewer submission"
+        )
+    source_row = source_rows[0]
+    if (
+        int(source_row.values["source_ordinal"]) != 0
+        or int(source_row.values["artifact_ordinal"]) != 0
+    ):
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage reviewer submission must be capture artifact zero"
+        )
+    capture = connection.execute(
+        "SELECT mission_id, capture_kind, assignment_id, provenance_json "
+        "FROM raw_capture WHERE capture_id = ?",
+        (source_row.values["capture_id"],),
+    ).fetchone()
+    if capture is None:
+        raise StaleCommandError("Candidate A1 triage reviewer capture is absent")
+    capture_provenance = loads_strict_json_object(str(capture["provenance_json"]))
+    if (
+        str(capture["mission_id"]) != candidate_ref.mission_id
+        or str(capture["capture_kind"]) != "output"
+        or str(capture["assignment_id"]) != reviewer.reviewer_thread_id
+        or capture_provenance.get("bridge") != "native_host_observation"
+        or capture_provenance.get("material_kind") != "output"
+        or capture_provenance.get("root_thread_id") != reviewer.root_thread_id
+        or capture_provenance.get("parent_thread_id") != reviewer.parent_thread_id
+        or capture_provenance.get("child_thread_id") != reviewer.reviewer_thread_id
+    ):
+        raise StaleCommandError(
+            "Candidate A1 triage reviewer capture differs from its exact child lineage"
+        )
+
+    for reference in triage.cited_basis:
+        row = connection.execute(
+            "SELECT subject_json, payload_digest, availability_state "
+            "FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+            (reference.evidence_id, reference.revision),
+        ).fetchone()
+        subject = (
+            None if row is None else loads_strict_json_object(str(row["subject_json"]))
+        )
+        if (
+            row is None
+            or str(row["payload_digest"]) != reference.digest_sha256
+            or str(row["availability_state"]) != "verified_available"
+            or subject is None
+            or subject.get("mission_id") != reference.mission_id
+            or reference.mission_id != candidate_ref.mission_id
+        ):
+            raise StaleCommandError(
+                "Candidate A1 triage cited Evidence is absent, stale, or cross-Mission"
             )
 
 
@@ -5097,7 +5447,7 @@ def _validate_family_scope(
         return
     if family is RevisionCommandFamily.EVIDENCE:
         if (
-            command_kind != "commit_evidence_meaning_revision"
+            command_kind not in _EVIDENCE_REVISION_COMMAND_KINDS
             or writes
             or {item.table for item in auxiliary_writes}
             - {
@@ -5107,7 +5457,7 @@ def _validate_family_scope(
             or len(evidence_head_advances) != 1
         ):
             raise ValueError(
-                "Evidence-meaning command exceeds its exact owner projection"
+                "Evidence command exceeds its exact owner projection"
             )
         return
     raise ValueError("successor storage command has the wrong owner family")
@@ -5318,6 +5668,130 @@ _PURPORTED_COMPLETE_SUBJECT_KEYS = frozenset(
         "expected_delivery_intent_id",
     }
 )
+
+
+def _candidate_a1_triage_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    mission_id: str,
+    candidate_id: str,
+    candidate_revision: int,
+    candidate_digest: str,
+) -> tuple[CandidateA1TriageRecord, Mapping[str, Any]] | None:
+    evidence_id = candidate_a1_triage_evidence_id(
+        candidate_id=candidate_id,
+        candidate_revision=candidate_revision,
+        candidate_digest_sha256=candidate_digest,
+    )
+    head = connection.execute(
+        "SELECT h.revision, h.payload_digest AS head_payload_digest, "
+        "r.payload_digest, r.created_at FROM evidence_item_head h "
+        "JOIN evidence_item_revision r ON r.evidence_id = h.evidence_id "
+        "AND r.revision = h.revision WHERE h.evidence_id = ?",
+        (evidence_id,),
+    ).fetchone()
+    if head is None:
+        return None
+    if int(head["revision"]) != 1 or str(head["head_payload_digest"]) != str(
+        head["payload_digest"]
+    ):
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage is not one exact immutable Evidence revision"
+        )
+    persisted = _successor_evidence_payload_from_connection(
+        connection,
+        evidence_id=evidence_id,
+        revision=1,
+    )
+    if persisted is None:
+        raise WorkspaceIntegrityError("Candidate A1 triage Evidence body is absent")
+    record_payload = dict(deep_thaw(persisted["record"]))
+    record_payload["revision"] = 1
+    evidence = EvidenceItemRevision(
+        evidence_id=str(record_payload["evidence_id"]),
+        revision=1,
+        subtype=str(record_payload["subtype"]),
+        subject=record_payload["subject"],
+        exact_scope=str(record_payload["exact_scope"]),
+        rigor=str(record_payload["rigor"]),
+        limitations=tuple(str(item) for item in record_payload["limitations"]),
+        non_inferences=tuple(str(item) for item in record_payload["non_inferences"]),
+        security_classification=str(record_payload["security_classification"]),
+        retention=str(record_payload["retention"]),
+        blob_roles=tuple(
+            (str(item[0]), str(item[1])) for item in record_payload["blob_roles"]
+        ),
+        availability_state=str(record_payload["availability_state"]),
+        canonical_effect=str(record_payload["canonical_effect"]),
+    )
+    try:
+        triage = candidate_a1_triage_from_evidence(evidence)
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage Evidence failed exact reconstruction"
+        ) from exc
+    if (
+        triage.candidate_ref.mission_id != mission_id
+        or triage.candidate_ref.candidate_id != candidate_id
+        or triage.candidate_ref.revision != candidate_revision
+        or triage.candidate_ref.digest_sha256 != candidate_digest
+        or triage.payload_digest != str(head["payload_digest"])
+        or persisted["interpreted_inputs"]
+        or len(persisted["sources"]) != 1
+    ):
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage differs from its exact Candidate or source binding"
+        )
+    source = persisted["sources"][0]
+    expected_scope = {
+        "kind": "candidate_a1_triage_submission",
+        "candidate_id": candidate_id,
+        "candidate_revision": candidate_revision,
+        "candidate_digest": candidate_digest,
+        "grant_id": triage.reviewer.grant_id,
+    }
+    if (
+        int(source["source_ordinal"]) != 0
+        or int(source["artifact_ordinal"]) != 0
+        or deep_thaw(source["exact_scope"]) != expected_scope
+    ):
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage source does not bind the exact frozen review"
+        )
+    capture = connection.execute(
+        "SELECT mission_id, capture_kind, assignment_id, provenance_json "
+        "FROM raw_capture WHERE capture_id = ?",
+        (source["capture_id"],),
+    ).fetchone()
+    capture_provenance = (
+        None
+        if capture is None
+        else loads_strict_json_object(str(capture["provenance_json"]))
+    )
+    if (
+        capture is None
+        or str(capture["mission_id"]) != mission_id
+        or str(capture["capture_kind"]) != "output"
+        or str(capture["assignment_id"]) != triage.reviewer.reviewer_thread_id
+        or capture_provenance is None
+        or capture_provenance.get("bridge") != "native_host_observation"
+        or capture_provenance.get("material_kind") != "output"
+        or capture_provenance.get("root_thread_id") != triage.reviewer.root_thread_id
+        or capture_provenance.get("parent_thread_id")
+        != triage.reviewer.parent_thread_id
+        or capture_provenance.get("child_thread_id")
+        != triage.reviewer.reviewer_thread_id
+    ):
+        raise WorkspaceIntegrityError(
+            "Candidate A1 triage capture differs from reviewer provenance"
+        )
+    return triage, deep_freeze(
+        {
+            "source": deep_thaw(source),
+            "payload_digest": str(head["payload_digest"]),
+            "created_at": str(head["created_at"]),
+        }
+    )
 
 
 def _validated_purported_complete_evidence(
@@ -5632,7 +6106,29 @@ def _candidate_a1_material(
     )
     if len(resolutions) > 1:
         raise WorkspaceIntegrityError("Candidate A1 hold has multiple resolutions")
-    if require_open and resolutions:
+    candidate_author = candidate.get("author")
+    candidate_mission_id = candidate.get("mission_id")
+    if candidate_mission_id is None and isinstance(candidate_author, Mapping):
+        candidate_mission_id = candidate_author.get("mission_id")
+    if not isinstance(candidate_mission_id, str) or not candidate_mission_id:
+        raise WorkspaceIntegrityError("Candidate A1 has no exact Mission identity")
+    triage_material = _candidate_a1_triage_from_connection(
+        connection,
+        mission_id=candidate_mission_id,
+        candidate_id=str(candidate["candidate_id"]),
+        candidate_revision=candidate_revision,
+        candidate_digest=candidate_digest,
+    )
+    if resolutions and triage_material is not None:
+        raise WorkspaceIntegrityError(
+            "Candidate A1 cannot carry both a retired resolution and current triage"
+        )
+    triage = None if triage_material is None else triage_material[0]
+    triage_readback = None if triage_material is None else triage_material[1]
+    triage_invalidated = (
+        triage is not None and triage.disposition == CANDIDATE_A1_TRIAGE_INVALIDATED
+    )
+    if require_open and (resolutions or triage_invalidated):
         raise StaleCommandError(
             "Candidate registration requires its exact A1 hold to remain open"
         )
@@ -5761,7 +6257,19 @@ def _candidate_a1_material(
         "alert_id": route_ids.alert_id,
         "hold_id": route_ids.hold_id,
         "scope": scope,
-        "hold_lifecycle": "resolved" if resolutions else "open",
+        "hold_lifecycle": ("resolved" if resolutions or triage_invalidated else "open"),
+        "triage_disposition": (None if triage is None else triage.disposition),
+        "triage_evidence_id": (None if triage is None else triage.evidence.evidence_id),
+        "triage_evidence_revision": (
+            None if triage is None else triage.evidence.revision
+        ),
+        "triage_evidence_payload_digest": (
+            None if triage is None else triage.payload_digest
+        ),
+        "triage_record": (None if triage is None else triage.evidence.to_payload()),
+        "triage_source": (
+            None if triage_readback is None else triage_readback["source"]
+        ),
         "resolution_id": resolution_id,
         "resolution_authorization": resolution_authorization,
         "resolution": resolution,
@@ -6584,14 +7092,24 @@ def _validated_historical_admission_transactions(
                     "historical canonical Admission document digest is invalid"
                 )
         if (
-            lifecycle == "pending"
-            and (decoded["receipt"] is not None or decoded["workspace_rebind"] is not None)
-        ) or (
-            lifecycle == "applied"
-            and (decoded["receipt"] is None or decoded["workspace_rebind"] is not None)
-        ) or (
-            lifecycle == "rebound"
-            and (decoded["receipt"] is None or decoded["workspace_rebind"] is None)
+            (
+                lifecycle == "pending"
+                and (
+                    decoded["receipt"] is not None
+                    or decoded["workspace_rebind"] is not None
+                )
+            )
+            or (
+                lifecycle == "applied"
+                and (
+                    decoded["receipt"] is None
+                    or decoded["workspace_rebind"] is not None
+                )
+            )
+            or (
+                lifecycle == "rebound"
+                and (decoded["receipt"] is None or decoded["workspace_rebind"] is None)
+            )
         ):
             raise WorkspaceIntegrityError(
                 "historical canonical Admission stage payload is inconsistent"
@@ -11989,6 +12507,13 @@ class WorkspaceStore:
 
         if type(record) is not EvidenceItemRevision:
             raise TypeError("Evidence meaning requires an exact EvidenceItemRevision")
+        if (
+            record.subtype == CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE
+            or record.evidence_id.startswith(CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX)
+        ):
+            raise ValueError(
+                "Candidate A1 triage Evidence requires its dedicated independent-review route"
+            )
         if record.availability_state != "verified_available" or record.blob_roles:
             raise ValueError(
                 "Evidence meaning must be available through exact owner inputs, not private Blob roles"
@@ -12151,7 +12676,7 @@ class WorkspaceStore:
             lease=lease,
             command_id=command_id,
             actor=actor,
-            command_kind="commit_evidence_meaning_revision",
+            command_kind=_EVIDENCE_MEANING_COMMAND_KIND,
             executive_epoch_id=executive_epoch_id,
             request={
                 "evidence_id": record.evidence_id,
@@ -12164,6 +12689,155 @@ class WorkspaceStore:
             expected_target_revision=expected_head_revision,
             expected_target_payload_digest=expected_head_payload_digest,
             dependency_heads=expected_dependency_heads,
+            expected_canonical_authority_digest=(expected_canonical_authority_digest),
+        )
+
+    def commit_candidate_a1_triage_revision(
+        self,
+        *,
+        executive_epoch_id: str,
+        record: CandidateA1TriageRecord,
+        source: Mapping[str, Any],
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Commit one immutable independent triage finding for one exact A1."""
+
+        if type(record) is not CandidateA1TriageRecord:
+            raise TypeError(
+                "Candidate A1 triage requires an exact CandidateA1TriageRecord"
+            )
+        record.verify_prepared()
+        evidence = record.evidence
+        if (
+            evidence.revision != 1
+            or evidence.subtype != CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE
+            or not evidence.evidence_id.startswith(
+                CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX
+            )
+            or evidence.blob_roles
+            or evidence.availability_state != "verified_available"
+        ):
+            raise ValueError(
+                "Candidate A1 triage Evidence is not the exact immutable reserved subtype"
+            )
+        if not isinstance(source, Mapping) or set(source) != {
+            "capture_id",
+            "artifact_ordinal",
+            "exact_scope",
+        }:
+            raise ValueError(
+                "Candidate A1 triage requires one exact captured submission source"
+            )
+        capture_id = _require_text(source["capture_id"], "triage source capture_id")
+        artifact_ordinal = source["artifact_ordinal"]
+        exact_scope = source["exact_scope"]
+        if (
+            isinstance(artifact_ordinal, bool)
+            or not isinstance(artifact_ordinal, int)
+            or artifact_ordinal != 0
+            or not isinstance(exact_scope, Mapping)
+            or set(exact_scope)
+            != {
+                "kind",
+                "candidate_id",
+                "candidate_revision",
+                "candidate_digest",
+                "grant_id",
+            }
+            or exact_scope
+            != {
+                "kind": "candidate_a1_triage_submission",
+                "candidate_id": record.candidate_ref.candidate_id,
+                "candidate_revision": record.candidate_ref.revision,
+                "candidate_digest": record.candidate_ref.digest_sha256,
+                "grant_id": record.reviewer.grant_id,
+            }
+        ):
+            raise ValueError(
+                "Candidate A1 triage source scope differs from the frozen review"
+            )
+        evidence_payload = evidence.to_payload()
+        evidence_digest = canonical_payload(evidence_payload).sha256
+        if evidence_digest != record.payload_digest:
+            raise ValueError("Candidate A1 triage Evidence digest is stale")
+        evidence_subject = deep_thaw(evidence_payload["subject"])
+        auxiliary = (
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                {
+                    "evidence_id": evidence.evidence_id,
+                    "revision": 1,
+                    "subtype": evidence.subtype,
+                    "subject_json": evidence_subject,
+                    "exact_scope_json": {"scope": evidence.exact_scope},
+                    "rigor": evidence.rigor,
+                    "limitations_json": list(evidence.limitations),
+                    "non_inferences_json": list(evidence.non_inferences),
+                    "security_json": {
+                        "classification": evidence.security_classification
+                    },
+                    "retention_json": {"policy": evidence.retention},
+                    "availability_state": evidence.availability_state,
+                    "payload_digest": evidence_digest,
+                },
+            ),
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE,
+                {
+                    "evidence_id": evidence.evidence_id,
+                    "evidence_revision": 1,
+                    "source_ordinal": 0,
+                    "capture_id": capture_id,
+                    "artifact_ordinal": artifact_ordinal,
+                    "exact_scope_json": deep_thaw(exact_scope),
+                },
+            ),
+        )
+        semantic_record = dict(evidence_payload)
+        semantic_record.pop("revision")
+        semantic_sources = [
+            {
+                "source_ordinal": 0,
+                "capture_id": capture_id,
+                "artifact_ordinal": artifact_ordinal,
+                "exact_scope": deep_thaw(exact_scope),
+            }
+        ]
+        semantic_payload = {
+            "record": semantic_record,
+            "sources": semantic_sources,
+            "interpreted_inputs": [],
+        }
+        return self._apply_successor_storage_command(
+            family=RevisionCommandFamily.EVIDENCE,
+            lease=lease,
+            command_id=_require_text(command_id, "command_id"),
+            actor=_require_text(actor, "actor"),
+            command_kind=_CANDIDATE_A1_TRIAGE_COMMAND_KIND,
+            executive_epoch_id=_require_text(
+                executive_epoch_id,
+                "executive_epoch_id",
+            ),
+            request={
+                "evidence_id": evidence.evidence_id,
+                "semantic_payload_digest": canonical_payload(semantic_payload).sha256,
+            },
+            semantic_payload=semantic_payload,
+            auxiliary_writes=auxiliary,
+            evidence_head_advances=(
+                EvidenceHeadAdvance(
+                    evidence_id=evidence.evidence_id,
+                    target_revision=1,
+                    target_payload_digest=evidence_digest,
+                ),
+            ),
+            target_head_key=f"evidence:{evidence.evidence_id}",
+            expected_target_revision=None,
+            expected_target_payload_digest=None,
+            dependency_heads=None,
             expected_canonical_authority_digest=(expected_canonical_authority_digest),
         )
 
@@ -12211,6 +12885,39 @@ class WorkspaceStore:
         thawed["created_at"] = str(row["created_at"])
         return deep_freeze(thawed)
 
+    def read_candidate_a1_triage_revision(
+        self,
+        *,
+        mission_id: str,
+        candidate_id: str,
+        candidate_revision: int,
+        candidate_digest: str,
+    ) -> CandidateA1TriageRecord | None:
+        """Read the sole proof-neutral triage finding for one exact Candidate A1."""
+
+        mission_id = _require_text(mission_id, "mission_id")
+        candidate_id = _require_text(candidate_id, "candidate_id")
+        if (
+            isinstance(candidate_revision, bool)
+            or not isinstance(candidate_revision, int)
+            or candidate_revision < 1
+        ):
+            raise ValueError("candidate_revision must be positive")
+        if (
+            not isinstance(candidate_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None
+        ):
+            raise ValueError("candidate_digest must be lowercase SHA-256")
+        with self._connection(read_only=True) as connection:
+            material = _candidate_a1_triage_from_connection(
+                connection,
+                mission_id=mission_id,
+                candidate_id=candidate_id,
+                candidate_revision=candidate_revision,
+                candidate_digest=candidate_digest,
+            )
+        return None if material is None else material[0]
+
     def list_mission_evidence_meaning_heads(
         self,
         mission_id: str,
@@ -12222,8 +12929,17 @@ class WorkspaceStore:
             heads = tuple(
                 (str(row["evidence_id"]), int(row["revision"]))
                 for row in connection.execute(
-                    "SELECT evidence_id, revision FROM evidence_item_head "
-                    "ORDER BY evidence_id"
+                    "SELECT h.evidence_id, h.revision FROM evidence_item_head h "
+                    "JOIN evidence_item_revision r ON r.evidence_id = h.evidence_id "
+                    "AND r.revision = h.revision "
+                    "WHERE r.subtype != ? "
+                    "AND substr(h.evidence_id, 1, ?) != ? "
+                    "ORDER BY h.evidence_id",
+                    (
+                        CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE,
+                        len(CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX),
+                        CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX,
+                    ),
                 )
             )
         result: list[Mapping[str, Any]] = []
@@ -13728,6 +14444,12 @@ class WorkspaceStore:
                     connection,
                     successor_source,
                 )
+                _validate_candidate_a1_triage_inputs(
+                    self,
+                    connection,
+                    successor_source,
+                    frozen_auxiliary,
+                )
                 current_commit = int(metadata["current_project_commit"])
                 successor_semantic_noop = False
                 planned: list[tuple[RevisionWrite, Any, Any, Any, int, int | None]] = []
@@ -14563,7 +15285,7 @@ class WorkspaceStore:
                     if (
                         successor_source is not None
                         and successor_source.command_kind
-                        == "commit_evidence_meaning_revision"
+                        == _EVIDENCE_MEANING_COMMAND_KIND
                         and successor_source.semantic_payload.get("interpreted_inputs")
                     ):
                         closureless_derived_evidence.add(identity)
