@@ -185,6 +185,17 @@ dependents unless evidence establishes wider contamination. One rejected local
 capture does not discard unrelated output or checkpoint work. Shared Store/CAS
 integrity failure stops further mutation until reconciled.
 
+Before intentionally handing off an epoch containing consequential target-
+facing mathematical changes, the root executive considers the strongest
+combined reach of those changes with exact current or historical owner
+mathematics they make applicable. If the combination purports to settle RH, it
+is preserved immediately through the ordinary structured Candidate/A1 route.
+This consideration is ordinary semantic judgment, not a mandatory review,
+persisted Recognition owner, coverage assertion, or checkpoint precondition.
+An epoch with no consequential target-facing mathematical change creates no
+Recognition record or completion ceremony and retains the ordinary checkpoint
+route.
+
 Any Candidate that purports to prove or disprove RH is preservation-first. It
 remains protected by Candidate A1 even if the author labels it complete. No
 Mission operation, formal result, or green verification clears that protection,

@@ -107,7 +107,13 @@ The executive states the strongest warranted mathematical reach rather than
 defaulting either upward or downward. When consequential material is
 interpreted or synthesized, it considers the exact hypotheses, domain,
 normalization, dependency closure, and composition to RH or an accepted
-RH-equivalent target. A fresh-context advisory maximum-reach review is an
+RH-equivalent target. Before intentionally handing off an epoch containing
+consequential target-facing mathematical changes, it considers their strongest
+combined reach together with exact current or historical owner mathematics
+those changes make applicable. This is ordinary executive judgment, not a
+required review, persisted recognition fact, completeness claim, or checkpoint
+precondition; an epoch without a consequential target-facing mathematical
+change creates no recognition ceremony. A fresh-context advisory maximum-reach review is an
 available technique when reach is materially uncertain or a consequential
 negative disposition deserves challenge; it is never a prerequisite, has no
 Mission-write or proof authority, and does not displace the executive's own

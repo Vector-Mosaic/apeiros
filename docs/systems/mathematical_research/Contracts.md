@@ -223,8 +223,14 @@ mathematical basis. The prior revision and its A1 remain immutable history and
 cannot be erased or silently resolved by that correction.
 
 The root executive assesses the strongest warranted reach of consequential
-material and routes a complete claim from itself or any descendant through
-`record_candidate`. A fresh-context maximum-reach review is available when
+material. Before intentionally handing off an epoch containing consequential
+target-facing mathematical changes, it considers their combined reach with
+exact current or historical owner mathematics those changes make applicable
+and routes any resulting complete claim from itself or any descendant through
+`record_candidate`. This creates no persisted recognition fact, mandatory
+review, coverage or completeness assertion, or checkpoint rule; when no
+consequential target-facing change exists, no recognition ceremony is due. A
+fresh-context maximum-reach review is available when
 material uncertainty or a consequential negative disposition warrants an
 independent challenge; it is advisory, not mandatory, and has no Mission-write
 or proof authority. An OPEN Candidate A1 is a checkpoint guard: checkpoint is

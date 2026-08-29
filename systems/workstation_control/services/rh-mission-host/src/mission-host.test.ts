@@ -506,6 +506,25 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   openCandidateA1: JsonObject[] = []
   malformedCandidateNotificationProjection = false
 
+  private readonly nativeCaptureRefs = new Set<string>()
+  private readonly exactEvidenceRevisions = new Map<string, {
+    revision: number
+    payloadSha256: string
+    readableContent?: string
+  }>([
+    [
+      'evidence:synthetic-conditional-rh',
+      {
+        revision: 7,
+        payloadSha256: 'c'.repeat(64),
+        readableContent: JSON.stringify({
+          statement: 'Synthetic fixture conditional: P and Q implies RH.',
+          scope: 'Only the deliberately synthetic Recognition regression fixture.',
+          strength: 'fixture_exact',
+        }),
+      },
+    ],
+  ])
   private recoveryCut: JsonObject | null = null
   private latestExecutiveEpoch: JsonObject | null = null
   private checkpointPreterminalEpoch: JsonObject | null = null
@@ -545,6 +564,42 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   private nextProjectCommit(): number {
     this.observedProjectCommit += 1
     return this.observedProjectCommit
+  }
+
+  private requireExactSyntheticEvidenceRefs(
+    refs: unknown,
+    location: string,
+    requireDigest: boolean,
+  ): void {
+    if (!Array.isArray(refs) || refs.length !== 3) {
+      throw new Error(`${location}: synthetic fake owner requires exactly three Evidence refs`)
+    }
+    const seen = new Set<string>()
+    for (const [index, ref] of refs.entries()) {
+      if (!isRecordForTest(ref)) {
+        throw new Error(`${location}[${index}]: synthetic fake owner requires an exact Evidence ref`)
+      }
+      const evidenceId = String(ref.id)
+      const exact = this.exactEvidenceRevisions.get(evidenceId)
+      if (!exact || Number(ref.revision) !== exact.revision) {
+        throw new Error(`${location}[${index}]: synthetic fake owner rejected an unresolved Evidence revision`)
+      }
+      if (requireDigest && String(ref.digest_sha256) !== exact.payloadSha256) {
+        throw new Error(`${location}[${index}]: synthetic fake owner rejected a mismatched Evidence digest`)
+      }
+      if (seen.has(evidenceId)) {
+        throw new Error(`${location}[${index}]: synthetic fake owner rejected a duplicate Evidence ref`)
+      }
+      seen.add(evidenceId)
+    }
+    assert.deepEqual(
+      [...seen].sort(),
+      [
+        'evidence:synthetic-conditional-rh',
+        'evidence:synthetic-proof-p',
+        'evidence:synthetic-proof-q',
+      ],
+    )
   }
 
   async cancelOutstanding(reason?: unknown): Promise<void> {
@@ -947,6 +1002,51 @@ class FakeOwnerBridge implements MissionOwnerBridge {
       typeof request === 'object' && request !== null && 'operation' in request
         ? String(request.operation)
         : 'unknown'
+    if (
+      operation === 'interpret_material' &&
+      isRecordForTest(request) &&
+      isRecordForTest(request.input) &&
+      ['evidence:synthetic-proof-p', 'evidence:synthetic-proof-q'].includes(
+        String(request.input.evidence_id),
+      )
+    ) {
+      const evidenceId = String(request.input.evidence_id)
+      const captureScopes = request.input.capture_scopes
+      const captureRef = Array.isArray(captureScopes) && isRecordForTest(captureScopes[0])
+        ? String(captureScopes[0].captured_material_id)
+        : ''
+      if (!this.nativeCaptureRefs.has(captureRef)) {
+        throw new Error('synthetic fake owner rejected Evidence without an exact retained capture')
+      }
+      const exact = {
+        revision: 1,
+        payloadSha256: evidenceId.endsWith('-p') ? 'a'.repeat(64) : 'b'.repeat(64),
+      }
+      this.exactEvidenceRevisions.set(evidenceId, exact)
+      return {
+        status: 'completed',
+        operation,
+        result: {
+          record_id: evidenceId,
+          revision: exact.revision,
+          payload_sha256: exact.payloadSha256,
+          semantic_summary: String(request.input.interpretation),
+        },
+      }
+    }
+    if (
+      operation === 'synthesize' &&
+      isRecordForTest(request) &&
+      isRecordForTest(request.input) &&
+      request.input.relation_question ===
+        'Do synthetic child results P and Q make the exact pre-existing conditional Evidence C applicable?'
+    ) {
+      this.requireExactSyntheticEvidenceRefs(
+        request.input.inputs,
+        '$.input.inputs',
+        false,
+      )
+    }
     if (operation === 'record_strategy' && isRecordForTest(request) && isRecordForTest(request.input)) {
       const continuation = request.input.mission_continuation
       if (['continue', 'pause', 'closeout'].includes(String(continuation))) {
@@ -955,6 +1055,13 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     }
     if (operation === 'record_candidate' && isRecordForTest(request) && isRecordForTest(request.input)) {
       const recordId = String(request.input.candidate_id)
+      if (recordId === 'candidate:synthetic-distributed-rh') {
+        this.requireExactSyntheticEvidenceRefs(
+          request.input.supporting_refs,
+          '$.input.supporting_refs',
+          true,
+        )
+      }
       const candidateId = recordId.startsWith('candidate:')
         ? recordId.slice('candidate:'.length)
         : recordId
@@ -1044,6 +1151,30 @@ class FakeOwnerBridge implements MissionOwnerBridge {
           checkpoint_id: terminal.ownerId,
           executive_epoch_id: binding.executiveEpochId,
           state: 'checkpointed',
+        },
+      }
+    }
+    if (
+      operation === 'retrieve' &&
+      isRecordForTest(request) &&
+      isRecordForTest(request.input) &&
+      Array.isArray(request.input.ids) &&
+      request.input.ids.includes('evidence:synthetic-conditional-rh@7')
+    ) {
+      const exact = this.exactEvidenceRevisions.get('evidence:synthetic-conditional-rh')
+      if (!exact || exact.revision !== 7) {
+        throw new Error('synthetic fake owner has no exact pre-existing conditional Evidence revision')
+      }
+      return {
+        status: 'completed',
+        operation,
+        result: {
+          items: [{
+            record_id: 'evidence:synthetic-conditional-rh',
+            revision: exact.revision,
+            payload_sha256: exact.payloadSha256,
+            readable_content: exact.readableContent,
+          }],
         },
       }
     }
@@ -1166,9 +1297,11 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     const captureDigest = createHash('sha256')
       .update(String(observed.observationId))
       .digest('hex')
+    const materialId = this.nativeMaterialIdOverride ??
+      `capture:raw-capture:${captureDigest.slice(0, 48)}`
+    this.nativeCaptureRefs.add(materialId)
     return {
-      material_id: this.nativeMaterialIdOverride ??
-        `capture:raw-capture:${captureDigest.slice(0, 48)}`,
+      material_id: materialId,
       revision: this.nativeMaterialRevision,
       custody_status: 'store_cas_verified',
       canonical_effect: 'none',
@@ -2431,36 +2564,198 @@ class ScriptedBoundary {
       return
     }
     if (this.scenario.kind === 'candidate_a1') {
+      const syntheticComponents = [
+        {
+          proposition: 'P',
+          evidenceId: 'evidence:synthetic-proof-p',
+          digestSha256: 'a'.repeat(64),
+          childThreadId: `${this.threadId}.child.synthetic-p`,
+        },
+        {
+          proposition: 'Q',
+          evidenceId: 'evidence:synthetic-proof-q',
+          digestSha256: 'b'.repeat(64),
+          childThreadId: `${this.threadId}.child.synthetic-q`,
+        },
+      ] as const
+      const supportingRefs: JsonObject[] = []
+      for (const component of syntheticComponents) {
+        const output = {
+          materialKind: 'output' as const,
+          content: `Synthetic Recognition fixture only: a child purports to prove ${component.proposition} under the fixture normalization.`,
+          rootThreadId: this.threadId,
+          parentThreadId: this.threadId,
+          childThreadId: component.childThreadId,
+        }
+        const custody = await this.callbacks.onNativeMaterialObserved({
+          observationId: nativeObservationIdForTest(output),
+          ...output,
+        }, this.rootOperationContext())
+        if (!custody || custody.status !== 'captured') {
+          throw new Error('synthetic distributed Recognition fixture lost exact child custody')
+        }
+        this.nativeMaterialCustodyOutcomes.push(structuredClone(custody))
+        const interpretation = await this.requireSuccessfulToolCall(
+          this.toolCall(
+            'rh_mission',
+            {
+              operation: 'interpret_material',
+              input: {
+                evidence_id: component.evidenceId,
+                capture_scopes: [{
+                  captured_material_id: custody.captureRef.materialId,
+                  artifact_ordinal: 0,
+                  exact_scope: `The complete synthetic child output purporting to prove ${component.proposition}.`,
+                  coverage: 'complete_artifact',
+                }],
+                interpretation: `The child output purports to establish synthetic proposition ${component.proposition}.`,
+                scope: 'Only the deliberately synthetic Recognition regression fixture.',
+                strength: 'purported_deduction',
+                limitations: ['This fixture is not mathematical evidence about the actual Riemann Hypothesis.'],
+                significance: `Synthetic proposition ${component.proposition} is one premise of the pre-existing conditional Evidence C.`,
+              },
+            },
+            `synthetic-interpret-${component.proposition.toLowerCase()}`,
+          ),
+        )
+        const interpretationEnvelope = JSON.parse(
+          interpretation.contentItems[0]?.text ?? '{}',
+        ) as JsonObject
+        const exactEvidence = interpretationEnvelope.result as JsonObject
+        assert.equal(exactEvidence.record_id, component.evidenceId)
+        assert.equal(exactEvidence.revision, 1)
+        assert.equal(exactEvidence.payload_sha256, component.digestSha256)
+        supportingRefs.push({
+          kind: 'evidence',
+          id: exactEvidence.record_id,
+          revision: exactEvidence.revision,
+          digest_sha256: exactEvidence.payload_sha256,
+        })
+      }
+      const conditionalRead = await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'retrieve',
+            input: {
+              mode: 'read',
+              purpose: 'Read the exact pre-existing synthetic conditional Evidence C used by the combined-reach fixture.',
+              ids: ['evidence:synthetic-conditional-rh@7'],
+            },
+          },
+          'synthetic-conditional-read',
+        ),
+      )
+      const conditionalEnvelope = JSON.parse(
+        conditionalRead.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      const conditionalItems = (conditionalEnvelope.result as JsonObject).items as JsonObject[]
+      const exactConditional = conditionalItems[0]
+      assert.equal(exactConditional?.record_id, 'evidence:synthetic-conditional-rh')
+      assert.equal(exactConditional?.revision, 7)
+      assert.equal(exactConditional?.payload_sha256, 'c'.repeat(64))
+      const conditionalRef = {
+        kind: 'evidence',
+        id: exactConditional.record_id,
+        revision: exactConditional.revision,
+        digest_sha256: exactConditional.payload_sha256,
+      }
+      supportingRefs.push(conditionalRef)
+      const synthesisRoles = [
+        'purported premise P',
+        'purported premise Q',
+        'pre-existing conditional P and Q implies RH',
+      ]
+      await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'synthesize',
+            input: {
+              relation_question: 'Do synthetic child results P and Q make the exact pre-existing conditional Evidence C applicable?',
+              inputs: supportingRefs.map(({ id, revision }, index) => ({
+                id,
+                role: synthesisRoles[index],
+                revision,
+              })),
+              compatibility_analysis: 'The three synthetic owner meanings use the same fixture hypotheses, domain, and normalization.',
+              derivation_or_incompatibility: 'Purported P and purported Q discharge the two premises of the pre-existing synthetic conditional C.',
+              scope: 'Only the deliberately synthetic distributed-recognition fixture.',
+              strength: 'purported_deduction',
+              limitations: ['This synthesis is a Host regression and makes no real RH claim.'],
+              non_inferences: ['No actual theorem about RH is established by synthetic fixture text.'],
+              edge_survival: 'The exact P, Q, and C references remain the basis of the proposed composition.',
+            },
+          },
+          'synthetic-distributed-synthesis',
+        ),
+      )
       await this.requireSuccessfulToolCall(
         this.toolCall(
           'rh_mission',
           {
             operation: 'record_candidate',
             input: {
-              candidate_id: 'candidate:complete-rh',
+              candidate_id: 'candidate:synthetic-distributed-rh',
               proposal_kind: 'proof_architecture',
-              exact_statement: 'This candidate purports to prove the Riemann Hypothesis.',
-              scope_and_reach: 'A complete proof of the Riemann Hypothesis.',
+              exact_statement: 'Synthetic fixture only: the exact purported proofs of P and Q together with pre-existing conditional Evidence C purport to prove the Riemann Hypothesis.',
+              scope_and_reach: 'A synthetic complete-target proof claim formed only by the combined reach of exact A, B, and C owner meanings.',
               complete_target_claim: {
                 target: 'riemann_hypothesis',
                 disposition: 'proof',
               },
-              supporting_refs: [{
-                kind: 'evidence',
-                id: 'evidence:purported-complete-rh',
-                revision: 1,
-                digest_sha256: 'f'.repeat(64),
+              argument_edges: [{
+                edge_id: 'synthetic-composition-p-q-c',
+                edge_kind: 'composition',
+                premises: [
+                  'Synthetic Evidence A purports to prove P.',
+                  'Synthetic Evidence B purports to prove Q.',
+                  'Pre-existing synthetic Evidence C states P and Q implies RH.',
+                ],
+                conclusion: 'The synthetic fixture purports to prove RH.',
+                authority: {
+                  class: 'evidence_interpretation',
+                  refs: supportingRefs.map(({ id, revision }) => ({ id, revision })),
+                },
               }],
+              supporting_refs: supportingRefs,
+              limitations: ['Synthetic test material is not evidence about actual RH.'],
+              non_inferences: ['This regression does not establish RH or canonical mathematical truth.'],
               standing: {
                 status: 'open',
-                basis: 'An unverified argument requires independent reconstruction.',
+                basis: 'The combined synthetic claim is unverified and requires independent reconstruction.',
               },
             },
           },
           'candidate-a1',
         ),
       )
-      await this.recordContinuation('continue', 'candidate-a1-strategy')
+      await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'record_strategy',
+            input: {
+              mission_continuation: 'continue',
+              integrated_comparison: 'The exact synthetic distributed Candidate requires focused reconstruction and falsification.',
+              causal_inputs: [{
+                source: { id: 'candidate:synthetic-distributed-rh', revision: 1 },
+                decision_consequence: 'Pivot the affected work from broad exploration to focused verification of this exact Candidate.',
+              }],
+              selected_bets: [{
+                bet: 'Independently reconstruct and attack the exact synthetic distributed Candidate.',
+                discriminator: 'Either preserve a concrete defect or determine that no material objection remains.',
+                owner_refs: [{ id: 'candidate:synthetic-distributed-rh', revision: 1 }],
+              }],
+              reconsideration_conditions: [{
+                condition: 'Reconsider after independent reconstruction identifies a concrete defect or clears every material objection.',
+                owner_refs: [{ id: 'candidate:synthetic-distributed-rh', revision: 1 }],
+              }],
+            },
+          },
+          'candidate-a1-strategy',
+        ),
+      )
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
       )
@@ -3325,6 +3620,15 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
       ['interpret_material', 'record_strategy', 'checkpoint', 'record_strategy', 'checkpoint'],
     )
     assert.equal(
+      harness.bridge.semantics.some(({ request }) =>
+        isRecordForTest(request) && request.operation === 'record_candidate'),
+      false,
+    )
+    assert.equal(
+      JSON.stringify(harness.bridge.semantics).includes('complete_target_claim'),
+      false,
+    )
+    assert.equal(
       harness.bridge.semantics.every(({ request }) =>
         !('executiveEpochId' in (request as Record<string, unknown>))),
       true,
@@ -3412,6 +3716,11 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /unverified, proof-neutral Candidate/)
     assert.match(prompt, /do not collapse a supported result to a safer weaker claim/)
     assert.match(prompt, /strongest scope_and_reach warranted by the exact proof material/)
+    assert.match(prompt, /Before intentionally handing off an epoch containing consequential target-facing mathematical changes/)
+    assert.match(prompt, /strongest combined reach together with exact current or historical owner mathematics those changes make applicable/)
+    assert.match(prompt, /ordinary executive judgment, not a mandatory review, persisted recognition fact/)
+    assert.match(prompt, /checkpoint precondition/)
+    assert.match(prompt, /no consequential target-facing mathematical change, create no Recognition record or completion ceremony/)
     assert.match(prompt, /structured complete_target_claim/)
     assert.match(prompt, /already-available exact proof-material owner references in supporting_refs/)
     assert.match(prompt, /do not delay Candidate A1 triage to assemble, recover, or link proof material/)
@@ -3460,6 +3769,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.doesNotMatch(prompt, /concurrency limit/i)
     assert.doesNotMatch(prompt, /must create one Context per worker|must create one Evidence per worker|must annotate every output/i)
     assert.doesNotMatch(prompt, /mandatory fresh-context|must obtain.*reach review|fresh-context reach review is required/i)
+    assert.doesNotMatch(prompt, /reach_review_complete|recognition_review_complete|recognition_completion/i)
     assert.equal('tokenBudget' in harness.boundaryFactory.requests[0]!, false)
     assert.equal('wallClockMs' in harness.boundaryFactory.requests[0]!, false)
     assert.equal('instructionHierarchy' in harness.boundaryFactory.requests[0]!, false)
@@ -7289,7 +7599,7 @@ test('OPEN Candidate A1 reconstruction accepts the exact proof-neutral owner pro
   }
 })
 
-test('OPEN Candidate A1 is surfaced once without a redundant generic pause alert', async () => {
+test('distributed synthetic Recognition composes A plus B plus existing C into one OPEN Candidate A1', async () => {
   const harness = await createHarness([{ kind: 'candidate_a1' }, { kind: 'semantic_stop' }])
   const notifications = new RecordingNotificationSink()
   try {
@@ -7302,12 +7612,12 @@ test('OPEN Candidate A1 is surfaced once without a redundant generic pause alert
     assert.equal(candidateNotifications.length, 1)
     assert.equal(candidateNotifications[0]?.reason, 'critical')
     const summary = candidateNotifications[0]?.summary ?? ''
-    assert.match(summary, /complete-rh@1/)
+    assert.match(summary, /synthetic-distributed-rh@1/)
     assert.match(summary, new RegExp(`digest=${'e'.repeat(64)}`))
     assert.match(summary, /disposition=proof/)
-    assert.match(summary, /retrieval_handle=candidate:complete-rh@1/)
+    assert.match(summary, /retrieval_handle=candidate:synthetic-distributed-rh@1/)
     assert.match(summary, /contains no proof bytes/)
-    assert.doesNotMatch(summary, /This candidate purports to prove the Riemann Hypothesis/)
+    assert.doesNotMatch(summary, /Synthetic fixture only/)
     assert.match(
       candidateNotifications[0]?.operationId ?? '',
       /^rh-mission:candidate-a1:/,
@@ -7321,12 +7631,80 @@ test('OPEN Candidate A1 is surfaced once without a redundant generic pause alert
       target: 'riemann_hypothesis',
       disposition: 'proof',
     })
-    assert.deepEqual(candidateInput.supporting_refs, [{
-      kind: 'evidence',
-      id: 'evidence:purported-complete-rh',
-      revision: 1,
-      digest_sha256: 'f'.repeat(64),
+    assert.deepEqual(candidateInput.supporting_refs, [
+      {
+        kind: 'evidence',
+        id: 'evidence:synthetic-proof-p',
+        revision: 1,
+        digest_sha256: 'a'.repeat(64),
+      },
+      {
+        kind: 'evidence',
+        id: 'evidence:synthetic-proof-q',
+        revision: 1,
+        digest_sha256: 'b'.repeat(64),
+      },
+      {
+        kind: 'evidence',
+        id: 'evidence:synthetic-conditional-rh',
+        revision: 7,
+        digest_sha256: 'c'.repeat(64),
+      },
+    ])
+    assert.deepEqual(
+      harness.bridge.nativeMaterial.map((observation) => ({
+        materialKind: (observation as JsonObject).materialKind,
+        childThreadId: (observation as JsonObject).childThreadId,
+      })),
+      [
+        { materialKind: 'output', childThreadId: 'thread.0.child.synthetic-p' },
+        { materialKind: 'output', childThreadId: 'thread.0.child.synthetic-q' },
+      ],
+    )
+    const interpretationInputs = harness.bridge.semantics
+      .map(({ request }) => request as JsonObject)
+      .filter(({ operation }) => operation === 'interpret_material')
+      .map(({ input }) => input as JsonObject)
+    assert.deepEqual(
+      interpretationInputs.map(({ evidence_id }) => evidence_id),
+      ['evidence:synthetic-proof-p', 'evidence:synthetic-proof-q'],
+    )
+    assert.equal(
+      interpretationInputs.some(({ evidence_id }) =>
+        evidence_id === 'evidence:synthetic-conditional-rh'),
+      false,
+    )
+    const synthesisInput = (
+      harness.bridge.semantics.find(({ request }) =>
+        isRecordForTest(request) && request.operation === 'synthesize')
+        ?.request as JsonObject
+    ).input as JsonObject
+    assert.deepEqual(synthesisInput.inputs, [
+      { id: 'evidence:synthetic-proof-p', role: 'purported premise P', revision: 1 },
+      { id: 'evidence:synthetic-proof-q', role: 'purported premise Q', revision: 1 },
+      { id: 'evidence:synthetic-conditional-rh', role: 'pre-existing conditional P and Q implies RH', revision: 7 },
+    ])
+    const strategyInput = (
+      harness.bridge.semantics.find(({ request }) =>
+        isRecordForTest(request) &&
+        request.operation === 'record_strategy' &&
+        isRecordForTest(request.input) &&
+        Array.isArray(request.input.causal_inputs))
+        ?.request as JsonObject
+    ).input as JsonObject
+    assert.deepEqual(strategyInput.causal_inputs, [{
+      source: { id: 'candidate:synthetic-distributed-rh', revision: 1 },
+      decision_consequence: 'Pivot the affected work from broad exploration to focused verification of this exact Candidate.',
     }])
+    assert.equal(harness.bridge.openCandidateA1[0]?.canonical_effect, 'none')
+    assert.equal(harness.bridge.openCandidateA1[0]?.mathematical_effect, 'none')
+    assert.deepEqual(
+      harness.bridge.semantics
+        .map(({ request }) => request as JsonObject)
+        .filter(({ operation }) => operation === 'checkpoint')
+        .map(({ input }) => input),
+      [{}, {}],
+    )
   } finally {
     await cleanup(harness)
   }

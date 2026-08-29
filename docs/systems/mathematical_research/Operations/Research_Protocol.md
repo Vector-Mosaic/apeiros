@@ -360,7 +360,14 @@ out.
 ## Potential proof or disproof
 
 State the strongest mathematical reach warranted by the exact hypotheses,
-domain, normalization, dependencies, and composition. When a Candidate
+domain, normalization, dependencies, and composition. Before intentionally
+handing off an epoch containing consequential target-facing mathematical
+changes, consider their strongest combined reach together with exact current
+or historical owner mathematics those changes make applicable. This is
+ordinary executive judgment, not a mandatory review, persisted recognition
+fact, completeness assertion, or checkpoint precondition. If there was no
+consequential target-facing mathematical change, create no recognition record
+or completion ceremony. When a Candidate
 purports to prove or disprove RH, record that meaning through v3
 `complete_target_claim`; the Candidate and OPEN A1 are then preserved
 atomically. Do not wait for proof-material linkage, review preparation,
