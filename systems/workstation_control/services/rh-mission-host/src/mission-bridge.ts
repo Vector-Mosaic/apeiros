@@ -118,6 +118,19 @@ export interface CandidateA1ReviewBinding extends ExecutiveEpochBinding {
   turnId: string
 }
 
+export interface AdmissionGrantBinding extends ExecutiveEpochBinding {
+  childThreadId: string
+  parentThreadId: string
+  depth: number
+}
+
+export interface AdmissionBinding extends ExecutiveEpochBinding {
+  callerThreadId: string
+  parentThreadId: string
+  depth: number
+  turnId: string
+}
+
 export interface FormalAttemptRequest {
   selected_bet_sha256: string
   correction_basis: string | null
@@ -185,6 +198,33 @@ export interface MissionOwnerBridge {
     request: unknown,
     grant: JsonObject,
     binding: CandidateA1ReviewBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  openCompleteClaimAdmissionCase(
+    request: unknown,
+    binding: SemanticOperationBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  issueAdmissionReviewGrant(
+    request: unknown,
+    binding: AdmissionGrantBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  issueAdmissionDecisionGrant(
+    request: unknown,
+    binding: AdmissionGrantBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  executeAdmissionReview(
+    request: unknown,
+    grant: JsonObject,
+    binding: AdmissionBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  executeAdmissionDecision(
+    request: unknown,
+    grant: JsonObject,
+    binding: AdmissionBinding,
     signal?: AbortSignal,
   ): Promise<JsonObject>
   executeFormalAttempt(
@@ -629,6 +669,94 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     signal?: AbortSignal,
   ): Promise<JsonObject> {
     return this.invoke('execute_candidate_a1_review', {
+      request,
+      grant,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        callerThreadId: binding.callerThreadId,
+        parentThreadId: binding.parentThreadId,
+        depth: binding.depth,
+        turnId: binding.turnId,
+      },
+    }, signal)
+  }
+
+  openCompleteClaimAdmissionCase(
+    request: unknown,
+    binding: SemanticOperationBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('open_complete_claim_admission_case', {
+      request,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+      },
+    }, signal)
+  }
+
+  issueAdmissionReviewGrant(
+    request: unknown,
+    binding: AdmissionGrantBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('issue_admission_review_grant', {
+      request,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        childThreadId: binding.childThreadId,
+        parentThreadId: binding.parentThreadId,
+        depth: binding.depth,
+      },
+    }, signal)
+  }
+
+  issueAdmissionDecisionGrant(
+    request: unknown,
+    binding: AdmissionGrantBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('issue_admission_decision_grant', {
+      request,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        childThreadId: binding.childThreadId,
+        parentThreadId: binding.parentThreadId,
+        depth: binding.depth,
+      },
+    }, signal)
+  }
+
+  executeAdmissionReview(
+    request: unknown,
+    grant: JsonObject,
+    binding: AdmissionBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('execute_admission_review', {
+      request,
+      grant,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        callerThreadId: binding.callerThreadId,
+        parentThreadId: binding.parentThreadId,
+        depth: binding.depth,
+        turnId: binding.turnId,
+      },
+    }, signal)
+  }
+
+  executeAdmissionDecision(
+    request: unknown,
+    grant: JsonObject,
+    binding: AdmissionBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('execute_admission_decision', {
       request,
       grant,
       binding: {

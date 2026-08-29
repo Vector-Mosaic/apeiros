@@ -29,13 +29,41 @@
         "title": { "type": "string", "minLength": 1 },
         "conjecture": { "type": "string", "minLength": 1 },
         "lifecycle_status": { "type": "string" },
-        "proof_status": { "type": "string" },
+        "proof_status": { "enum": ["incomplete", "proved", "disproved"] },
         "as_of": { "type": "string", "format": "date" },
         "owners": { "$ref": "#/$defs/nonEmptyStringArray" },
         "active_target": { "type": "string", "minLength": 1 },
+        "admitted_result": { "$ref": "#/$defs/admittedResult" },
         "source_artifact_ref": { "type": "string", "minLength": 1 },
         "epistemic_rule": { "type": "string", "minLength": 1 }
-      }
+      },
+      "oneOf": [
+        {
+          "required": ["active_target"],
+          "properties": { "proof_status": { "const": "incomplete" } },
+          "not": { "required": ["admitted_result"] }
+        },
+        {
+          "required": ["admitted_result"],
+          "properties": {
+            "proof_status": { "const": "proved" },
+            "admitted_result": {
+              "properties": { "disposition": { "const": "proved" } }
+            }
+          },
+          "not": { "required": ["active_target"] }
+        },
+        {
+          "required": ["admitted_result"],
+          "properties": {
+            "proof_status": { "const": "disproved" },
+            "admitted_result": {
+              "properties": { "disposition": { "const": "disproved" } }
+            }
+          },
+          "not": { "required": ["active_target"] }
+        }
+      ]
     },
     "status_model": {
       "type": "object",
@@ -92,6 +120,52 @@
     "nonEmptyStringArray": {
       "allOf": [{ "$ref": "#/$defs/stringArray" }],
       "minItems": 1
+    },
+    "stableId": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9._:-]*$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "candidateReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mission_id", "candidate_id", "revision", "digest_sha256"],
+      "properties": {
+        "mission_id": { "$ref": "#/$defs/stableId" },
+        "candidate_id": { "$ref": "#/$defs/stableId" },
+        "revision": { "type": "integer", "minimum": 1 },
+        "digest_sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "admissionDecisionReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision_id", "digest_sha256"],
+      "properties": {
+        "decision_id": { "$ref": "#/$defs/stableId" },
+        "digest_sha256": { "$ref": "#/$defs/sha256" }
+      }
+    },
+    "admittedResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target",
+        "disposition",
+        "theorem_or_counterexample_claim",
+        "candidate_ref",
+        "admission_decision_ref"
+      ],
+      "properties": {
+        "target": { "const": "riemann_hypothesis" },
+        "disposition": { "enum": ["proved", "disproved"] },
+        "theorem_or_counterexample_claim": { "type": "string", "minLength": 1 },
+        "candidate_ref": { "$ref": "#/$defs/candidateReference" },
+        "admission_decision_ref": { "$ref": "#/$defs/admissionDecisionReference" }
+      }
     },
     "idRecord": {
       "type": "object",

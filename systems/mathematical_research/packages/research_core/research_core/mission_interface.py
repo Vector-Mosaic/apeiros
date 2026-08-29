@@ -31,6 +31,20 @@ from .candidate_a1_triage import (
     EvidenceRevisionRef,
     prepare_candidate_a1_triage,
 )
+from .complete_claim_admission import (
+    ADMISSION_ADMITTER_ROLE,
+    ADMISSION_DECISION_AUTHORIZE,
+    ADMISSION_REVIEWER_ROLE,
+    ADMISSION_REVIEW_NO_MATERIAL_OBJECTION,
+    AdmissionActorProvenance,
+    AdmissionEvidenceRef,
+    AdmissionMaterialObjection,
+    AdmissionOwnerRevisionRef,
+    admission_review_evidence_id,
+    prepare_admission_case,
+    prepare_admission_decision,
+    prepare_admission_review,
+)
 from .context_revision import (
     commit_context_revision,
     issue_context_revision,
@@ -86,6 +100,8 @@ from .mission_owner import (
 )
 from .mission_operation_contract import (
     CANDIDATE_A1_REVIEW_MODES,
+    ADMISSION_DECISION_MODES,
+    ADMISSION_REVIEW_MODES,
     CHECKPOINT,
     HISTORICAL_ASSIGNMENT_MODES,
     HISTORICAL_RAW_BODY_POLICIES,
@@ -108,6 +124,11 @@ from .mission_operation_contract import (
     project_operation_capabilities,
     validate_candidate_a1_review_grant_request,
     validate_candidate_a1_review_request,
+    validate_admission_case_request,
+    validate_admission_decision_grant_request,
+    validate_admission_decision_request,
+    validate_admission_review_grant_request,
+    validate_admission_review_request,
     validate_historical_read_grant_request,
     validate_historical_read_request,
     validate_semantic_request,
@@ -257,6 +278,34 @@ _CANDIDATE_A1_REVIEW_RETRIEVAL_SCHEMA_VERSION = (
 _CANDIDATE_A1_REVIEW_SUBMISSION_SCHEMA_VERSION = (
     "mathematical_research.candidate_a1_review_submission.v1"
 )
+_ADMISSION_BINDING_KEYS = _HISTORICAL_READ_BINDING_KEYS
+_ADMISSION_GRANT_SCHEMA_VERSION = "mathematical_research.complete_claim_admission_grant.v1"
+_ADMISSION_GRANT_KEYS = {
+    "schema_version",
+    "grant_id",
+    "grant_digest_sha256",
+    "role",
+    "project_id",
+    "mission_id",
+    "executive_epoch_id",
+    "root_thread_id",
+    "child_thread_id",
+    "parent_thread_id",
+    "direct_depth",
+    "assignment_id",
+    "assignment",
+    "actor_identity",
+    "context",
+    "case_ref",
+    "review_ref",
+    "source_closure",
+    "allowed_modes",
+    "project_commit_cut",
+}
+_ADMISSION_CASE_RESULT_SCHEMA_VERSION = "mathematical_research.complete_claim_admission_case_result.v1"
+_ADMISSION_USAGE_SCHEMA_VERSION = "mathematical_research.complete_claim_admission_usage.v1"
+_ADMISSION_RETRIEVAL_SCHEMA_VERSION = "mathematical_research.complete_claim_admission_retrieval.v1"
+_ADMISSION_SUBMISSION_SCHEMA_VERSION = "mathematical_research.complete_claim_admission_submission.v1"
 
 
 def _require_text(value: Any, location: str) -> str:
@@ -1861,6 +1910,603 @@ class MissionInterface:
         if mode == "retrieve":
             return self._candidate_a1_review_retrieve(parsed, validated_grant)
         return self._candidate_a1_review_submit(parsed, validated_grant)
+
+    @staticmethod
+    def _admission_ref_from_selector(value: Mapping[str, Any]) -> AdmissionEvidenceRef:
+        kind, identity = MissionInterface._parse_record_id(value["id"])
+        if kind != "evidence":
+            raise MissionInterfaceError(
+                "admission_reference_invalid",
+                "Admission requires one exact Evidence reference.",
+            )
+        return AdmissionEvidenceRef(
+            evidence_id=identity,
+            revision=int(value["revision"]),
+            payload_sha256=str(value["payload_sha256"]),
+        )
+
+    @staticmethod
+    def _admission_outward_ref(value: AdmissionEvidenceRef) -> dict[str, Any]:
+        return {
+            "id": f"evidence:{value.evidence_id}",
+            "revision": value.revision,
+            "payload_sha256": value.payload_sha256,
+        }
+
+    def open_complete_claim_admission_case(
+        self,
+        request: Mapping[str, Any],
+        *,
+        executive_epoch_id: str,
+    ) -> Mapping[str, Any]:
+        """Freeze one eligible admission_ready A1 without changing the A1."""
+
+        try:
+            parsed = validate_admission_case_request(request)
+        except MissionOperationContractError as exc:
+            raise MissionInterfaceError(exc.code, exc.message) from exc
+        authority = self._direct_epoch_authority(executive_epoch_id)
+        if authority is None:
+            raise MissionInterfaceError(
+                "executive_epoch_unavailable",
+                "No current Executive Epoch authorizes opening an Admission Case.",
+            )
+        selector = parsed["candidate_ref"]
+        kind, candidate_id = self._parse_record_id(selector["id"])
+        if kind != "candidate":
+            raise MissionInterfaceError(
+                "admission_candidate_invalid",
+                "Admission requires one exact Candidate revision.",
+            )
+        candidate_ref = CandidateA1Ref(
+            mission_id=self._mission_id,
+            candidate_id=candidate_id,
+            revision=int(selector["revision"]),
+            digest_sha256=str(selector["payload_sha256"]),
+        )
+        binding = self._candidate_a1_binding_for_ref(
+            candidate_id=candidate_ref.candidate_id,
+            revision=candidate_ref.revision,
+            payload_sha256=candidate_ref.digest_sha256,
+            permit_committed_triage=True,
+        )
+        if (
+            binding.hold_lifecycle != "open"
+            or binding.triage_disposition != CANDIDATE_A1_TRIAGE_ADMISSION_READY
+            or binding.triage_record is None
+        ):
+            raise MissionInterfaceError(
+                "admission_candidate_ineligible",
+                "Admission requires one OPEN Candidate A1 with admission_ready triage.",
+            )
+        candidate = self._candidate_a1_review_candidate(
+            {
+                "candidate_id": candidate_ref.candidate_id,
+                "revision": candidate_ref.revision,
+                "payload_sha256": candidate_ref.digest_sha256,
+            }
+        )
+        claim = candidate["document"].get("complete_target_claim")
+        if not isinstance(claim, Mapping) or claim.get("target") != "riemann_hypothesis":
+            raise MissionInterfaceError(
+                "admission_candidate_ineligible",
+                "Admission Candidate does not carry the exact complete RH claim.",
+            )
+        triage_subject = binding.triage_record.get("subject")
+        triage_reviewer = (
+            triage_subject.get("reviewer") if isinstance(triage_subject, Mapping) else None
+        )
+        reviewer_thread = (
+            triage_reviewer.get("reviewer_thread_id")
+            if isinstance(triage_reviewer, Mapping)
+            else None
+        )
+        author_thread = self._store.read_candidate_author_root_thread(candidate_ref)
+        if not isinstance(author_thread, str) or not isinstance(reviewer_thread, str):
+            raise WorkspaceIntegrityError("Admission Case lacks exact role provenance")
+        closure = tuple(
+            AdmissionOwnerRevisionRef(
+                kind=str(item["kind"]),
+                identity=str(item["identity"]),
+                revision=int(item["revision"]),
+                payload_sha256=str(item["payload_sha256"]),
+            )
+            for item in self._candidate_a1_review_source_closure(candidate)
+        )
+        record = prepare_admission_case(
+            project_id=self.project_id,
+            candidate_ref=candidate_ref,
+            triage_ref=AdmissionEvidenceRef(
+                evidence_id=str(binding.triage_evidence_id),
+                revision=int(binding.triage_evidence_revision),
+                payload_sha256=str(binding.triage_evidence_payload_digest),
+            ),
+            candidate_disposition=str(claim["disposition"]),
+            exact_claim=str(candidate["document"]["exact_statement"]),
+            candidate_author_thread_id=author_thread,
+            triage_reviewer_thread_id=reviewer_thread,
+            source_closure=closure,
+            limitations=("canonical result creation remains a separate authorized effect",),
+        )
+        case_ref = AdmissionEvidenceRef(
+            record.evidence.evidence_id, 1, record.payload_digest
+        )
+        try:
+            existing = self._store.read_complete_claim_admission_case(case_ref)
+        except StaleCommandError:
+            existing = None
+        if existing is not None:
+            if existing != record:
+                raise WorkspaceIntegrityError(
+                    "Admission Case identity resolves to different exact content"
+                )
+            return deep_freeze(
+                {
+                    "schema_version": _ADMISSION_CASE_RESULT_SCHEMA_VERSION,
+                    "status": "opened",
+                    "case_ref": self._admission_outward_ref(case_ref),
+                    "candidate_ref": candidate_ref.to_payload(),
+                    "replayed": True,
+                    "canonical_effect": "none",
+                    "mathematical_effect": "none",
+                    "mission_effect": "none",
+                    "strategy_effect": "none",
+                    "public_effect": "none",
+                }
+            )
+        outcome = self._store.commit_complete_claim_admission_case(
+            executive_epoch_id=executive_epoch_id,
+            record=record,
+            lease=self._writer_lease(),
+            command_id="complete-claim-admission-case:" + record.evidence.evidence_id,
+            actor=_ACTOR,
+            expected_canonical_authority_digest=str(
+                self._store.read_metadata()["canonical_authority_digest"]
+            ),
+        )
+        return deep_freeze(
+            {
+                "schema_version": _ADMISSION_CASE_RESULT_SCHEMA_VERSION,
+                "status": "opened",
+                "case_ref": self._admission_outward_ref(case_ref),
+                "candidate_ref": candidate_ref.to_payload(),
+                "replayed": outcome.replayed,
+                "canonical_effect": "none",
+                "mathematical_effect": "none",
+                "mission_effect": "none",
+                "strategy_effect": "none",
+                "public_effect": "none",
+            }
+        )
+
+    def _validated_admission_binding(self, binding: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._validated_candidate_a1_review_binding(binding)
+
+    def _admission_grant_digest(self, material: Mapping[str, Any]) -> str:
+        return hashlib.sha256(canonical_json_bytes(material)).hexdigest()
+
+    def _issue_admission_grant(
+        self,
+        request: Mapping[str, Any],
+        *,
+        binding: Mapping[str, Any],
+        role: str,
+    ) -> Mapping[str, Any]:
+        validator = (
+            validate_admission_review_grant_request
+            if role == ADMISSION_REVIEWER_ROLE
+            else validate_admission_decision_grant_request
+        )
+        try:
+            parsed = validator(request)
+        except MissionOperationContractError as exc:
+            raise MissionInterfaceError(exc.code, exc.message) from exc
+        trusted = self._validated_admission_binding(binding)
+        authority = self._direct_epoch_authority(str(trusted["executive_epoch_id"]))
+        if (
+            authority is None
+            or trusted["project_id"] != self.project_id
+            or trusted["mission_id"] != self._mission_id
+            or trusted["root_thread_id"] != authority.goal_thread_id
+            or trusted["actual_parent_thread_id"] != authority.goal_thread_id
+            or trusted["actual_child_thread_id"] != parsed["child_thread_id"]
+        ):
+            raise MissionInterfaceError(
+                "admission_grant_binding_mismatch",
+                "Admission grant facts differ from the current direct child.",
+            )
+        case_ref = self._admission_ref_from_selector(parsed["case_ref"])
+        case = self._store.read_complete_claim_admission_case(case_ref)
+        prohibited = {
+            authority.goal_thread_id,
+            case.candidate_author_thread_id,
+            case.triage_reviewer_thread_id,
+        }
+        review_ref: AdmissionEvidenceRef | None = None
+        if role == ADMISSION_ADMITTER_ROLE:
+            review_id = admission_review_evidence_id(case_ref)
+            review_evidence = self._store.read_evidence_meaning_revision(review_id, 1)
+            review_ref = AdmissionEvidenceRef(
+                review_id,
+                1,
+                str(review_evidence["payload_digest"]),
+            )
+            review = self._store.read_complete_claim_admission_review(review_ref)
+            prohibited.add(review.reviewer.thread_id)
+        if trusted["actual_child_thread_id"] in prohibited:
+            raise MissionInterfaceError(
+                "admission_role_conflict",
+                "Admission actor has a conflicting author/reviewer/root role.",
+            )
+        context_kind, context_id = self._parse_record_id(parsed["context"]["id"])
+        if context_kind != "context":
+            raise MissionInterfaceError("admission_context_invalid", "Admission requires Context.")
+        context = read_context_revision(
+            self._store,
+            context_id=context_id,
+            revision=int(parsed["context"]["revision"]),
+        )
+        if context.record.document["mission_id"] != self._mission_id:
+            raise MissionInterfaceError("admission_context_invalid", "Admission Context is cross-Mission.")
+        assignment_id = "complete-claim-admission-assignment:" + hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "role": role,
+                    "case_ref": case_ref.to_payload(),
+                    "review_ref": None if review_ref is None else review_ref.to_payload(),
+                    "child_thread_id": trusted["actual_child_thread_id"],
+                    "context_id": context_id,
+                    "context_revision": context.revision,
+                }
+            )
+        ).hexdigest()
+        material = {
+            "schema_version": _ADMISSION_GRANT_SCHEMA_VERSION,
+            "role": role,
+            "project_id": self.project_id,
+            "mission_id": self._mission_id,
+            "executive_epoch_id": authority.executive_epoch_id,
+            "root_thread_id": authority.goal_thread_id,
+            "child_thread_id": str(trusted["actual_child_thread_id"]),
+            "parent_thread_id": str(trusted["actual_parent_thread_id"]),
+            "direct_depth": 1,
+            "assignment_id": assignment_id,
+            "assignment": str(parsed["assignment"]),
+            "actor_identity": (
+                ("complete-claim-admission-reviewer:" if role == ADMISSION_REVIEWER_ROLE else "complete-claim-admitter:")
+                + str(trusted["actual_child_thread_id"])
+            ),
+            "context": {
+                "id": f"context:{context_id}",
+                "revision": context.revision,
+                "payload_sha256": context.payload_digest,
+            },
+            "case_ref": case_ref.to_payload(),
+            "review_ref": None if review_ref is None else review_ref.to_payload(),
+            "source_closure": [item.to_payload() for item in case.source_closure],
+            "allowed_modes": list(
+                ADMISSION_REVIEW_MODES if role == ADMISSION_REVIEWER_ROLE else ADMISSION_DECISION_MODES
+            ),
+            "project_commit_cut": int(self._store.read_metadata()["current_project_commit"]),
+        }
+        digest = self._admission_grant_digest(material)
+        return deep_freeze({**material, "grant_id": digest, "grant_digest_sha256": digest})
+
+    def issue_admission_review_grant(
+        self, request: Mapping[str, Any], *, binding: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        return self._issue_admission_grant(
+            request, binding=binding, role=ADMISSION_REVIEWER_ROLE
+        )
+
+    def issue_admission_decision_grant(
+        self, request: Mapping[str, Any], *, binding: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        return self._issue_admission_grant(
+            request, binding=binding, role=ADMISSION_ADMITTER_ROLE
+        )
+
+    def _validated_admission_grant(
+        self,
+        grant: Mapping[str, Any],
+        *,
+        binding: Mapping[str, Any],
+        role: str,
+    ) -> Mapping[str, Any]:
+        if not isinstance(grant, Mapping) or set(grant) != _ADMISSION_GRANT_KEYS:
+            raise MissionInterfaceError("admission_grant_invalid", "Admission grant has the wrong shape.")
+        trusted = self._validated_admission_binding(binding)
+        material = {
+            key: deep_thaw(value)
+            for key, value in grant.items()
+            if key not in {"grant_id", "grant_digest_sha256"}
+        }
+        digest = self._admission_grant_digest(material)
+        expected_modes = ADMISSION_REVIEW_MODES if role == ADMISSION_REVIEWER_ROLE else ADMISSION_DECISION_MODES
+        if (
+            grant["schema_version"] != _ADMISSION_GRANT_SCHEMA_VERSION
+            or grant["role"] != role
+            or grant["grant_id"] != digest
+            or grant["grant_digest_sha256"] != digest
+            or tuple(grant["allowed_modes"]) != expected_modes
+            or grant["project_id"] != self.project_id
+            or grant["mission_id"] != self._mission_id
+            or grant["executive_epoch_id"] != trusted["executive_epoch_id"]
+            or grant["root_thread_id"] != trusted["root_thread_id"]
+            or grant["child_thread_id"] != trusted["actual_child_thread_id"]
+            or grant["parent_thread_id"] != trusted["actual_parent_thread_id"]
+            or grant["direct_depth"] != 1
+        ):
+            raise MissionInterfaceError("admission_grant_invalid", "Admission grant is stale or mismatched.")
+        authority = self._direct_epoch_authority(str(grant["executive_epoch_id"]))
+        if authority is None or authority.goal_thread_id != grant["root_thread_id"]:
+            raise MissionInterfaceError("admission_grant_inactive", "Admission grant epoch is inactive.")
+        case_ref = AdmissionEvidenceRef.from_payload(grant["case_ref"])
+        case = self._store.read_complete_claim_admission_case(case_ref)
+        if tuple(grant["source_closure"]) != tuple(item.to_payload() for item in case.source_closure):
+            raise MissionInterfaceError("admission_grant_invalid", "Admission Case closure has drifted.")
+        context_kind, context_id = self._parse_record_id(grant["context"]["id"])
+        context = read_context_revision(
+            self._store, context_id=context_id, revision=int(grant["context"]["revision"])
+        )
+        if context_kind != "context" or context.payload_digest != grant["context"]["payload_sha256"]:
+            raise MissionInterfaceError("admission_grant_invalid", "Admission Context has drifted.")
+        if role == ADMISSION_ADMITTER_ROLE:
+            if grant["review_ref"] is None:
+                raise MissionInterfaceError("admission_grant_invalid", "Admitter grant lacks Review.")
+            self._store.read_complete_claim_admission_review(
+                AdmissionEvidenceRef.from_payload(grant["review_ref"])
+            )
+        elif grant["review_ref"] is not None:
+            raise MissionInterfaceError("admission_grant_invalid", "Reviewer grant cannot bind Review.")
+        cut = grant["project_commit_cut"]
+        if type(cut) is not int or cut < 0 or int(self._store.read_metadata()["current_project_commit"]) < cut:
+            raise MissionInterfaceError("admission_grant_invalid", "Admission project cut is invalid.")
+        return deep_freeze(deep_thaw(grant))
+
+    @staticmethod
+    def _admission_cursor(grant_id: str, page_size: int, position: int) -> str:
+        return hashlib.sha256(
+            canonical_json_bytes({"grant_id": grant_id, "page_size": page_size, "position": position})
+        ).hexdigest()
+
+    def _admission_retrieve(
+        self, request: Mapping[str, Any], grant: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        case_ref = AdmissionEvidenceRef.from_payload(grant["case_ref"])
+        case = self._store.read_complete_claim_admission_case(case_ref)
+        candidate = self._candidate_a1_review_candidate(
+            {
+                "candidate_id": case.candidate_ref.candidate_id,
+                "revision": case.candidate_ref.revision,
+                "payload_sha256": case.candidate_ref.digest_sha256,
+            }
+        )
+        context_kind, context_id = self._parse_record_id(grant["context"]["id"])
+        if context_kind != "context":
+            raise WorkspaceIntegrityError(
+                "Admission grant carries a non-Context assignment boundary"
+            )
+        context = self._read_recovery_owner_revision(
+            kind="context",
+            identity=context_id,
+            revision=int(grant["context"]["revision"]),
+        )
+        if context["reference"]["payload_sha256"] != grant["context"][
+            "payload_sha256"
+        ]:
+            raise WorkspaceIntegrityError(
+                "Admission Context differs from its exact grant"
+            )
+        items: list[Mapping[str, Any]] = [
+            {"role": "frozen_candidate_a1", "reference": deep_thaw(candidate["reference"]), "document": deep_thaw(candidate["document"])},
+            {
+                "role": "admission_context",
+                "reference": deep_thaw(context["reference"]),
+                "document": deep_thaw(context["document"]),
+            },
+            {
+                "role": "admission_case",
+                "reference": case_ref.to_payload(),
+                "document": case.evidence.to_payload(),
+            },
+        ]
+        for item in case.source_closure:
+            owner = self._read_recovery_owner_revision(
+                kind=item.kind, identity=item.identity, revision=item.revision
+            )
+            if owner["reference"] != item.to_payload():
+                raise WorkspaceIntegrityError("Admission source differs from frozen Case")
+            items.append({"role": "candidate_authored_mathematical_basis", "reference": deep_thaw(owner["reference"]), "document": deep_thaw(owner["document"])})
+        if grant["review_ref"] is not None:
+            review_ref = AdmissionEvidenceRef.from_payload(grant["review_ref"])
+            review = self._store.read_complete_claim_admission_review(review_ref)
+            items.append(
+                {
+                    "role": "independent_admission_review",
+                    "reference": review_ref.to_payload(),
+                    "document": review.evidence.to_payload(),
+                }
+            )
+        page_size = int(request.get("page_size", 25))
+        position = 0
+        cursor = request.get("cursor")
+        if cursor is not None:
+            matches = tuple(
+                index for index in range(len(items) + 1)
+                if cursor == self._admission_cursor(str(grant["grant_id"]), page_size, index)
+            )
+            if len(matches) != 1:
+                raise MissionInterfaceError("admission_cursor_invalid", "Admission cursor is stale.")
+            position = matches[0]
+        selected = items[position : position + page_size]
+        next_position = position + len(selected)
+        return deep_freeze(
+            {
+                "schema_version": _ADMISSION_RETRIEVAL_SCHEMA_VERSION,
+                "mode": "retrieve",
+                "role": grant["role"],
+                "case_ref": self._admission_outward_ref(case_ref),
+                "items": selected,
+                "next_cursor": None if next_position >= len(items) else self._admission_cursor(str(grant["grant_id"]), page_size, next_position),
+                "canonical_effect": "none", "public_effect": "none",
+            }
+        )
+
+    def _admission_actor(self, grant: Mapping[str, Any]) -> AdmissionActorProvenance:
+        return AdmissionActorProvenance(
+            role=str(grant["role"]), identity=str(grant["actor_identity"]),
+            thread_id=str(grant["child_thread_id"]), root_thread_id=str(grant["root_thread_id"]),
+            parent_thread_id=str(grant["parent_thread_id"]), assignment_id=str(grant["assignment_id"]),
+            context_id=str(grant["context"]["id"]), context_revision=int(grant["context"]["revision"]),
+            context_digest_sha256=str(grant["context"]["payload_sha256"]), grant_id=str(grant["grant_id"]),
+            grant_digest_sha256=str(grant["grant_digest_sha256"]),
+        )
+
+    def _capture_admission_submission(
+        self, request: Mapping[str, Any], grant: Mapping[str, Any]
+    ) -> str:
+        capture = self.capture_native_material_observation(
+            {
+                "observationId": "complete-claim-admission-" + str(grant["grant_id"]),
+                "materialKind": "output",
+                "content": canonical_json_bytes(request).decode("utf-8"),
+                "rootThreadId": grant["root_thread_id"],
+                "parentThreadId": grant["parent_thread_id"],
+                "childThreadId": grant["child_thread_id"],
+            },
+            executive_epoch_id=str(grant["executive_epoch_id"]),
+        )
+        kind, capture_id = self._parse_record_id(capture["material_id"])
+        if kind != "capture":
+            raise WorkspaceIntegrityError("Admission capture returned the wrong identity")
+        return capture_id
+
+    def _execute_admission(
+        self, request: Mapping[str, Any], *, grant: Mapping[str, Any],
+        binding: Mapping[str, Any], role: str
+    ) -> Mapping[str, Any]:
+        validated = self._validated_admission_grant(grant, binding=binding, role=role)
+        validator = validate_admission_review_request if role == ADMISSION_REVIEWER_ROLE else validate_admission_decision_request
+        try:
+            parsed = validator(request)
+        except MissionOperationContractError as exc:
+            raise MissionInterfaceError(exc.code, exc.message) from exc
+        mode = str(parsed["mode"])
+        if mode == "usage":
+            return deep_freeze(
+                {
+                    "schema_version": _ADMISSION_USAGE_SCHEMA_VERSION,
+                    "mode": "usage", "role": role,
+                    "allowed_modes": list(ADMISSION_REVIEW_MODES if role == ADMISSION_REVIEWER_ROLE else ADMISSION_DECISION_MODES),
+                    "canonical_effect": "none", "public_effect": "none",
+                }
+            )
+        if mode == "retrieve":
+            return self._admission_retrieve(parsed, validated)
+        case_ref = AdmissionEvidenceRef.from_payload(validated["case_ref"])
+        case = self._store.read_complete_claim_admission_case(case_ref)
+        actor = self._admission_actor(validated)
+        if role == ADMISSION_REVIEWER_ROLE:
+            candidate_basis = AdmissionOwnerRevisionRef(
+                kind="candidate",
+                identity=case.candidate_ref.candidate_id,
+                revision=case.candidate_ref.revision,
+                payload_sha256=case.candidate_ref.digest_sha256,
+            )
+            authorized = {*case.source_closure, candidate_basis}
+            cited: list[AdmissionOwnerRevisionRef] = []
+            for item in parsed.get("cited_basis", ()):
+                reference = AdmissionOwnerRevisionRef.from_payload(item)
+                if reference not in authorized:
+                    raise MissionInterfaceError("admission_basis_denied", "Admission cited basis leaves the exact Case.")
+                cited.append(reference)
+            record = prepare_admission_review(
+                candidate_ref=case.candidate_ref, case_ref=case_ref, reviewer=actor,
+                disposition=str(parsed["disposition"]), review_finding=str(parsed["review_finding"]),
+                objections=tuple(AdmissionMaterialObjection(**deep_thaw(item)) for item in parsed.get("objections", ())),
+                cited_basis=tuple(cited), limitations=tuple(parsed.get("limitations", ())),
+                non_inferences=tuple(parsed.get("non_inferences", ())),
+            )
+            capture_id = self._capture_admission_submission(parsed, validated)
+            source_scope = {
+                "kind": "complete_claim_admission_review_submission",
+                "candidate_id": case.candidate_ref.candidate_id,
+                "candidate_revision": case.candidate_ref.revision,
+                "candidate_digest": case.candidate_ref.digest_sha256,
+                "case_id": case_ref.evidence_id,
+                "case_digest": case_ref.payload_sha256,
+                "grant_id": actor.grant_id,
+            }
+            outcome = self._store.commit_complete_claim_admission_review(
+                executive_epoch_id=str(validated["executive_epoch_id"]), record=record,
+                source={"capture_id": capture_id, "artifact_ordinal": 0, "exact_scope": source_scope},
+                lease=self._writer_lease(), command_id="complete-claim-admission-review:" + actor.grant_id,
+                actor=actor.identity, expected_canonical_authority_digest=str(self._store.read_metadata()["canonical_authority_digest"]),
+            )
+            result_ref = AdmissionEvidenceRef(record.evidence.evidence_id, 1, record.payload_digest)
+        else:
+            review_ref = AdmissionEvidenceRef.from_payload(validated["review_ref"])
+            review = self._store.read_complete_claim_admission_review(review_ref)
+            if (
+                parsed["disposition"] == ADMISSION_DECISION_AUTHORIZE
+                and review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
+            ):
+                raise MissionInterfaceError(
+                    "admission_authorization_denied",
+                    "authorize_exact_delta requires no_material_objection review.",
+                )
+            record = prepare_admission_decision(
+                candidate_ref=case.candidate_ref, case_ref=case_ref, review_ref=review_ref,
+                admitter=actor, disposition=str(parsed["disposition"]),
+                decision_basis=str(parsed["decision_basis"]),
+                candidate_disposition=case.candidate_disposition, exact_claim=case.exact_claim,
+                limitations=tuple(parsed.get("limitations", ())),
+                non_inferences=tuple(parsed.get("non_inferences", ())),
+            )
+            capture_id = self._capture_admission_submission(parsed, validated)
+            source_scope = {
+                "kind": "complete_claim_admission_decision_submission",
+                "candidate_id": case.candidate_ref.candidate_id,
+                "candidate_revision": case.candidate_ref.revision,
+                "candidate_digest": case.candidate_ref.digest_sha256,
+                "case_id": case_ref.evidence_id, "case_digest": case_ref.payload_sha256,
+                "grant_id": actor.grant_id,
+                "review_id": review_ref.evidence_id, "review_digest": review_ref.payload_sha256,
+            }
+            outcome = self._store.commit_complete_claim_admission_decision(
+                executive_epoch_id=str(validated["executive_epoch_id"]), record=record,
+                source={"capture_id": capture_id, "artifact_ordinal": 0, "exact_scope": source_scope},
+                lease=self._writer_lease(), command_id="complete-claim-admission-decision:" + actor.grant_id,
+                actor=actor.identity, expected_canonical_authority_digest=str(self._store.read_metadata()["canonical_authority_digest"]),
+            )
+            result_ref = AdmissionEvidenceRef(record.evidence.evidence_id, 1, record.payload_digest)
+        return deep_freeze(
+            {
+                "schema_version": _ADMISSION_SUBMISSION_SCHEMA_VERSION,
+                "mode": "submit", "status": "completed", "role": role,
+                "disposition": record.disposition,
+                "record_ref": self._admission_outward_ref(result_ref),
+                "canonical_result_binding": deep_thaw(getattr(record, "canonical_result_binding", None)),
+                "replayed": outcome.replayed,
+                "canonical_effect": "none", "mathematical_effect": "none",
+                "mission_effect": "none", "strategy_effect": "none", "public_effect": "none",
+            }
+        )
+
+    def execute_admission_review(
+        self, request: Mapping[str, Any], *, grant: Mapping[str, Any], binding: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        return self._execute_admission(
+            request, grant=grant, binding=binding, role=ADMISSION_REVIEWER_ROLE
+        )
+
+    def execute_admission_decision(
+        self, request: Mapping[str, Any], *, grant: Mapping[str, Any], binding: Mapping[str, Any]
+    ) -> Mapping[str, Any]:
+        return self._execute_admission(
+            request, grant=grant, binding=binding, role=ADMISSION_ADMITTER_ROLE
+        )
 
     def _writer_lease(self) -> Any:
         return self._store.reissue_writer_lease(attest_current_principal())
@@ -5971,6 +6617,7 @@ class MissionInterface:
         )
 
         with self._store.direct_recovery_read_scope():
+            admitted_result = self._store.read_admitted_result(self._mission_id)
             candidate_a1_bindings = (
                 self._store.list_mission_candidate_a1_bindings(self._mission_id)
             )
@@ -6376,7 +7023,7 @@ class MissionInterface:
 
             reconstruction = {
                 "schema_version": (
-                    "mathematical_research.direct_mission_reconstruction.v3"
+                    "mathematical_research.direct_mission_reconstruction.v4"
                 ),
                 "project_id": self._store.project_id,
                 "mission_id": self._mission_id,
@@ -6393,6 +7040,7 @@ class MissionInterface:
                     "opportunity_portfolio": opportunity_portfolio,
                     "raw_captures": raw_captures,
                     "post_cut_transitions": post_cut_transitions,
+                    "admitted_result": deep_thaw(admitted_result),
                 },
                 "latest_executive_epoch": (
                     self._compact_latest_executive_epoch(epoch_chain)

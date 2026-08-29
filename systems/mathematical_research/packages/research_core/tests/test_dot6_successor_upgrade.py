@@ -1430,7 +1430,7 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
         ).reconstruct()
         self.assertEqual(
             reconstruction["schema_version"],
-            "mathematical_research.direct_mission_reconstruction.v3",
+            "mathematical_research.direct_mission_reconstruction.v4",
         )
         opening = reconstruction["recovery_opening"]
         self.assertEqual(

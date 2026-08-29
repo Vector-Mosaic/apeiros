@@ -36,6 +36,11 @@ from research_core.mission_operation_contract import (  # noqa: E402
     project_model_usage,
     project_operation_capabilities,
     semantic_request_schema,
+    validate_admission_case_request,
+    validate_admission_decision_grant_request,
+    validate_admission_decision_request,
+    validate_admission_review_grant_request,
+    validate_admission_review_request,
     validate_candidate_a1_review_grant_request,
     validate_candidate_a1_review_request,
     validate_historical_read_grant_request,
@@ -55,6 +60,70 @@ def _request(operation: str, input_value: dict[str, object]) -> dict[str, object
 
 
 class MissionOperationContractTests(unittest.TestCase):
+    def test_complete_claim_admission_plane_is_closed_and_not_a_tenth_operation(self) -> None:
+        candidate_ref = {
+            "id": "candidate:complete-rh-claim",
+            "revision": 4,
+            "payload_sha256": "a" * 64,
+        }
+        case_request = {"candidate_ref": candidate_ref}
+        self.assertEqual(
+            deep_thaw(validate_admission_case_request(case_request)), case_request
+        )
+        with self.assertRaises(MissionOperationContractError):
+            validate_admission_case_request({**case_request, "effect": "canonical"})
+
+        case_ref = {
+            "id": "evidence:evidence:complete-claim-admission-case:case",
+            "revision": 1,
+            "payload_sha256": "b" * 64,
+        }
+        grant = {
+            "child_thread_id": "child:admission-reviewer",
+            "assignment": "Independently review this exact frozen Case.",
+            "context": {"id": "context:admission", "revision": 2},
+            "case_ref": case_ref,
+        }
+        self.assertEqual(
+            deep_thaw(validate_admission_review_grant_request(grant)), grant
+        )
+        self.assertEqual(
+            deep_thaw(validate_admission_decision_grant_request(grant)), grant
+        )
+
+        owner_ref = {
+            "kind": "branch",
+            "identity": "branch:exact-basis",
+            "revision": 3,
+            "payload_sha256": "c" * 64,
+        }
+        review = {
+            "mode": "submit",
+            "disposition": "no_material_objection",
+            "review_finding": "The exact reconstruction has no material objection.",
+            "cited_basis": [owner_ref],
+        }
+        self.assertEqual(
+            deep_thaw(validate_admission_review_request(review)), review
+        )
+        decision = {
+            "mode": "submit",
+            "disposition": "authorize_exact_delta",
+            "decision_basis": "The frozen Case satisfies exact Admission.",
+        }
+        self.assertEqual(
+            deep_thaw(validate_admission_decision_request(decision)), decision
+        )
+        with self.assertRaises(MissionOperationContractError):
+            validate_admission_decision_request(
+                {**decision, "disposition": "blocked"}
+            )
+        with self.assertRaises(MissionOperationContractError):
+            validate_admission_review_request(
+                {**review, "cited_basis": [{**owner_ref, "identity": ""}]}
+            )
+        self.assertEqual(len(MISSION_OPERATION_ORDER), 9)
+
     def test_candidate_a1_review_plane_is_closed_and_not_a_tenth_operation(self) -> None:
         grant_request = {
             "child_thread_id": "child:a1-reviewer",
@@ -125,6 +194,8 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             set(projection),
             {
+                "admission_tool",
+                "closeout_root_tool",
                 "schema_version",
                 "root_tool",
                 "historical_read_tool",
@@ -135,6 +206,12 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             projection["root_tool"]["model_projection"]["allowed_operations"],
             list(MISSION_OPERATION_ORDER),
+        )
+        closeout = projection["closeout_root_tool"]
+        self.assertEqual(closeout["name"], "rh_mission")
+        self.assertEqual(
+            closeout["model_projection"]["allowed_operations"],
+            ["record_strategy", "checkpoint"],
         )
         historical = projection["historical_read_tool"]
         self.assertEqual(historical["name"], "rh_mission_history")
@@ -164,6 +241,34 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             a1_review["page_tool_name"], "rh_mission_a1_review_page"
         )
+        admission = projection["admission_tool"]
+        self.assertEqual(
+            set(admission),
+            {
+                "name",
+                "open_tool_name",
+                "grant_tool_name",
+                "page_tool_name",
+                "case_input_schema",
+                "grant_input_schema",
+                "request_schema",
+            },
+        )
+        self.assertEqual(admission["name"], "rh_mission_admission")
+        self.assertEqual(
+            admission["open_tool_name"], "rh_mission_admission_open"
+        )
+        self.assertEqual(
+            admission["grant_tool_name"], "rh_mission_admission_grant"
+        )
+        self.assertEqual(
+            admission["page_tool_name"], "rh_mission_admission_page"
+        )
+        self.assertEqual(
+            admission["grant_input_schema"]["properties"]["role"]["enum"],
+            ["reviewer", "admitter"],
+        )
+        self.assertEqual(len(admission["request_schema"]["oneOf"]), 4)
         root_retrieve = projection["root_tool"]["model_projection"]["usage"][
             "operation_guides"
         ][RETRIEVE]["input_schema"]

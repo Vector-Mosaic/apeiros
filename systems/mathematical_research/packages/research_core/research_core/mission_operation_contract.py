@@ -98,6 +98,11 @@ HISTORICAL_RELATIONSHIP_KINDS = (
 )
 CANDIDATE_A1_REVIEW_MODES = ("usage", "retrieve", "submit")
 CANDIDATE_A1_REVIEW_DISPOSITIONS = ("invalidated", "admission_ready")
+ADMISSION_REVIEW_MODES = ("usage", "retrieve", "submit")
+ADMISSION_DECISION_MODES = ("usage", "retrieve", "submit")
+ADMISSION_REVIEW_DISPOSITIONS = ("no_material_objection", "material_objection")
+ADMISSION_DECISION_DISPOSITIONS = ("authorize_exact_delta", "reject")
+ADMISSION_HOST_GRANT_ROLES = ("reviewer", "admitter")
 
 
 class MissionOperationContractError(ValueError):
@@ -1773,6 +1778,227 @@ def validate_candidate_a1_review_request(
     return deep_freeze(deep_thaw(value))
 
 
+def _exact_evidence_ref_schema() -> Mapping[str, Any]:
+    return _closed(
+        {
+            "id": _EVIDENCE_RECORD_ID,
+            "revision": {"type": "integer", "minimum": 1},
+            "payload_sha256": _LOWER_SHA256,
+        }
+    )
+
+
+def _admission_owner_revision_ref_schema() -> Mapping[str, Any]:
+    return _closed(
+        {
+            "kind": _enum("evidence", "context", "branch", "candidate"),
+            "identity": _TEXT,
+            "revision": {"type": "integer", "minimum": 1},
+            "payload_sha256": _LOWER_SHA256,
+        }
+    )
+
+
+def admission_case_request_schema() -> Mapping[str, Any]:
+    return deep_freeze(
+        _closed(
+            {
+                "candidate_ref": _closed(
+                    {
+                        "id": _EXISTING_CANDIDATE_RECORD_ID,
+                        "revision": {"type": "integer", "minimum": 1},
+                        "payload_sha256": _LOWER_SHA256,
+                    }
+                )
+            }
+        )
+    )
+
+
+def _validate_admission_contract_request(
+    value: Mapping[str, Any],
+    *,
+    schema: Mapping[str, Any],
+    code: str,
+    label: str,
+) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise MissionOperationContractError(code, "$", f"{label} must be one object.")
+    thawed = deep_thaw(schema)
+    violations = _schema_violations(value, thawed, thawed, "$")
+    if violations:
+        location, message = violations[0]
+        raise MissionOperationContractError(code, location, message)
+    return deep_freeze(deep_thaw(value))
+
+
+def validate_admission_case_request(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    return _validate_admission_contract_request(
+        value,
+        schema=admission_case_request_schema(),
+        code="admission_case_request_invalid",
+        label="Admission Case request",
+    )
+
+
+def _admission_grant_input_schema() -> Mapping[str, Any]:
+    return _closed(
+        {
+            "child_thread_id": _TEXT,
+            "assignment": _TEXT,
+            "context": _closed(
+                {
+                    "id": _EXISTING_CONTEXT_RECORD_ID,
+                    "revision": {"type": "integer", "minimum": 1},
+                }
+            ),
+            "case_ref": _exact_evidence_ref_schema(),
+        }
+    )
+
+
+def validate_admission_review_grant_request(
+    value: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    return _validate_admission_contract_request(
+        value,
+        schema=_admission_grant_input_schema(),
+        code="admission_review_grant_request_invalid",
+        label="Admission Review grant request",
+    )
+
+
+def validate_admission_decision_grant_request(
+    value: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    return _validate_admission_contract_request(
+        value,
+        schema=_admission_grant_input_schema(),
+        code="admission_decision_grant_request_invalid",
+        label="Admission Decision grant request",
+    )
+
+
+def admission_review_request_schema() -> Mapping[str, Any]:
+    objection = _closed(
+        {
+            "exact_objection": _TEXT,
+            "affected_scope": _TEXT,
+            "materiality_basis": _TEXT,
+        }
+    )
+    return deep_freeze(
+        {
+            "oneOf": [
+                _closed({"mode": {"const": "usage"}}),
+                _closed(
+                    {
+                        "mode": {"const": "retrieve"},
+                        "page_size": {"type": "integer", "minimum": 1, "maximum": 50},
+                        "cursor": _TEXT,
+                    },
+                    required=("mode",),
+                ),
+                _closed(
+                    {
+                        "mode": {"const": "submit"},
+                        "disposition": _enum(*ADMISSION_REVIEW_DISPOSITIONS),
+                        "review_finding": _TEXT,
+                        "objections": _array(objection),
+                        "cited_basis": _array(
+                            _admission_owner_revision_ref_schema()
+                        ),
+                        "limitations": _TEXTS,
+                        "non_inferences": _TEXTS,
+                    },
+                    required=("mode", "disposition", "review_finding"),
+                ),
+            ]
+        }
+    )
+
+
+def validate_admission_review_request(
+    value: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    return _validate_admission_contract_request(
+        value,
+        schema=admission_review_request_schema(),
+        code="admission_review_request_invalid",
+        label="Admission Review request",
+    )
+
+
+def admission_decision_request_schema() -> Mapping[str, Any]:
+    return deep_freeze(
+        {
+            "oneOf": [
+                _closed({"mode": {"const": "usage"}}),
+                _closed(
+                    {
+                        "mode": {"const": "retrieve"},
+                        "page_size": {"type": "integer", "minimum": 1, "maximum": 50},
+                        "cursor": _TEXT,
+                    },
+                    required=("mode",),
+                ),
+                _closed(
+                    {
+                        "mode": {"const": "submit"},
+                        "disposition": _enum(*ADMISSION_DECISION_DISPOSITIONS),
+                        "decision_basis": _TEXT,
+                        "limitations": _TEXTS,
+                        "non_inferences": _TEXTS,
+                    },
+                    required=("mode", "disposition", "decision_basis"),
+                ),
+            ]
+        }
+    )
+
+
+def validate_admission_decision_request(
+    value: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    return _validate_admission_contract_request(
+        value,
+        schema=admission_decision_request_schema(),
+        code="admission_decision_request_invalid",
+        label="Admission Decision request",
+    )
+
+
+def admission_host_grant_input_schema() -> Mapping[str, Any]:
+    """Project one root-only selector over the two exact Admission grant owners."""
+
+    grant = deep_thaw(_admission_grant_input_schema())
+    return deep_freeze(
+        _closed(
+            {
+                "role": _enum(*ADMISSION_HOST_GRANT_ROLES),
+                **grant["properties"],
+            }
+        )
+    )
+
+
+def admission_child_request_schema() -> Mapping[str, Any]:
+    """Project one child alias whose live grant selects reviewer or admitter."""
+
+    review = deep_thaw(admission_review_request_schema())["oneOf"]
+    decision = deep_thaw(admission_decision_request_schema())["oneOf"]
+    return deep_freeze(
+        {
+            "oneOf": [
+                review[0],
+                review[1],
+                review[2],
+                decision[2],
+            ]
+        }
+    )
+
+
 def _semantic_request_schema(
     operation: str,
     *,
@@ -2105,6 +2331,12 @@ def project_mission_host_model_projection() -> Mapping[str, Any]:
                 "name": "rh_mission",
                 "model_projection": deep_thaw(project_model_operations()),
             },
+            "closeout_root_tool": {
+                "name": "rh_mission",
+                "model_projection": deep_thaw(
+                    project_model_operations((RECORD_STRATEGY, CHECKPOINT))
+                ),
+            },
             "historical_read_tool": {
                 "name": "rh_mission_history",
                 "model_projection": deep_thaw(
@@ -2126,6 +2358,17 @@ def project_mission_host_model_projection() -> Mapping[str, Any]:
                     candidate_a1_review_grant_input_schema()
                 ),
                 "request_schema": deep_thaw(candidate_a1_review_request_schema()),
+            },
+            "admission_tool": {
+                "name": "rh_mission_admission",
+                "open_tool_name": "rh_mission_admission_open",
+                "grant_tool_name": "rh_mission_admission_grant",
+                "page_tool_name": "rh_mission_admission_page",
+                "case_input_schema": deep_thaw(admission_case_request_schema()),
+                "grant_input_schema": deep_thaw(
+                    admission_host_grant_input_schema()
+                ),
+                "request_schema": deep_thaw(admission_child_request_schema()),
             },
         }
     )
@@ -2378,6 +2621,11 @@ def validate_semantic_result(operation: str, value: Mapping[str, Any]) -> Mappin
 
 
 __all__ = [
+    "ADMISSION_DECISION_DISPOSITIONS",
+    "ADMISSION_DECISION_MODES",
+    "ADMISSION_REVIEW_DISPOSITIONS",
+    "ADMISSION_REVIEW_MODES",
+    "ADMISSION_HOST_GRANT_ROLES",
     "CANDIDATE_A1_REVIEW_DISPOSITIONS",
     "CANDIDATE_A1_REVIEW_MODES",
     "CHECKPOINT",
@@ -2419,11 +2667,21 @@ __all__ = [
     "project_operation_capabilities",
     "semantic_request_schema",
     "semantic_result_schema",
+    "admission_case_request_schema",
+    "admission_child_request_schema",
+    "admission_decision_request_schema",
+    "admission_host_grant_input_schema",
+    "admission_review_request_schema",
     "candidate_a1_review_grant_input_schema",
     "candidate_a1_review_request_schema",
     "historical_read_grant_input_schema",
     "validate_candidate_a1_review_grant_request",
     "validate_candidate_a1_review_request",
+    "validate_admission_case_request",
+    "validate_admission_decision_grant_request",
+    "validate_admission_decision_request",
+    "validate_admission_review_grant_request",
+    "validate_admission_review_request",
     "validate_historical_read_request",
     "validate_historical_read_grant_request",
     "validate_semantic_request",

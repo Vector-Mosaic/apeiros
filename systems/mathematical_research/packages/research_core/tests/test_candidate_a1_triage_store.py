@@ -453,7 +453,7 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
             subtype=CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE,
             **ordinary_fields,
         )
-        with self.assertRaisesRegex(ValueError, "dedicated independent-review route"):
+        with self.assertRaisesRegex(ValueError, "dedicated role-separated route"):
             self.store.commit_evidence_meaning_revision(
                 executive_epoch_id=self.executive_epoch_id,
                 record=reserved_subtype,
@@ -471,7 +471,7 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
             subtype="evidence_meaning",
             **ordinary_fields,
         )
-        with self.assertRaisesRegex(ValueError, "dedicated independent-review route"):
+        with self.assertRaisesRegex(ValueError, "dedicated role-separated route"):
             self.store.commit_evidence_meaning_revision(
                 executive_epoch_id=self.executive_epoch_id,
                 record=reserved_id,

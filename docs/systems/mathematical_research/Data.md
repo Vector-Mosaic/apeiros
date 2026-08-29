@@ -42,7 +42,11 @@ Its schema version is `2`. It contains project/proof status, vocabularies,
 prohibited inputs, canonical mathematical objects, obligations, theorem DAG,
 claims, scoped counterexamples and route dispositions, sources, and historical
 audit references. The tracked JSON and Git history are authoritative for what
-was accepted. Validation reads but does not rewrite it.
+was accepted. The current instance remains `incomplete` with `active_target`.
+The same schema now accepts exactly one symmetric terminal form: `proof_status`
+is `proved` or `disproved`, `active_target` is absent, and one closed
+`admitted_result` binds the exact theorem/counterexample claim, Candidate
+revision, and Admission Decision. Validation reads but does not rewrite it.
 
 ## Successor Mission Store
 
@@ -57,6 +61,11 @@ current Store schema version is `9`. It contains:
 - exact current heads, source bindings, command idempotency, and recovery
   facts; and
 - CAS metadata, closure, availability, quarantine, and Candidate A1 hold state.
+
+Complete-claim Admission reuses immutable Evidence revisions, raw submission
+capture, exact owner references, project commits, command idempotency, and the
+existing transition journal. It adds no Admission table, queue, ledger, review
+round, or second canonical state.
 
 The owner APIs derive IDs, revisions, timestamps, digests, and storage order.
 Model-authored data is readable mathematical content plus simple owner
@@ -176,7 +185,7 @@ committed atomically. The hold survives restart, checkpoint, backup/restore,
 and author claims of completeness. No old complete-route, Campaign, aggregate
 Mission, formal-result, or operator record can clear it.
 
-Any future independent admission or disclosure review must reference the exact
+Independent Admission and any later disclosure review reference the exact
 Candidate revision and supporting Evidence while leaving the preserved
 noncanonical record intact.
 
@@ -199,6 +208,42 @@ do not create either terminal disposition. Neither record is an Admission Case
 or canonical/public result. Additional related Workspace material cannot
 enlarge a later Admission Case beyond the exact Candidate and the transitive
 mathematical basis that claim actually relies upon.
+
+## Complete-claim Admission data
+
+An Admission Case is one reserved immutable Evidence revision. It binds the
+exact OPEN `admission_ready` Candidate and triage Evidence, proof/disproof
+disposition, exact claim, Candidate-author and triage-reviewer provenance, and
+only the sorted transitive owner-revision closure the Candidate actually relies
+on. The closure supports Evidence, Context, Branch, and Candidate revisions;
+unrelated heads, captures, formal output, or Workspace neighbors never enter by
+association.
+
+The independent Admission Review and Admission Decision are separate reserved
+immutable Evidence revisions. Each carries exact Case/Candidate references,
+direct-child role and Context/grant provenance, its captured submission,
+disposition, findings or decision basis, limitations, and non-inferences. A
+Review may be `material_objection` or `no_material_objection`; a Decision may be
+`reject` or `authorize_exact_delta`. The admitter is disjoint from the root,
+Candidate author, A1 triage reviewer, and Admission reviewer. These three
+Evidence records remain proof-neutral and create no canonical, A1, Strategy,
+Mission, or public effect.
+
+The canonical admitted result is not another Admission record. It is the closed
+project-level `admitted_result` inside tracked `research_state.json`, with
+`target`, symmetric `proved` or `disproved` disposition, exact theorem or
+counterexample claim, exact Candidate reference, and exact Admission Decision
+reference. The canonical writer changes only that project terminal form.
+
+After the canonical delta is committed into an exact selected release, the
+inactive Workspace rebind records one idempotent transition-journal command and
+updates the canonical authority binding without changing mathematical owner
+heads or admitting a successor. Recovery v4 projects the exact admitted result.
+The matching exact A1 becomes terminally resolved by that canonical binding,
+while its Candidate, triage, Case, Review, Decision, and prior OPEN history
+remain exact-readable. A subsequent closeout-only epoch records ordinary
+Strategy/checkpoint owners; those downstream records do not alter the admitted
+result.
 
 ## Formal Session and Attempt data
 

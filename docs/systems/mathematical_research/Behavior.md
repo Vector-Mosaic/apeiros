@@ -16,7 +16,7 @@
 
 ## Current application surfaces
 
-The current system has four different jobs and keeps them separate:
+The current source has five different jobs and keeps them separate:
 
 1. `validate_mathematical_research.py` validates tracked canonical RH state.
 2. `rh_mission.py` is the sole Mathematical Research facade for one
@@ -25,9 +25,14 @@ The current system has four different jobs and keeps them separate:
    fixed repository inputs.
 4. The remote RH interpreters classify retained finite-computation evidence;
    they do not run a Mission, execute provider work, or change mathematics.
+5. `rh_admission.py` is the exclusive mechanical canonical-result writer and
+   inactive retained-Workspace rebind owner for one exact persisted
+   authorizing Admission Decision.
 
-None of these surfaces establishes RH, admits a proof, changes canonical
-mathematics merely because a check is green, or authorizes public disclosure.
+Only the fifth surface can change canonical mathematics, and only by applying
+the exact closed delta authorized by a qualifying persisted Decision. It cannot
+decide mathematics, commit or push Git, start a Mission, react in Strategy, or
+authorize public disclosure. No green check or other surface establishes RH.
 
 ## Canonical-state validation
 
@@ -220,6 +225,58 @@ Related Workspace material does not expand this review basis. The exact
 submission is captured once as Raw Capture source material and deterministically
 becomes the reserved triage Evidence; optional `cited_basis` entries may name
 only Evidence already inside that frozen closure.
+
+[Private operational or separate-project material omitted.]
+
+## Complete-claim Admission and terminal result
+
+An OPEN A1 with exact `admission_ready` triage may be frozen into one Admission
+Case. Opening the Case does not resolve A1. The Case contains the exact
+Candidate identity, revision, and digest plus only the transitive mathematical
+owner revisions the Candidate actually relies on. Current heads, related
+Evidence, unresolved captures, formal artifacts, and other Workspace material
+do not join the Case unless the Candidate's exact relied basis names them.
+
+The root uses `rh_mission_admission_open` to freeze that Case and
+`rh_mission_admission_grant` to bind one exact already-created direct child in
+role `reviewer` or `admitter`. The granted child receives only
+`rh_mission_admission` with modes `usage`, `retrieve`, and `submit`, plus
+caller-bound `rh_mission_admission_page` continuation for a large result.
+These aliases are separate Host tools; ordinary `rh_mission` remains exactly
+nine semantic operations.
+
+The root assigns two different registered direct children: one independent
+Admission reviewer and one admitter. The Candidate author, A1 triage reviewer,
+Admission reviewer, admitter, and root remain role-disjoint where the exact Case
+requires it. Each specialist receives closed `usage`, paged `retrieve`, and one
+captured `submit` capability over the Case; neither receives the nine-operation
+root Mission console. Review records either `material_objection` with concrete
+objections or `no_material_objection`. The admitter records either `reject` or
+`authorize_exact_delta`, and authorization is unavailable unless the relied
+review has no material objection. Case, review, and Decision are immutable
+reserved Evidence meanings in the existing Store/CAS path. They have
+`canonical_effect=none`, do not resolve A1, and create no Strategy, Mission, or
+public effect.
+
+The canonical transition is a later external effect. In one clean repository
+worktree, `rh_admission.py write-canonical-result` consumes one exact ignored
+inactive-controller `fetch` readback. It reconstructs and verifies the persisted
+Case, Review, Decision, triage, frozen Candidate, Mission, selected source
+commit, and exact canonical prestate. It then atomically replaces only the RH project's
+`incomplete`/`active_target` pair with a symmetric `proved` or `disproved`
+`admitted_result` bound to that Candidate and Decision. The controller commits
+and pushes that single canonical delta through ordinary Git ownership.
+
+Once the exact resulting release is installed and the retained Mission is
+fully inactive at its latest durable checkpoint, the Workstation controller's
+`rebind-admitted-result` operation verifies release, binding, Decision,
+predecessor checkpoint, absence of a successor, and source/target canonical
+authority before invoking the Store-owned idempotent rebind. Rebind admits no
+successor and has no provider effect. A later explicit `start` gives the same
+Mission exactly one closeout-only successor. That epoch records the final
+Strategy closeout warranted by the already-canonical result and checkpoints;
+the Host then stops without another successor. Closeout is downstream of
+canonical truth and never evidence for it. Public disclosure remains closed.
 
 [Private operational or separate-project material omitted.]
 

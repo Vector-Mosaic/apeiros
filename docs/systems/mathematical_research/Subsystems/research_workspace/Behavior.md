@@ -8,7 +8,7 @@ The Research Workspace is one noncanonical Mission Store plus Evidence CAS. It
 preserves useful mathematical work, exposes current owner heads to one
 coordinating executive, supports optional formal execution, and recovers exact
 durable facts. It is not a second theorem ledger, Campaign coordinator,
-approval system, provider owner, admission writer, or public surface.
+approval system, provider owner, canonical-result writer, or public surface.
 
 ## Writer and state behavior
 
@@ -86,6 +86,12 @@ Evidence, objections, limitations, nonclaims, status, and genealogy. A
 purported complete RH proof/disproof is atomically protected by Candidate A1.
 No Mission, Host, test, or formal result can clear that protection.
 
+One role-disjoint direct-child triage review may later preserve either a
+concrete mathematical defect sufficient to invalidate that exact A1 revision,
+or `admission_ready` while leaving it OPEN. The triage result is proof-neutral
+and cannot change Strategy, canonical truth, Mission lifecycle, or public
+state.
+
 Branch revisions preserve exact strategy failures and successes: affected
 scope, non-exclusions, surviving results, constraints, composition hooks,
 relations, attention, and revival conditions. Identity-changing work uses an
@@ -132,6 +138,25 @@ state. It may reissue exact current authority but cannot fabricate a
 checkpoint, interpretation, terminal Attempt, admission decision, or
 mathematical result.
 
+## Complete-claim Admission behavior
+
+The separate Admission plane may freeze only one exact OPEN
+`admission_ready` A1. Its Case contains the exact Candidate revision and only
+the transitive mathematical owner revisions that Candidate actually relies on.
+The root freezes it with `rh_mission_admission_open`, binds one existing direct
+child and role through `rh_mission_admission_grant`, and gives that child only
+`rh_mission_admission` (`usage`, `retrieve`, `submit`) plus caller-bound
+`rh_mission_admission_page` continuation.
+One author- and triage-disjoint direct child independently reviews the frozen
+Case; a different direct child makes the Admission Decision. Closed
+role-scoped retrieval and one captured submission per role persist immutable
+reserved Evidence using the existing Store/CAS path. The Review is
+`material_objection` or `no_material_objection`; the Decision is `reject` or
+`authorize_exact_delta`. There is no reviewer count, quorum, score, confidence
+threshold, mandatory round, or all-Workspace readiness condition.
+
+[Private operational or separate-project material omitted.]
+
 ## Inactive upgrade behavior
 
 The `.6` conversion reads an inactive predecessor and constructs the complete
@@ -145,11 +170,13 @@ Mission start remain separate explicit operations.
 
 ## Safety and proof boundary
 
-The workspace has no canonical-state, admission, publication, infrastructure,
-or provider-lifecycle authority. Public research egress and hosted search are
-available only through Workstation Control's secretless boundary; protected
-destinations, credentials, repository writes, and inbound access remain
-denied.
+The workspace has no canonical-result-write, Admission-decision, publication,
+infrastructure, or provider-lifecycle authority. It may only preserve the exact
+proof-neutral Admission records authored through role-scoped specialists and
+perform the mechanically verified inactive authority rebind. Public research
+egress and hosted search are available only through Workstation Control's
+secretless boundary; protected destinations, credentials, repository writes,
+and inbound access remain denied.
 
 Candidate A1 preserves potential proof/disproof material for later independent
 review. A passing workspace test proves only the named software property. It

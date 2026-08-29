@@ -505,6 +505,173 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     },
   })
 
+  const admissionCaseRequest = {
+    candidate_ref: {
+      id: 'candidate:complete-rh',
+      revision: 2,
+      payload_sha256: 'a'.repeat(64),
+    },
+  }
+  capturedRequest = undefined
+  await bridge.openCompleteClaimAdmissionCase(admissionCaseRequest, {
+    rootThreadId: 'thread.root',
+    executiveEpochId: 'epoch.root',
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'open_complete_claim_admission_case',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      request: admissionCaseRequest,
+      binding: {
+        rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
+      },
+    },
+  })
+
+  const admissionGrantRequest = {
+    child_thread_id: 'thread.admission-reviewer',
+    assignment: 'Independently reconstruct the exact frozen Admission Case.',
+    context: { id: 'context:admission', revision: 1 },
+    case_ref: {
+      id: 'evidence:admission-case',
+      revision: 1,
+      payload_sha256: 'b'.repeat(64),
+    },
+  }
+  capturedRequest = undefined
+  await bridge.issueAdmissionReviewGrant(admissionGrantRequest, {
+    rootThreadId: 'thread.root',
+    executiveEpochId: 'epoch.root',
+    childThreadId: 'thread.admission-reviewer',
+    parentThreadId: 'thread.root',
+    depth: 1,
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'issue_admission_review_grant',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      request: admissionGrantRequest,
+      binding: {
+        rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
+        childThreadId: 'thread.admission-reviewer',
+        parentThreadId: 'thread.root',
+        depth: 1,
+      },
+    },
+  })
+
+  const admissionDecisionGrantRequest = {
+    ...admissionGrantRequest,
+    child_thread_id: 'thread.admission-admitter',
+    assignment: 'Make the role-disjoint exact Admission decision.',
+  }
+  capturedRequest = undefined
+  await bridge.issueAdmissionDecisionGrant(admissionDecisionGrantRequest, {
+    rootThreadId: 'thread.root',
+    executiveEpochId: 'epoch.root',
+    childThreadId: 'thread.admission-admitter',
+    parentThreadId: 'thread.root',
+    depth: 1,
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'issue_admission_decision_grant',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      request: admissionDecisionGrantRequest,
+      binding: {
+        rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
+        childThreadId: 'thread.admission-admitter',
+        parentThreadId: 'thread.root',
+        depth: 1,
+      },
+    },
+  })
+
+  const admissionGrant = {
+    grant_id: 'grant.admission.1',
+    assignment_id: 'assignment.admission.1',
+  }
+  const admissionReviewRequest = { mode: 'retrieve' }
+  capturedRequest = undefined
+  await bridge.executeAdmissionReview(admissionReviewRequest, admissionGrant, {
+    rootThreadId: 'thread.root',
+    executiveEpochId: 'epoch.root',
+    callerThreadId: 'thread.admission-reviewer',
+    parentThreadId: 'thread.root',
+    depth: 1,
+    turnId: 'turn.admission-reviewer.1',
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'execute_admission_review',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      request: admissionReviewRequest,
+      grant: admissionGrant,
+      binding: {
+        rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
+        callerThreadId: 'thread.admission-reviewer',
+        parentThreadId: 'thread.root',
+        depth: 1,
+        turnId: 'turn.admission-reviewer.1',
+      },
+    },
+  })
+
+  const admissionDecisionRequest = {
+    mode: 'submit',
+    disposition: 'authorize_exact_delta',
+    decision_basis: 'The exact frozen claim and review qualify.',
+  }
+  capturedRequest = undefined
+  await bridge.executeAdmissionDecision(admissionDecisionRequest, admissionGrant, {
+    rootThreadId: 'thread.root',
+    executiveEpochId: 'epoch.root',
+    callerThreadId: 'thread.admission-admitter',
+    parentThreadId: 'thread.root',
+    depth: 1,
+    turnId: 'turn.admission-admitter.1',
+  })
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'execute_admission_decision',
+    binding: {
+      project_id: 'project.rh',
+      mission_id: 'mission.rh',
+    },
+    payload: {
+      request: admissionDecisionRequest,
+      grant: admissionGrant,
+      binding: {
+        rootThreadId: 'thread.root',
+        executiveEpochId: 'epoch.root',
+        callerThreadId: 'thread.admission-admitter',
+        parentThreadId: 'thread.root',
+        depth: 1,
+        turnId: 'turn.admission-admitter.1',
+      },
+    },
+  })
+
   capturedRequest = undefined
   await bridge.executeFormalAttempt(
     {

@@ -130,6 +130,30 @@ owns the current compatibility projection and its qualified read-only scope.
 **Intentionally deferred.** A live multi-program schema, program-admission
 workflow, and physical program store are not established by this entry.
 
+### Recognition
+
+**Purpose.** Preserve liveness at the point where separate mathematical changes
+and already-held results may collectively settle the target even though no
+single returned item says so.
+
+**Definition and scope.** Before intentionally handing off an epoch containing
+consequential target-facing mathematical changes, the coordinating executive
+considers the strongest combined reach of those changes together with exact
+current or historical mathematics they make applicable. If that composition
+purports to prove or disprove RH, the executive records the ordinary structured
+Candidate and A1 immediately.
+
+**Truth and non-claim boundary.** Recognition is reasoning, not mathematical
+truth, proof review, or Admission. It has no record, field, owner, validator,
+coverage assertion, completion flag, checkpoint precondition, or required
+ceremony. An epoch without consequential target-facing change has nothing to
+record. Failure to notice a composition is a reasoning failure to correct, not
+a reason to turn Recognition into a software gate.
+
+**Applying owners.** [Architecture](Architecture.md) owns its place in the
+success path. [Behavior](Behavior.md) and [Research
+Protocol](Operations/Research_Protocol.md) own the executive practice.
+
 ### Admission
 
 **Purpose.** Provide the sole membrane through which reviewed research may
@@ -162,27 +186,30 @@ potential-proof hold. Persisting a Case, review, or decision alone has no
 canonical, mathematical, Mission, A1-resolution, or public effect. A formal Session,
 Attempt, result envelope, Context manifest, output Evidence, or output closure
 appears only when the underlying mathematics or custody actually requires it;
-none is mandatory Admission ancestry. The current successor exposes no active
-Admission writer or atomic canonical writer. Any such writer must remain
-independently authorized and atomic; Mission, Strategy, Candidate, review, and
-checkpoint cannot substitute for it.
+none is mandatory Admission ancestry. Repository source implements the
+separate role-scoped Admission plane and exclusive atomic canonical writer.
+That writer remains a mechanical consumer of one exact persisted authorizing
+Decision; Mission, Strategy, Candidate, review, checkpoint, and operator
+confidence cannot substitute for that Decision or decide mathematical truth.
 
 **Applying owners.** [Architecture](Architecture.md) owns the enduring ordering,
 independence, correction, and failure model. [Research Protocol](Operations/Research_Protocol.md)
 owns research handling and potential-proof protection. [Contracts](Contracts.md)
-owns the exact case/review/decision and effect boundary. The
-[Research Workspace blueprint](Subsystems/research_workspace/Architecture.md)
-owns the current implementation direction without claiming that its persistence
-or canonical writer is already implemented.
+owns the exact case/review/decision and effect boundary. The [Research
+Workspace blueprint](Subsystems/research_workspace/Architecture.md) owns the
+noncanonical storage and recovery boundaries; [Behavior](Behavior.md) and
+[Status](Status.md) own current source and deployment truth.
 
-**Intentionally deferred.** The active Admission-case/review/decision
-persistence owner, role-scoped Admission interface, and atomic canonical writer
-are not yet current implementation. The separate source-side Candidate A1
-triage reviewer described below is not Admission. Retained schema-9 Admission
-tables and their legacy JSON
-schemas are historical provenance, not storage or contract authority for that
-route. Canonical `research_state.json` remains tracked read-only authority until
-the accepted atomic transition route is implemented and qualified. Public
+**Current implementation boundary.** Admission Case, review, and Decision are
+immutable reserved Evidence meanings in the existing Store/Evidence/CAS owner,
+not writes to the retained legacy Admission tables. Exact direct-child reviewer
+and admitter grants provide closed retrieval and one captured submission each.
+The controller-owned canonical writer can apply only the exact symmetric
+`proved` or `disproved` project delta authorized by a persisted Decision, after
+which an inactive retained Workspace can be rebound to the exact selected
+canonical release and one same-Mission closeout successor can react. The
+source-side Candidate A1 triage reviewer described below remains distinct from
+Admission. Source availability is not deployment authorization. Public
 disclosure remains separately owner-authorized.
 
 ### Evidence Item
@@ -516,9 +543,7 @@ Qualification](Reference_Model_Qualification.md) preserves only historical
 synthetic assurance. [Security](Security.md) owns sensitive potential-proof
 handling.
 
-**Intentionally deferred.** No automatic completeness classifier, autonomous
-Admission runtime, canonical writer, or public-release workflow is established
-by this entry. The Candidate A1 triage source route is not yet deployed.
+[Private operational or separate-project material omitted.]
 
 ### Context
 

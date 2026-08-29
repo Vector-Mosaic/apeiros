@@ -36,6 +36,7 @@ const REQUIRED_OPERATIONS = [
   'checkpoint',
 ] as const
 const HISTORICAL_READ_OPERATIONS = ['orient', 'retrieve'] as const
+const CLOSEOUT_OPERATIONS = ['record_strategy', 'checkpoint'] as const
 const HISTORICAL_ASSIGNMENT_MODES = [
   'historical_opportunity_scout',
   'lifecycle_historian',
@@ -56,6 +57,9 @@ const HISTORICAL_RAW_BODY_POLICIES = [
 ] as const
 const CANDIDATE_A1_REVIEW_MODES = ['usage', 'retrieve', 'submit'] as const
 const CANDIDATE_A1_REVIEW_DISPOSITIONS = ['invalidated', 'admission_ready'] as const
+const ADMISSION_GRANT_ROLES = ['reviewer', 'admitter'] as const
+const ADMISSION_REVIEW_DISPOSITIONS = ['no_material_objection', 'material_objection'] as const
+const ADMISSION_DECISION_DISPOSITIONS = ['authorize_exact_delta', 'reject'] as const
 const RELEASE_SHA = /^[0-9a-f]{40}$/
 const MISSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
 const DEFAULT_WORKSPACE_ROOT = '/example/research-state/rh-mission/projects'
@@ -97,10 +101,14 @@ export interface MissionHostConfig {
   missionScriptPath: string
   missionModelProjectionPath: string
   missionModelProjection: MissionModelProjection
+  closeoutMissionModelProjection: MissionModelProjection
   historicalReadModelProjection: MissionModelProjection
   historicalReadGrantInputSchema: Record<string, unknown>
   candidateA1ReviewGrantInputSchema: Record<string, unknown>
   candidateA1ReviewRequestSchema: Record<string, unknown>
+  admissionCaseInputSchema: Record<string, unknown>
+  admissionGrantInputSchema: Record<string, unknown>
+  admissionRequestSchema: Record<string, unknown>
   projectId: string
   missionId: string
   pollIntervalMs: number
@@ -627,12 +635,171 @@ function validateCandidateA1ReviewRequestSchema(value: unknown): Record<string, 
   return value
 }
 
+function requireContextSelectorSchema(value: unknown, label: string): void {
+  const properties = requireClosedObjectSchema(
+    value,
+    ['id', 'revision'],
+    ['id', 'revision'],
+    label,
+  )
+  const id = properties.id
+  const revision = properties.revision
+  if (
+    !isRecord(id) ||
+    id.type !== 'string' ||
+    typeof id.pattern !== 'string' ||
+    !id.pattern.startsWith('^(?:context):') ||
+    !isRecord(revision) ||
+    revision.type !== 'integer' ||
+    revision.minimum !== 1
+  ) {
+    throw new Error(`${label} differs from the pinned owner contract`)
+  }
+}
+
+function validateAdmissionCaseInputSchema(value: unknown): Record<string, unknown> {
+  const properties = requireClosedObjectSchema(
+    value,
+    ['candidate_ref'],
+    ['candidate_ref'],
+    'RH Mission Admission Case input schema',
+  )
+  requireRecordReferenceSchema(
+    properties.candidate_ref,
+    'candidate',
+    'RH Mission Admission Case Candidate reference schema',
+  )
+  return value as Record<string, unknown>
+}
+
+function validateAdmissionGrantInputSchema(value: unknown): Record<string, unknown> {
+  const properties = requireClosedObjectSchema(
+    value,
+    ['assignment', 'case_ref', 'child_thread_id', 'context', 'role'],
+    ['role', 'child_thread_id', 'assignment', 'context', 'case_ref'],
+    'RH Mission Admission grant input schema',
+  )
+  requireEnumSchema(properties.role, ADMISSION_GRANT_ROLES, 'RH Mission Admission grant role schema')
+  requireTextSchema(properties.child_thread_id, 'RH Mission Admission child_thread_id schema')
+  requireTextSchema(properties.assignment, 'RH Mission Admission assignment schema')
+  requireContextSelectorSchema(properties.context, 'RH Mission Admission Context schema')
+  requireRecordReferenceSchema(
+    properties.case_ref,
+    'evidence',
+    'RH Mission Admission Case reference schema',
+  )
+  return value as Record<string, unknown>
+}
+
+function requireTextArraySchema(value: unknown, label: string): void {
+  const item = requireOwnerArraySchema(value, 0, label)
+  requireTextSchema(item, `${label} item`)
+}
+
+function validateAdmissionRequestSchema(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new Error('RH Mission Admission request schema must be an object')
+  }
+  requireExactKeys(value, ['oneOf'], 'RH Mission Admission request schema')
+  const branches = value.oneOf
+  if (!Array.isArray(branches) || branches.length !== 4) {
+    throw new Error('RH Mission Admission request schema differs from the pinned owner contract')
+  }
+  const usageProperties = requireClosedObjectSchema(
+    branches[0], ['mode'], ['mode'], 'RH Mission Admission usage request',
+  )
+  if (!isRecord(usageProperties.mode) || usageProperties.mode.const !== 'usage') {
+    throw new Error('RH Mission Admission usage request differs from the pinned owner contract')
+  }
+  const retrieveProperties = requireClosedObjectSchema(
+    branches[1],
+    ['cursor', 'mode', 'page_size'],
+    ['mode'],
+    'RH Mission Admission retrieve request',
+  )
+  if (
+    !isRecord(retrieveProperties.mode) ||
+    retrieveProperties.mode.const !== 'retrieve' ||
+    !isRecord(retrieveProperties.page_size) ||
+    retrieveProperties.page_size.type !== 'integer' ||
+    retrieveProperties.page_size.minimum !== 1 ||
+    retrieveProperties.page_size.maximum !== 50
+  ) {
+    throw new Error('RH Mission Admission retrieve request differs from the pinned owner contract')
+  }
+  requireTextSchema(retrieveProperties.cursor, 'RH Mission Admission cursor schema')
+
+  const reviewProperties = requireClosedObjectSchema(
+    branches[2],
+    ['cited_basis', 'disposition', 'limitations', 'mode', 'non_inferences', 'objections', 'review_finding'],
+    ['mode', 'disposition', 'review_finding'],
+    'RH Mission Admission Review submit request',
+  )
+  if (!isRecord(reviewProperties.mode) || reviewProperties.mode.const !== 'submit') {
+    throw new Error('RH Mission Admission Review submit request differs from the pinned owner contract')
+  }
+  requireEnumSchema(
+    reviewProperties.disposition,
+    ADMISSION_REVIEW_DISPOSITIONS,
+    'RH Mission Admission Review disposition schema',
+  )
+  requireTextSchema(reviewProperties.review_finding, 'RH Mission Admission Review finding schema')
+  const objectionProperties = requireClosedObjectSchema(
+    requireOwnerArraySchema(reviewProperties.objections, 0, 'RH Mission Admission objections schema'),
+    ['affected_scope', 'exact_objection', 'materiality_basis'],
+    ['exact_objection', 'affected_scope', 'materiality_basis'],
+    'RH Mission Admission objection schema',
+  )
+  for (const key of ['affected_scope', 'exact_objection', 'materiality_basis'] as const) {
+    requireTextSchema(objectionProperties[key], `RH Mission Admission objection ${key} schema`)
+  }
+  const citedBasis = requireClosedObjectSchema(
+    requireOwnerArraySchema(reviewProperties.cited_basis, 0, 'RH Mission Admission cited basis schema'),
+    ['identity', 'kind', 'payload_sha256', 'revision'],
+    ['kind', 'identity', 'revision', 'payload_sha256'],
+    'RH Mission Admission cited basis reference schema',
+  )
+  requireEnumSchema(citedBasis.kind, ['evidence', 'context', 'branch', 'candidate'], 'RH Mission Admission cited basis kind schema')
+  requireTextSchema(citedBasis.identity, 'RH Mission Admission cited basis identity schema')
+  if (
+    !isRecord(citedBasis.revision) || citedBasis.revision.type !== 'integer' || citedBasis.revision.minimum !== 1 ||
+    !isRecord(citedBasis.payload_sha256) || citedBasis.payload_sha256.pattern !== '^[0-9a-f]{64}(?![\\s\\S])'
+  ) {
+    throw new Error('RH Mission Admission cited basis reference schema differs from the pinned owner contract')
+  }
+  requireTextArraySchema(reviewProperties.limitations, 'RH Mission Admission Review limitations schema')
+  requireTextArraySchema(reviewProperties.non_inferences, 'RH Mission Admission Review non-inferences schema')
+
+  const decisionProperties = requireClosedObjectSchema(
+    branches[3],
+    ['decision_basis', 'disposition', 'limitations', 'mode', 'non_inferences'],
+    ['mode', 'disposition', 'decision_basis'],
+    'RH Mission Admission Decision submit request',
+  )
+  if (!isRecord(decisionProperties.mode) || decisionProperties.mode.const !== 'submit') {
+    throw new Error('RH Mission Admission Decision submit request differs from the pinned owner contract')
+  }
+  requireEnumSchema(
+    decisionProperties.disposition,
+    ADMISSION_DECISION_DISPOSITIONS,
+    'RH Mission Admission Decision disposition schema',
+  )
+  requireTextSchema(decisionProperties.decision_basis, 'RH Mission Admission Decision basis schema')
+  requireTextArraySchema(decisionProperties.limitations, 'RH Mission Admission Decision limitations schema')
+  requireTextArraySchema(decisionProperties.non_inferences, 'RH Mission Admission Decision non-inferences schema')
+  return value
+}
+
 function loadMissionModelProjection(projectionPath: string): Readonly<{
   root: MissionModelProjection
+  closeoutRoot: MissionModelProjection
   historicalRead: MissionModelProjection
   historicalReadGrantInputSchema: Record<string, unknown>
   candidateA1ReviewGrantInputSchema: Record<string, unknown>
   candidateA1ReviewRequestSchema: Record<string, unknown>
+  admissionCaseInputSchema: Record<string, unknown>
+  admissionGrantInputSchema: Record<string, unknown>
+  admissionRequestSchema: Record<string, unknown>
 }> {
   requireRootOwnedImmutablePath(projectionPath, 'file', 'RH Mission model projection')
   const value = readJsonFile(projectionPath, 'RH Mission model projection')
@@ -641,21 +808,37 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
   }
   requireExactKeys(
     value,
-    ['candidate_a1_review_tool', 'historical_read_tool', 'root_tool', 'schema_version'],
+    [
+      'admission_tool',
+      'candidate_a1_review_tool',
+      'closeout_root_tool',
+      'historical_read_tool',
+      'root_tool',
+      'schema_version',
+    ],
     'RH Mission Host model projection',
   )
   const rootTool = value.root_tool
+  const closeoutRootTool = value.closeout_root_tool
   const historicalReadTool = value.historical_read_tool
   const candidateA1ReviewTool = value.candidate_a1_review_tool
+  const admissionTool = value.admission_tool
   if (
     value.schema_version !== HOST_MODEL_PROJECTION_SCHEMA_VERSION ||
     !isRecord(rootTool) ||
+    !isRecord(closeoutRootTool) ||
     !isRecord(historicalReadTool) ||
-    !isRecord(candidateA1ReviewTool)
+    !isRecord(candidateA1ReviewTool) ||
+    !isRecord(admissionTool)
   ) {
     throw new Error('RH Mission Host model projection differs from the pinned owner contract')
   }
   requireExactKeys(rootTool, ['model_projection', 'name'], 'RH Mission root-tool projection')
+  requireExactKeys(
+    closeoutRootTool,
+    ['model_projection', 'name'],
+    'RH Mission closeout-root-tool projection',
+  )
   requireExactKeys(
     historicalReadTool,
     ['grant_input_schema', 'model_projection', 'name'],
@@ -666,12 +849,30 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
     ['grant_input_schema', 'grant_tool_name', 'name', 'page_tool_name', 'request_schema'],
     'RH Mission Candidate A1 review-tool projection',
   )
+  requireExactKeys(
+    admissionTool,
+    [
+      'case_input_schema',
+      'grant_input_schema',
+      'grant_tool_name',
+      'name',
+      'open_tool_name',
+      'page_tool_name',
+      'request_schema',
+    ],
+    'RH Mission Admission-tool projection',
+  )
   if (
     rootTool.name !== 'rh_mission' ||
+    closeoutRootTool.name !== 'rh_mission' ||
     historicalReadTool.name !== 'rh_mission_history' ||
     candidateA1ReviewTool.name !== 'rh_mission_a1_review' ||
     candidateA1ReviewTool.grant_tool_name !== 'rh_mission_a1_review_grant' ||
-    candidateA1ReviewTool.page_tool_name !== 'rh_mission_a1_review_page'
+    candidateA1ReviewTool.page_tool_name !== 'rh_mission_a1_review_page' ||
+    admissionTool.name !== 'rh_mission_admission' ||
+    admissionTool.open_tool_name !== 'rh_mission_admission_open' ||
+    admissionTool.grant_tool_name !== 'rh_mission_admission_grant' ||
+    admissionTool.page_tool_name !== 'rh_mission_admission_page'
   ) {
     throw new Error('RH Mission Host tool names differ from the pinned owner contract')
   }
@@ -681,6 +882,12 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
       REQUIRED_OPERATIONS,
       'rh_mission',
       'RH Mission root model projection',
+    ),
+    closeoutRoot: parseMissionModelProjection(
+      closeoutRootTool.model_projection,
+      CLOSEOUT_OPERATIONS,
+      'rh_mission',
+      'RH Mission closeout root model projection',
     ),
     historicalRead: parseMissionModelProjection(
       historicalReadTool.model_projection,
@@ -696,6 +903,15 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
     ),
     candidateA1ReviewRequestSchema: validateCandidateA1ReviewRequestSchema(
       candidateA1ReviewTool.request_schema,
+    ),
+    admissionCaseInputSchema: validateAdmissionCaseInputSchema(
+      admissionTool.case_input_schema,
+    ),
+    admissionGrantInputSchema: validateAdmissionGrantInputSchema(
+      admissionTool.grant_input_schema,
+    ),
+    admissionRequestSchema: validateAdmissionRequestSchema(
+      admissionTool.request_schema,
     ),
   }
 }
@@ -814,10 +1030,14 @@ export function readMissionHostConfig(
     missionScriptPath,
     missionModelProjectionPath,
     missionModelProjection: modelProjections.root,
+    closeoutMissionModelProjection: modelProjections.closeoutRoot,
     historicalReadModelProjection: modelProjections.historicalRead,
     historicalReadGrantInputSchema: modelProjections.historicalReadGrantInputSchema,
     candidateA1ReviewGrantInputSchema: modelProjections.candidateA1ReviewGrantInputSchema,
     candidateA1ReviewRequestSchema: modelProjections.candidateA1ReviewRequestSchema,
+    admissionCaseInputSchema: modelProjections.admissionCaseInputSchema,
+    admissionGrantInputSchema: modelProjections.admissionGrantInputSchema,
+    admissionRequestSchema: modelProjections.admissionRequestSchema,
     projectId: RH_PROJECT_ID,
     missionId,
     pollIntervalMs: RH_MISSION_POLL_INTERVAL_MS,

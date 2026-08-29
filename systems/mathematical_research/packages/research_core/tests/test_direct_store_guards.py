@@ -16,6 +16,7 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(candidate))
 
 from research_core.candidate_revision import prepare_candidate_revision  # noqa: E402
+from research_core.candidate_a1_triage import CandidateA1Ref  # noqa: E402
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
@@ -295,6 +296,17 @@ class DirectStoreGuardTests(unittest.TestCase):
             candidate_id="candidate.formal-route",
         )
         self.assertEqual(persisted["payload"]["provenance"], formal["provenance"])
+        self.assertEqual(
+            self.store.read_candidate_author_root_thread(
+                CandidateA1Ref(
+                    "mission.1",
+                    "candidate.formal-route",
+                    1,
+                    persisted["payload_digest"],
+                )
+            ),
+            "goal-thread:store-guards",
+        )
 
 
 if __name__ == "__main__":

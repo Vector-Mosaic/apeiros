@@ -405,7 +405,8 @@ A1 while preserving immutable history. `admission_ready` leaves the A1 OPEN
 for the separate Admission authority. Neither disposition changes Strategy,
 canonical mathematics, Mission lifecycle, or public state.
 
-Before any canonical admission could be considered, require:
+For the exact mathematical dependencies actually relied on by an Admission
+Case, require:
 
 - exact statement, hypotheses, domain, normalization, and dependency graph;
 - source and citation verification;
@@ -416,6 +417,19 @@ Before any canonical admission could be considered, require:
 - a role-separated admission decision; and
 - one exact atomic canonical delta.
 
+Open a Case only for one exact OPEN `admission_ready` Candidate. Give the Case
+and its relied closure to one independent direct-child reviewer. A Review with
+a material objection cannot authorize; a Review with no material objection is
+then considered by a different direct-child admitter. `reject` preserves the
+records and changes no canonical truth. `authorize_exact_delta` permits only the
+exact symmetric project result bound to that Candidate and Decision; it does
+not itself mutate the canonical file.
+
+The exclusive controller applies that delta only while the retained Mission is
+inactive at its latest durable checkpoint. After the exact committed result is
+rebound, one same-Mission successor records the warranted final Strategy
+closeout. Admission creates the canonical result; the canonical result warrants
+closeout. Never use closeout as evidence for Admission or proof validity.
 Canonical admission does not itself authorize public disclosure. Disclosure is
 a separate owner decision.
 

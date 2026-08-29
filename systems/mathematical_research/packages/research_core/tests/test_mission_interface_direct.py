@@ -4,10 +4,12 @@ import base64
 import hashlib
 import json
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -33,11 +35,18 @@ from research_attempt_adapter import (  # noqa: E402
     ResearchAttemptAdapter,
     sha256_file,
 )
-from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.canonical_admission import (  # noqa: E402
+    prepare_admitted_research_state,
+)
+from research_core.canonical_snapshot import (  # noqa: E402
+    CANONICAL_STATE_REPO_PATH,
+    load_canonical_snapshot,
+)
 from research_core.candidate_revision import (  # noqa: E402
     _prepare_candidate_revision_v2_legacy_document,
     prepare_candidate_revision,
 )
+from research_core.complete_claim_admission import AdmissionEvidenceRef  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.formal_session import (  # noqa: E402
     _current_formal_request,
@@ -1555,6 +1564,18 @@ class DirectMissionInterfaceTests(unittest.TestCase):
     def test_candidate_a1_review_grant_is_transitive_bounded_and_replayable(
         self,
     ) -> None:
+        project_id = str(self.canonical.state["project"]["id"])
+        self.genesis_seed = _direct_genesis_fixture(project_id=project_id)
+        self.interface = MissionInterface.initialize_from_owner(
+            Path(self.temporary.name) / "admission-mission",
+            project_id=project_id,
+            mission_id="mission.1",
+            canonical_snapshot=self.canonical,
+            genesis_seed=self.genesis_seed,
+            owner_command_id="direct-mission-interface.admission-bootstrap",
+        )
+        self.store = self.interface._store
+        self.cas = EvidenceCAS(self.store.paths)
         epoch_id = self._authorize()
         self._bind(epoch_id)
         basis_context = self._execute(
@@ -1615,6 +1636,26 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         for response in (premise, auxiliary, unrelated):
             self.assertEqual(response["status"], "completed", response)
+        relied_branch = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.a1-relied-basis",
+                "question": "Which exact premise does this route actually rely on?",
+                "leverage_fingerprint": "a1-relied-basis",
+                "target_hook": "Retain only the explicit owner-ref premise.",
+                "retained_residue": [
+                    {
+                        "residue": "An unrelated historical residue stays non-authoritative.",
+                        "owner_refs": [
+                            {"id": "candidate:candidate.a1-unrelated"}
+                        ],
+                    }
+                ],
+                "owner_refs": [{"id": "candidate:candidate.a1-premise"}],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(relied_branch["status"], "completed", relied_branch)
         synthesis = self._execute(
             SYNTHESIZE,
             {
@@ -1666,7 +1707,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "status": "open",
                     "basis": "Purported complete-target claim awaiting independent triage.",
                 },
-                "supporting_refs": [{"id": "evidence:evidence.a1-composition"}],
+                "supporting_refs": [
+                    {"id": "evidence:evidence.a1-composition"},
+                    {"id": "branch:branch.a1-relied-basis"},
+                ],
                 "genealogy": [
                     {
                         "relation": "derived_from",
@@ -1698,7 +1742,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(review_context["status"], "completed", review_context)
         child_thread_id = "child-thread:candidate-a1-reviewer"
         owner_binding = {
-            "project_id": "project.rh",
+            "project_id": project_id,
             "mission_id": "mission.1",
             "executive_epoch_id": epoch_id,
             "root_thread_id": self.goal_thread_id,
@@ -1730,6 +1774,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "candidate:candidate.a1-premise",
                 "candidate:candidate.a1-auxiliary",
                 "context:context.a1-basis",
+                "branch:branch.a1-relied-basis",
             },
         )
         self.assertNotIn("candidate:candidate.a1-unrelated", closure_ids)
@@ -1789,7 +1834,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(triaged.hold_lifecycle, "open")
         reopened = MissionInterface.open(
             self.interface.workspace_root,
-            expected_project_id="project.rh",
+            expected_project_id=project_id,
             expected_mission_id="mission.1",
         )
         replay = reopened.execute_candidate_a1_review(
@@ -1838,6 +1883,234 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             before_changed,
         )
 
+        admission_case = self.interface.open_complete_claim_admission_case(
+            {
+                "candidate_ref": {
+                    "id": "candidate:candidate.a1-complete",
+                    "revision": a1_ref["revision"],
+                    "payload_sha256": a1_ref["payload_sha256"],
+                }
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(admission_case["status"], "opened")
+        self.assertEqual(admission_case["canonical_effect"], "none")
+        replayed_case = self.interface.open_complete_claim_admission_case(
+            {
+                "candidate_ref": {
+                    "id": "candidate:candidate.a1-complete",
+                    "revision": a1_ref["revision"],
+                    "payload_sha256": a1_ref["payload_sha256"],
+                }
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertTrue(replayed_case["replayed"])
+        self.assertEqual(replayed_case["case_ref"], admission_case["case_ref"])
+        with self.assertRaises(StaleCommandError):
+            self.interface.issue_admission_review_grant(
+                {
+                    "child_thread_id": "child-thread:stale-admission-reviewer",
+                    "assignment": "This stale Case must remain inert.",
+                    "context": {"id": "context:context.a1-review", "revision": 1},
+                    "case_ref": {
+                        **deep_thaw(admission_case["case_ref"]),
+                        "payload_sha256": "0" * 64,
+                    },
+                },
+                binding={
+                    **owner_binding,
+                    "actual_child_thread_id": "child-thread:stale-admission-reviewer",
+                },
+            )
+        with self.assertRaises(MissionInterfaceError) as role_collision:
+            self.interface.issue_admission_review_grant(
+                {
+                    "child_thread_id": child_thread_id,
+                    "assignment": (
+                        "The prior triage reviewer cannot independently review "
+                        "the same Case."
+                    ),
+                    "context": {"id": "context:context.a1-review", "revision": 1},
+                    "case_ref": admission_case["case_ref"],
+                },
+                binding=owner_binding,
+            )
+        self.assertEqual(role_collision.exception.code, "admission_role_conflict")
+        admission_reviewer = "child-thread:complete-claim-admission-reviewer"
+        admission_reviewer_binding = {
+            **owner_binding,
+            "actual_child_thread_id": admission_reviewer,
+        }
+        review_grant = self.interface.issue_admission_review_grant(
+            {
+                "child_thread_id": admission_reviewer,
+                "assignment": "Independently review the exact frozen Admission Case.",
+                "context": {"id": "context:context.a1-review", "revision": 1},
+                "case_ref": admission_case["case_ref"],
+            },
+            binding=admission_reviewer_binding,
+        )
+        review_retrieval = self.interface.execute_admission_review(
+            {"mode": "retrieve", "page_size": 50},
+            grant=review_grant,
+            binding=admission_reviewer_binding,
+        )
+        review_roles = {item["role"] for item in review_retrieval["items"]}
+        self.assertIn("frozen_candidate_a1", review_roles)
+        self.assertIn("admission_context", review_roles)
+        self.assertIn("admission_case", review_roles)
+        self.assertIn("candidate_authored_mathematical_basis", review_roles)
+        case_item = next(
+            item
+            for item in review_retrieval["items"]
+            if item["role"] == "admission_case"
+        )
+        self.assertEqual(
+            case_item["document"]["subtype"],
+            "complete_claim_admission_case",
+        )
+        self.assertIn(
+            "canonical result creation remains a separate authorized effect",
+            case_item["document"]["limitations"],
+        )
+        unrelated_owner = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="candidate.a1-unrelated",
+        )
+        before_unrelated = int(self.store.read_metadata()["current_project_commit"])
+        with self.assertRaises(MissionInterfaceError) as unrelated_basis:
+            self.interface.execute_admission_review(
+                {
+                    "mode": "submit",
+                    "disposition": "no_material_objection",
+                    "review_finding": "This request cites material outside the Case.",
+                    "cited_basis": [
+                        {
+                            "kind": "candidate",
+                            "identity": "candidate.a1-unrelated",
+                            "revision": unrelated_owner["revision"],
+                            "payload_sha256": unrelated_owner["payload_digest"],
+                        }
+                    ],
+                },
+                grant=review_grant,
+                binding=admission_reviewer_binding,
+            )
+        self.assertEqual(unrelated_basis.exception.code, "admission_basis_denied")
+        self.assertEqual(
+            int(self.store.read_metadata()["current_project_commit"]),
+            before_unrelated,
+        )
+        review_result = self.interface.execute_admission_review(
+            {
+                "mode": "submit",
+                "disposition": "no_material_objection",
+                "review_finding": (
+                    "Independent Admission reconstruction found no material objection."
+                ),
+                "cited_basis": [
+                    {
+                        "kind": "candidate",
+                        "identity": "candidate.a1-complete",
+                        "revision": a1_ref["revision"],
+                        "payload_sha256": a1_ref["payload_sha256"],
+                    },
+                    next(
+                        deep_thaw(item)
+                        for item in review_grant["source_closure"]
+                        if item["kind"] == "branch"
+                    ),
+                ],
+                "limitations": ["Canonical mutation remains separate."],
+            },
+            grant=review_grant,
+            binding=admission_reviewer_binding,
+        )
+        self.assertEqual(review_result["disposition"], "no_material_objection")
+        self.assertIsNone(review_result["canonical_result_binding"])
+        admitter = "child-thread:complete-claim-admitter"
+        admitter_binding = {
+            **owner_binding,
+            "actual_child_thread_id": admitter,
+        }
+        decision_grant = self.interface.issue_admission_decision_grant(
+            {
+                "child_thread_id": admitter,
+                "assignment": "Make the exact role-disjoint Admission decision.",
+                "context": {"id": "context:context.a1-review", "revision": 1},
+                "case_ref": admission_case["case_ref"],
+            },
+            binding=admitter_binding,
+        )
+        decision_retrieval = self.interface.execute_admission_decision(
+            {"mode": "retrieve", "page_size": 50},
+            grant=decision_grant,
+            binding=admitter_binding,
+        )
+        review_item = next(
+            item
+            for item in decision_retrieval["items"]
+            if item["role"] == "independent_admission_review"
+        )
+        self.assertEqual(
+            review_item["document"]["subtype"],
+            "complete_claim_admission_review",
+        )
+        self.assertIn(
+            "Canonical mutation remains separate.",
+            review_item["document"]["limitations"],
+        )
+        decision_roles = {item["role"] for item in decision_retrieval["items"]}
+        self.assertIn("admission_context", decision_roles)
+        decision_result = self.interface.execute_admission_decision(
+            {
+                "mode": "submit",
+                "disposition": "authorize_exact_delta",
+                "decision_basis": (
+                    "The exact frozen proof and independent no-objection review qualify."
+                ),
+                "limitations": ["The external canonical writer has not run."],
+            },
+            grant=decision_grant,
+            binding=admitter_binding,
+        )
+        self.assertEqual(decision_result["disposition"], "authorize_exact_delta")
+        self.assertEqual(decision_result["canonical_result_binding"]["result"], "proved")
+        self.assertEqual(decision_result["canonical_effect"], "none")
+        retained_a1 = next(
+            item
+            for item in self.store.list_mission_candidate_a1_bindings("mission.1")
+            if item.candidate_id == "candidate.a1-complete"
+        )
+        self.assertEqual(retained_a1.hold_lifecycle, "open")
+        self.assertEqual(retained_a1.triage_disposition, "admission_ready")
+        reopened_decision = MissionInterface.open(
+            self.interface.workspace_root,
+            expected_project_id=project_id,
+            expected_mission_id="mission.1",
+        )._store.read_complete_claim_admission_decision(
+            AdmissionEvidenceRef(
+                decision_result["record_ref"]["id"].removeprefix("evidence:"),
+                decision_result["record_ref"]["revision"],
+                decision_result["record_ref"]["payload_sha256"],
+            )
+        )
+        self.assertEqual(reopened_decision.disposition, "authorize_exact_delta")
+        replayed_decision = reopened.execute_admission_decision(
+            {
+                "mode": "submit",
+                "disposition": "authorize_exact_delta",
+                "decision_basis": (
+                    "The exact frozen proof and independent no-objection review qualify."
+                ),
+                "limitations": ["The external canonical writer has not run."],
+            },
+            grant=decision_grant,
+            binding=admitter_binding,
+        )
+        self.assertTrue(replayed_decision["replayed"])
+
         invalid_candidate = self._execute(
             RECORD_CANDIDATE,
             {
@@ -1861,6 +2134,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         invalid_ref = invalid_candidate["result"]["open_candidate_a1"][
             "candidate_ref"
         ]
+        parallel_a1 = next(
+            item
+            for item in self.store.list_mission_candidate_a1_bindings("mission.1")
+            if item.candidate_id == "candidate.a1-invalidated"
+        )
+        self.assertEqual(parallel_a1.hold_lifecycle, "open")
+        self.assertIsNone(parallel_a1.triage_disposition)
         invalid_context = self._execute(
             RECORD_CONTEXT,
             {
@@ -1935,7 +2215,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         invalid_readbacks = MissionInterface.open(
             self.interface.workspace_root,
-            expected_project_id="project.rh",
+            expected_project_id=project_id,
             expected_mission_id="mission.1",
         ).reconstruct(
             selected_readback_handles=[
@@ -1961,6 +2241,256 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             ],
             "The implication omits the required boundary case.",
         )
+
+        decision_ref = AdmissionEvidenceRef(
+            decision_result["record_ref"]["id"].removeprefix("evidence:"),
+            decision_result["record_ref"]["revision"],
+            decision_result["record_ref"]["payload_sha256"],
+        )
+        terminal_state, admitted_result, canonical_replay = (
+            prepare_admitted_research_state(
+                deep_thaw(self.canonical.state),
+                reopened_decision,
+            )
+        )
+        self.assertFalse(canonical_replay)
+        selected_release_sha = "b" * 40
+        target_root = Path(self.temporary.name) / "terminal-canonical"
+        target_path = target_root / CANONICAL_STATE_REPO_PATH
+        target_path.parent.mkdir(parents=True)
+        target_path.write_text(
+            json.dumps(terminal_state, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        loaded_target = load_canonical_snapshot(
+            target_root,
+            source_commit=selected_release_sha,
+        )
+        self.assertTrue(loaded_target.ok, loaded_target.failure)
+        self.assertIsNotNone(loaded_target.value)
+        target_snapshot = loaded_target.value
+        assert target_snapshot is not None
+
+        active_metadata = dict(self.store.read_metadata())
+        with self.assertRaises(StaleWriterError):
+            self.store.rebind_admitted_result(
+                mission_id="mission.1",
+                admission_decision_ref=decision_ref,
+                source_canonical_authority_digest=str(
+                    active_metadata["canonical_authority_digest"]
+                ),
+                target_canonical_snapshot=target_snapshot,
+                selected_release_sha=selected_release_sha,
+            )
+        self.assertEqual(active_metadata, dict(self.store.read_metadata()))
+
+        continued_with_candidate = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "The exact admission-ready Candidate remains the causal basis "
+                    "for the terminal canonical cut."
+                ),
+                "causal_inputs": [
+                    {
+                        "source": {"id": complete["result"]["record_id"]},
+                        "decision_consequence": (
+                            "Preserve the exact Candidate through checkpoint and "
+                            "perform only the separately authorized canonical rebind."
+                        ),
+                    }
+                ],
+                "reconsideration_conditions": [
+                    {
+                        "condition": (
+                            "Reconsider only if the exact Admission Decision or "
+                            "terminal canonical delta becomes stale."
+                        ),
+                        "owner_refs": [
+                            {"id": complete["result"]["record_id"]}
+                        ],
+                    }
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(
+            continued_with_candidate["status"],
+            "completed",
+            continued_with_candidate,
+        )
+        checkpointed = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(checkpointed["status"], "completed", checkpointed)
+        checkpoint_metadata = dict(self.store.read_metadata())
+        lease = self.store.reissue_writer_lease(attest_current_principal())
+        self.store.release_writer(
+            lease,
+            expected_project_commit=int(
+                checkpoint_metadata["current_project_commit"]
+            ),
+            expected_root_digest=str(checkpoint_metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                checkpoint_metadata["canonical_authority_digest"]
+            ),
+            lifecycle="quiesced",
+        )
+        quiesced_metadata = dict(self.store.read_metadata())
+        self.assertIsNone(quiesced_metadata["current_writer_epoch"])
+        self.assertEqual(quiesced_metadata["lifecycle"], "quiesced")
+        source_authority_digest = str(
+            quiesced_metadata["canonical_authority_digest"]
+        )
+
+        for label, stale_kwargs in (
+            (
+                "source",
+                {"source_canonical_authority_digest": "0" * 64},
+            ),
+            (
+                "decision",
+                {
+                    "admission_decision_ref": AdmissionEvidenceRef(
+                        decision_ref.evidence_id,
+                        decision_ref.revision,
+                        "0" * 64,
+                    )
+                },
+            ),
+            (
+                "target",
+                {"selected_release_sha": "c" * 40},
+            ),
+        ):
+            with self.subTest(stale=label):
+                before_stale = dict(self.store.read_metadata())
+                request = {
+                    "mission_id": "mission.1",
+                    "admission_decision_ref": decision_ref,
+                    "source_canonical_authority_digest": source_authority_digest,
+                    "target_canonical_snapshot": target_snapshot,
+                    "selected_release_sha": selected_release_sha,
+                    **stale_kwargs,
+                }
+                with self.assertRaises(StaleCommandError):
+                    self.store.rebind_admitted_result(**request)
+                after_stale = dict(self.store.read_metadata())
+                for field in (
+                    "current_project_commit",
+                    "canonical_authority_digest",
+                    "current_root_digest",
+                    "transition_head_digest",
+                ):
+                    self.assertEqual(after_stale[field], before_stale[field])
+
+        def durable_workspace_bytes() -> dict[str, bytes]:
+            sqlite_sidecars = {
+                Path(f"{self.store.paths.database}-wal"),
+                Path(f"{self.store.paths.database}-shm"),
+            }
+            return {
+                path.relative_to(self.store.paths.root).as_posix(): path.read_bytes()
+                for path in self.store.paths.root.rglob("*")
+                if path.is_file() and path not in sqlite_sidecars
+            }
+
+        before_preview_metadata = dict(self.store.read_metadata())
+        before_preview_bytes = durable_workspace_bytes()
+        preview = self.store.rebind_admitted_result(
+            mission_id="mission.1",
+            admission_decision_ref=decision_ref,
+            source_canonical_authority_digest=source_authority_digest,
+            target_canonical_snapshot=target_snapshot,
+            selected_release_sha=selected_release_sha,
+            dry_run=True,
+        )
+        self.assertFalse(preview.idempotent)
+        self.assertFalse(preview.successor_admitted)
+        self.assertEqual(
+            preview.project_commit,
+            int(quiesced_metadata["current_project_commit"]) + 1,
+        )
+        self.assertEqual(durable_workspace_bytes(), before_preview_bytes)
+        self.assertEqual(dict(self.store.read_metadata()), before_preview_metadata)
+        self.assertIsNone(self.store.read_admitted_result("mission.1"))
+
+        rebound = self.store.rebind_admitted_result(
+            mission_id="mission.1",
+            admission_decision_ref=decision_ref,
+            source_canonical_authority_digest=source_authority_digest,
+            target_canonical_snapshot=target_snapshot,
+            selected_release_sha=selected_release_sha,
+        )
+        rebound_metadata = dict(self.store.read_metadata())
+        self.assertFalse(rebound.idempotent)
+        self.assertFalse(rebound.successor_admitted)
+        self.assertEqual(
+            rebound.project_commit,
+            int(quiesced_metadata["current_project_commit"]) + 1,
+        )
+        self.assertNotEqual(
+            rebound.target_canonical_authority_digest,
+            source_authority_digest,
+        )
+        self.assertEqual(
+            rebound_metadata["canonical_authority_digest"],
+            rebound.target_canonical_authority_digest,
+        )
+        self.assertEqual(
+            deep_thaw(self.store.read_admitted_result("mission.1")),
+            admitted_result,
+        )
+        self.assertIsNone(self.store.read_active_executive_epoch("mission.1"))
+        terminal_a1 = next(
+            item
+            for item in self.store.list_mission_candidate_a1_bindings("mission.1")
+            if item.candidate_id == "candidate.a1-complete"
+        )
+        self.assertEqual(terminal_a1.hold_lifecycle, "resolved")
+        self.assertEqual(terminal_a1.admission_decision_id, decision_ref.evidence_id)
+        self.assertEqual(
+            deep_thaw(terminal_a1.admitted_result),
+            admitted_result,
+        )
+
+        before_replay = dict(self.store.read_metadata())
+        replayed_rebind = self.store.rebind_admitted_result(
+            mission_id="mission.1",
+            admission_decision_ref=decision_ref,
+            source_canonical_authority_digest=source_authority_digest,
+            target_canonical_snapshot=target_snapshot,
+            selected_release_sha=selected_release_sha,
+        )
+        self.assertTrue(replayed_rebind.idempotent)
+        self.assertEqual(before_replay, dict(self.store.read_metadata()))
+        self.store.verify_integrity()
+
+        copied_database = Path(self.temporary.name) / "tampered-workspace.sqlite3"
+        with closing(
+            sqlite3.connect(self.store.paths.database)
+        ) as source_connection:
+            with closing(sqlite3.connect(copied_database)) as copied_connection:
+                source_connection.backup(copied_connection)
+        with closing(sqlite3.connect(copied_database)) as copied_connection:
+            copied_connection.execute(
+                "UPDATE transition_journal SET authorization_json = ? "
+                "WHERE command_kind = ?",
+                ("{}", "rebind_admitted_result"),
+            )
+            copied_connection.commit()
+        tampered_connection = sqlite3.connect(copied_database)
+        tampered_connection.row_factory = sqlite3.Row
+        try:
+            with self.assertRaises(WorkspaceIntegrityError):
+                self.store.verify_integrity(
+                    _connection_override=tampered_connection,
+                )
+        finally:
+            tampered_connection.close()
 
     def test_semantic_validation_failures_are_scoped_and_write_nothing(self) -> None:
         before_absent = dict(self.store.read_metadata())
@@ -2308,9 +2838,11 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "opportunity_portfolio",
                 "raw_captures",
                 "post_cut_transitions",
+                "admitted_result",
             },
         )
         self.assertEqual(opening["open_candidate_a1"], [])
+        self.assertIsNone(opening["admitted_result"])
         self.assertIsNone(opening["cut"])
         self.assertIsNone(reconstruction["latest_executive_epoch"])
         self.assertEqual(opening["raw_captures"], [])
@@ -3666,7 +4198,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(
             reconstruction["schema_version"],
-            "mathematical_research.direct_mission_reconstruction.v3",
+            "mathematical_research.direct_mission_reconstruction.v4",
         )
         opening = reconstruction["recovery_opening"]
         self.assertEqual(
@@ -3679,9 +4211,11 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "opportunity_portfolio",
                 "raw_captures",
                 "post_cut_transitions",
+                "admitted_result",
             },
         )
         self.assertEqual(opening["open_candidate_a1"], [])
+        self.assertIsNone(opening["admitted_result"])
         self.assertEqual(
             opening["cut"]["reference"]["checkpoint_id"],
             checkpoint_id,

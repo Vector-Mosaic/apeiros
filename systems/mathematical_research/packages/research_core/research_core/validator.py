@@ -45,9 +45,25 @@ PROJECT_KEYS = {
     "as_of",
     "owners",
     "active_target",
+    "admitted_result",
     "source_artifact_ref",
     "epistemic_rule",
 }
+PROJECT_PROOF_STATUSES = {"incomplete", "proved", "disproved"}
+ADMITTED_RESULT_KEYS = {
+    "target",
+    "disposition",
+    "theorem_or_counterexample_claim",
+    "candidate_ref",
+    "admission_decision_ref",
+}
+CANDIDATE_REFERENCE_KEYS = {
+    "mission_id",
+    "candidate_id",
+    "revision",
+    "digest_sha256",
+}
+ADMISSION_DECISION_REFERENCE_KEYS = {"decision_id", "digest_sha256"}
 STATUS_MODEL_KEYS = {
     "audit_verdicts",
     "claim_types",
@@ -303,6 +319,12 @@ def _schema_violations(
         for branch in all_of:
             if isinstance(branch, Mapping):
                 violations.extend(_schema_violations(value, branch, root, location))
+
+    negation = schema.get("not")
+    if isinstance(negation, Mapping) and not _schema_violations(
+        value, negation, root, location
+    ):
+        violations.append((location, "must not match the forbidden schema shape"))
 
     one_of = schema.get("oneOf")
     if isinstance(one_of, list):
@@ -747,6 +769,128 @@ def validate_state(state: Mapping[str, Any]) -> ValidationResult:
     for key in ("id", "title", "lifecycle_status", "proof_status", "as_of"):
         if not isinstance(project.get(key), str) or not project.get(key):
             _error(findings, f"project.{key}", "must be a non-empty string")
+    proof_status = project.get("proof_status")
+    if not isinstance(proof_status, str) or proof_status not in PROJECT_PROOF_STATUSES:
+        _error(
+            findings,
+            "project.proof_status",
+            "must be exactly incomplete, proved, or disproved",
+        )
+    admitted_result = project.get("admitted_result")
+    if proof_status == "incomplete":
+        if "admitted_result" in project:
+            _error(
+                findings,
+                "project.admitted_result",
+                "must be absent while project.proof_status is incomplete",
+            )
+        if "active_target" not in project:
+            _error(
+                findings,
+                "project.active_target",
+                "is required while project.proof_status is incomplete",
+            )
+    elif isinstance(proof_status, str) and proof_status in {"proved", "disproved"}:
+        if "active_target" in project:
+            _error(
+                findings,
+                "project.active_target",
+                "must be absent after a canonical proof or disproof is admitted",
+            )
+        if not isinstance(admitted_result, Mapping):
+            _error(
+                findings,
+                "project.admitted_result",
+                "must be an object for a proved or disproved project",
+            )
+        else:
+            _exact_keys(
+                admitted_result,
+                ADMITTED_RESULT_KEYS,
+                "project.admitted_result",
+                findings,
+            )
+            if admitted_result.get("target") != "riemann_hypothesis":
+                _error(
+                    findings,
+                    "project.admitted_result.target",
+                    "must equal riemann_hypothesis",
+                )
+            if admitted_result.get("disposition") != proof_status:
+                _error(
+                    findings,
+                    "project.admitted_result.disposition",
+                    "must exactly match project.proof_status",
+                )
+            _nonempty_string(
+                admitted_result.get("theorem_or_counterexample_claim"),
+                "project.admitted_result.theorem_or_counterexample_claim",
+                findings,
+            )
+            candidate_ref = admitted_result.get("candidate_ref")
+            if not isinstance(candidate_ref, Mapping):
+                _error(
+                    findings,
+                    "project.admitted_result.candidate_ref",
+                    "must be an exact Candidate reference object",
+                )
+            else:
+                _exact_keys(
+                    candidate_ref,
+                    CANDIDATE_REFERENCE_KEYS,
+                    "project.admitted_result.candidate_ref",
+                    findings,
+                )
+                for key in ("mission_id", "candidate_id"):
+                    _nonempty_string(
+                        candidate_ref.get(key),
+                        f"project.admitted_result.candidate_ref.{key}",
+                        findings,
+                    )
+                revision = candidate_ref.get("revision")
+                if (
+                    not isinstance(revision, int)
+                    or isinstance(revision, bool)
+                    or revision < 1
+                ):
+                    _error(
+                        findings,
+                        "project.admitted_result.candidate_ref.revision",
+                        "must be an integer greater than or equal to 1",
+                    )
+                digest = candidate_ref.get("digest_sha256")
+                if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+                    _error(
+                        findings,
+                        "project.admitted_result.candidate_ref.digest_sha256",
+                        "must be a 64-character hexadecimal SHA-256",
+                    )
+            decision_ref = admitted_result.get("admission_decision_ref")
+            if not isinstance(decision_ref, Mapping):
+                _error(
+                    findings,
+                    "project.admitted_result.admission_decision_ref",
+                    "must be an exact Admission Decision reference object",
+                )
+            else:
+                _exact_keys(
+                    decision_ref,
+                    ADMISSION_DECISION_REFERENCE_KEYS,
+                    "project.admitted_result.admission_decision_ref",
+                    findings,
+                )
+                _nonempty_string(
+                    decision_ref.get("decision_id"),
+                    "project.admitted_result.admission_decision_ref.decision_id",
+                    findings,
+                )
+                digest = decision_ref.get("digest_sha256")
+                if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+                    _error(
+                        findings,
+                        "project.admitted_result.admission_decision_ref.digest_sha256",
+                        "must be a 64-character hexadecimal SHA-256",
+                    )
 
     status_model = state.get("status_model")
     if not isinstance(status_model, Mapping):

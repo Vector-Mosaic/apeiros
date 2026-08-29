@@ -576,11 +576,11 @@ do not survive only because they already exist. Nothing is removed until its
 consumers are traced, its mathematical and evidentiary meaning is preserved,
 and rollback no longer requires it.
 
-Migration begins with read-only projections and exact dependency tracing. A
-future Admission path may prepare an exact canonical delta, but applying it
-requires a separately authorized writer architecture and effect boundary.
-There is no incumbent live whole-document transaction to preserve or replace
-as part of successor cutover.
+Migration begins with read-only projections and exact dependency tracing. The
+implemented Admission path prepares one exact Decision-derived canonical delta,
+and the separately authorized controller writer may apply it only at the
+inactive checkpoint boundary. There is no incumbent live whole-document
+transaction to preserve or reactivate.
 
 ## Proof constitution
 
@@ -710,6 +710,15 @@ complete architecture, every used dependency and equivalence discharged, no
 circular premise, all analytic and computational obligations closed, exact
 composition to the theorem, independent adversarial review, and no unresolved
 contradiction.
+
+Before intentionally handing off an epoch containing consequential target-
+facing mathematical changes, the executive considers the combined reach of
+those changes together with exact current or historical mathematics they make
+applicable. This is ordinary integrated reasoning, not a persistent owner,
+field, validator, coverage assertion, checkpoint precondition, or universal
+review. If there was no consequential target-facing mathematical change, there
+is no recognition ceremony. When the combined reach purports to settle RH, the
+executive immediately records the ordinary structured Candidate/A1 meaning.
 
 A structurally valid Candidate whose authored `complete_target_claim` purports
 to prove or disprove RH is committed together with an OPEN A1 before any
@@ -1345,14 +1354,15 @@ not duplicated here as a second implementation authority.
    upgrade and readback, then use separately authorized starts for a genuine
    smoke, frontier-first historical bootstrap, fresh-successor exercise, and
    long Mission; and
-8. independently authorize the **Canonical Admission Enablement Gate** before
-   any live canonical mutation.
+8. deploy the separately enabled **Canonical Admission effect class** only
+   after its role-disjoint Case/review/Decision, exact writer, inactive rebind,
+   and closeout-successor liveness path have passed their focused tests.
 
 There is never dual proof authority. Canonical JSON and Git history remain the
-sole current mathematical authority, read-only to this system. Any future
-canonical writer requires a separate accepted architecture, explicit effect
-authorization, and exclusive writer ownership before it can mutate those
-bytes.
+sole current mathematical authority. The accepted writer is exclusive and
+mechanical: it derives one closed `proved` or `disproved` project delta from one
+exact persisted `authorize_exact_delta` Decision and cannot originate or amend
+the mathematics.
 
 ### Gates and rollback
 
@@ -1519,6 +1529,21 @@ resolved invalidation history. This
 source capability has no Strategy, Admission, canonical, or public effect and
 is not part of the deployed release yet.
 
+Current source also implements the distinct complete-claim Admission plane.
+The root may freeze only one OPEN `admission_ready` A1 as an Admission Case.
+That Case contains the exact Candidate revision and only its actually relied
+transitive mathematical owner revisions. One author- and triage-disjoint direct
+child independently reviews the Case; a different direct child makes the
+Admission Decision. Their closed retrieval and captured submissions create
+immutable reserved Evidence meanings with no canonical, A1, Strategy, Mission,
+or public effect. A review records either `material_objection` with exact
+objections or `no_material_objection`; the disjoint Decision records either
+`reject` or `authorize_exact_delta`. No reviewer count, quorum, score,
+confidence threshold, mandatory round, or all-Workspace readiness condition is
+part of this plane.
+
+[Private operational or separate-project material omitted.]
+
 Researchers and descendants never pause the Mission. They report operational
 errors at their exact scope and continue useful work; an OPEN Candidate A1
 pivots the active Mission into focused preservation and verification. The
@@ -1559,8 +1584,10 @@ mathematical progress. No-Result may be honest and neutral. A process receipt,
 hash, attestation, release record, output count, or well-formed checkpoint
 without such a delta is not RH progress.
 
-The noncanonical runtime may not perform canonical admission, canonical
-mutation, public disclosure, or proof promotion. Candidate-author/reviewer
-separation and an exact atomic canonical transition remain mandatory if later
-work reaches that boundary. The local stdio MCP and Protocol Runner gain no
-Strategy or proof authority from this architecture.
+The active noncanonical runtime may persist proof-neutral Admission Case,
+review, and Decision Evidence through the separate role-scoped plane; it may
+not perform canonical mutation, public disclosure, or proof promotion. The
+exclusive controller writer runs only against an inactive retained Mission and
+one exact authorizing Decision. Candidate-author/reviewer/admitter separation
+and an exact atomic canonical transition remain mandatory. The local stdio MCP
+and Protocol Runner gain no Strategy or proof authority from this architecture.

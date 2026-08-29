@@ -150,6 +150,74 @@ function candidateA1ReviewProjection(): Record<string, unknown> {
   }
 }
 
+function admissionProjection(): Record<string, unknown> {
+  const text = { type: 'string', minLength: 1 }
+  const textArray = ownerArraySchema(text)
+  const ownerRef = closedSchema({
+    kind: { type: 'string', enum: ['evidence', 'context', 'branch', 'candidate'] },
+    identity: text,
+    revision: { type: 'integer', minimum: 1 },
+    payload_sha256: { type: 'string', pattern: '^[0-9a-f]{64}(?![\\s\\S])' },
+  })
+  const context = closedSchema({
+    id: { type: 'string', pattern: '^(?:context):' },
+    revision: { type: 'integer', minimum: 1 },
+  })
+  return {
+    name: 'rh_mission_admission',
+    open_tool_name: 'rh_mission_admission_open',
+    grant_tool_name: 'rh_mission_admission_grant',
+    page_tool_name: 'rh_mission_admission_page',
+    case_input_schema: closedSchema({ candidate_ref: exactRefSchema('candidate') }),
+    grant_input_schema: closedSchema({
+      role: { type: 'string', enum: ['reviewer', 'admitter'] },
+      child_thread_id: text,
+      assignment: text,
+      context,
+      case_ref: exactRefSchema('evidence'),
+    }),
+    request_schema: {
+      oneOf: [
+        closedSchema({ mode: { const: 'usage' } }),
+        closedSchema(
+          {
+            mode: { const: 'retrieve' },
+            page_size: { type: 'integer', minimum: 1, maximum: 50 },
+            cursor: text,
+          },
+          ['mode'],
+        ),
+        closedSchema(
+          {
+            mode: { const: 'submit' },
+            disposition: { type: 'string', enum: ['no_material_objection', 'material_objection'] },
+            review_finding: text,
+            objections: ownerArraySchema(closedSchema({
+              exact_objection: text,
+              affected_scope: text,
+              materiality_basis: text,
+            })),
+            cited_basis: ownerArraySchema(ownerRef),
+            limitations: textArray,
+            non_inferences: textArray,
+          },
+          ['mode', 'disposition', 'review_finding'],
+        ),
+        closedSchema(
+          {
+            mode: { const: 'submit' },
+            disposition: { type: 'string', enum: ['authorize_exact_delta', 'reject'] },
+            decision_basis: text,
+            limitations: textArray,
+            non_inferences: textArray,
+          },
+          ['mode', 'disposition', 'decision_basis'],
+        ),
+      ],
+    },
+  }
+}
+
 function modelProjection(): Record<string, unknown> {
   const rootOperations = [
     'orient',
@@ -167,6 +235,10 @@ function modelProjection(): Record<string, unknown> {
     root_tool: {
       name: 'rh_mission',
       model_projection: oneToolProjection('rh_mission', rootOperations),
+    },
+    closeout_root_tool: {
+      name: 'rh_mission',
+      model_projection: oneToolProjection('rh_mission', ['record_strategy', 'checkpoint']),
     },
     historical_read_tool: {
       name: 'rh_mission_history',
@@ -224,6 +296,7 @@ function modelProjection(): Record<string, unknown> {
       },
     },
     candidate_a1_review_tool: candidateA1ReviewProjection(),
+    admission_tool: admissionProjection(),
   }
 }
 
@@ -329,6 +402,11 @@ test('config owns only fixed transport identity and model launch facts', () => {
   )
   assert.equal(config.missionModelProjection.semanticRequestSchemaVersion, 'mathematical_research.mission_semantic_request.v1')
   assert.equal(config.missionModelProjection.usageIndex.semantic_operation_count, 9)
+  assert.deepEqual(Object.keys(config.closeoutMissionModelProjection.operationGuides), [
+    'record_strategy',
+    'checkpoint',
+  ])
+  assert.equal(config.closeoutMissionModelProjection.usageIndex.semantic_operation_count, 2)
   assert.deepEqual(Object.keys(config.historicalReadModelProjection.operationGuides), ['orient', 'retrieve'])
   assert.equal(config.historicalReadModelProjection.usageIndex.tool, 'rh_mission_history')
   assert.equal(config.historicalReadModelProjection.usageIndex.semantic_operation_count, 2)
@@ -340,6 +418,15 @@ test('config owns only fixed transport identity and model launch facts', () => {
         ((branch.properties as Record<string, Record<string, unknown>>).mode).const,
     )),
     ['usage', 'retrieve', 'submit'],
+  )
+  assert.equal(config.admissionCaseInputSchema.additionalProperties, false)
+  assert.equal(config.admissionGrantInputSchema.additionalProperties, false)
+  assert.deepEqual(
+    ((config.admissionRequestSchema.oneOf as Array<Record<string, unknown>>).map(
+      (branch) =>
+        ((branch.properties as Record<string, Record<string, unknown>>).mode).const,
+    )),
+    ['usage', 'retrieve', 'submit', 'submit'],
   )
   assert.deepEqual(config.trustedMcpServerIds, [])
   assert.deepEqual(config.trustedAppIds, [])
@@ -563,6 +650,43 @@ test('config rejects Candidate A1 review tool or owner schema drift', () => {
   assert.throws(
     () => readMissionHostConfig('mission.rh', requestFixture.overrides),
     /disposition schema differs from the pinned owner contract/,
+  )
+})
+
+test('config rejects closeout or Admission projection drift', () => {
+  const closeoutFixture = fixture()
+  const closeoutProjection = modelProjection()
+  const closeoutTool = closeoutProjection.closeout_root_tool as Record<string, unknown>
+  const closeoutModel = closeoutTool.model_projection as Record<string, unknown>
+  closeoutModel.allowed_operations = ['record_strategy']
+  fs.writeFileSync(closeoutFixture.projectionPath, JSON.stringify(closeoutProjection))
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', closeoutFixture.overrides),
+    /pinned owner contract/,
+  )
+
+  const admissionFixture = fixture()
+  const admissionProjectionValue = modelProjection()
+  const admissionTool = admissionProjectionValue.admission_tool as Record<string, unknown>
+  admissionTool.grant_tool_name = 'rh_mission_a1_review_grant'
+  fs.writeFileSync(admissionFixture.projectionPath, JSON.stringify(admissionProjectionValue))
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', admissionFixture.overrides),
+    /tool names differ/,
+  )
+
+  const requestFixture = fixture()
+  const requestProjection = modelProjection()
+  const requestTool = requestProjection.admission_tool as Record<string, unknown>
+  const requestSchema = requestTool.request_schema as Record<string, unknown>
+  const decision = (requestSchema.oneOf as Array<Record<string, unknown>>)[3]!
+  const properties = decision.properties as Record<string, unknown>
+  const disposition = properties.disposition as Record<string, unknown>
+  disposition.enum = ['authorize_exact_delta']
+  fs.writeFileSync(requestFixture.projectionPath, JSON.stringify(requestProjection))
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', requestFixture.overrides),
+    /Decision disposition schema differs from the pinned owner contract/,
   )
 })
 

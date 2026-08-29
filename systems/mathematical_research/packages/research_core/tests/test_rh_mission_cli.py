@@ -199,6 +199,21 @@ class RhMissionCliTests(unittest.TestCase):
                 "execute_candidate_a1_review": {
                     "owner_method": "execute_candidate_a1_review"
                 },
+                "open_complete_claim_admission_case": {
+                    "owner_method": "open_complete_claim_admission_case"
+                },
+                "issue_admission_review_grant": {
+                    "owner_method": "issue_admission_review_grant"
+                },
+                "issue_admission_decision_grant": {
+                    "owner_method": "issue_admission_decision_grant"
+                },
+                "execute_admission_review": {
+                    "owner_method": "execute_admission_review"
+                },
+                "execute_admission_decision": {
+                    "owner_method": "execute_admission_decision"
+                },
                 "execute_formal_attempt": {
                     "owner_method": "formal_attempt_runtime"
                 },
@@ -2176,6 +2191,293 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(
             result["errors"][0]["code"], "candidate_a1_review_request_invalid"
         )
+
+    def test_host_bridge_exposes_exact_role_scoped_complete_claim_admission(self) -> None:
+        epoch, epoch_handle = _epoch_projection()
+        case_request = {
+            "candidate_ref": {
+                "id": "candidate:purported-rh-proof",
+                "revision": 2,
+                "payload_sha256": "a" * 64,
+            }
+        }
+        case_result = {
+            "schema_version": (
+                "mathematical_research.complete_claim_admission_case_result.v1"
+            ),
+            "status": "opened",
+            "case_ref": {
+                "id": "evidence:admission-case",
+                "revision": 1,
+                "payload_sha256": "b" * 64,
+            },
+            "canonical_effect": "none",
+            "public_effect": "none",
+        }
+        grant_request = {
+            "child_thread_id": "thread.admission-reviewer",
+            "assignment": "Independently reconstruct the frozen Admission Case.",
+            "context": {"id": "context:admission", "revision": 3},
+            "case_ref": case_result["case_ref"],
+        }
+        grant_binding = {
+            "rootThreadId": "thread.root",
+            "executiveEpochId": epoch_handle,
+            "childThreadId": "thread.admission-reviewer",
+            "parentThreadId": "thread.root",
+            "depth": 1,
+        }
+        review_grant = {
+            "schema_version": (
+                "mathematical_research.complete_claim_admission_grant.v1"
+            ),
+            "grant_id": "c" * 64,
+            "role": "independent_complete_claim_admission_reviewer",
+        }
+        decision_grant_request = {
+            **grant_request,
+            "child_thread_id": "thread.admission-admitter",
+            "assignment": "Make the role-disjoint exact Admission decision.",
+        }
+        decision_grant_binding = {
+            **grant_binding,
+            "childThreadId": "thread.admission-admitter",
+        }
+        decision_grant = {
+            "schema_version": (
+                "mathematical_research.complete_claim_admission_grant.v1"
+            ),
+            "grant_id": "d" * 64,
+            "role": "independent_complete_claim_admitter",
+        }
+        review_request = {"mode": "retrieve"}
+        review_binding = {
+            "rootThreadId": "thread.root",
+            "executiveEpochId": epoch_handle,
+            "callerThreadId": "thread.admission-reviewer",
+            "parentThreadId": "thread.root",
+            "depth": 1,
+            "turnId": "turn.admission-reviewer.1",
+        }
+        decision_request = {
+            "mode": "submit",
+            "disposition": "authorize_exact_delta",
+            "decision_basis": "The frozen exact claim and independent review qualify.",
+        }
+        decision_binding = {
+            **review_binding,
+            "callerThreadId": "thread.admission-admitter",
+            "turnId": "turn.admission-admitter.1",
+        }
+        calls: list[tuple[str, object]] = []
+
+        class Facade:
+            @staticmethod
+            def current_epoch() -> dict[str, object]:
+                return epoch
+
+            @staticmethod
+            def open_complete_claim_admission_case(
+                request: object, *, executive_epoch_id: str
+            ) -> dict[str, object]:
+                calls.append(
+                    (
+                        "open",
+                        {
+                            "request": request,
+                            "executive_epoch_id": executive_epoch_id,
+                        },
+                    )
+                )
+                return case_result
+
+            @staticmethod
+            def issue_admission_review_grant(
+                request: object, *, binding: object
+            ) -> dict[str, object]:
+                calls.append(("review_grant", {"request": request, "binding": binding}))
+                return review_grant
+
+            @staticmethod
+            def issue_admission_decision_grant(
+                request: object, *, binding: object
+            ) -> dict[str, object]:
+                calls.append(("decision_grant", {"request": request, "binding": binding}))
+                return decision_grant
+
+            @staticmethod
+            def execute_admission_review(
+                request: object, *, grant: object, binding: object
+            ) -> dict[str, object]:
+                calls.append(
+                    (
+                        "review",
+                        {"request": request, "grant": grant, "binding": binding},
+                    )
+                )
+                return {"mode": "retrieve", "canonical_effect": "none"}
+
+            @staticmethod
+            def execute_admission_decision(
+                request: object, *, grant: object, binding: object
+            ) -> dict[str, object]:
+                calls.append(
+                    (
+                        "decision",
+                        {"request": request, "grant": grant, "binding": binding},
+                    )
+                )
+                return {
+                    "status": "completed",
+                    "disposition": "authorize_exact_delta",
+                    "canonical_effect": "none",
+                    "public_effect": "none",
+                }
+
+        facade = Facade()
+        for action, payload, expected in (
+            (
+                "open_complete_claim_admission_case",
+                {
+                    "request": case_request,
+                    "binding": {
+                        "rootThreadId": "thread.root",
+                        "executiveEpochId": epoch_handle,
+                    },
+                },
+                case_result,
+            ),
+            (
+                "issue_admission_review_grant",
+                {"request": grant_request, "binding": grant_binding},
+                review_grant,
+            ),
+            (
+                "issue_admission_decision_grant",
+                {
+                    "request": decision_grant_request,
+                    "binding": decision_grant_binding,
+                },
+                decision_grant,
+            ),
+            (
+                "execute_admission_review",
+                {
+                    "request": review_request,
+                    "grant": review_grant,
+                    "binding": review_binding,
+                },
+                {"mode": "retrieve", "canonical_effect": "none"},
+            ),
+            (
+                "execute_admission_decision",
+                {
+                    "request": decision_request,
+                    "grant": decision_grant,
+                    "binding": decision_binding,
+                },
+                {
+                    "status": "completed",
+                    "disposition": "authorize_exact_delta",
+                    "canonical_effect": "none",
+                    "public_effect": "none",
+                },
+            ),
+        ):
+            exit_code, result = self._run_bridge(
+                _bridge_request(action, payload), facade
+            )
+            self.assertEqual(exit_code, 0, result)
+            self.assertEqual(result["data"], expected)
+
+        reviewer_owner_binding = {
+            "project_id": "project.rh",
+            "mission_id": "mission.1",
+            "executive_epoch_id": epoch_handle,
+            "root_thread_id": "thread.root",
+            "actual_child_thread_id": "thread.admission-reviewer",
+            "actual_parent_thread_id": "thread.root",
+            "actual_depth": 1,
+        }
+        admitter_owner_binding = {
+            **reviewer_owner_binding,
+            "actual_child_thread_id": "thread.admission-admitter",
+        }
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "open",
+                    {"request": case_request, "executive_epoch_id": epoch_handle},
+                ),
+                (
+                    "review_grant",
+                    {"request": grant_request, "binding": reviewer_owner_binding},
+                ),
+                (
+                    "decision_grant",
+                    {
+                        "request": decision_grant_request,
+                        "binding": admitter_owner_binding,
+                    },
+                ),
+                (
+                    "review",
+                    {
+                        "request": review_request,
+                        "grant": review_grant,
+                        "binding": reviewer_owner_binding,
+                    },
+                ),
+                (
+                    "decision",
+                    {
+                        "request": decision_request,
+                        "grant": decision_grant,
+                        "binding": admitter_owner_binding,
+                    },
+                ),
+            ],
+        )
+
+        wrong_child = json.loads(
+            json.dumps(
+                {
+                    "request": decision_request,
+                    "grant": decision_grant,
+                    "binding": {
+                        **decision_binding,
+                        "parentThreadId": "thread.unrelated-parent",
+                    },
+                }
+            )
+        )
+        exit_code, result = self._run_bridge(
+            _bridge_request("execute_admission_decision", wrong_child), facade
+        )
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            result["errors"][0]["code"], "mission_host_bridge_binding_mismatch"
+        )
+        self.assertEqual(len(calls), 5)
+
+        self_asserting_role = json.loads(
+            json.dumps(
+                {
+                    "request": {**review_request, "role": "admitter"},
+                    "grant": review_grant,
+                    "binding": review_binding,
+                }
+            )
+        )
+        exit_code, result = self._run_bridge(
+            _bridge_request("execute_admission_review", self_asserting_role), facade
+        )
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            result["errors"][0]["code"], "admission_review_request_invalid"
+        )
+        self.assertEqual(len(calls), 5)
 
     def test_formal_host_action_keeps_runtime_facts_server_owned_and_maps_control(
         self,

@@ -29,7 +29,7 @@ Store schema 9 persists independent immutable revisions and current heads for:
 - Mission and Executive Epoch;
 - Context;
 - raw capture and Evidence meaning/annotation, including the reserved
-  Candidate A1 triage Evidence subtype;
+  Candidate A1 triage and complete-claim Admission Evidence subtypes;
 - Candidate and Candidate A1 protection;
 - Discovery Branch and Mission-wide Strategy;
 - Continuation Checkpoint; and
@@ -39,12 +39,13 @@ Project commits, writer leases, command idempotency, source bindings, CAS
 availability, backup/restore, migration, and recovery facts support these
 owners. They do not become additional semantic owner families.
 
-The accepted Admission direction requires a private immutable
-Case/review/decision owner family, but its current physical owner and write route
-are not yet implemented. It must not be mapped onto the retained schema-9
-`admission_case`, `admission_review`, `admission_decision`,
-`admission_canonical_transaction`, or `hold_resolution` tables. Those tables
-are neither current owner heads nor authoritative seeds for the new route.
+Current source persists each private immutable complete-claim Admission Case,
+Review, and Decision as a reserved Evidence revision through the existing Raw
+Capture/CAS, owner-reference, command, and journal path. It adds no owner table,
+queue, or ledger. The retained schema-9 `admission_case`, `admission_review`,
+`admission_decision`, `admission_canonical_transaction`, and `hold_resolution`
+tables remain historical only; they are neither current owner heads nor
+authoritative seeds for the new route.
 
 ## Mission and checkpoint data
 
@@ -85,6 +86,16 @@ preexisting Evidence because the captured submission supplies its source.
 `invalidated` appends one immutable resolution for only that exact A1, while
 `admission_ready` leaves it OPEN. No new triage table, ledger, or Mission
 operation is introduced.
+
+An Admission Case binds the exact OPEN `admission_ready` Candidate and triage
+Evidence, proof/disproof disposition, exact claim, author/reviewer provenance,
+and only the transitive Evidence, Context, Branch, or Candidate revisions the
+Candidate actually relies on. The independent Review and disjoint Decision are
+separate immutable reserved Evidence revisions with exact Case, Candidate,
+role/Context/grant, captured-submission, basis, limitation, and non-inference
+references. Review is `material_objection` or `no_material_objection`; Decision
+is `reject` or `authorize_exact_delta`. None of these records resolves A1 or
+changes Strategy, canonical truth, Mission lifecycle, or public state.
 
 Branch records one research line, its relations and attention, exact failure
 scope and non-exclusions, surviving residue, composition hooks, revival
@@ -153,6 +164,6 @@ the complete successor. Retention is not a compatibility lane.
 Current implementation and deployment evidence lives in [Status](Status.md)
 and [Testing](Testing.md). The historical-advisory, Candidate-v3,
 checkpoint-stop, and capture-recovery data paths are deployed in exact release
-`0000000000000000000000000000000000000000`. Candidate A1 triage is later
-source-only work and is not deployed. No workspace record by itself proves a
-theorem or RH.
+`0000000000000000000000000000000000000000`. Candidate A1 triage and the
+complete-claim Admission/rebind route are later source-only work and are not
+deployed. No workspace record by itself proves a theorem or RH.

@@ -322,9 +322,10 @@ annotations, and direct epoch/checkpoint control. Historical
 leaves current-root authority; current state is rooted in the independent
 owners and factual control records above.
 
-No target component writes canonical mathematics directly. Any future
-admission must prepare and validate one exact delta for an independent
-canonical writer to apply atomically or not at all.
+No active noncanonical runtime component writes canonical mathematics. The
+separate source-side Admission route prepares and validates one exact
+Decision-bound delta for the exclusive external controller writer to apply
+atomically or not at all while the retained Mission is inactive.
 
 ## Identity and data invariants
 
@@ -953,27 +954,32 @@ Strategy or Branch attention.
 ## Autonomous Admission
 
 Admission is a role-separated mathematical membrane. It begins only when one
-exact frozen Candidate is explicitly advanced. Existing owner references are
-traversed mechanically to resolve only the transitive mathematical revisions
-actually relied upon by that claim. Case preparation copies no workspace-wide
-dossier, creates no semantic-closure manifest, and does not expand the basis
-because other related material exists.
+exact OPEN `admission_ready` Candidate is explicitly advanced. Existing owner
+references are traversed mechanically to resolve only the transitive
+mathematical revisions actually relied upon by that claim. Case preparation
+copies no workspace-wide dossier, creates no semantic-closure manifest, and
+does not expand the basis because other related material exists.
 
-An independent reviewer owns exact findings, concrete objections,
-non-inferences, cited basis, and a proof-neutral disposition. Deterministic or
+One author- and triage-disjoint direct-child reviewer owns exact findings,
+concrete objections, non-inferences, cited basis, and either
+`material_objection` or `no_material_objection`. Deterministic or
 formal checking is conditional: when the mathematics requires it, its exact
 result enters through ordinary custody and Evidence and may be cited; it does
-not define Admission ancestry. An Admission role disjoint from both the
-Candidate author and the independent reviewer makes the exact Admission
-Decision. Provider, process, or model diversity may
+not define Admission ancestry. A different direct-child Admission role,
+disjoint from the root, Candidate author, A1 triage reviewer, and independent
+reviewer, makes the exact `reject` or `authorize_exact_delta` Decision.
+Provider, process, or model diversity may
 strengthen Evidence but does not substitute for role separation or a valid
 proof.
 
-Case, review, and decision persistence stops before canonical mutation, A1
-resolution, Mission closeout or rebind, Context invalidation, derived
-regeneration, or disclosure. A separately authorized canonical writer may later
-apply only the exact admitted delta atomically; the canonical result, never
-closeout, then warrants Strategy reaction. The retained schema-9
+Case, Review, and Decision persist as immutable reserved Evidence through the
+existing Raw Capture/CAS and command/journal owners. Persistence stops before
+canonical mutation, A1 resolution, Mission closeout or rebind, Context
+invalidation, derived regeneration, or disclosure. The exclusive external
+controller writer may
+apply only the exact authorizing Decision's symmetric project delta atomically
+at the inactive checkpoint boundary; the canonical result, never closeout,
+then warrants Strategy reaction. The retained schema-9
 `admission_case`, `admission_review`, `admission_decision`,
 `admission_canonical_transaction`, and `hold_resolution` surfaces are not
 reactivated for this route.
@@ -1221,6 +1227,9 @@ The direct successor's current source route has:
   fixed-cut read path without changing the nine-operation root console;
 - source-only exact-child Candidate A1 triage with `usage`, `retrieve`, and
   `submit`, not yet deployed;
+- source-only complete-claim Case, role-disjoint Review and Decision,
+  Decision-bound symmetric canonical writer, inactive authority rebind, and
+  canonical-result-driven one-successor closeout route, not yet deployed;
 - Strategy-selected formal execution through a separate narrow Host action,
   deterministic Session-before-effect, Workstation-owned Attempt custody,
   restart reconciliation without relaunch, and explicit correction basis;
@@ -1242,7 +1251,9 @@ read-only provenance.
 
 Source integration, exact deployment, live smoke, and long-Mission health are
 separate claims. [Status](../../Status.md) owns exact release and runtime truth.
-Canonical Admission, canonical mutation, and public disclosure remain
-unavailable. The historical-read projection described above is deployed in
-release `0000000000000000000000000000000000000000`; the Candidate A1 triage
-reviewer is implemented only in later source.
+Complete-claim Admission and the exclusive inactive canonical-result route are
+implemented only in later source and remain unavailable on the deployed Host;
+public disclosure remains unavailable to the Mission. The historical-read
+projection described above is deployed in release
+`0000000000000000000000000000000000000000`; Candidate A1 triage and terminal
+liveness remain later source.

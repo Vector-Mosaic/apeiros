@@ -33,6 +33,31 @@ class ResearchStateValidatorTests(unittest.TestCase):
     def error_messages(self, state: dict) -> list[str]:
         return [item.message for item in validate_state(state).errors]
 
+    def terminal_state(self, disposition: str) -> dict:
+        state = copy.deepcopy(self.state)
+        state["project"]["proof_status"] = disposition
+        state["project"].pop("active_target")
+        state["project"]["admitted_result"] = {
+            "target": "riemann_hypothesis",
+            "disposition": disposition,
+            "theorem_or_counterexample_claim": (
+                "Every nontrivial zero of the Riemann zeta function has real part 1/2."
+                if disposition == "proved"
+                else "A nontrivial zero of the Riemann zeta function has real part other than 1/2."
+            ),
+            "candidate_ref": {
+                "mission_id": "mission.rh.autonomous.test",
+                "candidate_id": f"candidate.rh.{disposition}.test",
+                "revision": 3,
+                "digest_sha256": "a" * 64,
+            },
+            "admission_decision_ref": {
+                "decision_id": f"admission-decision.rh.{disposition}.test",
+                "digest_sha256": "b" * 64,
+            },
+        }
+        return state
+
     def test_canonical_state_is_valid(self) -> None:
         result = validate_file(STATE_PATH)
         self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
@@ -40,6 +65,110 @@ class ResearchStateValidatorTests(unittest.TestCase):
         self.assertEqual(result.counts["counterexamples"], 142)
         self.assertEqual(result.counts["sources"], 98)
         self.assertEqual(result.counts["receipts"], 126)
+
+    def test_symmetric_terminal_results_are_valid_without_rewriting_frontier_history(self) -> None:
+        for disposition in ("proved", "disproved"):
+            with self.subTest(disposition=disposition):
+                state = self.terminal_state(disposition)
+                result = validate_state(state)
+                self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
+                self.assertEqual(
+                    next(
+                        item for item in state["obligations"] if item["id"] == "obligation.B0"
+                    )["proof_status"],
+                    "unproved",
+                )
+                self.assertEqual(
+                    next(
+                        item for item in state["claims"] if item["id"] == "claim.T-001"
+                    )["audit_verdict"],
+                    "unproved_gap",
+                )
+
+    def test_incomplete_project_requires_active_target_and_forbids_admitted_result(self) -> None:
+        missing_target = copy.deepcopy(self.state)
+        missing_target["project"].pop("active_target")
+        self.assertTrue(
+            any(
+                "is required while project.proof_status is incomplete" in item
+                for item in self.error_messages(missing_target)
+            )
+        )
+
+        premature_result = copy.deepcopy(self.state)
+        premature_result["project"]["admitted_result"] = self.terminal_state("proved")[
+            "project"
+        ]["admitted_result"]
+        self.assertTrue(
+            any(
+                "must be absent while project.proof_status is incomplete" in item
+                for item in self.error_messages(premature_result)
+            )
+        )
+
+        malformed_status = copy.deepcopy(self.state)
+        malformed_status["project"]["proof_status"] = {}
+        self.assertTrue(
+            any(
+                "must be exactly incomplete, proved, or disproved" in item
+                for item in self.error_messages(malformed_status)
+            )
+        )
+
+    def test_terminal_project_requires_result_and_forbids_active_target(self) -> None:
+        missing_result = copy.deepcopy(self.state)
+        missing_result["project"]["proof_status"] = "proved"
+        self.assertTrue(
+            any(
+                "must be an object for a proved or disproved project" in item
+                for item in self.error_messages(missing_result)
+            )
+        )
+
+        retained_target = self.terminal_state("disproved")
+        retained_target["project"]["active_target"] = "claim.T-001"
+        self.assertTrue(
+            any(
+                "must be absent after a canonical proof or disproof is admitted" in item
+                for item in self.error_messages(retained_target)
+            )
+        )
+
+    def test_terminal_result_must_match_status_and_exact_rh_authority_refs(self) -> None:
+        mismatch = self.terminal_state("proved")
+        mismatch["project"]["admitted_result"]["disposition"] = "disproved"
+        self.assertTrue(
+            any(
+                "must exactly match project.proof_status" in item
+                for item in self.error_messages(mismatch)
+            )
+        )
+
+        malformed = self.terminal_state("disproved")
+        result = malformed["project"]["admitted_result"]
+        result["target"] = "another_conjecture"
+        result["theorem_or_counterexample_claim"] = "   "
+        result["candidate_ref"]["revision"] = 0
+        result["candidate_ref"]["digest_sha256"] = "not-a-digest"
+        result["admission_decision_ref"]["digest_sha256"] = "not-a-digest"
+        messages = self.error_messages(malformed)
+        self.assertTrue(any("must equal riemann_hypothesis" in item for item in messages))
+        self.assertTrue(any("must be a non-empty string" in item for item in messages))
+        self.assertTrue(any("greater than or equal to 1" in item for item in messages))
+        self.assertGreaterEqual(
+            sum("64-character hexadecimal SHA-256" in item for item in messages),
+            2,
+        )
+
+    def test_terminal_result_rejects_unknown_authority_fields(self) -> None:
+        state = self.terminal_state("proved")
+        state["project"]["admitted_result"]["confidence_score"] = 1
+        state["project"]["admitted_result"]["candidate_ref"]["case_ref"] = "case.extra"
+        messages = self.error_messages(state)
+        self.assertGreaterEqual(
+            sum("unknown key for Research State v2" in item for item in messages),
+            2,
+        )
 
     def test_both_hankel_obligations_are_permanent_gates(self) -> None:
         state = copy.deepcopy(self.state)

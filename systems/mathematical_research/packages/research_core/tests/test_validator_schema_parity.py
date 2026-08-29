@@ -44,7 +44,7 @@ class ResearchStateSchemaParityTests(unittest.TestCase):
         )
         return [
             ([], ("schema_version", "kind", "project", "status_model", "canonical_objects", "obligations", "dag", "claims", "counterexamples", "sources", "audit_receipts")),
-            (["project"], ("id", "title", "lifecycle_status", "proof_status", "as_of")),
+            (["project"], ("id", "title", "lifecycle_status", "proof_status", "as_of", "active_target")),
             (["status_model"], ("audit_verdicts", "claim_types", "dag_roles", "lifecycle_statuses", "rh_chain_statuses", "counterexample_record_kinds", "route_effects", "route_decisions", "receipt_kinds", "prohibited_inputs")),
             (["canonical_objects", 0], ("id", "symbol", "definition", "domain")),
             (["obligations", 0], ("id", "label", "statement", "proof_status", "lifecycle_status")),
@@ -125,6 +125,50 @@ class ResearchStateSchemaParityTests(unittest.TestCase):
         state["claims"][0]["refutation"] = None
         errors = validate_state(state).errors
         self.assertTrue(any("must have JSON type object" in item.message for item in errors))
+
+    def test_terminal_admitted_result_schema_is_closed_and_exact(self) -> None:
+        state = copy.deepcopy(self.state)
+        project = state["project"]
+        project["proof_status"] = "proved"
+        project.pop("active_target")
+        project["admitted_result"] = {
+            "target": "riemann_hypothesis",
+            "disposition": "proved",
+            "theorem_or_counterexample_claim": "Every nontrivial zeta zero has real part 1/2.",
+            "candidate_ref": {
+                "mission_id": "mission.rh.test",
+                "candidate_id": "candidate.rh.proof.test",
+                "revision": 1,
+                "digest_sha256": "a" * 64,
+            },
+            "admission_decision_ref": {
+                "decision_id": "admission-decision.rh.proof.test",
+                "digest_sha256": "b" * 64,
+            },
+        }
+        self.assertTrue(validate_state(state).ok)
+
+        for field in (
+            "target",
+            "disposition",
+            "theorem_or_counterexample_claim",
+            "candidate_ref",
+            "admission_decision_ref",
+        ):
+            with self.subTest(field=field):
+                invalid = copy.deepcopy(state)
+                invalid["project"]["admitted_result"].pop(field)
+                self.assertFalse(validate_state(invalid).ok)
+
+        unknown = copy.deepcopy(state)
+        unknown["project"]["admitted_result"]["reviewer_count"] = 2
+        self.assertTrue(
+            any(
+                item.location == "$.project.admitted_result.reviewer_count"
+                and "unknown field under schema" in item.message
+                for item in validate_state(unknown).errors
+            )
+        )
 
 
 if __name__ == "__main__":

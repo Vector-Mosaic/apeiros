@@ -27,9 +27,27 @@ from .candidate_a1_triage import (
     CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX,
     CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE,
     CANDIDATE_A1_TRIAGE_INVALIDATED,
+    CandidateA1Ref,
     CandidateA1TriageRecord,
     candidate_a1_triage_evidence_id,
     candidate_a1_triage_from_evidence,
+)
+from .complete_claim_admission import (
+    ADMISSION_CASE_EVIDENCE_SUBTYPE,
+    ADMISSION_DECISION_AUTHORIZE,
+    ADMISSION_DECISION_EVIDENCE_SUBTYPE,
+    ADMISSION_RESERVED_PREFIXES,
+    ADMISSION_RESERVED_SUBTYPES,
+    ADMISSION_REVIEW_EVIDENCE_SUBTYPE,
+    ADMISSION_REVIEW_NO_MATERIAL_OBJECTION,
+    AdmissionCaseRecord,
+    AdmissionDecisionRecord,
+    AdmissionEvidenceRef,
+    AdmissionOwnerRevisionRef,
+    AdmissionReviewRecord,
+    admission_case_from_evidence,
+    admission_decision_from_evidence,
+    admission_review_from_evidence,
 )
 from .evidence_store import (
     BlobRecord,
@@ -728,10 +746,21 @@ _SUCCESSOR_LOCAL_ROOT_DIGEST_SENTINEL = "0" * 64
 _RAW_CAPTURE_CANONICAL_AUTHORITY_SENTINEL = "0" * 64
 _EVIDENCE_MEANING_COMMAND_KIND = "commit_evidence_meaning_revision"
 _CANDIDATE_A1_TRIAGE_COMMAND_KIND = "commit_candidate_a1_triage_revision"
+_ADMISSION_CASE_COMMAND_KIND = "commit_complete_claim_admission_case"
+_ADMISSION_REVIEW_COMMAND_KIND = "commit_complete_claim_admission_review"
+_ADMISSION_DECISION_COMMAND_KIND = "commit_complete_claim_admission_decision"
+_ADMISSION_COMMAND_KINDS = frozenset(
+    {
+        _ADMISSION_CASE_COMMAND_KIND,
+        _ADMISSION_REVIEW_COMMAND_KIND,
+        _ADMISSION_DECISION_COMMAND_KIND,
+    }
+)
 _EVIDENCE_REVISION_COMMAND_KINDS = frozenset(
     {
         _EVIDENCE_MEANING_COMMAND_KIND,
         _CANDIDATE_A1_TRIAGE_COMMAND_KIND,
+        *_ADMISSION_COMMAND_KINDS,
     }
 )
 _SUCCESSOR_STORAGE_COMMAND_KINDS = frozenset(
@@ -1303,6 +1332,53 @@ class CommandOutcome:
     result: Mapping[str, Any]
 
 
+@dataclass(frozen=True, slots=True)
+class AdmittedResultRebindResult:
+    """Exact readback of one inactive canonical-authority rebind."""
+
+    mission_id: str
+    project_id: str
+    workspace_root: str
+    selected_release_sha: str
+    admission_decision_id: str
+    admission_decision_digest: str
+    source_canonical_authority_digest: str
+    target_canonical_authority_digest: str
+    predecessor_checkpoint_ref: str
+    project_commit: int
+    root_digest: str
+    transition_digest: str
+    idempotent: bool
+    successor_admitted: bool = False
+
+    def to_mapping(self) -> Mapping[str, Any]:
+        return MappingProxyType(
+            {
+                "schema_version": (
+                    "mathematical_research.admitted_result_rebind_result.v1"
+                ),
+                "mission_id": self.mission_id,
+                "project_id": self.project_id,
+                "workspace_root": self.workspace_root,
+                "selected_release_sha": self.selected_release_sha,
+                "admission_decision_ref": {
+                    "id": self.admission_decision_id,
+                    "digest_sha256": self.admission_decision_digest,
+                },
+                "source_canonical_authority_digest": (
+                    self.source_canonical_authority_digest
+                ),
+                "target_canonical_authority_digest": (
+                    self.target_canonical_authority_digest
+                ),
+                "predecessor_checkpoint_ref": self.predecessor_checkpoint_ref,
+                "successor_admitted": self.successor_admitted,
+                "project_commit": self.project_commit,
+                "idempotent": self.idempotent,
+            }
+        )
+
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -1371,6 +1447,11 @@ class CandidateA1StoreBinding:
     triage_evidence_payload_digest: str | None
     triage_record: Mapping[str, Any] | None
     triage_source: Mapping[str, Any] | None
+    admission_decision_id: str | None
+    admission_decision_digest: str | None
+    admitted_result: Mapping[str, Any] | None
+    admission_project_commit: int | None
+    admission_transition_digest: str | None
     resolution_id: str | None
     resolution_authorization: Mapping[str, Any] | None
     resolution: Mapping[str, Any] | None
@@ -1403,6 +1484,12 @@ class CandidateA1StoreBinding:
                 "triage_source",
                 deep_freeze(self.triage_source),
             )
+        if self.admitted_result is not None:
+            object.__setattr__(
+                self,
+                "admitted_result",
+                deep_freeze(self.admitted_result),
+            )
         for label, value in (
             ("root digest", self.root_digest),
             ("canonical authority", self.canonical_authority_digest),
@@ -1424,6 +1511,16 @@ class CandidateA1StoreBinding:
         if self.hold_lifecycle not in {"open", "resolved"}:
             raise ValueError("Candidate A1 lifecycle must be open or resolved")
         has_resolution = self.resolution_id is not None
+        admission_values = (
+            self.admission_decision_id,
+            self.admission_decision_digest,
+            self.admitted_result,
+            self.admission_project_commit,
+            self.admission_transition_digest,
+        )
+        has_admission = self.admission_decision_id is not None
+        if any((value is None) != (not has_admission) for value in admission_values):
+            raise ValueError("Candidate A1 Admission terminal fields are not exact")
         triage_values = (
             self.triage_disposition,
             self.triage_evidence_id,
@@ -1435,13 +1532,13 @@ class CandidateA1StoreBinding:
         has_triage = self.triage_disposition is not None
         if any((value is None) != (not has_triage) for value in triage_values):
             raise ValueError("Candidate A1 triage fields are not exact")
-        if has_resolution and has_triage:
+        if has_resolution and (has_triage or has_admission):
             raise ValueError(
-                "Candidate A1 cannot have retired resolution and current triage"
+                "Candidate A1 cannot combine retired resolution with current Admission"
             )
         triage_invalidated = self.triage_disposition == CANDIDATE_A1_TRIAGE_INVALIDATED
         if (self.hold_lifecycle == "resolved") != (
-            has_resolution or triage_invalidated
+            has_resolution or triage_invalidated or has_admission
         ) or any(
             (value is None) != (not has_resolution)
             for value in (
@@ -1497,6 +1594,57 @@ class CandidateA1StoreBinding:
                 or triage.payload_digest != self.triage_evidence_payload_digest
             ):
                 raise ValueError("Candidate A1 triage readback is stale")
+        if has_admission:
+            admitted = self.admitted_result
+            assert admitted is not None
+            decision_ref = admitted.get("admission_decision_ref")
+            candidate_ref = admitted.get("candidate_ref")
+            if (
+                self.triage_disposition != CANDIDATE_A1_TRIAGE_ADMISSION_READY
+                or set(admitted)
+                != {
+                    "target",
+                    "disposition",
+                    "theorem_or_counterexample_claim",
+                    "candidate_ref",
+                    "admission_decision_ref",
+                }
+                or admitted.get("target") != "riemann_hypothesis"
+                or admitted.get("disposition") not in {"proved", "disproved"}
+                or not isinstance(candidate_ref, Mapping)
+                or set(candidate_ref)
+                != {
+                    "mission_id",
+                    "candidate_id",
+                    "revision",
+                    "digest_sha256",
+                }
+                or not isinstance(candidate_ref.get("mission_id"), str)
+                or not candidate_ref["mission_id"]
+                or candidate_ref.get("candidate_id") != self.candidate_id
+                or candidate_ref.get("revision") != self.candidate_revision
+                or candidate_ref.get("digest_sha256") != self.candidate_digest
+                or not isinstance(decision_ref, Mapping)
+                or decision_ref
+                != {
+                    "decision_id": self.admission_decision_id,
+                    "digest_sha256": self.admission_decision_digest,
+                }
+                or not isinstance(self.admission_decision_digest, str)
+                or re.fullmatch(
+                    r"[0-9a-f]{64}", self.admission_decision_digest
+                )
+                is None
+                or not isinstance(self.admission_project_commit, int)
+                or isinstance(self.admission_project_commit, bool)
+                or self.admission_project_commit < 1
+                or not isinstance(self.admission_transition_digest, str)
+                or re.fullmatch(
+                    r"[0-9a-f]{64}", self.admission_transition_digest
+                )
+                is None
+            ):
+                raise ValueError("Candidate A1 Admission terminal binding is stale")
         if has_resolution:
             if set(self.resolution_authorization or {}) != {
                 "command_request_digest",
@@ -1564,6 +1712,11 @@ class CandidateA1StoreBinding:
             "triage_evidence_payload_digest": self.triage_evidence_payload_digest,
             "triage_record": deep_thaw(self.triage_record),
             "triage_source": deep_thaw(self.triage_source),
+            "admission_decision_id": self.admission_decision_id,
+            "admission_decision_digest": self.admission_decision_digest,
+            "admitted_result": deep_thaw(self.admitted_result),
+            "admission_project_commit": self.admission_project_commit,
+            "admission_transition_digest": self.admission_transition_digest,
             "resolution_id": self.resolution_id,
             "resolution_authorization": deep_thaw(self.resolution_authorization),
             "resolution": deep_thaw(self.resolution),
@@ -5054,15 +5207,105 @@ def _evidence_from_semantic_record(
 def _candidate_author_root_thread(
     connection: sqlite3.Connection,
     candidate: Mapping[str, Any],
+    *,
+    candidate_revision: int | None = None,
+    candidate_digest: str | None = None,
 ) -> str | None:
+    """Resolve the root that authored one exact Candidate revision.
+
+    Native Candidates carry their Executive Epoch directly.  Formal-attempt
+    Candidates intentionally carry formal mathematical provenance instead, so
+    their author is reconstructed from the immutable Candidate commit and the
+    unique Executive Epoch lifecycle containing that project commit.  This
+    uses existing causal custody rather than adding a second author record.
+    """
+
     provenance = candidate.get("provenance")
-    if not isinstance(provenance, Mapping):
-        return None
-    executive_epoch_id = provenance.get("executive_epoch_id")
-    if provenance.get("kind") != "native_executive_epoch" or not isinstance(
-        executive_epoch_id, str
+    executive_epoch_id: str | None = None
+    if isinstance(provenance, Mapping) and provenance.get("kind") == (
+        "native_executive_epoch"
     ):
-        return None
+        declared_epoch = provenance.get("executive_epoch_id")
+        if isinstance(declared_epoch, str):
+            executive_epoch_id = declared_epoch
+
+    if executive_epoch_id is None:
+        candidate_id = candidate.get("candidate_id")
+        mission_id = candidate.get("mission_id")
+        if (
+            not isinstance(candidate_id, str)
+            or not isinstance(mission_id, str)
+            or not isinstance(candidate_revision, int)
+            or candidate_revision < 1
+            or not isinstance(candidate_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None
+        ):
+            return None
+        persisted = connection.execute(
+            "SELECT payload_digest FROM candidate_revision "
+            "WHERE object_id = ? AND revision = ?",
+            (candidate_id, candidate_revision),
+        ).fetchone()
+        if persisted is None or str(persisted["payload_digest"]) != candidate_digest:
+            raise WorkspaceIntegrityError(
+                "Candidate author reconstruction does not bind the exact revision"
+            )
+        changed_head = f"candidate:{candidate_id}@{candidate_revision}"
+        matching_commits: list[int] = []
+        for row in connection.execute(
+            "SELECT project_commit_no, changed_heads_json FROM transition_journal "
+            "WHERE command_kind = 'commit_candidate_revision' "
+            "ORDER BY project_commit_no"
+        ):
+            changed = loads_strict_json_object(
+                '{"items":' + str(row["changed_heads_json"]) + "}"
+            )["items"]
+            if changed_head in changed:
+                matching_commits.append(int(row["project_commit_no"]))
+        if len(matching_commits) != 1:
+            if not matching_commits:
+                return None
+            raise WorkspaceIntegrityError(
+                "Candidate revision has ambiguous authoring transitions"
+            )
+        candidate_commit = matching_commits[0]
+        containing_epochs: list[str] = []
+        for row in connection.execute(
+            "SELECT DISTINCT executive_epoch_id FROM executive_epoch_event "
+            "WHERE mission_id = ? ORDER BY executive_epoch_id",
+            (mission_id,),
+        ):
+            epoch_id = str(row["executive_epoch_id"])
+            epoch_chain = _read_executive_epoch_events_from_connection(
+                connection,
+                executive_epoch_id=epoch_id,
+                mission_id=mission_id,
+            )
+            bound_events = tuple(
+                item for item in epoch_chain if str(item["event_kind"]) == "bound"
+            )
+            if len(bound_events) != 1:
+                continue
+            bound_commit = int(bound_events[0]["project_commit_no"])
+            terminal_commits = tuple(
+                int(item["project_commit_no"])
+                for item in epoch_chain
+                if str(item["event_kind"])
+                in {"checkpointed", "failed_before_checkpoint"}
+            )
+            if bound_commit < candidate_commit and not any(
+                terminal_commit < candidate_commit
+                for terminal_commit in terminal_commits
+            ):
+                containing_epochs.append(epoch_id)
+        if len(containing_epochs) != 1:
+            if not containing_epochs:
+                return None
+            raise WorkspaceIntegrityError(
+                "Candidate commit belongs to an ambiguous Executive Epoch"
+            )
+        executive_epoch_id = containing_epochs[0]
+
     chain = _read_executive_epoch_events_from_connection(
         connection,
         executive_epoch_id=executive_epoch_id,
@@ -5155,7 +5398,12 @@ def _validate_candidate_a1_triage_inputs(
         raise StaleCommandError(
             "Candidate A1 triage reviewer is not the active root's exact direct child"
         )
-    candidate_author_root = _candidate_author_root_thread(connection, candidate)
+    candidate_author_root = _candidate_author_root_thread(
+        connection,
+        candidate,
+        candidate_revision=candidate_ref.revision,
+        candidate_digest=candidate_ref.digest_sha256,
+    )
     historical_author = candidate.get("author")
     historical_principal = (
         historical_author.get("principal_id")
@@ -5252,6 +5500,367 @@ def _validate_candidate_a1_triage_inputs(
             raise StaleCommandError(
                 "Candidate A1 triage cited Evidence is absent, stale, or cross-Mission"
             )
+
+
+def _admission_evidence_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    evidence_id: str,
+    subtype: str,
+) -> EvidenceItemRevision | None:
+    payload = _successor_evidence_payload_from_connection(
+        connection,
+        evidence_id=evidence_id,
+        revision=1,
+    )
+    if payload is None:
+        return None
+    record = payload.get("record")
+    evidence = _evidence_from_semantic_record(record, revision=1)
+    if evidence.subtype != subtype:
+        raise WorkspaceIntegrityError(
+            "complete-claim Admission Evidence identity has the wrong subtype"
+        )
+    return evidence
+
+
+def _candidate_admission_source_closure_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    mission_id: str,
+    candidate_ref: CandidateA1Ref,
+) -> tuple[AdmissionOwnerRevisionRef, ...]:
+    """Reconstruct only the exact owner graph authored by the Candidate."""
+
+    from .mission_executive import OwnerRevisionRef
+
+    allowed = {"evidence", "context", "branch", "candidate"}
+    root = OwnerRevisionRef(
+        "candidate",
+        candidate_ref.candidate_id,
+        candidate_ref.revision,
+        candidate_ref.digest_sha256,
+    )
+    def outgoing(reference: Any) -> tuple[Any, ...]:
+        if reference.kind != "evidence":
+            resolved = _resolve_direct_checkpoint_owner_from_connection(
+                connection,
+                reference,
+                mission_id=mission_id,
+            )
+            if reference.kind == "candidate":
+                document = resolved.validated_document
+                rows = list(document.get("supporting_refs", ()))
+                for edge in document.get("argument_edges", ()):
+                    rows.extend(edge["authority"].get("refs", ()))
+                return tuple(
+                    OwnerRevisionRef(
+                        kind=str(item["kind"]),
+                        identity=str(item["id"]),
+                        revision=int(item["revision"]),
+                        payload_sha256=str(item["digest_sha256"]),
+                    )
+                    for item in rows
+                    if item["kind"] in allowed
+                )
+            if reference.kind == "branch":
+                return tuple(
+                    item
+                    for item in _direct_checkpoint_exact_owner_refs(
+                        resolved.validated_document.get("owner_refs", ())
+                    )
+                    if item.kind in allowed
+                )
+            return tuple(resolved.outgoing_refs)
+        payload = _successor_evidence_payload_from_connection(
+            connection,
+            evidence_id=reference.identity,
+            revision=reference.revision,
+        )
+        if payload is None:
+            raise StaleCommandError("Admission Evidence basis is absent")
+        record = payload["record"]
+        full_record = {**record, "revision": reference.revision}
+        if (
+            canonical_payload(full_record).sha256 != reference.payload_sha256
+            or record.get("subject", {}).get("mission_id") != mission_id
+            or record.get("subtype") in ADMISSION_RESERVED_SUBTYPES
+            or record.get("subtype") == CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE
+        ):
+            raise WorkspaceIntegrityError(
+                "Admission Evidence basis is stale, cross-Mission, or reserved"
+            )
+        refs = _direct_checkpoint_exact_owner_refs(
+            (
+                record.get("subject", {}).get("interpreted_owner_inputs", ()),
+                record.get("subject", {}).get("dependencies", ()),
+            )
+        )
+        return tuple(refs)
+
+    root_outgoing = outgoing(root)
+    pending = {
+        canonical_json_bytes(item.to_mapping()): item
+        for item in root_outgoing
+        if item.kind in allowed and item != root
+    }
+    closure: dict[bytes, object] = {}
+    root_key = canonical_json_bytes(root.to_mapping())
+    while pending:
+        key = min(pending)
+        reference = pending.pop(key)
+        if key in closure or key == root_key:
+            continue
+        closure[key] = reference
+        for nested in outgoing(reference):
+            nested_key = canonical_json_bytes(nested.to_mapping())
+            if (
+                nested.kind in allowed
+                and nested_key != root_key
+                and nested_key not in closure
+            ):
+                pending[nested_key] = nested
+    return tuple(
+        AdmissionOwnerRevisionRef(
+            kind=closure[key].kind,
+            identity=closure[key].identity,
+            revision=closure[key].revision,
+            payload_sha256=closure[key].payload_sha256,
+        )
+        for key in sorted(closure)
+    )
+
+
+def _admission_case_from_connection(
+    connection: sqlite3.Connection,
+    case_ref: AdmissionEvidenceRef,
+) -> AdmissionCaseRecord:
+    evidence = _admission_evidence_from_connection(
+        connection,
+        evidence_id=case_ref.evidence_id,
+        subtype=ADMISSION_CASE_EVIDENCE_SUBTYPE,
+    )
+    if evidence is None:
+        raise StaleCommandError("Admission Case is absent")
+    record = admission_case_from_evidence(evidence)
+    if record.payload_digest != case_ref.payload_sha256 or case_ref.revision != 1:
+        raise StaleCommandError("Admission Case ref is stale")
+    return record
+
+
+def _admission_review_from_connection(
+    connection: sqlite3.Connection,
+    review_ref: AdmissionEvidenceRef,
+) -> AdmissionReviewRecord:
+    evidence = _admission_evidence_from_connection(
+        connection,
+        evidence_id=review_ref.evidence_id,
+        subtype=ADMISSION_REVIEW_EVIDENCE_SUBTYPE,
+    )
+    if evidence is None:
+        raise StaleCommandError("Admission Review is absent")
+    record = admission_review_from_evidence(evidence)
+    if record.payload_digest != review_ref.payload_sha256 or review_ref.revision != 1:
+        raise StaleCommandError("Admission Review ref is stale")
+    return record
+
+
+def _admission_capture_matches_actor(
+    connection: sqlite3.Connection,
+    *,
+    source_rows: Sequence[AuxiliaryWrite | _PreparedAuxiliary],
+    mission_id: str,
+    actor: Any,
+) -> None:
+    rows = tuple(
+        item for item in source_rows if item.table is AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE
+    )
+    if len(rows) != 1 or int(rows[0].values["source_ordinal"]) != 0 or int(
+        rows[0].values["artifact_ordinal"]
+    ) != 0:
+        raise WorkspaceIntegrityError(
+            "Admission submission requires exactly captured artifact zero"
+        )
+    capture = connection.execute(
+        "SELECT mission_id, capture_kind, assignment_id, provenance_json "
+        "FROM raw_capture WHERE capture_id = ?",
+        (rows[0].values["capture_id"],),
+    ).fetchone()
+    provenance = (
+        None
+        if capture is None
+        else loads_strict_json_object(str(capture["provenance_json"]))
+    )
+    if (
+        capture is None
+        or str(capture["mission_id"]) != mission_id
+        or str(capture["capture_kind"]) != "output"
+        or str(capture["assignment_id"]) != actor.thread_id
+        or provenance.get("bridge") != "native_host_observation"
+        or provenance.get("root_thread_id") != actor.root_thread_id
+        or provenance.get("parent_thread_id") != actor.parent_thread_id
+        or provenance.get("child_thread_id") != actor.thread_id
+    ):
+        raise StaleCommandError(
+            "Admission submission capture differs from its exact granted child"
+        )
+
+
+def _validate_complete_claim_admission_inputs(
+    store: "WorkspaceStore",
+    connection: sqlite3.Connection,
+    source: _SuccessorStorageCommandSource,
+    prepared_auxiliary: Sequence[AuxiliaryWrite | _PreparedAuxiliary],
+) -> None:
+    """Enforce exact eligibility, closure, roles, order, and zero-effect state."""
+
+    if source.command_kind not in _ADMISSION_COMMAND_KINDS:
+        return
+    evidence = _evidence_from_semantic_record(source.semantic_payload.get("record"), revision=1)
+    try:
+        if source.command_kind == _ADMISSION_CASE_COMMAND_KIND:
+            record: AdmissionCaseRecord | AdmissionReviewRecord | AdmissionDecisionRecord = (
+                admission_case_from_evidence(evidence)
+            )
+        elif source.command_kind == _ADMISSION_REVIEW_COMMAND_KIND:
+            record = admission_review_from_evidence(evidence)
+        else:
+            record = admission_decision_from_evidence(evidence)
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "complete-claim Admission Evidence violates its reserved contract"
+        ) from exc
+    if source.target_head_key != f"evidence:{evidence.evidence_id}":
+        raise WorkspaceIntegrityError("Admission target identity is stale")
+
+    candidate_ref = record.candidate_ref
+    candidate_row = connection.execute(
+        "SELECT payload_json, payload_digest FROM candidate_revision "
+        "WHERE object_id = ? AND revision = ?",
+        (candidate_ref.candidate_id, candidate_ref.revision),
+    ).fetchone()
+    if candidate_row is None or str(candidate_row["payload_digest"]) != candidate_ref.digest_sha256:
+        raise StaleCommandError("Admission Candidate revision is absent or stale")
+    candidate = loads_strict_json_object(str(candidate_row["payload_json"]))
+    metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton = 1").fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("Admission has no workspace metadata")
+    a1 = _candidate_a1_material(
+        store,
+        connection,
+        candidate=candidate,
+        candidate_revision=candidate_ref.revision,
+        candidate_digest=candidate_ref.digest_sha256,
+        metadata=metadata,
+        require_open=True,
+    )
+    if a1["triage_disposition"] != CANDIDATE_A1_TRIAGE_ADMISSION_READY:
+        raise StaleCommandError("Admission requires persisted admission_ready triage")
+    triage_evidence = _admission_evidence_from_connection(
+        connection,
+        evidence_id=str(a1["triage_evidence_id"]),
+        subtype=CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE,
+    )
+    # The generic loader above intentionally accepts only an exact requested subtype.
+    if triage_evidence is None:
+        raise WorkspaceIntegrityError("Admission-ready triage Evidence is absent")
+    triage = candidate_a1_triage_from_evidence(triage_evidence)
+
+    if isinstance(record, AdmissionCaseRecord):
+        expected_triage = AdmissionEvidenceRef(
+            triage.evidence.evidence_id, triage.evidence.revision, triage.payload_digest
+        )
+        complete_claim = candidate.get("complete_target_claim")
+        if (
+            record.project_id != store.project_id
+            or record.triage_ref != expected_triage
+            or not isinstance(complete_claim, Mapping)
+            or complete_claim.get("target") != "riemann_hypothesis"
+            or record.candidate_disposition != complete_claim.get("disposition")
+            or record.exact_claim != candidate.get("exact_statement")
+            or record.candidate_author_thread_id
+            != _candidate_author_root_thread(
+                connection,
+                candidate,
+                candidate_revision=candidate_ref.revision,
+                candidate_digest=candidate_ref.digest_sha256,
+            )
+            or record.triage_reviewer_thread_id != triage.reviewer.reviewer_thread_id
+        ):
+            raise StaleCommandError("Admission Case differs from the eligible exact A1")
+        expected_closure = _candidate_admission_source_closure_from_connection(
+            connection, mission_id=candidate_ref.mission_id, candidate_ref=candidate_ref
+        )
+        if record.source_closure != expected_closure:
+            raise StaleCommandError(
+                "Admission Case source closure is not the exact Candidate-authored basis"
+            )
+        if any(
+            item.table is AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE
+            for item in prepared_auxiliary
+        ):
+            raise WorkspaceIntegrityError("Admission Case does not accept submission bytes")
+        return
+
+    case = _admission_case_from_connection(connection, record.case_ref)
+    if case.candidate_ref != candidate_ref:
+        raise StaleCommandError("Admission record differs from its exact Case Candidate")
+    case_ref = AdmissionEvidenceRef(case.evidence.evidence_id, 1, case.payload_digest)
+    if record.case_ref != case_ref:
+        raise StaleCommandError("Admission record Case ref is stale")
+    forbidden_threads = {
+        case.candidate_author_thread_id,
+        case.triage_reviewer_thread_id,
+        record.reviewer.root_thread_id if isinstance(record, AdmissionReviewRecord) else record.admitter.root_thread_id,
+    }
+    if isinstance(record, AdmissionReviewRecord):
+        if record.reviewer.thread_id in forbidden_threads:
+            raise StaleCommandError("Admission reviewer has a conflicting prior role")
+        authorized_basis = {
+            *case.source_closure,
+            AdmissionOwnerRevisionRef(
+                kind="candidate",
+                identity=case.candidate_ref.candidate_id,
+                revision=case.candidate_ref.revision,
+                payload_sha256=case.candidate_ref.digest_sha256,
+            ),
+        }
+        if any(item not in authorized_basis for item in record.cited_basis):
+            raise StaleCommandError("Admission Review cites material outside the exact Case")
+        _admission_capture_matches_actor(
+            connection,
+            source_rows=prepared_auxiliary,
+            mission_id=candidate_ref.mission_id,
+            actor=record.reviewer,
+        )
+        return
+
+    review = _admission_review_from_connection(connection, record.review_ref)
+    if review.case_ref != case_ref or review.candidate_ref != candidate_ref:
+        raise StaleCommandError("Admission Decision review ref is stale")
+    if record.admitter.thread_id in {
+        *forbidden_threads,
+        review.reviewer.thread_id,
+    }:
+        raise StaleCommandError("Admission admitter has a conflicting prior role")
+    if (
+        record.disposition == ADMISSION_DECISION_AUTHORIZE
+        and review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
+    ):
+        raise StaleCommandError(
+            "authorize_exact_delta requires an exact no_material_objection review"
+        )
+    if record.canonical_result_binding is not None and (
+        record.canonical_result_binding["candidate_disposition"] != case.candidate_disposition
+        or record.canonical_result_binding["exact_claim"] != case.exact_claim
+    ):
+        raise StaleCommandError("Admission canonical-result binding differs from its Case")
+    _admission_capture_matches_actor(
+        connection,
+        source_rows=prepared_auxiliary,
+        mission_id=candidate_ref.mission_id,
+        actor=record.admitter,
+    )
 
 
 def _typed_command_source_binding(
@@ -6128,7 +6737,29 @@ def _candidate_a1_material(
     triage_invalidated = (
         triage is not None and triage.disposition == CANDIDATE_A1_TRIAGE_INVALIDATED
     )
-    if require_open and (resolutions or triage_invalidated):
+    admitted_terminal = _current_admitted_result_from_connection(
+        connection,
+        project_id=store.project_id,
+        mission_id=candidate_mission_id,
+    )
+    candidate_admission = None
+    if admitted_terminal is not None:
+        admitted_candidate_ref = admitted_terminal["admitted_result"]["candidate_ref"]
+        if admitted_candidate_ref == {
+            "mission_id": candidate_mission_id,
+            "candidate_id": candidate["candidate_id"],
+            "revision": candidate_revision,
+            "digest_sha256": candidate_digest,
+        }:
+            candidate_admission = admitted_terminal
+    if candidate_admission is not None and (
+        triage is None
+        or triage.disposition != CANDIDATE_A1_TRIAGE_ADMISSION_READY
+    ):
+        raise WorkspaceIntegrityError(
+            "canonical admitted result lacks admission_ready triage for its exact A1"
+        )
+    if require_open and (resolutions or triage_invalidated or candidate_admission):
         raise StaleCommandError(
             "Candidate registration requires its exact A1 hold to remain open"
         )
@@ -6257,7 +6888,11 @@ def _candidate_a1_material(
         "alert_id": route_ids.alert_id,
         "hold_id": route_ids.hold_id,
         "scope": scope,
-        "hold_lifecycle": ("resolved" if resolutions or triage_invalidated else "open"),
+        "hold_lifecycle": (
+            "resolved"
+            if resolutions or triage_invalidated or candidate_admission
+            else "open"
+        ),
         "triage_disposition": (None if triage is None else triage.disposition),
         "triage_evidence_id": (None if triage is None else triage.evidence.evidence_id),
         "triage_evidence_revision": (
@@ -6269,6 +6904,29 @@ def _candidate_a1_material(
         "triage_record": (None if triage is None else triage.evidence.to_payload()),
         "triage_source": (
             None if triage_readback is None else triage_readback["source"]
+        ),
+        "admission_decision_id": (
+            None
+            if candidate_admission is None
+            else candidate_admission["admission_decision_ref"]["id"]
+        ),
+        "admission_decision_digest": (
+            None
+            if candidate_admission is None
+            else candidate_admission["admission_decision_ref"]["digest_sha256"]
+        ),
+        "admitted_result": (
+            None if candidate_admission is None else candidate_admission["admitted_result"]
+        ),
+        "admission_project_commit": (
+            None
+            if candidate_admission is None
+            else candidate_admission["project_commit"]
+        ),
+        "admission_transition_digest": (
+            None
+            if candidate_admission is None
+            else candidate_admission["transition_digest"]
         ),
         "resolution_id": resolution_id,
         "resolution_authorization": resolution_authorization,
@@ -6962,6 +7620,325 @@ def _validate_source_to_writes(
 
 
 
+_ADMITTED_RESULT_REBIND_COMMAND_KIND = "rebind_admitted_result"
+_ADMITTED_RESULT_REBIND_CONTRACT = (
+    "mathematical_research.admitted_result_rebind.v1"
+)
+_ADMITTED_RESULT_REBIND_ACTOR = "workstation-admitted-result-rebind"
+_ADMITTED_RESULT_REBIND_AUTHORIZATION_KEYS = frozenset(
+    {
+        "authority_kind",
+        "contract",
+        "project_id",
+        "mission_id",
+        "admitted_result",
+        "source_canonical_authority",
+        "source_canonical_authority_digest",
+        "target_canonical_authority",
+        "target_canonical_authority_digest",
+        "selected_release_sha",
+        "predecessor_checkpoint_ref",
+    }
+)
+
+
+def _admitted_result_rebind_authorization(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    journal: _ValidatedTransitionJournalRow | sqlite3.Row,
+    expected_source_authority_digest: str | None = None,
+    expected_target_authority_digest: str | None = None,
+) -> Mapping[str, Any]:
+    """Validate one exact canonical result rebind from retained authority.
+
+    The journal is the only durable rebind fact.  Admission records remain
+    proof-neutral; this validator proves that the exceptional authority delta
+    is exactly the one derived from one persisted authorizing Decision.
+    """
+
+    journal_row = journal.row if isinstance(journal, _ValidatedTransitionJournalRow) else journal
+    if str(journal_row["command_kind"]) != _ADMITTED_RESULT_REBIND_COMMAND_KIND:
+        raise WorkspaceIntegrityError("admitted-result rebind command kind is stale")
+    if isinstance(journal, _ValidatedTransitionJournalRow) and (
+        journal.changed_heads
+        or journal.auxiliary_writes
+        or journal.evidence_head_advances
+    ):
+        raise WorkspaceIntegrityError(
+            "admitted-result rebind must not change owner or auxiliary state"
+        )
+    try:
+        authorization = loads_strict_json_object(
+            str(journal_row["authorization_json"])
+        )
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "admitted-result rebind authorization is not strict JSON"
+        ) from exc
+    source_authority = authorization.get("source_canonical_authority")
+    target_authority = authorization.get("target_canonical_authority")
+    source_digest = authorization.get("source_canonical_authority_digest")
+    target_digest = authorization.get("target_canonical_authority_digest")
+    checkpoint_ref = authorization.get("predecessor_checkpoint_ref")
+    admitted_result = authorization.get("admitted_result")
+    if (
+        set(authorization) != _ADMITTED_RESULT_REBIND_AUTHORIZATION_KEYS
+        or authorization.get("authority_kind") != "admitted_result_rebind"
+        or authorization.get("contract") != _ADMITTED_RESULT_REBIND_CONTRACT
+        or authorization.get("project_id") != project_id
+        or not isinstance(authorization.get("mission_id"), str)
+        or not authorization["mission_id"]
+        or not isinstance(source_authority, Mapping)
+        or not isinstance(target_authority, Mapping)
+        or not isinstance(source_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", source_digest) is None
+        or not isinstance(target_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", target_digest) is None
+        or source_digest == target_digest
+        or not isinstance(authorization.get("selected_release_sha"), str)
+        or re.fullmatch(r"[0-9a-f]{40}", authorization["selected_release_sha"])
+        is None
+        or not isinstance(checkpoint_ref, Mapping)
+        or set(checkpoint_ref) != {"checkpoint_id", "payload_sha256"}
+        or not isinstance(checkpoint_ref.get("checkpoint_id"), str)
+        or not checkpoint_ref["checkpoint_id"]
+        or not isinstance(checkpoint_ref.get("payload_sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", checkpoint_ref["payload_sha256"])
+        is None
+        or not isinstance(admitted_result, Mapping)
+    ):
+        raise WorkspaceIntegrityError(
+            "admitted-result rebind authorization has the wrong closed binding"
+        )
+    source_validated = _validated_current_canonical_authority_json(
+        canonical_payload(source_authority).text
+    )
+    target_validated = _validated_current_canonical_authority_json(
+        canonical_payload(target_authority).text
+    )
+    if (
+        canonical_payload(source_validated).sha256 != source_digest
+        or canonical_payload(target_validated).sha256 != target_digest
+        or target_validated["source_commit"]
+        != authorization["selected_release_sha"]
+        or (
+            expected_source_authority_digest is not None
+            and source_digest != expected_source_authority_digest
+        )
+        or (
+            expected_target_authority_digest is not None
+            and target_digest != expected_target_authority_digest
+        )
+        or str(journal_row["canonical_effect"]) != "exact_authorized_delta"
+    ):
+        raise WorkspaceIntegrityError(
+            "admitted-result rebind authority delta is stale"
+        )
+
+    checkpoint = _read_continuation_checkpoint_from_connection(
+        connection,
+        checkpoint_id=str(checkpoint_ref["checkpoint_id"]),
+        mission_id=str(authorization["mission_id"]),
+    )
+    if (
+        checkpoint is None
+        or checkpoint["payload_digest"] != checkpoint_ref["payload_sha256"]
+        or int(checkpoint["project_commit_no"])
+        >= int(journal_row["project_commit_no"])
+    ):
+        raise WorkspaceIntegrityError(
+            "admitted-result rebind predecessor checkpoint is absent or stale"
+        )
+
+    candidate_ref = admitted_result.get("candidate_ref")
+    decision_ref = admitted_result.get("admission_decision_ref")
+    if (
+        set(admitted_result)
+        != {
+            "target",
+            "disposition",
+            "theorem_or_counterexample_claim",
+            "candidate_ref",
+            "admission_decision_ref",
+        }
+        or admitted_result.get("target") != "riemann_hypothesis"
+        or admitted_result.get("disposition") not in {"proved", "disproved"}
+        or not isinstance(
+            admitted_result.get("theorem_or_counterexample_claim"), str
+        )
+        or not admitted_result["theorem_or_counterexample_claim"].strip()
+        or not isinstance(candidate_ref, Mapping)
+        or not isinstance(decision_ref, Mapping)
+        or set(decision_ref) != {"decision_id", "digest_sha256"}
+        or not isinstance(decision_ref.get("decision_id"), str)
+        or not decision_ref["decision_id"]
+        or not isinstance(decision_ref.get("digest_sha256"), str)
+        or re.fullmatch(r"[0-9a-f]{64}", decision_ref["digest_sha256"])
+        is None
+    ):
+        raise WorkspaceIntegrityError(
+            "admitted-result rebind result binding is invalid"
+        )
+    evidence = _admission_evidence_from_connection(
+        connection,
+        evidence_id=str(decision_ref["decision_id"]),
+        subtype=ADMISSION_DECISION_EVIDENCE_SUBTYPE,
+    )
+    if evidence is None:
+        raise WorkspaceIntegrityError(
+            "admitted-result rebind Admission Decision is absent"
+        )
+    try:
+        decision = admission_decision_from_evidence(evidence)
+        from .canonical_admission import admitted_result_from_decision
+
+        expected_result = admitted_result_from_decision(decision)
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "admitted-result rebind Admission Decision is invalid"
+        ) from exc
+    if (
+        decision.disposition != ADMISSION_DECISION_AUTHORIZE
+        or decision.payload_digest != decision_ref["digest_sha256"]
+        or deep_thaw(expected_result) != deep_thaw(admitted_result)
+        or decision.candidate_ref.to_payload() != candidate_ref
+        or decision.candidate_ref.mission_id != authorization["mission_id"]
+    ):
+        raise WorkspaceIntegrityError(
+            "admitted-result rebind differs from its exact Admission Decision"
+        )
+    return deep_freeze(authorization)
+
+
+def _current_admitted_result_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    mission_id: str,
+) -> Mapping[str, Any] | None:
+    """Read the terminal result only from its exact current rebind journal.
+
+    Candidate/A1 and Admission records remain proof-neutral.  This projection
+    therefore does not infer canonical truth from their consensus: it returns a
+    result only when the Store's current canonical authority is the exact target
+    of the controller-owned admitted-result rebind.
+    """
+
+    rows = tuple(
+        connection.execute(
+            "SELECT * FROM transition_journal WHERE command_kind = ? "
+            "ORDER BY project_commit_no",
+            (_ADMITTED_RESULT_REBIND_COMMAND_KIND,),
+        )
+    )
+    if not rows:
+        return None
+    metadata = connection.execute(
+        "SELECT canonical_authority_digest FROM workspace_metadata "
+        "WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError(
+            "admitted-result projection lacks workspace metadata"
+        )
+    current_authority_digest = str(metadata["canonical_authority_digest"])
+    matching: list[Mapping[str, Any]] = []
+    canonical_result: Mapping[str, Any] | None = None
+    for row in rows:
+        try:
+            changed_heads = loads_strict_json(str(row["changed_heads_json"]))
+            auxiliary_writes = loads_strict_json(
+                str(row["auxiliary_writes_json"])
+            )
+            evidence_advances = loads_strict_json(
+                str(row["evidence_head_advances_json"])
+            )
+            authorization = _admitted_result_rebind_authorization(
+                connection,
+                project_id=project_id,
+                journal=row,
+            )
+        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise WorkspaceIntegrityError(
+                "admitted-result projection journal is invalid"
+            ) from exc
+        if (
+            str(row["project_id"]) != project_id
+            or str(row["actor"]) != _ADMITTED_RESULT_REBIND_ACTOR
+            or changed_heads != []
+            or auxiliary_writes != []
+            or evidence_advances != []
+            or canonical_payload(auxiliary_writes).sha256
+            != str(row["auxiliary_writes_digest"])
+            or canonical_payload(evidence_advances).sha256
+            != str(row["evidence_head_advances_digest"])
+        ):
+            raise WorkspaceIntegrityError(
+                "admitted-result projection journal changed noncanonical state"
+            )
+        transition_body = {
+            "sequence_no": int(row["sequence_no"]),
+            "project_id": str(row["project_id"]),
+            "project_commit_no": int(row["project_commit_no"]),
+            "command_id": str(row["command_id"]),
+            "command_kind": str(row["command_kind"]),
+            "request_digest": str(row["request_digest"]),
+            "actor": str(row["actor"]),
+            "writer_epoch": int(row["writer_epoch"]),
+            "changed_heads": changed_heads,
+            "auxiliary_writes_digest": str(row["auxiliary_writes_digest"]),
+            "evidence_head_advances_digest": str(
+                row["evidence_head_advances_digest"]
+            ),
+            "authorization_digest": canonical_payload(authorization).sha256,
+            "canonical_effect": str(row["canonical_effect"]),
+            "predecessor_digest": row["predecessor_digest"],
+            "created_at": str(row["created_at"]),
+        }
+        if _digest(canonical_json_bytes(transition_body)) != str(
+            row["digest_sha256"]
+        ):
+            raise WorkspaceIntegrityError(
+                "admitted-result projection journal digest is stale"
+            )
+        if authorization["mission_id"] != mission_id:
+            raise WorkspaceIntegrityError(
+                "admitted-result projection crossed its Mission boundary"
+            )
+        result = authorization["admitted_result"]
+        if canonical_result is None:
+            canonical_result = result
+        elif deep_thaw(canonical_result) != deep_thaw(result):
+            raise WorkspaceIntegrityError(
+                "admitted-result rebind history contains conflicting terminal truth"
+            )
+        if authorization["target_canonical_authority_digest"] == (
+            current_authority_digest
+        ):
+            matching.append(
+                deep_freeze(
+                    {
+                        "admitted_result": deep_thaw(result),
+                        "admission_decision_ref": {
+                            "id": result["admission_decision_ref"]["decision_id"],
+                            "digest_sha256": result["admission_decision_ref"][
+                                "digest_sha256"
+                            ],
+                        },
+                        "project_commit": int(row["project_commit_no"]),
+                        "transition_digest": str(row["digest_sha256"]),
+                        "canonical_authority_digest": current_authority_digest,
+                    }
+                )
+            )
+    if len(matching) != 1:
+        raise WorkspaceIntegrityError(
+            "current canonical authority has no unique admitted-result rebind"
+        )
+    return matching[0]
+
+
 def _command_canonical_effect(command_kind: str) -> str:
     return (
         "exact_authorized_delta"
@@ -6970,6 +7947,7 @@ def _command_canonical_effect(command_kind: str) -> str:
             "persist_admission_canonical_receipt",
             "complete_admission_canonical_rebind",
             "upgrade_dot6_successor",
+            _ADMITTED_RESULT_REBIND_COMMAND_KIND,
         }
         else "none"
     )
@@ -12510,9 +13488,11 @@ class WorkspaceStore:
         if (
             record.subtype == CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE
             or record.evidence_id.startswith(CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX)
+            or record.subtype in ADMISSION_RESERVED_SUBTYPES
+            or record.evidence_id.startswith(ADMISSION_RESERVED_PREFIXES)
         ):
             raise ValueError(
-                "Candidate A1 triage Evidence requires its dedicated independent-review route"
+                "reserved Candidate/Admission Evidence requires its dedicated role-separated route"
             )
         if record.availability_state != "verified_available" or record.blob_roles:
             raise ValueError(
@@ -12839,6 +13819,758 @@ class WorkspaceStore:
             expected_target_payload_digest=None,
             dependency_heads=None,
             expected_canonical_authority_digest=(expected_canonical_authority_digest),
+        )
+
+    def _commit_complete_claim_admission_record(
+        self,
+        *,
+        executive_epoch_id: str,
+        record: AdmissionCaseRecord | AdmissionReviewRecord | AdmissionDecisionRecord,
+        source: Mapping[str, Any] | None,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        if type(record) not in {
+            AdmissionCaseRecord,
+            AdmissionReviewRecord,
+            AdmissionDecisionRecord,
+        }:
+            raise TypeError("complete-claim Admission requires one exact typed record")
+        record.verify_prepared()
+        evidence = record.evidence
+        command_kind = {
+            AdmissionCaseRecord: _ADMISSION_CASE_COMMAND_KIND,
+            AdmissionReviewRecord: _ADMISSION_REVIEW_COMMAND_KIND,
+            AdmissionDecisionRecord: _ADMISSION_DECISION_COMMAND_KIND,
+        }[type(record)]
+        expected_subtype = {
+            AdmissionCaseRecord: ADMISSION_CASE_EVIDENCE_SUBTYPE,
+            AdmissionReviewRecord: ADMISSION_REVIEW_EVIDENCE_SUBTYPE,
+            AdmissionDecisionRecord: ADMISSION_DECISION_EVIDENCE_SUBTYPE,
+        }[type(record)]
+        if (
+            evidence.revision != 1
+            or evidence.subtype != expected_subtype
+            or evidence.blob_roles
+            or evidence.availability_state != "verified_available"
+            or evidence.canonical_effect != "none"
+        ):
+            raise ValueError("complete-claim Admission Evidence boundary is invalid")
+        sources: list[Mapping[str, Any]] = []
+        auxiliary: list[AuxiliaryWrite] = [
+            AuxiliaryWrite(
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                {
+                    "evidence_id": evidence.evidence_id,
+                    "revision": 1,
+                    "subtype": evidence.subtype,
+                    "subject_json": deep_thaw(evidence.subject),
+                    "exact_scope_json": {"scope": evidence.exact_scope},
+                    "rigor": evidence.rigor,
+                    "limitations_json": list(evidence.limitations),
+                    "non_inferences_json": list(evidence.non_inferences),
+                    "security_json": {"classification": evidence.security_classification},
+                    "retention_json": {"policy": evidence.retention},
+                    "availability_state": evidence.availability_state,
+                    "payload_digest": record.payload_digest,
+                },
+            )
+        ]
+        if type(record) is AdmissionCaseRecord:
+            if source is not None:
+                raise ValueError("Admission Case is mechanically derived and accepts no bytes")
+        else:
+            if not isinstance(source, Mapping) or set(source) != {
+                "capture_id",
+                "artifact_ordinal",
+                "exact_scope",
+            }:
+                raise ValueError("Admission submission requires one exact captured source")
+            actor_provenance = (
+                record.reviewer if type(record) is AdmissionReviewRecord else record.admitter
+            )
+            expected_scope: dict[str, Any] = {
+                "kind": (
+                    "complete_claim_admission_review_submission"
+                    if type(record) is AdmissionReviewRecord
+                    else "complete_claim_admission_decision_submission"
+                ),
+                "candidate_id": record.candidate_ref.candidate_id,
+                "candidate_revision": record.candidate_ref.revision,
+                "candidate_digest": record.candidate_ref.digest_sha256,
+                "case_id": record.case_ref.evidence_id,
+                "case_digest": record.case_ref.payload_sha256,
+                "grant_id": actor_provenance.grant_id,
+            }
+            if type(record) is AdmissionDecisionRecord:
+                expected_scope.update(
+                    {
+                        "review_id": record.review_ref.evidence_id,
+                        "review_digest": record.review_ref.payload_sha256,
+                    }
+                )
+            if (
+                source["artifact_ordinal"] != 0
+                or source["exact_scope"] != expected_scope
+            ):
+                raise ValueError("Admission submission scope differs from its exact record")
+            source_row = {
+                "source_ordinal": 0,
+                "capture_id": _require_text(source["capture_id"], "Admission capture_id"),
+                "artifact_ordinal": 0,
+                "exact_scope": expected_scope,
+            }
+            sources.append(source_row)
+            auxiliary.append(
+                AuxiliaryWrite(
+                    AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE,
+                    {
+                        "evidence_id": evidence.evidence_id,
+                        "evidence_revision": 1,
+                        "source_ordinal": 0,
+                        "capture_id": source_row["capture_id"],
+                        "artifact_ordinal": 0,
+                        "exact_scope_json": expected_scope,
+                    },
+                )
+            )
+        evidence_payload = evidence.to_payload()
+        if canonical_payload(evidence_payload).sha256 != record.payload_digest:
+            raise ValueError("complete-claim Admission payload digest is stale")
+        semantic_record = dict(evidence_payload)
+        semantic_record.pop("revision")
+        semantic_payload = {
+            "record": semantic_record,
+            "sources": sources,
+            "interpreted_inputs": [],
+        }
+        return self._apply_successor_storage_command(
+            family=RevisionCommandFamily.EVIDENCE,
+            lease=lease,
+            command_id=_require_text(command_id, "command_id"),
+            actor=_require_text(actor, "actor"),
+            command_kind=command_kind,
+            executive_epoch_id=_require_text(executive_epoch_id, "executive_epoch_id"),
+            request={
+                "evidence_id": evidence.evidence_id,
+                "semantic_payload_digest": canonical_payload(semantic_payload).sha256,
+            },
+            semantic_payload=semantic_payload,
+            auxiliary_writes=tuple(auxiliary),
+            evidence_head_advances=(
+                EvidenceHeadAdvance(
+                    evidence_id=evidence.evidence_id,
+                    target_revision=1,
+                    target_payload_digest=record.payload_digest,
+                ),
+            ),
+            target_head_key=f"evidence:{evidence.evidence_id}",
+            expected_target_revision=None,
+            expected_target_payload_digest=None,
+            dependency_heads=None,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+        )
+
+    def commit_complete_claim_admission_case(
+        self,
+        *,
+        executive_epoch_id: str,
+        record: AdmissionCaseRecord,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        return self._commit_complete_claim_admission_record(
+            executive_epoch_id=executive_epoch_id,
+            record=record,
+            source=None,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+        )
+
+    def commit_complete_claim_admission_review(
+        self,
+        *,
+        executive_epoch_id: str,
+        record: AdmissionReviewRecord,
+        source: Mapping[str, Any],
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        return self._commit_complete_claim_admission_record(
+            executive_epoch_id=executive_epoch_id,
+            record=record,
+            source=source,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+        )
+
+    def commit_complete_claim_admission_decision(
+        self,
+        *,
+        executive_epoch_id: str,
+        record: AdmissionDecisionRecord,
+        source: Mapping[str, Any],
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        return self._commit_complete_claim_admission_record(
+            executive_epoch_id=executive_epoch_id,
+            record=record,
+            source=source,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+        )
+
+    def read_complete_claim_admission_case(
+        self,
+        case_ref: AdmissionEvidenceRef,
+    ) -> AdmissionCaseRecord:
+        with self._connection(read_only=True) as connection:
+            return _admission_case_from_connection(connection, case_ref)
+
+    def read_complete_claim_admission_review(
+        self,
+        review_ref: AdmissionEvidenceRef,
+    ) -> AdmissionReviewRecord:
+        with self._connection(read_only=True) as connection:
+            return _admission_review_from_connection(connection, review_ref)
+
+    def read_complete_claim_admission_decision(
+        self,
+        decision_ref: AdmissionEvidenceRef,
+    ) -> AdmissionDecisionRecord:
+        with self._connection(read_only=True) as connection:
+            evidence = _admission_evidence_from_connection(
+                connection,
+                evidence_id=decision_ref.evidence_id,
+                subtype=ADMISSION_DECISION_EVIDENCE_SUBTYPE,
+            )
+            if evidence is None:
+                raise StaleCommandError("Admission Decision is absent")
+            record = admission_decision_from_evidence(evidence)
+            if record.payload_digest != decision_ref.payload_sha256 or decision_ref.revision != 1:
+                raise StaleCommandError("Admission Decision ref is stale")
+            return record
+
+    def rebind_admitted_result(
+        self,
+        *,
+        mission_id: str,
+        admission_decision_ref: AdmissionEvidenceRef,
+        source_canonical_authority_digest: str,
+        target_canonical_snapshot: CanonicalStateSnapshot,
+        selected_release_sha: str,
+        dry_run: bool = False,
+    ) -> AdmittedResultRebindResult:
+        """Bind one admitted result while the Mission is inactive at checkpoint.
+
+        This is the sole Mathematical-Research Store mutation used by the
+        operator-owned canonical writer.  It does not decide mathematics,
+        alter owner heads, admit a successor, or publish anything.  It only
+        advances the Workspace's canonical authority to the exact selected
+        release whose Research State already contains the Decision-derived
+        admitted result.
+        """
+
+        mission_id = _require_text(mission_id, "mission_id")
+        if type(dry_run) is not bool:
+            raise TypeError("dry_run must be bool")
+        if type(admission_decision_ref) is not AdmissionEvidenceRef:
+            raise TypeError(
+                "admitted-result rebind requires an exact AdmissionEvidenceRef"
+            )
+        if (
+            not isinstance(source_canonical_authority_digest, str)
+            or re.fullmatch(
+                r"[0-9a-f]{64}", source_canonical_authority_digest
+            )
+            is None
+        ):
+            raise ValueError(
+                "source_canonical_authority_digest must be lowercase SHA-256"
+            )
+        if (
+            not isinstance(selected_release_sha, str)
+            or re.fullmatch(r"[0-9a-f]{40}", selected_release_sha) is None
+        ):
+            raise ValueError("selected_release_sha must be one full Git SHA")
+
+        target_authority = _verified_live_canonical_authority(
+            target_canonical_snapshot
+        )
+        target_authority_payload = canonical_payload(target_authority)
+        if target_authority["source_commit"] != selected_release_sha:
+            raise StaleCommandError(
+                "selected release differs from the target canonical snapshot"
+            )
+
+        request = {
+            "contract": _ADMITTED_RESULT_REBIND_CONTRACT,
+            "project_id": self.project_id,
+            "mission_id": mission_id,
+            "admission_decision_ref": admission_decision_ref.to_payload(),
+            "source_canonical_authority_digest": (
+                source_canonical_authority_digest
+            ),
+            "target_canonical_authority_digest": target_authority_payload.sha256,
+            "selected_release_sha": selected_release_sha,
+        }
+        command_material = canonical_payload(request)
+        command_id = f"admitted-result-rebind:{command_material.sha256}"
+        bound_request = canonical_payload(
+            {
+                "project_id": self.project_id,
+                "root_identity": self.paths.root_identity,
+                "command_id": command_id,
+                "command_kind": _ADMITTED_RESULT_REBIND_COMMAND_KIND,
+                "actor": _ADMITTED_RESULT_REBIND_ACTOR,
+                "request": request,
+                "canonical_effect": "exact_authorized_delta",
+            }
+        )
+        now = self._clock()
+        outcome: CommandOutcome
+
+        with self._connection() as connection:
+            self.paths.revalidate_physical(
+                require_root=True, require_database=True
+            )
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                replay = self._replay_if_present(
+                    connection,
+                    command_id=command_id,
+                    actor=_ADMITTED_RESULT_REBIND_ACTOR,
+                    request_digest=bound_request.sha256,
+                )
+                if replay is not None:
+                    connection.execute("ROLLBACK")
+                    outcome = replay
+                else:
+                    metadata = self._metadata(connection)
+                    source_authority = _validated_current_canonical_authority_json(
+                        str(metadata["canonical_authority_json"])
+                    )
+                    if (
+                        int(metadata["schema_version"]) != 9
+                        or int(metadata["root_digest_version"]) != 5
+                        or str(metadata["operating_mode"]) != "mission_runtime"
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "admitted-result rebind requires schema9/root5 Mission mode"
+                        )
+                    if (
+                        metadata["current_writer_epoch"] is not None
+                        or str(metadata["lifecycle"]) != "quiesced"
+                    ):
+                        raise StaleWriterError(
+                            "admitted-result rebind requires one inactive quiesced Mission"
+                        )
+                    if (
+                        str(metadata["canonical_authority_digest"])
+                        != source_canonical_authority_digest
+                        or canonical_payload(source_authority).sha256
+                        != source_canonical_authority_digest
+                    ):
+                        raise StaleCommandError(
+                            "admitted-result rebind source canonical authority is stale"
+                        )
+                    if source_canonical_authority_digest == (
+                        target_authority_payload.sha256
+                    ):
+                        raise StaleCommandError(
+                            "canonical authority already equals the selected target without the exact rebind"
+                        )
+
+                    active_epochs = _active_executive_epoch_chains_from_connection(
+                        connection,
+                        mission_id,
+                    )
+                    checkpoint = _latest_mission_checkpoint_from_connection(
+                        connection,
+                        mission_id,
+                    )
+                    latest_epoch_event = connection.execute(
+                        "SELECT executive_epoch_id, event_kind, project_commit_no "
+                        "FROM executive_epoch_event WHERE mission_id = ? "
+                        "ORDER BY project_commit_no DESC, event_ordinal DESC LIMIT 1",
+                        (mission_id,),
+                    ).fetchone()
+                    if (
+                        active_epochs
+                        or checkpoint is None
+                        or latest_epoch_event is None
+                        or str(latest_epoch_event["event_kind"]) != "checkpointed"
+                        or str(latest_epoch_event["executive_epoch_id"])
+                        != checkpoint["executive_epoch_id"]
+                        or int(latest_epoch_event["project_commit_no"])
+                        != int(checkpoint["project_commit_no"])
+                    ):
+                        raise StaleCommandError(
+                            "admitted-result rebind requires the exact natural checkpoint boundary"
+                        )
+
+                    evidence = _admission_evidence_from_connection(
+                        connection,
+                        evidence_id=admission_decision_ref.evidence_id,
+                        subtype=ADMISSION_DECISION_EVIDENCE_SUBTYPE,
+                    )
+                    if evidence is None:
+                        raise StaleCommandError(
+                            "admitted-result rebind Admission Decision is absent"
+                        )
+                    decision = admission_decision_from_evidence(evidence)
+                    if (
+                        admission_decision_ref.revision != 1
+                        or decision.payload_digest
+                        != admission_decision_ref.payload_sha256
+                        or decision.disposition != ADMISSION_DECISION_AUTHORIZE
+                        or decision.candidate_ref.mission_id != mission_id
+                    ):
+                        raise StaleCommandError(
+                            "admitted-result rebind requires one exact authorizing Decision"
+                        )
+
+                    candidate_ref = decision.candidate_ref
+                    candidate_row = connection.execute(
+                        "SELECT payload_json, payload_digest FROM candidate_revision "
+                        "WHERE object_id = ? AND revision = ?",
+                        (candidate_ref.candidate_id, candidate_ref.revision),
+                    ).fetchone()
+                    if (
+                        candidate_row is None
+                        or str(candidate_row["payload_digest"])
+                        != candidate_ref.digest_sha256
+                    ):
+                        raise StaleCommandError(
+                            "admitted-result rebind Candidate is absent or stale"
+                        )
+                    candidate = loads_strict_json_object(
+                        str(candidate_row["payload_json"])
+                    )
+                    a1 = _candidate_a1_material(
+                        self,
+                        connection,
+                        candidate=candidate,
+                        candidate_revision=candidate_ref.revision,
+                        candidate_digest=candidate_ref.digest_sha256,
+                        metadata=metadata,
+                        require_open=True,
+                    )
+                    if a1["triage_disposition"] != (
+                        CANDIDATE_A1_TRIAGE_ADMISSION_READY
+                    ):
+                        raise StaleCommandError(
+                            "admitted-result rebind requires admission_ready A1 triage"
+                        )
+
+                    from .canonical_admission import admitted_result_from_decision
+
+                    admitted_result = admitted_result_from_decision(decision)
+                    target_project = target_canonical_snapshot.state.get("project")
+                    if (
+                        not isinstance(target_project, Mapping)
+                        or target_project.get("id") != self.project_id
+                        or target_project.get("proof_status")
+                        != admitted_result["disposition"]
+                        or deep_thaw(target_project.get("admitted_result"))
+                        != admitted_result
+                        or "active_target" in target_project
+                    ):
+                        raise StaleCommandError(
+                            "selected release does not contain the exact admitted result"
+                        )
+
+                    checkpoint_ref = {
+                        "checkpoint_id": checkpoint["checkpoint_id"],
+                        "payload_sha256": checkpoint["payload_digest"],
+                    }
+                    authorization = {
+                        "authority_kind": "admitted_result_rebind",
+                        "contract": _ADMITTED_RESULT_REBIND_CONTRACT,
+                        "project_id": self.project_id,
+                        "mission_id": mission_id,
+                        "admitted_result": admitted_result,
+                        "source_canonical_authority": deep_thaw(source_authority),
+                        "source_canonical_authority_digest": (
+                            source_canonical_authority_digest
+                        ),
+                        "target_canonical_authority": deep_thaw(target_authority),
+                        "target_canonical_authority_digest": (
+                            target_authority_payload.sha256
+                        ),
+                        "selected_release_sha": selected_release_sha,
+                        "predecessor_checkpoint_ref": checkpoint_ref,
+                    }
+                    authorization_payload = canonical_payload(authorization)
+                    current_commit = int(metadata["current_project_commit"])
+                    commit_no = current_commit + 1
+                    sequence_no = int(
+                        connection.execute(
+                            "SELECT COALESCE(MAX(sequence_no), 0) + 1 "
+                            "FROM transition_journal"
+                        ).fetchone()[0]
+                    )
+                    predecessor_digest = metadata["transition_head_digest"]
+                    last_epoch = int(
+                        connection.execute(
+                            "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                        ).fetchone()[0]
+                    )
+                    writer_epoch = last_epoch + 1
+                    writer_values = {
+                        "epoch": writer_epoch,
+                        "project_id": self.project_id,
+                        "owner": _ADMITTED_RESULT_REBIND_ACTOR,
+                        "lifecycle": "quiesced",
+                        "creation_basis": command_id,
+                        "predecessor_epoch": last_epoch or None,
+                        "takeover_evidence_json": None,
+                        "created_at": now,
+                        "closed_at": now,
+                    }
+                    connection.execute(
+                        "INSERT INTO writer_epoch("
+                        "epoch, project_id, owner, lifecycle, creation_basis, "
+                        "predecessor_epoch, takeover_evidence_json, created_at, "
+                        "closed_at, row_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            *(
+                                writer_values[column]
+                                for column in _WRITER_DIGEST_COLUMNS
+                            ),
+                            _writer_digest(writer_values),
+                        ),
+                    )
+
+                    changed_heads = canonical_payload([])
+                    auxiliary_writes = canonical_payload([])
+                    evidence_advances = canonical_payload([])
+                    transition_body = {
+                        "sequence_no": sequence_no,
+                        "project_id": self.project_id,
+                        "project_commit_no": commit_no,
+                        "command_id": command_id,
+                        "command_kind": _ADMITTED_RESULT_REBIND_COMMAND_KIND,
+                        "request_digest": bound_request.sha256,
+                        "actor": _ADMITTED_RESULT_REBIND_ACTOR,
+                        "writer_epoch": writer_epoch,
+                        "changed_heads": [],
+                        "auxiliary_writes_digest": auxiliary_writes.sha256,
+                        "evidence_head_advances_digest": evidence_advances.sha256,
+                        "authorization_digest": authorization_payload.sha256,
+                        "canonical_effect": "exact_authorized_delta",
+                        "predecessor_digest": predecessor_digest,
+                        "created_at": now,
+                    }
+                    transition_digest = _digest(
+                        canonical_json_bytes(transition_body)
+                    )
+                    root_digest = self._head_root_digest(
+                        connection,
+                        canonical_authority_digest=(
+                            target_authority_payload.sha256
+                        ),
+                    )
+                    connection.execute(
+                        "INSERT INTO project_commit("
+                        "commit_no, project_id, root_digest, canonical_authority_digest, "
+                        "transition_head_digest, command_id, created_by, created_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            commit_no,
+                            self.project_id,
+                            root_digest,
+                            target_authority_payload.sha256,
+                            transition_digest,
+                            command_id,
+                            _ADMITTED_RESULT_REBIND_ACTOR,
+                            now,
+                        ),
+                    )
+                    connection.execute(
+                        "INSERT INTO transition_journal("
+                        "sequence_no, project_id, project_commit_no, command_id, "
+                        "command_kind, request_digest, actor, writer_epoch, "
+                        "changed_heads_json, auxiliary_writes_json, "
+                        "auxiliary_writes_digest, authorization_json, "
+                        "evidence_head_advances_json, evidence_head_advances_digest, "
+                        "canonical_effect, predecessor_digest, digest_sha256, created_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            sequence_no,
+                            self.project_id,
+                            commit_no,
+                            command_id,
+                            _ADMITTED_RESULT_REBIND_COMMAND_KIND,
+                            bound_request.sha256,
+                            _ADMITTED_RESULT_REBIND_ACTOR,
+                            writer_epoch,
+                            changed_heads.text,
+                            auxiliary_writes.text,
+                            auxiliary_writes.sha256,
+                            authorization_payload.text,
+                            evidence_advances.text,
+                            evidence_advances.sha256,
+                            "exact_authorized_delta",
+                            predecessor_digest,
+                            transition_digest,
+                            now,
+                        ),
+                    )
+                    inner_result = {
+                        "schema_version": (
+                            "mathematical_research.admitted_result_rebind_result.v1"
+                        ),
+                        "mission_id": mission_id,
+                        "project_id": self.project_id,
+                        "workspace_root": str(self.paths.root),
+                        "selected_release_sha": selected_release_sha,
+                        "admission_decision_ref": {
+                            "id": admission_decision_ref.evidence_id,
+                            "digest_sha256": admission_decision_ref.payload_sha256,
+                        },
+                        "source_canonical_authority_digest": (
+                            source_canonical_authority_digest
+                        ),
+                        "target_canonical_authority_digest": (
+                            target_authority_payload.sha256
+                        ),
+                        "predecessor_checkpoint_ref": checkpoint["checkpoint_id"],
+                        "successor_admitted": False,
+                    }
+                    result_payload = canonical_payload(
+                        {
+                            "result": inner_result,
+                            "project_commit": commit_no,
+                            "root_digest": root_digest,
+                            "transition_digest": transition_digest,
+                            "changed_heads": [],
+                            "auxiliary_writes_digest": auxiliary_writes.sha256,
+                            "evidence_head_advances_digest": (
+                                evidence_advances.sha256
+                            ),
+                            "auxiliary_write_count": 0,
+                            "canonical_effect": "exact_authorized_delta",
+                        }
+                    )
+                    self._insert_command_result(
+                        connection,
+                        command_id=command_id,
+                        actor=_ADMITTED_RESULT_REBIND_ACTOR,
+                        request_digest=bound_request.sha256,
+                        writer_epoch=writer_epoch,
+                        result_payload=result_payload,
+                        project_commit_no=commit_no,
+                        created_at=now,
+                    )
+                    connection.execute(
+                        "UPDATE workspace_metadata SET canonical_authority_json = ?, "
+                        "canonical_authority_digest = ?, current_project_commit = ?, "
+                        "current_root_digest = ?, transition_head_digest = ?, "
+                        "updated_at = ? WHERE singleton = 1",
+                        (
+                            target_authority_payload.text,
+                            target_authority_payload.sha256,
+                            commit_no,
+                            root_digest,
+                            transition_digest,
+                            now,
+                        ),
+                    )
+                    persisted_journal = connection.execute(
+                        "SELECT * FROM transition_journal WHERE command_id = ?",
+                        (command_id,),
+                    ).fetchone()
+                    if persisted_journal is None:
+                        raise WorkspaceIntegrityError(
+                            "admitted-result rebind journal was not persisted"
+                        )
+                    _admitted_result_rebind_authorization(
+                        connection,
+                        project_id=self.project_id,
+                        journal=persisted_journal,
+                        expected_source_authority_digest=(
+                            source_canonical_authority_digest
+                        ),
+                        expected_target_authority_digest=(
+                            target_authority_payload.sha256
+                        ),
+                    )
+                    connection.execute("ROLLBACK" if dry_run else "COMMIT")
+                    outcome = CommandOutcome(
+                        command_id=command_id,
+                        writer_epoch=writer_epoch,
+                        replayed=False,
+                        project_commit=commit_no,
+                        root_digest=root_digest,
+                        transition_digest=transition_digest,
+                        changed_heads=(),
+                        result=_object_from_json(result_payload.text),
+                    )
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+        stored = outcome.result.get("result")
+        if not isinstance(stored, Mapping):
+            raise WorkspaceIntegrityError(
+                "admitted-result rebind result envelope is invalid"
+            )
+        return AdmittedResultRebindResult(
+            mission_id=str(stored["mission_id"]),
+            project_id=str(stored["project_id"]),
+            workspace_root=str(stored["workspace_root"]),
+            selected_release_sha=str(stored["selected_release_sha"]),
+            admission_decision_id=str(stored["admission_decision_ref"]["id"]),
+            admission_decision_digest=str(
+                stored["admission_decision_ref"]["digest_sha256"]
+            ),
+            source_canonical_authority_digest=str(
+                stored["source_canonical_authority_digest"]
+            ),
+            target_canonical_authority_digest=str(
+                stored["target_canonical_authority_digest"]
+            ),
+            predecessor_checkpoint_ref=str(
+                stored["predecessor_checkpoint_ref"]
+            ),
+            project_commit=outcome.project_commit,
+            root_digest=outcome.root_digest,
+            transition_digest=outcome.transition_digest,
+            idempotent=outcome.replayed,
+            successor_admitted=bool(stored["successor_admitted"]),
+        )
+
+    def read_admitted_result(self, mission_id: str) -> Mapping[str, Any] | None:
+        """Read canonical RH truth only from the exact current rebind boundary."""
+
+        mission_id = _require_text(mission_id, "mission_id")
+        with self._connection(read_only=True) as connection:
+            terminal = _current_admitted_result_from_connection(
+                connection,
+                project_id=self.project_id,
+                mission_id=mission_id,
+            )
+        return (
+            None
+            if terminal is None
+            else deep_freeze(deep_thaw(terminal["admitted_result"]))
         )
 
     def read_evidence_meaning_revision(
@@ -14450,6 +16182,12 @@ class WorkspaceStore:
                     successor_source,
                     frozen_auxiliary,
                 )
+                _validate_complete_claim_admission_inputs(
+                    self,
+                    connection,
+                    successor_source,
+                    frozen_auxiliary,
+                )
                 current_commit = int(metadata["current_project_commit"])
                 successor_semantic_noop = False
                 planned: list[tuple[RevisionWrite, Any, Any, Any, int, int | None]] = []
@@ -15284,9 +17022,21 @@ class WorkspaceStore:
                         closureless_native_evidence.add(identity)
                     if (
                         successor_source is not None
-                        and successor_source.command_kind
-                        == _EVIDENCE_MEANING_COMMAND_KIND
-                        and successor_source.semantic_payload.get("interpreted_inputs")
+                        and (
+                            (
+                                successor_source.command_kind
+                                == _EVIDENCE_MEANING_COMMAND_KIND
+                                and successor_source.semantic_payload.get(
+                                    "interpreted_inputs"
+                                )
+                            )
+                            or (
+                                successor_source.command_kind
+                                == _ADMISSION_CASE_COMMAND_KIND
+                                and str(item.values["subtype"])
+                                == ADMISSION_CASE_EVIDENCE_SUBTYPE
+                            )
+                        )
                     ):
                         closureless_derived_evidence.add(identity)
             elif item.table is AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE:
@@ -15784,6 +17534,45 @@ class WorkspaceStore:
             identity=candidate_id,
             revision=revision,
         )
+
+    def read_candidate_author_root_thread(
+        self,
+        candidate_ref: CandidateA1Ref,
+    ) -> str:
+        """Resolve the author root from exact persisted Candidate custody."""
+
+        if type(candidate_ref) is not CandidateA1Ref:
+            raise TypeError(
+                "Candidate author lookup requires one exact CandidateA1Ref"
+            )
+        with self._connection(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT payload_json, payload_digest FROM candidate_revision "
+                "WHERE object_id = ? AND revision = ?",
+                (candidate_ref.candidate_id, candidate_ref.revision),
+            ).fetchone()
+            if row is None or str(row["payload_digest"]) != (
+                candidate_ref.digest_sha256
+            ):
+                raise StaleCommandError(
+                    "Candidate author lookup does not bind the exact revision"
+                )
+            candidate = loads_strict_json_object(str(row["payload_json"]))
+            if candidate.get("mission_id") != candidate_ref.mission_id:
+                raise StaleCommandError(
+                    "Candidate author lookup belongs to another Mission"
+                )
+            author = _candidate_author_root_thread(
+                connection,
+                candidate,
+                candidate_revision=candidate_ref.revision,
+                candidate_digest=candidate_ref.digest_sha256,
+            )
+            if author is None:
+                raise WorkspaceIntegrityError(
+                    "Candidate author cannot be reconstructed from exact custody"
+                )
+            return author
 
 
     def read_candidate_a1_binding(
@@ -17668,6 +19457,75 @@ class WorkspaceStore:
                             "historical commit is absent from the validated journal chain"
                         )
                     command_kind = str(journal_row["command_kind"])
+                    if command_kind == _ADMITTED_RESULT_REBIND_COMMAND_KIND:
+                        rebind_authorization = (
+                            _admitted_result_rebind_authorization(
+                                connection,
+                                project_id=self.project_id,
+                                journal=validated_journal,
+                                expected_source_authority_digest=(
+                                    authority_at_commit
+                                ),
+                                expected_target_authority_digest=(
+                                    historical_authority
+                                ),
+                            )
+                        )
+                        result_document = loads_strict_json_object(
+                            str(result_row["result_json"])
+                        )
+                        rebind_result = result_document.get("result")
+                        decision_ref = rebind_authorization[
+                            "admitted_result"
+                        ]["admission_decision_ref"]
+                        checkpoint_ref = rebind_authorization[
+                            "predecessor_checkpoint_ref"
+                        ]
+                        if (
+                            root_digest_version != 5
+                            or str(journal_row["actor"])
+                            != _ADMITTED_RESULT_REBIND_ACTOR
+                            or not isinstance(rebind_result, Mapping)
+                            or set(rebind_result)
+                            != {
+                                "schema_version",
+                                "mission_id",
+                                "project_id",
+                                "workspace_root",
+                                "selected_release_sha",
+                                "admission_decision_ref",
+                                "source_canonical_authority_digest",
+                                "target_canonical_authority_digest",
+                                "predecessor_checkpoint_ref",
+                                "successor_admitted",
+                            }
+                            or rebind_result.get("schema_version")
+                            != "mathematical_research.admitted_result_rebind_result.v1"
+                            or rebind_result.get("mission_id")
+                            != rebind_authorization["mission_id"]
+                            or rebind_result.get("project_id") != self.project_id
+                            or rebind_result.get("selected_release_sha")
+                            != rebind_authorization["selected_release_sha"]
+                            or rebind_result.get("admission_decision_ref")
+                            != {
+                                "id": decision_ref["decision_id"],
+                                "digest_sha256": decision_ref["digest_sha256"],
+                            }
+                            or rebind_result.get(
+                                "source_canonical_authority_digest"
+                            )
+                            != authority_at_commit
+                            or rebind_result.get(
+                                "target_canonical_authority_digest"
+                            )
+                            != historical_authority
+                            or rebind_result.get("predecessor_checkpoint_ref")
+                            != checkpoint_ref["checkpoint_id"]
+                            or rebind_result.get("successor_admitted") is not False
+                        ):
+                            raise WorkspaceIntegrityError(
+                                "admitted-result rebind result differs from its exact authority delta"
+                            )
                     if root_digest_version in {1, 2, 3, 4} and command_kind in {
                         "persist_admission_canonical_receipt",
                         "complete_admission_canonical_rebind",
@@ -17726,9 +19584,14 @@ class WorkspaceStore:
                             raise WorkspaceIntegrityError(
                                 "canonical rebind commit authority is not its exact transaction"
                             )
-                    elif historical_authority != authority_at_commit and str(
+                    elif (
+                        command_kind != _ADMITTED_RESULT_REBIND_COMMAND_KIND
+                        and historical_authority != authority_at_commit
+                        and str(
                         journal_row["canonical_effect"]
-                    ) != "exact_authorized_delta":
+                        )
+                        != "exact_authorized_delta"
+                    ):
                         raise WorkspaceIntegrityError(
                             "ordinary project commit changed canonical authority"
                         )
