@@ -441,6 +441,7 @@ type DescendantRuntime = {
 type DescendantToolGrantRuntime = {
   grantId: string
   assignmentId: string
+  family: DescendantToolGrantFamily
   allowedToolNames: ReadonlySet<string>
   controller: AbortController
 }
@@ -505,7 +506,58 @@ const DESCENDANT_HISTORY_TOOL_NAMES = [
   'rh_mission_history',
   'rh_mission_history_page',
 ] as const
-const DESCENDANT_HISTORY_TOOL_NAME_SET = new Set<string>(DESCENDANT_HISTORY_TOOL_NAMES)
+const DESCENDANT_CANDIDATE_A1_REVIEW_TOOL_NAMES = [
+  'rh_mission_a1_review',
+  'rh_mission_a1_review_page',
+] as const
+const DESCENDANT_TOOL_FAMILIES = [
+  {
+    family: 'historical_read',
+    toolNames: DESCENDANT_HISTORY_TOOL_NAMES,
+  },
+  {
+    family: 'candidate_a1_review',
+    toolNames: DESCENDANT_CANDIDATE_A1_REVIEW_TOOL_NAMES,
+  },
+] as const
+type DescendantToolGrantFamily = (typeof DESCENDANT_TOOL_FAMILIES)[number]['family']
+const DESCENDANT_TOOL_FAMILY_BY_NAME = new Map<string, DescendantToolGrantFamily>(
+  DESCENDANT_TOOL_FAMILIES.flatMap(({ family, toolNames }) =>
+    toolNames.map((name) => [name, family] as const),
+  ),
+)
+const DESCENDANT_TOOL_NAME_SET = new Set<string>(DESCENDANT_TOOL_FAMILY_BY_NAME.keys())
+
+function normalizeDescendantToolGrantSelection(
+  input: readonly string[],
+): Readonly<{ family: DescendantToolGrantFamily; allowedToolNames: readonly string[] }> {
+  const invalidSelection = (): never => {
+    throw new Error(
+      'descendant tool grant must select a duplicate-free historical read-tool subset or Candidate A1 review-tool subset',
+    )
+  }
+  if (input.length === 0 || new Set(input).size !== input.length) {
+    return invalidSelection()
+  }
+  const families = input.map((name) => DESCENDANT_TOOL_FAMILY_BY_NAME.get(name) ?? null)
+  const family = families[0]
+  if (!family || families.some((candidate) => candidate !== family)) {
+    return invalidSelection()
+  }
+  const definition = DESCENDANT_TOOL_FAMILIES.find((candidate) => candidate.family === family)
+  if (!definition) {
+    return invalidSelection()
+  }
+  return {
+    family,
+    allowedToolNames: definition.toolNames.filter((name) => input.includes(name)),
+  }
+}
+
+function descendantToolGrantLabel(family: DescendantToolGrantFamily): string {
+  return family === 'historical_read' ? 'historical read' : 'Candidate A1 review'
+}
+
 const PERMISSION_PROFILE_ID = /^[A-Za-z0-9_.-]+$/
 const THREAD_SOURCE_KINDS = [
   'cli',
@@ -1921,16 +1973,14 @@ export class CodexAppServerBoundary
     }
     if (
       !Array.isArray(input.allowedToolNames) ||
-      input.allowedToolNames.length === 0 ||
-      input.allowedToolNames.some(
-        (name) => typeof name !== 'string' || !DESCENDANT_HISTORY_TOOL_NAME_SET.has(name),
-      ) ||
-      new Set(input.allowedToolNames).size !== input.allowedToolNames.length
+      input.allowedToolNames.some((name) => typeof name !== 'string')
     ) {
-      throw new Error('descendant tool grant must select a duplicate-free historical read-tool subset')
+      throw new Error(
+        'descendant tool grant must select a duplicate-free historical read-tool subset or Candidate A1 review-tool subset',
+      )
     }
-    const allowedToolNames = DESCENDANT_HISTORY_TOOL_NAMES.filter((name) =>
-      input.allowedToolNames.includes(name),
+    const { family, allowedToolNames } = normalizeDescendantToolGrantSelection(
+      input.allowedToolNames,
     )
     const binding = this.requireDirectChildToolGrantBinding(input)
     if (allowedToolNames.some((name) => !binding.runtime.toolNames.has(name))) {
@@ -1938,20 +1988,27 @@ export class CodexAppServerBoundary
     }
     const existing = binding.descendant.toolGrant
     if (existing) {
-      const existingAllowed = DESCENDANT_HISTORY_TOOL_NAMES.filter((name) =>
-        existing.allowedToolNames.has(name),
+      const existingDefinition = DESCENDANT_TOOL_FAMILIES.find(
+        (candidate) => candidate.family === existing.family,
       )
+      const existingAllowed = existingDefinition?.toolNames.filter((name) =>
+        existing.allowedToolNames.has(name),
+      ) ?? []
       if (
         existing.grantId !== grantId ||
         existing.assignmentId !== assignmentId ||
+        existing.family !== family ||
         stableJson(existingAllowed) !== stableJson(allowedToolNames)
       ) {
-        throw new Error('live descendant already has a different historical read grant')
+        throw new Error(
+          `live descendant already has a different ${descendantToolGrantLabel(existing.family)} grant`,
+        )
       }
     } else {
       binding.descendant.toolGrant = {
         grantId,
         assignmentId,
+        family,
         allowedToolNames: new Set(allowedToolNames),
         controller: new AbortController(),
       }
@@ -2031,7 +2088,9 @@ export class CodexAppServerBoundary
     }
     descendant.toolGrant = null
     if (!grant.controller.signal.aborted) {
-      grant.controller.abort(new Error('descendant historical read grant revoked: ' + reason))
+      grant.controller.abort(
+        new Error(`descendant ${descendantToolGrantLabel(grant.family)} grant revoked: ${reason}`),
+      )
     }
     const callback = this.options.onDescendantToolGrantRevoked
     if (!callback) {
@@ -2627,7 +2686,7 @@ export class CodexAppServerBoundary
       binding &&
       !descendant &&
       binding.runtime.acceptingTools &&
-      !DESCENDANT_HISTORY_TOOL_NAME_SET.has(call.tool) &&
+      !DESCENDANT_TOOL_NAME_SET.has(call.tool) &&
       binding.runtime.toolNames.has(call.tool) &&
       dynamicToolHandler,
     )
@@ -2640,7 +2699,7 @@ export class CodexAppServerBoundary
       descendant.parentThreadId === binding.rootThreadId &&
       descendant.status === 'active' &&
       descendant.activeTurnId === call.turnId &&
-      DESCENDANT_HISTORY_TOOL_NAME_SET.has(call.tool) &&
+      DESCENDANT_TOOL_NAME_SET.has(call.tool) &&
       delegatedGrant.allowedToolNames.has(call.tool) &&
       binding.runtime.toolNames.has(call.tool) &&
       dynamicToolHandler,
@@ -2713,7 +2772,10 @@ export class CodexAppServerBoundary
     ) {
       result = {
         success: false,
-        contentItems: [{ type: 'inputText', text: 'descendant historical read grant is no longer active' }],
+        contentItems: [{
+          type: 'inputText',
+          text: `descendant ${descendantToolGrantLabel(delegatedGrant!.family)} grant is no longer active`,
+        }],
       }
     }
     const terminalRuntime =

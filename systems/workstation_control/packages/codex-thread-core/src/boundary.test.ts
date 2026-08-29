@@ -62,6 +62,9 @@ const DYNAMIC_TOOL = {
 const HISTORY_TOOL_NAME = 'rh_mission_history'
 const HISTORY_PAGE_TOOL_NAME = 'rh_mission_history_page'
 const HISTORY_GRANT_TOOL_NAME = 'rh_mission_history_grant'
+const A1_REVIEW_TOOL_NAME = 'rh_mission_a1_review'
+const A1_REVIEW_PAGE_TOOL_NAME = 'rh_mission_a1_review_page'
+const A1_REVIEW_GRANT_TOOL_NAME = 'rh_mission_a1_review_grant'
 const ROOT_MISSION_TOOL_NAME = 'rh_mission'
 const FORMAL_TOOL_NAME = 'rh_formal_attempt'
 
@@ -86,6 +89,13 @@ const HISTORY_DYNAMIC_TOOLS = [
   stringValueTool(ROOT_MISSION_TOOL_NAME),
   stringValueTool(FORMAL_TOOL_NAME),
   DYNAMIC_TOOL,
+]
+
+const DESCENDANT_DYNAMIC_TOOLS = [
+  ...HISTORY_DYNAMIC_TOOLS,
+  stringValueTool(A1_REVIEW_TOOL_NAME),
+  stringValueTool(A1_REVIEW_PAGE_TOOL_NAME),
+  stringValueTool(A1_REVIEW_GRANT_TOOL_NAME),
 ]
 
 type RpcRecord = Readonly<{
@@ -2920,7 +2930,7 @@ test('changed replay identity contains the unknown effect without executing it t
   assert.match(boundary.getReadyReason() ?? '', /contained a fatal condition/)
 })
 
-test('root calls to descendant-only history aliases are denied locally without containment', async () => {
+test('root calls to descendant-only history and A1 review aliases are denied locally', async () => {
   let handlerCalls = 0
   let missionFenceCalls = 0
   const boundary = new FakeGoalBoundary({
@@ -2932,7 +2942,7 @@ test('root calls to descendant-only history aliases are denied locally without c
       missionFenceCalls += 1
     },
   })
-  await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
 
   await boundary.deliver(
     dynamicToolRequest('root-history-alias', ROOT_THREAD_ID, 'root-history-call', 'x', HISTORY_TOOL_NAME),
@@ -2946,20 +2956,299 @@ test('root calls to descendant-only history aliases are denied locally without c
       HISTORY_PAGE_TOOL_NAME,
     ),
   )
+  await boundary.deliver(
+    dynamicToolRequest(
+      'root-a1-review-alias',
+      ROOT_THREAD_ID,
+      'root-a1-review-call',
+      'x',
+      A1_REVIEW_TOOL_NAME,
+    ),
+  )
+  await boundary.deliver(
+    dynamicToolRequest(
+      'root-a1-review-page-alias',
+      ROOT_THREAD_ID,
+      'root-a1-review-page-call',
+      'x',
+      A1_REVIEW_PAGE_TOOL_NAME,
+    ),
+  )
 
   assert.equal(handlerCalls, 0)
   assert.equal(missionFenceCalls, 0)
-  assert.equal(boundary.responses[0]?.result.success, false)
-  assert.equal(boundary.responses[1]?.result.success, false)
-  assert.match(
-    boundary.responses[0]?.result.contentItems[0]?.text ?? '',
-    /outside the active Goal authority/,
-  )
-  assert.match(
-    boundary.responses[1]?.result.contentItems[0]?.text ?? '',
-    /outside the active Goal authority/,
+  assert.equal(boundary.responses.length, 4)
+  assert.equal(boundary.responses.every(({ result }) => result.success === false), true)
+  assert.equal(
+    boundary.responses.every(({ result }) =>
+      /outside the active Goal authority/.test(result.contentItems[0]?.text ?? '')
+    ),
+    true,
   )
   assert.doesNotMatch(boundary.getReadyReason() ?? '', /contained a fatal condition/)
+})
+
+test('an exact A1 review grant admits its closed tool family and preserves review output', async () => {
+  const contexts: GoalEpochOperationContext[] = []
+  const observed: GoalEpochNativeMaterialObservation[] = []
+  const revocations: GoalEpochDescendantToolGrantRevocation[] = []
+  const handlerCalls: string[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (call, context) => {
+      contexts.push(context)
+      handlerCalls.push(`${call.tool}:${String(paramsOf(call.arguments).value)}`)
+      return { success: true, contentItems: [{ type: 'inputText', text: 'reviewed' }] }
+    },
+    onNativeMaterialObserved: async (material) => {
+      observed.push(material)
+    },
+    onDescendantToolGrantRevoked: async (event) => {
+      revocations.push(event)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  await boundary.deliver(spawnItem('a1-review-child'))
+
+  const installed = boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'a1-review-child',
+    grantId: 'grant.a1-review-child.1',
+    assignmentId: 'assignment.a1-review-child.1',
+    allowedToolNames: [A1_REVIEW_PAGE_TOOL_NAME, A1_REVIEW_TOOL_NAME],
+  })
+  assert.deepEqual(installed.allowedToolNames, [A1_REVIEW_TOOL_NAME, A1_REVIEW_PAGE_TOOL_NAME])
+  await boundary.deliver({
+    method: 'turn/started',
+    params: { threadId: 'a1-review-child', turn: { id: 'turn.a1-review-child' } },
+  })
+
+  await boundary.deliver(
+    dynamicToolRequest(
+      'a1-review',
+      'a1-review-child',
+      'a1-review-call',
+      'candidate',
+      A1_REVIEW_TOOL_NAME,
+      'turn.a1-review-child',
+    ),
+  )
+  await boundary.deliver(
+    dynamicToolRequest(
+      'a1-review-replay',
+      'a1-review-child',
+      'a1-review-call',
+      'candidate',
+      A1_REVIEW_TOOL_NAME,
+      'turn.a1-review-child',
+    ),
+  )
+  await boundary.deliver(
+    dynamicToolRequest(
+      'a1-review-changed-replay',
+      'a1-review-child',
+      'a1-review-call',
+      'changed',
+      A1_REVIEW_TOOL_NAME,
+      'turn.a1-review-child',
+    ),
+  )
+  for (const [requestId, callId, tool] of [
+    ['a1-review-arbitrary', 'a1-review-arbitrary-call', DYNAMIC_TOOL.name],
+    ['a1-review-grant-alias', 'a1-review-grant-call', A1_REVIEW_GRANT_TOOL_NAME],
+    ['a1-review-history-alias', 'a1-review-history-call', HISTORY_TOOL_NAME],
+  ] as const) {
+    await boundary.deliver(
+      dynamicToolRequest(
+        requestId,
+        'a1-review-child',
+        callId,
+        'x',
+        tool,
+        'turn.a1-review-child',
+      ),
+    )
+  }
+
+  const finalOutput = 'Concrete preserved defect for the exact frozen A1 Candidate.'
+  await boundary.deliver({
+    method: 'rawResponseItem/completed',
+    params: {
+      threadId: 'a1-review-child',
+      turnId: 'turn.a1-review-child',
+      item: {
+        type: 'message',
+        role: 'assistant',
+        phase: 'final_answer',
+        content: [{ type: 'output_text', text: finalOutput }],
+      },
+    },
+  })
+  await boundary.deliver({
+    method: 'turn/completed',
+    params: {
+      threadId: 'a1-review-child',
+      turn: { id: 'turn.a1-review-child', status: 'completed' },
+    },
+  })
+  await boundary.deliver(
+    dynamicToolRequest(
+      'a1-review-after-completion',
+      'a1-review-child',
+      'a1-review-after-completion-call',
+      'candidate',
+      A1_REVIEW_TOOL_NAME,
+      'turn.a1-review-child',
+    ),
+  )
+
+  assert.deepEqual(handlerCalls, [`${A1_REVIEW_TOOL_NAME}:candidate`])
+  assert.deepEqual(
+    boundary.responses.map(({ result }) => result.success),
+    [true, true, false, false, false, false, false],
+  )
+  assert.match(boundary.responses[2]?.result.contentItems[0]?.text ?? '', /changed on replay/)
+  assert.equal(contexts[0]?.rootThreadId, ROOT_THREAD_ID)
+  assert.equal(contexts[0]?.callerThreadId, 'a1-review-child')
+  assert.equal(contexts[0]?.parentThreadId, ROOT_THREAD_ID)
+  assert.equal(contexts[0]?.depth, 1)
+  assert.equal(contexts[0]?.grantId, 'grant.a1-review-child.1')
+  assert.equal(contexts[0]?.assignmentId, 'assignment.a1-review-child.1')
+  assert.deepEqual(
+    observed.filter(({ materialKind }) => materialKind === 'output').map(({ content }) => content),
+    [finalOutput],
+  )
+  assert.deepEqual(
+    revocations.map(({ grantId, reason }) => ({ grantId, reason })),
+    [{ grantId: 'grant.a1-review-child.1', reason: 'child_turn_completed' }],
+  )
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('closed descendant grant families coexist only on distinct exact direct children', async () => {
+  const calls: string[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (call) => {
+      calls.push(`${call.threadId}:${call.tool}`)
+      return { success: true, contentItems: [{ type: 'inputText', text: 'ok' }] }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  for (const childThreadId of ['history-family-child', 'a1-family-child', 'mixed-family-child']) {
+    await boundary.deliver(spawnItem(childThreadId))
+  }
+  await boundary.deliver(nestedSpawnItem('a1-family-child', 'a1-review-leaf'))
+
+  boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'history-family-child',
+    grantId: 'grant.history-family-child',
+    assignmentId: 'assignment.history-family-child',
+    allowedToolNames: [HISTORY_TOOL_NAME],
+  })
+  boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID,
+    childThreadId: 'a1-family-child',
+    grantId: 'grant.a1-family-child',
+    assignmentId: 'assignment.a1-family-child',
+    allowedToolNames: [A1_REVIEW_TOOL_NAME],
+  })
+  assert.throws(
+    () => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'history-family-child',
+      grantId: 'grant.cross-family',
+      assignmentId: 'assignment.cross-family',
+      allowedToolNames: [A1_REVIEW_TOOL_NAME],
+    }),
+    /already has a different historical read grant/,
+  )
+  assert.throws(
+    () => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'mixed-family-child',
+      grantId: 'grant.mixed-family',
+      assignmentId: 'assignment.mixed-family',
+      allowedToolNames: [HISTORY_TOOL_NAME, A1_REVIEW_TOOL_NAME],
+    }),
+    /historical read-tool subset or Candidate A1 review-tool subset/,
+  )
+  assert.throws(
+    () => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID,
+      childThreadId: 'a1-review-leaf',
+      grantId: 'grant.a1-review-leaf',
+      assignmentId: 'assignment.a1-review-leaf',
+      allowedToolNames: [A1_REVIEW_TOOL_NAME],
+    }),
+    /not one exact live direct child/,
+  )
+  assert.throws(
+    () => boundary.installDescendantToolGrant({
+      rootThreadId: 'different-root',
+      childThreadId: 'a1-family-child',
+      grantId: 'grant.wrong-root',
+      assignmentId: 'assignment.wrong-root',
+      allowedToolNames: [A1_REVIEW_TOOL_NAME],
+    }),
+    /not one exact live direct child/,
+  )
+
+  for (const childThreadId of ['history-family-child', 'a1-family-child']) {
+    await boundary.deliver({
+      method: 'turn/started',
+      params: { threadId: childThreadId, turn: { id: `turn.${childThreadId}` } },
+    })
+  }
+  await boundary.deliver(
+    dynamicToolRequest(
+      'history-family-call',
+      'history-family-child',
+      'history-family-call-id',
+      'x',
+      HISTORY_TOOL_NAME,
+      'turn.history-family-child',
+    ),
+  )
+  await boundary.deliver(
+    dynamicToolRequest(
+      'a1-family-call',
+      'a1-family-child',
+      'a1-family-call-id',
+      'x',
+      A1_REVIEW_TOOL_NAME,
+      'turn.a1-family-child',
+    ),
+  )
+  await boundary.deliver(
+    dynamicToolRequest(
+      'a1-family-wrong-turn',
+      'a1-family-child',
+      'a1-family-wrong-turn-call',
+      'x',
+      A1_REVIEW_TOOL_NAME,
+      'turn.not-current',
+    ),
+  )
+  await boundary.deliver(
+    dynamicToolRequest(
+      'a1-family-cross-call',
+      'a1-family-child',
+      'a1-family-cross-call-id',
+      'x',
+      HISTORY_TOOL_NAME,
+      'turn.a1-family-child',
+    ),
+  )
+
+  assert.deepEqual(calls, [
+    `history-family-child:${HISTORY_TOOL_NAME}`,
+    `a1-family-child:${A1_REVIEW_TOOL_NAME}`,
+  ])
+  assert.deepEqual(
+    boundary.responses.map(({ result }) => result.success),
+    [true, true, false, false],
+  )
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
 test('an exact direct child grant admits only its authenticated active caller context', async () => {
